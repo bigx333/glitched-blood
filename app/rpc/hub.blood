@@ -1,0 +1,126 @@
+/// Reaching a hub on another machine before there is an RPC connection: probing it, pairing with it,
+/// and connecting without showing a token to the wrong host. Ports the transport half of `hub.go`;
+/// saved hub profiles belong to `app/client`.
+namespace nova.rpc
+
+priv const HUB_TIMEOUT_MS: u64 = 15_000
+priv const HUB_MAX_BYTES: u64 = 1_048_576
+
+@derive(std.Eq)
+pub enum HubError {
+    Address(str),
+    /// A pinned `https` hub was about to be reached in the clear.
+    TlsDowngrade,
+    /// The hub isn't the one it should be. The message says what was expected.
+    Identity(str),
+    Status { op: str, status: u16, message: str },
+    /// The answer isn't what a hub sends.
+    Answer(str),
+    Request(str),
+}
+
+impl std.Show for HubError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Address(why) => s.push(why),
+            .TlsDowngrade => s.push("client: refusing TLS downgrade to plaintext HTTP/WS"),
+            .Identity(why) => s.push("client: hub hostId mismatch: $why"),
+            .Status { op, status, message } => {
+                s.push("client: $op failed (HTTP $status)")
+                if message.len() > 0 { s.push(": $message") }
+            },
+            .Answer(why) => s.push("client: $why"),
+            .Request(why) => s.push(why),
+        }
+    }
+}
+
+/// How an `http.Client.Reactor` for hubs is set up: they may be on a private network without TLS.
+pub fn hub_http_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+}
+
+priv fn hub_address(address: str) -> HubAddress fails { HubError } {
+    normalize_hub_address(address) catch { BadHubAddress { message } => fail HubError.Address(message) }
+}
+
+/// Sends a request, following redirects but never from `https` to `http`, and gives a 2xx body.
+priv fn hub_request(op: str, move req: http.ClientRequest) -> str needs { http.Client } fails { HubError } {
+    let ready = req.with_timeout(http.ClientTimeout { total_ms: HUB_TIMEOUT_MS }).with_max_response_bytes(HUB_MAX_BYTES)
+    let resp = http.execute_with_redirects(ready, http.RedirectConfig {}) catch {
+        http.ClientError.Request { kind: http.RequestError.Downgrade { .. }, .. } => fail .TlsDowngrade,
+        e => fail .Request("$e"),
+    }
+    let status = resp.status
+    let body = std.text.from_utf8_lossy(resp.body)
+    if status < 200 || status >= 300 {
+        let end = body.floor_char_boundary(std.num.min<u64>(body.len(), 2_048))
+        fail .Status { op: op.clone(), status, message: body[0..end].trim() }
+    }
+    body
+}
+
+priv fn json_field(body: str, name: str) -> str { (std.json.Cursor.new(body).str_or(name, "") ?? "").trim() }
+
+/// Asks a hub for its `/healthz`, without credentials, and gives the raw JSON. With an
+/// `expected_host` it must be that host.
+pub fn probe_hub(address: str, expected_host: str) -> str needs { http.Client } fails { HubError } {
+    let hub = hub_address(address)?
+    let body = hub_request("GET /healthz", http.ClientRequest.get(append_url_path(hub.http, "/healthz")))?
+    if (try std.json.Cursor.new(body).kind()) != .Ok(.Object) { fail .Answer("decode /healthz: not a JSON object") }
+    let host = json_field(body, "hostId")
+    let expected = expected_host.trim()
+    if expected.len() > 0 && host != expected {
+        fail .Identity(if host.len() == 0 { "expected \"$expected\", remote /healthz returned empty hostId" } else { "expected \"$expected\", remote /healthz returned \"$host\"" })
+    }
+    if host.len() == 0 { fail .Answer("remote /healthz returned empty hostId") }
+    body
+}
+
+/// What pairing gave, as raw JSON.
+pub struct Paired {
+    pub redeemed: str,
+    pub health: str,
+}
+
+/// Trades a one-time pairing code for a token. The hub is probed first, and both answers must come
+/// from the same host.
+pub fn redeem_pairing_code(address: str, code: str, label: str) -> Paired needs { http.Client } fails { HubError } {
+    let clean = std.text.upper(code.trim())
+    if clean.len() == 0 { fail .Address("client: pairing code is required") }
+    let hub = hub_address(address)?
+    let health = probe_hub(hub.http, "")?
+    let name = label.trim()
+    let params = json_object([("code", json_text(clean)), ("label", if name.len() == 0 { "" } else { json_text(name) })])
+    let req = http.ClientRequest.post(append_url_path(hub.http, "/api/pair/redeem")).with_json_body(params)
+    let redeemed = hub_request("POST /api/pair/redeem", move req)?
+    if json_field(redeemed, "token").len() == 0 { fail .Answer("/api/pair/redeem returned empty token") }
+    let before = json_field(health, "hostId")
+    let after = json_field(redeemed, "hostId")
+    if after.len() > 0 && after != before { fail .Identity("/healthz reported \"$before\" but /api/pair/redeem reported \"$after\"") }
+    let url = json_field(redeemed, "httpUrl")
+    if url.len() > 0 {
+        let drops = is_tls_downgrade(hub.http, url) catch { BadHubAddress { message } => fail HubError.Address(message) }
+        if drops { fail .TlsDowngrade }
+    }
+    Paired { redeemed, health }
+}
+
+/// Connects to a remote hub. With an `expected_host`, the hub is probed before every connection, so
+/// that a host that isn't it never sees the token.
+pub layer Bootstrap.Remote(address: str, token: str, token_header: str, expected_host: str): Bootstrap needs { http.Client } {
+    fn load() -> Endpoint fails { ClientError } {
+        let hub = normalize_hub_address(address) catch { BadHubAddress { message } => fail ClientError.Dial(message) }
+        if expected_host.trim().len() > 0 {
+            if (try probe_hub(hub.http, expected_host)) is .Err(e) { fail ClientError.Dial("$e") }
+        }
+        Endpoint { http_url: hub.http.clone(), ws_url: hub.ws.clone(), token: token.trim(), token_header: token_header.trim() }
+    }
+}
+
+/// Opens another authenticated WebSocket on `e`'s daemon, such as the account pool's relay. The
+/// caller owns it.
+pub fn dial_path(e: Endpoint, path: str, config: ClientConfig) -> http.WsConn
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ClientError } {
+    http.WsConn.connect(socket_url(e, path), auth_headers(e), .None, dial_options(config)) catch { err => fail ClientError.Dial("dial ${e.ws_url}: $err") }
+}

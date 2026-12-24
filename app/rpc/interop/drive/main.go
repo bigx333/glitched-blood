@@ -285,6 +285,25 @@ func checks(base, full, agent string) {
 	check("agent can't probe for methods", code(err) == "forbidden", err)
 	_ = a.Close()
 
+	if rc, err := c.DialPath(ctx, "/api/pool/relay"); err == nil {
+		nc := websocket.NetConn(ctx, rc, websocket.MessageBinary)
+		want := bytes.Repeat([]byte("relay!"), 100_000)
+		go func() {
+			for off := 0; off < len(want); off += 5000 {
+				_, _ = nc.Write(want[off:min(off+5000, len(want))])
+			}
+		}()
+		have := make([]byte, len(want))
+		_, err := io.ReadFull(nc, have)
+		check("relayed socket carries bytes both ways", err == nil && bytes.Equal(have, want), err)
+		_ = rc.Write(ctx, websocket.MessageBinary, []byte("bye"))
+		_, err = nc.Read(make([]byte, 1))
+		check("relay closes when its handler returns", err == io.EOF, err)
+	} else {
+		check("dial relay", false, err)
+	}
+	check("relay needs a full token", dialStatus("ws"+strings.TrimPrefix(base, "http")+"/api/pool/relay", http.Header{"Authorization": {"Bearer " + agent}}) == 403)
+
 	raw, _, err := websocket.Dial(ctx, ws, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + full}}})
 	if err == nil {
 		raw.SetReadLimit(1 << 20)

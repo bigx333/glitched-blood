@@ -160,3 +160,72 @@ pub fn Reply.error_with(r: Reply, status: u16, message: str, extra: [(str, str)]
 
 /// Whether the client is still there.
 pub fn Reply.is_open(r: Reply) -> bool needs { Server } { Server.is_open(r.stream) }
+
+// Relayed sockets
+
+/// Turns the request into a WebSocket that this handler reads and writes, until it returns. `false`
+/// if the request isn't a proper handshake, which has then been answered.
+pub fn Reply.accept_socket(r: Reply, req: HttpRequest) -> bool needs { Server, std.sys.Clock } {
+    if !is_allowed_origin(req.header("origin")) {
+        r.error(403, "forbidden origin")
+        return false
+    }
+    if !accept_upgrade(req, r, "") { return false }
+    Server.with_core { c => start_relay(c, r.stream) }
+    true
+}
+
+priv fn start_relay(c: Core, s: Stream) {
+    let tell = c.peers[s.slot.to_u64()].with { mut p =>
+        if !peer_has(p, s) { false } else {
+            if p.calls.index_of_opt(s.serial) is .Some(i) { p.calls.with_value_mut(i) { mut call => call.http.relay = true } }
+            p.after = .Relay
+            peer_list(mut p)
+        }
+    }
+    if tell { touch(c, s.slot) }
+}
+
+/// The next message on a relayed socket. `None` once the client is gone or this call was cancelled.
+pub fn Reply.receive(r: Reply) -> Option<Vec<u8>> needs { Server } {
+    let got: Option<Vec<u8>> = .None
+    Server.with_core { c => got = receive_message(c, r) }
+    got
+}
+
+priv fn receive_message(c: Core, r: Reply) -> Option<Vec<u8>> {
+    loop {
+        let (message, open, tell) = c.peers[r.stream.slot.to_u64()].with { mut p =>
+            if !peer_has(p, r.stream) || p.inbox.is_empty() { (Option<Vec<u8>>.None, peer_has(p, r.stream), false) } else {
+                let m = p.inbox.remove(0) ?? []
+                let was_full = p.inbox_bytes >= MAX_INBOX_BYTES
+                p.inbox_bytes -= m.len()
+                // The reactor stopped reading while the handler was behind.
+                (Option.Some(m), true, was_full && peer_list(mut p))
+            }
+        }
+        if tell { touch(c, r.stream.slot) }
+        if message is .Some(_) { return message }
+        if !open || std.tasks.scope_cancelled() { return .None }
+        let _ = c.workers[r.worker].bell.recv_timeout(1_000_000_000)
+    }
+}
+
+/// Sends one binary message on a relayed socket, waiting while the client is behind. `false` if it
+/// is gone.
+pub fn Reply.send_message(r: Reply, bytes: [u8]) -> bool needs { Server } {
+    let ok = false
+    Server.with_core { c => ok = send_relayed(c, r, bytes) }
+    ok
+}
+
+priv fn send_relayed(c: Core, r: Reply, bytes: [u8]) -> bool {
+    loop {
+        match has_room(c, r.stream) {
+            .Ok => return put_bytes(c, r.stream, http.ws_encode_frame(true, http.WS_OPCODE_BINARY, bytes, .None)),
+            .Closed => return false,
+            // A message that arrives rings the same bell, so look at both again.
+            .Full => { let _ = c.workers[r.worker].bell.recv_timeout(20_000_000) },
+        }
+    }
+}

@@ -17,3 +17,4 @@
 | `app/theme` | Groups such as a segmented control have no accessible name | `pkg/ui` can give a container a value but no name | `internal/ui/theme/segmented.go` |
 | `app/theme` | A lit surface (`contour`) has no drop shadow that follows its notch | Its shader draws only inside the surface; a style's shadow follows the full box | `internal/ui/theme/contour.go` |
 | `app/theme` | No completion sounds and no frosted glass yet | Not ported: the sounds need an audio output, which `pkg/audio` doesn't have; the glass draws the flat surface the original uses without a GPU | `internal/ui/theme/sound.go`, `glitched.go` |
+| `app/rpc` | A client can't reach a hub that only has an IPv6 address, one whose proxy speaks TLS 1.2 at most, or one behind an `HTTPS_PROXY` | `pkg/http` dials IPv4 only and has no proxies, and `pkg/tls` is TLS 1.3 only; each fails with an error that says so, except the proxy, which is ignored | `internal/client/client.go` (Go's `net/http`) |
