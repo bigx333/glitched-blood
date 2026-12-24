@@ -1,0 +1,331 @@
+/// The account pool: provider accounts with their quotas, which account serves which conversation,
+/// and the pool's configuration. Credentials aren't here: `app/accountpool` keeps them in its own
+/// files.
+namespace nova.store
+
+priv const SETTING_POOL_CONFIG: str = "pool.config"
+priv const POOL_LAST_USED_PERSIST_MS: i64 = 60000
+
+priv const POOL_ACCOUNT_COLUMNS: str = """
+    id, provider, kind, label, email, account_uuid, codex_account_id,
+    	subscription_type, rate_limit_tier, enabled, priority, created_at, last_used_at, last_used_host_id
+    """
+
+priv const POOL_QUOTA_COLUMNS: str = """
+    account_id, five_hour_utilization, five_hour_reset_at, five_hour_status,
+    	seven_day_utilization, seven_day_reset_at, seven_day_status, representative_claim,
+    	family_weekly_json, limit_windows_json, observed_at, held_until, error
+    """
+
+priv fn pool_routing_key(p: nova.protocol.PoolProvider) -> str { "pool.routing.${p.text()}" }
+
+/// Fails unless `p` is a known provider.
+priv fn check_pool_provider(p: nova.protocol.PoolProvider) fails { Error } {
+    if !p.valid() { fail .InvalidInput("invalid pool provider ${nova.protocol.go_quoted(p.text())}") }
+}
+
+// --- Accounts ---
+
+/// Every account by provider, priority and age.
+pub fn list_pool_accounts() -> Vec<nova.protocol.PoolAccount> needs { Db } fails { Error } {
+    let rows = read(sql"SELECT ${sql.unsafe_raw(POOL_ACCOUNT_COLUMNS)} FROM pool_accounts
+		ORDER BY provider, priority, created_at, id")?
+    [pool_account_from_row(r) for r in rows]
+}
+
+pub fn get_pool_account(id: str) -> nova.protocol.PoolAccount needs { Db } fails { Error } {
+    let row = read_first(sql"SELECT ${sql.unsafe_raw(POOL_ACCOUNT_COLUMNS)} FROM pool_accounts WHERE id = $id")?
+    let .Some(r) = row else { fail .NotFound("") }
+    pool_account_from_row(r)
+}
+
+/// Stores a new account. An empty id and a zero `created_at` are filled in.
+pub fn insert_pool_account(account: nova.protocol.PoolAccount) -> nova.protocol.PoolAccount needs { Db } fails { Error } {
+    let a = account.clone()
+    check_pool_provider(a.provider)?
+    if !a.kind.valid() { fail .InvalidInput("invalid pool account kind ${nova.protocol.go_quoted(a.kind.text())}") }
+    if nova.protocol.trim_space(a.label).is_empty() { fail .InvalidInput("pool account label is required") }
+    if a.id.is_empty() { a.id = new_id("")? }
+    if a.created_at == 0 { a.created_at = now().unix_millis() }
+    let _ = write(sql"INSERT INTO pool_accounts (${sql.unsafe_raw(POOL_ACCOUNT_COLUMNS)})
+			VALUES (${a.id}, ${a.provider.text()}, ${a.kind.text()}, ${a.label}, ${null_text(a.email)}, ${null_text(a.account_uuid)}, ${null_text(a.codex_account_id)}, ${null_text(a.subscription_type)}, ${null_text(a.rate_limit_tier)}, ${a.enabled}, ${a.priority}, ${a.created_at}, ${a.last_used_at}, ${null_text(a.last_used_host_id)})")?
+    a
+}
+
+/// Deletes an account with its quota, its conversations and its turn as the active account. False
+/// when there's no such account.
+pub fn delete_pool_account(id: str) -> bool needs { Db } fails { Error } {
+    let done = write_all([
+        sql"DELETE FROM pool_quotas WHERE account_id = $id",
+        sql"DELETE FROM pool_affinity WHERE account_id = $id",
+        sql"DELETE FROM pool_active_account WHERE account_id = $id",
+        sql"DELETE FROM pool_accounts WHERE id = $id",
+    ])?
+    done[done.len() - 1].rows > 0
+}
+
+pub fn set_pool_account_enabled(id: str, enabled: bool) -> nova.protocol.PoolAccount needs { Db } fails { Error } {
+    update_pool_account(id, sql"enabled = $enabled")?
+}
+
+pub fn set_pool_account_priority(id: str, priority: i64) -> nova.protocol.PoolAccount needs { Db } fails { Error } {
+    update_pool_account(id, sql"priority = $priority")?
+}
+
+pub fn set_pool_account_subscription_type(id: str, subscription_type: str) -> nova.protocol.PoolAccount needs { Db } fails { Error } {
+    update_pool_account(id, sql"subscription_type = ${null_text(subscription_type)}")?
+}
+
+pub fn set_pool_account_uuid(id: str, account_uuid: str) -> nova.protocol.PoolAccount needs { Db } fails { Error } {
+    update_pool_account(id, sql"account_uuid = ${null_text(account_uuid)}")?
+}
+
+priv fn update_pool_account(id: str, assignment: sql.Query) -> nova.protocol.PoolAccount needs { Db } fails { Error } {
+    with_write(|w: Writer| -> nova.protocol.PoolAccount {
+        if w.write(sql"UPDATE pool_accounts SET $assignment WHERE id = $id")?.rows == 0 { fail Error.NotFound("") }
+        let row = w.read_first(sql"SELECT ${sql.unsafe_raw(POOL_ACCOUNT_COLUMNS)} FROM pool_accounts WHERE id = $id")?
+        let .Some(r) = row else { fail Error.NotFound("") }
+        pool_account_from_row(r)
+    })?
+}
+
+/// Stamps the account as used by `host_id` at `used_at` (milliseconds since 1970), unless the same
+/// host used it less than a minute before. Says whether it wrote; it doesn't for a missing account.
+pub fn record_pool_account_used(id: str, used_at: i64, host_id: str) -> bool needs { Db } fails { Error } {
+    let host = null_text(host_id)
+    write(sql"UPDATE pool_accounts SET last_used_at = $used_at, last_used_host_id = $host
+			WHERE id = $id AND (last_used_at IS NULL OR last_used_host_id IS NOT $host OR $used_at - last_used_at >= $POOL_LAST_USED_PERSIST_MS)")?.rows > 0
+}
+
+/// Gives a provider's accounts the priorities 1, 2 and so on, in the order of `account_ids`, which
+/// must name each of them once.
+pub fn reorder_pool_accounts(provider: nova.protocol.PoolProvider, account_ids: [str]) needs { Db } fails { Error } {
+    check_pool_provider(provider)?
+    let name = provider.text()
+    with_write(|w: Writer| -> () {
+        let left: Set<str> = Set.new()
+        for r in w.read(sql"SELECT id FROM pool_accounts WHERE provider = $name")? { let _ = left.insert(text_at(r, 0)) }
+        for id in account_ids { if !left.remove(id) { fail Error.InvalidInput("include every $name account exactly once") } }
+        if left.len() > 0 { fail Error.InvalidInput("include every $name account exactly once") }
+        for i in 0..account_ids.len() {
+            let _ = w.write(sql"UPDATE pool_accounts SET priority = ${i.to_i64() + 1} WHERE id = ${account_ids[i]}")?
+        }
+    })?
+}
+
+priv fn pool_account_from_row(r: sql.Record) -> nova.protocol.PoolAccount {
+    nova.protocol.PoolAccount {
+        id: text_at(r, 0),
+        provider: nova.protocol.PoolProvider.from_text(text_at(r, 1)),
+        kind: nova.protocol.PoolAccountKind.from_text(text_at(r, 2)),
+        label: text_at(r, 3),
+        email: text_at(r, 4),
+        account_uuid: text_at(r, 5),
+        codex_account_id: text_at(r, 6),
+        subscription_type: text_at(r, 7),
+        rate_limit_tier: text_at(r, 8),
+        enabled: bool_at(r, 9),
+        priority: int_at(r, 10),
+        created_at: int_at(r, 11),
+        last_used_at: opt_int_at(r, 12),
+        last_used_host_id: text_at(r, 13),
+    }
+}
+
+// --- Quotas ---
+
+/// The quota of an account that none has been observed for.
+pub fn empty_pool_quota(account_id: str) -> nova.protocol.PoolQuota {
+    nova.protocol.PoolQuota {
+        account_id: account_id.clone(),
+        pool_quota_state: nova.protocol.PoolQuotaState { limit_windows: nova.protocol.List.made([]) },
+    }
+}
+
+/// The last observed quota, or an empty one.
+pub fn get_pool_quota(account_id: str) -> nova.protocol.PoolQuota needs { Db } fails { Error } {
+    let row = read_first(sql"SELECT ${sql.unsafe_raw(POOL_QUOTA_COLUMNS)} FROM pool_quotas WHERE account_id = $account_id")?
+    let .Some(r) = row else { return empty_pool_quota(account_id) }
+    pool_quota_from_row(r)?
+}
+
+/// Every stored quota by account id.
+pub fn list_pool_quotas() -> Map<str, nova.protocol.PoolQuota> needs { Db } fails { Error } {
+    let out: Map<str, nova.protocol.PoolQuota> = Map.new()
+    for r in read(sql"SELECT ${sql.unsafe_raw(POOL_QUOTA_COLUMNS)} FROM pool_quotas")? {
+        let q = pool_quota_from_row(r)?
+        out.insert(q.account_id.clone(), q)
+    }
+    out
+}
+
+/// Replaces the stored quota of `q.account_id`.
+pub fn upsert_pool_quota(q: nova.protocol.PoolQuota) needs { Db } fails { Error } {
+    if q.account_id.is_empty() { fail .InvalidInput("pool quota account id is required") }
+    let s = q.pool_quota_state.clone()
+    let family = nova.protocol.encode(s.family_weekly)
+    let windows = nova.protocol.encode(s.limit_windows.items)
+    let _ = write(sql"INSERT INTO pool_quotas (${sql.unsafe_raw(POOL_QUOTA_COLUMNS)})
+			VALUES (${q.account_id}, ${s.five_hour_utilization}, ${s.five_hour_reset_at}, ${null_text(s.five_hour_status)}, ${s.seven_day_utilization}, ${s.seven_day_reset_at}, ${null_text(s.seven_day_status)}, ${null_text(s.representative_claim)}, $family, $windows, ${s.observed_at}, ${s.held_until}, ${null_text(s.error)})
+			ON CONFLICT(account_id) DO UPDATE SET
+				five_hour_utilization = excluded.five_hour_utilization,
+				five_hour_reset_at = excluded.five_hour_reset_at,
+				five_hour_status = excluded.five_hour_status,
+				seven_day_utilization = excluded.seven_day_utilization,
+				seven_day_reset_at = excluded.seven_day_reset_at,
+				seven_day_status = excluded.seven_day_status,
+				representative_claim = excluded.representative_claim,
+				family_weekly_json = excluded.family_weekly_json,
+				limit_windows_json = excluded.limit_windows_json,
+				observed_at = excluded.observed_at,
+				held_until = excluded.held_until,
+				error = excluded.error")?
+}
+
+pub fn delete_pool_quota(account_id: str) needs { Db } fails { Error } {
+    let _ = write(sql"DELETE FROM pool_quotas WHERE account_id = $account_id")?
+}
+
+priv fn pool_quota_json<T: nova.protocol.Wire>(r: sql.Record, i: u64, column: str) -> T fails { Error } {
+    try { nova.protocol.decode<T>(text_at(r, i))? } catch { e => fail Error.Other("store: decode pool quota ${text_at(r, 0)} $column: $e") }
+}
+
+priv fn pool_quota_from_row(r: sql.Record) -> nova.protocol.PoolQuota fails { Error } {
+    let windows: Vec<nova.protocol.PoolLimitWindow> = pool_quota_json(r, 9, "limit_windows_json")?
+    nova.protocol.PoolQuota {
+        account_id: text_at(r, 0),
+        pool_quota_state: nova.protocol.PoolQuotaState {
+            five_hour_utilization: opt_float_at(r, 1),
+            five_hour_reset_at: opt_int_at(r, 2),
+            five_hour_status: text_at(r, 3),
+            seven_day_utilization: opt_float_at(r, 4),
+            seven_day_reset_at: opt_int_at(r, 5),
+            seven_day_status: text_at(r, 6),
+            representative_claim: text_at(r, 7),
+            family_weekly: pool_quota_json(r, 8, "family_weekly_json")?,
+            limit_windows: nova.protocol.List.made(windows),
+            observed_at: opt_int_at(r, 10),
+            held_until: opt_int_at(r, 11),
+            error: text_at(r, 12),
+        },
+    }
+}
+
+// --- Routing state ---
+
+/// Keeps a conversation with the account that served it last, so that prompt caches stay warm.
+@derive(Eq, Show)
+pub struct PoolAffinityBinding {
+    pub key: str,
+    pub account_id: str,
+    /// Milliseconds since 1970.
+    pub last_used_at: i64,
+}
+
+/// Deletes the bindings last used at `since_ms` or before and all but the newest `limit`, and returns
+/// the rest, the oldest first.
+pub fn load_pool_affinity_bindings(since_ms: i64, limit: i64) -> Vec<PoolAffinityBinding> needs { Db } fails { Error } {
+    with_write(|w: Writer| -> Vec<PoolAffinityBinding> {
+        let _ = w.write(sql"DELETE FROM pool_affinity WHERE last_used_at <= $since_ms")?
+        let _ = w.write(sql"DELETE FROM pool_affinity WHERE affinity_key NOT IN (
+				SELECT affinity_key FROM pool_affinity ORDER BY last_used_at DESC, rowid DESC LIMIT $limit)")?
+        let rows = w.read(sql"SELECT affinity_key, account_id, last_used_at FROM pool_affinity
+			ORDER BY last_used_at, rowid")?
+        [PoolAffinityBinding { key: text_at(r, 0), account_id: text_at(r, 1), last_used_at: int_at(r, 2) } for r in rows]
+    })?
+}
+
+pub fn upsert_pool_affinity_binding(b: PoolAffinityBinding) needs { Db } fails { Error } {
+    let _ = write(sql"INSERT INTO pool_affinity (affinity_key, account_id, last_used_at) VALUES (${b.key}, ${b.account_id}, ${b.last_used_at})
+			ON CONFLICT(affinity_key) DO UPDATE SET account_id = excluded.account_id, last_used_at = excluded.last_used_at")?
+}
+
+pub fn delete_pool_affinity_binding(key: str) needs { Db } fails { Error } {
+    let _ = write(sql"DELETE FROM pool_affinity WHERE affinity_key = $key")?
+}
+
+/// The account each provider last routed to.
+@derive(Eq, Show)
+pub struct PoolActiveAccounts {
+    pub claude: Option<str> = .None,
+    pub codex: Option<str> = .None,
+}
+
+pub fn load_pool_active_accounts() -> PoolActiveAccounts needs { Db } fails { Error } {
+    let out = PoolActiveAccounts {}
+    for r in read(sql"SELECT provider, account_id FROM pool_active_account")? {
+        match nova.protocol.PoolProvider.from_text(text_at(r, 0)) {
+            .Claude => { out.claude = .Some(text_at(r, 1)) },
+            .Codex => { out.codex = .Some(text_at(r, 1)) },
+            .Unknown(_) => {},
+        }
+    }
+    out
+}
+
+pub fn upsert_pool_active_account(provider: nova.protocol.PoolProvider, account_id: str) needs { Db } fails { Error } {
+    check_pool_provider(provider)?
+    let _ = write(sql"INSERT INTO pool_active_account (provider, account_id) VALUES (${provider.text()}, $account_id)
+			ON CONFLICT(provider) DO UPDATE SET account_id = excluded.account_id")?
+}
+
+pub fn is_pool_thread_bypassed(thread_id: str) -> bool needs { Db } fails { Error } {
+    read_first(sql"SELECT 1 FROM pool_thread_bypass WHERE thread_id = $thread_id")? is .Some(_)
+}
+
+/// Makes a thread skip the pool, or use it again.
+pub fn set_pool_thread_bypass(thread_id: str, bypassed: bool) needs { Db } fails { Error } {
+    if nova.protocol.trim_space(thread_id).is_empty() { fail .InvalidInput("thread id is required") }
+    let _ = write(if bypassed {
+        sql"INSERT INTO pool_thread_bypass (thread_id, created_at) VALUES ($thread_id, ${now().unix_millis()}) ON CONFLICT(thread_id) DO NOTHING"
+    } else {
+        sql"DELETE FROM pool_thread_bypass WHERE thread_id = $thread_id"
+    })?
+}
+
+// --- Configuration ---
+
+/// The setting under `key`, or none.
+priv fn find_setting(key: str) -> Option<str> needs { Db } fails { Error } {
+    try { .Some(get_setting_raw(key)?) } catch { Error.NotFound(_) => .None, e => fail e }
+}
+
+/// Reads a stored config. What it leaves out has its default.
+priv fn decode_pool_config(text: Option<str>) -> nova.protocol.PoolConfig fails { Error } {
+    let cfg = nova.protocol.default_pool_config()
+    let .Some(json) = text else { return cfg }
+    let stored: nova.protocol.PoolConfigUpdate = try { nova.protocol.decode(json)? } catch { e => fail Error.Other("store: decode pool config: $e") }
+    let full = cfg.apply(stored)
+    try { full.validate()? } catch { nova.protocol.Invalid { message } => fail Error.Other("store: stored pool config: $message") }
+    full
+}
+
+pub fn get_pool_config() -> nova.protocol.PoolConfig needs { Db } fails { Error } {
+    decode_pool_config(find_setting(SETTING_POOL_CONFIG)?)?
+}
+
+/// Applies `u` to the stored config and stores the result, if it's valid.
+pub fn update_pool_config(u: nova.protocol.PoolConfigUpdate) -> nova.protocol.PoolConfig needs { Db } fails { Error } {
+    with_write(|w: Writer| -> nova.protocol.PoolConfig {
+        let row = w.read_first(sql"SELECT value_json FROM settings WHERE key = $SETTING_POOL_CONFIG")?
+        let stored: Option<str> = if row is .Some(r) { .Some(text_at(r, 0)) } else { .None }
+        let next = decode_pool_config(stored)?.apply(u)
+        try { next.validate()? } catch { nova.protocol.Invalid { message } => fail Error.InvalidInput(message) }
+        let value = nova.protocol.encode(next)
+        let _ = w.write(sql"INSERT INTO settings (key, value_json, updated_at) VALUES ($SETTING_POOL_CONFIG, $value, ${now_ns()})
+			ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at")?
+        next
+    })?
+}
+
+/// Whether a provider's requests go through the pool. They do until that's turned off.
+pub fn is_pool_provider_routing_enabled(provider: nova.protocol.PoolProvider) -> bool needs { Db } fails { Error } {
+    check_pool_provider(provider)?
+    let .Some(json) = find_setting(pool_routing_key(provider))? else { return true }
+    try { nova.protocol.decode<bool>(json)? } catch { e => fail Error.Other("store: decode ${provider.text()} routing toggle: $e") }
+}
+
+pub fn set_pool_provider_routing_enabled(provider: nova.protocol.PoolProvider, enabled: bool) needs { Db } fails { Error } {
+    check_pool_provider(provider)?
+    set_setting_raw(pool_routing_key(provider), nova.protocol.encode(enabled))?
+}

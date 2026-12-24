@@ -1,0 +1,136 @@
+namespace nova.store
+
+const HOST_TEST_MINUTE: i64 = 60_000_000_000
+
+test "hosts: defaults, order, status and optional parts" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let mac = upsert_host(nova.protocol.Host { id: " host-local ", name: " My MacBook ", is_local: true, enabled: true, capabilities: ["multihost", "sandbox"] })?
+        assert mac.id == "host-local" && mac.name == "My MacBook"
+        assert mac.kind is .Local && mac.transport is .Local && mac.status is .Offline && mac.capabilities.len() == 2
+        assert mac.created_at == mac.updated_at && !mac.created_at.is_zero()
+
+        let headers: Map<str, str> = Map.new()
+        headers.insert("X-Proxy-Auth", "abc")
+        let boat = nova.protocol.Host {
+            id: "host-boat-1",
+            name: "Boat Dev VM",
+            status: .Provisioning,
+            http_url: "https://bx1-27480.on.boat.dev",
+            tls_required: true,
+            token_header: "X-Nova-Token",
+            extra_headers: headers,
+            ssh: .Some(nova.protocol.HostSSHConfig { target: "user@ssh.boat.dev", port: 2222, remote_port: 27480, keep_remote_alive: true }),
+            sandbox: .Some(nova.protocol.HostSandboxMeta { provider_id: .Boat, sandbox_id: "bx_101", sandbox_state: "running", auto_stop_idle_ms: 1200000 }),
+            enabled: true,
+            has_token: true,
+        }
+        let sb = upsert_host(boat)?
+        assert sb.kind is .Sandbox && sb.transport is .Sandbox && sb.ssh == boat.ssh && sb.sandbox == boat.sandbox
+        assert sb.extra_headers.lookup("X-Proxy-Auth") == .Some("abc") && sb.tls_required && sb.has_token
+
+        let off = upsert_host(nova.protocol.Host { name: "Disabled Box", transport: .SSH })?
+        assert off.id.starts_with("host_") && off.kind is .Machine && off.transport is .SSH && !off.enabled
+        assert (try upsert_host(nova.protocol.Host { id: "x", name: " " })).err() == .Some(.InvalidInput("host name is required"))
+        assert [h.id.clone() for h in list_hosts(false)?] == ["host-local", "host-boat-1"]
+        assert list_hosts(true)?.len() == 3
+
+        let seen = nova.protocol.Time.from_unix_millis(1_700_000_000_123)
+        update_host_status(sb.id, .Online, "", 42, .Some(seen))?
+        update_host_status(sb.id, .Error, "gone", 43, .None)?
+        let got = get_host(" host-boat-1 ")?
+        assert got.status is .Error && got.last_error == "gone" && got.latency_ms == 43 && got.last_seen_at == .Some(seen)
+        assert (try update_host_status("nope", .Online, "", 0, .None)).err() == .Some(.NotFound(""))
+
+        // Replacing a host keeps when it was created.
+        got.created_at = nova.protocol.Time.from_unix(5)
+        got.sandbox = .None
+        let again = upsert_host(got)?
+        assert again.created_at == sb.created_at && again.sandbox is .None
+        delete_host(off.id)?
+        assert (try delete_host(off.id)).err() == .Some(.NotFound("")) && (try get_host(off.id)).err() == .Some(.NotFound(""))
+    }
+}
+
+test "hosts: a remote token is only stored as its hash" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let rec = create_remote_token("Work MacBook", " super-secret-token-123 ", .Full)?
+        assert rec.label == "Work MacBook" && rec.scope is .Full && rec.last_used_at is .None
+        let .Some(row) = read_first(sql"SELECT * FROM remote_tokens")? else { fail Error.NotFound("") }
+        for i in 0..row.vals.len() { assert !text_at(row, i).contains("super-secret") }
+        let hash = read_first(sql"SELECT token_hash FROM remote_tokens")?
+        if hash is .Some(r) { assert text_at(r, 0) == std.enc.hex_32(std.crypto.sha256("super-secret-token-123")) }
+
+        let ok = validate_remote_token("super-secret-token-123")?
+        if ok is .Some(v) { assert v.id == rec.id && v.last_used_at is .Some(_) } else { assert false }
+        assert list_remote_tokens(false)?[0].last_used_at is .Some(_)
+        assert validate_remote_token("wrong-token")? is .None && validate_remote_token(" ")? is .None
+        revoke_remote_token(rec.id)?
+        let first = list_remote_tokens(true)?[0].revoked_at
+        revoke_remote_token(rec.id)?
+        assert first is .Some(_) && list_remote_tokens(true)?[0].revoked_at == first
+        assert validate_remote_token("super-secret-token-123")? is .None && list_remote_tokens(false)?.is_empty()
+        assert (try revoke_remote_token("nope")).err() == .Some(.NotFound(""))
+        assert (try create_remote_token("x", " ", .Full)).err() == .Some(.InvalidInput("remote token is required"))
+        let plain = create_remote_token(" ", "t", .Unknown(""))?
+        assert plain.label == "remote-client" && plain.scope is .Full
+        assert (try create_remote_token("again", "t", .Agent)).err() is .Some(.AlreadyExists(_))
+    }
+}
+
+test "hosts: a pairing code works once, until it expires, and is stored hashed" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let start = now()
+        let pc = create_pairing_code(nova.protocol.HostPairCode { code: " nova-ab23-cd45 ", host_id: "host-local", label: "Linux Box", http_url: "http://100.64.0.1:27480" })?
+        assert pc.code == "NOVA-AB23-CD45" && pc.expires_at == pc.created_at.add_nanos(10 * HOST_TEST_MINUTE)
+        let .Some(r) = read_first(sql"SELECT code FROM pairing_codes")? else { fail Error.NotFound("") }
+        assert text_at(r, 0) == "sha256:${std.enc.hex_32(std.crypto.sha256("NOVA-AB23-CD45"))}"
+        let got = redeem_pairing_code("nova-ab23-cd45")?
+        assert got.code == "NOVA-AB23-CD45" && got.label == "Linux Box" && got.redeemed_at is .Some(_)
+        assert code_spent("NOVA-AB23-CD45")? == .Some(.Redeemed)
+        let _ = create_pairing_code(nova.protocol.HostPairCode { code: "NOVA-EXP1", expires_at: start.add_nanos(0 - HOST_TEST_MINUTE) })?
+        assert code_spent("NOVA-EXP1")? == .Some(.Expired)
+        assert (try code_spent("NOVA-NONE")).err() == .Some(.NotFound("")) && (try code_spent(" ")).err() == .Some(.InvalidInput("pairing code is required"))
+
+        // A row from before codes were hashed.
+        let _ = write(sql"INSERT INTO pairing_codes (code, host_id, label, http_url, ws_url, expires_at, redeemed_at, created_at) VALUES ('NOVA-LEGC-0001', 'h', 'Legacy', '', '', ${time_ns(start.add_nanos(5 * HOST_TEST_MINUTE))}, NULL, 1)")?
+        assert code_spent("nova-legc-0001")? is .None && code_spent("NOVA-LEGC-0001")? == .Some(.Redeemed)
+
+        assert active_pairing_expiry(start)? is .None
+        let _ = create_pairing_code(nova.protocol.HostPairCode { code: "A1", expires_at: start.add_nanos(5 * HOST_TEST_MINUTE) })?
+        let _ = create_pairing_code(nova.protocol.HostPairCode { code: "A2", expires_at: start.add_nanos(10 * HOST_TEST_MINUTE) })?
+        assert active_pairing_expiry(start)? == .Some(start.add_nanos(10 * HOST_TEST_MINUTE))
+        assert active_pairing_expiry(nova.protocol.Time {})? is .Some(_) && active_pairing_expiry(start.add_nanos(11 * HOST_TEST_MINUTE))? is .None
+        assert revoke_active_pairing_codes(start)? == 2 && revoke_active_pairing_codes(start)? == 0
+        assert active_pairing_expiry(start)? is .None && code_spent("A1")? == .Some(.Redeemed)
+    }
+}
+
+/// Redeems `code`; the reason when it was spent before.
+priv fn code_spent(code: str) -> Option<PairingCodeSpent> needs { Db } fails { Error } {
+    try {
+        let _ = redeem_pairing_code(code)?
+        .None
+    } catch {
+        PairingCodeSpent.Expired => .Some(.Expired),
+        PairingCodeSpent.Redeemed => .Some(.Redeemed),
+        _ => ?,
+    }
+}
+
+test "hosts: sandboxes are kept by provider" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let labels: Map<str, str> = Map.new()
+        labels.insert("nova.managed", "true")
+        let sb = upsert_sandbox(nova.protocol.SandboxInstance { id: " bx_101 ", provider_id: .Boat, host_id: "h", name: "boat-1", labels })?
+        assert sb.id == "bx_101" && sb.state == "starting" && sb.labels.lookup("nova.managed") == .Some("true") && sb.provider_meta.is_empty()
+        let _ = upsert_sandbox(nova.protocol.SandboxInstance { id: "ctr_202", provider_id: .Docker, name: "docker-1", state: "stopped" })?
+        assert [s.id.clone() for s in list_sandboxes(.Boat)?] == ["bx_101"]
+        assert list_sandboxes(.Unknown(""))?.len() == 2
+        sb.state = "running"
+        assert upsert_sandbox(sb)?.state == "running" && [s.id.clone() for s in list_sandboxes(.Unknown(""))?] == ["bx_101", "ctr_202"]
+        delete_sandbox("ctr_202")?
+        assert (try get_sandbox("ctr_202")).err() == .Some(.NotFound("")) && (try delete_sandbox("ctr_202")).err() == .Some(.NotFound(""))
+        assert (try upsert_sandbox(nova.protocol.SandboxInstance { id: "x" })).err() == .Some(.InvalidInput("sandbox providerId is required"))
+        assert (try upsert_sandbox(nova.protocol.SandboxInstance { provider_id: .Boat })).err() == .Some(.InvalidInput("sandbox id is required"))
+    }
+}

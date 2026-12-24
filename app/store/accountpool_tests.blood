@@ -1,0 +1,180 @@
+namespace nova.store
+
+priv fn pool_account(provider: nova.protocol.PoolProvider, label: str, priority: i64) -> str needs { Db } fails { Error } {
+    insert_pool_account(nova.protocol.PoolAccount { provider: provider.clone(), kind: .OAuth, label: label.clone(), enabled: true, priority })?.id
+}
+
+test "pool: accounts are checked, stored, changed and deleted" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let base = nova.protocol.PoolAccount { provider: .Codex, kind: .OAuth, label: "work", email: "dev@example.com", codex_account_id: "acct-1", subscription_type: "pro", rate_limit_tier: "tier-4", enabled: true, priority: 3 }
+        let bad = base.clone()
+        bad.provider = .Unknown("gemini")
+        assert (try insert_pool_account(bad)).err() == .Some(.InvalidInput("invalid pool provider \"gemini\""))
+        bad.provider = .Claude
+        bad.kind = .Unknown("token")
+        assert (try insert_pool_account(bad)).err() == .Some(.InvalidInput("invalid pool account kind \"token\""))
+        bad.kind = .OAuth
+        bad.label = " "
+        assert (try insert_pool_account(bad)).err() == .Some(.InvalidInput("pool account label is required"))
+
+        let a = insert_pool_account(base)?
+        assert !a.id.is_empty() && a.created_at > 0 && get_pool_account(a.id)? == a
+        assert (try insert_pool_account(a)).err() is .Some(.AlreadyExists(_))
+        // Empty text is NULL, as in the original.
+        assert read_int(sql"SELECT count(*) FROM pool_accounts WHERE account_uuid IS NULL AND last_used_at IS NULL AND last_used_host_id IS NULL")? == 1
+        assert !set_pool_account_enabled(a.id, false)?.enabled && set_pool_account_priority(a.id, 7)?.priority == 7
+        assert set_pool_account_subscription_type(a.id, "max")?.subscription_type == "max"
+        assert set_pool_account_uuid(a.id, "3f1c0b52")?.account_uuid == "3f1c0b52" && set_pool_account_uuid(a.id, "")?.account_uuid == ""
+        assert (try set_pool_account_enabled("missing", true)).err() == .Some(.NotFound(""))
+        assert delete_pool_account(a.id)? && !delete_pool_account(a.id)?
+        assert (try get_pool_account(a.id)).err() == .Some(.NotFound(""))
+    }
+}
+
+test "pool: deleting an account removes what refers to it" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let c2 = pool_account(.Claude, "c2", 2)?
+        let x = pool_account(.Codex, "x", 1)?
+        let c1 = pool_account(.Claude, "c1", 1)?
+        assert [a.id.clone() for a in list_pool_accounts()?] == [c1.clone(), c2.clone(), x.clone()]
+        upsert_pool_quota(nova.protocol.PoolQuota { account_id: c1.clone(), pool_quota_state: nova.protocol.PoolQuotaState { error: "boom" } })?
+        upsert_pool_affinity_binding(PoolAffinityBinding { key: "conv-a", account_id: c1.clone(), last_used_at: 1000 })?
+        upsert_pool_affinity_binding(PoolAffinityBinding { key: "conv-keep", account_id: x.clone(), last_used_at: 1000 })?
+        assert load_pool_active_accounts()? == PoolActiveAccounts {}
+        upsert_pool_active_account(.Claude, c2)?
+        upsert_pool_active_account(.Claude, c1)?
+        upsert_pool_active_account(.Codex, x)?
+        assert (try upsert_pool_active_account(.Unknown("gemini"), "z")).err() is .Some(.InvalidInput(_))
+        assert load_pool_active_accounts()? == PoolActiveAccounts { claude: .Some(c1.clone()), codex: .Some(x.clone()) }
+        assert delete_pool_account(c1)?
+        assert list_pool_quotas()?.is_empty() && load_pool_active_accounts()? == PoolActiveAccounts { codex: .Some(x.clone()) }
+        let left = load_pool_affinity_bindings(0, 100)?
+        assert left.len() == 1 && left[0].key == "conv-keep"
+    }
+}
+
+test "pool: the last use is written once a minute for the same host" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let a = pool_account(.Claude, "a", 1)?
+        let steps: Vec<(i64, str, bool, i64)> = [(100_000, "h1", true, 100_000), (130_000, "h1", false, 100_000), (140_000, "h2", true, 140_000), (199_999, "h2", false, 140_000), (200_000, "h2", true, 200_000)]
+        for s in steps {
+            assert record_pool_account_used(a, s.0, s.1)? == s.2
+            assert get_pool_account(a)?.last_used_at == .Some(s.3)
+        }
+        assert get_pool_account(a)?.last_used_host_id == "h2" && !record_pool_account_used("missing", 1, "h1")?
+    }
+}
+
+test "pool: a new order names every account of the provider once" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let a = pool_account(.Claude, "a", 10)?
+        let b = pool_account(.Claude, "b", 20)?
+        let c = pool_account(.Claude, "c", 30)?
+        let x = pool_account(.Codex, "x", 5)?
+        let known = [a, b, c, x, "nope"]
+        let rejected: Vec<Vec<u64>> = [[0, 1], [0, 1, 1], [0, 0, 1], [0, 1, 2, 3], [0, 1, 2, 4], []]
+        for picks in rejected {
+            let ids = [known[i].clone() for i in picks]
+            assert (try reorder_pool_accounts(.Claude, ids)).err() == .Some(.InvalidInput("include every claude account exactly once"))
+        }
+        assert [p.priority for p in list_pool_accounts()?] == [10, 20, 30, 5]
+        assert (try reorder_pool_accounts(.Unknown("gemini"), [])).err() is .Some(.InvalidInput(_))
+        reorder_pool_accounts(.Claude, [known[2].clone(), known[0].clone(), known[1].clone()])?
+        assert [p.id.clone() for p in list_pool_accounts()?] == [known[2].clone(), known[0].clone(), known[1].clone(), known[3].clone()] && [p.priority for p in list_pool_accounts()?] == [1, 2, 3, 5]
+    }
+}
+
+test "pool: quotas keep every window, and unknown is not zero" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let empty = get_pool_quota("acct-1")?
+        assert empty == empty_pool_quota("acct-1") && nova.protocol.encode(empty).contains("\"limitWindows\":[]") && nova.protocol.encode(empty).contains("\"fable\":null")
+        let s = nova.protocol.PoolQuotaState {
+            five_hour_utilization: .Some(0.42),
+            five_hour_reset_at: .Some(1_700_000_000_000),
+            five_hour_status: "allowed",
+            seven_day_utilization: .Some(0.0),
+            seven_day_status: "allowed_warning",
+            representative_claim: "seven_day",
+            limit_windows: nova.protocol.List.made([
+                nova.protocol.PoolLimitWindow { slot: .Primary, window_minutes: .Some(300), pool_family_quota: nova.protocol.PoolFamilyQuota { utilization: .Some(0.1), reset_at: .Some(5), status: "allowed", observed_at: 9, source: .Header } },
+                nova.protocol.PoolLimitWindow { slot: .Secondary, pool_family_quota: nova.protocol.PoolFamilyQuota { observed_at: 9, source: .Usage } },
+            ]),
+            observed_at: .Some(1_699_999_000_000),
+            held_until: .Some(1_700_000_100_000),
+        }
+        s.family_weekly.set(.Opus, .Some(nova.protocol.PoolFamilyQuota { utilization: .Some(1.0), reset_at: .Some(7), status: "rejected", observed_at: 8, source: .Usage }))
+        let q = nova.protocol.PoolQuota { account_id: "acct-1", pool_quota_state: s }
+        upsert_pool_quota(q)?
+        assert get_pool_quota("acct-1")? == q
+        upsert_pool_quota(nova.protocol.PoolQuota { account_id: "acct-1", pool_quota_state: nova.protocol.PoolQuotaState { error: "refresh failed" } })?
+        let want = empty_pool_quota("acct-1")
+        want.pool_quota_state.error = "refresh failed"
+        let all_ = list_pool_quotas()?
+        assert all_.len() == 1 && all_.lookup("acct-1") == .Some(want)
+        assert (try upsert_pool_quota(nova.protocol.PoolQuota {})).err() == .Some(.InvalidInput("pool quota account id is required"))
+        delete_pool_quota("acct-1")?
+        assert get_pool_quota("acct-1")? == empty
+        let _ = write(sql"INSERT INTO pool_quotas (account_id, limit_windows_json) VALUES ('bad', '{')")?
+        assert (try list_pool_quotas()).err() is .Some(.Other(_))
+    }
+}
+
+test "pool: old conversations are dropped and the newest kept" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let seed: Vec<(str, str, i64)> = [("stale", "a", 100), ("edge", "a", 200), ("k1", "a", 300), ("k2", "b", 400), ("k3", "a", 500), ("k4", "b", 600), ("k1", "b", 700)]
+        for s in seed { upsert_pool_affinity_binding(PoolAffinityBinding { key: s.0.clone(), account_id: s.1.clone(), last_used_at: s.2 })? }
+        let got = load_pool_affinity_bindings(200, 3)?
+        assert [b.key.clone() for b in got] == ["k3", "k4", "k1"] && got[2] == PoolAffinityBinding { key: "k1", account_id: "b", last_used_at: 700 }
+        assert load_pool_affinity_bindings(0, 100)? == got
+        delete_pool_affinity_binding("k3")?
+        assert load_pool_affinity_bindings(0, 100)?.len() == 2
+    }
+}
+
+test "pool: a thread can skip the pool" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        assert !is_pool_thread_bypassed("t1")?
+        for step in [true, true, false, false, true] {
+            set_pool_thread_bypass("t1", step)?
+            assert is_pool_thread_bypassed("t1")? == step
+        }
+        assert !is_pool_thread_bypassed("t2")?
+        assert (try set_pool_thread_bypass("", true)).err() == .Some(.InvalidInput("thread id is required"))
+    }
+}
+
+test "pool: configuration has defaults and only valid changes are stored" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let want = nova.protocol.default_pool_config()
+        assert get_pool_config()? == want
+        want.routing_mode = .WeeklyReset
+        want.switch_threshold = 0.9
+        assert update_pool_config(nova.protocol.PoolConfigUpdate { routing_mode: .Some(.WeeklyReset), switch_threshold: .Some(0.9) })? == want
+        assert get_pool_config()? == want
+        for u in [
+            nova.protocol.PoolConfigUpdate { switch_threshold: .Some(0.0) },
+            nova.protocol.PoolConfigUpdate { switch_threshold: .Some(1.5) },
+            nova.protocol.PoolConfigUpdate { anthropic_upstream_base_url: .Some("ftp://example.com") },
+            nova.protocol.PoolConfigUpdate { routing_mode: .Some(.Unknown("random")) },
+        ] { assert (try update_pool_config(u)).err() is .Some(.InvalidInput(_)) }
+        assert get_pool_config()? == want
+        // What an older version stored is filled up with the defaults.
+        set_setting_raw("pool.config", "{\"switchThreshold\":0.5}")?
+        let partial = nova.protocol.default_pool_config()
+        partial.switch_threshold = 0.5
+        assert get_pool_config()? == partial
+        set_setting_raw("pool.config", "{\"switchThreshold\":5}")?
+        assert (try get_pool_config()).err() == .Some(.Other("store: stored pool config: switchThreshold: must be greater than 0 and at most 1, got 5"))
+    }
+}
+
+test "pool: routing is on for each provider until it's turned off" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        assert is_pool_provider_routing_enabled(.Claude)? && is_pool_provider_routing_enabled(.Codex)?
+        set_pool_provider_routing_enabled(.Codex, false)?
+        assert !is_pool_provider_routing_enabled(.Codex)? && is_pool_provider_routing_enabled(.Claude)?
+        set_pool_provider_routing_enabled(.Codex, true)?
+        assert is_pool_provider_routing_enabled(.Codex)?
+        assert (try set_pool_provider_routing_enabled(.Unknown("gemini"), true)).err() is .Some(.InvalidInput(_))
+    }
+}

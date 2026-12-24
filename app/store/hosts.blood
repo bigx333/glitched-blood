@@ -1,0 +1,389 @@
+/// Hosts, the tokens remote clients sign in with, pairing codes and sandbox instances.
+namespace nova.store
+
+/// A remote client's bearer token without its secret, which is never stored or returned.
+@derive(Eq, Show, nova.protocol.Wire)
+pub struct RemoteTokenRecord {
+    pub id: str = "",
+    pub label: str = "",
+    pub scope: nova.protocol.Scope = .Unknown(""),
+    pub created_at: nova.protocol.Time = nova.protocol.Time {},
+    @nova.protocol.Wire(omitempty: true) pub last_used_at: Option<nova.protocol.Time> = .None,
+    @nova.protocol.Wire(omitempty: true) pub revoked_at: Option<nova.protocol.Time> = .None,
+}
+
+/// Why a pairing code that exists can't be redeemed.
+@derive(Copy, Eq, Show)
+pub enum PairingCodeSpent {
+    Expired,
+    Redeemed,
+}
+
+/// Go's `err.Error()`.
+pub fn PairingCodeSpent.text(e: PairingCodeSpent) -> str {
+    match e {
+        .Expired => "store: pairing code expired",
+        .Redeemed => "store: pairing code already redeemed",
+    }
+}
+
+priv const HOST_COLUMNS: str = """
+
+    	id, name, kind, transport, status, is_local, address, http_url, ws_url,
+    	tls_required, token_header, extra_headers_json, ssh_json, sandbox_json,
+    	enabled, has_token, platform, arch, hostname, version, build_id,
+    	protocol_version, capabilities_json, latency_ms, active_runs, active_terminals,
+    	last_error, last_seen_at, created_at, updated_at
+    """
+
+// --- Hosts ---
+
+/// Inserts a host, or replaces all but `created_at` of the one with its id. An empty id gets a new
+/// one, and an empty kind, transport or status its default.
+pub fn upsert_host(h: nova.protocol.Host) -> nova.protocol.Host needs { Db } fails { Error } {
+    let id: str = nova.protocol.trim_space(h.id).to_owned()
+    let name: str = nova.protocol.trim_space(h.name).to_owned()
+    if id.is_empty() { id = new_id("host_")? }
+    if name.is_empty() { fail .InvalidInput("host name is required") }
+    let kind = h.kind.text()
+    if kind.is_empty() { kind = if h.is_local { "local" } else if h.sandbox is .Some(_) { "sandbox" } else { "machine" } }
+    let transport = h.transport.text()
+    if transport.is_empty() { transport = if h.is_local { "local" } else if h.sandbox is .Some(_) { "sandbox" } else { "direct" } }
+    let status = h.status.text()
+    if status.is_empty() { status = "offline" }
+    let stamp = now_ns()
+    let created = if h.created_at.is_zero() { stamp } else { time_ns(h.created_at) }
+    let headers: sql.Val = if h.extra_headers.is_empty() { .Null } else { null_json(.Some(h.extra_headers.clone())) }
+    let caps: sql.Val = if h.capabilities.is_empty() { .Null } else { null_json(.Some(h.capabilities.clone())) }
+    let _ = write(sql"INSERT INTO hosts (
+				id, name, kind, transport, status, is_local, address, http_url, ws_url,
+				tls_required, token_header, extra_headers_json, ssh_json, sandbox_json,
+				enabled, has_token, platform, arch, hostname, version, build_id,
+				protocol_version, capabilities_json, latency_ms, active_runs, active_terminals,
+				last_error, last_seen_at, created_at, updated_at
+			) VALUES (
+				$id, $name, $kind, $transport, $status, ${h.is_local}, ${h.address}, ${h.http_url}, ${h.ws_url},
+				${h.tls_required}, ${h.token_header}, $headers, ${null_json(h.ssh)}, ${null_json(h.sandbox)},
+				${h.enabled}, ${h.has_token}, ${h.platform}, ${h.arch}, ${h.hostname}, ${h.version}, ${h.build_id},
+				${h.protocol_version}, $caps, ${h.latency_ms}, ${h.active_runs}, ${h.active_terminals},
+				${h.last_error}, ${null_time(h.last_seen_at)}, $created, $stamp
+			) ON CONFLICT(id) DO UPDATE SET
+				name = excluded.name,
+				kind = excluded.kind,
+				transport = excluded.transport,
+				status = excluded.status,
+				is_local = excluded.is_local,
+				address = excluded.address,
+				http_url = excluded.http_url,
+				ws_url = excluded.ws_url,
+				tls_required = excluded.tls_required,
+				token_header = excluded.token_header,
+				extra_headers_json = excluded.extra_headers_json,
+				ssh_json = excluded.ssh_json,
+				sandbox_json = excluded.sandbox_json,
+				enabled = excluded.enabled,
+				has_token = excluded.has_token,
+				platform = excluded.platform,
+				arch = excluded.arch,
+				hostname = excluded.hostname,
+				version = excluded.version,
+				build_id = excluded.build_id,
+				protocol_version = excluded.protocol_version,
+				capabilities_json = excluded.capabilities_json,
+				latency_ms = excluded.latency_ms,
+				active_runs = excluded.active_runs,
+				active_terminals = excluded.active_terminals,
+				last_error = excluded.last_error,
+				last_seen_at = excluded.last_seen_at,
+				updated_at = excluded.updated_at")?
+    get_host(id)?
+}
+
+pub fn get_host(id: str) -> nova.protocol.Host needs { Db } fails { Error } {
+    let row = read_first(sql"SELECT ${sql.unsafe_raw(HOST_COLUMNS)} FROM hosts WHERE id = ${nova.protocol.trim_space(id).to_owned()}")?
+    let .Some(r) = row else { fail .NotFound("") }
+    host_from_row(r)
+}
+
+/// Every host, or only the enabled ones: the local one first, then by name.
+pub fn list_hosts(include_disabled: bool) -> Vec<nova.protocol.Host> needs { Db } fails { Error } {
+    let only = sql.unsafe_raw(if include_disabled { "" } else { " WHERE enabled = 1" })
+    let rows = read(sql"SELECT ${sql.unsafe_raw(HOST_COLUMNS)} FROM hosts$only ORDER BY is_local DESC, name ASC, id ASC")?
+    [host_from_row(r) for r in rows]
+}
+
+pub fn delete_host(id: str) needs { Db } fails { Error } {
+    if write(sql"DELETE FROM hosts WHERE id = ${nova.protocol.trim_space(id).to_owned()}")?.rows == 0 { fail .NotFound("") }
+}
+
+/// Records how a host answered. `seen_at` is only stored when it's set.
+pub fn update_host_status(id: str, status: nova.protocol.HostStatus, last_error: str, latency_ms: i64, seen_at: Option<nova.protocol.Time>) needs { Db } fails { Error } {
+    let key: str = nova.protocol.trim_space(id).to_owned()
+    let seen = null_time(seen_at)
+    let q = if seen is .Null {
+        sql"UPDATE hosts
+			      SET status = ${status.text()}, last_error = $last_error, latency_ms = $latency_ms, updated_at = ${now_ns()}
+			      WHERE id = $key"
+    } else {
+        sql"UPDATE hosts
+			      SET status = ${status.text()}, last_error = $last_error, latency_ms = $latency_ms, last_seen_at = $seen, updated_at = ${now_ns()}
+			      WHERE id = $key"
+    }
+    if write(q)?.rows == 0 { fail .NotFound("") }
+}
+
+priv fn host_from_row(r: sql.Record) -> nova.protocol.Host {
+    nova.protocol.Host {
+        id: text_at(r, 0),
+        name: text_at(r, 1),
+        kind: nova.protocol.HostKind.from_text(text_at(r, 2)),
+        transport: nova.protocol.HostTransport.from_text(text_at(r, 3)),
+        status: nova.protocol.HostStatus.from_text(text_at(r, 4)),
+        is_local: bool_at(r, 5),
+        address: text_at(r, 6),
+        http_url: text_at(r, 7),
+        ws_url: text_at(r, 8),
+        tls_required: bool_at(r, 9),
+        token_header: text_at(r, 10),
+        extra_headers: json_at<Map<str, str>>(r, 11) ?? Map.new(),
+        ssh: json_at(r, 12),
+        sandbox: json_at(r, 13),
+        enabled: bool_at(r, 14),
+        has_token: bool_at(r, 15),
+        platform: text_at(r, 16),
+        arch: text_at(r, 17),
+        hostname: text_at(r, 18),
+        version: text_at(r, 19),
+        build_id: text_at(r, 20),
+        protocol_version: int_at(r, 21),
+        capabilities: json_at<Vec<str>>(r, 22) ?? [],
+        latency_ms: int_at(r, 23),
+        active_runs: int_at(r, 24),
+        active_terminals: int_at(r, 25),
+        last_error: text_at(r, 26),
+        last_seen_at: opt_time_at(r, 27),
+        created_at: time_at(r, 28),
+        updated_at: time_at(r, 29),
+    }
+}
+
+// --- Remote tokens ---
+
+priv fn remote_token_hash(raw: str) -> str { std.enc.hex_32(std.crypto.sha256(nova.protocol.trim_space(raw))) }
+
+/// Stores the SHA-256 of `raw_token` and returns its record. An empty label is `remote-client`, and
+/// an empty scope is full access.
+pub fn create_remote_token(label: str, raw_token: str, scope: nova.protocol.Scope) -> RemoteTokenRecord needs { Db } fails { Error } {
+    if nova.protocol.trim_space(raw_token).is_empty() { fail .InvalidInput("remote token is required") }
+    let name: str = nova.protocol.trim_space(label).to_owned()
+    if name.is_empty() { name = "remote-client" }
+    let rec = RemoteTokenRecord {
+        id: new_id("rtok_")?,
+        label: name,
+        scope: if scope.text().is_empty() { .Full } else { scope.clone() },
+        created_at: now(),
+    }
+    let _ = write(sql"INSERT INTO remote_tokens (id, label, token_hash, scope, created_at, last_used_at, revoked_at)
+			      VALUES (${rec.id}, ${rec.label}, ${remote_token_hash(raw_token)}, ${rec.scope.text()}, ${time_ns(rec.created_at)}, NULL, NULL)")?
+    rec
+}
+
+/// The record of a token that is known and not revoked, stamped as used now.
+pub fn validate_remote_token(raw_token: str) -> Option<RemoteTokenRecord> needs { Db } fails { Error } {
+    if nova.protocol.trim_space(raw_token).is_empty() { return .None }
+    let candidate = remote_token_hash(raw_token)
+    let stamp = now()
+    with_write(|w: Writer| -> Option<RemoteTokenRecord> {
+        let row = w.read_first(sql"SELECT id, label, token_hash, scope, created_at, last_used_at, revoked_at
+			FROM remote_tokens WHERE token_hash = $candidate AND revoked_at IS NULL")?
+        match row {
+            .Some(r) if std.crypto.ct_eq(candidate, text_at(r, 2)) => {
+                let id = text_at(r, 0)
+                let _ = w.write(sql"UPDATE remote_tokens SET last_used_at = ${time_ns(stamp)} WHERE id = $id")?
+                .Some(RemoteTokenRecord {
+                    id,
+                    label: text_at(r, 1),
+                    scope: nova.protocol.Scope.from_text(text_at(r, 3)),
+                    created_at: time_at(r, 4),
+                    last_used_at: .Some(stamp),
+                    revoked_at: opt_time_at(r, 6),
+                })
+            },
+            _ => .None,
+        }
+    })?
+}
+
+/// Makes a token fail from now on. Revoking it again keeps the first time.
+pub fn revoke_remote_token(id: str) needs { Db } fails { Error } {
+    let done = write(sql"UPDATE remote_tokens SET revoked_at = COALESCE(revoked_at, ${now_ns()}) WHERE id = ${nova.protocol.trim_space(id).to_owned()}")?
+    if done.rows == 0 { fail .NotFound("") }
+}
+
+/// The newest token first.
+pub fn list_remote_tokens(include_revoked: bool) -> Vec<RemoteTokenRecord> needs { Db } fails { Error } {
+    let only = sql.unsafe_raw(if include_revoked { "" } else { " WHERE revoked_at IS NULL" })
+    let rows = read(sql"SELECT id, label, scope, created_at, last_used_at, revoked_at FROM remote_tokens$only ORDER BY created_at DESC")?
+    [RemoteTokenRecord {
+        id: text_at(r, 0),
+        label: text_at(r, 1),
+        scope: nova.protocol.Scope.from_text(text_at(r, 2)),
+        created_at: time_at(r, 3),
+        last_used_at: opt_time_at(r, 4),
+        revoked_at: opt_time_at(r, 5),
+    } for r in rows]
+}
+
+// --- Pairing codes ---
+
+priv const PAIRING_CODE_NS: i64 = 600_000_000_000
+
+priv fn pairing_code_norm(code: str) -> str { std.text.upper(nova.protocol.trim_space(code).to_owned()) }
+
+priv fn pairing_code_hash(norm: str) -> str { "sha256:${std.enc.hex_32(std.crypto.sha256(norm))}" }
+
+/// Stores the hash of a code that can be redeemed once, for 10 minutes unless `expires_at` is set.
+/// The result has the code itself, in upper case.
+pub fn create_pairing_code(pc: nova.protocol.HostPairCode) -> nova.protocol.HostPairCode needs { Db } fails { Error } {
+    let code = pairing_code_norm(pc.code)
+    if code.is_empty() { fail .InvalidInput("pairing code is required") }
+    let created = if pc.created_at.is_zero() { now() } else { pc.created_at }
+    let expires = if pc.expires_at.is_zero() { created.add_nanos(PAIRING_CODE_NS) } else { pc.expires_at }
+    let _ = write(sql"INSERT INTO pairing_codes (code, host_id, label, http_url, ws_url, expires_at, redeemed_at, created_at)
+			      VALUES (${pairing_code_hash(code)}, ${pc.host_id}, ${pc.label}, ${pc.http_url}, ${pc.ws_url}, ${time_ns(expires)}, NULL, ${time_ns(created)})")?
+    nova.protocol.HostPairCode { code, created_at: created, expires_at: expires, redeemed_at: .None, ..pc.clone() }
+}
+
+/// Uses a code up. It fails with `NotFound` for an unknown one.
+pub fn redeem_pairing_code(code: str) -> nova.protocol.HostPairCode needs { Db } fails { Error, PairingCodeSpent } {
+    let norm = pairing_code_norm(code)
+    if norm.is_empty() { fail Error.InvalidInput("pairing code is required") }
+    let stamp = now()
+    with_write(|w: Writer| -> nova.protocol.HostPairCode {
+        // Older versions stored the code itself.
+        let row = w.read_first(sql"SELECT code, host_id, label, http_url, ws_url, expires_at, redeemed_at, created_at
+			FROM pairing_codes WHERE code = ${pairing_code_hash(norm)} OR code = $norm")?
+        let .Some(r) = row else { fail Error.NotFound("") }
+        let expires = time_at(r, 5)
+        if opt_time_at(r, 6) is .Some(_) { fail PairingCodeSpent.Redeemed }
+        if !expires.is_zero() && stamp.after(expires) { fail PairingCodeSpent.Expired }
+        let done = w.write(sql"UPDATE pairing_codes SET redeemed_at = ${time_ns(stamp)} WHERE code = ${text_at(r, 0)} AND redeemed_at IS NULL")?
+        if done.rows == 0 { fail PairingCodeSpent.Redeemed }
+        nova.protocol.HostPairCode {
+            code: norm.clone(),
+            host_id: text_at(r, 1),
+            label: text_at(r, 2),
+            http_url: text_at(r, 3),
+            ws_url: text_at(r, 4),
+            expires_at: expires,
+            redeemed_at: .Some(stamp),
+            created_at: time_at(r, 7),
+        }
+    })?
+}
+
+/// When the last code that can still be redeemed at `at` expires; none when there's no such code.
+/// The zero time is now.
+pub fn active_pairing_expiry(at: nova.protocol.Time) -> Option<nova.protocol.Time> needs { Db } fails { Error } {
+    let from = if at.is_zero() { now_ns() } else { time_ns(at) }
+    let row = read_first(sql"SELECT MAX(expires_at) FROM pairing_codes WHERE redeemed_at IS NULL AND expires_at > $from")?
+    if row is .Some(r) { opt_time_at(r, 0) } else { .None }
+}
+
+/// Uses up every code that can still be redeemed at `at`, and returns how many there were. The zero
+/// time is now.
+pub fn revoke_active_pairing_codes(at: nova.protocol.Time) -> i64 needs { Db } fails { Error } {
+    let from = if at.is_zero() { now_ns() } else { time_ns(at) }
+    write(sql"UPDATE pairing_codes SET redeemed_at = $from WHERE redeemed_at IS NULL AND expires_at > $from")?.rows
+}
+
+// --- Sandbox instances ---
+
+priv const SANDBOX_COLUMNS: str = """
+
+    	id, provider_id, host_id, name, state, size, image, snapshot_id,
+    	platform, arch, work_dir, desktop_url, http_url, ws_url,
+    	labels_json, provider_meta_json, last_error, created_at, updated_at
+    """
+
+/// Inserts a sandbox, or replaces all but `created_at` of the one with its id.
+pub fn upsert_sandbox(sb: nova.protocol.SandboxInstance) -> nova.protocol.SandboxInstance needs { Db } fails { Error } {
+    let id: str = nova.protocol.trim_space(sb.id).to_owned()
+    let provider = sb.provider_id.text()
+    if id.is_empty() { fail .InvalidInput("sandbox id is required") }
+    if provider.is_empty() { fail .InvalidInput("sandbox providerId is required") }
+    let state = if sb.state.is_empty() { "starting" } else { sb.state.clone() }
+    let stamp = now_ns()
+    let created = if sb.created_at.is_zero() { stamp } else { time_ns(sb.created_at) }
+    let labels: sql.Val = if sb.labels.is_empty() { .Null } else { null_json(.Some(sb.labels.clone())) }
+    let meta: sql.Val = if sb.provider_meta.is_empty() { .Null } else { null_json(.Some(sb.provider_meta.clone())) }
+    let _ = write(sql"INSERT INTO sandbox_instances (
+				id, provider_id, host_id, name, state, size, image, snapshot_id,
+				platform, arch, work_dir, desktop_url, http_url, ws_url,
+				labels_json, provider_meta_json, last_error, created_at, updated_at
+			) VALUES (
+				$id, $provider, ${sb.host_id}, ${sb.name}, $state, ${sb.size}, ${sb.image}, ${sb.snapshot_id},
+				${sb.platform}, ${sb.arch}, ${sb.work_dir}, ${sb.desktop_url}, ${sb.http_url}, ${sb.ws_url},
+				$labels, $meta, ${sb.last_error}, $created, $stamp
+			) ON CONFLICT(id) DO UPDATE SET
+				provider_id = excluded.provider_id,
+				host_id = excluded.host_id,
+				name = excluded.name,
+				state = excluded.state,
+				size = excluded.size,
+				image = excluded.image,
+				snapshot_id = excluded.snapshot_id,
+				platform = excluded.platform,
+				arch = excluded.arch,
+				work_dir = excluded.work_dir,
+				desktop_url = excluded.desktop_url,
+				http_url = excluded.http_url,
+				ws_url = excluded.ws_url,
+				labels_json = excluded.labels_json,
+				provider_meta_json = excluded.provider_meta_json,
+				last_error = excluded.last_error,
+				updated_at = excluded.updated_at")?
+    get_sandbox(id)?
+}
+
+pub fn get_sandbox(id: str) -> nova.protocol.SandboxInstance needs { Db } fails { Error } {
+    let row = read_first(sql"SELECT ${sql.unsafe_raw(SANDBOX_COLUMNS)} FROM sandbox_instances WHERE id = ${nova.protocol.trim_space(id).to_owned()}")?
+    let .Some(r) = row else { fail .NotFound("") }
+    sandbox_from_row(r)
+}
+
+/// The sandboxes of `provider`, or all for `.Unknown("")`, the last updated first.
+pub fn list_sandboxes(provider: nova.protocol.SandboxProviderID) -> Vec<nova.protocol.SandboxInstance> needs { Db } fails { Error } {
+    let name = provider.text()
+    let only = if name.is_empty() { sql.unsafe_raw("") } else { sql" WHERE provider_id = $name" }
+    let rows = read(sql"SELECT ${sql.unsafe_raw(SANDBOX_COLUMNS)} FROM sandbox_instances$only ORDER BY updated_at DESC, id ASC")?
+    [sandbox_from_row(r) for r in rows]
+}
+
+pub fn delete_sandbox(id: str) needs { Db } fails { Error } {
+    if write(sql"DELETE FROM sandbox_instances WHERE id = ${nova.protocol.trim_space(id).to_owned()}")?.rows == 0 { fail .NotFound("") }
+}
+
+priv fn sandbox_from_row(r: sql.Record) -> nova.protocol.SandboxInstance {
+    nova.protocol.SandboxInstance {
+        id: text_at(r, 0),
+        provider_id: nova.protocol.SandboxProviderID.from_text(text_at(r, 1)),
+        host_id: text_at(r, 2),
+        name: text_at(r, 3),
+        state: text_at(r, 4),
+        size: text_at(r, 5),
+        image: text_at(r, 6),
+        snapshot_id: text_at(r, 7),
+        platform: text_at(r, 8),
+        arch: text_at(r, 9),
+        work_dir: text_at(r, 10),
+        desktop_url: text_at(r, 11),
+        http_url: text_at(r, 12),
+        ws_url: text_at(r, 13),
+        labels: json_at<Map<str, str>>(r, 14) ?? Map.new(),
+        provider_meta: json_at<Map<str, str>>(r, 15) ?? Map.new(),
+        last_error: text_at(r, 16),
+        created_at: time_at(r, 17),
+        updated_at: time_at(r, 18),
+    }
+}

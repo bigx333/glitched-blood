@@ -1,0 +1,321 @@
+/// Drive: local volumes of files, each change kept as a version with all its contents.
+namespace nova.store
+
+/// An entry in `drive_versions.snapshot_json`.
+@derive(nova.protocol.Wire)
+priv struct DriveSnapshotEntry {
+    path: str = "",
+    is_dir: bool = false,
+    size: i64 = 0,
+    @nova.protocol.Wire(omitempty: true) sha256: str = "",
+    @nova.protocol.Wire(omitempty: true) mime_type: str = "",
+    @nova.protocol.Wire(omitempty: true) content64: str = "",
+}
+
+/// A file or directory to write with [[put_drive_entry]].
+pub struct DrivePut {
+    pub volume_id: str,
+    pub path: str,
+    pub content: Vec<u8> = [],
+    pub mime_type: str = "",
+    /// What the new version says about the change.
+    pub message: str = "",
+    pub is_dir: bool = false,
+    /// What must be true of the entry before; anything when none.
+    pub condition: Option<DriveCondition> = .None,
+}
+
+/// What [[read_drive_content]] found.
+@derive(Eq, Show)
+pub struct DriveContent {
+    pub entry: nova.protocol.DriveEntry,
+    pub data: Vec<u8>,
+}
+
+priv const DRIVE_VOLUME_COLUMNS: str = "id, scope, scope_id, name, current_version, file_count, total_bytes, created_at, updated_at"
+
+// --- Volumes ---
+
+/// The volumes of a scope and scope id, each any when empty; the last updated first.
+pub fn list_drive_volumes(p: nova.protocol.DriveVolumeListParams) -> Vec<nova.protocol.DriveVolume> needs { Db } fails { Error } {
+    let conds: Vec<sql.Query> = []
+    let scope = p.scope.text()
+    if !scope.is_empty() { conds.push(sql"scope = $scope") }
+    if !p.scope_id.is_empty() { conds.push(sql"scope_id = ${p.scope_id}") }
+    let filter = where_sql(conds)
+    let rows = read(sql"SELECT ${sql.unsafe_raw(DRIVE_VOLUME_COLUMNS)} FROM drive_volumes$filter ORDER BY updated_at DESC, name ASC")?
+    [drive_volume_from_row(r) for r in rows]
+}
+
+/// ` WHERE a AND b`, or nothing for no conditions. The conditions aren't put in parentheses.
+priv fn where_sql(conds: [sql.Query]) -> sql.Query {
+    if conds.len == 0 { return sql.unsafe_raw("") }
+    sql" WHERE ${sql.join_queries(conds, " AND ")}"
+}
+
+pub fn get_drive_volume(id: str) -> nova.protocol.DriveVolume needs { Db } fails { Error } {
+    let row = read_first(sql"SELECT ${sql.unsafe_raw(DRIVE_VOLUME_COLUMNS)}
+		FROM drive_volumes WHERE id = $id")?
+    let .Some(r) = row else { fail .NotFound("") }
+    drive_volume_from_row(r)
+}
+
+pub fn create_drive_volume(p: nova.protocol.DriveVolumeCreateParams) -> nova.protocol.DriveVolume needs { Db } fails { Error } {
+    let name: str = nova.protocol.trim_space(p.name).to_owned()
+    if p.scope.text().is_empty() || name.is_empty() { fail .InvalidInput("drive volume scope and name are required") }
+    let stamp = now()
+    let vol = nova.protocol.DriveVolume {
+        id: new_id("vol_")?,
+        scope: p.scope.clone(),
+        scope_id: p.scope_id.clone(),
+        name,
+        created_at: stamp,
+        updated_at: stamp,
+    }
+    let ns = time_ns(stamp)
+    let _ = write(sql"INSERT INTO drive_volumes (id, scope, scope_id, name, current_version, file_count, total_bytes, created_at, updated_at)
+			      VALUES (${vol.id}, ${vol.scope.text()}, ${vol.scope_id}, ${vol.name}, 0, 0, 0, $ns, $ns)")?
+    vol
+}
+
+/// Deletes a volume with its entries and versions.
+pub fn delete_drive_volume(id: str) needs { Db } fails { Error } {
+    if write(sql"DELETE FROM drive_volumes WHERE id = $id")?.rows == 0 { fail .NotFound("") }
+}
+
+// --- Entries and versions ---
+
+/// `raw` as the path of an entry: cleaned, without a leading slash, and never above the volume.
+priv fn drive_path(raw: str) -> str fails { Error } {
+    let trimmed: str = nova.protocol.trim_space(raw).to_owned()
+    if trimmed.starts_with("/") { trimmed = trimmed[1..].clone() }
+    let bad = trimmed.contains("\0") || "/$trimmed/".contains("/../")
+    let cleaned = std.path.normalize(trimmed)
+    if bad || cleaned == "." || cleaned.is_empty() || cleaned.starts_with("..") {
+        fail .InvalidInput("invalid drive path ${nova.protocol.go_quoted(raw)}")
+    }
+    cleaned
+}
+
+/// A volume's entries whose path starts with `prefix`, by path.
+pub fn list_drive_entries(p: nova.protocol.DriveTreeParams) -> Vec<nova.protocol.DriveEntry> needs { Db } fails { Error } {
+    if p.volume_id.is_empty() { fail .InvalidInput("volumeId is required") }
+    let prefix: str = nova.protocol.trim_space(p.prefix).to_owned()
+    if prefix.starts_with("/") { prefix = prefix[1..].clone() }
+    let rows = if prefix.is_empty() {
+        read(sql"SELECT volume_id, path, is_dir, size, sha256, mime_type, updated_at
+			FROM drive_entries WHERE volume_id = ${p.volume_id} ORDER BY path ASC")?
+    } else {
+        let like: str = escape_like(prefix)[1..].clone()
+        read(sql"SELECT volume_id, path, is_dir, size, sha256, mime_type, updated_at
+			FROM drive_entries WHERE volume_id = ${p.volume_id} AND path LIKE $like ESCAPE '\\' ORDER BY path ASC")?
+    }
+    [drive_entry_from_row(r, 6) for r in rows]
+}
+
+/// The entry in `r`, with its time in column `time_col`.
+priv fn drive_entry_from_row(r: sql.Record, time_col: u64) -> nova.protocol.DriveEntry {
+    nova.protocol.DriveEntry {
+        volume_id: text_at(r, 0),
+        path: text_at(r, 1),
+        is_dir: bool_at(r, 2),
+        size: int_at(r, 3),
+        sha256: text_at(r, 4),
+        mime_type: text_at(r, 5),
+        updated_at: time_at(r, time_col),
+    }
+}
+
+/// The version after the volume's current one.
+priv fn next_drive_version(w: Writer, volume_id: str) -> i64 needs { Db } fails { Error } {
+    let row = w.read_first(sql"SELECT current_version FROM drive_volumes WHERE id = $volume_id")?
+    let .Some(r) = row else { fail .NotFound("") }
+    int_at(r, 0) + 1
+}
+
+priv fn drive_snapshot(w: Writer, volume_id: str) -> Vec<DriveSnapshotEntry> needs { Db } fails { Error } {
+    let rows = w.read(sql"SELECT path, is_dir, size, sha256, mime_type, content
+		FROM drive_entries WHERE volume_id = $volume_id ORDER BY path ASC")?
+    [DriveSnapshotEntry {
+        path: text_at(r, 0),
+        is_dir: bool_at(r, 1),
+        size: int_at(r, 2),
+        sha256: text_at(r, 3),
+        mime_type: text_at(r, 4),
+        content64: std.enc.base64_str(bytes_at(r, 5), .Standard),
+    } for r in rows]
+}
+
+/// The number of files and their size, without directories.
+priv fn count_drive_snapshot(entries: [DriveSnapshotEntry]) -> (i64, i64) {
+    let count: i64 = 0
+    let total: i64 = 0
+    for e in entries { if !e.is_dir { count += 1; total += e.size } }
+    (count, total)
+}
+
+priv fn drive_volume_update(volume_id: str, version: i64, count: i64, total: i64, ns: i64) -> sql.Query {
+    sql"UPDATE drive_volumes SET current_version = $version, file_count = $count, total_bytes = $total, updated_at = $ns WHERE id = $volume_id"
+}
+
+/// Writes a file or directory and commits a version with everything in the volume.
+pub fn put_drive_entry(p: DrivePut) -> nova.protocol.DriveVersion needs { Db } fails { Error } {
+    let path = drive_path(p.path)?
+    let digest: str = if p.is_dir { "" } else { std.enc.hex_32(std.crypto.sha256(p.content)) }
+    let size: i64 = if p.is_dir { 0 } else { p.content.len().to_i64() }
+    let stamp = now()
+    let ns = time_ns(stamp)
+    let id = new_id("dver_")?
+    let vol: str = p.volume_id.clone()
+    with_write(|w: Writer| -> nova.protocol.DriveVersion {
+        let version = next_drive_version(w, vol)?
+        if p.condition is .Some(c) { c.check_entry(w, vol, path, size)? }
+        let entries = drive_snapshot(w, vol)?
+        let entry = DriveSnapshotEntry {
+            path: path.clone(),
+            is_dir: p.is_dir,
+            size,
+            sha256: digest.clone(),
+            mime_type: p.mime_type.clone(),
+            content64: std.enc.base64_str(p.content, .Standard),
+        }
+        let at: u64 = 0
+        while at < entries.len() && entries[at].path != path { at += 1 }
+        if at < entries.len() { entries[at] = entry } else { entries.push(entry) }
+        let (count, total) = count_drive_snapshot(entries)
+        let snapshot = nova.protocol.encode(entries)
+        let _ = w.write(sql"INSERT INTO drive_entries (volume_id, path, is_dir, size, sha256, mime_type, content, updated_at)
+				      VALUES ($vol, $path, ${p.is_dir}, $size, $digest, ${p.mime_type}, ${p.content}, $ns)
+				      ON CONFLICT(volume_id, path) DO UPDATE SET
+				        is_dir = excluded.is_dir,
+				        size = excluded.size,
+				        sha256 = excluded.sha256,
+				        mime_type = excluded.mime_type,
+				        content = excluded.content,
+				        updated_at = excluded.updated_at")?
+        let _ = w.write(sql"INSERT INTO drive_versions (id, volume_id, version, message, file_count, snapshot_json, created_at)
+				      VALUES ($id, $vol, $version, ${p.message}, $count, $snapshot, $ns)")?
+        let _ = w.write(drive_volume_update(vol, version, count, total, ns))?
+        nova.protocol.DriveVersion { id: id.clone(), volume_id: vol.clone(), version, message: p.message.clone(), file_count: count, created_at: stamp }
+    })?
+}
+
+priv fn read_drive_version(volume_id: str, path: str, version: i64) -> DriveContent needs { Db } fails { Error } {
+    let row = read_first(sql"SELECT snapshot_json, created_at FROM drive_versions WHERE volume_id = $volume_id AND version = $version")?
+    let .Some(r) = row else { fail .NotFound("") }
+    for e in parse_drive_snapshot(text_at(r, 0))? {
+        if e.path == path {
+            return DriveContent {
+                data: drive_snapshot_bytes(e)?,
+                entry: nova.protocol.DriveEntry {
+                    volume_id: volume_id.clone(),
+                    path: e.path.clone(),
+                    is_dir: e.is_dir,
+                    size: e.size,
+                    sha256: e.sha256.clone(),
+                    mime_type: e.mime_type.clone(),
+                    updated_at: time_at(r, 1),
+                },
+            }
+        }
+    }
+    fail .NotFound("")
+}
+
+priv fn parse_drive_snapshot(text: str) -> Vec<DriveSnapshotEntry> fails { Error } {
+    try { nova.protocol.decode<Vec<DriveSnapshotEntry>>(text)? } catch { e => fail .Other("store: decode drive snapshot: $e") }
+}
+
+priv fn drive_snapshot_bytes(e: DriveSnapshotEntry) -> Vec<u8> fails { Error } {
+    try { std.enc.base64_decode_vec(e.content64, .Standard)? } catch { std.Malformed { .. } => fail Error.Other("store: decode drive snapshot: invalid content64") }
+}
+
+/// An entry and its contents as of `version`, or now for 0.
+pub fn read_drive_content(volume_id: str, path: str, version: i64) -> DriveContent needs { Db } fails { Error } {
+    let clean = drive_path(path)?
+    if version > 0 { return read_drive_version(volume_id, clean, version)? }
+    let row = read_first(sql"SELECT volume_id, path, is_dir, size, sha256, mime_type, content, updated_at
+			FROM drive_entries WHERE volume_id = $volume_id AND path = $clean")?
+    let .Some(r) = row else { fail .NotFound("") }
+    DriveContent { data: bytes_at(r, 6), entry: drive_entry_from_row(r, 7) }
+}
+
+/// Deletes an entry, if `condition` holds, and commits a version without it.
+pub fn delete_drive_entry(volume_id: str, path: str, message: str, condition: Option<DriveCondition>) -> nova.protocol.DriveVersion needs { Db } fails { Error } {
+    let clean = drive_path(path)?
+    let stamp = now()
+    let ns = time_ns(stamp)
+    let id = new_id("dver_")?
+    with_write(|w: Writer| -> nova.protocol.DriveVersion {
+        let version = next_drive_version(w, volume_id)?
+        let entries = drive_snapshot(w, volume_id)?
+        let before = entries.len()
+        entries.retain(|e| e.path != clean)
+        if entries.len() == before { fail Error.NotFound("") }
+        if condition is .Some(c) { c.check_entry(w, volume_id, clean, 0)? }
+        let (count, total) = count_drive_snapshot(entries)
+        let snapshot = nova.protocol.encode(entries)
+        let _ = w.write(sql"DELETE FROM drive_entries WHERE volume_id = $volume_id AND path = $clean")?
+        let _ = w.write(drive_version_insert(id, volume_id, version, message, count, snapshot, ns))?
+        let _ = w.write(drive_volume_update(volume_id, version, count, total, ns))?
+        nova.protocol.DriveVersion { id: id.clone(), volume_id: volume_id.clone(), version, message: message.clone(), file_count: count, created_at: stamp }
+    })?
+}
+
+priv fn drive_version_insert(id: str, volume_id: str, version: i64, message: str, count: i64, snapshot: str, ns: i64) -> sql.Query {
+    sql"INSERT INTO drive_versions (id, volume_id, version, message, file_count, snapshot_json, created_at) VALUES ($id, $volume_id, $version, $message, $count, $snapshot, $ns)"
+}
+
+/// A volume's versions, the newest first.
+pub fn list_drive_versions(volume_id: str) -> Vec<nova.protocol.DriveVersion> needs { Db } fails { Error } {
+    let rows = read(sql"SELECT id, volume_id, version, message, file_count, created_at
+		FROM drive_versions WHERE volume_id = $volume_id ORDER BY version DESC")?
+    [nova.protocol.DriveVersion {
+        id: text_at(r, 0),
+        volume_id: text_at(r, 1),
+        version: int_at(r, 2),
+        message: text_at(r, 3),
+        file_count: int_at(r, 4),
+        created_at: time_at(r, 5),
+    } for r in rows]
+}
+
+/// Puts a volume's entries back as they were in `version`, as a new version. Version 0 is the empty
+/// volume.
+pub fn restore_drive_version(volume_id: str, version: i64) -> nova.protocol.DriveVolume needs { Db } fails { Error } {
+    let ns = now_ns()
+    let id = new_id("dver_")?
+    with_write(|w: Writer| -> () {
+        let next = next_drive_version(w, volume_id)?
+        let snapshot: str = "[]"
+        if version != 0 {
+            let row = w.read_first(sql"SELECT snapshot_json FROM drive_versions WHERE volume_id = $volume_id AND version = $version")?
+            let .Some(r) = row else { fail Error.NotFound("") }
+            snapshot = text_at(r, 0)
+        }
+        let entries = parse_drive_snapshot(snapshot)?
+        let (count, total) = count_drive_snapshot(entries)
+        let _ = w.write(sql"DELETE FROM drive_entries WHERE volume_id = $volume_id")?
+        for e in entries {
+            let _ = w.write(sql"INSERT INTO drive_entries (volume_id, path, is_dir, size, sha256, mime_type, content, updated_at)
+				      VALUES ($volume_id, ${e.path}, ${e.is_dir}, ${e.size}, ${e.sha256}, ${e.mime_type}, ${drive_snapshot_bytes(e)?}, $ns)")?
+        }
+        let _ = w.write(drive_version_insert(id, volume_id, next, "Restored version $version", count, snapshot, ns))?
+        let _ = w.write(drive_volume_update(volume_id, next, count, total, ns))?
+    })?
+    get_drive_volume(volume_id)?
+}
+
+priv fn drive_volume_from_row(r: sql.Record) -> nova.protocol.DriveVolume {
+    nova.protocol.DriveVolume {
+        id: text_at(r, 0),
+        scope: nova.protocol.DriveVolumeScope.from_text(text_at(r, 1)),
+        scope_id: text_at(r, 2),
+        name: text_at(r, 3),
+        current_version: int_at(r, 4),
+        file_count: int_at(r, 5),
+        total_bytes: int_at(r, 6),
+        created_at: time_at(r, 7),
+        updated_at: time_at(r, 8),
+    }
+}

@@ -1,0 +1,95 @@
+namespace nova.store
+
+priv fn full_autopilot(mut a: nova.protocol.PRAutopilot) {
+    a.enabled = true
+    a.auto_review_enabled = true
+    a.repo_full_name = "org/repo"
+    a.pr_number = 3
+    a.head_sha = "abc"
+    a.head_branch = "feature"
+    a.pr_url = "url"
+    a.project_id = "project"
+    a.needs_user = true
+    a.pending_wake = true
+    a.wake_generation = 7
+    a.feedback_cursor = "cursor"
+    a.stopped_run_id = "stopped"
+    a.automatic_run_id = "run"
+    a.automatic_turns = 4
+    a.turns_on_head = 2
+    a.turns_head_sha = "abc"
+    a.readiness_status = .NeedsFix
+    a.readiness_reason = .Review
+    a.last_error = "test"
+    a.mergeability_rechecks = 1
+    a.review_findings = nova.protocol.List.made([nova.protocol.PRFinding { path: "x", line: 4, body: "sample" }])
+    a.handled_wake_keys = nova.protocol.List.made(["$i" for i in 0..30])
+}
+
+priv fn thread_attention(id: str) -> i64 needs { Db } fails { Error } { read_int(sql"SELECT needs_attention FROM threads WHERE id = $id")? }
+
+/// 1 when this task got the review.
+priv fn try_claim(a: nova.protocol.PRAutopilot, at: nova.protocol.Time) -> i64 needs { Db } fails { Error } {
+    match (try claim_pr_review(a, at)) {
+        .Ok(_) => 1,
+        .Err(.Conflict(_)) => 0,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+test "autopilot: state survives, claims are exclusive and late observations are dropped" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let at = nova.protocol.Time.from_unix(100)
+        let a = nova.protocol.PRAutopilot {}
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), Store.Live(tmp.path()) } {
+            let _ = write(sql"INSERT INTO threads(id, title, created_at, updated_at) VALUES('t', 'T', 1, 1)")?
+            a = update_pr_autopilot("t", at, |mut v: nova.protocol.PRAutopilot| -> () { full_autopilot(mut v) })?
+            assert a.updated_at == at && thread_attention("t")? == 1
+        }
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), Store.Live(tmp.path()) } {
+            let got = get_pr_autopilot("t")?
+            assert got == a && got.handled_wake_keys.len() == 20 && got.handled_wake_keys.items[0] == "10"
+            assert list_pr_autopilots(nova.protocol.PRAutopilotListParams { project_id: "project", enabled_only: true })? == [a.clone()]
+            assert list_pr_autopilots(nova.protocol.PRAutopilotListParams {})?.len() == 1 && list_pr_autopilots(nova.protocol.PRAutopilotListParams { project_id: "other" })?.is_empty()
+
+            let (n1, n2, n3, n4) = all { try_claim(a, at)?, try_claim(a, at)?, try_claim(a, at)?, try_claim(a, at)? }
+            assert n1 + n2 + n3 + n4 == 1
+            assert (try observe_pr_autopilot(a, at, |mut v: nova.protocol.PRAutopilot| -> () { v.last_error = "stale" })).err() == .Some(.Conflict(""))
+            let claim = get_pr_autopilot("t")?
+            assert claim.review_status is .Running && claim.review_attempts == 1 && claim.review_head_sha == "abc" && claim.last_error == "test"
+            // The clock stood still, so the version moved by the smallest step.
+            assert claim.updated_at == at.add_nanos(1)
+
+            let seen = observe_pr_autopilot(claim, at, |mut v: nova.protocol.PRAutopilot| -> () { v.needs_user = false })?
+            assert !seen.needs_user && thread_attention("t")? == 0
+            let _ = write(sql"DELETE FROM threads WHERE id = 't'")?
+            assert (try get_pr_autopilot("t")).err() == .Some(.NotFound(""))
+            // Without a pull request there's nothing to look after.
+            assert (try update_pr_autopilot("t", at, |mut v: nova.protocol.PRAutopilot| -> () { v.enabled = true })).err() == .Some(.InvalidInput(""))
+        }
+    }
+}
+
+test "autopilot: stopping and waking are written with the engine's own statements" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let at = nova.protocol.Time.from_unix(100)
+        let _ = write(sql"INSERT INTO threads(id, title, status, active_run_id, created_at, updated_at) VALUES('t', 'T', 'running', 'r', 1, 1)")?
+        let a = update_pr_autopilot("t", at, |mut v: nova.protocol.PRAutopilot| -> () { full_autopilot(mut v) })?
+        let _ = write(pr_wake_projection(a, "run-2", ["k1", "k2"], "next", nova.protocol.Time.from_unix(50)))?
+        let woke = get_pr_autopilot("t")?
+        assert woke.automatic_run_id == "run-2" && !woke.pending_wake && woke.wake_generation == 8 && woke.feedback_cursor == "next"
+        assert woke.turns_on_head == 3 && woke.automatic_turns == 5 && woke.updated_at == at.add_nanos(1)
+        assert woke.handled_wake_keys.len() == 20 && woke.handled_wake_keys.items[0] == "12" && woke.handled_wake_keys.items[19] == "k2"
+        let _ = claim_pr_review(woke, at)?
+        let _ = write(stop_pr_autopilot("t", "prep", nova.protocol.Time.from_unix(200)))?
+        let off = get_pr_autopilot("t")?
+        assert !off.enabled && off.stopped_run_id == "run-2" && off.review_status.text() == "" && off.updated_at == nova.protocol.Time.from_unix(200)
+        // A thread with a run keeps its attention.
+        let calm = update_pr_autopilot("t", at, |mut v: nova.protocol.PRAutopilot| -> () { v.needs_user = false; v.automatic_run_id = "" })?
+        assert thread_attention("t")? == 1
+        assert write(stop_pr_autopilot("t", "", at))?.rows == 0 && write(stop_pr_autopilot("t", "prep", at))?.rows == 1
+        assert get_pr_autopilot("t")?.stopped_run_id == "prep" && calm.updated_at > off.updated_at
+    }
+}

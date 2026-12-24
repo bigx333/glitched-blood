@@ -1,0 +1,87 @@
+namespace nova.store
+
+priv fn drive_put(vol: str, path: str, text: str) -> nova.protocol.DriveVersion needs { Db } fails { Error } {
+    put_drive_entry(volume_id: vol.clone(), path: path.clone(), content: std.bytes.of_str(text), mime_type: "text/markdown", message: "put")?
+}
+
+test "drive: each change is a version that can be read and restored" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let vol = create_drive_volume(nova.protocol.DriveVolumeCreateParams { scope: .Project, scope_id: "p", name: " Specs " })?
+        assert vol.name == "Specs" && vol == get_drive_volume(vol.id)?
+        assert drive_put(vol.id, "/docs/design.md", "v1 spec")?.version == 1
+        let v2 = drive_put(vol.id, "docs/./design.md", "v2 updated spec")?
+        assert v2.version == 2 && v2.file_count == 1
+        let old = read_drive_content(vol.id, "docs/design.md", 1)?
+        assert old.data.view_of().eq("v1 spec") && old.entry.size == 7 && old.entry.mime_type == "text/markdown"
+        assert old.entry.sha256 == std.enc.hex_32(std.crypto.sha256("v1 spec"))
+        assert read_drive_content(vol.id, "docs/design.md", 0)?.data.view_of().eq("v2 updated spec")
+        assert get_drive_volume(vol.id)?.total_bytes == 15
+
+        assert delete_drive_entry(vol.id, "docs/design.md", "remove", .None)?.file_count == 0
+        assert (try read_drive_content(vol.id, "docs/design.md", 0)).err() == .Some(.NotFound(""))
+        assert (try delete_drive_entry(vol.id, "docs/design.md", "", .None)).err() == .Some(.NotFound(""))
+        let back = restore_drive_version(vol.id, 1)?
+        assert back.current_version == 4 && back.file_count == 1 && back.total_bytes == 7
+        assert read_drive_content(vol.id, "docs/design.md", 0)?.data.view_of().eq("v1 spec")
+        let log = list_drive_versions(vol.id)?
+        assert [v.version for v in log] == [4, 3, 2, 1] && log[0].message == "Restored version 1" && log[1].message == "remove"
+        assert restore_drive_version(vol.id, 0)?.file_count == 0
+        assert (try restore_drive_version(vol.id, 99)).err() == .Some(.NotFound(""))
+        assert (try drive_put("nope", "a", "")).err() == .Some(.NotFound(""))
+        delete_drive_volume(vol.id)?
+        assert (try get_drive_volume(vol.id)).err() == .Some(.NotFound("")) && list_drive_versions(vol.id)?.is_empty()
+    }
+}
+
+test "drive: paths stay in the volume and prefixes are literal" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let vol = create_drive_volume(nova.protocol.DriveVolumeCreateParams { scope: .User, name: "docs" })?
+        for bad in ["", "/", ".", "..", "x/../y", "../y", "..y", "nul\0byte"] {
+            assert (try drive_put(vol.id, bad, "")).err() == .Some(.InvalidInput("invalid drive path ${nova.protocol.go_quoted(bad)}"))
+        }
+        let _ = put_drive_entry(volume_id: vol.id.clone(), path: "a_b", is_dir: true)?
+        for p in ["a_b/one", "acb/two", "50%/x"] { let _ = drive_put(vol.id, p, "1")? }
+        assert drive_paths(vol.id, "")? == ["50%/x", "a_b", "a_b/one", "acb/two"]
+        assert drive_paths(vol.id, " /a_b")? == ["a_b", "a_b/one"] && drive_paths(vol.id, "50%")? == ["50%/x"] && drive_paths(vol.id, "%")?.is_empty()
+        let dir = read_drive_content(vol.id, "a_b", 0)?
+        assert dir.entry.is_dir && dir.entry.sha256 == "" && dir.data.is_empty()
+        assert get_drive_volume(vol.id)?.file_count == 3
+        assert (try list_drive_entries(nova.protocol.DriveTreeParams {})).err() == .Some(.InvalidInput("volumeId is required"))
+
+        let _ = create_drive_volume(nova.protocol.DriveVolumeCreateParams { scope: .Project, scope_id: "p", name: "other" })?
+        assert list_drive_volumes(nova.protocol.DriveVolumeListParams {})?.len() == 2
+        assert [v.name.clone() for v in list_drive_volumes(nova.protocol.DriveVolumeListParams { scope: .Project, scope_id: "p" })?] == ["other"]
+        assert list_drive_volumes(nova.protocol.DriveVolumeListParams { scope: .User, scope_id: "p" })?.is_empty()
+        assert (try create_drive_volume(nova.protocol.DriveVolumeCreateParams { scope: .User, name: " " })).is_err()
+    }
+}
+
+priv fn drive_paths(vol: str, prefix: str) -> Vec<str> needs { Db } fails { Error } {
+    [e.path.clone() for e in list_drive_entries(nova.protocol.DriveTreeParams { volume_id: vol.clone(), prefix: prefix.clone() })?]
+}
+
+test "drive: a condition stops stale and oversized writes" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let vol = create_drive_volume(nova.protocol.DriveVolumeCreateParams { scope: .User, name: "docs" })?
+        let guard = DriveCondition { max_bytes: 1 << 20 }
+        let mib: Vec<u8> = Vec.filled(1 << 20, 0)
+        let _ = put_drive_entry(volume_id: vol.id.clone(), path: "one", content: mib, condition: .Some(guard.clone()))?
+        assert (try put_drive_entry(volume_id: vol.id.clone(), path: "one", condition: .Some(guard.clone()))).err() is .Some(.Conflict(_))
+        let over = (try put_drive_entry(volume_id: vol.id.clone(), path: "two", content: std.bytes.of_str("x"), condition: .Some(guard.clone()))).err()
+        assert over == .Some(.Other("Drive volume exceeds 1 MiB quota"))
+        assert (try delete_drive_entry(vol.id, "one", "", .Some(DriveCondition { base_sha256: "stale" }))).err() is .Some(.Conflict(_))
+        guard.base_sha256 = read_drive_content(vol.id, "one", 0)?.entry.sha256
+        assert put_drive_entry(volume_id: vol.id.clone(), path: "one", content: std.bytes.of_str("smaller"), condition: .Some(guard.clone()))?.version == 2
+        assert list_drive_versions(vol.id)?.len() == 2
+    }
+}
+
+test "attachments: metadata is stored, listed by thread and deleted" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let att = create_attachment(nova.protocol.Attachment { thread_id: "thr_att", filename: "screen.png", mime_type: "image/png", size: 1024, sha256: "abc123", width: 3, height: 4 })?
+        assert att.id.starts_with("att_") && list_attachments("thr_att")? == [att.clone()] && get_attachment(att.id)? == att
+        assert (try create_attachment(nova.protocol.Attachment { filename: " " })).err() == .Some(.InvalidInput("attachment filename is required"))
+        delete_attachment(att.id)?
+        assert (try delete_attachment(att.id)).err() == .Some(.NotFound("")) && (try get_attachment(att.id)).err() == .Some(.NotFound(""))
+    }
+}

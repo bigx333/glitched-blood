@@ -1,0 +1,186 @@
+/// Autopilot: the state of the pull request a thread looks after.
+namespace nova.store
+
+/// How often one head commit is reviewed automatically.
+pub const MAX_REVIEW_ATTEMPTS: i64 = 2
+
+/// How many handled wake keys are kept.
+priv const MAX_WAKE_KEYS: u64 = 20
+
+priv const AUTOPILOT_COLUMNS: str = """
+    thread_id, project_id, enabled, repo_full_name, pr_number, pr_url, head_sha, head_branch,
+    	readiness_status, readiness_reason, needs_user, pending_wake, wake_generation, handled_wake_keys_json,
+    	feedback_cursor, turns_on_head, turns_head_sha, automatic_turns, automatic_run_id, stopped_run_id,
+    	review_head_sha, review_status, review_attempts, review_findings_json, review_updated_at, auto_review_enabled,
+    	mergeability_rechecks, last_error, updated_at
+    """
+
+priv fn autopilot_list<T: nova.protocol.Wire>(r: sql.Record, i: u64) -> nova.protocol.List<T> fails { Error } {
+    try { nova.protocol.decode<nova.protocol.List<T>>(text_at(r, i))? } catch { e => fail Error.Other("store: decode pr autopilot: $e") }
+}
+
+priv fn autopilot_from_row(r: sql.Record) -> nova.protocol.PRAutopilot fails { Error } {
+    nova.protocol.PRAutopilot {
+        thread_id: text_at(r, 0),
+        project_id: text_at(r, 1),
+        enabled: bool_at(r, 2),
+        repo_full_name: text_at(r, 3),
+        pr_number: int_at(r, 4),
+        pr_url: text_at(r, 5),
+        head_sha: text_at(r, 6),
+        head_branch: text_at(r, 7),
+        readiness_status: nova.protocol.PRReadiness.from_text(text_at(r, 8)),
+        readiness_reason: nova.protocol.PRReadinessReason.from_text(text_at(r, 9)),
+        needs_user: bool_at(r, 10),
+        pending_wake: bool_at(r, 11),
+        wake_generation: int_at(r, 12),
+        handled_wake_keys: autopilot_list(r, 13)?,
+        feedback_cursor: text_at(r, 14),
+        turns_on_head: int_at(r, 15),
+        turns_head_sha: text_at(r, 16),
+        automatic_turns: int_at(r, 17),
+        automatic_run_id: text_at(r, 18),
+        stopped_run_id: text_at(r, 19),
+        review_head_sha: text_at(r, 20),
+        review_status: nova.protocol.PRReviewStatus.from_text(text_at(r, 21)),
+        review_attempts: int_at(r, 22),
+        review_findings: autopilot_list(r, 23)?,
+        review_updated_at: time_at(r, 24),
+        auto_review_enabled: bool_at(r, 25),
+        mergeability_rechecks: int_at(r, 26),
+        last_error: text_at(r, 27),
+        updated_at: time_at(r, 28),
+    }
+}
+
+pub fn get_pr_autopilot(thread_id: str) -> nova.protocol.PRAutopilot needs { Db } fails { Error } {
+    let row = read_first(sql"SELECT ${sql.unsafe_raw(AUTOPILOT_COLUMNS)} FROM pr_autopilot WHERE thread_id=$thread_id")?
+    let .Some(r) = row else { fail .NotFound("") }
+    autopilot_from_row(r)?
+}
+
+/// The autopilots of a project, or of all for no project id.
+pub fn list_pr_autopilots(p: nova.protocol.PRAutopilotListParams) -> Vec<nova.protocol.PRAutopilot> needs { Db } fails { Error } {
+    let only = sql.unsafe_raw(if p.enabled_only { " AND enabled=1" } else { "" })
+    let rows = read(sql"SELECT ${sql.unsafe_raw(AUTOPILOT_COLUMNS)} FROM pr_autopilot WHERE (${p.project_id}='' OR project_id=${p.project_id})$only ORDER BY thread_id")?
+    [autopilot_from_row(r)? for r in rows]
+}
+
+/// Loads a thread's autopilot, or a new one, lets `edit` change it and stores it, all in one
+/// transaction: observations and claims never overwrite each other. `edit` must only change the
+/// value; when it fails, nothing is stored.
+@inline
+pub fn update_pr_autopilot(thread_id: str, at: nova.protocol.Time, edit: |mut nova.protocol.PRAutopilot| -> () from { edit } fails E) -> nova.protocol.PRAutopilot needs { Db } fails { Error, E } {
+    // `with_write` spelled out: it can't pass `edit` on from inside its own block.
+    let id: u64 = begin()?
+    let committed: bool = false
+    defer { if !committed { undo(id) } }
+    let before = load_autopilot(Writer { id }, thread_id)?
+    let a = before.clone()
+    edit(mut a)?
+    let out = store_autopilot(Writer { id }, thread_id, at, before, a)?
+    commit(id)?
+    committed = true
+    out
+}
+
+priv fn load_autopilot(w: Writer, thread_id: str) -> nova.protocol.PRAutopilot needs { Db } fails { Error } {
+    let row = w.read_first(sql"SELECT ${sql.unsafe_raw(AUTOPILOT_COLUMNS)} FROM pr_autopilot WHERE thread_id=$thread_id")?
+    if row is .Some(r) { autopilot_from_row(r)? } else { nova.protocol.PRAutopilot { thread_id: thread_id.clone() } }
+}
+
+priv fn store_autopilot(w: Writer, thread_id: str, at: nova.protocol.Time, before: nova.protocol.PRAutopilot, edited: nova.protocol.PRAutopilot) -> nova.protocol.PRAutopilot needs { Db } fails { Error } {
+    let a = edited.clone()
+    if thread_id.is_empty() || a.thread_id != thread_id || a.pr_number <= 0 || a.repo_full_name.is_empty() { fail .InvalidInput("") }
+    // `updated_at` is the version that late observations are checked against, so it always grows.
+    a.updated_at = at.utc()
+    if !a.updated_at.after(before.updated_at) { a.updated_at = before.updated_at.add_nanos(1) }
+    a.handled_wake_keys = last_wake_keys(a.handled_wake_keys)
+    let keys = nova.protocol.encode(a.handled_wake_keys)
+    let findings = nova.protocol.encode(a.review_findings)
+    let _ = w.write(sql"INSERT OR REPLACE INTO pr_autopilot (${sql.unsafe_raw(AUTOPILOT_COLUMNS)}) VALUES ($thread_id,${a.project_id},${a.enabled},${a.repo_full_name},${a.pr_number},${a.pr_url},${a.head_sha},${a.head_branch},${a.readiness_status.text()},${a.readiness_reason.text()},${a.needs_user},${a.pending_wake},${a.wake_generation},$keys,${a.feedback_cursor},${a.turns_on_head},${a.turns_head_sha},${a.automatic_turns},${a.automatic_run_id},${a.stopped_run_id},${a.review_head_sha},${a.review_status.text()},${a.review_attempts},$findings,${time_ns(a.review_updated_at)},${a.auto_review_enabled},${a.mergeability_rechecks},${a.last_error},${time_ns(a.updated_at)})")?
+    if a.needs_user {
+        let _ = w.write(sql"UPDATE threads SET needs_attention=1 WHERE id=$thread_id")?
+    } else if before.needs_user {
+        // Pending requests and unfinished runs still need attention.
+        let _ = w.write(sql"UPDATE threads SET needs_attention=0
+				WHERE id=$thread_id AND status='idle' AND active_run_id='' AND NOT EXISTS (
+					SELECT 1 FROM runtime_requests WHERE thread_id=$thread_id AND status='pending')")?
+    }
+    a
+}
+
+priv fn last_wake_keys(keys: nova.protocol.List<str>) -> nova.protocol.List<str> {
+    let n = keys.items.len()
+    if n <= MAX_WAKE_KEYS { return keys.clone() }
+    nova.protocol.List { items: keys.items.slice(n - MAX_WAKE_KEYS, n), is_nil: false }
+}
+
+/// Applies `edit` if the autopilot is on and unchanged since `observed` was read, and fails with
+/// `Conflict` if not: the result of a slow call may be out of date.
+@inline
+pub fn observe_pr_autopilot(observed: nova.protocol.PRAutopilot, at: nova.protocol.Time, edit: |mut nova.protocol.PRAutopilot| -> () from { edit }) -> nova.protocol.PRAutopilot needs { Db } fails { Error } {
+    let id: u64 = begin()?
+    let committed: bool = false
+    defer { if !committed { undo(id) } }
+    let before = load_autopilot(Writer { id }, observed.thread_id)?
+    check_unchanged(before, observed)?
+    let a = before.clone()
+    edit(mut a)
+    let out = store_autopilot(Writer { id }, observed.thread_id, at, before, a)?
+    commit(id)?
+    committed = true
+    out
+}
+
+priv fn check_unchanged(a: nova.protocol.PRAutopilot, observed: nova.protocol.PRAutopilot) fails { Error } {
+    if !a.enabled || a.updated_at != observed.updated_at { fail .Conflict("") }
+}
+
+/// Starts a review of the observed head commit. One caller gets it, the others fail with `Conflict`.
+pub fn claim_pr_review(observed: nova.protocol.PRAutopilot, at: nova.protocol.Time) -> nova.protocol.PRAutopilot needs { Db } fails { Error } {
+    with_write(|w: Writer| -> nova.protocol.PRAutopilot {
+        let before = load_autopilot(w, observed.thread_id)?
+        store_autopilot(w, observed.thread_id, at, before, review_claimed(before, observed, at)?)?
+    })?
+}
+
+priv fn review_claimed(before: nova.protocol.PRAutopilot, observed: nova.protocol.PRAutopilot, at: nova.protocol.Time) -> nova.protocol.PRAutopilot fails { Error } {
+    let a = before.clone()
+    check_unchanged(a, observed)?
+    if !a.auto_review_enabled || a.head_sha.is_empty() || a.head_sha != observed.head_sha { fail .Conflict("") }
+    if a.review_head_sha != a.head_sha {
+        a.review_head_sha = a.head_sha.clone()
+        a.review_attempts = 0
+        a.review_status = .Unknown("")
+        a.review_findings = nova.protocol.List {}
+    }
+    if !a.review_status.text().is_empty() || a.review_attempts >= MAX_REVIEW_ATTEMPTS { fail .Conflict("") }
+    a.review_status = .Running
+    a.review_updated_at = at
+    a.review_attempts += 1
+    a
+}
+
+/// Turns the autopilot off and remembers the stopped run: to commit together with the engine's stop
+/// effect, so that nothing that finishes late can publish.
+pub fn stop_pr_autopilot(thread_id: str, prep_run_id: str, at: nova.protocol.Time) -> sql.Query {
+    sql"UPDATE pr_autopilot
+		SET stopped_run_id=CASE WHEN automatic_run_id<>'' THEN automatic_run_id ELSE $prep_run_id END,
+		    pending_wake=0, enabled=0,
+		    review_status=CASE WHEN review_status='running' THEN '' ELSE review_status END,
+		    updated_at=MAX(updated_at+1,${time_ns(at)})
+		WHERE thread_id=$thread_id AND (automatic_run_id<>'' OR $prep_run_id<>'')"
+}
+
+/// Records that `run_id` was started for the wake `keys`: to commit together with the run and its
+/// outbox effect, while holding the thread's lock.
+pub fn pr_wake_projection(a: nova.protocol.PRAutopilot, run_id: str, keys: [str], cursor: str, at: nova.protocol.Time) -> sql.Query {
+    let handled = a.handled_wake_keys.clone()
+    for k in keys { handled.items.push(k.clone()) }
+    let raw = nova.protocol.encode(last_wake_keys(handled))
+    sql"UPDATE pr_autopilot SET automatic_run_id=$run_id, pending_wake=0,
+		wake_generation=wake_generation+1, handled_wake_keys_json=$raw, feedback_cursor=$cursor,
+		turns_on_head=turns_on_head+1,automatic_turns=automatic_turns+1,updated_at=MAX(updated_at+1,${time_ns(at)})
+		WHERE thread_id=${a.thread_id}"
+}
