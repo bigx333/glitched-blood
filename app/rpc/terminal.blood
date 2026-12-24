@@ -1,0 +1,164 @@
+/// A viewer of a daemon's terminal over a [[Client]], a port of `terminal_conn.go`. Closing it
+/// detaches the viewer; the terminal keeps running.
+namespace nova.rpc
+
+/// The daemon takes at most this much input in one write.
+priv const MAX_WRITE_CHUNK: u64 = 65_536
+
+@derive(std.Eq)
+pub struct TerminalOptions {
+    pub terminal_id: str,
+    /// Tells this viewer from others. `""` picks a random one.
+    pub client_id: str = "",
+    /// Replays the daemon's buffer after this sequence number.
+    pub after_seq: i64 = 0,
+    /// The viewer's size, or `0` to leave the terminal's.
+    pub cols: u64 = 0,
+    pub rows: u64 = 0,
+    /// How many chunks are acknowledged at a time.
+    pub ack_batch: u64 = 4,
+    pub write_timeout_ms: u64 = 10_000,
+}
+
+priv struct Reading {
+    unacked: u64 = 0,
+    last_seq: i64,
+    exit_code: Option<i64> = .None,
+    over: bool = false,
+}
+
+/// An attached terminal. One task may read while others write.
+pub linear struct TerminalConn {
+    priv client: Client,
+    priv stream: ClientStream,
+    priv options: TerminalOptions,
+    priv reading: std.sync.Mutex<Reading>,
+    /// The number of the last input chunk.
+    priv written: std.sync.Atomic<u64>,
+    /// Held while writing, so chunks keep their order. Writing waits for the daemon, which a mutex
+    /// shouldn't.
+    priv writing: std.sync.Semaphore,
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, name: str, value: str) {
+    if value.len() == 0 { return }
+    if out.len() > 1 { out.push_byte(',') }
+    std.json.push_str(mut out, name)
+    out.push_byte(':')
+    out.push_str(value)
+}
+
+priv fn json_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    std.text.from_utf8_lossy(out)
+}
+
+/// A JSON object of `fields`, whose values are raw JSON; an empty value leaves its field out.
+priv fn json_object(fields: [(str, str)]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for f in fields { push_field(mut out, f.0, f.1) }
+    out.push_byte('}')
+    std.text.from_utf8_lossy(out)
+}
+
+/// `n`, or nothing for zero, as Go's `omitempty` has it.
+priv fn nonzero(n: u64) -> str { if n == 0 { "" } else { "$n" } }
+
+/// Attaches to a terminal.
+pub fn TerminalConn.open(c: Client, move options: TerminalOptions) -> TerminalConn needs { std.sys.Random } fails { ClientError } {
+    if options.terminal_id.trim().len() == 0 { fail .Rpc(Error.new(CODE_INVALID_REQUEST, "terminalID is required")) }
+    if options.client_id.len() == 0 { options.client_id = std.enc.hex_str(std.sys.Random.bytes(16) ?? []) }
+    if options.ack_batch == 0 { options.ack_batch = 4 }
+    let params = json_object([
+        ("terminalId", json_text(options.terminal_id)),
+        ("afterSeq", if options.after_seq == 0 { "" } else { "${options.after_seq}" }),
+        ("cols", nonzero(options.cols)),
+        ("rows", nonzero(options.rows)),
+    ])
+    let stream = c.subscribe("terminal.attach", params)?
+    let last_seq = options.after_seq
+    TerminalConn { client: c.share(), stream: move stream, options, reading: std.sync.Mutex.new(Reading { last_seq }), written: std.sync.Atomic.new<u64>(0), writing: std.sync.Semaphore.new(1) }
+}
+
+/// The next output, or `None` once the terminal has exited or ended. Fails [[ClientError.Timeout]]
+/// after `timeout_ms`; `0` waits as long as it takes.
+pub fn TerminalConn.read(t: TerminalConn, timeout_ms: u64) -> Option<Vec<u8>> fails { ClientError } {
+    loop {
+        if t.reading.with({ mut r => r.over }) { return .None }
+        let raw = t.stream.next(timeout_ms)? ?? {
+            t.reading.with { mut r => r.over = true }
+            return .None
+        }
+        let c = std.json.Cursor.new(raw)
+        let seq: i64 = c.i64_or("seq", 0) ?? 0
+        let kind: str = c.str_or("kind", "") ?? ""
+        let exit = kind == "exit"
+        let code: i64 = c.i64_or("exitCode", 0) ?? 0
+        let batch = t.options.ack_batch
+        let credits = t.reading.with { mut r =>
+            if seq > r.last_seq { r.last_seq = seq }
+            if exit {
+                r.exit_code = .Some(code)
+                r.over = true
+            }
+            r.unacked += 1
+            if r.unacked >= batch { std.mem.replace<u64>(mut r.unacked, 0) } else { 0u64 }
+        }
+        t.stream.ack(credits)
+        if exit { return .None }
+        let data: str = c.str_or("dataBase64", "") ?? ""
+        if data.len() == 0 { continue }
+        let bytes = std.enc.base64_decode_vec(data, .Standard) ?? fail ClientError.Rpc(Error.new(CODE_INTERNAL, "decode terminal data (seq=$seq)"))
+        if bytes.len() > 0 { return .Some(bytes) }
+    }
+}
+
+/// Sends input in order, in chunks the daemon accepts.
+pub fn TerminalConn.write(t: TerminalConn, bytes: [u8]) fails { ClientError } {
+    let r = t.writing.with_permit(1) { => try write_chunks(t, bytes) }
+    if move r is .Err(e) { fail e }
+}
+
+priv fn write_chunks(t: TerminalConn, bytes: [u8]) fails { ClientError } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min<u64>(at + MAX_WRITE_CHUNK, bytes.len())
+        let seq = t.written.fetch_add(1, .Relaxed) + 1
+        let params = json_object([
+            ("terminalId", json_text(t.options.terminal_id)),
+            ("dataBase64", json_text(std.enc.base64_str(bytes[at..end], .Standard))),
+            ("clientId", json_text(t.options.client_id)),
+            ("inputSeq", "$seq"),
+        ])
+        let _ = t.client.call("terminal.write", params, t.options.write_timeout_ms)?
+        at = end
+    }
+}
+
+/// Tells the daemon the viewer's size.
+pub fn TerminalConn.resize(t: TerminalConn, cols: u64, rows: u64) fails { ClientError } {
+    if cols == 0 || rows == 0 { fail .Rpc(Error.new(CODE_INVALID_REQUEST, "invalid terminal size ${cols}x$rows")) }
+    let params = json_object([
+        ("terminalId", json_text(t.options.terminal_id)),
+        ("cols", "$cols"),
+        ("rows", "$rows"),
+        ("clientId", json_text(t.options.client_id)),
+    ])
+    let _ = t.client.call("terminal.resize", params, t.options.write_timeout_ms)?
+}
+
+/// The highest sequence number seen, for attaching again after a reconnect.
+pub fn TerminalConn.last_seq(t: TerminalConn) -> i64 { t.reading.with { mut r => r.last_seq } }
+
+/// The exit code, once the terminal has exited.
+pub fn TerminalConn.exit_code(t: TerminalConn) -> Option<i64> { t.reading.with { mut r => r.exit_code } }
+
+/// Detaches.
+pub fn TerminalConn.close(move t: TerminalConn) {
+    let TerminalConn { client, stream, options: _, reading, written: _, writing: _ } = move t
+    stream.close()
+    client.release()
+    let _ = std.sync.Mutex.into_inner(move reading)
+}

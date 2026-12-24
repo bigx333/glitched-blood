@@ -61,7 +61,7 @@ priv struct Conn {
     tx_at: u64 = 0,
     blocked: bool = false,
     /// The socket's scope once it's an RPC connection.
-    scope: Scope = .Agent,
+    scope: nova.protocol.Scope = .Agent,
     /// A message whose frames are still arriving.
     partial: std.bytes.Bytes = std.bytes.Bytes.new(),
     in_message: bool = false,
@@ -514,7 +514,7 @@ priv fn parse_body(c: Core, mut r: Reactor, i: u64) -> bool {
     }
     let Incoming { req, route, slow, max_body: _, left: _, chunks: _, x } = move inc
     let serial = c.serials.fetch_add(1, .Relaxed)
-    let s = c.peers[i].with { mut p => peer_track(mut p, i.to_u32(), serial, Call { id: 0, http: x }) }
+    let s = c.peers[i].with { mut p => peer_track(mut p, i.to_u32(), serial, Call { id: 0, http: x, is_http: true }) }
     r.conns[i].phase = .Busy
     r.conns[i].deadline = 0
     enqueue(c, Job { work: .Http { req, route, stream: s }, slow })
@@ -643,12 +643,12 @@ priv fn on_request(c: Core, t: Tables, mut r: Reactor, i: u64, move req: Request
     if req.cancel { cancel_call(c, i, req.id); return }
     if req.ack > 0 && req.method.len() == 0 { ack_stream(c, i, req.id, req.ack.to_u64()); return }
     let gen = r.conns[i].gen
-    let scope = r.conns[i].scope
+    let scope = r.conns[i].scope.clone()
     let method = t.registry.index.lookup(req.method)
     // An unknown method needs full scope, so that an agent can't tell which ones exist.
-    let needed = match method { .Some(m) => t.registry.methods[m].scope, .None => Scope.Full }
-    if !scope.allows(needed) {
-        answer(c, i, Response { id: req.id, err: .Some(Error.new(CODE_FORBIDDEN, "method \"${req.method}\" requires full scope (current scope: ${scope.wire()})")) })
+    let needed: nova.protocol.Scope = match method { .Some(m) => t.registry.methods[m].scope.clone(), .None => .Full }
+    if !scope_allows(scope, needed) {
+        answer(c, i, Response { id: req.id, err: .Some(Error.new(CODE_FORBIDDEN, "method \"${req.method}\" requires full scope (current scope: ${scope.text()})")) })
         return
     }
     let ix = method ?? {
@@ -703,16 +703,18 @@ priv fn mark_cancelled(mut p: Peer, slot: u64, id: u64) -> Option<(Stream, CallP
 }
 
 priv fn ack_stream(c: Core, i: u64, id: u64, credits: u64) {
+    let limit = c.config.queue_limit
     let ready = c.peers[i].with { mut p =>
         let ready: Option<Stream> = .None
         if p.ids.lookup(id) is .Some(serial) {
             let gen = p.gen
+            let queued = p.queued
             if p.calls.index_of_opt(serial) is .Some(at) {
                 p.calls.with_value_mut(at) { mut call =>
                     for _ in 0..std.num.min<u64>(credits, call.unacked.len()) {
                         call.unacked_bytes -= call.unacked.remove(0) ?? 0
                     }
-                    if call.waiting && call.phase is .Live {
+                    if call_resumes(call, queued, limit) {
                         call.waiting = false
                         ready = .Some(Stream { slot: i.to_u32(), gen, serial, id })
                     }
@@ -834,13 +836,12 @@ priv fn settle_output(c: Core, gen: u32, i: u64, wrote: u64) {
     let ready: Vec<(Stream, bool, u64)> = c.peers[i].with { mut p =>
         p.queued = std.u64.saturating_sub(p.queued, wrote)
         let ready: Vec<(Stream, bool, u64)> = []
-        if p.queued <= limit / 2 {
+        let queued = p.queued
+        if queued <= limit / 2 {
             p.calls.for_each_mut { serial, mut call =>
-                // A stream that waits for credits stays waiting until its `ack`.
-                let short = match call.window { .Some(w) => call.unacked.len() >= w.items || call.unacked_bytes >= w.bytes, .None => false }
-                if call.waiting && !short {
-                    call.waiting = call.phase is .Queued
-                    ready.push((Stream { slot: i.to_u32(), gen, serial, id: call.id }, call.phase is .Live, call.worker))
+                if call_resumes(call, queued, limit) || (call.is_http && call.waiting) {
+                    call.waiting = false
+                    ready.push((Stream { slot: i.to_u32(), gen, serial, id: call.id }, !call.is_http, call.worker))
                 }
             }
         }

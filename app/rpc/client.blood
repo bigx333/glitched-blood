@@ -1,0 +1,828 @@
+/// The client of a daemon: calls and streams over one WebSocket that reconnects by itself, a port of
+/// `client.go`. One task runs [[Client.run]] and owns the socket; any thread may call.
+namespace nova.rpc
+
+/// The longest inbound message a client takes: large snapshots and diffs.
+pub const CLIENT_READ_LIMIT: u64 = 67_108_864
+/// A stream with this many unread items stops the connection being read until half are read.
+priv const MAX_UNREAD: u64 = 256
+
+@derive(std.Eq, std.Show, Copy)
+pub struct ClientConfig {
+    /// The first wait after a failed reconnect; it doubles up to `max_backoff_ms`.
+    pub initial_backoff_ms: u64 = 500,
+    pub max_backoff_ms: u64 = 10_000,
+    /// How long [[Client.probe_or_reconnect]] waits for a pong.
+    pub ping_timeout_ms: u64 = 2_000,
+    /// How long connecting may take, TLS and the handshake included.
+    pub dial_timeout_ms: u64 = 10_000,
+    pub read_limit: u64 = CLIENT_READ_LIMIT,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ClientState { Disconnected, Connecting, Connected, Reconnecting }
+
+/// Where a daemon is and how to authenticate, `protocol.BootstrapConfig` without its domain part.
+@derive(std.Eq)
+pub struct Endpoint {
+    pub http_url: str = "",
+    /// `ws://` or `wss://`.
+    pub ws_url: str,
+    pub token: str = "",
+    /// Used when there is no token.
+    pub ticket: str = "",
+    /// The header that carries the token. `""` is `Authorization: Bearer`; any other gets the token
+    /// alone, for proxies that keep `Authorization` to themselves.
+    pub token_header: str = "",
+    pub extra_headers: Vec<(str, str)> = [],
+}
+
+pub enum ClientError {
+    /// The daemon answered with an error.
+    Rpc(Error),
+    /// The client was closed.
+    Closed,
+    /// No connection yet, or none since the last one was lost.
+    NotConnected,
+    /// The connection broke before the answer came.
+    Lost(str),
+    /// Connecting failed.
+    Dial(str),
+    Timeout,
+    /// The calling task was cancelled.
+    Cancelled,
+}
+
+impl std.Show for ClientError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Rpc(e) => s.push("$e"),
+            .Closed => s.push("client closed"),
+            .NotConnected => s.push("client not connected"),
+            .Lost(why) => s.push("daemon connection lost: $why"),
+            .Dial(why) => s.push("dial: $why"),
+            .Timeout => s.push("context deadline exceeded"),
+            .Cancelled => s.push("context canceled"),
+        }
+    }
+}
+
+/// Finds the daemon. Asked before every connection, so that a restarted daemon's new port and
+/// tokens are picked up.
+pub shareable service Bootstrap {
+    fn load() -> Endpoint fails { ClientError }
+}
+
+/// One fixed endpoint.
+pub layer Bootstrap.Static(endpoint: Endpoint): Bootstrap {
+    fn load() -> Endpoint fails { ClientError } { endpoint.clone() }
+}
+
+/// Told about the connection, on the task that runs [[Client.run]].
+pub shareable service ClientEvents default ClientEvents.None {
+    fn state_changed(_s: ClientState) {}
+    /// A lost connection was replaced: subscribe again and refresh what may have changed.
+    fn reconnected() {}
+}
+
+pub layer ClientEvents.None: ClientEvents {}
+
+/// What a waiting caller or stream receives.
+priv enum Delivery {
+    Ok(str),
+    Item(str),
+    Done,
+    Err(Error),
+    Lost(str),
+    Closed,
+}
+
+priv struct Waiter {
+    id: u64,
+    stream: bool,
+    unread: u64,
+    sink: std.sync.Sink<Delivery>,
+}
+
+/// The connection as callers see it.
+priv struct Link {
+    state: ClientState = .Disconnected,
+    /// Counts connections made.
+    epoch: u64 = 0,
+    closed: bool = false,
+    running: bool = false,
+    /// Skip the current backoff.
+    hurry: bool = false,
+    ping: bool = false,
+    pongs: u64 = 0,
+    next_id: u64 = 1,
+    out: Vec<str> = [],
+    waiters: Vec<Waiter>,
+    /// Woken by every change of `state`, `pongs` or `failure`.
+    watchers: Vec<std.sync.Sink<u8>>,
+    /// Why the first connection failed.
+    failure: str = "",
+    endpoint: Option<Endpoint> = .None,
+    /// Reading stopped because a stream has too many unread items.
+    paused: bool = false,
+}
+
+priv struct ClientCore {
+    config: ClientConfig,
+    link: std.sync.Mutex<Link>,
+    waker: std.sync.Mutex<Option<std.sys.Waker>>,
+}
+
+/// A handle to a client. [[Client.share]] makes another for a different task; release every one.
+pub struct Client { priv inner: std.sync.Shared<ClientCore> }
+
+pub fn Client.new(config: ClientConfig) -> Client {
+    let link = Link { waiters: Vec.new_linear<Waiter>(), watchers: Vec.new_linear<std.sync.Sink<u8>>() }
+    Client { inner: std.sync.Shared.new<ClientCore>(ClientCore { config, link: std.sync.Mutex.new(move link), waker: std.sync.Mutex.new<Option<std.sys.Waker>>(.None) }) }
+}
+
+pub fn Client.share(c: Client) -> Client { Client { inner: c.inner.share() } }
+
+pub fn Client.release(move c: Client) {
+    let Client { inner } = move c
+    std.sync.Shared.release_with<ClientCore>(move inner) { move core => client_core_end(move core) }
+}
+
+priv fn client_core_end(move core: ClientCore) {
+    let ClientCore { config: _, link, waker } = move core
+    let last = std.sync.Mutex.into_inner(move link)
+    let Link { waiters, watchers, .. } = move last
+    drop_waiters(move waiters, .Closed)
+    drop_watchers(move watchers)
+    if move std.sync.Mutex.into_inner(move waker) is .Some(w) { w.release() }
+}
+
+/// Ends every waiting call and stream with `last`.
+priv fn drop_waiters(move waiters: Vec<Waiter>, last: Delivery) {
+    Vec.drain_with<Waiter>(move waiters) { move w =>
+        let Waiter { id: _, stream: _, unread: _, sink } = move w
+        let _ = sink.try_send(last.clone())
+        sink.release()
+    }
+}
+
+priv fn drop_watchers(move watchers: Vec<std.sync.Sink<u8>>) {
+    Vec.drain_with<std.sync.Sink<u8>>(move watchers) { move s =>
+        let _ = s.try_send(0)
+        s.release()
+    }
+}
+
+priv fn client_ring(k: ClientCore) {
+    let w: Option<std.sys.Waker> = k.waker.with { mut slot =>
+        match slot { .Some(w) => Option.Some(w.share()), .None => .None }
+    }
+    if move w is .Some(x) {
+        x.wake()
+        x.release()
+    }
+}
+
+/// Changes the link and wakes everyone who waits for a change.
+priv fn update_link(k: ClientCore, change: (mut Link) -> ()) {
+    let watchers = k.link.with { mut l =>
+        change(mut l)
+        std.mem.replace<Vec<std.sync.Sink<u8>>>(mut l.watchers, Vec.new_linear<std.sync.Sink<u8>>())
+    }
+    drop_watchers(move watchers)
+}
+
+pub fn Client.state(c: Client) -> ClientState { c.inner.with { k => link_state(k) } }
+
+priv fn link_state(k: ClientCore) -> ClientState { k.link.with { mut l => l.state } }
+
+/// The endpoint of the latest connection.
+pub fn Client.endpoint(c: Client) -> Option<Endpoint> { c.inner.with { k => link_endpoint(k) } }
+
+priv fn link_endpoint(k: ClientCore) -> Option<Endpoint> { k.link.with { mut l => l.endpoint.clone() } }
+
+/// Closes the client for good: [[Client.run]] returns, and calls and streams fail
+/// [[ClientError.Closed]].
+pub fn Client.close(c: Client) {
+    c.inner.with { k =>
+        update_link(k) { mut l => l.closed = true }
+        client_ring(k)
+    }
+}
+
+// Calling
+
+/// Calls `method` with raw JSON `params` (`""` for none) and gives the raw JSON result. Fails at once
+/// if there is no connection. `timeout_ms` `0` waits as long as it takes.
+pub fn Client.call(c: Client, method: str, params: str, timeout_ms: u64) -> str fails { ClientError } {
+    c.call_with(Request { id: 0, method: method.clone(), params: params.clone() }, timeout_ms)?
+}
+
+/// [[Client.call]] for a request with a `command_id`. Its `id` is chosen here.
+pub fn Client.call_with(c: Client, req: Request, timeout_ms: u64) -> str fails { ClientError } {
+    let ch = std.sync.Channel.new<Delivery>(0)
+    let started = c.inner.with { k => try start_waiter(k, req, false, ch.sink()) }
+    let id = match started {
+        .Ok(id) => id,
+        .Err(e) => {
+            ch.release()
+            fail e.clone()
+        },
+    }
+    let got = receive(ch, timeout_ms)
+    ch.release()
+    match move got {
+        .Ok(.Ok(json)) => json,
+        .Ok(.Err(e)) => fail .Rpc(e),
+        .Ok(.Lost(why)) => fail .Lost(why),
+        .Ok(_) => fail .Closed,
+        .Err(e) => {
+            c.inner.with { k => abandon(k, id) }
+            fail e
+        },
+    }
+}
+
+/// Waits for one delivery. A cancelled task and a passed deadline are errors.
+priv fn receive(ch: std.sync.Channel<Delivery>, timeout_ms: u64) -> Result<Delivery, ClientError> from {} {
+    let wait = if timeout_ms == 0 || timeout_ms > 86_400_000 { 86_400_000 } else { timeout_ms }
+    loop {
+        let got = ch.recv_timeout(wait * 1_000_000)
+        let late = got is .Err(.Timeout)
+        if move got.ok() is .Some(d) { return .Ok(move d) }
+        if !late { return .Err(if std.tasks.scope_cancelled() { ClientError.Cancelled } else { ClientError.Closed }) }
+        if timeout_ms > 0 { return .Err(.Timeout) }
+    }
+}
+
+/// Registers a waiter and queues its request, in one step so that ids go out in order.
+priv fn start_waiter(k: ClientCore, req: Request, stream: bool, move sink: std.sync.Sink<Delivery>) -> u64 fails { ClientError } {
+    if std.tasks.scope_cancelled() {
+        sink.release()
+        fail .Cancelled
+    }
+    let held: Option<std.sync.Sink<Delivery>> = .Some(move sink)
+    let (id, closed) = k.link.with { mut l => add_waiter(mut l, req, stream, mut held) }
+    if move held is .Some(s) {
+        s.release()
+        if closed { fail .Closed }
+        fail .NotConnected
+    }
+    client_ring(k)
+    id
+}
+
+/// Takes `sink` only if there is a connection to send on.
+priv fn add_waiter(mut l: Link, req: Request, stream: bool, mut sink: Option<std.sync.Sink<Delivery>>) -> (u64, bool) {
+    if l.closed || !(l.state is .Connected) { return (0, l.closed) }
+    let id = l.next_id
+    l.next_id += 1
+    l.out.push(Request { id, ..req.clone() }.encode())
+    if move std.mem.replace<Option<std.sync.Sink<Delivery>>>(mut sink, .None) is .Some(s) {
+        l.waiters.push_linear(Waiter { id, stream, unread: 0, sink: move s })
+    }
+    (id, false)
+}
+
+priv fn waiter_index(l: Link, id: u64) -> Option<u64> {
+    for i in 0..l.waiters.len_linear() {
+        if l.waiters[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Takes the waiter for `id` off the list.
+priv fn take_waiter(mut l: Link, id: u64) -> Option<Waiter> {
+    let i = waiter_index(l, id) ?? return .None
+    match try l.waiters.swap_remove(i) { .Ok(w) => .Some(move w), .Err(_) => .None }
+}
+
+/// Stops waiting for `id` and tells the daemon.
+priv fn abandon(k: ClientCore, id: u64) {
+    let w = k.link.with { mut l =>
+        let w = take_waiter(mut l, id)
+        if w is .Some(_) && l.state is .Connected { l.out.push(Request { id, cancel: true }.encode()) }
+        w
+    }
+    if move w is .Some(x) {
+        let Waiter { id: _, stream: _, unread: _, sink } = move x
+        sink.release()
+        client_ring(k)
+    }
+}
+
+/// An open stream. Consume it with [[ClientStream.close]].
+pub linear struct ClientStream {
+    priv client: Client,
+    priv id: u64,
+    priv ch: std.sync.Channel<Delivery>,
+}
+
+/// Starts the streaming method `method`. After a reconnect the stream has failed: open it again.
+pub fn Client.subscribe(c: Client, method: str, params: str) -> ClientStream fails { ClientError } {
+    let ch = std.sync.Channel.new<Delivery>(0)
+    let req = Request { id: 0, method: method.clone(), params: params.clone() }
+    let started = c.inner.with { k => try start_waiter(k, req, true, ch.sink()) }
+    match started {
+        .Ok(id) => ClientStream { client: c.share(), id, ch: move ch },
+        .Err(e) => {
+            ch.release()
+            fail e.clone()
+        },
+    }
+}
+
+/// The next item as raw JSON, or `None` once the daemon has ended the stream. `timeout_ms` `0` waits
+/// as long as it takes; after a timeout the stream goes on.
+pub fn ClientStream.next(s: ClientStream, timeout_ms: u64) -> Option<str> fails { ClientError } {
+    match receive(s.ch, timeout_ms) {
+        .Ok(.Item(json)) => {
+            s.client.inner.with { k => count_read(k, s.id) }
+            .Some(json)
+        },
+        .Ok(.Done) => .None,
+        .Ok(.Err(e)) => fail .Rpc(e),
+        .Ok(.Lost(why)) => fail .Lost(why),
+        .Ok(_) => fail .Closed,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn count_read(k: ClientCore, id: u64) {
+    let resume = k.link.with { mut l =>
+        let resume = false
+        if waiter_index(l, id) is .Some(i) {
+            if l.waiters[i].unread > 0 { l.waiters[i].unread -= 1 }
+            resume = l.paused && l.waiters[i].unread <= MAX_UNREAD / 2
+        }
+        resume
+    }
+    if resume { client_ring(k) }
+}
+
+/// Acknowledges `credits` items of a stream with a window.
+pub fn ClientStream.ack(s: ClientStream, credits: u64) {
+    if credits == 0 { return }
+    s.client.inner.with { k =>
+        push_frame(k, Request { id: s.id, ack: credits.to_i64() })
+        client_ring(k)
+    }
+}
+
+priv fn push_frame(k: ClientCore, r: Request) {
+    k.link.with { mut l => if l.state is .Connected { l.out.push(r.encode()) } }
+}
+
+/// Ends the stream, cancelling it at the daemon if it is still open.
+pub fn ClientStream.close(move s: ClientStream) {
+    let ClientStream { client, id, ch } = move s
+    client.inner.with { k => abandon(k, id) }
+    client.release()
+    ch.release()
+}
+
+// Waiting for the connection
+
+/// Waits until `done` says so, or for `timeout_ms`.
+priv fn wait_link(k: ClientCore, timeout_ms: u64, done: (Link) -> Option<Result<(), ClientError>>) -> Result<(), ClientError> needs { std.sys.Clock } {
+    let until = now_ms() + timeout_ms
+    loop {
+        let bell = std.sync.Channel.new<u8>(1)
+        // Checked and enrolled under one lock, so no change is missed.
+        let verdict = k.link.with { mut l =>
+            let v = done(l)
+            if v is .None { l.watchers.push_linear(bell.sink()) }
+            v
+        }
+        let now = now_ms()
+        let out: Option<Result<(), ClientError>> = if verdict is .Some(_) { verdict } else if now >= until { .Some(.Err(.Timeout)) } else {
+            match bell.recv_timeout((until - now) * 1_000_000) {
+                .Err(.Closed) => if std.tasks.scope_cancelled() { .Some(.Err(.Cancelled)) } else { .None },
+                _ => .None,
+            }
+        }
+        bell.release()
+        if move out is .Some(r) { return r }
+    }
+}
+
+/// Waits until the client is connected. Fails if it is closed, or if the first connection failed.
+pub fn Client.wait_connected(c: Client, timeout_ms: u64) needs { std.sys.Clock } fails { ClientError } {
+    let r = c.inner.with { k => wait_link(k, timeout_ms) { l => connected_verdict(l) } }
+    if move r is .Err(e) { fail e }
+}
+
+priv fn connected_verdict(l: Link) -> Option<Result<(), ClientError>> {
+    if l.closed { return .Some(.Err(.Closed)) }
+    if l.state is .Connected { return .Some(.Ok(())) }
+    if l.failure.len() > 0 { return .Some(.Err(.Dial(l.failure.clone()))) }
+    .None
+}
+
+/// Checks a connection that may have died in the computer's sleep: pings it, and if there is no pong
+/// in time, or no connection, reconnects at once and waits for that.
+pub fn Client.probe_or_reconnect(c: Client, timeout_ms: u64) needs { std.sys.Clock } fails { ClientError } {
+    let r = c.inner.with { k => probe_link(k, timeout_ms) }
+    if move r is .Err(e) { fail e }
+}
+
+priv fn probe_link(k: ClientCore, timeout_ms: u64) -> Result<(), ClientError> needs { std.sys.Clock } {
+    let (epoch, pongs) = k.link.with { mut l =>
+        if l.state is .Connected { l.ping = true } else { l.hurry = true }
+        (l.epoch, l.pongs)
+    }
+    client_ring(k)
+    wait_link(k, timeout_ms) { l =>
+        if l.closed { Option.Some(Result<(), ClientError>.Err(.Closed)) }
+        else if l.state is .Connected && (l.epoch > epoch || l.pongs > pongs) { .Some(.Ok(())) }
+        else if l.failure.len() > 0 { .Some(.Err(.Dial(l.failure.clone()))) }
+        else { .None }
+    }
+}
+
+// Connecting
+
+/// The headers that authenticate a request to `e`.
+pub fn auth_headers(e: Endpoint) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for h in e.extra_headers {
+        let name = h.0.trim()
+        if name.len() > 0 { out.push((name, h.1.clone())) }
+    }
+    if e.token.len() == 0 { return out }
+    let name = e.token_header.trim()
+    if name.len() == 0 || name.eq_ignore_ascii_case("authorization") {
+        out.push(("Authorization", "Bearer ${e.token}"))
+    } else {
+        out.push((name, e.token.clone()))
+    }
+    out
+}
+
+/// The WebSocket URL of `e`, for the RPC socket or, with a `path`, for another one on that daemon.
+priv fn socket_url(e: Endpoint, path: str) -> str {
+    let url = e.ws_url.trim()
+    let query_at = url.find("?") ?? url.len()
+    if path.len() > 0 {
+        let base = trim_slashes(url[0..query_at])
+        if base.ends_with("/ws") { base = base[0..base.len() - 3].clone() }
+        url = "$base$path${url[query_at..]}"
+    }
+    if e.token.len() == 0 && e.ticket.len() > 0 {
+        url = "$url${if url.contains("?") { "&" } else { "?" }}ticket=${e.ticket}"
+    }
+    url
+}
+
+/// One attempt to connect.
+priv fn dial(config: ClientConfig) -> Result<(http.WsConn, Endpoint), str>
+    needs { Bootstrap, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let e = match try Bootstrap.load() { .Ok(e) => e, .Err(err) => return .Err("bootstrap: $err") }
+    if e.ws_url.trim().len() == 0 { return .Err("bootstrap returned empty wsUrl") }
+    let options = http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: config.dial_timeout_ms,
+        client: http.WsClientConfig { max_frame_bytes: config.read_limit, max_message_bytes: config.read_limit },
+    }
+    match try http.WsConn.connect(socket_url(e, ""), auth_headers(e), .None, options) {
+        .Ok(conn) => .Ok((move conn, e)),
+        .Err(err) => .Err("dial ${e.ws_url}: $err"),
+    }
+}
+
+/// Connects and stays connected until [[Client.close]] or the task's cancellation. If the very first
+/// attempt fails it gives up and fails; from then on it retries with growing pauses.
+pub fn Client.run(c: Client)
+    needs { Bootstrap, ClientEvents, http.HostLookup, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError } {
+    let r = c.inner.with { k => run_client(k) }
+    if move r is .Err(e) { fail e }
+}
+
+priv fn set_state(k: ClientCore, s: ClientState) needs { ClientEvents } {
+    let changed = k.link.with { mut l => l.state != s }
+    update_link(k) { mut l => l.state = s }
+    if changed { ClientEvents.state_changed(s) }
+}
+
+priv fn run_client(k: ClientCore) -> Result<(), ClientError>
+    needs { Bootstrap, ClientEvents, http.HostLookup, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let busy = k.link.with { mut l =>
+        let busy = l.running || l.closed
+        l.running = true
+        l.failure = ""
+        busy
+    }
+    if busy { return .Err(.Closed) }
+    let poller = match try std.sys.Poll.open() { .Ok(p) => p, .Err(e) => return .Err(.Dial("$e")) }
+    let waker = match try poller.waker(std.sys.WAKE_TOKEN) {
+        .Ok(w) => w,
+        .Err(e) => {
+            let _ = try std.sys.Poll.close(mut poller)
+            return .Err(.Dial("$e"))
+        },
+    }
+    let old = k.waker.with { mut slot => std.mem.replace<Option<std.sys.Waker>>(mut slot, .Some(move waker)) }
+    if move old is .Some(w) { w.release() }
+    let out = client_loop(k, mut poller)
+    let gone = k.waker.with { mut slot => std.mem.replace<Option<std.sys.Waker>>(mut slot, .None) }
+    if move gone is .Some(w) { w.release() }
+    let _ = try std.sys.Poll.close(mut poller)
+    fail_waiters(k, .Closed)
+    update_link(k) { mut l => l.running = false }
+    set_state(k, .Disconnected)
+    out
+}
+
+priv fn fail_waiters(k: ClientCore, last: Delivery) {
+    let waiters = k.link.with { mut l =>
+        l.out.clear()
+        std.mem.replace<Vec<Waiter>>(mut l.waiters, Vec.new_linear<Waiter>())
+    }
+    drop_waiters(move waiters, last)
+}
+
+priv fn is_over(k: ClientCore) -> bool { std.tasks.scope_cancelled() || k.link.with({ mut l => l.closed }) }
+
+priv fn client_loop(k: ClientCore, mut poller: std.sys.Poller) -> Result<(), ClientError>
+    needs { Bootstrap, ClientEvents, http.HostLookup, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    set_state(k, .Connecting)
+    let first = true
+    let backoff = k.config.initial_backoff_ms
+    loop {
+        match connect(k, mut poller) {
+            .Ok(pair) => {
+                let (conn, endpoint) = move pair
+                update_link(k) { mut l =>
+                    l.endpoint = .Some(endpoint.clone())
+                    l.epoch += 1
+                    l.hurry = false
+                    l.ping = false
+                    l.paused = false
+                }
+                set_state(k, .Connected)
+                if !first { ClientEvents.reconnected() }
+                first = false
+                backoff = k.config.initial_backoff_ms
+                let why = pump(k, mut poller, move conn)
+                if is_over(k) { return .Ok(()) }
+                // The state changes first, so that no call slips in and waits on a dead connection.
+                set_state(k, .Reconnecting)
+                fail_waiters(k, .Lost(why))
+                // The first attempt comes at once.
+                continue
+            },
+            .Err(why) => {
+                if is_over(k) { return .Ok(()) }
+                if first {
+                    update_link(k) { mut l => l.failure = why.clone() }
+                    return .Err(.Dial(why))
+                }
+            },
+        }
+        let hurried = pause(k, mut poller, jittered(backoff))
+        if is_over(k) { return .Ok(()) }
+        backoff = if hurried { k.config.initial_backoff_ms } else { std.num.min<u64>(backoff * 2, k.config.max_backoff_ms) }
+    }
+}
+
+/// `base` give or take a quarter, so that many clients don't all return at once.
+priv fn jittered(base: u64) -> u64 needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(2) ?? [128, 0]
+    let part = raw[0].to_u64() * 256 + raw[1].to_u64()
+    base * 3 / 4 + base * part / 131_072
+}
+
+/// Waits `ms`, or until closed or hurried. `true` if hurried.
+priv fn pause(k: ClientCore, mut poller: std.sys.Poller, ms: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let until = now_ms() + ms
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let hurried = k.link.with { mut l => std.mem.replace<bool>(mut l.hurry, false) }
+        let now = now_ms()
+        if hurried || is_over(k) || now >= until { return hurried }
+        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some((until - now) * 1_000_000))
+    }
+}
+
+/// [[dial]] on a task of its own, so that closing the client ends it early.
+priv fn connect(k: ClientCore, mut poller: std.sys.Poller) -> Result<(http.WsConn, Endpoint), str>
+    needs { Bootstrap, http.HostLookup, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let done = std.sync.Atomic.new<bool>(false)
+    scope {
+        let me = std.tasks.scope_token()
+        let job = fork { dial_and_ring(k, done) }
+        let events: Vec<std.sys.PollEvent> = []
+        while !done.load(.Acquire) {
+            if is_over(k) {
+                me.cancel()
+                break
+            }
+            let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000))
+        }
+        job.join_ok()
+    }
+}
+
+priv fn dial_and_ring(k: ClientCore, done: std.sync.Atomic<bool>) -> Result<(http.WsConn, Endpoint), str>
+    needs { Bootstrap, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let r = dial(k.config)
+    done.store(true, .Release)
+    client_ring(k)
+    r
+}
+
+// The connection
+
+priv const SOCKET_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+
+priv fn random_mask() -> [u8; 4] needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(4) ?? [0, 0, 0, 0]
+    [raw[0], raw[1], raw[2], raw[3]]
+}
+
+/// Runs one connection until it ends, and says why it did.
+priv fn pump(k: ClientCore, mut poller: std.sys.Poller, move conn: http.WsConn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let (duplex, ws, early) = http.WsConn.into_parts(move conn)
+    let line = duplex
+    let raw = line.fd()
+    if (try std.sys.Poll.register(mut poller, raw, SOCKET_TOKEN, std.sys.Interest.of(.Readable))) is .Err(e) {
+        line.close()
+        return "$e"
+    }
+    let watching: u8 = 1
+    let why = ""
+    let ping_until: u64 = 0
+    let closing_until: u64 = 0
+    let blocked = false
+    let buf = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let news = early
+    loop {
+        for e in news {
+            if on_event(k, e) is .Some(end) { why = end }
+        }
+        news.clear()
+        if why.len() > 0 { break }
+
+        // Send.
+        let (out, ping, closed) = k.link.with { mut l => (std.mem.replace<Vec<str>>(mut l.out, []), std.mem.replace<bool>(mut l.ping, false), l.closed) }
+        for text in out { let _ = try ws.send_text("$text\n", random_mask()) }
+        if ping {
+            let _ = try ws.send_ping("", random_mask())
+            if ping_until == 0 { ping_until = now_ms() + k.config.ping_timeout_ms }
+        }
+        if (closed || std.tasks.scope_cancelled()) && closing_until == 0 {
+            let _ = try ws.close(http.WsClose.Status { code: http.WS_CLOSE_NORMAL, reason: "client closing" }, random_mask())
+            closing_until = now_ms() + 1_000
+        }
+        while ws.has_pending_reply() { let _ = ws.encode_next_reply(random_mask()) }
+        while why.len() == 0 && !blocked && ws.has_tx() {
+            let (next, flow) = line.write(ws.tx_view())
+            line = next
+            match flow {
+                .Moved(n) => ws.consume_tx(n),
+                .Blocked => blocked = true,
+                .Ended => why = "connection closed",
+                .Failed(e) => why = "$e",
+            }
+        }
+        if line.wants_write() {
+            let (next, flushed) = line.flush()
+            line = next
+            if flushed is .Failed(e) { why = "$e" }
+        }
+        if why.len() > 0 { break }
+        if closing_until > 0 && !ws.has_tx() && !line.wants_write() {
+            // Closing needn't wait for the daemon's close frame.
+            why = "client closed"
+            break
+        }
+
+        // Wait.
+        let paused = k.link.with { mut l =>
+            l.paused = too_many_unread(l, l.paused)
+            l.paused
+        }
+        let want: u8 = (if paused { 0u8 } else { 1u8 }) | (if ws.has_tx() || line.wants_write() { 2u8 } else { 0u8 })
+        if want != watching {
+            let interest = std.sys.Interest.empty()
+            if (want & 1) != 0 { interest = interest.with(.Readable) }
+            if (want & 2) != 0 { interest = interest.with(.Writable) }
+            let changed = if want == 0 { try std.sys.Poll.deregister(mut poller, raw) }
+                else if watching == 0 { try std.sys.Poll.register(mut poller, raw, SOCKET_TOKEN, interest) }
+                else { try std.sys.Poll.modify(mut poller, raw, SOCKET_TOKEN, interest) }
+            if changed is .Err(e) { why = "$e"; break }
+            watching = want
+        }
+        let now = now_ms()
+        let until = if ping_until > 0 && (closing_until == 0 || ping_until < closing_until) { ping_until } else { closing_until }
+        let timeout: Option<u64> = if !paused && !line.needs_recv() { .Some(0) } else if until == 0 { .None } else { .Some(if until > now { (until - now) * 1_000_000 } else { 0 }) }
+        if (try std.sys.Poll.wait(mut poller, mut events, timeout)) is .Err(e) { why = "$e"; break }
+        for e in events { if e.token == SOCKET_TOKEN && e.writable { blocked = false } }
+        if ping_until > 0 && now_ms() >= ping_until { why = "ping timed out"; break }
+        if closing_until > 0 && now_ms() >= closing_until { why = "client closed"; break }
+        if paused { continue }
+
+        // Receive.
+        let budget: u64 = 1_048_576
+        while budget > 0 {
+            buf.clear()
+            let (next, flow) = line.read(mut buf, 262_144)
+            line = next
+            match flow {
+                .Moved(n) => {
+                    budget = std.u64.saturating_sub(budget, std.num.max<u64>(n, 1))
+                    if (try ws.receive(buf, mut news)) is .Err(e) {
+                        why = "$e"
+                        break
+                    }
+                },
+                .Blocked => break,
+                .Ended => {
+                    ws.on_eof(mut news)
+                    break
+                },
+                .Failed(e) => {
+                    why = "$e"
+                    break
+                },
+            }
+        }
+        if ping_until > 0 {
+            for e in news { if e is .Pong(_) { ping_until = 0 } }
+        }
+        if why.len() > 0 {
+            // What came before the fault still counts.
+            for e in news { let _ = on_event(k, e) }
+            break
+        }
+    }
+    if watching != 0 { let _ = try std.sys.Poll.deregister(mut poller, raw) }
+    line.close()
+    why
+}
+
+/// Whether some stream is too far behind to read more. Once paused, it has to catch up by half.
+priv fn too_many_unread(l: Link, paused: bool) -> bool {
+    let limit = if paused { MAX_UNREAD / 2 + 1 } else { MAX_UNREAD }
+    for i in 0..l.waiters.len_linear() {
+        if l.waiters[i].unread >= limit { return true }
+    }
+    false
+}
+
+/// Handles one WebSocket event. `Some` says why the connection is over.
+priv fn on_event(k: ClientCore, e: http.WsEvent) -> Option<str> {
+    match e {
+        .Message(.Text(text)) => {
+            deliver_lines(k, text)
+            .None
+        },
+        .Message(.Binary(data)) => {
+            deliver_lines(k, data)
+            .None
+        },
+        .Pong(_) => {
+            update_link(k) { mut l => l.pongs += 1 }
+            .None
+        },
+        .Closed(how) => .Some(match how { .Abnormal => "connection closed", _ => "closed by the daemon" }),
+        _ => .None,
+    }
+}
+
+/// Hands each line of a message to whoever waits for it. A line that isn't an answer is ignored.
+priv fn deliver_lines(k: ClientCore, data: [u8]) {
+    let at: u64 = 0
+    while at < data.len() {
+        let line = data[at..std.bytes.next_line(data, mut at)]
+        if is_blank(line) { continue }
+        if (try Response.parse(line)) is .Ok(r) { deliver(k, move r) }
+    }
+}
+
+priv fn deliver(k: ClientCore, move r: Response) {
+    let id = r.id
+    let over = r.done || r.err is .Some(_)
+    let Response { id: _, ok, item, done: _, err } = move r
+    let gone = k.link.with { mut l =>
+        let i = waiter_index(l, id) ?? return Option<Waiter>.None
+        let stream = l.waiters[i].stream
+        if stream && !over {
+            if item.len() > 0 {
+                l.waiters[i].unread += 1
+                let _ = l.waiters[i].sink.try_send(.Item(item))
+            }
+            return .None
+        }
+        let last: Delivery = match err { .Some(e) => .Err(e.clone()), .None => if stream { .Done } else { .Ok(ok) } }
+        let _ = l.waiters[i].sink.try_send(move last)
+        take_waiter(mut l, id)
+    }
+    if move gone is .Some(w) {
+        let Waiter { id: _, stream: _, unread: _, sink } = move w
+        sink.release()
+    }
+}

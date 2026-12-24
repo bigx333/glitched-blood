@@ -1,0 +1,119 @@
+/// Where a WebSocket URL is expected, a data directory (an absolute path) reads the address and the
+/// token from there. `PROBE_TOKEN_HEADER` and `PROBE_HEADER` set what a proxy wants. `PROBE_CA` names a PEM file to trust instead of the system's certificates.
+///
+/// `probe call WS_URL TOKEN METHOD [PARAMS]` prints a result.
+/// `probe watch WS_URL TOKEN METHOD PARAMS SECONDS [CALL PARAMS]` prints a stream's items, making
+/// one call once the stream is open.
+/// `probe stay WS_URL TOKEN SECONDS` prints connection changes and calls `daemon.health` each 200 ms.
+namespace nova.rpcprobe
+
+layer Say: nova.rpc.ClientEvents needs { std.sys.Stdio } {
+    fn state_changed(s: nova.rpc.ClientState) { std.sys.Stdio.eprintln("state: $s") }
+    fn reconnected() { std.sys.Stdio.eprintln("reconnected") }
+}
+
+/// Reads the daemon's address and token from its data directory each time, as the CLI does.
+layer DataDir(dir: str): nova.rpc.Bootstrap needs { std.sys.Fs } {
+    fn load() -> nova.rpc.Endpoint fails { nova.rpc.ClientError } {
+        let info = std.sys.Fs.read_text(std.path.join(dir, "daemon.json")) ?? fail nova.rpc.ClientError.Dial("no daemon.json")
+        let token = std.sys.Fs.read_text(std.path.join(dir, "ipc-token")) ?? fail nova.rpc.ClientError.Dial("no ipc-token")
+        let url: str = std.json.Cursor.new(info).str_or("wsUrl", "") ?? ""
+        nova.rpc.Endpoint { ws_url: url, token: token.trim() }
+    }
+}
+
+/// Trusts the certificates in one PEM file only.
+layer OneRoot(pem: str): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { .Pem(std.bytes.Bytes.from_vec(std.bytes.of_str(pem))) }
+}
+
+fn show(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+fn call(c: nova.rpc.Client, method: str, params: str) needs { std.sys.Stdio } {
+    match try c.call(method, params, 5_000) { .Ok(json) => show(json), .Err(e) => show("error: $e") }
+}
+
+fn watch(c: nova.rpc.Client, args: Vec<str>) needs { std.sys.Stdio, std.sys.Clock } {
+    let secs: u64 = std.num.parse_u64(args.get_cloned(5) ?? "2") ?? 2
+    let until = std.sys.Clock.now() + secs * 1_000_000_000
+    match move try c.subscribe(args[3], args.get_cloned(4) ?? "") {
+        .Ok(s) => {
+            if args.get_cloned(6) is .Some(method) { call(c, method, args.get_cloned(7) ?? "") }
+            while std.sys.Clock.now() < until {
+                match try s.next(200) {
+                    .Ok(.Some(item)) => show("item: $item"),
+                    .Ok(.None) => { show("done"); break },
+                    .Err(.Timeout) => (),
+                    .Err(e) => { show("stream error: $e"); break },
+                }
+            }
+            s.close()
+        },
+        .Err(e) => show("error: $e"),
+    }
+}
+
+fn stay(c: nova.rpc.Client, secs: u64) needs { std.sys.Stdio, std.sys.Clock } {
+    let until = std.sys.Clock.now() + secs * 1_000_000_000
+    while std.sys.Clock.now() < until {
+        match try c.call("daemon.health", "", 2_000) { .Ok(_) => show("ok"), .Err(e) => show("error: $e") }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+
+fn run(args: Vec<str>) -> u8
+    needs {
+        nova.rpc.Bootstrap, nova.rpc.ClientEvents, http.HostLookup, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Random, std.sys.TlsRoots, std.sys.Stdio,
+    } {
+    let c = nova.rpc.Client.new(nova.rpc.ClientConfig {})
+    let code: u8 = scope {
+        let running = fork { let _ = try c.run() }
+        let code: u8 = match try c.wait_connected(10_000) {
+            .Ok(_) => {
+                match args[0] {
+                    "watch" => watch(c, args),
+                    "stay" => stay(c, std.num.parse_u64(args[3]) ?? 3),
+                    _ => call(c, args[3], args.get_cloned(4) ?? ""),
+                }
+                0
+            },
+            .Err(e) => {
+                show("error: $e")
+                1
+            },
+        }
+        c.close()
+        running.join_ok()
+        code
+    }
+    c.release()
+    code
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() < 4 { std.sys.Stdio.eprintln("usage: probe call|watch|stay WS_URL|DATA_DIR TOKEN ..."); return 2 }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, Say } {
+        if args[1].starts_with("/") {
+            return provide { DataDir(args[1]) } { run(args) }
+        }
+        // Behind an edge proxy: `PROBE_TOKEN_HEADER` carries the token and `PROBE_HEADER` is `name=value`.
+        let extra: Vec<(str, str)> = []
+        if std.sys.Env.var("PROBE_HEADER") is .Some(h) {
+            let parts = h.split("=")
+            if parts.len() == 2 { extra.push((parts[0].clone(), parts[1].clone())) }
+        }
+        let endpoint = nova.rpc.Endpoint {
+            ws_url: args[1].clone(),
+            token: args[2].clone(),
+            token_header: std.sys.Env.var("PROBE_TOKEN_HEADER") ?? "",
+            extra_headers: extra,
+        }
+        let pem = match std.sys.Env.var("PROBE_CA") { .Some(path) => std.sys.Fs.read_text(path) ?? "", .None => "" }
+        if pem.len() > 0 {
+            return provide { nova.rpc.Bootstrap.Static(endpoint), OneRoot(pem) } { run(args) }
+        }
+        provide { nova.rpc.Bootstrap.Static(endpoint) } { run(args) }
+    }
+}

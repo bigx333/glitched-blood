@@ -1,0 +1,426 @@
+/// The server and the client against each other over loopback: the Go transport tests
+/// (`server_test.go`, `client_test.go`) that don't need the daemon's domains.
+namespace nova.rpc
+
+/// Accepts `Bearer full...` and `agent` tokens; `revoked` ones stop working.
+priv layer TestAuth(full: str): Auth {
+    fn validate(token: str) -> Option<nova.protocol.Scope> {
+        if token == full { return .Some(.Full) }
+        if token == "agent" { .Some(.Agent) } else { .None }
+    }
+    fn remote_enabled() -> bool { false }
+}
+
+priv layer TestDaemon: Daemon needs { Server } {
+    fn health() -> Health { Health { ready: true, json: "{\"ready\":true}" } }
+    fn redeem(_body: str) -> Redeemed { .NotFound }
+    fn revoke_pairing() -> bool { true }
+    fn shutdown() { Server.stop() }
+}
+
+/// What the test handlers saw.
+priv struct Seen {
+    log: Vec<str> = [],
+    live: Vec<Stream> = [],
+}
+
+priv fn seen_new() -> std.sync.Mutex<Seen> { std.sync.Mutex.new(Seen {}) }
+
+priv shareable service Notes {
+    fn add(line: str)
+    fn count(prefix: str) -> u64
+    fn list() -> str
+    /// The failed expectations, one per line.
+    fn wrong() -> str
+}
+
+priv layer NotesInMemory: Notes {
+    let seen: std.sync.Mutex<Seen> = seen_new()
+    fn add(line: str) { seen.with { mut s => s.log.push(line.clone()) } }
+    fn count(prefix: str) -> u64 { seen.with { mut s => s.log.filter({ l => l.starts_with(prefix) }).len() } }
+    fn list() -> str { seen.with { mut s => std.text.join(s.log, "|") } }
+    fn wrong() -> str { seen.with { mut s => std.text.join(s.log.filter({ l => l.starts_with("WRONG") }), "\n") } }
+}
+
+/// Records a failed expectation. A body that runs beside the server can't `assert`; its test asserts
+/// that nothing went wrong.
+priv fn expect(ok: bool, what: str) needs { Notes } { if !ok { Notes.add("WRONG $what") } }
+
+/// Waits up to two seconds for `n` notes that start with `prefix`.
+priv fn noted(prefix: str, n: u64) -> bool needs { Notes, std.sys.Clock } {
+    for _ in 0..200u64 {
+        if Notes.count(prefix) >= n { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv layer TestMethods: Methods needs { Methods, Server, Notes, std.tasks.Tasks } {
+    fn register(mut r: Registry) {
+        r.unary("daemon.health")
+        r.unary("t.echo")
+        r.unary("t.fail")
+        r.unary("t.wait")
+        r.add(Method { name: "t.detached", detached: true })
+        r.add(Method { name: "terminal.write", lane: "terminalId" })
+        r.unary("terminal.resize")
+        r.stream("t.live")
+        r.stream("t.flood")
+        r.stream("t.linger")
+        r.stream("t.refuse")
+        r.add(Method { name: "terminal.attach", kind: .Stream, window: .Some(Window {}) })
+        Methods.register(mut r)
+    }
+    fn call(ctx: Ctx, params: str) -> str fails { Error } {
+        match ctx.method {
+            "daemon.health" => "{\"ready\":true}",
+            "t.echo" => params.clone(),
+            "t.fail" => fail Error { code: CODE_CONFLICT, message: "taken", retryable: true, details: "{\"by\":1}" },
+            "t.wait" | "t.detached" => {
+                Notes.add("start ${ctx.method}")
+                let r = try std.tasks.sleep(std.time.millis(if ctx.method == "t.wait" { 5_000 } else { 200 }))
+                Notes.add("${if r is .Ok(_) { "end" } else { "cancelled" }} ${ctx.method}")
+                "true"
+            },
+            "terminal.write" | "terminal.resize" => {
+                Notes.add("${ctx.method} ${params.len()} $params")
+                "{\"ok\":true}"
+            },
+            _ => Methods.call(ctx, params)?,
+        }
+    }
+    fn open(ctx: Ctx, params: str) -> Opened fails { Error } {
+        match ctx.method {
+            "t.live" => {
+                let _ = Server.send(ctx.stream, "1")
+                .Live
+            },
+            // Sends until the client is behind, and again each time it catches up.
+            "t.flood" => {
+                flood(ctx.stream)
+                .Live
+            },
+            // Still opening while the client catches up, so the news of room comes too early.
+            "t.linger" => {
+                flood(ctx.stream)
+                let _ = try std.tasks.sleep(std.time.millis(200))
+                .Live
+            },
+            "t.refuse" => fail Error.new(CODE_NOT_FOUND, "no such thing"),
+            "terminal.attach" => {
+                Notes.add("attach $params")
+                let _ = Server.send(ctx.stream, "{\"seq\":1,\"kind\":\"data\",\"dataBase64\":\"aGVsbG8g\"}")
+                let _ = Server.send(ctx.stream, "{\"seq\":2,\"kind\":\"data\",\"dataBase64\":\"d29ybGQhCg==\"}")
+                if params.contains("exits") {
+                    let _ = Server.send(ctx.stream, "{\"seq\":3,\"kind\":\"exit\",\"exitCode\":7}")
+                    .Done
+                } else { .Live }
+            },
+            _ => Methods.open(ctx, params)?,
+        }
+    }
+    fn ready(s: Stream) {
+        Notes.add("ready")
+        flood(s)
+        Methods.ready(s)
+    }
+    fn closed(s: Stream) {
+        Notes.add("closed")
+        Methods.closed(s)
+    }
+}
+
+priv fn flood(s: Stream) needs { Server, Notes } {
+    let item = "\"${"x".repeat(100_000)}\""
+    loop {
+        match Server.send(s, item) {
+            .Ok => (),
+            .Full => { Notes.add("full"); break },
+            .Closed => break,
+        }
+    }
+}
+
+/// Serves on a free port while `body` runs with a client connected as `token`.
+priv fn with_client(token: str, body: (Client, str) -> ())
+    needs {
+        Server, Methods, Routes, Auth, Daemon, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.TlsRoots, std.os.Libc, http.HostLookup, ClientEvents,
+    } fails { ListenError, ClientError } {
+    let l = listen("127.0.0.1:0")?
+    let endpoint = Endpoint { ws_url: "ws://${l.addr}/ws", token: token.clone() }
+    let c = Client.new(ClientConfig {})
+    let r: Result<(), ClientError> = scope {
+        let server = fork { try serve() }
+        let r: Result<(), ClientError> = provide { Bootstrap.Static(endpoint) } {
+            scope {
+                let run = fork { try c.run() }
+                let r = try c.wait_connected(5_000)
+                if r is .Ok(_) { body(c, l.addr) }
+                c.close()
+                let _ = run.join_ok()
+                r
+            }
+        }
+        Server.stop()
+        let _ = server.join_ok()
+        r
+    }
+    c.release()
+    if move r is .Err(e) { fail e }
+}
+
+priv fn code_of(r: Result<str, ClientError>) -> str {
+    match r { .Ok(_) => "ok", .Err(.Rpc(e)) => e.code.clone(), .Err(e) => "$e" }
+}
+
+test "calls answer, fail and time out" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.LiteralLookup, ClientEvents.None, NotesInMemory, TestAuth("full"), Server.Live(ServerConfig {}), TestDaemon, Methods.None, TestMethods, Routes.None } {
+        with_client("full") { c, _addr => use_calls(c) }?
+        assert Notes.wrong() == ""
+    }
+}
+
+priv fn use_calls(c: Client) needs { Notes, std.sys.Clock } {
+    expect((c.call("t.echo", "{\"a\": [1, 2]}", 2_000) ?? "") == "{\"a\": [1, 2]}", "raw params")
+    expect((c.call("t.echo", "", 2_000) ?? "") == "null", "an empty result is null")
+    match try c.call("t.fail", "", 2_000) {
+        .Err(.Rpc(e)) => expect(e == Error { code: CODE_CONFLICT, message: "taken", retryable: true, details: "{\"by\":1}" }, "error fields"),
+        _ => expect(false, "t.fail fails"),
+    }
+    expect(code_of(try c.call("no.such", "", 2_000)) == CODE_NOT_FOUND, "unknown method")
+    // The caller gives up, and the handler is told.
+    expect((try c.call("t.wait", "", 50)) is .Err(.Timeout), "timeout")
+    expect(noted("cancelled t.wait", 1), "the handler is cancelled")
+    expect((c.call("t.echo", "5", 2_000) ?? "") == "5", "the connection survives")
+}
+
+test "agent tokens reach agent methods only" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.LiteralLookup, ClientEvents.None, NotesInMemory, TestAuth("full"), Server.Live(ServerConfig {}), TestDaemon, Methods.None, TestMethods, Routes.None } {
+        with_client("agent") { c, _addr => use_agent(c) }?
+        assert Notes.wrong() == ""
+    }
+}
+
+priv fn use_agent(c: Client) needs { Notes } {
+    expect(code_of(try c.call("daemon.health", "", 2_000)) == "ok", "daemon.health")
+    match try c.call("t.echo", "1", 2_000) {
+        .Err(.Rpc(e)) => expect(e == Error.new(CODE_FORBIDDEN, "method \"t.echo\" requires full scope (current scope: agent)"), "forbidden: $e"),
+        _ => expect(false, "t.echo is refused"),
+    }
+    expect(code_of(try c.call("no.such", "", 2_000)) == CODE_FORBIDDEN, "unknown methods look forbidden")
+}
+
+test "a wrong token is refused" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.LiteralLookup, ClientEvents.None, NotesInMemory, TestAuth("full"), Server.Live(ServerConfig {}), TestDaemon, Methods.None, TestMethods, Routes.None } {
+        let refused = try { with_client("nope") { _c, _addr => () }?; "" } catch { ClientError.Dial(why) => why, _ => "" }
+        assert refused.contains("401")
+    }
+}
+
+test "remote addresses need a remote token" {
+    provide { std.sys.Host, TestAuth("full"), Server.Live(ServerConfig {}) } {
+        for a in ["0.0.0.0:0", ":0", "[::]:0"] { assert (try listen(a)) is .Err(.NoRemoteAuth(_)) }
+        assert (try listen("nonsense")) is .Err(.NoRemoteAuth(_))
+        assert (try listen("[::1]:0")) is .Ok(_)
+    }
+}
+
+test "a taken port is refused, or replaced by a free one when asked" {
+    provide { std.sys.Host, TestAuth("full"), Server.Live(ServerConfig {}) } {
+        let first = listen("127.0.0.1:0")?
+        match try listen(first.addr) { .Err(e) => { assert e.is_in_use() }, .Ok(_) => { assert false } }
+        let other = listen_or_free(first.addr)?
+        assert other.addr.starts_with("127.0.0.1:") && other.addr != first.addr
+    }
+}
+
+test "streams deliver, refuse, and close once when cancelled" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.LiteralLookup, ClientEvents.None, NotesInMemory, TestAuth("full"), Server.Live(ServerConfig {}), TestDaemon, Methods.None, TestMethods, Routes.None } {
+        with_client("full") { c, _addr => use_streams(c) }?
+        // The second stream was still open when its client left.
+        assert Notes.wrong() == "" && Notes.count("closed") == 2
+    }
+}
+
+/// Opens a stream, takes up to `want` items and closes it. Gives how many came and how it ended.
+priv fn take_items(c: Client, method: str, want: u64, wait_ms: u64) -> (u64, str) {
+    let opened = try c.subscribe(method, "")
+    match move opened {
+        .Err(e) => (0, "$e"),
+        .Ok(s) => {
+            let got: u64 = 0
+            let end = "enough"
+            while got < want {
+                match try s.next(wait_ms) {
+                    .Ok(.Some(_)) => got += 1,
+                    .Ok(.None) => { end = "done"; break },
+                    .Err(e) => { end = "$e"; break },
+                }
+            }
+            s.close()
+            (got, end)
+        },
+    }
+}
+
+priv fn use_streams(c: Client) needs { Notes, std.sys.Clock } {
+    let (got, end) = take_items(c, "t.live", 2, 60)
+    expect(got == 1 && end == "context deadline exceeded", "one item, then quiet: $got $end")
+    expect(noted("closed", 1), "closing cancels")
+    let (none, why) = take_items(c, "t.refuse", 1, 2_000)
+    expect(none == 0 && why == "not_found: no such thing", "a refused stream: $why")
+    let opened = try c.subscribe("t.live", "")
+    match move opened {
+        .Err(e) => expect(false, "$e"),
+        .Ok(s) => {
+            let first = try s.next(2_000)
+            c.close()
+            let last = try s.next(2_000)
+            s.close()
+            expect(first is .Ok(.Some(_)) && last is .Err(.Closed), "closing the client ends its streams")
+        },
+    }
+}
+
+test "a client that stops reading holds back its own stream only" {
+    let config = ServerConfig { queue_limit: 1_000_000 }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.LiteralLookup, ClientEvents.None, NotesInMemory, TestAuth("full"), Server.Live(config), TestDaemon, Methods.None, TestMethods, Routes.None } {
+        with_client("full") { c, addr => read_late(c, addr) }?
+        assert Notes.wrong() == ""
+    }
+}
+
+test "a stream told to wait while it opens still goes on" {
+    let config = ServerConfig { queue_limit: 1_000_000 }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.LiteralLookup, ClientEvents.None, NotesInMemory, TestAuth("full"), Server.Live(config), TestDaemon, Methods.None, TestMethods, Routes.None } {
+        with_client("full") { c, _addr => let (got, end) = take_items(c, "t.linger", 100, 1_500); expect(got == 100, "$got items, then $end") }?
+        assert Notes.wrong() == ""
+    }
+}
+
+test "a client that takes nothing for too long is disconnected" {
+    let config = ServerConfig { queue_limit: 1_000_000, stall_ms: 300 }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.LiteralLookup, ClientEvents.None, NotesInMemory, TestAuth("full"), Server.Live(config), TestDaemon, Methods.None, TestMethods, Routes.None } {
+        with_client("full") { _c, addr => never_read(addr) }?
+        assert Notes.wrong() == ""
+    }
+}
+
+/// A raw socket, upgraded, that has asked for a flood it won't read.
+priv fn open_flood(addr: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let at = split_host_port(addr) ?? ("", 0u16)
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, at.1), .None)?
+    let head = "GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: Bearer full\r\n\r\n"
+    let sent = try std.sys.Net.send(fd, head)
+    let asked = try std.sys.Net.send(fd, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, "{\"id\":1,\"method\":\"t.flood\"}", .Some([1, 2, 3, 4])))
+    if sent is .Err(_) || asked is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        fail std.sys.io(std.sys.IoKind.BrokenPipe, addr)
+    }
+    fd
+}
+
+/// One client floods itself without reading while another is served; then a reader gets a flood.
+priv fn read_late(c: Client, addr: str) needs { Notes, std.sys.Net, std.sys.Clock } {
+    let opened = try open_flood(addr)
+    match move opened {
+        .Err(e) => expect(false, "$e"),
+        .Ok(fd) => {
+            expect(noted("full", 1), "the flood is held back")
+            std.sys.Clock.sleep(std.time.millis(100))
+            let stuck = Notes.count("full")
+            for i in 0..50u64 { expect((c.call("t.echo", "$i", 1_000) ?? "") == "$i", "others are served") }
+            expect(Notes.count("full") == stuck, "nothing more is sent to it")
+            std.sys.Net.close_quiet(move fd)
+        },
+    }
+    let (got, end) = take_items(c, "t.flood", 200, 2_000)
+    expect(got == 200 && Notes.count("ready") > 0, "a reader gets the flood: $got $end")
+}
+
+priv fn never_read(addr: str) needs { Notes, Server, std.sys.Net, std.sys.Clock } {
+    let opened = try open_flood(addr)
+    match move opened {
+        .Err(e) => expect(false, "$e"),
+        .Ok(fd) => {
+            expect(noted("closed", 1), "its stream ends")
+            expect(Server.connections() == 1, "only the other client is left")
+            std.sys.Net.close_quiet(move fd)
+        },
+    }
+}
+
+test "work asked for outlives its client, other work doesn't" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.LiteralLookup, ClientEvents.None, NotesInMemory, TestAuth("full"), Server.Live(ServerConfig {}), TestDaemon, Methods.None, TestMethods, Routes.None } {
+        with_client("full") { c, _addr => leave_early(c) }?
+        assert Notes.wrong() == ""
+    }
+}
+
+priv fn leave_early(c: Client) needs { Notes, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let a = fork { let _ = try c.call("t.detached", "", 2_000) }
+        let b = fork { let _ = try c.call("t.wait", "", 2_000) }
+        expect(noted("start", 2), "both start")
+        c.close()
+        a.join_ok()
+        b.join_ok()
+    }
+    expect(noted("cancelled t.wait", 1), "a plain call is cancelled")
+    expect(noted("end t.detached", 1), "a detached call finishes")
+}
+
+test "stopping cancels what is running" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.LiteralLookup, ClientEvents.None, NotesInMemory, TestAuth("full"), Server.Live(ServerConfig {}), TestDaemon, Methods.None, TestMethods, Routes.None } {
+        let t0 = std.sys.Clock.now()
+        with_client("full") { c, _addr => stop_midway(c) }?
+        assert Notes.wrong() == "" && Notes.count("cancelled t.wait") == 20
+        assert std.sys.Clock.now() - t0 < 3_000_000_000
+    }
+}
+
+priv fn stop_midway(c: Client) needs { Notes, Server, std.sys.Clock, std.tasks.Tasks } {
+    std.tasks.parallel_for(21) { i =>
+        if i < 20 {
+            let _ = try c.call("t.wait", "", 4_000)
+        } else {
+            expect(noted("start t.wait", 20), "all start")
+            Server.stop()
+        }
+    }
+}
+
+test "terminals read, write in order, resize, detach and exit" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.LiteralLookup, ClientEvents.None, NotesInMemory, TestAuth("full"), Server.Live(ServerConfig {}), TestDaemon, Methods.None, TestMethods, Routes.None } {
+        with_client("full") { c, _addr => let r = try use_terminal(c); if r is .Err(e) { expect(false, "$e") } }?
+        assert Notes.wrong() == ""
+    }
+}
+
+priv fn use_terminal(c: Client) needs { Notes, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let t = TerminalConn.open(c, TerminalOptions { terminal_id: "term-1", client_id: "viewer-a", cols: 80, rows: 24, ack_batch: 2 })?
+    let out = std.bytes.Bytes.new()
+    while out.len() < 13 {
+        match try t.read(2_000) { .Ok(.Some(b)) => out.push_bytes(b), _ => break }
+    }
+    let wrote = try t.write("A".repeat(65_553))
+    let sized = try t.resize(120, 40)
+    let bad = try t.resize(0, 40)
+    let seq = t.last_seq()
+    t.close()
+    expect((out.to_str() ?? "") == "hello world!\n" && seq == 2, "output")
+    expect(wrote is .Ok(_) && sized is .Ok(_) && bad is .Err(_), "write and resize")
+    expect(Notes.count("attach {\"terminalId\":\"term-1\",\"cols\":80,\"rows\":24}") == 1, "attach params")
+    // Two chunks, numbered from 1.
+    let log = Notes.list()
+    expect(Notes.count("terminal.write") == 2 && log.contains("\"clientId\":\"viewer-a\",\"inputSeq\":1}") && log.contains("\"inputSeq\":2}"), "input chunks")
+    expect(log.contains("{\"terminalId\":\"term-1\",\"cols\":120,\"rows\":40,\"clientId\":\"viewer-a\"}"), "resize params")
+    expect(noted("closed", 1), "closing detaches")
+    let x = TerminalConn.open(c, TerminalOptions { terminal_id: "exits" })?
+    let n: u64 = 0
+    while (try x.read(2_000)) is .Ok(.Some(_)) { n += 1 }
+    let code = x.exit_code()
+    x.close()
+    expect(n == 2 && code == .Some(7), "exit code")
+}
