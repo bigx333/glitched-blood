@@ -1,0 +1,178 @@
+/// The system's web views as `Pages`.
+namespace nova.browse
+
+/// The scripts every page runs as its document starts: `webtarget`'s for agents, then `annotate`'s
+/// overlay, which waits until the user annotates. Make one per run of the app.
+pub struct Scripts {
+    pub webtarget: nova.webtarget.Webtarget
+    pub annotator: nova.annotate.Annotator
+}
+
+pub fn Scripts.new() -> Scripts needs { std.sys.Random } fails { nova.lifecycle.Error, std.os.Errno } {
+    Scripts { webtarget: nova.webtarget.Webtarget.new()?, annotator: nova.annotate.Annotator.new()? }
+}
+
+pub fn Scripts.preload(s: Scripts) -> str { "${s.webtarget.preload_script()}\n${s.annotator.preload_script()}" }
+
+pub struct WebOptions {
+    /// `Scripts.preload`.
+    pub preload: str
+    /// Where pages keep cookies and storage.
+    pub store: ui.webview.Store = ui.webview.Store.Default
+    /// Fills a page until it paints: the app's dark surface.
+    pub background: ui.Color = ui.Color.srgb(12, 12, 14, 1.0)
+}
+
+priv struct WebPage {
+    view: ui.webview.WebView
+    crashes: Crashes = Crashes {}
+    /// The last address told.
+    last_url: str = ""
+}
+
+priv struct WebPages {
+    pages: Vec<WebPage> = []
+    /// Told by the engine and not read yet, oldest first.
+    ready: std.VecDeque<Event> = std.VecDeque.new()
+}
+
+priv fn view_of(p: PageId) -> ui.webview.WebView { ui.webview.WebView { id: p.id } }
+
+priv fn new_web_pages() -> std.sync.Mutex<WebPages> { std.sync.Mutex.new(WebPages {}) }
+priv fn drop_web_pages(move m: std.sync.Mutex<WebPages>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+/// Pages as web views of the window that shows them.
+pub layer Pages.Web(move options: WebOptions): Pages needs { ui.webview.WebHost } {
+    let known: std.sync.Mutex<WebPages> = new_web_pages()
+    defer drop_web_pages(move known)
+
+    fn open(url: str) -> PageId fails { Error } {
+        let view = ui.webview.open(ui.webview.Options {
+            url: url.clone(),
+            background: .Some(options.background),
+            scripts: [ui.webview.UserScript { source: options.preload.clone() }],
+            store: options.store.clone(),
+        }) catch { ui.webview.OpenError.Refused => fail Error { message: "The system's web view refused $url." } }
+        std.sync.Mutex.with(known) { mut s => s.pages.push(WebPage { view }) }
+        PageId { id: view.id }
+    }
+    fn load(page: PageId, url: str) fails { Error } {
+        asked(known, page)
+        if !view_of(page).load(url) { fail Error { message: "$url is not an address." } }
+    }
+    fn load_html(page: PageId, html: str) { view_of(page).load_html(html) }
+    fn reload(page: PageId) {
+        asked(known, page)
+        view_of(page).reload()
+    }
+    fn stop(page: PageId) { view_of(page).stop() }
+    fn back(page: PageId) {
+        asked(known, page)
+        let _ = view_of(page).back()
+    }
+    fn forward(page: PageId) {
+        asked(known, page)
+        let _ = view_of(page).forward()
+    }
+    fn state(page: PageId) -> PageState {
+        let s = view_of(page).state()
+        PageState { loading: s.loading, can_go_back: s.can_go_back, can_go_forward: s.can_go_forward }
+    }
+    fn eval(page: PageId, js: str) -> u64 { view_of(page).eval(js) }
+    fn capture(page: PageId) -> u64 { view_of(page).snapshot() }
+    fn zoom(page: PageId, factor: f64) { view_of(page).zoom(factor) }
+    fn close(page: PageId) {
+        view_of(page).close()
+        std.sync.Mutex.with(known) { mut s =>
+            s.pages.retain { p => p.view.id != page.id }
+            let kept: std.VecDeque<Event> = std.VecDeque.new()
+            while s.ready.pop_front() is .Some(e) { if page_of(e) != .Some(page) { kept.push_back(e.clone()) } }
+            s.ready = kept
+        }
+    }
+    fn next() -> Option<Event> {
+        std.sync.Mutex.with(known) { mut s =>
+            while s.ready.is_empty() {
+                match ui.webview.next_event() { .Some(e) => hear(mut s, e), .None => break }
+            }
+            s.ready.pop_front()
+        }
+    }
+}
+
+priv fn asked(known: std.sync.Mutex<WebPages>, page: PageId) {
+    std.sync.Mutex.with(known) { mut s =>
+        if find_page(s, view_of(page)) is .Some(at) { crashes_asked(mut s.pages[at].crashes) }
+    }
+}
+
+/// The page an event is about, if it is about one.
+priv fn page_of(e: Event) -> Option<PageId> {
+    match e {
+        .Navigated { page, .. } | .Titled { page, .. } | .Failed { page, .. } | .Opened { page, .. } | .Changed { page } => .Some(page),
+        .Evaluated { .. } | .Captured { .. } => .None,
+    }
+}
+
+/// Pages made with `load_html` are at none, as is the page saying a load failed.
+priv fn is_nowhere(url: str) -> bool { url.starts_with("about:") || url.starts_with("data:") }
+
+/// Turns what the web view did into what the page tells.
+priv fn hear(mut s: WebPages, e: ui.webview.Event) needs { ui.webview.WebHost } {
+    match e {
+        .Evaluated { request, ok, text, .. } => {
+            s.ready.push_back(.Evaluated { request, answer: if ok { .Ok(text.clone()) } else { .Err(text.clone()) } })
+        },
+        .Snapshot { request, png, why, .. } => {
+            let answer: Result<Vec<u8>, CaptureError> =
+                if !png.is_empty() { .Ok(png.clone()) } else if why.is_empty() { .Err(.NotLaidOut) } else { .Err(.Failed { why: why.clone() }) }
+            s.ready.push_back(.Captured { request, answer })
+        },
+        .Loading { view, loading } => { if loading { tell(mut s, view, .Changed { page: PageId { id: view.id } }) } },
+        .Navigated { view, url } => { if !is_nowhere(url) { arrived(mut s, view, url) } },
+        .Loaded { view, .. } => {
+            sync_address(mut s, view)
+            tell(mut s, view, .Changed { page: PageId { id: view.id } })
+        },
+        .Titled { view, title } => {
+            sync_address(mut s, view)
+            tell(mut s, view, .Titled { page: PageId { id: view.id }, title: title.clone() })
+        },
+        .Failed { view, url, code, why } => { if !ui.webview.is_cancelled(code) { load_failed(mut s, view, url, why) } },
+        .WindowOpen { view, url } => tell(mut s, view, .Opened { page: PageId { id: view.id }, url: url.clone() }),
+        .Gone { view, url } => {
+            let at = find_page(s, view) ?? return
+            if crashes_gone(mut s.pages[at].crashes, url) { view.reload() }
+            else { load_failed(mut s, view, url, "The page crashed again as it reloaded.") }
+        },
+        .UrlChanged { .. } | .Message { .. } | .Request { .. } | .RequestCancelled { .. } | .Downloaded { .. } => (),
+    }
+}
+
+priv fn find_page(s: WebPages, view: ui.webview.WebView) -> Option<u64> { s.pages.find_index({ p => p.view == view }) }
+
+/// Queues `e`, unless its page has closed.
+priv fn tell(mut s: WebPages, view: ui.webview.WebView, move e: Event) {
+    if find_page(s, view) is .Some(_) { s.ready.push_back(move e) }
+}
+
+priv fn load_failed(mut s: WebPages, view: ui.webview.WebView, url: str, why: str) {
+    let page = PageId { id: view.id }
+    tell(mut s, view, .Failed { page, url: if url.starts_with("about:") { "" } else { url.clone() }, why: why.clone() })
+    tell(mut s, view, .Changed { page })
+}
+
+priv fn arrived(mut s: WebPages, view: ui.webview.WebView, url: str) {
+    let at = find_page(s, view) ?? return
+    s.pages[at].last_url = url.clone()
+    crashes_committed(mut s.pages[at].crashes, url)
+    s.ready.push_back(.Navigated { page: PageId { id: view.id }, url: url.clone() })
+}
+
+/// Tells of an address the page took on without loading a document (`history.pushState`).
+priv fn sync_address(mut s: WebPages, view: ui.webview.WebView) needs { ui.webview.WebHost } {
+    let at = find_page(s, view) ?? return
+    let url = view.url()
+    if !(url.starts_with("http://") || url.starts_with("https://")) || url == s.pages[at].last_url { return }
+    arrived(mut s, view, url)
+}
