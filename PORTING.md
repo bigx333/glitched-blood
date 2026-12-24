@@ -13,7 +13,11 @@ Goal: the same product. Same UI, same wire protocol, same database, same CLI and
 3. **No silent gaps.** Never stub, fake or hardcode a result to look finished. If something can't be done, fail with a clear error, add a row to `GAPS.md` (what, why, original file) and report it.
 4. **Stay in your directories.** Each package has one owner at a time. Need a change elsewhere? Report it. Changes under `pkg/` go in `pkg/UPSTREAM.md`.
 5. **Colors, type, spacing and radii come from `app/theme`**, never literals in views.
-6. **Never touch real user state:** no `~/.glitched-nova*`, no ports 28480/28481/27480/27481, no Keychain (`NOVA_DISABLE_KEYCHAIN=1`), no real provider logins or paid API calls. Use temp dirs and port 0. Stop only processes you started, by PID.
+6. **Never touch real user state.** The user's own Nova runs on this machine, on `~/.glitched-nova` and port 28480. A Nova program started without a data directory opens those files, replaces that daemon and migrates its database; an unknown word or a lone flag opens the window. This happened once, through `nova-go serve --help`. So:
+   - Start every Nova program (`nova`, `novad`, `nova-go`, anything you built, any test or script that starts one) with **both** `HOME=<temp dir>` and `--data-dir <temp dir>`, and `--port 0`. To read about a command, read its source, not `<command> --help`.
+   - `reference/nova-go` and `reference/novad-go` refuse to run otherwise. Don't call `reference/bin/` directly. Programs you build have no such guard.
+   - No `~/.glitched-nova*`, no ports 28480/28481/27480/27481, no Keychain (`NOVA_DISABLE_KEYCHAIN=1`), no real provider logins or paid API calls. Stop only processes you started, by PID.
+   - If it goes wrong anyway: stop, change nothing more, and report exactly what you ran and when.
 7. **Be light on the machine:** about twenty agents share 18 cores and 48 GB. Run every `build`, `check`, `test` and `lint` through `/Users/ncamargo/Projects/glitched-nova-blood/tools/blood` instead of the compiler itself: same arguments, but at most six run at once and the rest wait. Leave room for waiting in your timeouts. Test the files you touch while iterating, and the whole package once at the end. One conformance run at a time per agent.
 8. **One shared checkout.** Everyone works in `/Users/ncamargo/Projects/glitched-nova-blood` at the same time, on `main`. So:
    - `cd` there in every command, or use absolute paths. Your session starts in the original's directory, which is read-only for you.
