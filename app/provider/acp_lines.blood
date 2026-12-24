@@ -1,0 +1,370 @@
+/// What an ACP agent says.
+namespace nova.provider
+
+priv fn acp_line(mut m: AcpState, mut l: Link, line: str) needs { std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let x = nova.protocol.decode<RpcLine>(line) ?? return
+    if x.method.is_empty() {
+        if !rpc_has_id(x) { return }
+        let id = rpc_number(x) ?? return
+        if id == m.loading { m.loading = "" }
+        if settle(mut l, id, rpc_reply(x, "acp")) is .Driver(_) && id == m.prompt { acp_prompt_over(mut m, mut l, x, line) }
+    } else if rpc_has_id(x) {
+        acp_asks(mut m, mut l, x, line)
+    } else if x.method == "session/update" {
+        acp_update(mut m, mut l, x.params.text(), line)
+    }
+}
+
+// The end of a turn, and of the process
+
+@derive(nova.protocol.Wire)
+priv struct AcpCost { amount: f64 = 0.0, currency: str = "" }
+
+@derive(nova.protocol.Wire)
+priv struct AcpUsage {
+    used: i64 = 0
+    size: i64 = 0
+    input_tokens: i64 = 0
+    output_tokens: i64 = 0
+    cached_read_tokens: i64 = 0
+    cached_write_tokens: i64 = 0
+    thought_tokens: i64 = 0
+    reasoning_tokens: i64 = 0
+    total_tokens: i64 = 0
+    cost: Option<AcpCost> = .None
+}
+
+@derive(nova.protocol.Wire)
+priv struct AcpPromptMeta { usage: Option<AcpUsage> = .None }
+
+@derive(nova.protocol.Wire)
+priv struct AcpPromptResult {
+    stop_reason: str = ""
+    usage: Option<AcpUsage> = .None
+    @nova.protocol.Wire(name: "_meta") meta: Option<AcpPromptMeta> = .None
+}
+
+/// The usage and how full the context is. `None` when there's nothing to tell.
+priv fn acp_usage(p: AcpUsage) -> Option<UsageUpdate> {
+    let reasoning = if p.thought_tokens == 0 { p.reasoning_tokens } else { p.thought_tokens }
+    let total = p.total_tokens
+    if total == 0 { total = p.input_tokens + p.output_tokens + reasoning }
+    if total == 0 && p.used > 0 { total = p.used }
+    let u = nova.protocol.TokenUsage {
+        input_tokens: p.input_tokens, output_tokens: p.output_tokens, cache_read_tokens: p.cached_read_tokens, cache_write_tokens: p.cached_write_tokens,
+        reasoning_tokens: reasoning, total_tokens: total,
+    }
+    if p.cost is .Some(x) && (x.currency.is_empty() || same_fold(x.currency, "USD")) { u.estimated_cost_usd = x.amount }
+    let out = UsageUpdate { usage: u }
+    if p.size > 0 {
+        let used = if p.used == 0 { total } else { p.used }
+        let percent = std.num.min<f64>(used.to_f64() / p.size.to_f64() * 100.0, 100.0)
+        out.context_usage = .Some(nova.protocol.ContextUsage { used_tokens: used, limit_tokens: p.size, percent_used: percent })
+    }
+    let is_blank = u.total_tokens == 0 && u.input_tokens == 0 && u.output_tokens == 0 && out.context_usage is .None
+    if is_blank { .None } else { .Some(out) }
+}
+
+priv fn acp_prompt_over(mut m: AcpState, mut l: Link, x: RpcLine, line: str) needs { std.sys.Clock } {
+    let done = TurnCompleted { turn_id: m.turn_id.clone(), message_id: m.message_id.clone(), outcome: "settled" }
+    m.turn_id = ""
+    m.message_id = ""
+    m.prompt = ""
+    if x.error is .Some(e) {
+        done.outcome = "error"
+        done.error = e.message.clone()
+        if l.control.stop_requested || lower(e.message).contains("cancel") {
+            done.outcome = "interrupted"
+        } else {
+            emit_raw(mut l, line, .Error(ErrorEvent { code: "acp_${e.code}", message: e.message.clone() }))
+        }
+    } else {
+        let p = read_prompt_result(x.result.text())
+        let meta = p.meta ?? AcpPromptMeta {}
+        let told = if p.usage is .Some(_) { p.usage.clone() } else { meta.usage.clone() }
+        if told is .Some(u) && acp_usage(u) is .Some(update) {
+            done.usage = .Some(update.usage)
+            emit_raw(mut l, line, .UsageUpdate(update.clone()))
+        }
+        done.stop_reason = trimmed(p.stop_reason)
+        if same_fold(done.stop_reason, "cancelled") || same_fold(done.stop_reason, "canceled") || l.control.stop_requested { done.outcome = "interrupted" }
+    }
+    emit_raw(mut l, line, .TurnCompleted(done))
+    control_end(mut l.control)
+}
+
+/// Reads a result; parts of the wrong type are left out.
+priv fn read_prompt_result(raw: str) -> AcpPromptResult {
+    if (try nova.protocol.decode<AcpPromptResult>(raw)) is .Ok(p) { return p.clone() }
+    let v = parse_object(raw)
+    AcpPromptResult { stop_reason: str_at(v, "stopReason"), usage: lenient_usage(v), meta: .Some(AcpPromptMeta { usage: lenient_usage(sub(v, "_meta")) }) }
+}
+
+priv fn lenient_usage(v: std.json.Value) -> Option<AcpUsage> {
+    let u = v.get_view("usage") ?? return .None
+    if u.is_null() { return .None }
+    let cost = sub(u, "cost")
+    .Some(AcpUsage {
+        used: whole_at(u, "used"), size: whole_at(u, "size"), input_tokens: whole_at(u, "inputTokens"), output_tokens: whole_at(u, "outputTokens"),
+        cached_read_tokens: whole_at(u, "cachedReadTokens"), cached_write_tokens: whole_at(u, "cachedWriteTokens"), thought_tokens: whole_at(u, "thoughtTokens"),
+        reasoning_tokens: whole_at(u, "reasoningTokens"), total_tokens: whole_at(u, "totalTokens"),
+        cost: if cost.is_null() { .None } else { .Some(AcpCost { amount: nova.protocol.value_number(member(cost, "amount") ?? .Null) ?? 0.0, currency: str_at(cost, "currency") }) },
+    })
+}
+
+/// The whole number at `key`, or 0.
+priv fn whole_at(v: std.json.Value, key: str) -> i64 {
+    let n: Option<i64> = try nova.protocol.decode<i64>(nova.protocol.encode(member(v, key) ?? .Null))
+    n ?? 0
+}
+
+priv fn acp_exit(mut m: AcpState, mut l: Link, how: std.sys.Exit) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for i in 0..m.items.len() {
+        let x = m.items.value_at(i) ?? break
+        let u = tool_update(x.id, x.name, x.kind, .Failed)
+        u.title = x.title.clone()
+        u.duration_ms = ((now - x.started_at) / 1_000_000).to_i64()
+        u.error = "session exited before tool call completed"
+        emit(mut l, .ToolCallUpdate(u))
+    }
+    m.items = std.OrderedMap.new()
+    for i in 0..m.requests.len() {
+        let r = m.requests.value_at(i) ?? break
+        emit(mut l, .RuntimeRequest(nova.protocol.RuntimeRequest { status: .Canceled, ..r.request.clone() }))
+    }
+    m.requests = std.OrderedMap.new()
+    let (turn_id, message_id) = (m.turn_id.clone(), m.message_id.clone())
+    m.turn_id = ""
+    m.message_id = ""
+    settle_turn(mut l, turn_id, message_id, how)
+}
+
+// Requests
+
+priv fn acp_asks(mut m: AcpState, mut l: Link, x: RpcLine, line: str) needs { std.os.Libc, std.sys.Clock, std.sys.Random } {
+    if x.method != "session/request_permission" {
+        // Nova offers no files or terminals. An answer keeps the agent from waiting.
+        let _ = try write_rpc_answer(mut l, x.id, "error", object([("code", int(-32601)), ("message", text("unsupported client method: ${x.method}"))]))
+        return
+    }
+    let v = parse_object(x.params.text())
+    let choices = [AcpChoice { option_id: str_at(o, "optionId"), name: str_at(o, "name"), kind: str_at(o, "kind") } for o in list_at(v, "options")]
+    if l.req.permission_mode is .FullAccess {
+        let _ = try write_rpc_answer(mut l, x.id, "result", acp_outcome(acp_choose(choices, object([("decision", text("allow_once"))]))))
+        return
+    }
+    let call = sub(v, "toolCall")
+    // The input as the agent wrote it, whatever it is.
+    let raw = raw_at(raw_at(x.params.text(), "toolCall"), "rawInput")
+    if raw == "null" { raw = "" }
+    let input = parse_object(raw)
+    let title = trimmed(str_at(call, "title"))
+    let tool = first_non_empty([trimmed(str_at(call, "kind")), title.clone(), "tool"])
+    let number = without_quotes_around(x.id.text())
+    let about = summarize_tool_input(tool, input, raw)
+    let r = nova.protocol.RuntimeRequest {
+        id: if number.is_empty() { new_id("acp_req_") } else { "acp_req_$number" }, thread_id: l.req.thread_id.clone(), run_id: l.req.run_id.clone(),
+        tool_call_id: str_at(call, "toolCallId"), kind: .Permission, status: .Pending, title: if title.is_empty() { "Allow $tool" } else { title },
+        description: if about == tool { "" } else { about }, tool_name: tool, command: acp_command(input),
+        target_path: std.text.join(acp_paths([str_at(p, "path") for p in list_at(call, "locations")], input), ", "), created_at: nova.protocol.Time.now(),
+    }
+    m.requests.insert(r.id.clone(), AcpRequest { id: x.id.clone(), choices, request: r.clone() })
+    emit_raw(mut l, line, .RuntimeRequest(r))
+}
+
+/// The value at `key` of an object as it was written, or blank.
+priv fn raw_at(raw: str, key: str) -> str {
+    let all = nova.protocol.decode<Map<str, nova.protocol.RawJson>>(raw) ?? return ""
+    match all.lookup(key) { .Some(x) => trimmed(x.text()), .None => "" }
+}
+
+priv fn acp_command(input: std.json.Value) -> str {
+    for key in ["command", "cmd", "CommandLine", "commandLine"] {
+        let s = trimmed(str_at(input, key))
+        if !s.is_empty() { return s }
+    }
+    ""
+}
+
+/// The files a call names: where it says it works, then those in its input.
+priv fn acp_paths(places: Vec<str>, input: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in places { add_path(mut out, p) }
+    for p in touched_paths(input) { add_path(mut out, p) }
+    for key in ["TargetFile", "AbsolutePath", "DirectoryPath", "SearchPath", "Path"] { add_path(mut out, str_at(input, key)) }
+    out
+}
+
+// Updates
+
+@derive(nova.protocol.Wire)
+priv struct AcpUpdateFrame { session_id: str = "", update: nova.protocol.RawJson = nova.protocol.RawJson.none() }
+
+@derive(nova.protocol.Wire)
+priv struct AcpUpdateHead { session_update: str = "" }
+
+@derive(nova.protocol.Wire)
+priv struct AcpModeUpdate { current_mode_id: str = "" }
+
+priv fn acp_update(mut m: AcpState, mut l: Link, params: str, line: str) needs { std.sys.Clock } {
+    let raw = (nova.protocol.decode<AcpUpdateFrame>(params) ?? return).update.text()
+    if raw.is_empty() { return }
+    let kind = (nova.protocol.decode<AcpUpdateHead>(raw) ?? return).session_update
+    if kind == "available_commands_update" {
+        // These come while an old session is loaded, too.
+        let all = nova.protocol.decode<AcpCommands>(raw) ?? return
+        acp_commands(mut m, [x.name.clone() for x in all.available_commands])
+        return
+    }
+    if !m.loading.is_empty() { return }
+    match kind {
+        "agent_message_chunk" => {
+            let said = acp_chunk(raw)
+            if !said.is_empty() { emit_raw(mut l, line, .TextDelta(TextDelta { message_id: m.message_id.clone(), delta: said })) }
+        },
+        "agent_thought_chunk" => {
+            let said = acp_chunk(raw)
+            if !said.is_empty() { emit_raw(mut l, line, .ReasoningDelta(TextDelta { message_id: m.message_id.clone(), delta: said })) }
+        },
+        "tool_call" | "tool_call_update" => acp_tool(mut m, mut l, raw, line),
+        "plan" => {
+            let plan = acp_plan(raw)
+            if !plan.is_empty() { emit_raw(mut l, line, .ReasoningDelta(TextDelta { message_id: m.message_id.clone(), delta: plan })) }
+        },
+        "usage_update" => if acp_usage(nova.protocol.decode<AcpUsage>(raw) ?? return) is .Some(u) { emit_raw(mut l, line, .UsageUpdate(u.clone())) },
+        "config_option_update" => acp_new_options(mut m, (nova.protocol.decode<AcpOptions>(raw) ?? return).config_options),
+        "current_mode_update" => m.mode = first_non_empty([(nova.protocol.decode<AcpModeUpdate>(raw) ?? return).current_mode_id, m.mode.clone()]),
+        _ => (),
+    }
+}
+
+@derive(nova.protocol.Wire)
+priv struct AcpChunk { content: nova.protocol.RawJson = nova.protocol.RawJson.none(), text: str = "", delta: str = "" }
+
+@derive(nova.protocol.Wire)
+priv struct AcpContent { r#type: str = "", text: str = "", content: nova.protocol.RawJson = nova.protocol.RawJson.none(), path: str = "" }
+
+priv fn acp_chunk(raw: str) -> str {
+    let x = nova.protocol.decode<AcpChunk>(raw) ?? return ""
+    first_non_empty([acp_text(x.content.text()), x.text.clone(), x.delta.clone()])
+}
+
+/// The text in a content value: a string, a list, or a block that has text, content or a diff.
+priv fn acp_text(raw: str) -> str {
+    let r = trimmed(raw)
+    if r.starts_with("\"") { return nova.protocol.decode<str>(r) ?? "" }
+    if r.starts_with("[") {
+        let out: str = ""
+        for x in nova.protocol.decode<Vec<nova.protocol.RawJson>>(r) ?? [] { out.push(acp_text(x.text())) }
+        return out
+    }
+    if !r.starts_with("{") { return "" }
+    let x = nova.protocol.decode<AcpContent>(r) ?? return ""
+    if !x.text.is_empty() { return x.text.clone() }
+    if !x.content.is_none() { return acp_text(x.content.text()) }
+    if x.r#type == "diff" && !x.path.is_empty() { "Updated ${x.path}" } else { "" }
+}
+
+@derive(nova.protocol.Wire)
+priv struct AcpPlace { path: str = "", line: Option<i64> = .None }
+
+@derive(nova.protocol.Wire)
+priv struct AcpToolUpdate {
+    tool_call_id: str = ""
+    title: str = ""
+    kind: str = ""
+    status: str = ""
+    raw_input: nova.protocol.RawJson = nova.protocol.RawJson.none()
+    raw_output: nova.protocol.RawJson = nova.protocol.RawJson.none()
+    content: nova.protocol.RawJson = nova.protocol.RawJson.none()
+    locations: Vec<AcpPlace> = []
+    error: str = ""
+}
+
+/// News about a tool call. It may leave out what was said before.
+priv fn acp_tool(mut m: AcpState, mut l: Link, raw: str, line: str) needs { std.sys.Clock } {
+    let p = nova.protocol.decode<AcpToolUpdate>(raw) ?? return
+    let id = trimmed(p.tool_call_id)
+    if id.is_empty() { return }
+    let given = trimmed(p.raw_input.text())
+    if given == "null" { given = "" }
+    let input = parse_object(given)
+    let x = m.items.remove(id) ?? AcpItem { id: id.clone(), started_at: std.sys.Clock.now() }
+    if !p.title.is_empty() { x.title = p.title.clone() }
+    let has_kind = !x.kind.text().is_empty()
+    if !p.kind.is_empty() || !has_kind {
+        x.name = first_non_empty([x.name.clone(), p.title.clone(), p.kind.clone()])
+        x.kind = acp_tool_kind(p.kind, x.name)
+    }
+    x.name = first_non_empty([x.name.clone(), x.title.clone()])
+    x.title = first_non_empty([x.title.clone(), x.name.clone()])
+    if !given.is_empty() {
+        x.input = given.clone()
+        x.summary = summarize_tool_input(x.name, input, given)
+    }
+    let paths = acp_paths([q.path.clone() for q in p.locations], input)
+    if !paths.is_empty() { x.touched_paths = paths }
+
+    let output = acp_output(p.raw_output.text(), p.content.text())
+    let phase: nova.protocol.TurnItemPhase = match folded(p.status) {
+        "pending" => .Forming,
+        "completed" | "done" | "succeeded" => .Done,
+        "failed" | "error" | "cancelled" | "canceled" => .Failed,
+        _ => .Running,
+    }
+    let u = tool_update(id, x.name, x.kind, phase)
+    u.title = x.title.clone()
+    u.input_summary = x.summary.clone()
+    u.input_json = x.input.clone()
+    u.touched_paths = x.touched_paths.clone()
+    u.output_preview = truncate_preview(output, 500)
+    u.error = trimmed(p.error)
+    if phase is .Failed && u.error.is_empty() { u.error = if output.is_empty() { "tool call ${trimmed(p.status)}" } else { truncate_preview(output, 300) } }
+    if phase is .Done | .Failed { u.duration_ms = ((std.sys.Clock.now() - x.started_at) / 1_000_000).to_i64() } else { m.items.insert(id, x) }
+    emit_raw(mut l, line, .ToolCallUpdate(u))
+}
+
+priv fn acp_tool_kind(kind: str, name: str) -> nova.protocol.TurnItemKind {
+    match folded(kind) {
+        "execute" => .Command,
+        "edit" | "delete" | "move" => .FileEdit,
+        "read" => .FileRead,
+        "search" => .Search,
+        "fetch" => .WebSearch,
+        "mcp" => .MCPTool,
+        _ => classify_tool_kind(name),
+    }
+}
+
+/// What a tool gave back: its raw output, in the usual places or as it is, else the content.
+priv fn acp_output(raw: str, content: str) -> str {
+    let r = trimmed(raw)
+    if r.is_empty() || r == "null" { return acp_text(content) }
+    let said: Option<str> = (try nova.protocol.decode<str>(r)).ok()
+    if said is .Some(s) && !s.is_empty() { return s.clone() }
+    let v = parse_object(r)
+    for key in ["output", "stdout", "text", "result", "message", "error"] {
+        let s = str_at(v, key)
+        if !trimmed(s).is_empty() { return s }
+    }
+    r
+}
+
+@derive(nova.protocol.Wire)
+priv struct AcpPlanEntry { content: str = "", priority: str = "", status: str = "" }
+
+@derive(nova.protocol.Wire)
+priv struct AcpPlan { entries: Vec<AcpPlanEntry> = [] }
+
+/// The agent's plan as a checklist.
+priv fn acp_plan(raw: str) -> str {
+    let out: str = ""
+    for e in (nova.protocol.decode<AcpPlan>(raw) ?? AcpPlan {}).entries {
+        let what = trimmed(e.content)
+        if what.is_empty() { continue }
+        let box: str = match folded(e.status) { "completed" | "done" => "[x]", "in_progress" => "[-]", _ => "[ ]" }
+        out.push("- $box $what\n")
+    }
+    if out.is_empty() { "" } else { "Plan:\n$out" }
+}

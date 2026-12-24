@@ -1,0 +1,455 @@
+/// An ACP agent's session: starting it, and what callers ask of it. What it says is read in
+/// `acp_lines.blood`.
+namespace nova.provider
+
+/// How long a resumed session may take to say which commands it has.
+priv const COMMANDS_NS: u64 = 60_000_000
+/// The answer to `session/prompt`, which ends the turn.
+priv const ACP_PROMPT: u64 = 1
+
+/// A tool call that isn't complete.
+priv struct AcpItem {
+    id: str
+    kind: nova.protocol.TurnItemKind = .Unknown("")
+    name: str = ""
+    title: str = ""
+    summary: str = ""
+    input: str = ""
+    touched_paths: Vec<str> = []
+    started_at: u64
+}
+
+@derive(nova.protocol.Wire)
+priv struct AcpChoice { option_id: str = "", name: str = "", kind: str = "" }
+
+/// An approval the agent waits on.
+priv struct AcpRequest {
+    id: nova.protocol.RawJson
+    choices: Vec<AcpChoice>
+    request: nova.protocol.RuntimeRequest
+}
+
+priv struct AcpState {
+    provider_session_id: str = ""
+    has_images: bool = true
+    options: Vec<AcpOption> = []
+    models: Vec<AcpValue> = []
+    modes: Vec<AcpValue> = []
+    model: str = ""
+    mode: str = ""
+    effort: str = ""
+    is_resumed: bool = false
+    had_turn: bool = false
+    /// The `session/load` that isn't answered; until then the agent repeats the old conversation.
+    loading: str = ""
+    turn_id: str = ""
+    message_id: str = ""
+    /// The `session/prompt` that isn't answered.
+    prompt: str = ""
+    requests: std.OrderedMap<str, AcpRequest> = std.OrderedMap.new()
+    items: std.OrderedMap<str, AcpItem> = std.OrderedMap.new()
+    /// The agent's slash commands, once it told them.
+    commands: Option<Vec<str>> = .None
+}
+
+priv fn acp_start(c: Core, i: u64, m: AcpConfig, req: SessionRequest, events: std.sync.Sink<AgentEvent>) -> Session
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    if req.disable_tools { fail Error.with(.Unsupported, "acp provider cannot enforce a tool-free read-only review boundary") }
+    let bin = resolve_binary(c.env, m.binary_path, m.default_binary)?
+    let args = m.base_args.clone()
+    if req.permission_mode is .FullAccess { for a in m.full_access_args { args.push(a.clone()) } }
+    for a in m.extra_args { args.push(a.clone()) }
+    for a in req.extra_args { args.push(a.clone()) }
+    let cwd = acp_cwd(c.env, req.cwd)
+    let pipes = start_cli(Command { program: bin, args, cwd: cwd.clone(), env: command_env(c.env, [m.env.clone(), req.env.clone()]) }, "${m.default_binary} acp")?
+    let s = match (try adopt(c, m.driver_id, i, req, events, Driver { acp: [AcpState {}] }, .Some(pipes), m.kill_grace_ms, m.heartbeat_ms)) {
+        .Ok(x) => x,
+        .Err(e) => { abandon(pipes); fail e.clone() },
+    }
+    if (try acp_handshake(c, s, i, m, req, cwd)) is .Err(e) {
+        release_session(c, s)
+        fail e.clone()
+    }
+    s
+}
+
+/// `e` with `what` before it and what the agent printed after it.
+priv fn acp_failure(c: Core, s: Session, e: Error, what: str) -> Error {
+    let said = at(c, s).with { mut slot => if has(slot, s) { stderr_text(slot.link) } else { "" } }
+    let out = e.wrap(what)
+    if !said.is_empty() { out.message = "${out.message} (${truncate_preview(said, 300)})" }
+    out
+}
+
+/// Introduces Nova, opens the session or an old one, and sets the model, the mode and the effort.
+priv fn acp_handshake(c: Core, s: Session, i: u64, m: AcpConfig, req: SessionRequest, cwd: str)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let hello = match (try call(c, s, "initialize", .Some(acp_hello()))) { .Ok(r) => parse_object(r.text()), .Err(e) => fail acp_failure(c, s, e, "acp initialize") }
+    let can = sub(hello, "agentCapabilities")
+    let mcp = sub(can, "mcpCapabilities")
+    let servers = acp_mcp_servers(req.mcp_config_path, mcp.get_view("http") is .Some(.Bool(true)), mcp.get_view("sse") is .Some(.Bool(true)))
+    let old = trimmed(req.provider_session_id)
+    if req.resume_only && old.is_empty() { fail Error.with(.CompactDeclined, "missing acp session id for resume-only compaction") }
+
+    let place: Vec<(str, std.json.Value)> = [("cwd", text(cwd)), ("mcpServers", servers)]
+    let back = place.clone()
+    back.push(("sessionId", text(old)))
+    let opened: Option<nova.protocol.RawJson> = .None
+    if !old.is_empty() && can.get_view("loadSession") is .Some(.Bool(true)) { opened = (try acp_load(c, s, object(back.clone()))).ok() }
+    // Some agents can resume without loading.
+    if opened is .None && req.resume_only { opened = (try call(c, s, "session/resume", .Some(object(back)))).ok() }
+    let is_resumed = opened is .Some(_)
+    if !is_resumed {
+        if std.tasks.scope_cancelled() { fail Error.of(.Cancelled) }
+        if req.resume_only { fail Error.with(.CompactDeclined, "could not resume acp session ${nova.protocol.go_quoted(old)}") }
+        opened = match (try call(c, s, "session/new", .Some(object(place)))) {
+            .Ok(r) => .Some(r.clone()),
+            .Err(e) => fail if is_auth_error(e) { Error.with(.NotAuthenticated, acp_login_hint(m)) } else { acp_failure(c, s, e, "acp session/new") },
+        }
+    }
+    let raw = opened ?? nova.protocol.RawJson.none()
+    let info = read_acp_session(raw.text())
+    let id = first_non_empty([trimmed(info.session_id), if is_resumed { old.clone() } else { new_id("acp_") }])
+    at(c, s).with { mut slot =>
+        if is_acp(slot, s) {
+            acp_opened(mut slot.driver.acp[0], info, id, is_resumed)
+            slot.driver.acp[0].has_images = acp_takes_images(hello)
+        }
+    }
+
+    // A session that won't change these still works.
+    if !normalize_wire_model(req.model).is_empty() { let _ = try acp_set_model(c, s, req.model) }
+    let _ = try acp_set_mode(c, s, req.permission_mode)
+    let _ = try acp_set_effort(c, s, req.effort.text())
+    let runs = at(c, s).with { mut slot => if is_acp(slot, s) { slot.driver.acp[0].model.clone() } else { "" } }
+    if runs.is_empty() { runs = normalize_wire_model(req.model) }
+
+    if req.resume_only {
+        if !is_antigravity_gemini_model(runs) { fail Error.with(.CompactDeclined, "model ${nova.protocol.go_quoted(runs)} is not eligible for idle compaction") }
+        if acp_offers(c, s, "compact")? is .Some(false) { fail Error.with(.CompactDeclined, "session does not offer /compact command") }
+    }
+    see_acp_model(c, i, runs)
+    at(c, s).with { mut slot =>
+        if has(slot, s) {
+            let started = SessionStarted { provider_id: m.driver_id.clone(), provider_session_id: id, model: runs, cwd: cwd.clone(), resumed: is_resumed }
+            emit_from(mut slot.link, "", raw, .SessionStarted(started))
+        }
+    }
+    ring(c)
+}
+
+/// Loads an old session. What the agent repeats of it before the answer isn't reported.
+priv fn acp_load(c: Core, s: Session, params: std.json.Value) -> nova.protocol.RawJson needs { std.os.Libc } fails { Error } {
+    let inbox: std.sync.Channel<Reply> = std.sync.Channel.new<Reply>(1)
+    let sent = at(c, s).with { mut slot =>
+        if !is_acp(slot, s) { Result<(), Error>.Err(Error.of(.SessionClosed)) } else {
+            let r = try send_request(mut slot.link, "session/load", .Some(params.clone()), .Caller(inbox.sink()), 0)
+            if r is .Ok(_) { slot.driver.acp[0].loading = "${slot.link.next_id}" }
+            r
+        }
+    }
+    await_reply(c, move inbox, sent)?
+}
+
+priv fn acp_opened(mut m: AcpState, info: AcpSessionInfo, id: str, is_resumed: bool) {
+    m.provider_session_id = id.clone()
+    m.is_resumed = is_resumed
+    m.options = info.options.clone()
+    m.models = info.models.clone()
+    m.modes = info.modes.clone()
+    m.model = first_non_empty([acp_current(info.options, .Model), info.current_model.clone()])
+    m.mode = first_non_empty([acp_current(info.options, .Mode), info.current_mode.clone()])
+    if !info.commands.is_empty() { acp_commands(mut m, info.commands) }
+}
+
+priv fn acp_current(all: Vec<AcpOption>, what: AcpAbout) -> str { match acp_option(all, what) { .Some(o) => o.current_value.clone(), .None => "" } }
+
+priv fn acp_commands(mut m: AcpState, names: Vec<str>) {
+    let known: Vec<str> = []
+    for n in names {
+        let name = folded(n)
+        if name.starts_with("/") { name = name[1..].clone() }
+        if !name.is_empty() { known.push(name) }
+    }
+    m.commands = .Some(known)
+}
+
+/// Whether the session has a slash command, waiting a little for the agent to tell. `None` if it
+/// never does.
+priv fn acp_offers(c: Core, s: Session, command: str) -> Option<bool> needs { std.sys.Clock } fails { Error } {
+    let deadline = std.sys.Clock.now() + COMMANDS_NS
+    loop {
+        let known = at(c, s).with { mut slot => if is_acp(slot, s) { slot.driver.acp[0].commands.clone() } else { Option<Vec<str>>.None } }
+        if known is .Some(all) { return .Some(all.contains(command)) }
+        check_cancelled()?
+        if std.sys.Clock.now() >= deadline { return .None }
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+}
+
+priv fn is_acp(slot: Slot, s: Session) -> bool { has(slot, s) && !slot.driver.acp.is_empty() }
+
+// The model, the mode and the effort. Agents have them as options, or in older ways.
+
+/// What to change, worked out under the lock and sent outside of it.
+priv struct AcpChange {
+    method: str
+    params: std.json.Value
+    value: str
+    /// The answer lists the options anew.
+    is_option: bool
+}
+
+priv fn option_change(session_id: str, o: AcpOption, value: str) -> AcpChange {
+    let params = object([("sessionId", text(session_id)), ("configId", text(o.id)), ("value", text(value))])
+    AcpChange { method: "session/set_config_option", params, value: value.clone(), is_option: true }
+}
+
+/// Makes a change and returns its value, or `None` if there was none to make.
+priv fn acp_apply(c: Core, s: Session, change: Option<AcpChange>) -> Option<str> needs { std.os.Libc } fails { Error } {
+    let x = change ?? return .None
+    let answer = call(c, s, x.method, .Some(x.params))?
+    if x.is_option {
+        at(c, s).with { mut slot => if is_acp(slot, s) { acp_new_options(mut slot.driver.acp[0], (answer.decode<AcpOptions>() ?? AcpOptions {}).config_options) } }
+    }
+    .Some(x.value.clone())
+}
+
+priv fn acp_new_options(mut m: AcpState, all: Vec<AcpOption>) {
+    if all.is_empty() { return }
+    m.options = all.clone()
+    m.model = first_non_empty([acp_current(all, .Model), m.model.clone()])
+    m.mode = first_non_empty([acp_current(all, .Mode), m.mode.clone()])
+}
+
+priv fn acp_set_model(c: Core, s: Session, model: str) needs { std.os.Libc } fails { Error } {
+    let wanted = normalize_wire_model(model)
+    let change = at(c, s).with { mut slot => if is_acp(slot, s) { model_change(slot.driver.acp[0], wanted) } else { Option<AcpChange>.None } }
+    if acp_apply(c, s, change)? is .Some(value) { at(c, s).with { mut slot => if is_acp(slot, s) { slot.driver.acp[0].model = value.clone() } } }
+}
+
+priv fn model_change(m: AcpState, wanted: str) -> Option<AcpChange> {
+    if wanted.is_empty() || same_fold(m.model, wanted) { return .None }
+    if acp_option(m.options, .Model) is .Some(o) {
+        let values = acp_values(o)
+        let value = wanted.clone()
+        if values.find_index({ x => x.value == wanted }) is .None {
+            for x in values { if same_fold(x.value, wanted) || same_fold(x.name, wanted) { value = x.value.clone(); break } }
+        }
+        return .Some(option_change(m.provider_session_id, o, value))
+    }
+    let target = wanted.clone()
+    for x in m.models { if same_fold(x.value, wanted) || same_fold(x.name, wanted) { target = x.value.clone(); break } }
+    .Some(AcpChange {
+        method: "session/set_model", params: object([("sessionId", text(m.provider_session_id)), ("modelId", text(target))]), value: target.clone(), is_option: false,
+    })
+}
+
+priv fn acp_set_mode(c: Core, s: Session, mode: nova.protocol.PermissionMode) needs { std.os.Libc } fails { Error } {
+    let words: Vec<str> = match mode {
+        .Plan => ["plan", "plan_mode", "readonly", "read_only"],
+        .AutoEdit => ["accept_edits", "accept-edits", "acceptedits", "auto_edit", "auto-edit", "autoedit", "edit", "code"],
+        .FullAccess => ["bypass", "bypass_permissions", "bypasspermissions", "full_access", "full-access", "yolo", "auto", "dont_ask", "dontask"],
+        .Supervised => ["default", "ask", "supervised", "normal", "standard"],
+        _ => return,
+    }
+    let change = at(c, s).with { mut slot => if is_acp(slot, s) { mode_change(slot.driver.acp[0], words) } else { Option<AcpChange>.None } }
+    if acp_apply(c, s, change)? is .Some(value) { at(c, s).with { mut slot => if is_acp(slot, s) { slot.driver.acp[0].mode = value.clone() } } }
+}
+
+priv fn mode_change(m: AcpState, words: Vec<str>) -> Option<AcpChange> {
+    if acp_option(m.options, .Mode) is .Some(o) {
+        let value = match_words(acp_values(o), words)
+        return if value.is_empty() || same_fold(value, m.mode) { .None } else { .Some(option_change(m.provider_session_id, o, value)) }
+    }
+    let value = match_words(m.modes, words)
+    if value.is_empty() || same_fold(value, m.mode) { return .None }
+    .Some(AcpChange {
+        method: "session/set_mode", params: object([("sessionId", text(m.provider_session_id)), ("modeId", text(value))]), value: value.clone(), is_option: false,
+    })
+}
+
+priv fn acp_set_effort(c: Core, s: Session, effort: str) needs { std.os.Libc } fails { Error } {
+    if effort.is_empty() { return }
+    let change = at(c, s).with { mut slot => if is_acp(slot, s) { effort_change(mut slot.driver.acp[0], effort) } else { Option<AcpChange>.None } }
+    if acp_apply(c, s, change)? is .Some(_) { at(c, s).with { mut slot => if is_acp(slot, s) { slot.driver.acp[0].effort = effort.clone() } } }
+}
+
+priv fn effort_change(mut m: AcpState, effort: str) -> Option<AcpChange> {
+    if m.effort == effort { return .None }
+    let o = acp_option(m.options, .Effort) ?? return .None
+    let words: Vec<str> = match effort {
+        "instant" | "minimal" => [effort.clone(), "minimal", "none", "off", "low"],
+        "low" => ["low", "minimal", "fast"],
+        "medium" => ["medium", "med", "balanced", "default", "normal"],
+        "high" => ["high", "deep"],
+        "xhigh" | "max" => [effort.clone(), "max", "xhigh", "very_high", "highest", "high"],
+        _ => [effort.clone()],
+    }
+    let value = match_words(acp_values(o), words)
+    if value.is_empty() || same_fold(value, o.current_value) {
+        m.effort = effort.clone()
+        return .None
+    }
+    .Some(option_change(m.provider_session_id, o, value))
+}
+
+/// The first value that is one of `words`, earlier words first, else the first that contains one.
+priv fn match_words(values: Vec<AcpValue>, words: Vec<str>) -> str {
+    for w in words {
+        let token = option_token(w)
+        for v in values { if option_token(v.value) == token || option_token(v.name) == token { return v.value.clone() } }
+    }
+    for w in words {
+        let token = option_token(w)
+        for v in values { if option_token(v.value).contains(token) || option_token(v.name).contains(token) { return v.value.clone() } }
+    }
+    ""
+}
+
+priv fn option_token(s: str) -> str { folded(s).replace("-", "_").replace(" ", "_") }
+
+// Turns
+
+priv fn acp_send_turn(c: Core, s: Session, input: TurnInput) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let turn_id = first_non_empty([trimmed(input.turn_id), new_id("turn_")])
+    let message_id = first_non_empty([trimmed(input.message_id), new_id("msg_")])
+    let refused = at(c, s).with { mut slot => acp_is_busy(slot, s) }
+    if move refused is .Some(e) { fail e }
+    // The turn runs even if the agent won't change these.
+    if !normalize_wire_model(input.model).is_empty() { let _ = try acp_set_model(c, s, input.model) }
+    let _ = try acp_set_effort(c, s, input.effort.text())
+    let has_images = at(c, s).with { mut slot => is_acp(slot, s) && slot.driver.acp[0].has_images }
+    let content = acp_blocks(input.text, input.attachments, has_images)
+    let sent = at(c, s).with { mut slot =>
+        match acp_is_busy(slot, s) {
+            .Some(e) => Result<(), Error>.Err(e.clone()),
+            .None => try acp_begin(mut slot.driver.acp[0], mut slot.link, turn_id, message_id, content),
+        }
+    }
+    ring(c)
+    if move sent is .Err(e) { fail e }
+}
+
+priv fn acp_is_busy(slot: Slot, s: Session) -> Option<Error> {
+    if !is_acp(slot, s) || slot.link.closed { return .Some(Error.of(.SessionClosed)) }
+    if slot.driver.acp[0].turn_id.is_empty() { .None } else { .Some(Error.of(.TurnInProgress)) }
+}
+
+priv fn acp_begin(mut m: AcpState, mut l: Link, turn_id: str, message_id: str, content: Vec<std.json.Value>) needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let blocks: Vec<std.json.Value> = []
+    // ACP has no place for instructions, so the first turn brings them.
+    let system = trimmed(l.req.system_prompt)
+    if !m.had_turn && !m.is_resumed && !system.is_empty() { blocks.push(text_block("[System Instructions]\n$system\n[/System Instructions]")) }
+    if !m.had_turn {
+        let skills = format_prompt_skill_list(l.req.skills)
+        if !skills.is_empty() { blocks.push(text_block(skills)) }
+    }
+    for b in content { blocks.push(b.clone()) }
+    m.turn_id = turn_id.clone()
+    m.message_id = message_id.clone()
+    m.had_turn = true
+    control_begin(mut l.control, turn_id)
+    let params = object([("sessionId", text(m.provider_session_id)), ("prompt", list(blocks))])
+    let sent = try send_request(mut l, "session/prompt", .Some(params), .Driver(ACP_PROMPT), 0)
+    if move sent is .Err(e) {
+        m.turn_id = ""
+        m.message_id = ""
+        control_end(mut l.control)
+        fail e.wrap("acp session/prompt")
+    }
+    m.prompt = "${l.next_id}"
+    emit(mut l, .TurnStarted(TurnStarted { turn_id: turn_id.clone(), message_id: message_id.clone() }))
+    if control_started(mut l.control, turn_id) { let _ = try acp_cancel(mut m, mut l) }
+}
+
+/// What the user wrote, as ACP content: the text, images inline, other files by their path.
+priv fn acp_blocks(body: str, attachments: Vec<TurnAttachment>, has_images: bool) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let (said, files) = inline_annotations(body, attachments)
+    let out: Vec<std.json.Value> = []
+    if !said.is_empty() || files.is_empty() { out.push(text_block(said)) }
+    for a in files { out.push(acp_attachment(a, has_images)) }
+    out
+}
+
+priv fn acp_attachment(a: TurnAttachment, has_images: bool) -> std.json.Value needs { std.sys.Fs } {
+    let data = a.data.clone()
+    let has_path = !trimmed(a.path).is_empty()
+    if data.is_empty() && has_path { data = small_file(a.path, ACP_MAX_IMAGE) ?? [] }
+    let mime = trimmed(a.mime_type)
+    if mime.is_empty() { mime = sniff_image(data) }
+    if has_images && lower(mime).starts_with("image/") && !data.is_empty() && data.len() <= ACP_MAX_IMAGE {
+        return object([("type", text("image")), ("data", text(std.enc.base64_str(data, .Standard))), ("mimeType", text(mime))])
+    }
+    let name = trimmed(a.filename)
+    if name.is_empty() { name = if a.path.is_empty() { "attachment" } else { base_name(a.path) } }
+    text_block(if has_path { "[Attachment: $name (${a.path})]" } else { "[Attachment: $name]" })
+}
+
+priv fn acp_interrupt(c: Core, s: Session) needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let sent = at(c, s).with { mut slot => if is_acp(slot, s) { try acp_cancel(mut slot.driver.acp[0], mut slot.link) } else { Result<(), Error>.Err(Error.of(.SessionClosed)) } }
+    ring(c)
+    if move sent is .Err(e) { fail e }
+}
+
+/// Cancels the turn, and first the approvals it waits on, so that the agent can.
+priv fn acp_cancel(mut m: AcpState, mut l: Link) needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    if l.closed { return }
+    let open = m.requests.clone()
+    m.requests = std.OrderedMap.new()
+    for i in 0..open.len() {
+        let r = open.value_at(i) ?? break
+        let _ = try write_rpc_answer(mut l, r.id, "result", acp_outcome(""))
+        emit(mut l, .RuntimeRequest(nova.protocol.RuntimeRequest { status: .Canceled, ..r.request.clone() }))
+    }
+    if m.provider_session_id.is_empty() { return }
+    let sent = try send_notice(mut l, "session/cancel", object([("sessionId", text(m.provider_session_id))]))
+    if move sent is .Err(e) && e.kind != .SessionClosed { fail e.wrap("acp session/cancel") }
+}
+
+// Answers
+
+/// The result for a choice; a blank one cancels.
+priv fn acp_outcome(option_id: str) -> std.json.Value {
+    let how: Vec<(str, std.json.Value)> = if option_id.is_empty() { [("outcome", text("cancelled"))] } else { [("outcome", text("selected")), ("optionId", text(option_id))] }
+    object([("outcome", object(how))])
+}
+
+priv fn acp_respond(c: Core, s: Session, id: str, resolution: std.json.Value) needs { std.os.Libc } fails { Error } {
+    let sent = at(c, s).with { mut slot =>
+        if !is_acp(slot, s) { Result<(), Error>.Err(Error.of(.SessionClosed)) } else {
+            match slot.driver.acp[0].requests.remove(id) {
+                .None => Result<(), Error>.Err(Error.with(.RequestNotFound, id)),
+                .Some(r) => match (try write_rpc_answer(mut slot.link, r.id, "result", acp_outcome(acp_choose(r.choices, resolution)))) {
+                    .Ok(_) => Result<(), Error>.Ok(()),
+                    .Err(e) => Result<(), Error>.Err(e.wrap("acp respond request")),
+                },
+            }
+        }
+    }
+    ring(c)
+    if move sent is .Err(e) { fail e }
+}
+
+/// The option the user's decision means, or blank for cancelling.
+priv fn acp_choose(choices: Vec<AcpChoice>, resolution: std.json.Value) -> str {
+    let named = trimmed(member_string(resolution, "optionId"))
+    if !named.is_empty() { return named }
+    let first = if choices.is_empty() { "" } else { choices[0].option_id.clone() }
+    match folded(member_string(resolution, "decision")) {
+        "cancel" | "cancelled" | "canceled" => "",
+        "always" | "allow_always" | "acceptforsession" | "accept_for_session" | "approved_for_session" =>
+            first_non_empty([choice_of(choices, "allow_always"), choice_of(choices, "allow_once"), first]),
+        "allow" | "allow_once" | "approve" | "approved" | "accept" | "once" =>
+            first_non_empty([choice_of(choices, "allow_once"), choice_of(choices, "allow_always"), first]),
+        "reject_always" | "deny_always" => first_non_empty([choice_of(choices, "reject_always"), choice_of(choices, "reject_once")]),
+        _ => first_non_empty([choice_of(choices, "reject_once"), choice_of(choices, "reject_always")]),
+    }
+}
+
+priv fn choice_of(choices: Vec<AcpChoice>, kind: str) -> str {
+    for x in choices { if same_fold(x.kind, kind) && !x.option_id.is_empty() { return x.option_id.clone() } }
+    ""
+}

@@ -313,6 +313,139 @@ def codex_scenarios():
     yield cs("usage through a session", codex({}, limits=ok({"rateLimits": None, "rateLimitsByLimitId": {"codex": {"primary": {"usedPercent": 5}}}})), [["start"], ["ask_limits", False], ["limits"], ["cancel"], ["end"]])
     yield cs("usage refused by a session", codex({}, limits=bad(-32601, "unknown")), [["start"], ["ask_limits", False], ["limits"], ["cancel"], ["end"]])
 
+# --- Antigravity ---
+
+AOPTS = [{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "gemini-2.5-pro", "options": [{"group": "Gemini", "name": "Gemini Models", "options": [{"value": "gemini-2.5-flash", "name": "Gemini 2.5 Flash", "description": "Fast"}, {"value": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"}]}, {"value": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5"}, {"value": " ", "name": "blank"}, {"value": "gpt-9"}, {"value": "odd"}]},
+    {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "default", "options": [{"value": "default", "name": "Default"}, {"value": "plan", "name": "Plan"}, {"value": "accept_edits", "name": "Accept Edits"}, {"value": "bypass_permissions", "name": "Bypass Permissions"}]},
+    {"id": "thought_level", "name": "Thinking", "category": "thought_level", "type": "select", "currentValue": "medium", "options": [{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"}, {"value": "high", "name": "High"}, {"value": "max", "name": "Max"}]}]
+AOLD = {"sessionId": "s-old-style", "models": {"currentModelId": "gemini-2.5-pro", "availableModels": [{"modelId": "gemini-2.5-flash", "name": "Gemini 2.5 Flash"}, {"modelId": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"}, {"modelId": "gemini-2.5-pro"}]}, "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}, {"id": "plan-mode", "name": "Plan"}, {"id": "x", "name": "Full Access"}]}}
+AHELLO = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True, "promptCapabilities": {"image": True}, "mcpCapabilities": {"http": True, "sse": False}}, "agentInfo": {"name": "antigravity", "version": "1.5.18"}}
+def ajson(result): return '{"jsonrpc":"2.0","id":@ID@,"result":%s}' % J(result)
+def abad(code, message, **more): return '{"jsonrpc":"2.0","id":@ID@,"error":%s}' % J({"code": code, "message": message, **more})
+def upd(kind, /, **u): return {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s-1", "update": {"sessionUpdate": kind, **u}}}
+def areq(rid, method, **params): return {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
+def chunk(t): return upd("agent_message_chunk", content={"type": "text", "text": t})
+def over(reason="end_turn", **more): return "end_prompt " + q(J({"stopReason": reason, **more}))
+def tool(news="tool_call", tid="t1", /, **u): return upd(news, toolCallId=tid, **u)
+
+def acp(turns, new=None, load=None, resume=abad(-32601, "no such method"), hello=AHELLO, opt=None, model=ajson({}), mode=ajson({}), before="", version="agy 1.5.18 (abc)", quirks=""):
+    """An agent that answers requests, and plays turns[text] for each session/prompt."""
+    s = HEAD + "case \"$*\" in *--version) " + version_line(version) + ";; esac\n" + before + r'''
+reply() { say "$(printf '%s' "$1" | sed "s/@ID@/$id/g")"; sleep 0.05; }
+end_prompt() { say "{\"jsonrpc\":\"2.0\",\"id\":$pid,\"result\":$1}"; }
+fail_prompt() { say "{\"jsonrpc\":\"2.0\",\"id\":$pid,\"error\":$1}"; }
+common() {
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9]*\),"jsonrpc".*/\1/p')
+  case "$line" in
+''' + quirks
+    for key, r in [("initialize\"", ajson(hello) if isinstance(hello, dict) else hello), ("session/new", new or ajson({"sessionId": "s-1", "configOptions": AOPTS})), ("session/load", load or ajson({"configOptions": AOPTS})), ("session/resume", resume),
+                   ("session/set_config_option", opt or ajson({})), ("session/set_model", model), ("session/set_mode", mode)]:
+        s += "  *'\"method\":\"" + key + "'*) " + "\n".join(("reply " + q(r)) if r.startswith("{") and "@ID@" in r else say(r) if r.startswith("{") else r for r in (r if isinstance(r, list) else [r])) + ";;\n"
+    s += "  *) return 1;;\n  esac\n}\nuntil_line() { while :; do hear; case \"$line\" in *\"$1\"*) common; return 0;; esac; common; done; }\nwhile :; do\nhear\ncommon && continue\npid=$id\ncase \"$line\" in\n"
+    for prompt, body in turns.items():
+        s += "*'\"method\":\"session/prompt\"'*'\"text\":\"" + (prompt[:-1] if prompt.endswith("*") else prompt + "\"") + "'*)\n" + "\n".join(b if isinstance(b, str) else say(b) for b in body) + "\n;;\n"
+    return s + "esac\ndone\n"
+def version_line(v): return v if "exit" in v else "echo " + q(v) + "; exit 0"
+
+AREQ = {"threadId": "thr", "runId": "run", "cwd": "@HOME@/ws"}
+CHOICES = [{"optionId": "o1", "name": "Allow once", "kind": "allow_once"}, {"optionId": "oA", "name": "Always", "kind": "allow_always"}, {"optionId": "n1", "name": "Deny", "kind": "reject_once"}, {"optionId": "nA", "name": "Never", "kind": "reject_always"}]
+AWORK = [chunk("working...")]
+
+def acp_scenarios():
+    def a(name, script, steps, request=AREQ, files=None, config=None): return sc(name, script, steps, request, {**WS, **(files or {})}, config, "antigravity")
+    tail = [["settle"], ["cancel"], ["end"]]
+    quiet = [["start"], ["wait", "session_started"], ["session"], *tail]
+    turn = [["send", {"text": "go"}], ["wait", "turn_completed"]]
+    yield a("a turn", acp({"go": [upd("user_message_chunk", content={"type": "text", "text": "go"}), upd("agent_thought_chunk", content={"type": "text", "text": "hm <b>"}), upd("agent_thought_chunk", content=None), upd("plan", entries=[{"content": "Look", "status": "completed"}, {"content": " Test ", "status": "in_progress"}, {"content": "Ship", "priority": "high"}, {"content": " "}]), upd("plan", entries=[]),
+        tool(title="Run go test", kind="execute", status="in_progress", rawInput={"command": "go test ./..."}, locations=[{"path": "a.go", "line": 3}, {"path": ""}]), tool("tool_call_update", status="completed", rawOutput={"output": "ok é"}),
+        tool("tool_call", "t2", title="Edit", kind="edit", status="pending"), tool("tool_call_update", "t2", rawInput={"TargetFile": "/x/b.go", "path": "c"}), tool("tool_call_update", "t2", status="failed", content=[{"type": "content", "content": {"type": "text", "text": "no "}}, {"type": "diff", "path": "z.go", "newText": "x"}]),
+        tool("tool_call_update", "t3", status="cancelled"), tool("tool_call_update", "t4", title="web_search", status="done", rawOutput="plain"), tool("tool_call_update", "t5", kind="fetch", status="done", rawOutput={"odd": [1, "<x>"]}), tool("tool_call_update", "t6", kind="mcp", title="srv", status="error", error=" why "),
+        tool("tool_call", " ", title="nothing"), chunk("All "), upd("agent_message_chunk", content=[{"type": "text", "text": "do"}, "ne"]), upd("agent_message_chunk", text="!"), upd("agent_message_chunk", delta="?"), upd("agent_message_chunk", content={"type": "image"}),
+        upd("usage_update", used=4200, size=100000, inputTokens=3000, outputTokens=1200, cost={"amount": 0.015, "currency": "USD"}), upd("usage_update", used=900, size=100, cost={"amount": 2, "currency": "EUR"}), upd("usage_update"), upd("nobody_knows"), "echo not json", {"jsonrpc": "2.0", "method": "other"}, {"jsonrpc": "2.0", "id": 999, "result": {}},
+        over(_meta={"usage": {"inputTokens": 3000, "outputTokens": 1200, "totalTokens": 4200, "thoughtTokens": 7, "cachedReadTokens": 5, "cachedWriteTokens": 2}})]}), [
+        ["start"], ["wait", "session_started"], ["session"], ["send", {"text": "go", "turnId": "mine", "messageId": "M1", "runId": "r2"}], ["steer", "s", "look"], ["send", {"text": "too soon"}], ["wait", "turn_completed"], ["drain"], ["settle"], ["limits"], ["models"], ["close"], ["end"],
+        ["send", {"text": "late"}], ["steer", "s", "late"], ["stop"], ["interrupt"], ["respond", "x", {}]])
+    ends = {"usage": over(usage={"inputTokens": 1, "outputTokens": 2, "reasoningTokens": 3, "size": 100}), "reason": over(" max_tokens "), "cancelled": over("Canceled"), "nothing": over(""), "odd": 'end_prompt \'{"stopReason":5,"usage":{"inputTokens":"x","outputTokens":4}}\'', "null": "end_prompt null",
+        "error": "fail_prompt " + q(J({"code": -32603, "message": "no <credit>", "data": {"x": 1}})), "cancel": "fail_prompt " + q(J({"code": 5, "message": "Request Cancelled"})), "auth": "fail_prompt " + q(J({"code": -32000, "message": "Sign in"}))}
+    yield a("how turns end", acp({k: [chunk(k), v] for k, v in ends.items()}), [["start"], *[s for k in ends for s in [["send", {"text": k}], ["wait", "turn_completed"]]], *tail])
+    asks = [("a", {"toolCallId": "t1", "title": "Run shell", "kind": "execute", "rawInput": {"command": "rm -rf <x>"}, "locations": [{"path": "build/tmp"}, {"path": "b"}]}), (7, {"toolCallId": "t2", "title": " ", "kind": "", "rawInput": "text"}), ("c", {"title": "Look", "rawInput": {"CommandLine": "ls", "SearchPath": "/s", "Path": "/s"}}), (9, {"kind": "read", "rawInput": {"path": "/r"}})]
+    for d in [{"decision": "allow"}, {"decision": "Always"}, {"decision": "cancel"}, {"decision": "later"}, {"decision": "deny_always"}, {"optionId": " mine ", "decision": "cancel"}, {}]:
+        for few in [False, True] if d.get("decision") in ("allow", "Always", "later", "deny_always") else [False]:
+            body, steps = [], [["start"], ["send", {"text": "go"}]]
+            for i, (rid, call) in enumerate(asks):
+                body += [areq(rid, "session/request_permission", sessionId="s-1", toolCall=call, options=([[], [{"optionId": "z", "kind": "other"}], CHOICES[1:2], CHOICES[3:]][i] if few else CHOICES)), "until_line '\"id\":" + J(rid) + "'"]
+                steps += [["wait", "runtime_request"], ["respond", "acp_req_" + str(rid), d]]
+            yield a("requests answered with " + J(d) + (" among few" if few else ""), acp({"go": [*body, over()]}), [*steps, ["wait", "turn_completed"], ["settle"], ["respond", "acp_req_a", {}], ["cancel"], ["end"]])
+    yield a("full access", acp({"go": [areq("p", "session/request_permission", toolCall={"title": "x"}, options=CHOICES), "until_line '\"id\":\"p\"'", areq(4, "session/request_permission", options=[]), "until_line '\"id\":4'", over()]}), [["start"], *turn, *tail], request={**AREQ, "permissionMode": "full_access", "extraArgs": ["--y"], "env": {"A": "b"}}, config={"extraArgs": ["--first"]})
+    yield a("requests nobody serves", acp({"go": [areq("f", "fs/read_text_file", path="/x"), "until_line '\"id\":\"f\"'", areq(5, "terminal/<create>"), "until_line '\"id\":5'", over()]}), [["start"], *turn, *tail])
+    yield a("a stop", acp({"go": [*AWORK, tool(title="sleep", kind="execute", status="in_progress"), areq("a", "session/request_permission", toolCall={"title": "Run"}, options=CHOICES), "until_line session/cancel", over("cancelled")], "next": [over()]}), [["start"], ["send", {"text": "go"}], ["wait", "runtime_request"], ["stop"], ["wait", "turn_completed"], ["send", {"text": "next"}], ["wait", "turn_completed"], ["interrupt"], ["settle"], ["stop"], *tail])
+    yield a("a stop, then an error", acp({"go": [*AWORK, "until_line session/cancel", "fail_prompt " + q(J({"code": -1, "message": "gave up"}))]}), [["start"], ["send", {"text": "go"}], ["wait", "text_delta"], ["stop"], ["wait", "turn_completed"], *tail])
+    for code in ["0", "2"]:
+        yield a("a crash with " + code, acp({"go": [*AWORK, tool(title="sleep", kind="execute", status="in_progress"), tool("tool_call", "t2", title="more"), areq("a", "session/request_permission", toolCall={"title": "Run"}), "echo '  boom ' >&2; exit " + code]}), [["start"], ["send", {"text": "go"}], ["end"], ["drain"]])
+    yield a("cancelled", acp({"go": AWORK}), [["start"], ["send", {"text": "go"}], ["wait", "text_delta"], ["cancel"], ["end"]])
+    # The first turn's extras, attachments
+    skills = {"root": "/skills", "list": [{"name": "deploy", "path": "/x/SKILL.md", "description": "Ship"}]}
+    yield a("instructions and skills", acp({"go": [over()], "more": [over()]}), [["start"], *turn, ["send", {"text": "more"}], ["wait", "turn_completed"], *tail], request={**AREQ, "systemPrompt": " be brief ", "skills": skills})
+    yield a("instructions of a resumed session", acp({"go": [over()]}), [["start"], *turn, *tail], request={**AREQ, "providerSessionId": " old ", "systemPrompt": "be brief", "skills": skills})
+    files = [{"path": "@HOME@/shot.png", "mimeType": "image/png"}, {"path": "@HOME@/a.annotation.json", "mimeType": "application/vnd.glitched-nova.annotation+json"}, {"path": "@HOME@/shot.png"}, {"path": "@HOME@/n.txt", "filename": "n.txt", "mimeType": "text/plain"}, {"path": "@HOME@/gone.png", "mimeType": "image/png"}, {"filename": "ghost"}, {}, {"data": "iVBORw0KGgo=", "filename": "d"}, {"data": "R0lGODlhAQ==", "mimeType": "IMAGE/GIF"}]
+    looks = [["start"], ["send", {"text": "look", "attachments": files}], ["wait", "turn_completed"], ["send", {"text": ""}], ["wait", "turn_completed"], ["send", {"text": "", "attachments": files[3:4]}], ["wait", "turn_completed"], *tail]
+    some = {"shot.png": PNG + "\r\n\x1a\n", "n.txt": "hi", "a.annotation.json": ANN}
+    look = {"look*": [over()], "*": [over()], "[Att*": [over()]}
+    yield a("attachments", acp(look), looks, files=some)
+    yield a("attachments without images", acp(look, hello={**AHELLO, "agentCapabilities": {"promptCapabilities": {"image": False}}}), looks, files=some)
+    # The start
+    mcp = J({"mcpServers": {"nova": {"command": "/bin/nova", "args": ["mcp", "--x"], "env": {"Z": "2", "A": "1"}}, "far": {"type": "http", "url": " https://x ", "headers": {"X-B": "2", "Auth": "t"}}, "bare": {"url": "https://y"}, "ev": {"type": "sse", "url": "https://z"}, "no": {"type": "http"}, "empty": {}, "std": {"type": "stdio", "command": " c "}}})
+    full = {**AREQ, "model": "gemini-2.5-flash", "effort": "high", "permissionMode": "plan", "mcpConfigPath": "@HOME@/mcp.json"}
+    new_opts = json.loads(J(AOPTS)); new_opts[0]["currentValue"] = "from-the-answer"; new_opts[2]["currentValue"] = "high"
+    yield a("starting: everything", acp({"go": [over()]}), [["start"], ["session"], ["send", {"text": "go", "model": "Claude Sonnet 4.5", "effort": "max"}], ["wait", "turn_completed"], ["send", {"text": "go", "model": "auto", "effort": "max"}], ["wait", "turn_completed"], ["models"], *tail], request=full, files={"mcp.json": mcp})
+    yield a("starting: with sse only", acp({}, hello={"agentCapabilities": {"mcpCapabilities": {"sse": True}}}), quiet, request=full, files={"mcp.json": mcp})
+    yield a("starting: a broken MCP file", acp({}), quiet, request=full, files={"mcp.json": "{\"mcpServers\": 5}"})
+    yield a("starting: options in the answer", acp({"go": [upd("config_option_update", configOptions=AOPTS), upd("current_mode_update", currentModeId="plan"), over()]}, opt=ajson({"configOptions": new_opts})), [["start"], ["send", {"text": "go", "model": "gemini-2.5-pro", "effort": "low"}], ["wait", "turn_completed"], ["send", {"text": "go", "model": "gemini-2.5-pro", "effort": "high"}], ["wait", "turn_completed"], *tail], request=full)
+    yield a("starting: options refused", acp({"go": [over()]}, opt=abad(-32602, "no such value")), [["start"], ["send", {"text": "go", "model": "gpt-9", "effort": "max"}], ["wait", "turn_completed"], *tail], request=full)
+    yield a("starting: the old style", acp({"go": [over()]}, new=ajson(AOLD)), [["start"], ["session"], ["send", {"text": "go", "model": "unheard-of"}], ["wait", "turn_completed"], *tail], request=full)
+    yield a("starting: the old style, refused", acp({}, new=ajson(AOLD), model=abad(1, "no"), mode=abad(1, "no")), quiet, request=full)
+    for m in ["supervised", "auto_edit", "full_access", "plan"]:
+        yield a("starting: %s in the old style" % m, acp({}, new=ajson({**AOLD, "modes": {"currentModeId": "zz", "availableModes": AOLD["modes"]["availableModes"] + [{"id": "code", "name": "Code"}, {"id": "ask-first", "name": "Ask"}]}})), quiet, request={**AREQ, "permissionMode": m})
+        yield a("starting: %s as an option" % m, acp({}), quiet, request={**AREQ, "permissionMode": m, "effort": {"supervised": "minimal", "auto_edit": "xhigh", "full_access": "medium", "plan": "low"}[m]})
+    yield a("starting: nothing", acp({"go": [over()]}, new=ajson({}), hello={}), [["start"], ["send", {"text": "go", "model": "m", "effort": "low"}], ["wait", "turn_completed"], *tail], request={})
+    yield a("starting: a bad session", acp({}, new='{"id":@ID@,"result":{"sessionId":5,"configOptions":"x"}}'), quiet)
+    yield a("starting: refused", acp({}, new=abad(-32603, "bad config", data="more"), before="echo ' oops ' >&2; sleep 0.1\n"), [["start"]])
+    yield a("starting: signed out", acp({}, new=abad(-32000, "Authentication required")), [["start"]])
+    yield a("starting: signed out in words", acp({}, new=abad(7, "Bad Credentials")), [["start"]])
+    yield a("starting: no hello", acp({}, hello=abad(1, "go away")), [["start"]])
+    yield a("starting: an exit", acp({}, new="echo bad >&2; exit 4"), [["start"]])
+    yield a("starting: an exit at once", acp({}, before="echo bad >&2; hear; exit 4\n"), [["start"]])
+    yield a("starting: without tools", acp({}), [["start"]], request={"disableTools": True})
+    yield a("starting: no such directory", acp({}), [["start"]], request={"cwd": "@HOME@/nowhere"})
+    # Old sessions
+    old = {**AREQ, "providerSessionId": " old ", "model": "gemini-2.5-pro"}
+    replay = [chunk("OLD"), tool(title="old", status="in_progress"), upd("available_commands_update", availableCommands=[{"name": "/Compact"}, {"name": "help"}])]
+    yield a("resuming", acp({"go": [chunk("new"), over()]}, load=[J(x) for x in replay] + [ajson({"configOptions": AOPTS})]), [["start"], ["session"], *turn, *tail], request=old)
+    yield a("resuming: gone", acp({"go": [chunk("new"), over()]}, load=[J(chunk("OLD")), abad(-32002, "session not found")]), [["start"], ["session"], *turn, *tail], request=old)
+    no_load = {"agentCapabilities": {}}
+    yield a("resuming: can't load", acp({}, hello=no_load, resume=ajson({"sessionId": "s-r"})), quiet, request=old)
+    only = {**old, "resumeOnly": True}
+    commands = lambda names: J(upd("available_commands_update", availableCommands=[{"name": n} for n in names]))
+    loaded = ajson({"configOptions": AOPTS})
+    yield a("compacting", acp({"/compact": [chunk("ok"), over()]}, load=[commands(["/compact"]), loaded]), [["start"], ["send", {"text": "/compact"}], ["wait", "turn_completed"], *tail], request=only)
+    yield a("compacting: commands in the answer", acp({}, load=ajson({"configOptions": AOPTS, "availableCommands": [{"name": "Compact"}]})), quiet, request=only)
+    yield a("compacting: no word of commands", acp({}), quiet, request=only)
+    yield a("compacting: not offered", acp({}, load=[commands(["help"]), loaded]), [["start"]], request=only)
+    yield a("compacting: another model", acp({}, load=[commands(["compact"]), loaded]), [["start"]], request={**only, "model": "claude-sonnet-4-5"})
+    yield a("compacting: no id", acp({}), [["start"]], request={**only, "providerSessionId": " "})
+    yield a("compacting: gone", acp({}, load=abad(-32002, "gone")), [["start"]], request={**only, "providerSessionId": "o\"ld\n"})
+    yield a("compacting: only resumes", acp({}, hello=no_load, resume=ajson({"models": AOLD["models"]})), quiet, request=only)
+    # Probes
+    yield a("probe", acp({}), [["models"], ["probe"], ["settle"], ["limits"], ["models"]])
+    yield a("probe: the old style", acp({}, new=ajson(AOLD), version="exit 3"), [["probe"], ["models"]], config={"extraArgs": ["--first"]})
+    yield a("probe: no images, no version", acp({}, version="echo; exit 0", hello={"agentCapabilities": {"promptCapabilities": {"image": False}}, "agentInfo": {"version": " 9 "}}, new=ajson({"sessionId": "x"})), [["probe"], ["models"]])
+    yield a("probe: questions back", acp({}, new=[J(areq("w", "fs/<read>")), "until_line '\"id\":\"w\"'", J(areq(8, "x/y", a=1)), "until_line '\"id\":8'", '{"jsonrpc":"2.0","id":3,"result":{}}', '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"q"}}']), [["probe"]])
+    for name, how in {"signed out": dict(new=abad(-32000, "Authentication required")), "signed out by the methods": dict(new=abad(-32603, "Session refused"), hello={**AHELLO, "authMethods": [{"id": "google"}]}), "a refusal": dict(new=abad(-32603, "Session refused")), "no hello": dict(hello=abad(3, "go away")), "no hello, signed out": dict(hello=abad(3, "please LOGIN")),
+                      "an exit": dict(hello="echo ' broken pipe ' >&2; exit 4"), "an exit, signed out": dict(hello="echo 'Error: Not logged in' >&2; exit 4"), "a silent exit": dict(new="exit 0")}.items():
+        yield a("probe: " + name, acp({}, **how), [["probe"], ["models"], ["probe"]])
+    yield a("no CLI", acp({}), [["start"], ["probe"], ["models"]], config={"binary": "@HOME@/missing"})
+    yield a("usage", acp({}), [["probe"], ["limits"]])
+
 # --- Random lines ---
 
 import os, random
@@ -401,8 +534,42 @@ def codex_fuzz():
         body = "cat <<'EOF_LINES'\n" + "\n".join(line() for _ in range(int(os.environ.get("LINES_EACH", "70")))) + "\nEOF_LINES\nexit " + pick(["0", "3"])
         yield sc("random lines %d" % n, codex({"go": [T1, body]}), [["start"], ["send", {"text": "go", "turnId": "T", "messageId": "M"}], ["end"], ["limits"]], maybe(CREQ), WS, None, "codex")
 
+def acp_fuzz():
+    r = random.Random(int(os.environ.get("SEED", "1")))
+    pick = r.choice
+    odd = [None, 5, "x", [], {}, True]
+    def maybe(d, p=.85): return {k: v for k, v in d.items() if r.random() < p}
+    def spoil(d, p=.05):
+        if r.random() < p and d: d[pick(list(d))] = pick(odd)
+        return d
+    def raw_input(): return pick([{}, None, {"command": "ls <x>"}, {"cmd": " a "}, {"path": " p ", "paths": ["q", 3]}, "text", 5, ["a"], {"TargetFile": "/t", "AbsolutePath": "/t", "Path": 5}, {"description": "Do é"}, {"CommandLine": "c", "DirectoryPath": "/d"}])
+    def content(d=0): return pick(["plain", None, "", 5, {"type": "text", "text": pick(["", "said é"])}, {"type": "diff", "path": "d.go"}, {"type": "content", "content": content(d + 1) if d < 3 else "deep"}, [content(d + 1), content(d + 1)] if d < 3 else [], "out " * 200])
+    def raw_output(): return pick([None, "", "s", 5, {"output": "o"}, {"stdout": " ", "text": "t"}, {"error": "bad"}, {"odd": "<v>"}, [], {}, "y " * 300])
+    def usage(): return spoil(maybe({"used": pick([0, 10, 900]), "size": pick([0, 100, 1000]), "inputTokens": pick([0, 5]), "outputTokens": pick([0, 7]), "cachedReadTokens": pick([0, 3]), "cachedWriteTokens": pick([0, 2]), "thoughtTokens": pick([0, 4]), "reasoningTokens": pick([0, 6]), "totalTokens": pick([0, 50]), "cost": pick([None, {"amount": .5}, {"amount": 1.25, "currency": pick(["usd", "EUR"])}, 5])}, .6), .08)
+    def update():
+        k = r.random()
+        if k < .2: return upd(pick(["agent_message_chunk", "agent_thought_chunk"]), **spoil(maybe({"content": content(), "text": pick(["", "t"]), "delta": pick(["", "d"])}, .6)))
+        if k < .7: return upd(pick(["tool_call", "tool_call_update"]), **spoil(maybe({"toolCallId": pick(["a", "b", "c", " a ", ""]), "title": pick(["", "Run <it>", "read_file", "Edit"]), "kind": pick(["", "execute", "edit", "delete", "move", "read", "search", "fetch", "mcp", "think", "Other"]), "status": pick(["pending", "in_progress", "Completed", "done", "failed", "cancelled", "", "odd"]),
+            "rawInput": raw_input(), "rawOutput": raw_output(), "content": content(), "locations": pick([[], [{"path": "l", "line": 4}], [{"path": "l", "line": "x"}], [{"path": ""}, {"path": "m"}]]), "error": pick(["", " e "])}, .6), .04))
+        if k < .76: return upd("plan", **spoil({"entries": pick([[], [spoil(maybe({"content": pick(["c", " "]), "priority": "p", "status": pick(["done", "in_progress", "x"])})) for _ in range(3)], 5])}))
+        if k < .86: return upd("usage_update", **usage())
+        if k < .9: return upd("current_mode_update", currentModeId=pick(["plan", "", 5]))
+        if k < .94: return upd("config_option_update", configOptions=pick([AOPTS, [], None, 5]))
+        return upd(pick(["available_commands_update", "odd", ""]), availableCommands=pick([[{"name": "/x"}], 5]))
+    def line():
+        k = r.random()
+        if k < .84: d = update()
+        elif k < .86: d = {"jsonrpc": "2.0", "method": "session/update", "params": pick([None, 5, {}, {"update": 5}, {"update": None}])}
+        elif k < .88: d = {"jsonrpc": "2.0", "id": pick([900, "x", None]), pick(["result", "error"]): pick([{}, None, {"code": 1, "message": "m"}])}
+        else: d = areq(pick([1, 2, "r", "\"q\"", 7.5]), pick(["session/request_permission"] * 5 + ["strange"]), **spoil(maybe({"toolCall": spoil(maybe({"toolCallId": "tc", "title": pick(["", " Title ", "execute"]), "kind": pick(["", "execute", "read"]), "rawInput": raw_input(), "locations": pick([[], [{"path": "l"}, {"path": "m"}], None])})), "options": pick([CHOICES, [], None, [5]])}), .08))
+        return J(d)
+    for n in range(int(os.environ.get("COUNT", "24"))):
+        end = pick([over(), over(pick(["", "cancelled"]), usage=usage()), over(_meta={"usage": usage()}), "fail_prompt " + q(J({"code": 9, "message": "m"})), ":"])
+        body = "cat <<'EOF_LINES'\n" + "\n".join(line() for _ in range(int(os.environ.get("LINES_EACH", "70")))) + "\nEOF_LINES\n" + end + "\nexit " + pick(["0", "3"])
+        yield sc("random lines %d" % n, acp({"go": [body]}), [["start"], ["send", {"text": "go", "turnId": "T", "messageId": "M"}], ["end"]], maybe({**AREQ, "permissionMode": pick(["supervised", "full_access"])}), WS, None, "antigravity")
+
 if __name__ == "__main__":
-    which = {"claude": claude_scenarios, "claude_fuzz": claude_fuzz, "codex": codex_scenarios, "codex_fuzz": codex_fuzz}
+    which = {"claude": claude_scenarios, "claude_fuzz": claude_fuzz, "codex": codex_scenarios, "codex_fuzz": codex_fuzz, "acp": acp_scenarios, "acp_fuzz": acp_fuzz}
     print("[")
     print(",\n".join(J(s) for s in which[sys.argv[1]]()))
     print("]")
