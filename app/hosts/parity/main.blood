@@ -1,0 +1,186 @@
+namespace nova.hostsparity
+
+struct Args { dir: str, url: str, token: str, peer: str }
+
+/// The events seen, once each.
+shareable service Seen {
+    fn add(line: str)
+    fn all() -> Vec<str>
+}
+
+fn seen_new() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new<Vec<str>>([]) }
+
+layer SeenInMemory: Seen {
+    let lines: std.sync.Mutex<Vec<str>> = seen_new()
+    fn add(line: str) { lines.with { mut l => if !l.contains(line) { l.push(line.clone()) } } }
+    fn all() -> Vec<str> { lines.with { mut l => l.clone() } }
+}
+
+layer Watching: nova.hosts.HostHooks needs { Seen } {
+    fn event(ev: nova.protocol.RealtimeEvent) { if ev.hint is .Some(h) { Seen.add("${h.table} ${h.op.text()} ${h.scopes.host_id}") } }
+}
+
+fn line(name: str, text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$name $text\n") }
+
+fn say<T: nova.protocol.Wire>(name: str, r: Result<T, nova.hosts.Error>) needs { std.sys.Stdio } {
+    match r { .Ok(v) => line(name, nova.protocol.encode(v)), .Err(e) => line("$name!", e.text().replace("\n", "\\n")) }
+}
+
+fn ok<T: nova.protocol.Wire>(name: str, v: T) needs { std.sys.Stdio } { line(name, nova.protocol.encode(v)) }
+
+bundle Program = {
+    Seen, nova.hosts.Hosts, nova.store.Db, nova.git.Git, nova.git.Worktrees, http.Client, std.sys.Stdio, std.sys.Fs, std.sys.Process,
+}
+
+fn list(name: str) needs { Program } {
+    match try nova.hosts.Hosts.list(.{ include_disabled: true }) { .Ok(all) => ok(name, all.slice(1, all.len())), .Err(e) => line("$name!", e.text()) }
+}
+
+fn attempt(name: str, p: nova.protocol.HostTestParams) needs { Program } { ok(name, nova.protocol.HostTestResult { providers: [], ..nova.hosts.Hosts.try_host(p).result }) }
+
+fn relay(a: Args, name: str, method: str, params: str) -> str needs { Program } {
+    match try nova.hosts.Hosts.relay(a.peer, method, params) {
+        .Ok(json) => { line(name, json); json.clone() },
+        .Err(e) => { line("$name!", e.text()); "" },
+    }
+}
+
+fn move_it(name: str, p: nova.protocol.ThreadMoveHostParams) -> nova.protocol.ThreadMoveHostResult needs { Program } {
+    let r = try nova.hosts.move_thread(p)
+    say(name, r)
+    match r { .Ok(x) => x.clone(), .Err(_) => .{} }
+}
+
+fn tree(name: str, at: str) needs { Program } {
+    ok<Vec<str>>(name, [std.sys.Fs.read_text("$at/$f") ?? "(none)" for f in ["README.md", "added.txt", "old.txt", "name.txt", "renamed.txt", "loose.txt"]])
+}
+
+fn port_of(url: str) -> i64 {
+    let at = std.bytes.rfind_byte(url, ':') ?? 0
+    std.num.parse_i64(url[at + 1..]) ?? 0
+}
+
+fn stored(e: nova.store.Error) -> nova.hosts.Error { .Store(e.clone()) }
+
+/// A thread with todos and messages that works in `mine`.
+fn make_thread(a: Args, identity: str) -> nova.protocol.Thread needs { Program } fails { nova.store.Error } {
+    let mine = "${a.dir}/mine"
+    let project = nova.store.create_project(.{ name: "Shared", root_path: mine.clone() })?
+    nova.store.touch_project(project.id, identity)?
+    let t = nova.store.create_thread(.{ project_id: project.id, title: "Handoff", worktree_mode: "checkout", worktree_path: mine, base_branch: "main", provider_id: "mock", model_id: "mock-1" })?
+    nova.store.update_thread_todos(t.id, [nova.protocol.TodoItem { id: "1", title: "Ship it", status: "in_progress" }])?
+    let i: u64 = 0
+    for text in ["first <é>", " ", "long ".repeat(7_000), "last"] {
+        let role: nova.protocol.MessageRole = if i % 2 == 1 { .Assistant } else { .User }
+        let _ = nova.store.create_message(.{ thread_id: t.id.clone(), role, status: "complete", text: text.clone() })?
+        i += 1
+    }
+    t
+}
+
+fn steps(a: Args) needs { Program } fails { nova.hosts.Error } {
+    let direct = nova.protocol.HostAddParams { id: a.peer.clone(), name: "Peer", transport: .Direct, http_url: a.url.clone(), token: a.token.clone() }
+    direct.extra_headers.insert("X-Extra", "1")
+    say("add", try nova.hosts.Hosts.add(direct))
+    attempt("try", .{ id: a.peer.clone() })
+    attempt("try bad", .{ address: a.url["http://".len()..].clone(), token: "nope" })
+    say("add found", try nova.hosts.Hosts.add(.{ name: "Found", address: a.url.clone() }))
+    say("connect", try nova.hosts.Hosts.connect(a.peer))
+    list("list")
+    say("get", try nova.hosts.Hosts.get(.{ name: "FOUND" }))
+    let _ = relay(a, "projects", "project.create", "{\"name\":\"Shared\",\"rootPath\":\"${a.dir}/peer\"}")
+    let _ = relay(a, "odd method", "no.such", "{}")
+    let _ = relay(a, "bad params", "thread.get", "{\"id\":\"nope\"}")
+
+    let at = nova.git.Git.checkout_identity("${a.dir}/mine") catch { e => fail nova.hosts.Error.Other("$e") }
+    let t = make_thread(a, at.repo_identity) catch { e => fail stored(e) }
+    let there = nova.protocol.ThreadMoveHostParams { thread_id: t.id.clone(), target_host_id: a.peer.clone(), include_dirty_patch: true }
+    let r = move_it("move there", there)
+    tree("peer tree", "${a.dir}/peer")
+    let raw = nova.hosts.Hosts.relay(a.peer, "message.list", "{\"threadId\":\"${r.target_thread.id}\",\"limit\":100}")?
+    let told = nova.protocol.decode<nova.protocol.MessageListResult>(raw) catch { e => fail nova.hosts.Error.Other("$e") }
+    ok<Vec<str>>("told", [told.messages.items[0].role.text(), told.messages.items[0].text.clone()])
+    let third = "${a.dir}/third"
+    let _ = move_it("move back", .{ thread_id: r.target_thread.id.clone(), target_host_id: "local", target_path: third.clone(), include_dirty_patch: true, force_stop: true, archive_source: true })
+    tree("third tree", third)
+    std.sys.Fs.write("${a.dir}/peer/README.md", std.bytes.of_str("completely different\n")) catch { _ => fail nova.hosts.Error.Other("write") }
+    let _ = move_it("conflict there", there)
+    std.sys.Fs.write("$third/README.md", std.bytes.of_str("completely different\n")) catch { _ => fail nova.hosts.Error.Other("write") }
+    let _ = move_it("conflict here", .{ thread_id: t.id.clone(), target_host_id: "local", target_path: third, include_dirty_patch: true, archive_source: true })
+    let _ = move_it("new worktree", .{ thread_id: t.id.clone(), target_host_id: "local", worktree_mode: "worktree" })
+    let _ = move_it("nowhere", .{ thread_id: t.id.clone(), target_host_id: "nope" })
+    let _ = move_it("nothing", .{ thread_id: "nope", target_host_id: "local" })
+
+    let made = nova.hosts.Hosts.relay(a.peer, "host.pairCreate", "{\"label\":\"x\",\"ttlSeconds\":300}")?
+    let code = (nova.protocol.decode<nova.protocol.HostPairCode>(made) catch { e => fail nova.hosts.Error.Other("$e") }).code
+    say("tailscale pairing", try nova.hosts.Hosts.discover_tailscale(.{ pairing_only: true, port: port_of(a.url) }))
+    let h = nova.hosts.Hosts.probe(a.peer)?
+    line("probe", "[${h.ready},\"${h.host_id}\",${h.pairing_mode}]")
+    say("disconnect", try nova.hosts.Hosts.disconnect(a.peer))
+    say("disable", try nova.hosts.Hosts.update(.{ id: a.peer.clone(), name: .Some("Off"), enabled: .Some(false) }))
+    say("connect disabled", try nova.hosts.Hosts.connect(a.peer))
+    nova.hosts.Hosts.remove(a.peer)?
+    line("remove", "true")
+    say("get removed", try nova.hosts.Hosts.get(.{ id: a.peer.clone() }))
+
+    let (paired, minted) = nova.hosts.Hosts.redeem(a.url, std.text.lower(code), "")?
+    ok("pair", paired)
+    line("minted", "${minted.len() > 20}")
+    match try nova.hosts.Hosts.redeem(a.url, code, "") { .Ok(_) => line("pair again", "true"), .Err(e) => line("pair again!", e.text()) }
+    say("connect paired", try nova.hosts.Hosts.connect(paired.id))
+    say("tailscale", try nova.hosts.Hosts.discover_tailscale(.{ nova_only: true, port: port_of(a.url) }))
+    nova.hosts.Hosts.remove(a.peer)?
+    line("remove", "true")
+
+    let ssh = nova.protocol.HostSSHConfig { target: "dev@peer", remote_port: port_of(a.url), keep_remote_alive: true }
+    attempt("try ssh", .{ transport: .SSH, ssh: .Some(ssh.clone()), token: a.token.clone() })
+    say("add ssh", try nova.hosts.Hosts.add(.{ id: a.peer.clone(), name: "Over ssh", transport: .SSH, ssh: .Some(ssh), token: a.token.clone() }))
+    say("connect ssh", try nova.hosts.Hosts.connect(a.peer))
+    let _ = relay(a, "over ssh", "thread.get", "{\"id\":\"nope\"}")
+    say("disconnect ssh", try nova.hosts.Hosts.disconnect(a.peer))
+    say("bad ssh", try nova.hosts.Hosts.update(.{ id: a.peer.clone(), ssh: .Some(.{ target: "-oProxyCommand=id" }) }))
+    say("dead ssh", try nova.hosts.Hosts.add(.{ id: "dead", name: "Dead", transport: .SSH, ssh: .Some(.{ target: "die@box", port: 2222, identity_file: "/tmp/id" }) }))
+    say("connect dead", try nova.hosts.Hosts.connect("dead"))
+    list("list at the end")
+    std.sys.Clock.sleep(std.time.millis(200))
+    let events = Seen.all()
+    events.sort()
+    ok("events", events)
+}
+
+fn run(a: Args, env: nova.git.HostEnv)
+    needs {
+        nova.store.sqlite.LibSqlite, std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks,
+    } fails { std.sys.IoError, nova.store.Error, nova.store.sqlite.Failure, nova.hosts.Error } {
+    let data = "${a.dir}/data"
+    provide {
+        nova.store.sqlite.Open(nova.store.db_path(data), .{}), nova.store.Store.Live(data), http.LiteralLookup, http.Client.Reactor(nova.rpc.hub_http_config()),
+        nova.git.Git.Live(nova.git.Options { env: env.clone() }), nova.git.Worktrees.Live(nova.git.WorktreeOptions { env: env.clone(), data_dir: data.clone() }),
+        nova.hosts.Tunnels.Live(nova.hosts.TunnelOptions { env: env.clone(), dir: data.clone() }), nova.hosts.HostSecrets.None, SeenInMemory, Watching,
+        nova.hosts.Hosts.Live(nova.hosts.HostsConfig { local_id: "hub-1", local_name: "Hub", version: "0.2", env: env.clone() }),
+    } {
+        let r = scope {
+            let hosts = fork { nova.hosts.Hosts.serve() }
+            let r = try steps(a)
+            if r is .Err(e) { line("stopped!", e.text()) }
+            nova.hosts.Hosts.stop()
+            hosts.join_ok()
+            r
+        }
+        if r is .Err(e) { fail e.clone() }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite } {
+        let args = std.os.args()
+        if args.len() != 4 { return 2 }
+        let a = Args { dir: args[0].clone(), url: args[1].clone(), token: args[2].clone(), peer: args[3].clone() }
+        try {
+            run(a, nova.git.HostEnv.capture())?
+            0
+        } catch {
+            _ => { line("failed!", "see the lines above"); 1 },
+        }
+    }
+}
