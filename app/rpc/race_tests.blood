@@ -1,0 +1,140 @@
+/// Steps of the server and the client that another thread can get between, each forced into the order
+/// that once lost something.
+namespace nova.rpc
+
+test "output that comes as a connection goes off the list isn't left behind" {
+    let p = Peer { open: true, calls: Map.new(), ids: Map.new() }
+    assert peer_put(mut p, std.bytes.Bytes.from_vec(std.bytes.of_str("first")))
+    // The reactor takes it, writes it and finds nothing more.
+    p.out.clear()
+    // Now a worker answers. The connection is still listed, so it rings nobody.
+    assert !peer_put(mut p, std.bytes.Bytes.from_vec(std.bytes.of_str("late")))
+    p.after = .Close
+    let step = peer_step(mut p, true)
+    assert step.more && step.after is .Nothing && !p.listed
+    p.out.clear()
+    let last = peer_step(mut p, true)
+    assert !last.more && last.after is .Close
+    // From here on a worker has to ring.
+    assert peer_put(mut p, std.bytes.Bytes.from_vec(std.bytes.of_str("next")))
+}
+
+/// Starts a call on worker 0, lets `cancel` happen before the handler is registered, and tells whether
+/// the handler noticed.
+priv fn is_stopped(detached: bool, cancel: (Core, Stream) -> ()) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let held = core_new(ServerConfig { max_conns: 1, max_workers: 1, max_slow: 1 })
+    let s = held.with { c => start_one(c, detached) }
+    held.with { c => cancel(c, s) }
+    let stopped = held.with { c => stoppable(c, 0, s, detached) { => (try std.tasks.sleep(std.time.millis(1_000))) is .Err(_) } }
+    core_release(move held)
+    stopped
+}
+
+priv fn start_one(c: Core, detached: bool) -> Stream {
+    let s = c.peers[0].with { mut p =>
+        p.open = true
+        peer_track(mut p, 0, 9, Call { id: 7, detached })
+    }
+    let _ = start_call(c, s, 0, detached)
+    s
+}
+
+test "a call cancelled before its handler is registered is still stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert is_stopped(false) { c, s => cancel_call(c, 0, s.id) }
+        assert is_stopped(false) { c, _s => end_peer(c, 0) }
+        assert is_stopped(true) { c, _s => c.stopping.store(true, .Release) }
+        assert !is_stopped(true) { c, _s => end_peer(c, 0) }
+    }
+}
+
+/// Says when the client's task has reported the end, slowly.
+priv layer SlowEnd: ClientEvents needs { Notes, std.sys.Clock } {
+    fn state_changed(s: ClientState) {
+        if s is .Disconnected {
+            std.sys.Clock.sleep(std.time.millis(200))
+            Notes.add("down")
+        }
+    }
+}
+
+test "a cancelled client refuses calls before it ends those that wait" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.LiteralLookup, NotesInMemory, SlowEnd, TestAuth("full"), Server.Live(ServerConfig {}), TestDaemon, Methods.None, TestMethods, Routes.None } {
+        let l = listen("127.0.0.1:0")?
+        let c = Client.new(ClientConfig {})
+        scope {
+            let server = fork { try serve() }
+            provide { Bootstrap.Static(Endpoint { ws_url: "ws://${l.addr}/ws", token: "full" }) } { cancel_midway(c) }
+            Server.stop()
+            let _ = server.join_ok()
+        }
+        c.release()
+        let log = Notes.list()
+        assert log.contains("down|ended client closed") && Notes.wrong() == ""
+    }
+}
+
+priv fn cancel_midway(c: Client)
+    needs { Notes, Bootstrap, ClientEvents, http.HostLookup, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    scope {
+        let call = fork {
+            let _ = try c.wait_connected(2_000)
+            let r = try c.call("t.wait", "", 4_000)
+            Notes.add("ended ${code_of(r)}")
+        }
+        scope {
+            let me = std.tasks.scope_token()
+            let run = fork { try c.run() }
+            expect(noted("start t.wait", 1), "the call runs")
+            me.cancel()
+            let _ = run.join_ok()
+        }
+        call.join_ok()
+    }
+}
+
+/// A relay that reads nothing until told, then everything.
+priv layer LateRelay: Routes needs { Server, Notes, std.sys.Clock } {
+    fn register(mut t: RouteTable) { t.add(Route { method: "GET", path: "/late" }) }
+    fn handle(req: HttpRequest, reply: Reply) {
+        if !reply.accept_socket(req) { return }
+        let _ = noted("sent", 1)
+        while reply.receive() is .Some(m) { Notes.add("got ${m.len()}") }
+    }
+}
+
+test "messages behind a full inbox arrive once there is room, though nothing follows them" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.LiteralLookup, ClientEvents.None, NotesInMemory, TestAuth("full"), Server.Live(ServerConfig {}), TestDaemon, Methods.None, TestMethods, LateRelay } {
+        with_client("full") { _c, addr => let r = try fill_inbox(addr); if r is .Err(e) { expect(false, "$e") } }?
+        assert Notes.wrong() == ""
+    }
+}
+
+priv fn fill_inbox(addr: str) needs { Notes, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let at = split_host_port(addr) ?? ("", 0u16)
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, at.1), .None)?
+    let done = try send_past_limit(fd)
+    if done is .Ok(_) {
+        // The last five fit in one read: the first fills the inbox, the others wait behind it.
+        std.sys.Clock.sleep(std.time.millis(200))
+        Notes.add("sent")
+        expect(noted("got 20", 5), "the last messages arrive: ${Notes.count("got 20")}")
+    }
+    std.sys.Net.close_quiet(move fd)
+    done?
+}
+
+priv fn send_past_limit(fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let head = "GET /late HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: Bearer full\r\n\r\n"
+    std.sys.Net.send(fd, head)?
+    let left = MAX_INBOX_BYTES - 10
+    while left > 0 {
+        let n = std.num.min<u64>(left, 1_048_576)
+        std.sys.Net.send(fd, http.ws_encode_frame(true, http.WS_OPCODE_BINARY, std.bytes.of_str("x".repeat(n)), .Some([1, 2, 3, 4])))?
+        left -= n
+    }
+    std.sys.Clock.sleep(std.time.millis(300))
+    let last = std.bytes.Bytes.new()
+    for _ in 0..5u64 { last.push_bytes(http.ws_encode_frame(true, http.WS_OPCODE_BINARY, std.bytes.of_str("y".repeat(20)), .Some([1, 2, 3, 4]))) }
+    std.sys.Net.send(fd, last)?
+}
