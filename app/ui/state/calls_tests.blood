@@ -1,0 +1,581 @@
+/// Ports the tests of what calls the hub: launches, renames, reply actions, usage, pull requests,
+/// preferences and visuals. `settle` stands for the loop.
+namespace nova.ui.state
+
+priv const DAY: i64 = 1_796_000_000
+
+priv fn moment(secs: i64) -> nova.protocol.Time { nova.protocol.Time.from_unix(DAY + secs) }
+
+/// Takes the orders waiting, as the loop does.
+priv fn taken(mut app: AppState) -> Vec<Order> { std.mem.replace(mut app.orders, []) }
+
+/// Runs one order and applies its result unless the hub changed meanwhile.
+priv fn finish(mut app: AppState, o: Order) needs { nova.ui.backend.Backend, nova.ui.backend.Desk } {
+    if o.job is .StartLaunch { wait_ms, .. } { app.now = app.now.add_nanos(wait_ms * 1_000_000) }
+    let done = Job.run(o.job.clone())
+    if o.hub_epoch == app.hub_epoch { app.apply(move done) }
+}
+
+/// Runs orders until none are left.
+priv fn settle(mut app: AppState) needs { nova.ui.backend.Backend, nova.ui.backend.Desk } {
+    for _ in 0..500u64 {
+        let orders = taken(mut app)
+        if orders.is_empty() { return }
+        for o in orders { finish(mut app, o) }
+    }
+    assert false
+}
+
+priv fn lost(message: str) -> nova.ui.backend.CallError { .Lost { message: message.clone() } }
+priv fn title_of(app: AppState, id: str) -> str { match app.find_thread(id) { .Some(t) => t.title.clone(), .None => "" } }
+priv fn methods() -> Vec<str> needs { nova.ui.backend.Scripted } { [c.method.clone() for c in nova.ui.backend.Scripted.calls()] }
+
+// Launches.
+
+priv fn plain_launch(prompt: str) -> nova.protocol.LaunchStartParams {
+    nova.protocol.LaunchStartParams { title: "Go", thread: .Some(nova.protocol.ThreadCreateParams { initial_prompt: prompt.clone() }) }
+}
+
+test "a launch is sent again until the hub answers" {
+    provide { nova.ui.backend.Backend.Memory } {
+        let app = AppState.new(moment(0))
+        let id = app.start_launch(plain_launch("go"))
+        assert is_pending_id(id) && app.active_route().id == id && app.thread_messages(id)[0].text == "go"
+        nova.ui.backend.refuse(nova.protocol.METHOD_LAUNCH_START, lost("connection lost"))
+        nova.ui.backend.refuse(nova.protocol.METHOD_LAUNCH_START, lost("connection lost"))
+        nova.ui.backend.answer(nova.protocol.METHOD_LAUNCH_START, nova.protocol.Launch { rev: 1, ..nova.protocol.new_launch(nova.protocol.LaunchStartParams { id: id.clone(), ..plain_launch("go") }, app.now) })
+        settle(mut app)
+        let sent: Vec<nova.protocol.LaunchStartParams> = nova.ui.backend.asked(nova.protocol.METHOD_LAUNCH_START)?
+        assert [p.id.clone() for p in sent] == [id.clone(), id.clone(), id.clone()]
+        assert nova.ui.backend.Scripted.desk() == ["sleep 1000ms", "sleep 1000ms"]
+        assert app.pending_launch(id) is .Some(p) && !p.failed() && p.confirmed_at is .Some(_)
+    }
+}
+
+test "a launch the hub never hears of fails after three minutes, and can be retried" {
+    provide { nova.ui.backend.Backend.Memory } {
+        let app = AppState.new(moment(0))
+        nova.ui.backend.refuse(nova.protocol.METHOD_LAUNCH_START, lost("offline"))
+        let id = app.start_launch(plain_launch("go"))
+        settle(mut app)
+        assert app.now >= moment(180) && app.now <= moment(182)
+        assert app.pending_launch(id) is .Some(p) && p.failed() && p.launch.error == "Could not reach the hub: offline"
+        assert app.toasts.len() == 1 && app.toasts[0].title == "Could not start thread"
+        assert app.find_thread(id) is .Some(t) && t.status == .Error
+        app.retry_launch(id)
+        assert app.pending_launch(id) is .Some(p) && !p.failed() && app.orders.len() == 1
+        // Dismissed meanwhile: it isn't sent again.
+        let sent = taken(mut app)
+        app.dismiss_launch(id)
+        let _ = taken(mut app)
+        finish(mut app, sent[0])
+        assert app.orders.is_empty() && !app.has_thread(id)
+    }
+}
+
+test "a launch on an older hub says so" {
+    provide { nova.ui.backend.Backend.Memory } {
+        let app = AppState.new(moment(0))
+        nova.ui.backend.refuse(nova.protocol.METHOD_LAUNCH_START, .Rpc { code: "not_found", message: "unknown method \"launch.start\"" })
+        let id = app.start_launch(plain_launch(""))
+        settle(mut app)
+        assert app.pending_launch(id) is .Some(p) && p.failed() && p.launch.error.contains("older novad") && p.launch.steps[0].status == .Error
+        assert app.launch_step(id) == "Starting thread"
+    }
+}
+
+priv fn cloud_launch(id: str, rev: i64) -> nova.protocol.Launch {
+    let params = nova.protocol.LaunchStartParams { id: id.clone(), title: "Fix", project_name: "nova", thread: .Some(nova.protocol.ThreadCreateParams { host_id: "cloud:boat", project_id: "p", initial_prompt: "fix" }) }
+    nova.protocol.Launch { rev, ..nova.protocol.new_launch(params, moment(0)) }
+}
+
+test "launches mirror the hub" {
+    provide { nova.ui.backend.Backend.Memory } {
+        let app = AppState.new(moment(0))
+        // Another client's launch shows up without taking over the window.
+        let l = cloud_launch("pending-a", 5)
+        app.apply_launch(l)
+        assert app.find_thread("pending-a") is .Some(t) && t.status == .Working && app.active_route().kind == .New
+        assert app.launch_step("pending-a") == "Setting up boat.dev sandbox"
+        app.threads = []
+        app.sync_threads()
+        assert app.has_thread("pending-a")
+        // The thread already ended: neither the record nor a late update set it back to working.
+        app.threads.push(nova.protocol.Thread { id: "th-1", status: .Idle })
+        app.apply_launch(nova.protocol.Launch { rev: 7, status: .Done, thread: .Some(nova.protocol.Thread { id: "th-1", status: .Working }), ..l.clone() })
+        app.apply_launch(l)
+        assert app.find_thread("th-1") is .Some(t) && t.status == .Idle && !app.has_thread("pending-a") && app.launched_thread("pending-a") == "th-1"
+
+        // Dismissing tells the hub, and its records under way stay ignored.
+        app.apply_launch(cloud_launch("pending-b", 5))
+        app.dismiss_launch("pending-b")
+        app.apply_launch(cloud_launch("pending-b", 6))
+        settle(mut app)
+        assert app.pending_launch("pending-b") is .None && methods() == [nova.protocol.METHOD_LAUNCH_DISMISS]
+        // A hub that still lists it is told again.
+        app.apply_launches([cloud_launch("pending-b", 6)], app.now)
+        settle(mut app)
+        assert app.pending_launch("pending-b") is .None && methods().len() == 2
+        // One dismissed elsewhere is missing from the list.
+        app.apply_launch(cloud_launch("pending-c", 5))
+        app.apply_launches([], moment(1))
+        assert app.pending_launch("pending-c") is .None && app.launched_thread("pending-c") == ""
+    }
+}
+
+test "a finished launch becomes its thread wherever it shows" {
+    let app = AppState.new(moment(0))
+    let id = app.start_launch(nova.protocol.LaunchStartParams { title: "Ops", captain: .Some(nova.protocol.CaptainCreateParams { host_id: "cloud:boat" }) })
+    app.messages.put(id, [nova.protocol.Message { id: "m", thread_id: id.clone(), text: "Inspect" }])
+    assert app.captains.len() == 1 && app.captains[0].id == id
+    app.navigate(Route.of(.Threads))
+    let _ = app.new_tab(Route.to(.Thread, id))
+    let _ = app.open_tool(id, .Shell)
+    let done = nova.protocol.Launch { id: id.clone(), rev: 3, kind: .Captain, status: .Done, thread: .Some(nova.protocol.Thread { id: "cap-42", kind: .Captain, title: "Ops (Live)", status: .Working }) }
+    app.apply_launch(done)
+    assert app.pending_launch(id) is .None && !app.has_thread(id) && app.captains.len() == 1 && app.captains[0].id == "cap-42"
+    assert app.tabs.len() == 2 && app.active_route().id == "cap-42" && app.tabs[1].title == "Ops (Live)"
+    assert app.tabs[0].history.find_index({ r => r.id == id }) is .None && app.tabs[0].history.find_index({ r => r.id == "cap-42" }) is .Some(_)
+    assert app.thread_messages("cap-42")[0].thread_id == "cap-42" && app.thread_messages(id).len() == 0
+    assert !app.layouts.contains_str(id) && app.layout("cap-42").panes[1].tabs.len() == 4
+    assert app.toasts.len() == 1 && app.toasts[0].title == "Captain created"
+    app.apply_launch(cloud_launch("pending-z", 1))
+    app.reset_for_hub()
+    assert app.launches.pending.is_empty()
+}
+
+// Renames.
+
+priv fn rename_state() -> AppState {
+    let app = AppState.new(moment(0))
+    app.upsert_thread(nova.protocol.Thread { id: "cap", kind: .Captain, title: "Old Captain" })
+    let _ = app.new_tab(Route.to(.Thread, "cap"))
+    app
+}
+
+test "titles are one trimmed line, cut between characters" {
+    for (raw, want) in [
+        ("  Release  Captain \n", "Release Captain"), ("a\nb\tc", "a b c"), ("   ", ""),
+        (std.text.repeat("é", 90), std.text.repeat("é", 80)),
+        ("${std.text.repeat("a", 79)} bbb", std.text.repeat("a", 79)),
+        ("a${std.text.repeat("👍🏽", 20)}", "a${std.text.repeat("👍🏽", 19)}"),
+        ("x${std.text.repeat("e\u{301}", 40)}", "x${std.text.repeat("e\u{301}", 39)}"),
+        ("ab${std.text.repeat("👨\u{200d}👩\u{200d}👧", 10)}", "ab${std.text.repeat("👨\u{200d}👩\u{200d}👧", 9)}"),
+        (std.text.repeat("👨\u{200d}👩\u{200d}👧", 10), std.text.repeat("👨\u{200d}👩\u{200d}👧", 10)),
+        ("\u{200b}", ""), ("\u{200b}\u{200d}\u{feff} \u{2060}", ""), ("\u{200b}Release\u{200b}", "Release"),
+    ] { assert normalize_title(raw) == want }
+}
+
+test "a rename shows everywhere at once and is sent as the user's own" {
+    provide { nova.ui.backend.Backend.Memory } {
+        let app = rename_state()
+        nova.ui.backend.answer(nova.protocol.METHOD_THREAD_UPDATE, nova.protocol.Thread {})
+        for same in ["", "   \n ", "Old Captain", " Old Captain "] { assert !app.rename_thread("cap", same) }
+        assert !app.rename_thread("missing", "X")
+        assert app.rename_thread("cap", "  Release Captain  ")
+        assert app.threads[0].title == "Release Captain" && app.captains[0].title == "Release Captain" && app.tabs[1].title == "Release Captain" && app.threads[0].title_custom
+        settle(mut app)
+        let sent: Vec<nova.protocol.ThreadUpdateParams> = nova.ui.backend.asked(nova.protocol.METHOD_THREAD_UPDATE)?
+        assert sent.len() == 1 && sent[0].id == "cap" && sent[0].title == .Some("Release Captain") && sent[0].title_custom == .Some(true)
+        assert title_of(app, "cap") == "Release Captain" && app.toasts.is_empty() && app.renames.is_empty()
+    }
+}
+
+test "a failed rename restores the title the hub last confirmed" {
+    let app = rename_state()
+    let _ = app.rename_thread("cap", "First Try")
+    let _ = app.rename_thread("cap", "Second Try")
+    app.apply(.Renamed { thread_id: "cap", title: "First Try", error: .Some(lost("offline")) })
+    assert title_of(app, "cap") == "Second Try"
+    app.apply(.Renamed { thread_id: "cap", title: "Second Try", error: .Some(lost("offline")) })
+    assert title_of(app, "cap") == "Old Captain" && !app.threads[0].title_custom && app.tabs[1].title == "Old Captain"
+    assert app.toasts.len() == 2 && app.toasts[0].title == "Couldn't rename Captain" && app.toasts[0].body == "offline"
+
+    let app = rename_state()
+    let _ = app.rename_thread("cap", "First Try")
+    let _ = app.rename_thread("cap", "Second Try")
+    app.apply(.Renamed { thread_id: "cap", title: "First Try", error: .None })
+    app.apply(.Renamed { thread_id: "cap", title: "Second Try", error: .Some(lost("offline")) })
+    assert title_of(app, "cap") == "First Try"
+
+    // The hub reports a newer name before the failure lands.
+    let app = rename_state()
+    let _ = app.rename_thread("cap", "Mine")
+    app.upsert_thread(nova.protocol.Thread { id: "cap", kind: .Captain, title: "Newer Name", title_custom: true })
+    app.apply(.Renamed { thread_id: "cap", title: "Mine", error: .Some(lost("offline")) })
+    assert title_of(app, "cap") == "Newer Name" && app.toasts.len() == 1
+}
+
+test "the rename field saves only what the user changed" {
+    let app = rename_state()
+    app.begin_rename("cap", .Sidebar)
+    assert app.rename.editing("cap", .Sidebar) && !app.rename.editing("cap", .Header) && app.rename.draft == "Old Captain"
+    app.cancel_rename_of("cap", .Header)
+    app.cancel_rename_of("other", .Sidebar)
+    assert app.rename.editing("cap", .Sidebar)
+    app.cancel_rename_of("cap", .Sidebar)
+    assert app.rename == Rename {}
+    for draft in ["   ", "\u{200b}\u{200b}"] {
+        app.begin_rename("cap", .Header)
+        app.rename.draft = draft.clone()
+        app.commit_rename()
+        assert app.rename.thread_id == "" && app.orders.is_empty() && title_of(app, "cap") == "Old Captain"
+    }
+    // Untouched, it doesn't undo another client's rename or cut a long title.
+    app.begin_rename("cap", .Sidebar)
+    app.upsert_thread(nova.protocol.Thread { id: "cap", kind: .Captain, title: std.text.repeat("L", 112) })
+    app.commit_rename()
+    assert app.orders.is_empty() && title_of(app, "cap").len() == 112
+    app.begin_rename("cap", .Header)
+    app.commit_rename()
+    assert app.orders.is_empty()
+    app.begin_rename("cap", .Header)
+    app.rename.draft = "Shipped"
+    app.commit_rename()
+    assert title_of(app, "cap") == "Shipped" && app.orders.len() == 1
+
+    app.upsert_thread(nova.protocol.Thread { id: "pending-x", title: "Launching" })
+    app.begin_rename("pending-x", .Sidebar)
+    app.begin_rename("missing", .Sidebar)
+    assert app.rename.thread_id == ""
+}
+
+test "a hub switch drops renames and their late answers" {
+    provide { nova.ui.backend.Backend.Memory } {
+        let app = rename_state()
+        let _ = app.rename_thread("cap", "Hub A Rename")
+        let sent = taken(mut app)
+        app.begin_rename("cap", .Sidebar)
+        app.reset_for_hub()
+        app.upsert_thread(nova.protocol.Thread { id: "cap", kind: .Captain, title: "Hub A Rename" })
+        nova.ui.backend.refuse(nova.protocol.METHOD_THREAD_UPDATE, lost("offline"))
+        finish(mut app, sent[0])
+        assert app.rename.thread_id == "" && title_of(app, "cap") == "Hub A Rename" && app.toasts.is_empty()
+    }
+}
+
+// Reply actions.
+
+priv fn action(id: str, state: nova.protocol.ReplyActionState, started: str, secs: i64) -> nova.protocol.ReplyAction {
+    nova.protocol.ReplyAction { id: id.clone(), thread_id: "thr", message_id: "m1", label: id.clone(), target: .Subagent, state: state.clone(), started_thread_id: started.clone(), created_at: moment(secs), updated_at: moment(secs) }
+}
+priv fn reply(id: str, text: str, secs: i64) -> nova.protocol.Message { nova.protocol.Message { id: id.clone(), thread_id: "thr", run_id: "r1", role: .Assistant, status: "complete", text: text.clone(), created_at: moment(secs) } }
+priv fn action_ids(list: [nova.protocol.ReplyAction]) -> Vec<str> { [a.id.clone() for a in list] }
+
+test "a started action stays started" {
+    let app = AppState.new(moment(0))
+    app.apply_message_list("thr", nova.protocol.MessageListResult { messages: nova.protocol.List.made([reply("m1", "", 0)]) })
+    app.apply_reply_action(action("act", .Started, "child", 1))
+    // A later list was taken before the press.
+    let stale = action("act", .Ready, "", 3600)
+    app.apply_message_list("thr", nova.protocol.MessageListResult { messages: nova.protocol.List.made([nova.protocol.Message { actions: [stale.clone()], ..reply("m1", "", 0) }]), reply_actions: [stale] })
+    let shown = app.message_actions("thr", "m1")
+    assert shown.len() == 1 && shown[0].state == .Started && shown[0].started_thread_id == "child"
+    assert app.thread_messages("thr")[0].actions[0].state == .Started
+
+    let by_run = nova.protocol.ReplyAction { message_id: "", run_id: "r1", thread_id: "", ..action("by-run", .Ready, "", 0) }
+    app.apply_event(nova.protocol.RealtimeEvent { r#type: .Delta, delta: .Some(nova.protocol.DeltaEvent { kind: .ReplyAction, thread_id: "thr", reply_action: .Some(nova.protocol.ReplyActionDelta { action: by_run }) }) })
+    assert app.message_actions("thr", "m1").len() == 2
+    app.apply_reply_action(nova.protocol.ReplyAction { message_id: "unloaded", ..action("orphan", .Ready, "", 0) })
+    assert action_ids(app.loose_actions("thr")) == ["orphan"]
+}
+
+test "a list that drops an action drops it everywhere" {
+    let app = AppState.new(moment(0))
+    app.apply_message_list("thr", nova.protocol.MessageListResult { messages: nova.protocol.List.made([reply("m1", "", 0)]), reply_actions: [action("old", .Ready, "", 0)] })
+    assert app.message_actions("thr", "m1").len() == 1
+    app.apply_message_list("thr", nova.protocol.MessageListResult { messages: nova.protocol.List.made([reply("m2", "", 1)]), has_more: true })
+    assert app.loose_actions("thr").is_empty() && app.message_actions("thr", "m1").is_empty()
+    for m in app.thread_messages("thr") { assert m.actions.is_empty() }
+}
+
+test "actions placed inline leave the row" {
+    let app = AppState.new(moment(0))
+    let text = "- Pebble sent a link. [Fill in the form](action:act_inline)\n- And `[x](action:act_code)` is code.\n- Also [Gone](action:act_orphan_inline)\n"
+    app.apply_message_list("thr", nova.protocol.MessageListResult { messages: nova.protocol.List.made([reply("m1", text, 0)]) })
+    app.apply_reply_action(action("act_inline", .Ready, "", 0))
+    app.apply_reply_action(action("act_code", .Ready, "", 1))
+    app.apply_reply_action(action("act_row", .Ready, "", 2))
+    assert action_ids(app.message_actions("thr", "m1")) == ["act_code", "act_row"]
+    for id in ["act_orphan_inline", "act_orphan"] { app.apply_reply_action(nova.protocol.ReplyAction { message_id: "unloaded", ..action(id, .Ready, "", 0) }) }
+    assert action_ids(app.loose_actions("thr")) == ["act_orphan"]
+}
+
+test "an action starts once, then opens its thread" {
+    provide { nova.ui.backend.Backend.Memory } {
+        let app = AppState.new(moment(0))
+        app.upsert_thread(nova.protocol.Thread { id: "thr" })
+        app.navigate(Route.to(.Thread, "thr"))
+        app.apply_reply_action(action("act", .Ready, "", 0))
+        nova.ui.backend.answer(nova.protocol.METHOD_REPLY_ACTION_PRESS, nova.protocol.ReplyActionPressResult { action: action("act", .Started, "child", 1), thread: .Some(nova.protocol.Thread { id: "child", kind: .Subagent, parent_thread_id: "thr", status: .Working }) })
+        app.press_reply_action("thr", "act")
+        assert app.action_phase(action("act", .Ready, "", 0)) == .Pressing
+        app.press_reply_action("thr", "act")
+        settle(mut app)
+        assert methods().len() == 1 && app.active_route().id == "thr" && app.subagents_of("thr").len() == 1
+        assert app.reply_action("thr", "act") is .Some(a) && app.action_phase(a) == .Running
+        app.press_reply_action("thr", "act")
+        assert app.active_route().id == "child" && app.orders.is_empty()
+
+        nova.ui.backend.refuse(nova.protocol.METHOD_REPLY_ACTION_PRESS, lost("no route"))
+        app.apply_reply_action(action("other", .Ready, "", 0))
+        app.press_reply_action("thr", "other")
+        app.press_reply_action("thr", "other")
+        settle(mut app)
+        app.press_reply_action("thr", "other")
+        settle(mut app)
+        assert app.toasts.len() >= 1 && app.toasts[0].title == "Couldn't start other" && app.pressing_actions.len() == 0
+    }
+}
+
+test "an action's button shows its target and what became of it" {
+    let thread = nova.protocol.ReplyAction { label: "Go", target: .Thread, prompt: "Fix\n it" }
+    let sub = nova.protocol.ReplyAction { label: "Go", target: .Subagent }
+    let looks: Vec<(nova.protocol.ReplyAction, ActionPhase, nova.theme.Tone, nova.theme.ActionGlyph)> = [
+        (thread.clone(), .Ready, .Info, .Play), (sub.clone(), .Ready, .Accent, .Subagent), (thread.clone(), .Pressing, .Neutral, .Spinner), (thread.clone(), .Running, .Info, .Spinner),
+        (sub.clone(), .Running, .Accent, .Spinner), (sub.clone(), .Done, .Success, .Check), (thread.clone(), .Waiting, .Warning, .Dot), (thread.clone(), .Failed, .Danger, .Alert), (sub.clone(), .Errored, .Danger, .Alert),
+    ]
+    for (a, phase, tone, glyph) in looks {
+        let pill = action_pill(a, phase)
+        assert pill.tone == tone && pill.glyph == glyph && pill.disabled == (phase == .Pressing) && pill.label == "Go"
+    }
+    assert action_tooltip(thread, .Ready) == "Start as new thread · Fix it" && action_tooltip(sub, .Ready) == "Start as new subagent" && action_tooltip(thread, .Failed) == "Couldn't start · Click to retry"
+}
+
+// Usage.
+
+priv fn claude(plan: str) -> nova.protocol.ProviderRateLimitsResult { nova.protocol.ProviderRateLimitsResult { providers: nova.protocol.List.made([nova.protocol.ProviderRateLimits { provider_id: "claude", host_id: "local", plan_label: plan.clone() }]) } }
+priv fn refreshes() -> Vec<bool> needs { nova.ui.backend.Scripted } fails { std.json.Bad } {
+    let asked: Vec<nova.protocol.ProviderRateLimitsParams> = nova.ui.backend.asked(nova.protocol.METHOD_PROVIDER_RATE_LIMITS)?
+    [p.refresh for p in asked]
+}
+
+test "usage is polled once, then only in front and when due" {
+    provide { nova.ui.backend.Backend.Memory } {
+        let app = AppState.new(moment(0))
+        nova.ui.backend.answer(nova.protocol.METHOD_PROVIDER_RATE_LIMITS, claude("Max"))
+        app.poll_rate_limits(false, false)
+        settle(mut app)
+        assert refreshes()? == [false] && app.limits.of("", "claude") is .Some(_)
+        app.now = moment(120)
+        app.poll_rate_limits(false, false)
+        app.now = moment(30)
+        app.poll_rate_limits(true, false)
+        assert app.orders.is_empty()
+        app.now = moment(60)
+        app.poll_rate_limits(true, false)
+        settle(mut app)
+        assert refreshes()? == [false, true] && app.limits.fetched_at == .Some(moment(60))
+
+        app.apply_event(nova.protocol.RealtimeEvent { r#type: .Delta, delta: .Some(nova.protocol.DeltaEvent { kind: .ProviderRateLimits, host_id: "host-2", rate_limits: .Some(nova.protocol.ProviderRateLimits { provider_id: "codex", host_id: "local", plan_label: "Plus" }) }) })
+        assert app.limits.of("host-2", "codex") is .Some(l) && l.plan_label == "Plus" && app.limits.of("", "codex") is .None
+        assert app.limits.of_host("local").len() == 1
+    }
+}
+
+test "a failed usage fetch waits before it polls again" {
+    provide { nova.ui.backend.Backend.Memory } {
+        let app = AppState.new(moment(0))
+        nova.ui.backend.refuse(nova.protocol.METHOD_PROVIDER_RATE_LIMITS, lost("boom"))
+        nova.ui.backend.answer(nova.protocol.METHOD_PROVIDER_RATE_LIMITS, claude("Max"))
+        app.poll_rate_limits(false, false)
+        // The wait runs from the failure, 20 s after the call began.
+        let sent = taken(mut app)
+        app.now = moment(20)
+        finish(mut app, sent[0])
+        assert app.limits.fetched_at is .None && app.rate_limits_retry_in() == .Some(LIMITS_RETRY_NS)
+        app.now = moment(21)
+        app.poll_rate_limits(true, false)
+        assert app.orders.is_empty()
+        app.connection = .Disconnected
+        assert app.rate_limits_retry_in() is .None
+        app.connection = .Connected
+        app.now = moment(30)
+        app.poll_rate_limits(false, false)
+        settle(mut app)
+        assert refreshes()? == [false, false] && app.limits.fetched_at == .Some(moment(30))
+    }
+}
+
+test "usage isn't retried when nothing can answer" {
+    for e in [nova.ui.backend.CallError.Unavailable, nova.ui.backend.CallError.Rpc { code: "unsupported", message: "" }, nova.ui.backend.CallError.Rpc { code: "forbidden", message: "" }] {
+        let app = AppState.new(moment(0))
+        app.reload_rate_limits()
+        app.apply(.RateLimits(.Err(e.clone())))
+        assert app.rate_limits_retry_in() is .None && app.limits.fetched_at is .None
+        // The next poll goes ahead at once.
+        let _ = taken(mut app)
+        app.poll_rate_limits(false, false)
+        assert app.orders.len() == 1
+    }
+    let app = AppState.new(moment(0))
+    app.connection = .Reconnecting
+    app.poll_rate_limits(true, false)
+    assert app.orders.is_empty()
+}
+
+test "usage of an earlier hub never lands" {
+    provide { nova.ui.backend.Backend.Memory } {
+        let app = AppState.new(moment(0))
+        nova.ui.backend.answer(nova.protocol.METHOD_PROVIDER_RATE_LIMITS, claude("Max"))
+        nova.ui.backend.answer(nova.protocol.METHOD_USAGE_THREAD, nova.protocol.UsageThreadResult { thread_id: "th" })
+        app.poll_rate_limits(true, false)
+        app.fetch_thread_usage("th")
+        let sent = taken(mut app)
+        app.reset_for_hub()
+        for o in sent { finish(mut app, o) }
+        assert app.limits.accounts.is_empty() && app.limits.thread("th") is .None && !app.limits.thread_is_loading("th")
+        app.poll_rate_limits(false, false)
+        app.fetch_thread_usage("th")
+        app.fetch_thread_usage("th")
+        assert app.orders.len() == 2
+        settle(mut app)
+        assert app.limits.of("", "claude") is .Some(_) && app.limits.thread("th") is .Some(_)
+        app.fetch_thread_usage("th")
+        assert app.orders.is_empty()
+        app.remove_thread("th")
+        assert app.limits.thread("th") is .None
+    }
+}
+
+test "usage says when it next changes" {
+    let app = AppState.new(moment(0))
+    assert app.rate_limits_redraw_in([]) == 60 * 1_000_000_000
+    let reset = nova.protocol.ProviderRateLimits { windows: [nova.protocol.RateLimitWindow { id: "a", resets_at: .Some(moment(20)) }] }
+    assert app.rate_limits_redraw_in([reset]) == 20 * 1_000_000_000
+    let rejected = nova.protocol.ProviderRateLimits { updated_at: .Some(moment(-115)), windows: [nova.protocol.RateLimitWindow { id: "b", status: "rejected" }] }
+    assert app.rate_limits_redraw_in([rejected]) == 5 * 1_000_000_000
+    app.limits.fetched_at = .Some(moment(-50))
+    assert app.rate_limits_redraw_in([]) == 10 * 1_000_000_000
+    app.limits.fetched_at = .Some(moment(-3600))
+    assert app.rate_limits_redraw_in([]) == 60 * 1_000_000_000
+}
+
+test "usage reads as people say it" {
+    let now = moment(0)
+    for (pct, level) in [(0.0f64, 0u64), (79.9, 0), (80.0, 1), (94.9, 1), (95.0, 2), (100.0, 2)] { assert limit_level(pct) == level }
+    let window = nova.protocol.RateLimitWindow { id: "five_hour", kind: .Session, used_percent: .Some(42.4), resets_at: .Some(moment(7200)) }
+    let rl = nova.protocol.ProviderRateLimits { windows: [window.clone(), nova.protocol.RateLimitWindow { id: "seven_day", kind: .Weekly }, nova.protocol.RateLimitWindow { id: "opus", kind: .Weekly, scope: "Opus", used_percent: .Some(99.0) }] }
+    assert [w.id.clone() for w in account_windows(rl)] == ["five_hour", "seven_day"]
+    assert percent_text(window_percent(rl, window, now) ?? 0.0) == "42%"
+    assert window_percent(rl, rl.windows[1], now) is .None && window_percent(rl, window, moment(7200)) is .None
+    assert window_percent(nova.protocol.ProviderRateLimits { stale: true, ..rl.clone() }, window, now) is .None
+    for (secs, text) in [(7980i64, "Resets in 2 hr 13 min"), (2700, "Resets in 45 min"), (273_600, "Resets in 3 days 4 hr"), (30, "Resets in <1 min"), (-60, "Reset — refreshing")] { assert resets_text(.Some(moment(secs)), now) == text }
+    assert resets_text(.None, now) == "" && last_seen_text(.None, now) == "never" && last_seen_text(.Some(moment(-300)), now) == "5 min ago" && last_seen_text(.Some(moment(-10)), now) == "just now"
+}
+
+// Pull requests.
+
+priv fn pull(id: str, repo: str, project: str, linked: str) -> nova.protocol.PullRequest { nova.protocol.PullRequest { id: id.clone(), repo_full_name: repo.clone(), project_id: project.clone(), linked_thread_id: linked.clone() } }
+
+test "a fresh list replaces its repository's pull requests only" {
+    let app = AppState.new()
+    app.pulls = [pull("a#1", "o/a", "", "stale"), pull("a#2", "o/a", "", ""), pull("a#3", "", "pa", ""), pull("b#1", "o/b", "pb", "tb")]
+    app.replace_repo_pulls("pa", [pull("a#1", "o/a", "", ""), pull("a#4", "o/a", "", "t4")])
+    assert [p.id.clone() for p in app.pulls] == ["a#1", "a#4", "b#1"]
+    assert app.pulls[0].linked_thread_id == "" && app.pulls[0].project_id == "pa" && app.pulls[2].linked_thread_id == "tb"
+}
+
+test "projects sharing a repository keep their own links" {
+    let app = AppState.new()
+    app.upsert_thread(nova.protocol.Thread { id: "tb", project_id: "pb" })
+    app.project_pulls.insert("pa", PullsSync { stopped: true, failures: 2 })
+    app.project_pulls.insert("pb", PullsSync { stopped: true, failures: 1 })
+    app.pulls = [pull("s#1", "o/s", "pb", "tb"), pull("s#2", "o/s", "pa", "ta")]
+    app.replace_repo_pulls("pa", [pull("s#1", "o/s", "pa", ""), pull("s#2", "o/s", "pa", "")])
+    assert app.pulls[0].project_id == "pb" && app.pulls[0].linked_thread_id == "tb" && app.pulls[1].linked_thread_id == ""
+    assert app.pulls_sync("pa") == PullsSync {} && app.pulls_sync("pb").stopped
+    app.add_created_pull(pull("s#3", "", "", "tb"))
+    app.add_created_pull(pull("s#3", "", "", "tb"))
+    assert app.pulls_sync("pb") == PullsSync {} && app.pulls.len() == 3 && app.pulls[0].id == "s#3" && app.pulls_created == 2
+    app.merge_pulls([pull("s#1", "o/s", "", "")])
+    assert app.pulls[1].project_id == "pb" && app.pulls[1].linked_thread_id == "tb"
+    app.reset_for_hub()
+    assert app.pulls.is_empty() && app.project_pulls.is_empty()
+}
+
+test "a late autopilot read can't undo a change" {
+    let app = AppState.new(moment(0))
+    app.load_autopilot("th")
+    app.load_autopilot("th")
+    assert app.orders.len() == 1
+    app.configure_autopilot(nova.protocol.PRAutopilotSetParams { thread_id: "th", enabled: .Some(true) })
+    app.recheck_autopilot("th")
+    assert app.orders.len() == 2 && app.autopilot("th").busy
+    app.apply(.Autopilot { thread_id: "th", read: false, reply: .Ok(nova.protocol.PRAutopilot { thread_id: "th", enabled: true, updated_at: moment(2) }) })
+    app.apply(.Autopilot { thread_id: "th", read: true, reply: .Ok(nova.protocol.PRAutopilot { thread_id: "th", enabled: false, updated_at: moment(1) }) })
+    let a = app.autopilot("th")
+    assert a.value.enabled && a.loaded && !a.busy
+    app.apply(.Autopilot { thread_id: "gone", read: false, reply: .Err(lost("x")) })
+    assert app.toasts.is_empty() && !app.autopilots.contains_str("gone")
+}
+
+// Preferences.
+
+test "preferences save one at a time, the newest last" {
+    let app = AppState.new()
+    let saved: Vec<Vec<str>> = []
+    for order in ["first", "middle", "latest"] {
+        app.preferences.sidebar_thread_order = [order.clone()]
+        app.save_preferences()
+    }
+    for _ in 0..2u64 {
+        let sent = taken(mut app)
+        assert sent.len() == 1
+        if sent[0].job is .SavePreferences(p) { saved.push(p.sidebar_thread_order.clone()) }
+        app.apply(.PreferencesSaved)
+    }
+    assert saved == [["first"], ["latest"]] && app.orders.is_empty()
+    app.save_preferences()
+    assert app.orders.len() == 1
+}
+
+// Visuals and files.
+
+test "visuals follow the hub, and each has one tab" {
+    provide { nova.ui.backend.Backend.Memory } {
+        let app = AppState.new(moment(0))
+        let v1 = nova.protocol.VisualArtifact { id: "vis_1", thread_id: "th", kind: .HTML, version: 1, title: "Latency", file_url: "file:///tmp/latency.html" }
+        nova.ui.backend.answer(nova.protocol.METHOD_VISUAL_LIST, nova.protocol.VisualListResult { visuals: nova.protocol.List.made([v1.clone()]) })
+        nova.ui.backend.answer(nova.protocol.METHOD_VISUAL_LIST, nova.protocol.VisualListResult { visuals: nova.protocol.List.made([nova.protocol.VisualArtifact { version: 2, ..v1.clone() }]) })
+        app.load_visuals("th")
+        settle(mut app)
+        assert app.visual("vis_1") is .Some(v) && v.version == 1
+        let hint = nova.protocol.HintEvent { table: nova.protocol.TABLE_VISUAL_ARTIFACTS, op: .Update, entity_id: "vis_1", scopes: nova.protocol.HintScopes { thread_id: "th" } }
+        app.apply_hint(hint)
+        settle(mut app)
+        assert app.visual("vis_1") is .Some(v) && v.version == 2
+
+        let tab = app.open_visual("th", "vis_1", "", "")
+        assert app.preview_urls.get_cloned_str("th") == .Some("novavisual://vis_1") && app.visual_tabs.get_cloned_str(tab) == .Some("vis_1") && app.visual_tab_urls.get_cloned_str(tab) == .Some("file:///tmp/latency.html")
+        app.toggle_side_panel("th")
+        assert app.open_visual("th", "vis_1", "", "Again") == tab && app.layout("th").side_open()
+
+        let page = app.open_visual("cap", "", "/tmp/my arch.html", "Architecture")
+        assert page != "" && app.preview_urls.get_cloned_str("cap") == .Some("file:///tmp/my%20arch.html") && app.open_visual("cap", "", "", "") == ""
+
+        let file = app.open_file("th", "file:internal/ui/state/visuals.go:3", 88)
+        assert app.take_file_line("th", file) == 88 && app.take_file_line("th", file) == 0
+        assert app.layout("th").pane(app.layout("th").active_pane) is .Some(p) && p.shown() is .Some(t) && t.title == "visuals.go" && t.path == "internal/ui/state/visuals.go"
+        app.apply_hint(nova.protocol.HintEvent { op: .Delete, ..hint })
+        assert app.visual("vis_1") is .None
+    }
+}
+
+// Sandboxes.
+
+test "stopping a Boat machine reads back how it really is" {
+    provide { nova.ui.backend.Backend.Memory } {
+        let app = AppState.new(moment(0))
+        let sb = nova.protocol.SandboxInstance { id: "sb", provider_id: .Boat, host_id: "h", state: "running" }
+        app.hosts = [nova.protocol.Host { id: "h", kind: .Sandbox, status: .Online, sandbox: .Some(nova.protocol.HostSandboxMeta { provider_id: .Boat, sandbox_state: "running" }) }]
+        assert app.boat_status("h") is .Some(s) && s.label == "Awake" && !s.defer_reads
+        nova.ui.backend.answer(nova.protocol.METHOD_SANDBOX_STOP, nova.protocol.OKResult {})
+        nova.ui.backend.answer(nova.protocol.METHOD_HOST_GET, nova.protocol.Host { id: "h", kind: .Sandbox, status: .Offline, sandbox: .Some(nova.protocol.HostSandboxMeta { provider_id: .Boat, sandbox_state: "stopping" }) })
+        app.switch_sandbox(sb, false)
+        settle(mut app)
+        assert app.sandboxes[0].state == "stopping" && app.boat_status("h") is .Some(s) && s.label == "Going to sleep" && s.defer_reads
+        app.upsert_thread(nova.protocol.Thread { id: "th", host_id: "h" })
+        assert app.message_limit("th", std.time.seconds(5)) == BOAT_WAKE_LIMIT && app.message_limit("x", std.time.seconds(5)) == std.time.seconds(5)
+    }
+}
