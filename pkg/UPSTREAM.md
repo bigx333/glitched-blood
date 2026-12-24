@@ -55,6 +55,14 @@ Backported from upstream `origin/dev` (`7d6d509`), same fields, defaults and wir
 - Hook: `Drift.Turn` in `ui/canvas.blood`.
 - Hook, `ui/mac/metal_mac.m`: text ends in an ellipsis past `UI_TRUNCATE_SLACK` (0.05 pt), not a whole point.
 
+### ui: scale of a box and its children
+
+Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `anchor_y` and `Prop.Scale`, without dev's rotation, overscroll and separate `scales_y`. On a rebase to a release that has them, drop every hook here except the two properties of ours.
+
+- Hooks from upstream: `Rect.scaled_xy`; `Shown.scales`; the transform in `ui/routing/projection.blood`; `scaled` and `tri_scaled` in `ui/canvas.blood`; `ui/window/{surface,reserve}.blood`; `ui/slab/motion.blood` and `ui/motion/style.blood`; the scale in clip lane 2 of a text run (`ui/gpu/{encode,paint_text,paint_rect}.blood`, `ui/ui_clips.h`), which `ui/mac/metal_mac.m` applies to glyphs shaped at their natural size.
+- New, ours: `ui/motion/press.blood` (`Style.press_scale`, over `Tracks.pressed`), `ui/scale_tests.blood`. Hooks: `Tracks.press_to` before `commit` in `ui/step.blood`; `Tracks.held_scale` in `commit` and `style_change`; `Style.enter_scale` beside `enter_dy` in `ui/slab/motion.blood`. `Shadows.scaled` in `ui/gpu/shadow.blood`.
+- `size_of<ui.Style>()` grows by 24.
+
 ### Known upstream test failure here
 
 `ui.rounded_clip_tests.rounded_clip_abi_nested_hit_and_metal` reads `tools/ui-preview/build.sh`, which we don't vendor.

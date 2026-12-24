@@ -260,6 +260,8 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
 
 Set `animate: true` or `transition: .Curve(spring)` with a `ui.motion.Spring` on a style to animate its changes. `fade_enter` and `fade_exit` fade nodes in and out. `v.spring_size()` animates changes to a fixed width or height. Call it right after a leaf such as `v.rect`, first inside a container, or immediately after a container closes. `v.spring(name, target, token)` returns a number that springs toward `target`, for use in `draw`.
 
+`Style.scale` shows a box and everything in it smaller or larger without changing its layout, around `anchor_x` and `anchor_y` (fractions of its bounds, the middle by default). With `animate: true` a new scale eases. `press_scale` multiplies it while the pointer holds the box, or the control its `focus_for` names, and needs no rebuild. `enter_scale` and `enter_dy` are where a box starts from when it is mounted: `ui.Style { fade_enter: true, enter_scale: 0.97, enter_dy: 4.0 }`. App-supplied shaders fill the scaled box, but their own instances and text keep their size.
+
 ## Test without a window
 
 The same `draw` and `on` run in a test with no window. `ui.FakeShell` stands in for the GPU and `ui.OutlineText` for fonts.
