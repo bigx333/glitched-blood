@@ -1,0 +1,156 @@
+/// Git in a thread's workspace or any checkout.
+namespace nova.server
+
+pub bundle GitTools = {
+    Facts, nova.git.Git, nova.server.engine.Realtime, nova.store.Db, std.sys.Fs,
+}
+
+/// Where a call works: `path` if it's given, or else the thread's worktree or its project's checkout.
+priv fn git_dir(path: str, thread_id: str) -> str needs { nova.store.Db } fails { nova.store.Error, nova.rpc.Error } {
+    if !trimmed(path).is_empty() { return path.clone() }
+    if !trimmed(thread_id).is_empty() {
+        let th = nova.store.get_thread(thread_id)?
+        if !th.worktree_path.is_empty() { return th.worktree_path }
+        if !th.project_id.is_empty() {
+            if (try nova.store.get_project(th.project_id)) is .Ok(proj) { if !proj.root_path.is_empty() { return proj.root_path.clone() } }
+        }
+    }
+    fail invalid_request("worktreePath or threadId with worktree is required")
+}
+
+/// Tells viewers that a call changed the repository.
+priv fn publish_git_change(thread_id: str, dir: str, st: nova.protocol.GitStatus) needs { nova.server.engine.Realtime, std.sys.Clock } {
+    let dirty = st.staged.clone()
+    for p in st.modified { dirty.push(p.clone()) }
+    for p in st.untracked { dirty.push(p.clone()) }
+    nova.server.engine.publish_delta(.{
+        kind: .GitChange,
+        thread_id: thread_id.clone(),
+        git_change: .Some(nova.protocol.GitChangeDelta {
+            worktree_path: dir.clone(),
+            branch: st.branch.clone(),
+            head_sha: st.head_sha.clone(),
+            cause: "invocation",
+            diff_stat: .Some(st.diff_stat.clone()),
+            dirty_paths: dirty,
+        }),
+    })
+}
+
+/// The changes between two trees, or those not committed yet when either tree is unknown.
+priv fn diff_between(dir: str, stores: [str], from: str, to: str, path: str) -> nova.protocol.GitDiffResult needs { GitTools } fails { nova.git.Error } {
+    if from.is_empty() || to.is_empty() { return nova.git.Git.diff_uncommitted(dir, path)? }
+    nova.git.Snapshots { data_dir: Facts.config().data_dir }.diff_trees(dir, stores, from, to, path)?.diff
+}
+
+/// What a turn changed; the last one unless `p` names its trees.
+priv fn diff_turn(dir: str, p: nova.protocol.GitDiffParams) -> nova.protocol.GitDiffResult needs { GitTools } fails { nova.git.Error } {
+    let from = p.from_sha.clone()
+    let to = p.to_sha.clone()
+    let stores: Vec<str> = []
+    if !p.thread_id.is_empty() {
+        for cp in nova.store.list_checkpoints(p.thread_id) ?? [] { if !cp.store_path.is_empty() && !stores.contains(cp.store_path) { stores.push(cp.store_path.clone()) } }
+        if from.is_empty() || to.is_empty() {
+            let turns = nova.store.list_turn_diffs(p.thread_id) ?? []
+            if !turns.is_empty() {
+                let last = turns[turns.len() - 1]
+                if from.is_empty() { from = last.from_sha.clone() }
+                if to.is_empty() { to = last.to_sha.clone() }
+            }
+        }
+    }
+    .{ scope: .Turn, ..diff_between(dir, stores, from, to, p.path)? }
+}
+
+/// What a pull request of the branch would show.
+priv fn diff_pr_preview(dir: str, p: nova.protocol.GitDiffParams) -> nova.protocol.GitDiffResult needs { GitTools } fails { nova.git.Error } {
+    let to = if p.to_sha.is_empty() { nova.git.Git.resolve_rev(dir, "HEAD") ?? "" } else { p.to_sha.clone() }
+    let from = p.from_sha.clone()
+    if from.is_empty() {
+        if (try nova.git.Git.checkout_identity(dir)) is .Ok(info) {
+            if !info.default_branch.is_empty() { from = nova.git.Git.merge_base(dir, info.default_branch, "HEAD") ?? "" }
+        }
+    }
+    .{ scope: .PRPreview, ..diff_between(dir, [], from, to, p.path)? }
+}
+
+priv fn diff_scope(dir: str, p: nova.protocol.GitDiffParams) -> nova.protocol.GitDiffResult needs { GitTools } fails { nova.git.Error } {
+    match p.scope { .Turn => diff_turn(dir, p)?, .PRPreview => diff_pr_preview(dir, p)?, _ => nova.git.Git.diff_uncommitted(dir, p.path)? }
+}
+
+priv fn git_call(method: str, params: str) -> str needs { GitTools } fails { nova.store.Error, nova.rpc.Error } {
+    match method {
+        "git.status" => {
+            let p = nova.rpc.decode_params<nova.protocol.GitStatusParams>(params)?
+            let dir = git_dir(p.worktree_path, p.thread_id)?
+            nova.protocol.encode(nova.git.Git.status(dir) catch { e => fail git_error(e) })
+        },
+        "git.branches" => {
+            let p = nova.rpc.decode_params<nova.protocol.GitStatusParams>(params)?
+            let dir = git_dir(p.worktree_path, p.thread_id)?
+            nova.protocol.encode(nova.git.Git.branches(dir) catch { e => fail git_error(e) })
+        },
+        "git.checkout" => {
+            let p = nova.rpc.decode_params<nova.protocol.GitCheckoutParams>(params)?
+            let dir = git_dir(p.worktree_path, p.thread_id)?
+            nova.git.Git.checkout(dir, p.branch, p.create) catch { e => fail git_error(e) }
+            let st = nova.git.Git.status(dir) catch { e => fail git_error(e) }
+            if !p.thread_id.is_empty() {
+                if (try nova.store.get_thread(p.thread_id)) is .Ok(th) {
+                    nova.store.update_thread_worktree(th.id, .{ worktree_path: th.worktree_path.clone(), worktree_mode: th.worktree_mode.clone(), branch: st.branch.clone() }) ?? ()
+                }
+            }
+            publish_git_change(p.thread_id, dir, st)
+            nova.protocol.encode(st)
+        },
+        "git.diff" => {
+            let p = nova.rpc.decode_params<nova.protocol.GitDiffParams>(params)?
+            let dir = git_dir(p.worktree_path, p.thread_id)?
+            nova.protocol.encode(diff_scope(dir, p) catch { e => fail git_error(e) })
+        },
+        "git.turns" => {
+            let p = nova.rpc.decode_params<nova.protocol.IDParams>(params)?
+            nova.protocol.encode(nova.protocol.GitTurnsResult { turns: nova.protocol.List.made(nova.store.list_turn_diffs(p.id)?) })
+        },
+        "git.checkpoints" => {
+            let p = nova.rpc.decode_params<nova.protocol.IDParams>(params)?
+            nova.protocol.encode(nova.protocol.GitCheckpointsResult { checkpoints: nova.protocol.List.made(nova.store.list_checkpoints(p.id)?) })
+        },
+        "git.commit" => {
+            let p = nova.rpc.decode_params<nova.protocol.GitCommitParams>(params)?
+            let dir = git_dir(p.worktree_path, p.thread_id)?
+            let sha = nova.git.Git.commit(dir, p.message, p.paths) catch { e => fail git_error(e) }
+            if (try nova.git.Git.status(dir)) is .Ok(st) { publish_git_change(p.thread_id, dir, st) }
+            nova.protocol.encode(nova.protocol.GitCommitResult { sha })
+        },
+        "git.push" => {
+            let p = nova.rpc.decode_params<nova.protocol.GitPushParams>(params)?
+            let dir = git_dir(p.worktree_path, p.thread_id)?
+            nova.git.Git.push(dir, p.remote, p.branch, p.set_upstream) catch { e => fail git_error(e) }
+            ok_result()
+        },
+        "git.log" => {
+            let p = nova.rpc.decode_params<nova.protocol.GitLogParams>(params)?
+            let dir = git_dir(p.worktree_path, p.thread_id)?
+            nova.protocol.encode(nova.protocol.GitLogResult { commits: nova.git.Git.log(dir, p.limit) catch { e => fail git_error(e) } })
+        },
+        _ => fail unknown_method(method),
+    }
+}
+
+/// `git.*`.
+pub layer GitRpc: nova.rpc.Methods needs { nova.rpc.Methods, GitTools } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_calls(mut r, ["git.status", "git.branches", "git.diff", "git.turns", "git.checkpoints", "git.log"], ["git.checkout", "git.commit"])
+        register_slow(mut r, [], ["git.push"])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        if !ctx.method.starts_with("git.") { return nova.rpc.Methods.call(ctx, params)? }
+        try { git_call(ctx.method, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            e => fail store_error(e),
+        }
+    }
+    ..
+}

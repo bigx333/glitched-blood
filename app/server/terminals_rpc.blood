@@ -1,0 +1,88 @@
+/// Terminals.
+namespace nova.server
+
+priv fn terminal_error(e: nova.ptyhost.Error) -> nova.rpc.Error {
+    let missing = match e {
+        .SessionNotFound => true,
+        .InvalidCwd { reason, .. } | .Start { reason, .. } => reason.contains("no such file or directory"),
+        _ => false,
+    }
+    nova.rpc.Error.new(if missing { nova.rpc.CODE_NOT_FOUND } else if e is .Cancelled { nova.rpc.CODE_CANCELED } else { nova.rpc.CODE_INTERNAL }, "$e")
+}
+
+/// Go's decoder: line breaks are ignored.
+priv fn decode_base64(text: str) -> Vec<u8> fails { std.Malformed } {
+    if !text.contains("\n") && !text.contains("\r") { return std.enc.base64_decode_vec(text, .Standard)? }
+    std.enc.base64_decode_vec(text.replace("\r", "").replace("\n", ""), .Standard)?
+}
+
+priv fn terminal_call(method: str, params: str) -> str
+    needs { nova.ptyhost.Terminals, nova.store.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { nova.ptyhost.Error, nova.rpc.Error } {
+    match method {
+        "terminal.list" => {
+            let all_ = nova.ptyhost.Terminals.list(nova.rpc.decode_params<nova.protocol.TerminalListParams>(params)?.thread_id)?
+            for t in mut all_ { if t.host_id.is_empty() { t.host_id = "local" } }
+            nova.protocol.encode(nova.protocol.TerminalListResult { sessions: nova.protocol.List.made(move all_) })
+        },
+        "terminal.create" => {
+            let p = nova.rpc.decode_params<nova.protocol.TerminalCreateParams>(params)?
+            let cwd = trimmed(p.cwd)
+            if cwd.is_empty() && !p.thread_id.is_empty() {
+                if (try nova.store.get_thread(p.thread_id)) is .Ok(th) { cwd = th.worktree_path.clone() }
+            }
+            let t = nova.ptyhost.Terminals.create(nova.ptyhost.CreateParams {
+                thread_id: p.thread_id.clone(), title: p.title.clone(), cwd, shell: p.shell.clone(), cols: p.cols, rows: p.rows, env: p.env.entries(),
+            })?
+            if t.host_id.is_empty() { t.host_id = "local" }
+            nova.protocol.encode(t)
+        },
+        "terminal.write" => {
+            let p = nova.rpc.decode_params<nova.protocol.TerminalWriteParams>(params)?
+            let data = decode_base64(p.data_base64) catch { e => fail invalid_request("invalid base64 data: illegal base64 data at input byte ${e.at}") }
+            if !p.client_id.is_empty() && p.input_seq > 0 { nova.ptyhost.Terminals.write(p.terminal_id, data, p.client_id, p.input_seq)? } else { nova.ptyhost.Terminals.write(p.terminal_id, data)? }
+            ok_result()
+        },
+        "terminal.resize" => {
+            let p = nova.rpc.decode_params<nova.protocol.TerminalResizeParams>(params)?
+            nova.ptyhost.Terminals.resize(p.terminal_id, if p.client_id.is_empty() { "default" } else { p.client_id }, p.cols, p.rows)?
+            ok_result()
+        },
+        "terminal.close" => {
+            nova.ptyhost.Terminals.kill(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?
+            ok_result()
+        },
+        _ => fail unknown_method(method),
+    }
+}
+
+/// `terminal.*`.
+pub layer TerminalRpc: nova.rpc.Methods needs { nova.rpc.Methods, Viewers, nova.ptyhost.Terminals, nova.store.Db, std.sys.Fs } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_calls(mut r, ["terminal.list"], ["terminal.create", "terminal.close"])
+        // Input and sizes take effect in the order the client sent them.
+        for name in ["terminal.write", "terminal.resize"] { r.add(nova.rpc.Method { name: name.clone(), scope: nova.protocol.required_scope(name), lane: "terminalId" }) }
+        let attach = "terminal.attach"
+        r.add(nova.rpc.Method { name: attach.clone(), scope: nova.protocol.required_scope(attach), kind: .Stream, window: .Some(nova.rpc.Window {}) })
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        if !ctx.method.starts_with("terminal.") { return nova.rpc.Methods.call(ctx, params)? }
+        try { terminal_call(ctx.method, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            e => fail terminal_error(e),
+        }
+    }
+    fn open(ctx: nova.rpc.Ctx, params: str) -> nova.rpc.Opened fails { nova.rpc.Error } {
+        if ctx.method != "terminal.attach" { return nova.rpc.Methods.open(ctx, params)? }
+        Viewers.show(ctx.stream, nova.rpc.decode_params<nova.protocol.TerminalAttachParams>(params)?)?
+        .Live
+    }
+    fn ready(s: nova.rpc.Stream) {
+        Viewers.ready(s)
+        nova.rpc.Methods.ready(s)
+    }
+    fn closed(s: nova.rpc.Stream) {
+        Viewers.closed(s)
+        nova.rpc.Methods.closed(s)
+    }
+}

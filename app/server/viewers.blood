@@ -1,0 +1,156 @@
+/// Clients that watch a terminal. Each attached one has a task of its own while it watches, which
+/// waits when the client is behind. Tasks are used again, so there are as many as ever watched at once.
+namespace nova.server
+
+/// How many terminals can be watched at once, over all clients.
+priv const MAX_VIEWERS: u64 = 128
+
+/// What a client asked to watch.
+priv struct View {
+    params: nova.protocol.TerminalAttachParams,
+    viewer_id: str,
+    /// The task that serves it, once one does.
+    task: Option<u64> = .None,
+}
+
+priv struct ViewState {
+    views: Map<nova.rpc.Stream, View>,
+    /// Tasks that wait for a view nobody took yet.
+    free: u64 = 0,
+    tasks: u64 = 0,
+    /// Tasks to start.
+    wanted: u64 = 0,
+}
+
+priv struct ViewCore {
+    state: std.sync.Mutex<ViewState>,
+    queue: std.sync.Channel<nova.rpc.Stream>,
+    /// Rung when a task has to be started.
+    hire: std.sync.Channel<u8>,
+    /// One for each task, rung when its client has room again or left.
+    bells: Vec<std.sync.Channel<u8>>,
+}
+
+pub shareable service Viewers {
+    /// Sends a terminal's output to `s` until either ends.
+    fn show(s: nova.rpc.Stream, p: nova.protocol.TerminalAttachParams) fails { nova.rpc.Error }
+    /// From `Methods.ready` and `Methods.closed`. Streams of others are ignored.
+    fn ready(s: nova.rpc.Stream)
+    fn closed(s: nova.rpc.Stream)
+    /// Runs the tasks until [[Viewers.stop]]. Fork it once.
+    fn serve()
+    fn stop()
+}
+
+priv fn viewers_new() -> std.sync.Shared<ViewCore> {
+    let bells: Vec<std.sync.Channel<u8>> = Vec.new_linear<std.sync.Channel<u8>>()
+    for _ in 0..MAX_VIEWERS { bells.push_linear(std.sync.Channel.new<u8>(1)) }
+    std.sync.Shared.new<ViewCore>(ViewCore {
+        state: std.sync.Mutex.new<ViewState>(ViewState { views: Map.new() }),
+        queue: std.sync.Channel.unbounded<nova.rpc.Stream>(),
+        hire: std.sync.Channel.new<u8>(1),
+        bells,
+    })
+}
+
+priv fn viewers_release(move shared: std.sync.Shared<ViewCore>) {
+    std.sync.Shared.release_with(move shared) { move c =>
+        let ViewCore { state, queue, hire, bells } = move c
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move queue)
+        std.sync.Channel.release(move hire)
+        bells.drain_with { move b => std.sync.Channel.release(move b) }
+    }
+}
+
+priv fn add_view(c: ViewCore, s: nova.rpc.Stream, move v: View) fails { nova.rpc.Error } {
+    let taken = c.state.with { mut st =>
+        if st.views.len() >= MAX_VIEWERS { return false }
+        st.views.insert(s, move v)
+        if st.free > 0 { st.free -= 1 } else { st.wanted += 1 }
+        true
+    }
+    if !taken { fail nova.rpc.Error.new(nova.rpc.CODE_UNAVAILABLE, "too many attached terminals") }
+    let _ = c.queue.try_send(s)
+    let _ = c.hire.try_send(0)
+}
+
+/// Ends or wakes the task that serves `s`.
+priv fn poke_view(c: ViewCore, s: nova.rpc.Stream, gone: bool) needs { nova.ptyhost.Terminals } {
+    let found: Option<View> = c.state.with { mut st => if gone { st.views.remove(s) } else { st.views.lookup(s) } }
+    let .Some(v) = found else { return }
+    if v.task is .Some(t) { let _ = c.bells[t].try_send(0) }
+    // A task that attaches only now sees that the view is gone.
+    if gone { let _ = try nova.ptyhost.Terminals.unsubscribe(v.params.terminal_id, v.viewer_id) }
+}
+
+priv fn serve_views(c: ViewCore, task: u64) needs { nova.ptyhost.Terminals, nova.rpc.Server, std.sys.Random } {
+    while (try c.queue.recv()) is .Ok(s) {
+        let found: Option<View> = c.state.with { mut st =>
+            if st.views.index_of_opt(s) is .Some(i) { st.views.with_value_mut(i) { mut v => v.task = .Some(task) } }
+            st.views.lookup(s)
+        }
+        if found is .Some(v) {
+            if (try show_terminal(c, s, v, task)) is .Err(e) { nova.rpc.Server.fail_stream(s, terminal_error(e)) } else { nova.rpc.Server.finish(s) }
+        }
+        c.state.with { mut st => st.free += 1 }
+    }
+}
+
+priv fn show_terminal(c: ViewCore, s: nova.rpc.Stream, v: View, task: u64) needs { nova.ptyhost.Terminals, nova.rpc.Server, std.sys.Random } fails { nova.ptyhost.Error } {
+    let sub = nova.ptyhost.Terminals.subscribe(v.params.terminal_id, v.viewer_id, v.params.after_seq, v.params.cols, v.params.rows)?
+    // The client may have left before there was anything to detach.
+    if c.state.with({ mut st => st.views.contains(s) }) { forward_output(c, s, sub, task) }
+    nova.ptyhost.Subscription.close(move sub)
+}
+
+priv fn forward_output(c: ViewCore, s: nova.rpc.Stream, sub: nova.ptyhost.Subscription, task: u64) needs { nova.rpc.Server } {
+    while (try sub.events.recv()) is .Ok(ev) {
+        let item = nova.protocol.encode(ev)
+        loop {
+            match nova.rpc.Server.send(s, item) {
+                .Ok => break,
+                .Closed => return,
+                .Full => { if (try c.bells[task].recv()) is .Err(_) { return } },
+            }
+        }
+        if ev.kind is .Exit { return }
+    }
+}
+
+pub layer Viewers.Live: Viewers needs { nova.ptyhost.Terminals, nova.rpc.Server, std.sys.Random, std.tasks.Tasks } {
+    let core: std.sync.Shared<ViewCore> = viewers_new()
+    defer viewers_release(move core)
+
+    fn show(s: nova.rpc.Stream, p: nova.protocol.TerminalAttachParams) fails { nova.rpc.Error } {
+        let id = std.Uuid.v4() catch { e => fail internal_error("random: errno ${e.code}") }
+        let done: Result<(), nova.rpc.Error> = core.with { c => try add_view(c, s, View { params: p.clone(), viewer_id: "ws-${id.text()}" }) }
+        if done is .Err(e) { fail e.clone() }
+    }
+    fn ready(s: nova.rpc.Stream) { core.with { c => poke_view(c, s, false) } }
+    fn closed(s: nova.rpc.Stream) { core.with { c => poke_view(c, s, true) } }
+    fn serve() { core.with { c => run_viewers(c) } }
+    fn stop() {
+        core.with { c =>
+            c.queue.close()
+            c.hire.close()
+            for b in c.bells { b.close() }
+        }
+    }
+}
+
+priv fn run_viewers(c: ViewCore) needs { nova.ptyhost.Terminals, nova.rpc.Server, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while (try c.hire.recv()) is .Ok(_) {
+            let (from, to) = c.state.with { mut st =>
+                let from = st.tasks
+                st.tasks = std.num.min<u64>(st.tasks + st.wanted, MAX_VIEWERS)
+                st.wanted = 0
+                (from, st.tasks)
+            }
+            for t in from..to { tasks.push_linear(fork { serve_views(c, t) }) }
+        }
+        for t in move tasks { t.join_ok() }
+    }
+}

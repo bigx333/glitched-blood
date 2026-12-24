@@ -42,6 +42,10 @@ When at most 12 scenarios fail they run once more, and the better run counts. A 
 - **Normalising** (`internal/harness/normalize.go`). A random id becomes the place it was first seen, such as `<thread.create#1.ok.id>`, so a wrong reference shows up. Times, paths, ports, tokens and the build become fixed names. Durations and the due time of a pending subagent report are dropped. A stored token hash must be the hash of that token.
 - **Not compared:** the order of hints and of events from concurrent work, how text is cut into deltas, journal offsets, JSON decoder messages after `invalid params: `, and values marked `<loose>` (mostly operating system error texts), where only presence counts. `<unstable>` marks values that differed between recordings.
 
+## Under load
+
+`python3 stress/stress.py NOVAD 30 3` starts three daemons on new temp directories and calls each in a loop for 30 s. It prints the number of calls, or where a call got no answer, with a sample of that daemon's stacks. It found the lost wake-up fixed in 5e154e3. Run it alone: it uses whole cores.
+
 ## Changing it
 
 Scenarios are in `scenarios/`. They only make calls; expected answers are in `golden/`. After adding or changing one:
