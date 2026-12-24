@@ -1,0 +1,123 @@
+/// Drive, and what agents remember.
+namespace nova.server
+
+pub bundle DriveTools = {
+    nova.server.engine.Engine, nova.server.engine.Realtime, nova.store.Db, nova.workspace.DriveFiles, nova.workspace.MimeTypes,
+}
+
+priv fn drive_hint(table: str, op: nova.protocol.HintOp, id: str, volume_id: str) needs { nova.server.engine.Realtime, nova.store.Db } {
+    hint(table, op, id, .{ volume_id: volume_id.clone() })
+}
+
+priv fn sync_mount(p: nova.protocol.DriveSyncMountParams, agent: bool) -> nova.protocol.DriveSyncMountResult needs { DriveTools } fails { nova.store.Error, nova.rpc.Error } {
+    if trimmed(p.thread_id).is_empty() { fail invalid_request("threadId is required") }
+    // An agent's token is only for what a captain does before it hands out work.
+    if agent && p.action != "flush" { fail forbidden("agent may only flush a Captain mount") }
+    let th = nova.store.get_thread(p.thread_id)?
+    if agent && !(th.kind is .Captain) { fail forbidden("expected Captain thread") }
+    nova.server.engine.Engine.drive_sync_mount(th, p.action, th.active_run_id)?
+}
+
+priv fn drive_call(ctx: nova.rpc.Ctx, params: str) -> str needs { DriveTools } fails { nova.workspace.Error, nova.store.Error, nova.rpc.Error } {
+    match ctx.method {
+        "drive.syncMount" => nova.protocol.encode(sync_mount(nova.rpc.decode_params<nova.protocol.DriveSyncMountParams>(params)?, ctx.scope is .Agent)?),
+        "drive.volumeList" => {
+            let p = nova.rpc.decode_params<nova.protocol.DriveVolumeListParams>(params)?
+            nova.protocol.encode(nova.protocol.DriveVolumeListResult { volumes: nova.protocol.List.made(nova.workspace.list_volumes(p.scope, p.scope_id)?) })
+        },
+        "drive.volumeCreate" => {
+            let p = nova.rpc.decode_params<nova.protocol.DriveVolumeCreateParams>(params)?
+            let v = nova.workspace.create_volume(p.scope, p.scope_id, p.name)?
+            drive_hint(nova.protocol.TABLE_DRIVE_VOLUMES, .Insert, v.id, v.id)
+            nova.protocol.encode(v)
+        },
+        "drive.tree" => {
+            let p = nova.rpc.decode_params<nova.protocol.DriveTreeParams>(params)?
+            nova.protocol.encode(nova.protocol.DriveTreeResult { entries: nova.protocol.List.made(nova.workspace.drive_tree(p.volume_id, p.prefix)?) })
+        },
+        "drive.read" => {
+            let p = nova.rpc.decode_params<nova.protocol.DriveReadParams>(params)?
+            nova.protocol.encode(nova.workspace.read_drive(p.volume_id, p.path, p.version)?)
+        },
+        "drive.write" => {
+            let p = nova.rpc.decode_params<nova.protocol.DriveWriteParams>(params)?
+            let done = nova.workspace.write_drive(p.volume_id, p.path, std.bytes.of_str(p.content), p.message, .None)?
+            drive_hint(nova.protocol.TABLE_DRIVE_ENTRIES, .Update, done.entry.path, p.volume_id)
+            drive_hint(nova.protocol.TABLE_DRIVE_VERSIONS, .Insert, done.version.id, p.volume_id)
+            nova.protocol.encode(done.entry)
+        },
+        "drive.delete" => {
+            let p = nova.rpc.decode_params<nova.protocol.DriveDeleteParams>(params)?
+            let version = nova.workspace.delete_drive(p.volume_id, p.path, p.message, .None)?
+            drive_hint(nova.protocol.TABLE_DRIVE_ENTRIES, .Delete, p.path, p.volume_id)
+            drive_hint(nova.protocol.TABLE_DRIVE_VERSIONS, .Insert, version.id, p.volume_id)
+            ok_result()
+        },
+        "drive.versions" => {
+            let id = nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id
+            nova.protocol.encode(nova.protocol.DriveVersionsResult { versions: nova.protocol.List.made(nova.workspace.drive_versions(id)?) })
+        },
+        "drive.restore" => {
+            let p = nova.rpc.decode_params<nova.protocol.DriveRestoreParams>(params)?
+            let done = nova.workspace.restore_drive(p.volume_id, p.version)?
+            drive_hint(nova.protocol.TABLE_DRIVE_VOLUMES, .Update, done.volume.id, done.volume.id)
+            drive_hint(nova.protocol.TABLE_DRIVE_VERSIONS, .Insert, done.version.id, done.volume.id)
+            nova.protocol.encode(done.volume)
+        },
+        _ => fail unknown_method(ctx.method),
+    }
+}
+
+/// `drive.*`.
+pub layer DriveRpc: nova.rpc.Methods needs { nova.rpc.Methods, DriveTools } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_calls(mut r, ["drive.volumeList", "drive.tree", "drive.read", "drive.versions"], ["drive.volumeCreate", "drive.write", "drive.delete", "drive.restore"])
+        register_slow(mut r, [], ["drive.syncMount"])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        if !ctx.method.starts_with("drive.") { return nova.rpc.Methods.call(ctx, params)? }
+        try { drive_call(ctx, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            nova.workspace.Error { kind, message, actual_sha } => fail workspace_error(nova.workspace.Error { kind, message, actual_sha }),
+            e => fail store_error(e),
+        }
+    }
+    ..
+}
+
+/// A topic as clients see it after a change.
+priv fn memory_changed(t: nova.protocol.MemoryTopic) -> str needs { nova.server.engine.Realtime, nova.store.Db } {
+    hint(nova.protocol.TABLE_MEMORY_TOPICS, .Update, t.id, .{ project_id: t.project_id.clone(), memory_id: t.id.clone() })
+    nova.protocol.encode(t)
+}
+
+priv fn memory_call(method: str, params: str) -> str needs { nova.workspace.Memory, nova.server.engine.Realtime, nova.store.Db } fails { nova.workspace.Error, nova.rpc.Error } {
+    match method {
+        "memory.list" => {
+            let topics = nova.workspace.Memory.list(nova.rpc.decode_params<nova.protocol.MemoryListParams>(params)?)?
+            nova.protocol.encode(nova.protocol.MemoryListResult { topics: nova.protocol.List.made(topics) })
+        },
+        "memory.get" => nova.protocol.encode(nova.workspace.Memory.get(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?),
+        "memory.save" => memory_changed(nova.workspace.Memory.save(nova.rpc.decode_params<nova.protocol.MemorySaveParams>(params)?)?),
+        "memory.forget" => memory_changed(nova.workspace.Memory.forget(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?),
+        "memory.restore" => memory_changed(nova.workspace.Memory.restore(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?),
+        _ => fail unknown_method(method),
+    }
+}
+
+/// `memory.*`.
+pub layer MemoryRpc: nova.rpc.Methods needs { nova.rpc.Methods, nova.workspace.Memory, nova.server.engine.Realtime, nova.store.Db } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_calls(mut r, ["memory.list", "memory.get"], ["memory.save", "memory.forget", "memory.restore"])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        if !ctx.method.starts_with("memory.") { return nova.rpc.Methods.call(ctx, params)? }
+        try { memory_call(ctx.method, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            e => fail workspace_error(e),
+        }
+    }
+    ..
+}

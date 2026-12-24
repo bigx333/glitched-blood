@@ -1,0 +1,177 @@
+/// Files that clients upload for a message.
+namespace nova.server
+
+/// Room for the names and boundaries around the largest file.
+priv const FORM_OVERHEAD: i64 = 65_536
+
+priv struct FormPart { name: str, filename: str, content_type: str, data: Vec<u8> }
+
+/// Why a body isn't a form, in Go's words.
+priv struct BadForm { why: str }
+
+/// A parameter of a header such as `form-data; name="file"`, unquoted.
+priv fn header_param(value: str, name: str) -> str {
+    let at: u64 = 0
+    let bytes = std.bytes.of_str(value)
+    while at < bytes.len() && bytes[at] != ';' { at += 1 }
+    while at < bytes.len() {
+        at += 1
+        let key_from = at
+        while at < bytes.len() && bytes[at] != '=' && bytes[at] != ';' { at += 1 }
+        let key = std.text.ascii_lower_str(trimmed(value[key_from..at].clone()))
+        let text = std.bytes.Bytes.new()
+        if at < bytes.len() && bytes[at] == '=' {
+            at += 1
+            if at < bytes.len() && bytes[at] == '"' {
+                at += 1
+                while at < bytes.len() && bytes[at] != '"' {
+                    // Browsers write a Windows path with single backslashes, so only a quote is escaped.
+                    if bytes[at] == '\\' && at + 1 < bytes.len() && (bytes[at + 1] == '"' || bytes[at + 1] == '\\') { at += 1 }
+                    text.push_byte(bytes[at])
+                    at += 1
+                }
+                while at < bytes.len() && bytes[at] != ';' { at += 1 }
+            } else {
+                while at < bytes.len() && bytes[at] != ';' { text.push_byte(bytes[at]); at += 1 }
+            }
+        }
+        if key == name { return text.to_str() ?? "" }
+    }
+    ""
+}
+
+/// Where `needle` starts in `all` from `from` on.
+priv fn find_bytes(all: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.is_empty() || all.len() < needle.len() { return .None }
+    let at = from
+    while at + needle.len() <= all.len() {
+        at = std.bytes.find_byte(all, at, all.len() - needle.len() + 1, needle[0])
+        if at + needle.len() > all.len() { return .None }
+        if all[at..at + needle.len()] == needle { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// The parts of a `multipart/form-data` body.
+priv fn read_form(content_type: str, body: [u8]) -> Vec<FormPart> fails { BadForm } {
+    let kind = std.text.ascii_lower_str(trimmed((content_type.split(";"))[0]))
+    if kind != "multipart/form-data" { fail BadForm { why: "request Content-Type isn't multipart/form-data" } }
+    let boundary = header_param(content_type, "boundary")
+    if boundary.is_empty() { fail BadForm { why: "no multipart boundary param in Content-Type" } }
+    let mark = std.bytes.of_str("--$boundary")
+    let out: Vec<FormPart> = []
+    let at = find_bytes(body, mark, 0) ?? fail BadForm { why: "multipart: NextPart: EOF" }
+    loop {
+        at += mark.len()
+        if at + 2 <= body.len() && body[at..at + 2] == b"--" { return out }
+        let head_at = find_bytes(body, b"\r\n", at) ?? fail BadForm { why: "multipart: NextPart: EOF" }
+        let head_end = find_bytes(body, b"\r\n\r\n", head_at) ?? fail BadForm { why: "multipart: NextPart: EOF" }
+        let next = find_bytes(body, std.bytes.of_str("\r\n--$boundary"), head_end + 2) ?? fail BadForm { why: "unexpected EOF" }
+        let part = FormPart { name: "", filename: "", content_type: "", data: if head_end + 4 <= next { body[head_end + 4..next].to_vec() } else { [] } }
+        for line in std.text.from_utf8_lossy(body[head_at..head_end]).split("\r\n") {
+            let colon = std.text.find(line, ":") ?? continue
+            let value = trimmed(line[colon + 1..].clone())
+            match std.text.ascii_lower_str(trimmed(line[0..colon].clone())) {
+                "content-disposition" => {
+                    part.name = header_param(value, "name")
+                    part.filename = header_param(value, "filename")
+                },
+                "content-type" => { part.content_type = value },
+                _ => (),
+            }
+        }
+        out.push(part)
+        at = next + 2
+    }
+}
+
+priv fn upload(req: nova.rpc.HttpRequest, reply: nova.rpc.Reply) needs { nova.rpc.Server, nova.store.Db, nova.workspace.DriveFiles, std.sys.Clock } {
+    let parts = read_form(req.header("content-type"), req.body) catch { e => { reply.error(400, "invalid multipart form: ${e.why}"); return } }
+    let file: Option<FormPart> = .None
+    let thread_id = ""
+    for p in parts {
+        if p.name == "file" && !p.filename.is_empty() && file is .None { file = .Some(p.clone()) }
+        if p.name == "threadId" && p.filename.is_empty() && thread_id.is_empty() { thread_id = trimmed(std.text.from_utf8_lossy(p.data)) }
+    }
+    let .Some(f) = file else { reply.error(400, "missing file part: http: no such file"); return }
+    if f.data.len().to_i64() > nova.protocol.MAX_ATTACHMENT_BYTES { reply.error(413, "attachment exceeds maximum size"); return }
+    let kind = if f.content_type.is_empty() { "application/octet-stream" } else { f.content_type.clone() }
+    if kind == "application/octet-stream" && !f.data.is_empty() { kind = nova.workspace.sniff(f.data) }
+    let kept = nova.workspace.DriveFiles.save_attachment(thread_id, base_name(f.filename), kind, f.data) catch { e => { reply.error(500, "store attachment blob: ${e.message}"); return } }
+    kept.url = "/api/attachments/${kept.id}"
+    let saved = nova.store.create_attachment(kept) catch { e => { reply.error(500, "persist attachment metadata: ${e.text()}"); return } }
+    reply.send(201, [("Content-Type", "application/json")], std.bytes.of_str("${nova.protocol.encode(saved)}\n"))
+}
+
+/// Whether `kind`, a type without parameters, is shown in place; anything else could run as a page of the daemon's.
+priv fn is_shown_inline(kind: str) -> bool {
+    match kind { "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "text/plain" | "application/pdf" => true, _ => false }
+}
+
+/// The type without parameters, in lower case; empty if it isn't one.
+priv fn bare_media_type(raw: str) -> str {
+    let kind = std.text.ascii_lower_str(trimmed((raw.split(";"))[0]))
+    let halves = kind.split("/")
+    if halves.len() > 2 || halves.any({ h => h.is_empty() }) { return "" }
+    for b in std.bytes.of_str(kind) { if b <= 32 || b >= 127 || has_byte("()<>@,;:\\\"[]?=", b) { return "" } }
+    kind
+}
+
+priv fn read_attachment(a: nova.protocol.Attachment) -> Vec<u8> needs { nova.workspace.DriveFiles, std.sys.Fs } fails { nova.workspace.Error } {
+    match try nova.workspace.DriveFiles.get_blob(a.sha256) {
+        .Ok(data) => data.clone(),
+        .Err(e) => {
+            if a.local_path.is_empty() { fail e.clone() }
+            std.sys.Fs.read(a.local_path) catch {
+                x => fail nova.workspace.Error { kind: if x.kind is .NotFound { .NotFound } else { .Other }, message: "open ${a.local_path}: ${os_reason(x.kind)}" },
+            }
+        },
+    }
+}
+
+priv fn download(req: nova.rpc.HttpRequest, reply: nova.rpc.Reply)
+    needs { nova.rpc.Auth, nova.rpc.Server, nova.store.Db, nova.workspace.DriveFiles, std.sys.Clock, std.sys.Fs } {
+    let csp: (str, str) = ("Content-Security-Policy", "default-src 'none'; sandbox")
+    if nova.rpc.authenticate(req) is .None { reply.error_with(401, "unauthorized", [csp]); return }
+    let id = trimmed(req.param("id"))
+    if id.is_empty() { reply.error_with(400, "missing attachment id", [csp]); return }
+    let a = nova.store.get_attachment(id) catch {
+        e => {
+            if e is .NotFound(_) { reply.error_with(404, "attachment not found", [csp]) } else { reply.error_with(500, e.text(), [csp]) }
+            return
+        },
+    }
+    let data = read_attachment(a) catch {
+        e => {
+            if e.kind is .NotFound { reply.error_with(404, "attachment blob not found", [csp]) } else { reply.error_with(500, "read attachment blob: ${e.message}", [csp]) }
+            return
+        },
+    }
+    let bare = bare_media_type(a.mime_type)
+    let how = if is_shown_inline(bare) { "inline" } else { "attachment" }
+    reply.send(200, [
+        ("X-Content-Type-Options", "nosniff"), csp,
+        ("Content-Type", if bare.is_empty() { "application/octet-stream" } else { a.mime_type.clone() }),
+        ("Content-Disposition", if a.filename.is_empty() { how } else { "$how; filename=${nova.protocol.go_quoted(base_name(a.filename))}" }),
+    ], data)
+}
+
+/// `POST /api/attachments` and `GET /api/attachments/{id}`.
+pub layer AttachmentRoutes: nova.rpc.Routes needs {
+    nova.rpc.Routes, nova.rpc.Auth, nova.rpc.Server, nova.store.Db, nova.workspace.DriveFiles, std.sys.Clock, std.sys.Fs,
+} {
+    fn register(mut t: nova.rpc.RouteTable) {
+        t.add(nova.rpc.Route { method: "POST", path: "/api/attachments", max_body: (nova.protocol.MAX_ATTACHMENT_BYTES + FORM_OVERHEAD).to_u64(), slow: true })
+        // It says no by itself, with the headers that every answer of it has.
+        t.add(nova.rpc.Route { method: "GET", path: "/api/attachments/{id}", guard: .Public, max_body: 0, slow: true })
+        nova.rpc.Routes.register(mut t)
+    }
+    fn handle(req: nova.rpc.HttpRequest, reply: nova.rpc.Reply) {
+        match req.route {
+            "/api/attachments" => upload(req, reply),
+            "/api/attachments/{id}" => download(req, reply),
+            _ => nova.rpc.Routes.handle(req, reply),
+        }
+    }
+}
