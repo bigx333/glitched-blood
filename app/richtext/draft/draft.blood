@@ -1,0 +1,473 @@
+/// A draft of prose and fenced code blocks, edited as paragraphs and read and written as Markdown. A
+/// code block is a run of code paragraphs, one a line; a quote's lines are quote paragraphs. Offsets
+/// are bytes of the paragraphs' texts joined by newlines, `Draft.text`.
+namespace nova.richtext
+
+@derive(Copy, Eq, Show)
+pub struct ParagraphStyle {
+    pub code: bool = false
+    /// How many quotes the paragraph is in.
+    pub quote: u64 = 0
+}
+
+pub struct Paragraph {
+    pub text: str
+    pub style: ParagraphStyle
+    /// The code block it is a line of, an index in `Draft.infos`, or `NIL`.
+    priv block: u64
+}
+
+/// What a code block's fences say. A block whose language changes is a new one, so that undo brings
+/// the old one back with its lines.
+priv struct CodeInfo {
+    fence: str
+    language: str
+    /// Restored with one blank line, which it writes while it is one empty line.
+    blank: bool
+}
+
+/// A stretch of the draft: prose paragraphs, or one code block.
+@derive(Eq, Show)
+pub struct DraftBlock {
+    pub code: bool
+    pub fence: str
+    /// What follows the opening fence, its language first.
+    pub language: str
+    /// Its paragraphs, the last one included, and its bytes, before the last one's newline.
+    pub first: u64
+    pub last: u64
+    pub start: u64
+    pub end: u64
+    /// Names a code block across edits, `NIL` for prose.
+    pub id: u64
+}
+
+pub struct Draft {
+    priv paragraphs: Vec<Paragraph>
+    priv infos: Vec<CodeInfo>
+    priv anchor: u64
+    priv caret: u64
+    priv version: u64
+    priv undo: Vec<DraftStep>
+    priv redo: Vec<DraftStep>
+    /// When typing last edited, for what is typed a moment later to join its step.
+    priv typed_at: u64
+    priv joins: bool
+}
+
+/// A step of undo: its replacements of paragraphs in the order they were made.
+priv struct DraftStep {
+    changes: Vec<DraftChange>
+    before: (u64, u64)
+    after: (u64, u64)
+}
+
+priv struct DraftChange {
+    at: u64
+    old: Vec<Paragraph>
+    new: Vec<Paragraph>
+}
+
+priv const MAX_STEPS: u64 = 200
+
+/// How long after typing more of it joins the step, in nanoseconds.
+priv const TYPING_PAUSE: u64 = 1_000_000_000
+
+/// A draft of `markdown`, the caret at its end.
+pub fn Draft.new(markdown: str) -> Draft {
+    let d = Draft {
+        paragraphs: [], infos: [], anchor: 0, caret: 0, version: 0, undo: [], redo: [], typed_at: 0, joins: false,
+    }
+    d.reset(markdown)
+    d
+}
+
+/// Replaces the draft as no step of undo, the history gone, as after a send.
+pub fn Draft.reset(mut d: Draft, markdown: str) {
+    d.paragraphs = read_draft(mut d.infos, markdown)
+    d.undo.clear()
+    d.redo.clear()
+    d.version += 1
+    let n = d.len()
+    d.select(n, n)
+}
+
+/// Replaces the draft as a step of undo, the caret at the end.
+pub fn Draft.set_markdown(mut d: Draft, markdown: str) {
+    let new = read_draft(mut d.infos, markdown)
+    begin_step(mut d, false, 0)
+    let n = d.paragraphs.len()
+    put_paragraphs(mut d, 0, n, move new)
+    let end = d.len()
+    end_step(mut d, end, end, false, 0)
+}
+
+pub fn Draft.paragraphs(d: Draft) -> [Paragraph] { d.paragraphs }
+
+/// Counts the changes of the text.
+pub fn Draft.version(d: Draft) -> u64 { d.version }
+
+pub fn Draft.len(d: Draft) -> u64 {
+    let n = d.paragraphs.len() - 1
+    for p in d.paragraphs { n += p.text.len() }
+    n
+}
+
+/// The paragraphs' texts joined by newlines.
+pub fn Draft.text(d: Draft) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..d.paragraphs.len() {
+        if i > 0 { out.push_byte('\n') }
+        out.push_str(d.paragraphs[i].text)
+    }
+    out.into_str_lossy()
+}
+
+/// Where the selection started and where the caret is, the same without one.
+pub fn Draft.selection(d: Draft) -> (u64, u64) { (d.anchor, d.caret) }
+
+/// Selects the bytes between `anchor` and `caret`, moved to boundaries within the text.
+pub fn Draft.select(mut d: Draft, anchor: u64, caret: u64) {
+    d.anchor = clamp_offset(d, anchor)
+    d.caret = clamp_offset(d, caret)
+    d.joins = false
+}
+
+pub fn Draft.select_all(mut d: Draft) {
+    let n = d.len()
+    d.select(0, n)
+}
+
+priv fn clamp_offset(d: Draft, at: u64) -> u64 {
+    let i = paragraph_at(d, at)
+    let start = d.start_of(i)
+    let text = d.paragraphs[i].text
+    start + text.floor_char_boundary(std.num.min<u64>(at - start, text.len()))
+}
+
+/// Where paragraph `i` starts.
+pub fn Draft.start_of(d: Draft, i: u64) -> u64 {
+    let n = i
+    for k in 0..i { n += d.paragraphs[k].text.len() }
+    n
+}
+
+/// The paragraph holding offset `at`, its newline its own.
+pub fn Draft.paragraph_at(d: Draft, at: u64) -> u64 { paragraph_at(d, at) }
+
+priv fn paragraph_at(d: Draft, at: u64) -> u64 {
+    let end: u64 = 0
+    for i in 0..d.paragraphs.len() {
+        end += d.paragraphs[i].text.len()
+        if at <= end { return i }
+        end += 1
+    }
+    d.paragraphs.len() - 1
+}
+
+/// An offset as its paragraph and the byte in it.
+@derive(Copy)
+priv struct Spot {
+    p: u64
+    at: u64
+}
+
+priv fn spot_of(d: Draft, at: u64) -> Spot {
+    let p = paragraph_at(d, at)
+    Spot { p, at: std.num.min<u64>(at - d.start_of(p), d.paragraphs[p].text.len()) }
+}
+
+// Steps of undo. Every edit goes through `put_paragraphs`, between `begin_step` and `end_step`.
+
+/// Starts a step, or goes on with the last one when `join` and typing made it a moment ago.
+priv fn begin_step(mut d: Draft, join: bool, now: u64) {
+    d.redo.clear()
+    if join && d.joins && d.undo.len() > 0 && now >= d.typed_at && now - d.typed_at < TYPING_PAUSE { return }
+    d.undo.push(DraftStep { changes: [], before: (d.anchor, d.caret), after: (d.anchor, d.caret) })
+}
+
+/// Ends the step with the selection it leaves.
+priv fn end_step(mut d: Draft, anchor: u64, caret: u64, join: bool, now: u64) {
+    settle_blocks(mut d)
+    d.anchor = anchor
+    d.caret = caret
+    d.joins = join
+    d.typed_at = now
+    let last = d.undo.len() - 1
+    if d.undo[last].changes.len() == 0 {
+        d.undo.truncate(last)
+        return
+    }
+    d.undo[last].after = (anchor, caret)
+    if d.undo.len() > MAX_STEPS { d.undo.drop_front(1) }
+}
+
+/// Replaces the paragraphs `[from, to)` with `new`, as part of the step.
+priv fn put_paragraphs(mut d: Draft, from: u64, to: u64, move new: Vec<Paragraph>) {
+    d.version += 1
+    let last = d.undo.len() - 1
+    let kept = new.clone()
+    let old = splice(mut d.paragraphs, from, to, move new)
+    let n = d.undo[last].changes.len()
+    // One paragraph edited over and over, as by typing, is one change.
+    if n > 0 && old.len() == 1 && kept.len() == 1 && d.undo[last].changes[n - 1].at == from && d.undo[last].changes[n - 1].new.len() == 1 {
+        d.undo[last].changes[n - 1].new = move kept
+        return
+    }
+    d.undo[last].changes.push(DraftChange { at: from, old, new: kept })
+}
+
+/// Replaces the items `[from, to)` and returns them.
+priv fn splice(mut list: Vec<Paragraph>, from: u64, to: u64, move new: Vec<Paragraph>) -> Vec<Paragraph> {
+    let tail: Vec<Paragraph> = []
+    while list.len() > to { if list.try_pop() is .Some(p) { tail.push(move p) } }
+    let old: Vec<Paragraph> = []
+    while list.len() > from { if list.try_pop() is .Some(p) { old.push(move p) } }
+    list.append_move(move new)
+    tail.reverse()
+    list.append_move(move tail)
+    old.reverse()
+    old
+}
+
+pub fn Draft.can_undo(d: Draft) -> bool { d.undo.len() > 0 }
+
+pub fn Draft.can_redo(d: Draft) -> bool { d.redo.len() > 0 }
+
+/// Takes back the last step, with the selection before it.
+pub fn Draft.undo(mut d: Draft) {
+    let .Some(s) = d.undo.try_pop() else { return }
+    let i = s.changes.len()
+    while i > 0 {
+        i -= 1
+        let at = s.changes[i].at
+        let _ = splice(mut d.paragraphs, at, at + s.changes[i].new.len(), s.changes[i].old.clone())
+    }
+    let to = s.before
+    d.redo.push(move s)
+    d.version += 1
+    d.select(to.0, to.1)
+}
+
+/// Makes the last step taken back again.
+pub fn Draft.redo(mut d: Draft) {
+    let .Some(s) = d.redo.try_pop() else { return }
+    for c in s.changes { let _ = splice(mut d.paragraphs, c.at, c.at + c.old.len(), c.new.clone()) }
+    let to = s.after
+    d.undo.push(move s)
+    d.version += 1
+    d.select(to.0, to.1)
+}
+
+/// Gives code paragraphs without a block, as a line broken in one makes, that of the code paragraph
+/// before them, else after.
+priv fn settle_blocks(mut d: Draft) {
+    for i in 0..d.paragraphs.len() {
+        if !d.paragraphs[i].style.code || d.paragraphs[i].block != NIL { continue }
+        let block = if i > 0 && d.paragraphs[i - 1].style.code { d.paragraphs[i - 1].block } else { NIL }
+        let j = i + 1
+        while block == NIL && j < d.paragraphs.len() && d.paragraphs[j].style.code {
+            block = d.paragraphs[j].block
+            j += 1
+        }
+        if block == NIL { block = add_info(mut d.infos, "```", "", false) }
+        let p = Paragraph { text: d.paragraphs[i].text.clone(), style: d.paragraphs[i].style, block }
+        put_paragraphs(mut d, i, i + 1, [p])
+    }
+}
+
+priv fn add_info(mut infos: Vec<CodeInfo>, fence: str, language: str, blank: bool) -> u64 {
+    infos.push(CodeInfo { fence: fence.clone(), language: language.clone(), blank })
+    infos.len() - 1
+}
+
+/// The draft's stretches of prose and its code blocks, in order.
+pub fn Draft.blocks(d: Draft) -> Vec<DraftBlock> {
+    let out: Vec<DraftBlock> = []
+    let start: u64 = 0
+    for i in 0..d.paragraphs.len() {
+        let p = d.paragraphs[i]
+        let end = start + p.text.len()
+        let n = out.len()
+        let id = if p.style.code { p.block } else { NIL }
+        if n > 0 && out[n - 1].code == p.style.code && out[n - 1].id == id {
+            out[n - 1].last = i
+            out[n - 1].end = end
+        } else {
+            let fence = if id == NIL { "" } else { d.infos[id].fence.clone() }
+            let language = if id == NIL { "" } else { d.infos[id].language.clone() }
+            out.push(DraftBlock { code: p.style.code, fence, language, first: i, last: i, start, end, id })
+        }
+        start = end + 1
+    }
+    out
+}
+
+/// The code block holding offset `at`.
+pub fn Draft.code_block_at(d: Draft, at: u64) -> Option<DraftBlock> {
+    for b in d.blocks() { if b.code && b.start <= at && at <= b.end { return .Some(b.clone()) } }
+    .None
+}
+
+/// A code block's code, its lines joined by newlines.
+pub fn Draft.code(d: Draft, b: DraftBlock) -> str {
+    std.text.join([d.paragraphs[k].text.clone() for k in b.first..b.last + 1], "\n")
+}
+
+/// Names `language` as a code block's, as a step of undo.
+pub fn Draft.set_language(mut d: Draft, b: DraftBlock, language: str) {
+    let block = add_info(mut d.infos, b.fence, language, d.infos[b.id].blank)
+    let new = [Paragraph { text: d.paragraphs[k].text.clone(), style: d.paragraphs[k].style, block } for k in b.first..b.last + 1]
+    let at = d.selection()
+    begin_step(mut d, false, 0)
+    put_paragraphs(mut d, b.first, b.last + 1, move new)
+    end_step(mut d, at.0, at.1, false, 0)
+}
+
+// Markdown.
+
+/// The draft as Markdown: prose as typed, quotes behind `> `, and code blocks fenced.
+pub fn Draft.markdown(d: Draft) -> str { write_draft(d, d.paragraphs, d.blocks()).markdown }
+
+/// Where in the Markdown each paragraph's text starts.
+pub fn Draft.markdown_starts(d: Draft) -> Vec<u64> { write_draft(d, d.paragraphs, d.blocks()).starts }
+
+/// A fence opening a code block, `len` 0 for none.
+@derive(Copy)
+priv struct FenceOpen {
+    len: u64
+    info_from: u64
+}
+
+priv fn draft_fence(line: [u8]) -> FenceOpen {
+    if line.len < 3 || (line[0] != '`' && line[0] != '~') { return FenceOpen { len: 0, info_from: 0 } }
+    let n = skip_run(line, 0, line.len, line[0])
+    if n < 3 || (line[0] == '`' && has_byte(line[n..], '`')) { return FenceOpen { len: 0, info_from: 0 } }
+    FenceOpen { len: n, info_from: n }
+}
+
+/// Whether a line, indented up to three spaces, closes a fence of `len` of `c`, and how long it is
+/// without the white space at its end; 0 for no.
+priv fn closing_fence_len(text: [u8], c: u8, len: u64) -> u64 {
+    let indent = skip_run(text, 0, text.len, ' ')
+    let line = if indent <= 3 { text[indent..] } else { text }
+    let end = if line.len > 0 && line[line.len - 1] == '\r' { line.len - 1 } else { line.len }
+    let n = skip_run(line, 0, end, c)
+    if n < 3 || n < len || skip_blanks(line, n, end) < end { 0 } else { n }
+}
+
+/// How many quotes a line is in, and where its text starts. A bare `>` at the end, as a quote's
+/// blank line is written, is an empty line of the quote.
+priv fn quote_of(line: [u8]) -> Spot {
+    let depth: u64 = 0
+    let i: u64 = 0
+    loop {
+        let end = line.len
+        while end > i && line[end - 1] == ' ' { end -= 1 }
+        if end == i + 1 && line[i] == '>' { return Spot { p: depth + 1, at: line.len } }
+        if !has_at(line, i, b"> ") { return Spot { p: depth, at: i } }
+        i += 2
+        depth += 1
+    }
+}
+
+/// Reads Markdown as a draft: each line a paragraph, `> ` lines quotes, and fenced blocks code. A
+/// fence no fence closes stays text, as one typed does.
+priv fn read_draft(mut infos: Vec<CodeInfo>, markdown: str) -> Vec<Paragraph> {
+    let lines = markdown.replace("\r\n", "\n").split("\n")
+    // The shortest fence of each kind found without a closing one spares looking for one again, so that
+    // many unclosed read in one pass.
+    let unclosed: [u64; 2] = [NIL, NIL]
+    let out: Vec<Paragraph> = []
+    let quoted = false
+    let i: u64 = 0
+    while i < lines.len() {
+        // The blank line that ends a quote before prose is the break written there, no paragraph;
+        // before a code block it is a line of its own.
+        let ends_quote = quoted && lines[i].len() == 0 && i + 1 < lines.len() && quote_of(lines[i + 1]).p == 0
+        quoted = false
+        if ends_quote && close_of(lines, i + 1, mut unclosed) == NIL {
+            i += 1
+            continue
+        }
+        let close = close_of(lines, i, mut unclosed)
+        let line: [u8] = lines[i]
+        if close == NIL {
+            let q = quote_of(line)
+            quoted = q.p > 0
+            out.push(Paragraph { text: owned(line[q.at..]), style: ParagraphStyle { quote: q.p }, block: NIL })
+            i += 1
+            continue
+        }
+        let f = draft_fence(line)
+        let block = add_info(mut infos, owned(line[..f.len]), owned(trim_white(line[f.info_from..])), close == i + 2 && lines[i + 1].len() == 0)
+        let style = ParagraphStyle { code: true }
+        if close == i + 1 { out.push(Paragraph { text: "", style, block }) }
+        for k in i + 1..close { out.push(Paragraph { text: lines[k].clone(), style, block }) }
+        i = close + 1
+    }
+    out
+}
+
+/// The line closing the fence line `i` opens, or `NIL`.
+priv fn close_of(lines: Vec<str>, i: u64, mut unclosed: [u64; 2]) -> u64 {
+    let line: [u8] = lines[i]
+    let f = draft_fence(line)
+    if f.len == 0 { return NIL }
+    let kind: u64 = if line[0] == '`' { 0 } else { 1 }
+    if f.len >= unclosed[kind] { return NIL }
+    for k in i + 1..lines.len() { if closing_fence_len(lines[k], line[0], f.len) > 0 { return k } }
+    unclosed[kind] = f.len
+    NIL
+}
+
+priv struct Written {
+    markdown: str
+    starts: Vec<u64>
+}
+
+/// Writes paragraphs, in blocks, as Markdown.
+priv fn write_draft(d: Draft, ps: [Paragraph], blocks: Vec<DraftBlock>) -> Written {
+    let w = std.bytes.Bytes.new()
+    let starts: Vec<u64> = []
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        if i > 0 { w.push_byte('\n') }
+        if b.code {
+            write_code(mut w, mut starts, ps[b.first..b.last + 1], b, d.infos[b.id].blank)
+            continue
+        }
+        for k in b.first..b.last + 1 {
+            let text = ps[k].text
+            if k > b.first {
+                w.push_byte('\n')
+                // A blank line ends a quote, or the prose after it would go on with it. Before code
+                // an empty line is that blank line itself.
+                if ps[k - 1].style.quote > 0 && ps[k].style.quote == 0 && !(text.len() == 0 && k == b.last && k + 1 < ps.len) { w.push_byte('\n') }
+            }
+            for q in 0..ps[k].style.quote { w.push_str(if q + 1 == ps[k].style.quote && text.len() == 0 { ">" } else { "> " }) }
+            starts.push(w.len())
+            w.push_str(text)
+        }
+    }
+    Written { markdown: w.into_str_lossy(), starts }
+}
+
+/// Writes a code block, fenced longer than any fence in it.
+priv fn write_code(mut w: std.bytes.Bytes, mut starts: Vec<u64>, lines: [Paragraph], b: DraftBlock, blank: bool) {
+    let fence = b.fence.clone()
+    let longest: u64 = 0
+    for l in lines { longest = std.num.max<u64>(longest, closing_fence_len(l.text, fence.byte(0), fence.len())) }
+    if longest > 0 { fence = (if fence.starts_with("~") { "~" } else { "`" }).repeat(longest + 1) }
+    w.push_str(fence)
+    w.push_str(b.language)
+    w.push_byte('\n')
+    // One empty line is an empty block: the fences with nothing between.
+    let empty = lines.len == 1 && lines[0].text.len() == 0 && !blank
+    for l in lines {
+        starts.push(w.len())
+        w.push_str(l.text)
+        if !empty { w.push_byte('\n') }
+    }
+    w.push_str(fence)
+}
