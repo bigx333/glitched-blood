@@ -1,0 +1,89 @@
+/// What a route's handler hears of a client that leaves. The expected values are what Go's `net/http`
+/// does in the same situations.
+namespace nova.rpc
+
+priv layer Patient: Routes needs { Notes, Server, std.sys.Clock, std.tasks.Tasks } {
+    fn register(mut t: RouteTable) {
+        t.add(Route { method: "GET", path: "/slow" })
+        t.add(Route { method: "POST", path: "/slow" })
+        t.add(Route { method: "GET", path: "/kept", detached: true })
+        t.add(Route { method: "GET", path: "/big" })
+        t.add(Route { method: "GET", path: "/quick" })
+    }
+    fn handle(req: HttpRequest, reply: Reply) {
+        if req.path == "/quick" { reply.send(200, [], "quick"); return }
+        Notes.add("start")
+        let cut = (try std.tasks.sleep(std.time.millis(600))) is .Err(_)
+        // More than the queue holds, so that writing has to wait for the client.
+        if req.path == "/big" { reply.send(200, [], "x".repeat(3_000_000)) } else { reply.send(200, [], "answer") }
+        Notes.add(if cut { "cancelled" } else { "ran" })
+    }
+}
+
+@derive(Copy)
+priv enum Leave { Stay, Close, Half }
+
+/// Sends `first`, then `more` while the handler works, leaves, and gives how the handler ended and how
+/// many answers came.
+priv fn visit(addr: str, first: str, more: str, how: Leave) -> (str, u64) needs { Notes, std.os.Libc, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let before = (Notes.count("start"), Notes.count("cancelled"), Notes.count("ran"))
+    let at = split_host_port(addr) ?? ("", 0u16)
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(at.1), .None)?
+    let sent = try std.sys.Net.send(fd, first)
+    let started = noted("start", before.0 + 1)
+    if more.len() > 0 { let _ = try std.sys.Net.send(fd, more) }
+    std.sys.Clock.sleep(std.time.millis(50))
+    let got = std.bytes.Bytes.new()
+    let open: Option<std.os.Fd> = .Some(move fd)
+    match how {
+        .Stay => (),
+        .Half => { if open is .Some(f) { let _ = try std.os.Libc.shutdown(f.borrow().raw_fd(), 1) } },
+        .Close => { if move std.mem.replace<Option<std.os.Fd>>(mut open, .None) is .Some(f) { std.sys.Net.close_quiet(move f) } },
+    }
+    let over = false
+    for _ in 0..200u64 {
+        over = Notes.count("cancelled") + Notes.count("ran") > before.1 + before.2
+        if over { break }
+        // A big answer only ends if somebody reads it.
+        if open is .Some(f) && got.len() < 4_000_000 && first.contains("/big") { let _ = try std.sys.Net.recv_upto(f, mut got, 1_000_000) } else { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    let end = if !started || sent is .Err(_) || !over { "lost" } else if Notes.count("cancelled") > before.1 { "cancelled" } else { "ran" }
+    std.sys.Clock.sleep(std.time.millis(100))
+    if move open is .Some(f) {
+        let _ = try std.sys.Net.set_nonblocking(f, true)
+        while (try std.sys.Net.recv_upto(f, mut got, 1_000_000)) is .Ok(n) { if n == 0 { break } }
+        std.sys.Net.close_quiet(move f)
+    }
+    (end, std.text.from_utf8_lossy(got).split("HTTP/1.1 200").len() - 1)
+}
+
+priv fn asks(path: str) -> str { "GET $path HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer full\r\n\r\n" }
+
+test "a client that leaves cancels its handler, and one that only stops sending still gets the answer" {
+    let config = ServerConfig { queue_limit: 1_000_000 }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.LiteralLookup, ClientEvents.None, NotesInMemory, TestAuth("full"), Server.Live(config), TestDaemon, Methods.None, TestMethods, Patient } {
+        with_client("full") { _c, addr => let r = try leave_in_every_way(addr); if r is .Err(e) { expect(false, "$e") } }?
+        assert Notes.wrong() == ""
+    }
+}
+
+priv fn leave_in_every_way(addr: str) needs { Notes, std.os.Libc, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let post = "POST /slow HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer full\r\nContent-Length: 2\r\n\r\nhi"
+    let both = "${asks("/slow")}${asks("/quick")}"
+    let cases: Vec<(str, str, str, Leave, (str, u64))> = [
+        ("stay", asks("/slow"), "", .Stay, ("ran", 1)),
+        ("close", asks("/slow"), "", .Close, ("cancelled", 0)),
+        ("close after a body", post, "", .Close, ("cancelled", 0)),
+        ("half-close", asks("/slow"), "", .Half, ("cancelled", 1)),
+        ("half-close, a long answer", asks("/big"), "", .Half, ("cancelled", 1)),
+        ("pipelined, close", asks("/slow"), asks("/quick"), .Close, ("ran", 0)),
+        ("pipelined, half-close", asks("/slow"), asks("/quick"), .Half, ("ran", 2)),
+        ("both at once, half-close", both, "", .Half, ("cancelled", 2)),
+        ("detached, close", asks("/kept"), "", .Close, ("ran", 0)),
+        ("detached, half-close", asks("/kept"), "", .Half, ("ran", 1)),
+    ]
+    for (name, first, more, how, want) in cases {
+        let got = visit(addr, first, more, how)?
+        expect(got.0 == want.0 && got.1 == want.1, "$name: ${got.0}, ${got.1} answers")
+    }
+}

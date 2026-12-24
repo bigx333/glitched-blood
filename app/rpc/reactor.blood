@@ -38,6 +38,7 @@ priv struct Incoming {
     req: HttpRequest,
     route: u64,
     slow: bool,
+    detached: bool,
     max_body: u64,
     /// Body bytes still to come, unless it's chunked.
     left: u64,
@@ -69,6 +70,9 @@ priv struct Conn {
     held: Vec<Request> = [],
     held_at: u64 = 0,
     barrier: bool = false,
+    /// Bytes came while a request was being answered: another one, so nothing more is read until then.
+    /// Go's server does the same, and so doesn't notice if the client leaves after that.
+    next_came: bool = false,
     /// Whole frames may be left in `rx`, from when input was paused.
     left_over: bool = false,
     /// What the poller watches for: `1` reading, `2` writing.
@@ -195,7 +199,7 @@ priv fn turn(c: Core, t: Tables, mut r: Reactor) needs { std.sys.Net, std.sys.Po
         if raw >= LISTENER_TOKENS {
             accept_all(c, mut r, raw - LISTENER_TOKENS)
         } else if !(r.conns[raw].phase is .Free) {
-            if e.writable { r.conns[raw].blocked = false }
+            if e.writable || e.hangup || e.error { r.conns[raw].blocked = false }
             if e.readable || e.hangup || e.error { read_conn(c, t, mut r, raw) }
             advance(c, t, mut r, raw)
         }
@@ -363,6 +367,8 @@ priv fn end_peer(c: Core, i: u64) {
 
 /// Reads what has arrived and hands it to the connection's protocol.
 priv fn read_conn(c: Core, t: Tables, mut r: Reactor, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let busy = r.conns[i].phase is .Busy
+    if busy && r.conns[i].next_came { return }
     let got: u64 = 0
     while got < READ_PER_TURN {
         let step = match r.fds[i] {
@@ -382,17 +388,37 @@ priv fn read_conn(c: Core, t: Tables, mut r: Reactor, i: u64) needs { std.sys.Ne
             },
         }
     }
+    if busy && got > 0 { r.conns[i].next_came = true }
     parse(c, t, mut r, i)
-    if r.conns[i].eof && !(r.conns[i].phase is .Free) {
-        // Nobody reads an answer to a half-sent request, a socket or a finished exchange. A client
-        // may close its side while it waits for an answer, so that one is still written.
-        if r.conns[i].phase is .Busy {
-            r.conns[i].phase = .Flushing
-            r.conns[i].deadline = r.now + IDLE_MS
-        } else if !(r.conns[i].phase is .Flushing) {
-            drop_conn(c, mut r, i)
-        }
+    after_eof(c, mut r, i)
+}
+
+/// What the end of the client's bytes means for what the connection does now.
+priv fn after_eof(c: Core, mut r: Reactor, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !r.conns[i].eof { return }
+    match r.conns[i].phase {
+        .Free | .Flushing => (),
+        // The client may have closed only its side, so the answer is still written. Its handler is
+        // told, unless another request came first.
+        .Busy => if !r.conns[i].next_came { client_left(c, i) },
+        // Nobody reads an answer to a half-sent request, a socket or a finished exchange.
+        _ => drop_conn(c, mut r, i),
     }
+}
+
+/// Cancels the handler that answers connection `i`, unless it is detached.
+priv fn client_left(c: Core, i: u64) {
+    let running: Option<(u64, u64)> = c.peers[i].with { mut p =>
+        let running: Option<(u64, u64)> = .None
+        p.calls.for_each_mut { serial, mut call =>
+            if call.is_http && !call.left {
+                call.left = true
+                if call.phase is .Running && !call.detached { running = .Some((call.worker, serial)) }
+            }
+        }
+        running
+    }
+    if running is .Some(x) { stop_job(c, x.0, x.1) }
 }
 
 /// Handles the bytes in `rx` as far as they go.
@@ -482,7 +508,7 @@ priv fn start_request(c: Core, t: Tables, mut r: Reactor, i: u64, move req: Http
             if head.expect_continue && (head.chunked || head.content_length > 0) {
                 let _ = c.peers[i].with { mut p => peer_put(mut p, std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))) }
             }
-            r.conns[i].incoming = .Some(Incoming { req, route, slow: to.slow, max_body: to.max_body, left: head.content_length, chunks, x })
+            r.conns[i].incoming = .Some(Incoming { req, route, slow: to.slow, detached: to.detached, max_body: to.max_body, left: head.content_length, chunks, x })
             r.conns[i].phase = .Body
             r.conns[i].deadline = r.now + IDLE_MS
             true
@@ -524,10 +550,11 @@ priv fn parse_body(c: Core, mut r: Reactor, i: u64) -> bool {
             return false
         }
     }
-    let Incoming { req, route, slow, max_body: _, left: _, chunks: _, x } = move inc
+    let Incoming { req, route, slow, detached, max_body: _, left: _, chunks: _, x } = move inc
     let serial = c.serials.fetch_add(1, .Relaxed)
-    let s = c.peers[i].with { mut p => peer_track(mut p, i.to_u32(), serial, Call { id: 0, http: x, is_http: true }) }
+    let s = c.peers[i].with { mut p => peer_track(mut p, i.to_u32(), serial, Call { id: 0, http: x, is_http: true, detached }) }
     r.conns[i].phase = .Busy
+    r.conns[i].next_came = false
     r.conns[i].deadline = 0
     enqueue(c, Job { work: .Http { req, route, stream: s }, slow })
     false
@@ -759,10 +786,11 @@ priv fn advance(c: Core, t: Tables, mut r: Reactor, i: u64) needs { std.sys.Net,
             },
             .Close => { drop_conn(c, mut r, i); return },
             .NextRequest => {
-                if r.conns[i].eof { drop_conn(c, mut r, i); return }
+                if c.stopping.load(.Acquire) { drop_conn(c, mut r, i); return }
                 r.conns[i].phase = .Head
                 r.conns[i].deadline = r.now + IDLE_MS
                 parse(c, t, mut r, i)
+                after_eof(c, mut r, i)
             },
             .Socket(scope) => {
                 r.conns[i].phase = .Socket
@@ -887,8 +915,8 @@ priv fn watch(c: Core, mut r: Reactor, i: u64) needs { std.sys.Net, std.sys.Poll
     if phase is .Socket || phase is .Relay || phase is .Busy {
         r.conns[i].deadline = if pending && r.conns[i].blocked { r.conns[i].wrote_at + c.config.stall_ms } else { 0 }
     }
-    // A request in progress is read ahead a little, to notice when its client leaves.
-    let reads = !r.conns[i].eof && !is_paused(c, r.conns[i], i) && !(phase is .Busy && r.conns[i].rx.len() >= READ_PER_TURN)
+    // While a request is answered, reading on is how the client's leaving is noticed.
+    let reads = !r.conns[i].eof && !is_paused(c, r.conns[i], i) && !(phase is .Busy && r.conns[i].next_came)
     let want: u8 = (if reads { 1u8 } else { 0u8 }) | (if pending { 2u8 } else { 0u8 })
     if want == r.conns[i].watching { return }
     let interest = std.sys.Interest.empty()
