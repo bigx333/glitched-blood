@@ -153,6 +153,7 @@ static int bind_all(sqlite3_stmt *st, const uint8_t *p, size_t len, int count) {
 }
 
 static void put_row(Buf *b, sqlite3_stmt *st, int n) {
+    if (n == 0) return; // PRAGMA incremental_vacuum steps once per page.
     put_u8(b, 1);
     for (int i = 0; i < n; i++) {
         int type = sqlite3_column_type(st, i);

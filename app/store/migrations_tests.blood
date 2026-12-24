@@ -1,0 +1,94 @@
+namespace nova.store
+
+/// A database as a release with only the first `n` migrations left it.
+priv fn migrate_first(n: u64) needs { Db } fails { Error } {
+    let steps = schema_migrations()
+    steps.truncate(n)
+    let _ = migrate_with(steps)?
+}
+
+priv fn put(text: str) needs { Db } fails { Error } { let _ = write(sql.unsafe_raw(text))? }
+
+priv fn texts(text: str) -> Vec<str> needs { Db } fails { Error } {
+    let out: Vec<str> = []
+    for r in read(sql.unsafe_raw(text))? {
+        let cells: Vec<str> = []
+        for i in 0..r.vals.len() { cells.push(text_at(r, i)) }
+        out.push(std.text.join(cells, "|"))
+    }
+    out
+}
+
+test "migrations: versions are recorded once, in order" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}) } {
+        migrate_first(4)?
+        assert schema_version()? == 4
+        assert migrate()? == 11
+        assert migrate()? == 0
+        let rows = texts("SELECT version, name FROM schema_migrations ORDER BY version")?
+        assert rows.len() == 15 && rows[0] == "1|initial_nova_schema" && rows[14] == "15|subagent_state_machine"
+    }
+}
+
+test "migrations: 6 rebuilds projects and keeps what refers to them" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}) } {
+        migrate_first(5)?
+        put("INSERT INTO projects(id, name, root_path, created_at, updated_at) VALUES('p', 'P', '/r', 1, 1)")?
+        put("INSERT INTO project_repos(id, project_id, name, local_path) VALUES('r', 'p', 'n', '/r')")?
+        let _ = migrate()?
+        assert texts("SELECT id, project_id FROM project_repos")? == ["r|p"]
+        // Foreign keys are on again, and only a path that is set has to be unique.
+        assert (try put("INSERT INTO project_repos(id, project_id, name, local_path) VALUES('x', 'no', 'n', '')")).err() is .Some(.NotFound(_))
+        put("INSERT INTO projects(id, name, created_at, updated_at) VALUES('a', 'A', 1, 1), ('b', 'B', 1, 1)")?
+        assert (try put("INSERT INTO projects(id, name, root_path, created_at, updated_at) VALUES('q', 'Q', '/r', 1, 1)")).err() is .Some(.AlreadyExists(_))
+    }
+}
+
+test "migrations: 8 clears Claude context usage without a limit" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}) } {
+        migrate_first(7)?
+        put("INSERT INTO threads(id, provider_id, context_usage_json, created_at, updated_at) VALUES
+            ('inflated', 'claude', '{\"usedTokens\":18600000}', 1, 1),
+            ('limited', 'claude', '{\"usedTokens\":120000,\"limitTokens\":1000000}', 1, 1),
+            ('codex', 'codex', '{\"usedTokens\":5000}', 1, 1),
+            ('none', 'claude', NULL, 1, 1),
+            ('empty', 'claude', '', 1, 1),
+            ('text', 'claude', 'not json', 1, 1),
+            ('cut', 'claude', '{\"usedTokens\":5', 1, 1)")?
+        let _ = migrate()?
+        assert texts("SELECT id FROM threads WHERE context_usage_json IS NOT NULL ORDER BY id")? == ["codex", "limited"]
+    }
+}
+
+test "migrations: 15 adopts subagent trees of regular threads only" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}) } {
+        migrate_first(14)?
+        put("INSERT INTO threads(id, kind, parent_thread_id, captain_id, permission_mode, created_at, updated_at) VALUES
+            ('root', 'thread', NULL, NULL, 'auto', 1, 1), ('cap', 'captain', NULL, NULL, 'auto', 1, 1),
+            ('a', 'subagent', 'root', NULL, 'auto', 2, 2), ('b', 'subagent', 'a', NULL, 'auto', 3, 3), ('c', 'subagent', 'root', NULL, 'auto', 4, 4),
+            ('side', 'side', 'root', NULL, 'auto', 5, 5), ('crew', 'subagent', 'cap', 'cap', 'auto', 6, 6)")?
+        put("INSERT INTO runs(id, thread_id, ordinal, status, started_at) VALUES('r1', 'a', 1, 'failed', 1), ('r2', 'a', 2, 'completed', 2)")?
+        put("UPDATE threads SET worktree_path = '/w' WHERE id = 'c'")?
+        put("INSERT INTO worktrees(id, thread_id, name, path, repo_path, branch, base_branch, created_at, updated_at) VALUES('w', 'c', 'n', '/w', '/r', 'b', 'main', 1, 1)")?
+        let _ = migrate()?
+        assert texts("SELECT thread_id, parent_thread_id, path, placement, base_branch, rest_state FROM subagent_states ORDER BY path")? == [
+            "a|root|1|shared||done",
+            "b|a|1.1|shared||idle",
+            "c|root|2|fresh|main|idle",
+        ]
+        assert texts("SELECT id, permission_mode, subagent_last_index FROM threads ORDER BY id")? == ["a|plan|1", "b|plan|0", "c|auto|0", "cap|auto|0", "crew|auto|0", "root|auto|2", "side|auto|0"]
+        assert texts("SELECT thread_id FROM subagent_publications")? == ["c"]
+    }
+}
+
+test "migrations: one that fails leaves nothing behind" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}) } {
+        let _ = migrate()?
+        let bad: Vec<Migration> = [Migration { version: 16, name: "bad", statements: ["CREATE TABLE half(a)", "INSERT INTO nope VALUES(1)"], disable_foreign_keys: true }]
+        let failed = (try migrate_with(bad)).err()
+        assert (failed ?? .Canceled).text() == "store: migrate: apply migration 16 (bad): sqlite: no such table: nope (code 1)"
+        assert schema_version()? == 15
+        assert texts("SELECT name FROM sqlite_master WHERE name = 'half'")?.is_empty()
+        assert (try put("INSERT INTO thread_tags VALUES('t', 'a', 1)")).err() is .Some(.NotFound(_))
+    }
+}
