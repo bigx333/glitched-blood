@@ -7,7 +7,8 @@ root=${1:-$(cd "$(dirname "$0")/.." && pwd -P)}
 inputs=(app pkg workspace.blood package.lock LICENSE THIRD-PARTY-NOTICES.md licenses tools/build-macos.sh tools/macos)
 cd "$root"
 sum() { shasum -a 256 | cut -d' ' -f1; }
-if git rev-parse --verify HEAD >/dev/null 2>&1; then
+# A copy of the sources inside another checkout, as --committed makes, is only files.
+if [ "$(git rev-parse --show-toplevel 2>/dev/null)" = "$(pwd -P)" ]; then
   {
     git ls-tree -r HEAD -- "${inputs[@]}"
     echo diff
