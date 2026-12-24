@@ -1,46 +1,80 @@
 # Gaps against the original
 
+What the port does differently, sorted by area. A new row goes to its area's others. How this was checked against the original's code is in `docs/audit-backend.md`.
+
+## Waiting for their owner
+
+Nothing stands in the way of these. The row goes with the fix.
+
 | Area | Gap | Why | Original file |
 |---|---|---|---|
-| `app/store` | Cancelling a task doesn't interrupt an SQLite statement that is already running or waiting for a lock (up to 5 s) | Go calls `sqlite3_interrupt` from another goroutine; the port only checks before each statement | `internal/daemon/store/db.go` |
-| `app/protocol` | A raw JSON value or unknown key nested more than 128 deep is refused (Go: 10,000); NaN and infinities are written as `null` (Go fails to encode them); an object given twice under one key replaces the first instead of merging into it | `std.json` stops at 128 to bound the stack; `encode` can't fail; one read per key | `internal/protocol` (`encoding/json`) |
-| `app/protocol`, `app/visual` | What an error says about malformed or mistyped JSON, or an unreadable local image, is worded differently | Those texts come from Go's own packages | `internal/visual/widget_validate.go`, `html.go` |
-| `app/secrets/keychain` | Only the login Keychain is used: no device-only or Touch ID secrets, empty secrets are refused, and items get no label | `ui.desktop.CredentialHost` offers no more. The original's desktop builds never use the Keychain, only its mobile hub does | `cmd/nova/mobile_hub.go` (MyGo `internal/darwin/secrets.go`) |
-| `app/secrets` | A secret file that isn't UTF-8 is refused instead of read; the vault can then neither add to nor forget that thread, but `delete` works | Values are `str`; reading it loosely would write a damaged value back | `internal/daemon/secrets/secrets.go` |
-| `app/lifecycle`, `app/cliupdate` | Environment variables that aren't UTF-8 aren't passed to the daemon or an updater | `std.sys.Command.env` is text | `internal/daemon/lifecycle/manager.go`, `internal/daemon/cliupdate/runner.go` |
-| `app/annotate` | A cropped screenshot is always written as 8-bit RGBA | `pkg/image` decodes to RGBA8 only | `internal/annotate/crop.go` |
-| `app/git`, `app/ptyhost` | Child processes don't get environment variables whose value isn't UTF-8 (Go passes the raw bytes) | `std.sys.Command` and `pty.EnvPolicy` take text | `internal/daemon/runtime/git/runner.go`, `internal/daemon/runtime/pty/manager.go` |
-| `app/theme` | Menus and dialogs fade out in place, where the original also shrinks them to 97% and lowers them 4 points, in 120 ms rather than 200 | `pkg/ui` scales and moves entrances (`enter_scale`, `enter_dy`) but not exits, which take the entrance's time | `internal/ui/theme/motion.go` |
-| `app/theme` | The dots around an empty state's icon don't lean toward the pointer | It needs the pointer's place and a pressure per icon in the state, for a detail few would miss | `internal/ui/theme/orbit.go` |
-| `app/theme` | A lit surface (`contour`) has no drop shadow that follows its notch | Its shader draws only inside the surface; a style's shadow follows the full box | `internal/ui/theme/contour.go` |
-| `app/theme/sound` | Sounds play on macOS only | The original's audio library also plays on Linux and Windows; `pkg/audio` has no output, so `sound_mac.c` is ours | `internal/ui/theme/sound.go` |
+| `app/server` | Other devices can't find this Mac by themselves. The original also listens on this machine's Tailscale address when it runs on its usual port, checks that every 30 s, and announces itself on the local network (`_glitched-nova._tcp`) | Not ported yet. `app/client/mdns.blood` can already read questions and write answers, and `app/hosts` finds the address | `internal/daemon/server/mdns.go` |
+| `app/server` | The daemon doesn't lend its account pool to its sandboxes, so agents there have no login through it | Being written. Both ends of the relay are ported in `app/accountpool` | `internal/daemon/server/handlers_pool_relay.go` |
+| `app/server` | Deleting a Captain that lives in a sandbox leaves its crew and the machine, unless that is a temporary one. When the machine no longer answers, neither a Captain nor a thread of a temporary sandbox can be deleted | The call is only passed on | `internal/daemon/server/handlers_threads.go` (`MethodThreadDelete`) |
+| `app/server` | When the last thread that isn't archived is deleted from inside a temporary sandbox, the sandbox goes with its archived threads | `others_there` skips archived threads; the original counts them there | `internal/daemon/server/handlers_multihost.go` (`remainingThreadsOnHost`) |
+| `app/server` | A Captain whose Drive exists as a manifest only gets a second one | `captain_volume` asks the store instead of `nova.workspace.list_volumes` | `internal/daemon/server/handlers_threads.go` |
+| `app/server` | The daemon ends when the account pool can't be loaded; the original writes a line and goes on without | `serve` fails on it | `internal/daemon/server/server.go` |
+| `app/server` | The check for CLI updates in the background looks at this machine only, not at connected hosts. One the user asks for does both | `announce_cli_updates` doesn't ask them | `internal/daemon/server/handlers_cliupdate.go` |
+| `app/server` | A host that hangs delays news of subagents on other hosts by 15 s, not 5 | `poll_peers` has no limit of its own | `internal/daemon/server/subagent_peers.go` |
+| `app/rpc` | What follows `invalid params: ` in an error is worded differently, and so is the refusal of a request to `/api/pool/relay` that is no WebSocket | `nova.protocol.json_syntax_error` and `json_type_error` have Go's words, but aren't used here yet; the other text is of Go's WebSocket library | `internal/daemon/server/handlers.go`, `handlers_pool_relay.go` |
+| `app/ui/visuals` | A visual that sends a prompt while the agent works doesn't say `Prompt queued` | The answer of `message.send` isn't looked at | `cmd/nova/visuals.go` |
+
+## Reaching other machines and services
+
+| Area | Gap | Why | Original file |
+|---|---|---|---|
 | `app/rpc`, `app/client`, `app/hosts` | A client can't reach a hub that only has an IPv6 address, one whose proxy speaks TLS 1.2 at most, or one behind an `HTTPS_PROXY` | `pkg/http` dials IPv4 only and has no proxies, and `pkg/tls` is TLS 1.3 only; each fails with an error that says so, except the proxy, which is ignored | `internal/client/client.go` (Go's `net/http`) |
 | `app/client`, `app/hosts` | Looking up a name can't be cut short: finding hubs, and closing or cancelling a connection while it is being made, wait until the system's lookup ends | `std.sys.Dns` blocks in `getaddrinfo` | `internal/client/discover.go`, `internal/daemon/hosts/manager.go` |
 | `app/client` | A streamed download doesn't follow redirects. Daemons don't send any; a proxy in front of one might | `http.Client.open` follows none | `internal/client/client.go` |
-| `app/richtext` | Only Mermaid flowcharts render. The other 32 types (sequence, state, class, ER, gantt, pie, mindmap, git and so on) show an error that names them, above their source | `pkg/mermaid` has flowcharts alone; the original uses the Go library `pele-go` | `internal/ui/mermaid/render.go` |
-| `app/richtext` | A flowchart is laid out differently, and one that is too large is refused by size instead of after 2 s | `pkg/mermaid` has its own layout and limits (400 nodes, 1,500 edges) | `internal/ui/mermaid/render.go` |
-| `app/richtext` | While a single paragraph of 200 KB without a line break streams in, each update takes about 1 ms and grows with it | The open paragraph's text is parsed again on every update, as the original does; ordinary messages take microseconds | `internal/ui/markdown/view.go` |
+| `app/accountpool` | Providers aren't reached through an `HTTPS_PROXY`, over IPv6, or with TLS 1.2 | `pkg/http` dials IPv4 only and has no proxies, and `pkg/tls` is TLS 1.3 only | `internal/daemon/accountpool/adapter.go` (Go's `net/http`) |
+
+## Daemon, command line and MCP
+
+| Area | Gap | Why | Original file |
+|---|---|---|---|
+| `app/lifecycle`, `app/cliupdate`, `app/provider`, `app/git`, `app/ptyhost`, `app/workspace`, `app/skills` | Programs that Nova starts don't get environment variables whose value isn't UTF-8: the daemon, updaters, agent CLIs, `git`, `rg`, shells and MCP servers | `std.sys.Command.env`, `std.sys.Env` and `pty.EnvPolicy` are text; Go passes the bytes on | `internal/daemon/lifecycle/manager.go`, `internal/daemon/cliupdate/runner.go`, `internal/daemon/provider/adapter.go`, `internal/daemon/runtime` |
+| `app/store` | Cancelling a task doesn't interrupt an SQLite statement that is already running or waiting for a lock (up to 5 s) | Go calls `sqlite3_interrupt` from another goroutine; the port only checks before each statement | `internal/daemon/store/db.go` |
+| `app/protocol` | A raw JSON value or unknown key nested more than 128 deep is refused (Go: 10,000); NaN and infinities are written as `null` (Go fails to encode them); an object given twice under one key replaces the first instead of merging into it | `std.json` stops at 128 to bound the stack; `encode` can't fail; one read per key | `internal/protocol` (`encoding/json`) |
+| `app/secrets` | A secret file that isn't UTF-8 is refused instead of read; the vault can then neither add to nor forget that thread, but `delete` works | Values are `str`; reading it loosely would write a damaged value back | `internal/daemon/secrets/secrets.go` |
+| `app/secrets/keychain` | Only the login Keychain is used: no device-only or Touch ID secrets, empty secrets are refused, and items get no label | `ui.desktop.CredentialHost` offers no more. The original's desktop builds never use the Keychain, only its mobile hub does | `cmd/nova/mobile_hub.go` (MyGo `internal/darwin/secrets.go`) |
+| `app/provider` | Session files whose name isn't UTF-8 aren't offered for import, and at most 512 sessions run at once | `std.sys.Fs.list` is text; sessions are slots in a fixed table, which is what lets one task serve them all | `internal/daemon/provider/importer.go`, `registry.go` |
+| `app/workspace`, `app/skills` | Frontmatter is read as YAML 1.2: a tab may stand before a value, U+0085, U+2028 and U+2029 don't end a line, and unknown tags are accepted, all of which Go's reader refuses or treats as breaks. Texts with U+2028 or U+2029 are written in quotes | `pkg/yaml` is a YAML 1.2 reader; written as Go does, such a text would grow each time it's saved | `internal/daemon/runtime/workspace/skills.go`, `memory.go` (`go.yaml.in/yaml/v3`) |
+| `app/workspace` | Without `rg`, regular expressions are those of `pkg/regex`, and the second line of the message about an invalid one is worded differently after `error parsing regexp: ` | Go's `regexp` words that | `internal/daemon/runtime/workspace/search.go` |
+| `app/workspace`, `app/skills` | MCP servers and skills.sh are reached under the same limits as in `app/sandbox`: HTTP/1.1, IPv4, TLS 1.3 only, no proxy; an `https` reply over 8 MiB (MCP) or 4 MiB (search) fails instead of being cut there | `pkg/http`, see `app/sandbox` | `internal/daemon/runtime/workspace/mcp.go`, `internal/daemon/skills/registry.go` |
 | `app/sandbox` | Requests to boat.dev, Docker and GitHub are HTTP/1.1 over IPv4, with TLS 1.3 only, and ignore `HTTPS_PROXY` and the like. Over `https`, a reply over 16 MiB fails instead of being cut there | `pkg/http`'s clients do no more; Go's `http.Client` speaks HTTP/2, IPv6 and TLS 1.2, and reads proxies from the environment | `internal/daemon/sandbox/*.go` |
 | `app/sandbox` | Without a prebuilt `novad-linux-<arch>`, `novad` is built from the Go sources (`NOVA_REPO_DIR`), as in the original; there's no cross-build of the Blood daemon | It needs a Linux build of `app/novad` first | `internal/daemon/sandbox/bootstrap.go` |
 | `app/sandbox` | Uploading to a Docker container fails for a file name over 100 bytes or with other characters than ASCII. Nova uploads none | Go writes a PAX header for those | `internal/daemon/sandbox/docker.go` |
 | `app/mcp` | An HTML file that isn't UTF-8 is shown with its bad bytes replaced; the original passes them on | `nova.visual.prepare_html` takes text | `internal/daemon/mcp/tools_visuals.go` |
+| `app/visual` | Why a local image can't be read is worded differently | The text is of Go's `os` package | `internal/visual/html.go` |
 | `app/poolcli` | Ctrl-C ends `nova pool` with the signal and no message, instead of `context canceled` and code 1. `login-poll`, which has to cancel the login first, does as the original | Only there is the signal watched for | `internal/poolcli/poolcli.go` |
-| `app/accountpool` | Providers aren't reached through an `HTTPS_PROXY`, over IPv6, or with TLS 1.2 | `pkg/http` dials IPv4 only and has no proxies, and `pkg/tls` is TLS 1.3 only | `internal/daemon/accountpool/adapter.go` (Go's `net/http`) |
-| `app/workspace`, `app/skills` | Frontmatter is read as YAML 1.2: a tab may stand before a value, U+0085, U+2028 and U+2029 don't end a line, and unknown tags are accepted, all of which Go's reader refuses or treats as breaks. Texts with U+2028 or U+2029 are written in quotes | `pkg/yaml` is a YAML 1.2 reader; written as Go does, such a text would grow each time it's saved | `internal/daemon/runtime/workspace/skills.go`, `memory.go` (`go.yaml.in/yaml/v3`) |
-| `app/workspace` | Without `rg`, regular expressions are those of `pkg/regex`, and the second line of the message about an invalid one is worded differently after `error parsing regexp: ` | Go's `regexp` words that | `internal/daemon/runtime/workspace/search.go` |
-| `app/workspace`, `app/skills` | MCP servers and skills.sh are reached under the same limits as in `app/sandbox`: HTTP/1.1, IPv4, TLS 1.3 only, no proxy; an `https` reply over 8 MiB (MCP) or 4 MiB (search) fails instead of being cut there | `pkg/http`, see `app/sandbox` | `internal/daemon/runtime/workspace/mcp.go`, `internal/daemon/skills/registry.go` |
-| `app/workspace`, `app/skills` | MCP servers, `git` and `rg` don't get environment variables that aren't UTF-8 | `std.sys.Command.env` is text | `internal/daemon/runtime/workspace/mcp.go`, `internal/daemon/skills/registry.go` |
+
+## The app
+
+| Area | Gap | Why | Original file |
+|---|---|---|---|
+| `app/nova` | A window that filled the screen opens at its normal size at the next start | `ui.set_window_chrome` places and zooms a window but can't make it full screen | `cmd/nova/gui.go` (MyGo's `window_state.go`) |
+| `app/nova` | The menu of the status item says `Needs you`, `Active` or `Error` in the system's own badge, without the original's colors, and only from macOS 14 | `ui.NativeItem` has a badge text only | `internal/ui/shell/desktop.go` |
+| `app/nova` | Nova for phones isn't ported | Left out of this port so far. `pkg/ui` has parts for iOS and Android, which nobody has tried with Nova | `cmd/nova/mobile_*.go`, `internal/ui/mobile` |
+| `app/browse` | Pages show on macOS only; elsewhere a tab says it couldn't start | `ui.webview` has no engine on Linux and Windows | `internal/browse/sysweb/sysweb.go` |
+| `app/annotate` | A cropped screenshot is always written as 8-bit RGBA | `pkg/image` decodes to RGBA8 only | `internal/annotate/crop.go` |
+| `app/theme` | Menus and dialogs fade out in place, where the original also shrinks them to 97% and lowers them 4 points, in 120 ms rather than 200 | `pkg/ui` scales and moves entrances (`enter_scale`, `enter_dy`) but not exits, which take the entrance's time | `internal/ui/theme/motion.go` |
+| `app/theme` | The dots around an empty state's icon don't lean toward the pointer | It needs the pointer's place and a pressure per icon in the state, for a detail few would miss | `internal/ui/theme/orbit.go` |
+| `app/theme` | A lit surface (`contour`) has no drop shadow that follows its notch | Its shader draws only inside the surface; a style's shadow follows the full box | `internal/ui/theme/contour.go` |
+| `app/theme/sound` | Sounds play on macOS only | The original's audio library also plays on Linux and Windows; `pkg/audio` has no output, so `sound_mac.c` is ours | `internal/ui/theme/sound.go` |
+| `app/ui/pictures` | An SVG shown as a picture lacks its text, `<style>` rules, radial gradients, masks and filters, and doesn't follow light and dark | `pkg/svg` doesn't draw them | `internal/ui/visuals/image_view.go` (MyGo's `ui.ParseSVG`) |
+| `app/ui/state` | A shortcut on the Insert key does nothing | `ui.KeyIn` has no such key | `internal/ui/state/shortcuts.go` |
+| `app/ui/visuals` | A visual that the hub can't send isn't read from this Mac's data folder instead | `Backend.download_visual` takes no path; only daemons older than its route need it | `cmd/nova/visuals.go` |
+
+## Text and diagrams
+
+| Area | Gap | Why | Original file |
+|---|---|---|---|
+| `app/richtext` | Only Mermaid flowcharts render. The other 32 types (sequence, state, class, ER, gantt, pie, mindmap, git and so on) show an error that names them, above their source | `pkg/mermaid` has flowcharts alone; the original uses the Go library `pele-go` | `internal/ui/mermaid/render.go` |
+| `app/richtext` | A flowchart is laid out differently, and one that is too large is refused by size instead of after 2 s | `pkg/mermaid` has its own layout and limits (400 nodes, 1,500 edges) | `internal/ui/mermaid/render.go` |
+| `app/richtext` | While a single paragraph of 200 KB without a line break streams in, each update takes about 1 ms and grows with it | The open paragraph's text is parsed again on every update, as the original does; ordinary messages take microseconds | `internal/ui/markdown/view.go` |
 | `app/richtext` | Links in a text can't be reached with Tab, and a screen reader hears them as part of their paragraph | A node per link would take the pointer from selecting text; `pkg/ui` has no control that only the keyboard reaches | `internal/ui/markdown/view.go` |
 | `app/richtext` | Underlines cross the descenders of letters | `pkg/ui` doesn't tell a view where a glyph's ink is | `internal/ui/markdown/spans.go` |
 | `app/richtext` | In a plain text area, a line that wraps right at a tab may wrap a word earlier or later, lines with Chinese, Japanese or emoji are as high as others, and Left or Right from a selection that ends where a line wraps goes to its other end | Core Text doesn't say how it fits tabs, `pkg/ui` doesn't tell the height of a fallback font, and MyGo picks the end by where it shows | `ui/textedit.go` of MyGo |
 | `app/richtext` | A screen reader hears the editors as a group with their text as its value, not as a text field, and Tab selects a plain text area's text only as the key is let go | A node with `on_input` has no role of its own, and `Focus` doesn't say that Tab brought it | `ui/textedit_client.go` of MyGo |
 | `app/richtext` | Text that runs right to left is drawn, but selected and measured as if it ran left to right | The line breaking and hit testing are ours, without bidirectional reordering | `internal/ui/markdown/view.go`, `internal/ui/blockedit/editor.go` |
 | `app/richtext` | An input method can't read the draft around its caret, for reconversion and suggestions | `pkg/ui` tells the system only where the caret is | `internal/ui/blockedit/editor.go` |
-| `app/provider` | Agent CLIs don't get environment variables that aren't UTF-8, session files whose name isn't UTF-8 aren't offered for import, and at most 512 sessions run at once | `std.sys.Env` and `std.sys.Fs.list` are text; sessions are slots in a fixed table, which is what lets one task serve them all | `internal/daemon/provider/adapter.go`, `importer.go` |
-| `app/browse` | Pages show on macOS only; elsewhere a tab says it couldn't start | `ui.webview` has no engine on Linux and Windows | `internal/browse/sysweb/sysweb.go` |
-| `app/ui/pictures` | An SVG shown as a picture lacks its text, `<style>` rules, radial gradients, masks and filters, and doesn't follow light and dark | `pkg/svg` doesn't draw them | `internal/ui/visuals/image_view.go` (MyGo's `ui.ParseSVG`) |
-| `app/ui/visuals` | A visual that the hub can't send isn't read from this Mac's data folder instead | `Backend.download_visual` takes no path; only daemons older than its route need it | `cmd/nova/visuals.go` |
-| `app/ui/state` | A shortcut on the Insert key does nothing | `ui.KeyIn` has no such key | `internal/ui/state/shortcuts.go` |
-| `app/nova` | A window that filled the screen opens at its normal size at the next start | `ui.set_window_chrome` places and zooms a window but can't make it full screen | `cmd/nova/gui.go` (MyGo's `window_state.go`) |
-| `app/nova` | The menu of the status item says `Needs you`, `Active` or `Error` in the system's own badge, without the original's colors, and only from macOS 14 | `ui.NativeItem` has a badge text only | `internal/ui/shell/desktop.go` |
-| `app/nova` | A visual isn't read from this Mac's data directory when the local hub can't send it | `Backend.download_visual` doesn't know the file's path | `cmd/nova/visuals.go` |
