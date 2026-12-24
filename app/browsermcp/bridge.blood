@@ -1,0 +1,257 @@
+/// How the server reaches the app: a Unix socket in the data directory both share, with one call
+/// per connection and a line of JSON each way. The app checks that the caller is the same user and
+/// knows the token it wrote to `browser.token` when it started.
+namespace nova.browsermcp
+
+/// How long a caller has to send its request.
+priv const REQUEST_TIME_NS: u64 = 10_000_000_000
+
+pub fn socket_path(dir: str) -> str { std.path.join(dir, "browser.sock") }
+
+/// The file with the token of the app's current run, mode `0600`.
+pub fn token_path(dir: str) -> str { std.path.join(dir, "browser.token") }
+
+@derive(nova.protocol.Wire)
+priv struct BridgeRequest {
+    @nova.protocol.Wire(omitempty: true) token: str = ""
+    @nova.protocol.Wire(omitempty: true) thread: str = ""
+    tool: str = ""
+    args: nova.protocol.RawJson
+}
+
+@derive(nova.protocol.Wire)
+priv struct BridgeReply {
+    @nova.protocol.Wire(omitempty: true) text: str = ""
+    /// Base64.
+    @nova.protocol.Wire(omitempty: true) image: str = ""
+    @nova.protocol.Wire(omitempty: true) mime_type: str = ""
+    @nova.protocol.Wire(omitempty: true) error: str = ""
+}
+
+// The caller's side
+
+/// The browser of the app that uses the data directory `dir`.
+pub layer Browser.App(move dir: str): Browser needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    fn call(thread: str, tool: str, args: str) -> Reply fails { CallError } { call_app(dir, thread, tool, args)? }
+}
+
+/// Calls `tool` in the app that uses `dir`. `args` is JSON.
+pub fn call_app(dir: str, thread: str, tool: str, args: str) -> Reply
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { CallError } {
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    let path = socket_path(dir)
+    let conn = try { std.os.unix_connect(path)? } catch {
+        std.os.Errno { code } => {
+            let kind = std.sys.io_of(code, path).kind
+            if kind is .Denied { fail .Unreachable { why: "dial unix $path: connect: permission denied" } }
+            fail .NoApp
+        },
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    // The app answers when this is wrong, so an unreadable file needs no error of its own.
+    let token = (std.sys.Fs.read_text(token_path(dir)) ?? "").trim()
+    let request = BridgeRequest {
+        token,
+        thread: thread.clone(),
+        tool: tool.clone(),
+        args: nova.protocol.RawJson.parse(args) ?? fail .Failed { message: "browser: the arguments aren't JSON" },
+    }
+    if (try std.sys.Net.set_nonblocking(conn, true)) is .Err(e) { fail .Failed { message: "browser: $e" } }
+    if !send_all(conn, line_of(request)) { fail if std.tasks.scope_cancelled() { CallError.Cancelled } else { CallError.Closed } }
+
+    let lines = Lines_of(conn.borrow().raw_fd(), std.u64.MAX)
+    let line = try { next_line(mut lines, std.u64.MAX)? } catch {
+        LineError.Cancelled => fail .Cancelled,
+        _ => fail .Closed,
+    }
+    let reply = nova.protocol.decode_bytes<BridgeReply>(line) ?? fail .Closed
+    if !reply.error.is_empty() { fail .Failed { message: reply.error } }
+    let image = std.enc.base64_decode_vec(reply.image, .Standard) ?? fail .Closed
+    Reply { text: reply.text, image, mime_type: reply.mime_type }
+}
+
+// The app's side
+
+/// Serves this app's [[Browser]] to agents until the calling task is cancelled: listens on the data
+/// directory's browser socket, mode `0600`, writes a new token, and answers each call in a task of
+/// its own. A call is cancelled when its caller hangs up.
+///
+/// A socket left by an app that died is replaced. Fails when another app still answers on it, or
+/// when accepting stops working for good.
+pub fn serve_app(dir: str)
+    needs { Browser, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { ListenError } {
+    let app = AppSocket.listen(dir)?
+    let served = try app.serve()
+    AppSocket.close(move app)
+    if served is .Err(e) { fail ListenError { message: "accept unix $e" } }
+}
+
+/// The app's listening socket and the token its callers need.
+priv linear struct AppSocket {
+    priv fd: std.os.Fd
+    priv path: str
+    priv token_file: str
+    priv token: str
+}
+
+@derive(Eq)
+pub struct ListenError {
+    pub message: str
+}
+
+impl Show for ListenError {
+    fn show(x: Self, mut s: str) { s.push(x.message) }
+}
+
+priv fn AppSocket.listen(dir: str) -> AppSocket needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Random } fails { ListenError } {
+    let path = socket_path(dir)
+    match move (try std.os.unix_connect_nonblocking(path)) {
+        .Ok(other) => {
+            std.sys.Net.close_quiet(move other)
+            fail ListenError { message: "browser: another Nova app serves its browser at $path" }
+        },
+        // A full backlog still belongs to a live app.
+        .Err(e) => if e.code == std.os.EAGAIN || e.code == std.os.EINPROGRESS {
+            fail ListenError { message: "browser: another Nova app serves its browser at $path" }
+        },
+    }
+    let _ = try std.sys.Fs.remove(path)
+    let fd = try { std.os.unix_listen_with_mode(path, 128, 0o600)? } catch {
+        std.os.Errno { code } => fail ListenError { message: "listen unix ${std.sys.io_of(code, path)}" },
+    }
+    let ready: Result<str, str> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let token = new_token()?
+        nova.lifecycle.write_file_atomic(token_path(dir), "$token\n", 0o600)?
+        Result<str, str>.Ok(token)
+    } catch {
+        std.sys.IoError { kind, .. } => Result<str, str>.Err("listen unix $path: ${kind.message()}"),
+        std.os.Errno { code } => Result<str, str>.Err("make a token: errno $code"),
+        nova.lifecycle.Error { message, .. } => Result<str, str>.Err(message.clone()),
+    }
+    match ready {
+        .Ok(token) => AppSocket { fd, path, token_file: token_path(dir), token: token.clone() },
+        .Err(message) => {
+            std.sys.Net.close_quiet(move fd)
+            let _ = try std.sys.Fs.remove(path)
+            fail ListenError { message: message.clone() }
+        },
+    }
+}
+
+/// Stops listening and removes the socket and the token.
+priv fn AppSocket.close(move s: AppSocket) needs { std.sys.Fs, std.sys.Net } {
+    let AppSocket { fd, path, token_file, token: _ } = move s
+    let _ = try std.sys.Fs.remove(token_file)
+    std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// 26 characters of base32, at least 128 random bits.
+priv fn new_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let letters: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    let out: str = ""
+    for b in std.sys.Random.bytes(26)? {
+        let at = (b & 31).to_u64()
+        out.push(letters[at..at + 1])
+    }
+    out
+}
+
+priv fn AppSocket.serve(s: AppSocket)
+    needs { Browser, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, s.fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let failure: Option<std.sys.IoError> = .None
+    let token = s.token.clone()
+    scope {
+        let calls: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let delay_ms: i64 = 0
+        while !std.tasks.scope_cancelled() {
+            match move (try std.os.unix_accept(s.fd)) {
+                .Ok(conn) => {
+                    delay_ms = 0
+                    // A task can only take the plain number; `answer` owns the descriptor again.
+                    let raw = std.os.into_raw(move conn)
+                    calls.push_linear(fork { answer(raw, token, REQUEST_TIME_NS) })
+                },
+                .Err(e) => if e.code == std.os.EAGAIN {
+                    let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(READ_SLICE_NS))
+                } else if is_passing(e.code) {
+                    // Such as too many open files: the socket has to keep answering afterwards.
+                    delay_ms = std.num.min<i64>(std.num.max<i64>(delay_ms * 2, 5), 1000)
+                    std.sys.Clock.sleep(std.time.millis(delay_ms))
+                } else {
+                    failure = .Some(std.sys.io_of(e.code, s.path))
+                    break
+                },
+            }
+        }
+        std.tasks.scope_token().cancel()
+        calls.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    if failure is .Some(e) { fail e.clone() }
+}
+
+priv fn is_passing(code: i32) -> bool {
+    code == std.os.EINTR || code == std.os.EMFILE || code == std.os.ENFILE || code == std.os.ECONNABORTED || code == std.os.ECONNRESET
+}
+
+/// Handles one connection, `raw`, and closes it.
+priv fn answer(raw: i32, token: str, request_time_ns: u64)
+    needs { Browser, std.os.Libc, std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let conn = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move conn)
+    if (try std.sys.Net.set_nonblocking(conn, true)) is .Err(_) { return }
+    if !is_same_user(conn) {
+        let _ = send_all(conn, line_of(BridgeReply { error: "browser: unauthorized peer" }))
+        return
+    }
+    let lines = Lines_of(conn.borrow().raw_fd(), MAX_MESSAGE)
+    let line = next_line(mut lines, std.sys.Clock.now() + request_time_ns) ?? return
+    let req = nova.protocol.decode_bytes<BridgeRequest>(line) ?? return
+    if !std.crypto.ct_eq(req.token, token) {
+        let _ = send_all(conn, line_of(BridgeReply { error: "browser: unauthorized" }))
+        return
+    }
+    let reply = call_until_hang_up(conn.borrow().raw_fd(), req)
+    let _ = send_all(conn, line_of(reply))
+}
+
+priv fn is_same_user(conn: std.os.Fd) -> bool needs { std.os.Libc } {
+    match try std.os.unix_peer(conn) {
+        .Ok(peer) => std.os.current_euid() == Option<u32>.Some(peer.uid()),
+        .Err(_) => false,
+    }
+}
+
+priv fn call_until_hang_up(conn: i32, req: BridgeRequest) -> BridgeReply
+    needs { Browser, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let this_call = std.tasks.scope_token()
+        let watch = fork { cancel_at_end(conn, this_call) }
+        let got = try Browser.call(req.thread, req.tool, if req.args.is_none() { "null" } else { req.args.text() })
+        this_call.cancel()
+        std.tasks.Task.join_ok(move watch)
+        match got {
+            .Ok(r) => BridgeReply { text: r.text.clone(), image: std.enc.base64_str(r.image, .Standard), mime_type: r.mime_type.clone() },
+            .Err(e) => BridgeReply { error: "$e" },
+        }
+    }
+}
+
+/// Cancels `target` once the caller hangs up. What else it sends doesn't matter.
+priv fn cancel_at_end(conn: i32, target: std.tasks.CancelToken) needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let ignored = std.bytes.Bytes.new()
+    loop {
+        ignored.clear()
+        match try read_more(conn, mut ignored, std.u64.MAX) {
+            .Ok(0) => break,
+            .Ok(_) => (),
+            .Err(_) => break,
+        }
+    }
+    target.cancel()
+}

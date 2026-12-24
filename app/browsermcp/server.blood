@@ -1,0 +1,330 @@
+/// The MCP server on stdio: one JSON-RPC message a line.
+namespace nova.browsermcp
+
+/// The server's name among a run's MCP servers. It isn't `nova`, whose tools a run allows without
+/// asking: the browser's go through the agent's permissions.
+pub const SERVER_NAME: str = "nova-browser"
+
+/// The protocol versions the server speaks, the latest first.
+pub const VERSIONS: [str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"]
+
+priv const INSTRUCTIONS: str = "These tools drive the browser in the Nova app, beside the user's chat, which the user sees. Take a snapshot to find an element's ref, then click, type, select, or scroll by ref, or take a screenshot."
+
+/// How to start the stdio server.
+@derive(nova.protocol.Wire, Eq, Show)
+pub struct ServerConfig {
+    pub name: str = ""
+    pub command: str = ""
+    @nova.protocol.Wire(omitempty: true) pub args: Vec<str> = []
+}
+
+/// The command that serves the browser of the app that uses `dir`: this program, as both the CLI
+/// and the app answer `browser-mcp`. `None` when the program can't be found.
+pub fn server_config(dir: str) -> Option<ServerConfig> needs { std.sys.Fs, std.sys.Process } {
+    let program = std.sys.Process.self_path() ?? return .None
+    let full = std.path.normalize(dir)
+    if !full.starts_with("/") {
+        let here = std.sys.Fs.resolve(".") ?? return .None
+        full = std.path.normalize("$here/$full")
+    }
+    .Some(ServerConfig { name: SERVER_NAME, command: program, args: ["browser-mcp", "-dir", full] })
+}
+
+/// What `browser-mcp`'s arguments ask for.
+@derive(Eq, Show)
+pub struct Options {
+    pub dir: str
+    pub thread: str
+}
+
+@derive(Eq)
+pub struct UsageError {
+    pub message: str
+    /// Whether the flags' help goes to stderr too, as Go's `flag` package has it.
+    pub with_help: bool
+}
+
+/// The flags' help.
+pub fn usage(thread: str) -> str {
+    let default = if thread.is_empty() { "" } else { " (default ${std.json.encode(thread)})" }
+    "Usage of browser-mcp:\n  -dir string\n    \tthe app's state directory\n  -thread string\n    \tthe calling thread id$default\n"
+}
+
+/// Reads `-dir` and `-thread`, which defaults to `thread`, the value of `NOVA_THREAD`.
+pub fn parse_args(args: Vec<str>, thread: str) -> Options fails { UsageError } {
+    let out = Options { dir: "", thread: thread.clone() }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        // Go's `flag` stops at the first operand or `--`.
+        if arg == "--" { break }
+        if arg.len() < 2 || !arg.starts_with("-") {
+            i -= 1
+            break
+        }
+        let name: str = if arg.starts_with("--") { arg[2..].clone() } else { arg[1..].clone() }
+        if name.starts_with("-") || name.starts_with("=") { fail UsageError { message: "bad flag syntax: $arg", with_help: true } }
+        let value: Option<str> = .None
+        if (try std.text.split_once(name, "=")) is .Ok(at) {
+            value = .Some(at.after.clone())
+            name = at.before.clone()
+        }
+        if name == "h" || name == "help" { fail UsageError { message: "flag: help requested", with_help: true } }
+        if name != "dir" && name != "thread" { fail UsageError { message: "flag provided but not defined: -$name", with_help: true } }
+        if value is .None {
+            if i >= args.len() { fail UsageError { message: "flag needs an argument: -$name", with_help: true } }
+            value = .Some(args[i].clone())
+            i += 1
+        }
+        if name == "dir" { out.dir = value ?? "" } else { out.thread = value ?? "" }
+    }
+    if out.dir.is_empty() || i < args.len() { fail UsageError { message: "usage: browser-mcp [-thread ID] -dir DIR", with_help: false } }
+    out
+}
+
+@derive(nova.protocol.Wire)
+priv struct Request {
+    id: nova.protocol.RawJson
+    method: str = ""
+    params: nova.protocol.RawJson
+}
+
+@derive(nova.protocol.Wire)
+priv struct Response {
+    jsonrpc: str = "2.0"
+    id: nova.protocol.RawJson
+    @nova.protocol.Wire(omitempty: true) result: nova.protocol.RawJson
+    @nova.protocol.Wire(omitempty: true) error: Option<RpcError> = .None
+}
+
+@derive(nova.protocol.Wire)
+priv struct RpcError {
+    code: i64 = 0
+    message: str = ""
+}
+
+@derive(nova.protocol.Wire)
+priv struct Empty {}
+
+@derive(nova.protocol.Wire)
+priv struct Capabilities { tools: Empty = Empty {} }
+
+@derive(nova.protocol.Wire)
+priv struct ServerInfo {
+    name: str = SERVER_NAME
+    version: str = "1"
+}
+
+@derive(nova.protocol.Wire)
+priv struct Initialized {
+    capabilities: Capabilities = Capabilities {}
+    instructions: str = INSTRUCTIONS
+    protocol_version: str = ""
+    server_info: ServerInfo = ServerInfo {}
+}
+
+@derive(nova.protocol.Wire)
+priv struct InitializeParams { protocol_version: str = "" }
+
+@derive(nova.protocol.Wire)
+priv struct CancelledParams { request_id: nova.protocol.RawJson }
+
+@derive(nova.protocol.Wire)
+priv struct CallParams {
+    name: str = ""
+    arguments: nova.protocol.RawJson
+}
+
+@derive(nova.protocol.Wire)
+priv struct ToolList { tools: Vec<Tool> = [] }
+
+@derive(nova.protocol.Wire)
+priv struct Content {
+    r#type: str = ""
+    @nova.protocol.Wire(omitempty: true) text: str = ""
+    @nova.protocol.Wire(omitempty: true) data: str = ""
+    @nova.protocol.Wire(omitempty: true) mime_type: str = ""
+}
+
+@derive(nova.protocol.Wire)
+priv struct CallResult {
+    content: Vec<Content> = []
+    @nova.protocol.Wire(omitempty: true) is_error: bool = false
+}
+
+/// Where the answers go, and the calls not answered yet: their ids as JSON text, and whether the
+/// client has cancelled them.
+priv struct Session {
+    priv out: i32
+    priv writing: std.sync.Mutex<bool>
+    priv running: std.sync.Mutex<Map<str, bool>>
+    /// Calls on their way to their tasks, which can't take them directly.
+    priv waiting: std.sync.Mutex<Map<u64, ToolCall>>
+}
+
+/// Answers the MCP client that writes to `input` and reads from `output`, until `input` ends or
+/// the calling task is cancelled. Each tool call runs in a task of its own, so a slow one doesn't
+/// hold up the next. Fails when a message is too long or reading fails.
+pub fn serve(input: i32, output: i32, thread: str)
+    needs { Browser, std.os.Libc, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let session = Session { out: output, writing: std.sync.Mutex.new<bool>(false), running: std.sync.Mutex.new<Map<str, bool>>(Map.new()), waiting: std.sync.Mutex.new<Map<u64, ToolCall>>(Map.new()) }
+    let lines = Lines_of(input, MAX_MESSAGE)
+    let failure: Option<std.sys.IoError> = .None
+    scope {
+        let calls: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let ticket: u64 = 0
+        loop {
+            let line = match try next_line(mut lines, std.u64.MAX) {
+                .Ok(text) => text.clone(),
+                .Err(.End { clean: false }) => {
+                    // The last line may have no end.
+                    let rest = lines.held.clone()
+                    lines.held.clear()
+                    rest
+                },
+                .Err(.End { .. } | .Cancelled | .TimedOut) => break,
+                .Err(.TooLong) => {
+                    failure = .Some(std.sys.io_of(std.os.EMSGSIZE, "browser-mcp"))
+                    break
+                },
+                .Err(.Io { kind }) => {
+                    failure = .Some(std.sys.io(kind, "browser-mcp"))
+                    break
+                },
+            }
+            if take_message(session, line) is .Some(call) {
+                ticket += 1
+                let mine = ticket
+                session.waiting.with { mut w => w.insert(mine, call.clone()) }
+                calls.push_linear(fork { run_call(session, mine, thread) })
+            }
+        }
+        // The agent is gone, so its calls end too.
+        std.tasks.scope_token().cancel()
+        calls.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    close_session(move session)
+    if failure is .Some(e) { fail e.clone() }
+}
+
+priv fn close_session(move s: Session) {
+    let Session { out: _, writing, running, waiting } = move s
+    let _ = std.sync.Mutex.into_inner(move writing)
+    let _ = std.sync.Mutex.into_inner(move running)
+    let _ = std.sync.Mutex.into_inner(move waiting)
+}
+
+priv struct ToolCall {
+    priv id: nova.protocol.RawJson
+    priv name: str
+    priv arguments: str
+}
+
+/// Answers a message, or returns the tool call it asks for.
+priv fn take_message(s: Session, line: std.bytes.Bytes) -> Option<ToolCall> needs { std.os.Libc } {
+    let req = match try nova.protocol.decode_bytes<Request>(line) {
+        .Ok(r) => r.clone(),
+        .Err(_) => {
+            respond_error(s, nova.protocol.RawJson.zero(), -32700, "parse error")
+            return .None
+        },
+    }
+    if req.id.is_none() || req.id.text() == "null" {
+        // Of the notifications, only a cancellation needs anything done.
+        if req.method == "notifications/cancelled" && (try req.params.decode<CancelledParams>()) is .Ok(p) {
+            s.running.with { mut calls => if calls.contains(p.request_id.text()) { calls.insert(p.request_id.text(), true) } }
+        }
+        return .None
+    }
+    match req.method {
+        "initialize" => {
+            let asked = req.params.decode<InitializeParams>() ?? InitializeParams {}
+            let version: str = VERSIONS[0].clone()
+            for v in VERSIONS { if v == asked.protocol_version { version = v.clone() } }
+            respond(s, req.id, nova.protocol.RawJson.of(Initialized { protocol_version: version }))
+        },
+        "ping" => respond(s, req.id, nova.protocol.RawJson.of(Empty {})),
+        "tools/list" => respond(s, req.id, nova.protocol.RawJson.of(ToolList { tools: tools() })),
+        "tools/call" => {
+            let p = match try req.params.decode<CallParams>() {
+                .Ok(params) => params.clone(),
+                .Err(_) => {
+                    respond_error(s, req.id, -32602, "invalid params")
+                    return .None
+                },
+            }
+            if !tools().any({ t => t.name == p.name }) {
+                respond_error(s, req.id, -32602, "unknown tool ${p.name}")
+                return .None
+            }
+            s.running.with { mut calls => calls.insert(req.id.text(), false) }
+            return .Some(ToolCall { id: req.id.clone(), name: p.name, arguments: if p.arguments.is_none() { "{}" } else { p.arguments.text() } })
+        },
+        _ => respond_error(s, req.id, -32601, "method not found: ${req.method}"),
+    }
+    .None
+}
+
+/// Runs a tool and answers, unless the client cancelled the call.
+priv fn run_call(s: Session, ticket: u64, thread: str) needs { Browser, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let call = s.waiting.with({ mut w => w.remove(ticket) }) ?? return
+    let key = call.id.text()
+    let result = scope {
+        let this_call = std.tasks.scope_token()
+        let watch = fork { watch_call(s, key, this_call) }
+        let got = try Browser.call(thread, call.name, call.arguments)
+        let is_wanted = s.running.with { mut calls => calls.remove(key) == .Some(false) }
+        this_call.cancel()
+        std.tasks.Task.join_ok(move watch)
+        if is_wanted { Option<CallResult>.Some(result_of(got)) } else { Option<CallResult>.None }
+    }
+    if result is .Some(r) { respond(s, call.id, nova.protocol.RawJson.of(r)) }
+}
+
+/// Cancels `target` when the client cancels the call `key`. Ends with the call.
+priv fn watch_call(s: Session, key: str, target: std.tasks.CancelToken) needs { std.tasks.Tasks } {
+    loop {
+        match s.running.with({ mut calls => calls.get_cloned(key) }) {
+            .None => return,
+            .Some(true) => {
+                target.cancel()
+                return
+            },
+            .Some(false) => (),
+        }
+        if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) { return }
+    }
+}
+
+priv fn result_of(got: Result<Reply, CallError>) -> CallResult {
+    match got {
+        .Err(e) => CallResult { content: [Content { r#type: "text", text: "$e" }], is_error: true },
+        .Ok(reply) => {
+            let items: Vec<Content> = []
+            if !reply.image.is_empty() {
+                items.push(Content {
+                    r#type: "image",
+                    data: std.enc.base64_str(reply.image, .Standard),
+                    mime_type: if reply.mime_type.is_empty() { "image/png" } else { reply.mime_type.clone() },
+                })
+            }
+            if !reply.text.is_empty() || items.is_empty() { items.push(Content { r#type: "text", text: reply.text.clone() }) }
+            CallResult { content: items }
+        },
+    }
+}
+
+priv fn respond(s: Session, id: nova.protocol.RawJson, result: nova.protocol.RawJson) needs { std.os.Libc } {
+    write_response(s, Response { id: id.clone(), result: result.clone() })
+}
+
+priv fn respond_error(s: Session, id: nova.protocol.RawJson, code: i64, message: str) needs { std.os.Libc } {
+    write_response(s, Response { id: id.clone(), result: nova.protocol.RawJson.zero(), error: .Some(RpcError { code, message: message.clone() }) })
+}
+
+/// Writes a whole line at a time. A client that stopped reading is noticed by its input's end.
+priv fn write_response(s: Session, r: Response) needs { std.os.Libc } {
+    let line = line_of(r)
+    s.writing.with { mut _busy => { let _ = try std.os.write_raw_all(s.out, line.view_of()) } }
+}

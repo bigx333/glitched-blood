@@ -1,0 +1,341 @@
+/// Ports `internal/browsermcp/*_test.go`. `golden/server.jsonl` is what the Go server answers to
+/// `golden/client.jsonl`.
+namespace nova.browsermcp
+
+/// A browser for tests: it answers most tools at once with `tool args thread`.
+priv layer Browser.Fake: Browser needs { std.sys.Clock } {
+    fn call(thread: str, tool: str, args: str) -> Reply fails { CallError } {
+        match tool {
+            "browser_click" => fail .Failed { message: "s1e1 is disabled" },
+            "browser_screenshot" => Reply { text: "Screenshot of tab 1", image: [0x89, 'P', 'N', 'G'], mime_type: "image/png" },
+            // Runs until it's cancelled.
+            "browser_navigate" => {
+                while !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(2)) }
+                fail .Cancelled
+            },
+            "browser_wait_for" => {
+                std.sys.Clock.sleep(std.time.millis(150))
+                Reply { text: "waited" }
+            },
+            "__nova_visual_preview" => Reply { text: r#"{"width":728,"contentHeight":412,"capturedHeight":412,"consoleMessages":["warn"]}"#, image: [1, 2, 3], mime_type: "image/png" },
+            _ => Reply { text: "$tool $args $thread" },
+        }
+    }
+}
+
+/// A short folder, as a socket's path may have only 104 bytes.
+priv fn short_dir() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } { std.r#test.TempDir.new_in("/tmp", "nb")? }
+
+// The server
+
+/// Runs the server over a socket pair: sends `input`, waits for `answers` lines and hangs up.
+priv fn session(input: str, answers: u64) -> Vec<str>
+    needs { Browser, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (ours, theirs) = std.sys.Unix.pair()?
+    let out: Vec<str> = []
+    let raw = theirs.borrow().raw_fd()
+    let sent = false
+    let thread: str = "thr_1"
+    scope {
+        let server = fork { serve(raw, raw, thread)? }
+        sent = (try std.sys.Net.send(ours, input)) is .Ok(_)
+        let lines = Lines_of(ours.borrow().raw_fd(), MAX_MESSAGE)
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        while sent && out.len() < answers {
+            match try next_line(mut lines, deadline) {
+                .Ok(line) => out.push(line.to_str() ?? "?"),
+                .Err(_) => break,
+            }
+        }
+        std.sys.Net.close_quiet(move ours)
+        if std.tasks.Task.join(move server) is .Err(e) { out.push("$e") }
+    }
+    std.sys.Net.close_quiet(move theirs)
+    out
+}
+
+test "the server's answers are the Go server's, byte for byte" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = short_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Browser.App(dir.path().clone()) } {
+            let want = std.sys.Fs.read_text("app/browsermcp/golden/server.jsonl")?.trim().split("\n")
+            let got = session(std.sys.Fs.read_text("app/browsermcp/golden/client.jsonl")?, want.len())?
+            assert got.len() == want.len()
+            for i in 0..want.len() { assert got[i] == want[i] }
+        }
+    }
+}
+
+test "the server runs tools and reports their failures" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Browser.Fake } {
+        let call = r#"{"jsonrpc":"2.0","id":ID,"method":"tools/call","params":{"name":"NAME","arguments":{"tab":2}}}"#
+        let got = session(call.replace("ID", "1").replace("NAME", "browser_snapshot"), 0)?
+        assert got.is_empty()
+        let snapshot = session("${call.replace("ID", "1").replace("NAME", "browser_snapshot")}\n", 1)?
+        assert snapshot == [r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"browser_snapshot {\"tab\":2} thr_1"}]}}"#]
+        let click = session("${call.replace("ID", "\"x\"").replace("NAME", "browser_click")}\n", 1)?
+        assert click == [r#"{"jsonrpc":"2.0","id":"x","result":{"content":[{"type":"text","text":"s1e1 is disabled"}],"isError":true}}"#]
+        let shot = session("${call.replace("ID", "2").replace("NAME", "browser_screenshot")}\n", 1)?
+        assert shot == [r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"image","data":"iVBORw==","mimeType":"image/png"},{"type":"text","text":"Screenshot of tab 1"}]}}"#]
+        let bare = session("{\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_tabs\"}}\n", 1)?
+        assert bare[0].contains(r#""text":"browser_tabs {} thr_1""#)
+        let bad = session("{\"id\":4,\"method\":\"tools/call\"}\n", 1)?
+        assert bad == [r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32602,"message":"invalid params"}}"#]
+    }
+}
+
+test "a slow call doesn't hold up the next, and a cancelled one isn't answered" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Browser.Fake } {
+        let slow = "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_wait_for\"}}\n{\"id\":2,\"method\":\"ping\"}\n"
+        let got = session(slow, 2)?
+        assert got.len() == 2 && got[0].contains("\"id\":2") && got[1].contains("waited")
+
+        // Call 7 never ends by itself. Were its cancellation answered, it would come before the slow call.
+        let stop = "{\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_navigate\"}}\n{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7,\"reason\":\"x\"}}\n{\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_wait_for\"}}\n"
+        let after = session(stop, 1)?
+        assert after.len() == 1 && after[0].contains("\"id\":8")
+
+        // The client leaving ends what still runs, or this wouldn't return.
+        assert session("{\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_navigate\"}}\n", 0)?.is_empty()
+    }
+}
+
+test "the server ends when its task is cancelled, and refuses an endless line" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Browser.Fake } {
+        let (ours, theirs) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move ours)
+        defer std.sys.Net.close_quiet(move theirs)
+        let raw = theirs.borrow().raw_fd()
+        let thread: str = ""
+        let ended = false
+        scope {
+            let server = fork { serve(raw, raw, thread)? }
+            std.sys.Clock.sleep(std.time.millis(20))
+            std.tasks.scope_token().cancel()
+            ended = std.tasks.Task.join(move server) is .Ok(_)
+        }
+        assert ended
+
+        let lines = Lines_of(raw, 10)
+        std.sys.Net.send(ours, "short\n0123456789\nlonger than ten")?
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        assert next_line(mut lines, deadline)?.to_str()? == "short"
+        assert next_line(mut lines, deadline)?.to_str()? == "0123456789"
+        assert (try next_line(mut lines, deadline)) is .Err(.TooLong)
+        assert (try next_line(mut Lines_of(raw, 10), std.sys.Clock.now() + 10_000_000)) is .Err(.TimedOut)
+    }
+}
+
+test "tools say which tabs they reach, and have schemas that Gemini takes" {
+    let docs: str = ""
+    for t in tools() {
+        docs.push(t.description)
+        docs.push(t.input_schema.text())
+        assert !t.annotations.read_only && t.annotations.open_world && t.name != INTERNAL_VISUAL_PREVIEW_TOOL
+        let schema = std.json.decode<std.json.Value>(t.input_schema.text())?
+        assert schema.get("type")? == std.json.Value.Str("object") && schema.get("properties")? is .Object { .. }
+        check_schema(schema)?
+    }
+    for stale in ["the tab the user is shown", "Shows the browser pane and the tab"] { assert !docs.contains(stale) }
+    for rule in ["the tab this thread leases and used last", "only this thread's tabs", "otherwise it fails"] { assert docs.contains(rule) }
+}
+
+/// Every property has a known type, enums are of strings, and required names exist.
+priv fn check_schema(schema: std.json.Value) fails { std.NotFound } {
+    let properties = schema.get("properties")?
+    if properties is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let kind = values[i].get("type")?
+            assert kind is .Str(k) && (k == "string" || k == "integer" || k == "boolean")
+            if (try values[i].get("enum")) is .Ok(_) { assert kind == std.json.Value.Str("string") }
+        }
+    }
+    if (try schema.get("required")) is .Ok(.List(names)) {
+        for i in 0..names.len() { assert names[i] is .Str(n) && (try properties.get(n)) is .Ok(_) }
+    }
+}
+
+test "arguments follow Go's flag package" {
+    let ok = Options { dir: "/d", thread: "env" }
+    assert parse_args(["-dir", "/d"], "env")? == ok && parse_args(["--dir=/d"], "env")? == ok && parse_args(["-dir=/d", "--"], "env")? == ok
+    assert parse_args(["-thread", "t", "-dir", "/d"], "env")? == Options { dir: "/d", thread: "t" }
+    assert (try parse_args([], "")) is .Err(e) && e.message == "usage: browser-mcp [-thread ID] -dir DIR" && !e.with_help
+    assert (try parse_args(["-dir", "/d", "more"], "")) is .Err(_)
+    assert (try parse_args(["-dir"], "")) is .Err(e) && e.message == "flag needs an argument: -dir" && e.with_help
+    assert (try parse_args(["-zz"], "")) is .Err(e) && e.message == "flag provided but not defined: -zz"
+    assert (try parse_args(["-h"], "")) is .Err(e) && e.message == "flag: help requested"
+    assert usage("") == "Usage of browser-mcp:\n  -dir string\n    \tthe app's state directory\n  -thread string\n    \tthe calling thread id\n"
+    provide { std.sys.Host } {
+        let c = server_config("/data/./x") ?? ServerConfig {}
+        assert c.name == "nova-browser" && c.args == ["browser-mcp", "-dir", "/data/x"] && c.command.starts_with("/")
+        let near = server_config("rel") ?? ServerConfig {}
+        assert near.args.len() == 3 && near.args[2].ends_with("/rel")
+    }
+}
+
+// The bridge
+
+/// What `body` returns while an app serves [[Browser.Fake]] in `dir`.
+priv fn with_app<T>(dir: str, body: () -> T from { body }) -> T
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, Browser } fails { ListenError } {
+    scope {
+        let serving = fork { serve_app(dir)? }
+        for _ in 0..1000 {
+            if std.sys.Fs.exists(token_path(dir)) ?? false { break }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        let seen = body()
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join(move serving)?
+        seen
+    }
+}
+
+/// A call's reply or failure, as text.
+priv fn told(dir: str, thread: str, tool: str, args: str) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    match try call_app(dir, thread, tool, args) {
+        .Ok(r) => "${r.text}|${std.enc.hex_str(r.image)}|${r.mime_type}",
+        .Err(e) => "$e",
+    }
+}
+
+priv fn mode_text(path: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => "${st.mode & 0o777}",
+        .Err(e) => "$e",
+    }
+}
+
+/// Why a second app can't listen, or empty.
+priv fn second_app(dir: str) -> str
+    needs { Browser, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    match try serve_app(dir) {
+        .Ok(_) => "",
+        .Err(e) => "$e",
+    }
+}
+
+test "a tool call reaches the app" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Browser.Fake } {
+        let t = short_dir()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        assert (try call_app(dir, "", "browser_tabs", "{}")) is .Err(.NoApp)
+        // What an app that died leaves behind is no app either.
+        let dead = std.os.unix_listen(socket_path(dir), 1)?
+        std.sys.Net.close_quiet(move dead)
+        assert (try call_app(dir, "", "browser_tabs", "{}")) is .Err(.NoApp)
+
+        let seen = with_app<Vec<str>>(dir) {
+            [
+                second_app(dir),
+                mode_text(socket_path(dir)),
+                mode_text(token_path(dir)),
+                told(dir, "01THREADXYZ", "browser_tabs", r#"{"action":"list"}"#),
+                told(dir, "", "browser_click", "{}"),
+                told(dir, "", "browser_screenshot", "{}"),
+            ]
+        }?
+        assert seen[0] == "browser: another Nova app serves its browser at ${socket_path(dir)}"
+        assert seen[1] == "384" && seen[2] == "384"
+        assert seen[3] == r#"browser_tabs {"action":"list"} 01THREADXYZ||"#
+        assert seen[4] == "s1e1 is disabled"
+        assert seen[5] == "Screenshot of tab 1|89504e47|image/png"
+
+        let request = VisualPreviewRequest { html: "<p>hi</p>", width: 728 }
+        let preview = with_app<VisualPreviewResult>(dir) { call_visual_preview(" $dir ", "thr", request) ?? VisualPreviewResult {} }?
+        assert preview == VisualPreviewResult { png: [1, 2, 3], width: 728, content_height: 412, captured_height: 412, console_messages: ["warn"] }
+        assert !std.sys.Fs.exists(token_path(dir))? && !std.sys.Fs.exists(socket_path(dir))?
+        assert (try call_visual_preview("", "thr", VisualPreviewRequest {})) is .Err(.NoApp)
+        assert (try call_visual_preview(dir, "thr", VisualPreviewRequest {})) is .Err(.NoApp)
+    }
+}
+
+/// Sends `text` as is and returns the first line back, or how that failed.
+priv fn raw_call(dir: str, text: str) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Net } {
+    let conn = std.os.unix_connect(socket_path(dir)) ?? return "no connection"
+    defer std.sys.Net.close_quiet(move conn)
+    let _ = try std.sys.Net.send(conn, text)
+    let lines = Lines_of(conn.borrow().raw_fd(), MAX_MESSAGE)
+    match try next_line(mut lines, std.sys.Clock.now() + 5_000_000_000) {
+        .Ok(line) => line.to_str() ?? "?",
+        .Err(e) => "$e",
+    }
+}
+
+test "the app answers only callers with its token" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Browser.Fake } {
+        let t = short_dir()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let seen = with_app<Vec<str>>(dir) {
+            let token = (std.sys.Fs.read_text(token_path(dir)) ?? "").trim()
+            [
+                raw_call(dir, "{\"tool\":\"browser_tabs\",\"args\":{}}\n"),
+                raw_call(dir, "{\"token\":\"wrong\",\"tool\":\"browser_tabs\",\"args\":{}}\n"),
+                raw_call(dir, "nonsense\n"),
+                // More after the request isn't the caller hanging up.
+                raw_call(dir, "{\"token\":\"$token\",\"tool\":\"browser_wait_for\",\"args\":{}}\n\n"),
+                token,
+            ]
+        }?
+        assert seen[0] == r#"{"error":"browser: unauthorized"}"# && seen[1] == seen[0]
+        assert seen[2].starts_with("LineError.End") && seen[3] == r#"{"text":"waited"}"# && seen[4].len() == 26
+    }
+}
+
+test "a socket that refuses this user says so" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Browser.Fake } {
+        if std.os.current_euid() == .Some(0) { return }
+        let t = short_dir()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let locked = std.os.unix_listen_with_mode(socket_path(dir), 1, 0)?
+        let got = try call_app(dir, "", "browser_tabs", "{}")
+        std.sys.Net.close_quiet(move locked)
+        assert got is .Err(e) && "$e".contains("can't be reached: dial unix") && "$e".ends_with("permission denied")
+    }
+}
+
+/// What a call that's cancelled after a while says.
+priv fn give_up(dir: str) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    scope {
+        let caller = fork { told(dir, "", "browser_navigate", "{}") }
+        std.sys.Clock.sleep(std.time.millis(100))
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move caller)
+    }
+}
+
+test "a caller that gives up ends its call in the app" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Browser.Fake } {
+        let t = short_dir()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let start = std.sys.Clock.now()
+        assert with_app<str>(dir) { give_up(dir) }? == "context canceled"
+        assert std.sys.Clock.now() - start < 3_000_000_000
+    }
+}
+
+test "a silent caller is hung up on, and hanging up cancels a call" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Browser.Fake } {
+        let (ours, theirs) = std.sys.Unix.pair()?
+        // `answer` closes its end.
+        answer(std.os.into_raw(move theirs), "t", 50_000_000)
+        assert (try next_line(mut Lines_of(ours.borrow().raw_fd(), 10), std.sys.Clock.now() + 5_000_000_000)) is .Err(.End { .. })
+        std.sys.Net.close_quiet(move ours)
+
+        let (caller, app) = std.sys.Unix.pair()?
+        let _ = try std.sys.Net.send(caller, "{\"token\":\"t\",\"tool\":\"browser_navigate\",\"args\":{}}\n")
+        std.sys.Net.close_quiet(move caller)
+        // The tool only ends when it's cancelled, so this returning is the point.
+        answer(std.os.into_raw(move app), "t", 5_000_000_000)
+    }
+}
+
+test "accept errors that pass are told apart" {
+    assert is_passing(std.os.EMFILE) && is_passing(std.os.ECONNABORTED) && is_passing(std.os.EINTR)
+    assert !is_passing(std.os.EBADF) && !is_passing(std.os.EINVAL)
+}
