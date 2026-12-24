@@ -14,7 +14,7 @@ Goal: the same product. Same UI, same wire protocol, same database, same CLI and
 4. **Stay in your directories.** Each package has one owner at a time. Need a change elsewhere? Report it. Changes under `pkg/` go in `pkg/UPSTREAM.md`.
 5. **Colors, type, spacing and radii come from `app/theme`**, never literals in views.
 6. **Never touch real user state:** no `~/.glitched-nova*`, no ports 28480/28481/27480/27481, no Keychain (`NOVA_DISABLE_KEYCHAIN=1`), no real provider logins or paid API calls. Use temp dirs and port 0. Stop only processes you started, by PID.
-7. **Be light on the machine:** about ten agents share 18 cores and 48 GB. Test the files you touch while iterating; run `blood check app/<pkg>`, `blood lint` and the package's tests once at the end. Split independent slow checks and run them in parallel, but at most two builds at once.
+7. **Be light on the machine:** about twenty agents share 18 cores and 48 GB. Run every `build`, `check`, `test` and `lint` through `/Users/ncamargo/Projects/glitched-nova-blood/tools/blood` instead of the compiler itself: same arguments, but at most eight run at once and the rest wait. Leave room for waiting in your timeouts. Test the files you touch while iterating, and the whole package once at the end. One conformance run at a time per agent.
 8. **One shared checkout.** Everyone works in `/Users/ncamargo/Projects/glitched-nova-blood` at the same time, on `main`. So:
    - `cd` there in every command, or use absolute paths. Your session starts in the original's directory, which is read-only for you.
    - Edit only files in directories you own. Never run `git stash`, `reset`, `checkout`, `restore`, `clean`, `rebase`, `commit -a` or `add -A`, and don't switch branches.
