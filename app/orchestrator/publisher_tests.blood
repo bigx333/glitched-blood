@@ -1,0 +1,161 @@
+/// The checks before a push, ported from `TestPRPublisherCommitsDirtyAndPushesAheadWithoutForce`.
+/// Committing and pushing themselves belong to Autopilot and to subagents.
+namespace nova.orchestrator
+
+priv bundle PublisherTools = { nova.git.Git, std.sys.Fs }
+
+/// Runs `git` as a test's user, and gives what it printed.
+priv fn git_in(dir: str, args: [str]) -> str needs { nova.git.Git } fails { nova.store.Error } {
+    let all: Vec<str> = ["-c", "user.name=Nova", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false"]
+    for a in args { all.push(a.clone()) }
+    nova.git.Git.text(dir, .Interactive, all) catch { e => fail git_failure(e) }
+}
+
+/// Writes a file and the directories it's in.
+priv fn write_in(dir: str, name: str, text: str) needs { std.sys.Fs } fails { nova.store.Error } {
+    let path = std.path.join(dir, name)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? dir) catch { e => fail other("$e") }
+    std.sys.write_text(path, text) catch { e => fail other("$e") }
+}
+
+priv fn delete_in(dir: str, name: str) needs { std.sys.Fs } fails { nova.store.Error } {
+    std.sys.Fs.remove(std.path.join(dir, name)) catch { e => fail other("$e") }
+}
+
+/// A repository on `fix` with one commit, that pushes to `org/repo`. Gives the commit.
+priv fn fix_repo(dir: str) -> str needs { PublisherTools } fails { nova.store.Error } {
+    let _ = git_in(dir, ["init", "-b", "fix"])?
+    let _ = git_in(dir, ["commit", "--allow-empty", "-m", "base"])?
+    let _ = git_in(dir, ["remote", "add", "origin", "git@github.com:org/repo.git"])?
+    git_in(dir, ["rev-parse", "HEAD"])?
+}
+
+priv fn refusal(done: Result<(), nova.store.Error>) -> str { match done { .Ok(_) => "", .Err(e) => e.text() } }
+
+priv const REFUSED: str = "refusing to publish mounted Drive or artifact files"
+
+priv fn publisher_case(name: str, dir: str) needs { PublisherTools } fails { nova.store.Error } {
+    let base = fix_repo(dir)?
+    match name {
+        "status" => case_publish_status(dir)?,
+        "work tree" => case_forbidden_in_work_tree(dir, base)?,
+        "history" => case_forbidden_in_history(dir, base)?,
+        "merges" => case_forbidden_in_merges(dir, base)?,
+        _ => fail other("no such case"),
+    }
+}
+
+priv fn run_publisher_case(name: str) needs { std.sys.Host } fails { nova.store.Error, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("nova-publisher")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    let env = nova.git.HostEnv.capture()
+    provide { nova.git.Git.Live(nova.git.Options { env }) } {
+        let done = try publisher_case(name, dir)
+        if done is .Err(e) { std.sys.Stdio.eprintln("case $name: ${e.text()}") }
+        done?
+    }
+}
+
+priv fn case_publish_status(dir: str) needs { PublisherTools } fails { nova.store.Error } {
+    assert publish_status(dir, "org/repo", "fix")?.clean
+    assert publish_status(dir, "Org/Repo", "fix")?.branch == "fix"
+    write_in(dir, "change", "fix")?
+    assert !publish_status(dir, "org/repo", "fix")?.clean
+    assert (try publish_status(dir, "org/repo", "main")) == .Err(.Other("check the PR branch and unresolved conflicts"))
+    assert (try publish_status(dir, "org/other", "fix")) == .Err(.Other("origin does not push to this GitHub repository"))
+
+    // Only the address for pushing counts here.
+    let _ = git_in(dir, ["remote", "set-url", "--push", "origin", "git@github.com:other/repo.git"])?
+    assert refusal(try verify_push_origin(dir, "org/repo")) == "origin does not push to this GitHub repository"
+    // A second address would get the commits as well.
+    let _ = git_in(dir, ["remote", "set-url", "--push", "origin", "git@github.com:org/repo.git"])?
+    verify_push_origin(dir, "org/repo")?
+    let _ = git_in(dir, ["remote", "set-url", "--push", "--add", "origin", "git@github.com:other/repo.git"])?
+    assert refusal(try verify_push_origin(dir, "org/repo")) == "origin does not push to this GitHub repository"
+}
+
+priv fn case_forbidden_in_work_tree(dir: str, base: str) needs { PublisherTools } fails { nova.store.Error } {
+    reject_forbidden_paths(dir, base, "")?
+    write_in(dir, "change", "fix")?
+    reject_forbidden_paths(dir, base, "")?
+    for path in [".nova/drive/t1/user/secret.md", ".nova/artifacts/t1/shot.png", ".Nova/Drive/x"] {
+        write_in(dir, path, "x")?
+        assert refusal(try reject_forbidden_paths(dir, base, "")) == REFUSED
+        delete_in(dir, path)?
+        reject_forbidden_paths(dir, base, "")?
+    }
+    // Staged, and moved from there to a harmless name.
+    write_in(dir, ".nova/drive/t1/notes.md", "a text long enough to be recognized when it moves\n")?
+    let _ = git_in(dir, ["add", "-f", ".nova/drive/t1/notes.md"])?
+    assert refusal(try reject_forbidden_paths(dir, base, "")) == REFUSED
+    let _ = git_in(dir, ["commit", "-m", "add notes"])?
+    let head = git_in(dir, ["rev-parse", "HEAD"])?
+    let _ = git_in(dir, ["mv", ".nova/drive/t1/notes.md", "notes.md"])?
+    assert refusal(try reject_forbidden_paths(dir, head, "")) == REFUSED
+}
+
+/// A commit that adds a file and one that removes it again.
+priv fn case_forbidden_in_history(dir: str, base: str) needs { PublisherTools } fails { nova.store.Error } {
+    write_in(dir, ".nova/drive/t1/secret.md", "secret")?
+    let _ = git_in(dir, ["add", "-f", ".nova/drive/t1/secret.md"])?
+    let _ = git_in(dir, ["commit", "-m", "add secret"])?
+    let _ = git_in(dir, ["rm", ".nova/drive/t1/secret.md"])?
+    let _ = git_in(dir, ["commit", "-m", "remove secret"])?
+    let head = git_in(dir, ["rev-parse", "HEAD"])?
+    assert git_in(dir, ["diff", "--name-only", base.clone(), head.clone()])? == ""
+    reject_forbidden_paths(dir, base, "")?
+    assert refusal(try reject_forbidden_paths(dir, base, head)) == REFUSED
+    reject_forbidden_paths(dir, head, head)?
+}
+
+/// A merge commit adds the file, and a second one removes it.
+priv fn case_forbidden_in_merges(dir: str, base: str) needs { PublisherTools } fails { nova.store.Error } {
+    let sides: Vec<str> = []
+    for side in ["side1", "side2"] {
+        let _ = git_in(dir, ["checkout", "--detach", base.clone()])?
+        let _ = git_in(dir, ["commit", "--allow-empty", "-m", side.clone()])?
+        sides.push(git_in(dir, ["rev-parse", "HEAD"])?)
+    }
+    let _ = git_in(dir, ["checkout", "--detach", base.clone()])?
+    let _ = git_in(dir, ["commit", "--allow-empty", "-m", "main-step"])?
+    let _ = git_in(dir, ["merge", "--no-commit", "--no-ff", sides[0].clone()])?
+    write_in(dir, ".nova/drive/t1/secret.md", "secret")?
+    let _ = git_in(dir, ["add", "-f", ".nova/drive/t1/secret.md"])?
+    let _ = git_in(dir, ["commit", "-m", "evil merge add"])?
+    let _ = git_in(dir, ["merge", "--no-commit", "--no-ff", sides[1].clone()])?
+    let _ = git_in(dir, ["rm", ".nova/drive/t1/secret.md"])?
+    let _ = git_in(dir, ["commit", "-m", "evil merge remove"])?
+    let head = git_in(dir, ["rev-parse", "HEAD"])?
+    assert git_in(dir, ["diff", "--name-only", base.clone(), head.clone()])? == ""
+    assert refusal(try reject_forbidden_paths(dir, base, head)) == REFUSED
+}
+
+test "publisher: the work tree has to be on the branch and push to the repository only" {
+    provide { std.sys.Host } { run_publisher_case("status")? }
+}
+
+test "publisher: Drive and artifact files in the work tree are refused" {
+    provide { std.sys.Host } { run_publisher_case("work tree")? }
+}
+
+test "publisher: a file that a later commit removes is refused" {
+    provide { std.sys.Host } { run_publisher_case("history")? }
+}
+
+test "publisher: a file that only merge commits add and remove is refused" {
+    provide { std.sys.Host } { run_publisher_case("merges")? }
+}
+
+test "publisher: names of repositories, commits and forbidden files" {
+    for url in ["https://github.com/Org/Repo.git", "https://github.com/org/repo", "git@github.com:org/repo.git", "ssh://git@github.com/org/repo"] {
+        assert matches_github_origin(url, "org/repo") && matches_github_origin(url, "Org/Repo") && !matches_github_origin(url, "org/repo2")
+    }
+    for url in ["", "https://github.com.evil.org/org/repo", "https://evil.org/org/repo", "https://user@github.com/org/repo", "git@github.com:org/repo.git\ngit@github.com:other/repo.git"] {
+        assert !matches_github_origin(url, "org/repo")
+    }
+    assert is_commit_id("0123456789abcdef0123456789abcdef01234567") && is_commit_id("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    for id in ["", "HEAD", "0123456789abcdef0123456789abcdef0123456", "0123456789ABCDEF0123456789abcdef01234567", "0123456789abcdef0123456789abcdef012345678"] { assert !is_commit_id(id) }
+    for path in [".nova/drive", ".nova/drive/a", "./.nova/artifacts/b", " .NOVA/Artifacts", ".nova/artifacts"] { assert is_forbidden_path(path) }
+    for path in ["", ".nova", ".nova/drives", "a/.nova/drive/b", ".nova/skills/x"] { assert !is_forbidden_path(path) }
+}

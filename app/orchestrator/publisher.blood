@@ -1,0 +1,77 @@
+/// Checks before the daemon pushes an agent's commits: the push goes to the right repository and
+/// branch, and takes no mounted Drive or artifact files along. Ports the part of `PRGitPublisher` in
+/// `pr_autopilot.go` that Autopilot and subagents share.
+namespace nova.orchestrator
+
+priv fn git_failure(e: nova.git.Error) -> nova.store.Error { if e is .Cancelled { .Canceled } else { .Other("$e") } }
+
+/// A full SHA-1 or SHA-256 object name.
+priv fn is_commit_id(s: str) -> bool {
+    if s.len() != 40 && s.len() != 64 { return false }
+    for b in std.bytes.of_str(s) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    true
+}
+
+/// Whether `remote` is an address of the GitHub repository `repo` (`owner/name`).
+priv fn matches_github_origin(remote: str, repo: str) -> bool {
+    let name = std.text.lower(repo)
+    let url: str = std.text.lower(if remote.ends_with(".git") { remote[0..remote.len() - 4].clone() } else { remote.clone() })
+    url == "https://github.com/$name" || url == "git@github.com:$name" || url == "ssh://git@github.com/$name"
+}
+
+priv fn verify_push_origin(dir: str, repo: str) needs { nova.git.Git, std.sys.Fs } fails { nova.store.Error } {
+    let remote = nova.git.Git.text(dir, .Background, ["remote", "get-url", "--push", "--all", "origin"]) catch { e => fail git_failure(e) }
+    if !matches_github_origin(remote, repo) { fail other("origin does not push to this GitHub repository") }
+}
+
+/// The status of a work tree that is on `branch`, or detached, and pushes to `repo`.
+priv fn publish_status(dir: str, repo: str, branch: str) -> nova.protocol.GitStatus needs { nova.git.Git, std.sys.Fs } fails { nova.store.Error } {
+    let st = nova.git.Git.status(dir) catch { e => fail git_failure(e) }
+    if (!st.branch.is_empty() && st.branch != branch) || !st.conflicted.is_empty() { fail other("check the PR branch and unresolved conflicts") }
+    verify_push_origin(dir, repo)?
+    st
+}
+
+priv fn is_forbidden_path(raw: str) -> bool {
+    let p = trimmed(raw)
+    if p.starts_with("./") { p = p[2..].clone() }
+    p = std.text.lower(p)
+    p == ".nova/drive" || p.starts_with(".nova/drive/") || p == ".nova/artifacts" || p.starts_with(".nova/artifacts/")
+}
+
+/// What `git` prints with `-z`.
+priv fn nul_separated(dir: str, args: [str]) -> Vec<str> needs { nova.git.Git, std.sys.Fs } fails { nova.store.Error } {
+    let raw = nova.git.Git.run(dir, .Background, args) catch { e => fail git_failure(e) }
+    std.text.from_utf8_lossy(raw).split("\0")
+}
+
+priv fn refuse_forbidden(paths: [str]) fails { nova.store.Error } {
+    for p in paths { if is_forbidden_path(p) { fail other("refusing to publish mounted Drive or artifact files") } }
+}
+
+/// Refuses Drive and artifact files in what differs from `base`: in the work tree when `target` is "",
+/// else in every commit up to `target`. A commit that adds such a file publishes it even if a later one
+/// removes it again.
+priv fn reject_forbidden_paths(dir: str, base: str, target: str) needs { nova.git.Git, std.sys.Fs } fails { nova.store.Error } {
+    if target.is_empty() {
+        // Every untracked file by itself, because a directory's name wouldn't tell.
+        let records = nul_separated(dir, ["status", "--porcelain=v1", "-uall", "-z"])?
+        let i: u64 = 0
+        while i < records.len() {
+            let rec = records[i].clone()
+            i += 1
+            if rec.len() < 4 { continue }
+            refuse_forbidden([rec[3..].clone()])?
+            let from_other = rec.byte(0) == 'R' || rec.byte(0) == 'C' || rec.byte(1) == 'R' || rec.byte(1) == 'C'
+            if from_other && i < records.len() {
+                refuse_forbidden([records[i].clone()])?
+                i += 1
+            }
+        }
+        refuse_forbidden(nul_separated(dir, ["diff", "--name-only", "-z", base.clone(), "--"])?)?
+        return
+    }
+    let range = "$base..$target"
+    refuse_forbidden(nul_separated(dir, ["log", "--format=", "--name-only", "-z", "--diff-merges=first-parent", "--no-renames", range.clone(), "--"])?)?
+    refuse_forbidden(nul_separated(dir, ["diff", "--name-only", "-z", range, "--"])?)?
+}
