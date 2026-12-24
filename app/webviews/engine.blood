@@ -1,0 +1,127 @@
+/// The system's web views, for more than one part of the app: `ui.webview` tells what every page did in
+/// one queue, and each part here reads only its own pages' events.
+namespace nova.webviews
+
+/// Whose page it is.
+@derive(Copy, Eq, Show)
+pub enum Owner {
+    Browser
+    /// The visuals an agent made, on screen
+    Visuals
+    /// HTML rendered off screen for an agent
+    Previews
+}
+
+/// Web views, as `ui.webview` has them. They belong to the UI thread.
+pub service Engine {
+    fn open(owner: Owner, move options: ui.webview.Options) -> ui.webview.WebView fails { ui.webview.OpenError };
+    /// The oldest event of `owner`'s pages that nobody read.
+    fn next(owner: Owner) -> Option<ui.webview.Event>;
+    /// Whether `url` is an address.
+    fn load(view: ui.webview.WebView, url: str) -> bool;
+    fn load_html(view: ui.webview.WebView, html: str);
+    fn reload(view: ui.webview.WebView);
+    fn stop(view: ui.webview.WebView);
+    fn back(view: ui.webview.WebView);
+    fn forward(view: ui.webview.WebView);
+    fn state(view: ui.webview.WebView) -> ui.webview.State;
+    fn url(view: ui.webview.WebView) -> str;
+    /// Runs `js` as the body of an async function; an `Evaluated` answers the returned request, which is
+    /// 0 for a closed page.
+    fn eval(view: ui.webview.WebView, js: str) -> u64;
+    fn snapshot(view: ui.webview.WebView) -> u64;
+    fn zoom(view: ui.webview.WebView, factor: f64);
+    /// Answers a `Request`; `headers` has a `Name: value` per line.
+    fn respond(request: u64, status: u32, headers: str, body: str) -> bool;
+    /// Ends the page. It then tells only the answers it still owes.
+    fn close(view: ui.webview.WebView);
+}
+
+priv struct Owned { view: ui.webview.WebView, owner: Owner, is_closed: bool = false, owes: u64 = 0 }
+
+priv struct Router { owned: Vec<Owned> = [], waiting: Vec<(Owner, ui.webview.Event)> = [] }
+
+priv fn new_router() -> std.sync.Mutex<Router> { std.sync.Mutex.new(Router {}) }
+priv fn drop_router(move m: std.sync.Mutex<Router>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+/// The one reader of `ui.webview`'s events. Every part of the app shares it.
+pub layer Engine.Web: Engine needs { ui.webview.WebHost } {
+    let router: std.sync.Mutex<Router> = new_router()
+    defer drop_router(move router)
+
+    fn open(owner: Owner, move options: ui.webview.Options) -> ui.webview.WebView fails { ui.webview.OpenError } {
+        let view = ui.webview.open(options)?
+        router.with({ mut r => r.owned.push(Owned { view, owner }) })
+        view
+    }
+    fn next(owner: Owner) -> Option<ui.webview.Event> {
+        router.with({ mut r =>
+            while ui.webview.next_event() is .Some(e) { sort_event(mut r, e) }
+            take_event(mut r, owner)
+        })
+    }
+    fn load(view: ui.webview.WebView, url: str) -> bool { view.load(url) }
+    fn load_html(view: ui.webview.WebView, html: str) { view.load_html(html) }
+    fn reload(view: ui.webview.WebView) { view.reload() }
+    fn stop(view: ui.webview.WebView) { view.stop() }
+    fn back(view: ui.webview.WebView) { let _ = view.back() }
+    fn forward(view: ui.webview.WebView) { let _ = view.forward() }
+    fn state(view: ui.webview.WebView) -> ui.webview.State { view.state() }
+    fn url(view: ui.webview.WebView) -> str { view.url() }
+    fn eval(view: ui.webview.WebView, js: str) -> u64 {
+        let request = view.eval(js)
+        router.with({ mut r => owe(mut r, view, request) })
+        request
+    }
+    fn snapshot(view: ui.webview.WebView) -> u64 {
+        let request = view.snapshot()
+        router.with({ mut r => owe(mut r, view, request) })
+        request
+    }
+    fn zoom(view: ui.webview.WebView, factor: f64) { view.zoom(factor) }
+    fn respond(request: u64, status: u32, headers: str, body: str) -> bool { ui.webview.respond(request, status, headers, std.bytes.of_str(body)) }
+    fn close(view: ui.webview.WebView) {
+        view.close()
+        router.with({ mut r => forget_view(mut r, view) })
+    }
+}
+
+/// The page an event is about.
+pub fn view_of(e: ui.webview.Event) -> ui.webview.WebView {
+    match e {
+        .Loading { view, .. } | .Navigated { view, .. } | .UrlChanged { view, .. } | .Titled { view, .. } | .Loaded { view, .. } | .Failed { view, .. }
+        | .WindowOpen { view, .. } | .Gone { view, .. } | .Message { view, .. } | .Evaluated { view, .. } | .Snapshot { view, .. } | .Request { view, .. }
+        | .RequestCancelled { view, .. } | .Downloaded { view, .. } => view,
+    }
+}
+
+priv fn is_answer(e: ui.webview.Event) -> bool { e is .Evaluated { .. } | .Snapshot { .. } }
+
+priv fn owe(mut r: Router, view: ui.webview.WebView, request: u64) {
+    if request == 0 { return }
+    if r.owned.find_index({ o => o.view == view }) is .Some(i) { r.owned[i].owes += 1 }
+}
+
+/// Puts an event with its owner's. A closed page is remembered until it has answered what it owes.
+priv fn sort_event(mut r: Router, e: ui.webview.Event) {
+    let view = view_of(e)
+    let i = r.owned.find_index({ o => o.view == view }) ?? return
+    let o = r.owned[i].clone()
+    if is_answer(e) {
+        r.owned[i].owes -= 1
+        if o.is_closed && o.owes == 1 { let _ = r.owned.try_remove(i) }
+    } else if o.is_closed { return }
+    r.waiting.push((o.owner, e.clone()))
+}
+
+priv fn take_event(mut r: Router, owner: Owner) -> Option<ui.webview.Event> {
+    let i = r.waiting.find_index({ w => w.0 == owner }) ?? return .None
+    let (_, e) = r.waiting.try_remove(i) ?? return .None
+    .Some(e)
+}
+
+priv fn forget_view(mut r: Router, view: ui.webview.WebView) {
+    r.waiting.retain { w => view_of(w.1) != view || is_answer(w.1) }
+    let i = r.owned.find_index({ o => o.view == view }) ?? return
+    if r.owned[i].owes == 0 { let _ = r.owned.try_remove(i) } else { r.owned[i].is_closed = true }
+}
