@@ -1,0 +1,418 @@
+/// The document's elements. Reads XML as leniently as Go's decoder does with `Strict` off: attributes
+/// without quotes or value, unknown entities, and end tags that close more than their own element.
+namespace nova.svg
+
+/// Why a document can't be read or drawn.
+@derive(Eq)
+pub enum Error {
+    /// It isn't XML, or not an SVG. The text is the original's.
+    Malformed(str)
+    /// It asks for more work or memory than any real picture needs.
+    TooComplex
+    /// The caller's scope was cancelled.
+    Canceled
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x { .Malformed(m) => s.push("svg: $m"), .TooComplex => s.push("svg: too complex to draw"), .Canceled => s.push("canceled") }
+    }
+}
+
+priv const NONE: u32 = 0xffff_ffff
+priv const MAX_ELEMENTS: u64 = 262_144
+priv const MAX_DEPTH: u64 = 256
+
+priv struct Attr { name: str, value: str }
+priv struct Decl { name: str, value: str }
+
+priv struct Elem {
+    name: str
+    attrs: Vec<Attr> = []
+    kids: Vec<u32> = []
+    parent: u32 = NONE
+    /// Of a style element, or of a run of characters in a text element, which is one named `#text`.
+    text: str = ""
+    /// Its properties in the order they apply: attributes, style sheets, then the style attribute.
+    props: Vec<Decl> = []
+    /// Its custom properties, as an index of [[Dom.vars]].
+    vars: u32 = 0
+}
+
+/// The elements in document order, the root first.
+priv struct Dom {
+    all: Vec<Elem> = []
+    vars: Vec<Map<str, str>> = []
+}
+
+priv fn attr(e: Elem, name: str) -> str {
+    for a in e.attrs { if a.name == name { return a.value.clone() } }
+    ""
+}
+
+priv fn attr_if(e: Elem, name: str) -> Option<str> {
+    for a in e.attrs { if a.name == name { return .Some(a.value.clone()) } }
+    .None
+}
+
+priv fn set_attr(mut e: Elem, name: str, value: str, keep: bool) {
+    for a in mut e.attrs {
+        if a.name == name {
+            if !keep { a.value = value.clone() }
+            return
+        }
+    }
+    e.attrs.push(Attr { name: name.clone(), value: value.clone() })
+}
+
+// --- Text helpers ---
+
+priv fn index_of(s: str, what: str, from: u64) -> Option<u64> {
+    let i = std.bytes.find(s, from, s.len(), what)
+    if i < s.len() { .Some(i) } else { .None }
+}
+
+/// `s` from `from` on.
+priv fn rest(s: str, from: u64) -> str { s[from..].clone() }
+
+/// The text before and after the first `sep`, if there is one.
+priv fn cut(s: str, sep: str) -> Option<(str, str)> {
+    let i = index_of(s, sep, 0)?
+    .Some((s[0..i].clone(), rest(s, i + sep.len())))
+}
+
+// --- Reading ---
+
+priv struct Reader {
+    s: Vec<u8>
+    i: u64 = 0
+}
+
+priv struct Open { prefix: str, name: str, elem: u32 }
+
+priv fn is_xml_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+priv fn is_xml_name(c: u8) -> bool { is_letter(c) || is_digit(c) || c == '_' || c == ':' || c == '.' || c == '-' || c >= 0x80 }
+
+priv fn syntax(r: Reader, what: str) -> Error {
+    let line: u64 = 1
+    for k in 0..std.num.min<u64>(r.i, r.s.len()) { if r.s[k] == '\n' { line += 1 } }
+    .Malformed("XML syntax error on line $line: $what")
+}
+
+priv fn next_byte(mut r: Reader) -> u8 fails { Error } {
+    if r.i >= r.s.len() { fail syntax(r, "unexpected EOF") }
+    r.i += 1
+    r.s[r.i - 1]
+}
+
+priv fn skip_xml_space(mut r: Reader) { while r.i < r.s.len() && is_xml_space(r.s[r.i]) { r.i += 1 } }
+
+priv fn text_between(r: Reader, from: u64, to: u64) -> str fails { Error } { std.text.from_utf8_slice(r.s.view_of()[from..to]) catch { _ => fail syntax(r, "invalid UTF-8") } }
+
+/// The prefix and name of an element or attribute.
+priv fn read_qualified(mut r: Reader, what: str) -> (str, str) fails { Error } {
+    let start = r.i
+    while r.i < r.s.len() && is_xml_name(r.s[r.i]) { r.i += 1 }
+    if r.i >= r.s.len() { fail syntax(r, "unexpected EOF") }
+    if r.i == start { fail syntax(r, what) }
+    let c = r.s[start]
+    let all = text_between(r, start, r.i)?
+    if !(is_letter(c) || c == '_' || c == ':' || c >= 0x80) { fail syntax(r, "invalid XML name: $all") }
+    if std.text.count(all, ":") > 1 { fail syntax(r, what) }
+    match cut(all, ":") {
+        .Some((prefix, name)) if !prefix.is_empty() && !name.is_empty() => (prefix.clone(), name.clone()),
+        _ => ("", all),
+    }
+}
+
+/// Characters up to `<`, up to `quote`, or up to `]]>` in a CDATA section.
+priv fn read_text(mut r: Reader, quote: u8, cdata: bool) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        if r.i >= r.s.len() {
+            if cdata { fail syntax(r, "unexpected EOF in CDATA section") }
+            break
+        }
+        let b = r.s[r.i]
+        if quote == 0 && b == ']' && r.i + 2 < r.s.len() && r.s[r.i + 1] == ']' && r.s[r.i + 2] == '>' {
+            if !cdata { fail syntax(r, "unescaped ]]> not in CDATA section") }
+            r.i += 3
+            break
+        }
+        if b == '<' && !cdata {
+            if quote != 0 { fail syntax(r, "unescaped < inside quoted string") }
+            break
+        }
+        r.i += 1
+        if quote != 0 && b == quote { break }
+        if b == '&' && !cdata { read_entity(mut r, mut out)?; continue }
+        if b == '\r' {
+            out.push_byte('\n')
+            if r.i < r.s.len() && r.s[r.i] == '\n' { r.i += 1 }
+            continue
+        }
+        if b < 0x20 && b != '\t' && b != '\n' { fail syntax(r, "illegal character code U+00${if b < 16 { "0" } else { "1" }}${hex_digit(b & 15)}") }
+        out.push_byte(b)
+    }
+    out.to_str() catch { _ => fail syntax(r, "invalid UTF-8") }
+}
+
+priv fn hex_digit(n: u8) -> str { "0123456789ABCDEF"[n.to_u64()..n.to_u64() + 1].clone() }
+
+/// After an `&`. What isn't an entity stays as it is.
+priv fn read_entity(mut r: Reader, mut out: std.bytes.Bytes) fails { Error } {
+    let start = r.i
+    let n = r.s.len()
+    if start >= n { fail syntax(r, "unexpected EOF") }
+    let j = start
+    if r.s[j] == '#' {
+        j += 1
+        let hex = j < n && r.s[j] == 'x'
+        if hex { j += 1 }
+        let code: u64 = 0
+        let digits: u64 = 0
+        while j < n {
+            let c = r.s[j]
+            let d: u8 = if is_digit(c) { c - '0' } else if hex && c >= 'a' && c <= 'f' { c - 'a' + 10 } else if hex && c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 }
+            if d == 255 { break }
+            code = std.num.min<u64>(code * (if hex { 16 } else { 10 }) + d.to_u64(), 0xff_ffff)
+            digits += 1
+            j += 1
+        }
+        if j < n && r.s[j] == ';' && digits > 0 && code <= 0x10_ffff {
+            // Characters XML rules out end the document in the original as well.
+            if (code < 0x20 && code != 9 && code != 10 && code != 13) || code == 0xfffe || code == 0xffff { fail syntax(r, "illegal character code") }
+            let ch: str = ""
+            ch.push_char(std.text.Char.check(code.to_u32()) ?? std.text.Char(0xfffd))
+            out.push_str(ch)
+            r.i = j + 1
+            return
+        }
+    } else {
+        while j < n && is_xml_name(r.s[j]) { j += 1 }
+        if j < n && r.s[j] == ';' {
+            let c: u8 = match text_between(r, start, j)? { "lt" => '<', "gt" => '>', "amp" => '&', "apos" => '\'', "quot" => '"', _ => 0 }
+            if c != 0 {
+                out.push_byte(c)
+                r.i = j + 1
+                return
+            }
+        }
+    }
+    out.push_byte('&')
+}
+
+/// What the original does with the encodings that old editors declare: one byte is one character.
+priv fn in_utf8(data: [u8]) -> Vec<u8> {
+    let head = std.text.lower(std.text.from_utf8_lossy(data[0..std.num.min<u64>(data.len(), 200)]))
+    let latin = false
+    if head.trim().starts_with("<?xml") && index_of(head, "?>", 0) is .Some(end) {
+        for name in ["iso-8859-1", "latin1", "latin-1", "windows-1252", "cp1252"] {
+            if index_of(head, "encoding=\"$name\"", 0) is .Some(i) && i < end { latin = true }
+            if index_of(head, "encoding='$name'", 0) is .Some(i) && i < end { latin = true }
+        }
+    }
+    let out: Vec<u8> = []
+    if !latin {
+        out.push_bytes(if data.len() >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { data[3..] } else { data })
+        return out
+    }
+    for b in data { if b < 0x80 { out.push(b) } else { out.push(0xc0 | (b >> 6)); out.push(0x80 | (b & 0x3f)) } }
+    out
+}
+
+/// Skips `<?…?>`. Only version 1.0 is XML.
+priv fn skip_instruction(mut r: Reader) fails { Error } {
+    let (_, target) = read_qualified(mut r, "expected target name after <?")?
+    let end = std.bytes.find(r.s, r.i, r.s.len(), "?>")
+    if end >= r.s.len() { r.i = r.s.len(); fail syntax(r, "unexpected EOF") }
+    let body = text_between(r, r.i, end)?
+    if target == "xml" && index_of(body, "version=", 0) is .Some(i) && i + 9 < body.len() {
+        let q = body.byte(i + 8)
+        let value = rest(body, i + 9)
+        if (q == '"' || q == '\'') && !value.starts_with("1.0") {
+            let to = std.bytes.find(value, 0, value.len(), if q == '"' { "\"" } else { "'" })
+            fail .Malformed("xml: unsupported version \"${value[0..to]}\"; only version 1.0 is supported")
+        }
+    }
+    r.i = end + 2
+}
+
+/// Skips a comment, or a directive such as DOCTYPE. A CDATA section is given back as text.
+priv fn read_declaration(mut r: Reader) -> Option<str> fails { Error } {
+    let s = r.s.view_of()
+    if std.bytes.starts_with(s[r.i..], "--") {
+        let j = r.i + 2
+        loop {
+            j = std.bytes.find(s, j, s.len(), "--")
+            if j + 2 >= s.len() { r.i = s.len(); fail syntax(r, "unexpected EOF") }
+            if s[j + 2] != '>' { fail syntax(r, "invalid sequence \"--\" not allowed in comments") }
+            break
+        }
+        r.i = j + 3
+        return .None
+    }
+    if std.bytes.starts_with(s[r.i..], "[") {
+        if !std.bytes.starts_with(s[r.i..], "[CDATA[") { fail syntax(r, "invalid <![ sequence") }
+        r.i += 7
+        return .Some(read_text(mut r, 0, true)?)
+    }
+    if std.bytes.starts_with(s[r.i..], "-") { fail syntax(r, "invalid sequence <!- not part of <!--") }
+    // A directive ends at its own `>`, outside quotes, comments and nested ones.
+    let quote: u8 = 0
+    let depth: u64 = 0
+    loop {
+        let b = next_byte(mut r)?
+        if quote != 0 { if b == quote { quote = 0 }; continue }
+        match b {
+            '"' | '\'' => quote = b,
+            '<' => if std.bytes.starts_with(r.s.view_of()[r.i..], "!--") {
+                let end = std.bytes.find(r.s, r.i + 3, r.s.len(), "-->")
+                if end >= r.s.len() { r.i = r.s.len(); fail syntax(r, "unexpected EOF") }
+                r.i = end + 3
+            } else { depth += 1 },
+            '>' => { if depth == 0 { return .None }; depth -= 1 },
+            _ => {},
+        }
+    }
+}
+
+priv fn parse_xml(data: [u8]) -> Dom fails { Error } {
+    let r = Reader { s: in_utf8(data) }
+    let d = Dom { vars: [Map.new()] }
+    let open: Vec<Open> = []
+    // The elements open in a text element, which keep the characters in them.
+    let in_text: u64 = 0
+    loop {
+        if d.all.len() > MAX_ELEMENTS { fail .Malformed("too many elements") }
+        if r.i >= r.s.len() {
+            if !open.is_empty() { fail syntax(r, "unexpected EOF") }
+            break
+        }
+        if r.s[r.i] != '<' {
+            let t = read_text(mut r, 0, false)?
+            keep_text(mut d, open, in_text, t)
+            continue
+        }
+        r.i += 1
+        match next_byte(mut r)? {
+            '?' => skip_instruction(mut r)?,
+            '!' => if read_declaration(mut r)? is .Some(t) { keep_text(mut d, open, in_text, t) },
+            '/' => {
+                let (prefix, name) = read_qualified(mut r, "expected element name after </")?
+                skip_xml_space(mut r)
+                if next_byte(mut r)? != '>' { fail syntax(r, "invalid characters between </$name and >") }
+                if open.is_empty() { fail syntax(r, "unexpected end element </$name>") }
+                loop {
+                    let last = open.len() - 1
+                    let ends = open[last].name == name
+                    if ends && open[last].prefix != prefix { fail syntax(r, "element <$name> in space ${open[last].prefix} closed by </$name> in space $prefix") }
+                    open.truncate(last)
+                    if in_text > 0 { in_text -= 1 }
+                    if open.is_empty() { return finished(move d)? }
+                    if ends { break }
+                }
+            },
+            _ => {
+                r.i -= 1
+                let empty = read_element(mut r, mut d, mut open)?
+                if in_text > 0 || open[open.len() - 1].name == "text" { in_text += 1 }
+                if empty {
+                    open.truncate(open.len() - 1)
+                    if in_text > 0 { in_text -= 1 }
+                    if open.is_empty() { return finished(move d)? }
+                }
+            },
+        }
+    }
+    finished(move d)?
+}
+
+priv fn finished(move d: Dom) -> Dom fails { Error } {
+    if d.all.is_empty() || d.all[0].name != "svg" { fail .Malformed("no svg element") }
+    d
+}
+
+priv fn keep_text(mut d: Dom, open: Vec<Open>, in_text: u64, t: str) {
+    if open.is_empty() || open[open.len() - 1].elem == NONE { return }
+    let top = open[open.len() - 1].elem
+    if d.all[top.to_u64()].name == "style" { d.all[top.to_u64()].text.push(t); return }
+    if in_text == 0 { return }
+    let id = d.all.len().to_u32()
+    d.all.push(Elem { name: "#text", text: t.clone(), parent: top })
+    d.all[top.to_u64()].kids.push(id)
+}
+
+/// Reads a start tag and opens its element. Returns whether it ends in `/>`. One nested too deep is
+/// left out with what is in it.
+priv fn read_element(mut r: Reader, mut d: Dom, mut open: Vec<Open>) -> bool fails { Error } {
+    let (prefix, name) = read_qualified(mut r, "expected element name after <")?
+    let e = Elem { name: name.clone(), parent: if open.is_empty() { NONE } else { open[open.len() - 1].elem } }
+    let empty = false
+    loop {
+        skip_xml_space(mut r)
+        let b = next_byte(mut r)?
+        if b == '/' {
+            if next_byte(mut r)? != '>' { fail syntax(r, "expected /> in element") }
+            empty = true
+            break
+        }
+        if b == '>' { break }
+        r.i -= 1
+        let (space, key) = read_qualified(mut r, "expected attribute name in element")?
+        skip_xml_space(mut r)
+        if r.i >= r.s.len() { fail syntax(r, "unexpected EOF") }
+        let value = key.clone()
+        if r.s[r.i] == '=' {
+            r.i += 1
+            skip_xml_space(mut r)
+            let q = next_byte(mut r)?
+            if q == '"' || q == '\'' { value = read_text(mut r, q, false)? } else {
+                r.i -= 1
+                let start = r.i
+                while r.i < r.s.len() && (is_letter(r.s[r.i]) || is_digit(r.s[r.i]) || r.s[r.i] == '_' || r.s[r.i] == ':' || r.s[r.i] == '-') { r.i += 1 }
+                value = text_between(r, start, r.i)?
+            }
+        }
+        // Other attributes with a prefix belong to editors. A plain href goes before xlink's.
+        if space.is_empty() { set_attr(mut e, key, value, false) } else if space == "xml" { if key == "space" { set_attr(mut e, "xml:space", value, false) } } else if key == "href" { set_attr(mut e, key, value, true) }
+    }
+    let too_deep = open.len() >= MAX_DEPTH || (!open.is_empty() && e.parent == NONE)
+    let id = if too_deep { NONE } else { d.all.len().to_u32() }
+    if !too_deep {
+        if e.parent != NONE { d.all[e.parent.to_u64()].kids.push(id) }
+        d.all.push(move e)
+    }
+    open.push(Open { prefix, name, elem: id })
+    empty
+}
+
+// --- What can't be drawn, and how much work is left ---
+
+/// Notes what is left out, and stops documents that would take forever.
+priv struct Watch {
+    items: Vec<str> = []
+    left: u64 = MAX_WORK
+}
+
+/// Steps of matching, copying and substituting, which take some ten nanoseconds each. Large diagrams need less than a
+/// hundredth.
+priv const MAX_WORK: u64 = 50_000_000
+
+priv fn note(mut w: Watch, item: str) { if w.items.len() < 256 && !w.items.contains(item) { w.items.push(item.clone()) } }
+
+priv fn spend(mut w: Watch, n: u64) fails { Error } {
+    if n > w.left { fail .TooComplex }
+    w.left -= n
+}
+
+priv fn stop_if_cancelled() fails { Error } { if std.tasks.scope_cancelled() { fail .Canceled } }
+
+/// Elements that would draw where they are, but don't here. Patterns and filters are noted where
+/// something refers to them.
+priv fn is_unsupported(name: str) -> bool {
+    match name {
+        "image" | "foreignObject" | "textPath" | "video" | "canvas" | "iframe" | "animate" | "animateMotion" | "animateTransform" | "animateColor" | "set" => true,
+        _ => false,
+    }
+}

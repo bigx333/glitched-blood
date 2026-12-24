@@ -1,0 +1,489 @@
+/// Compiles a document's elements into a scene.
+namespace nova.svg
+
+priv const MAX_NODES: u64 = 131_072
+/// How deep elements may be drawn inside each other, `use`, markers, masks and clips included. The
+/// original has no such limit but the program's memory.
+priv const MAX_NESTING: u64 = 400
+
+priv struct Compiler {
+    scene: Scene = Scene {}
+    ids: Map<str, u32> = Map.new()
+    styles: Map<u32, Style> = Map.new()
+    gradients: Map<u32, u32> = Map.new()
+    clips: Map<u32, u32> = Map.new()
+    masks: Map<u32, u32> = Map.new()
+    /// The elements being drawn by `use` and markers, which may not use themselves.
+    using: Vec<u32> = []
+    /// How many more nodes there may be.
+    budget: u64
+    nesting: u64 = 0
+    /// Embedded documents by their element: the index of [[Doc.images]], its size, box, cost and whether it has something to draw.
+    images: Map<u32, Embedded> = Map.new()
+    dark: bool = false
+    embedded: bool = false
+    /// The size of the viewport, for percentages.
+    vw: f64 = 0.0
+    vh: f64 = 0.0
+    /// The paints of the shape whose markers are being compiled, for context-fill and context-stroke.
+    context: Option<(Paint, Paint)> = .None
+}
+
+/// A compiled scene, with the size of the document and how its box fits.
+priv struct Compiled { scene: Scene, view: Area, fit: Fit, w: f64, h: f64, cost: u64 }
+
+priv fn compile(d: Dom, images: Map<u32, Embedded>, budget: u64, dark: bool, embedded: bool, mut w: Watch) -> Compiled fails { Error } {
+    let c = Compiler { budget, images: images.clone(), dark, embedded }
+    for i in 0..d.all.len() {
+        let id = attr(d.all[i], "id")
+        if !id.is_empty() && !c.ids.contains(id) { c.ids.insert(id, i.to_u32()) }
+    }
+    let root: view Elem = d.all[0]
+    let vb = view_box(attr(root, "viewBox"))
+    let (wide, high) = document_size(root, vb)
+    let view_area = vb ?? Area { w: wide, h: high }
+    c.vw = view_area.w
+    c.vh = view_area.h
+    let out = Compiled { scene: Scene {}, view: view_area, fit: fit_of(attr(root, "preserveAspectRatio")), w: std.f64.max(wide, 0.0), h: std.f64.max(high, 0.0), cost: 0 }
+    let st = element_style(c, d, 0, Style {})
+    if st.display {
+        let n = Node { kids: children(mut c, d, 0, st, mut w)? }
+        finish(mut c, d, mut n, st, mut w)?
+        n.m = transform(c, st, n.bbox)
+        c.scene.root = add_node(mut c.scene, move n)
+    }
+    out.cost = budget - c.budget
+    out.scene = c.scene
+    out
+}
+
+/// Its width and height, or those of its viewBox.
+priv fn document_size(root: Elem, vb: Option<Area>) -> (f64, f64) {
+    let w = absolute(attr(root, "width"))
+    let h = absolute(attr(root, "height"))
+    match (w, h, vb) {
+        (.Some(a), .Some(b), _) => (a, b),
+        (.Some(a), .None, .Some(v)) => (a, a * v.h / v.w),
+        (.None, .Some(b), .Some(v)) => (b * v.w / v.h, b),
+        (.None, .None, .Some(v)) => (v.w, v.h),
+        _ => (w ?? 300.0, h ?? 150.0),
+    }
+}
+
+priv fn diagonal(c: Compiler) -> f64 { std.f64.sqrt((c.vw * c.vw + c.vh * c.vh) / 2.0) }
+
+/// The attribute as a length, or `def` when it is missing or in error.
+priv fn length(e: Elem, name: str, base: f64, def: f64) -> f64 { match attr_if(e, name) { .Some(v) => length_of(v, base) ?? def, .None => def } }
+
+priv fn element_style(c: Compiler, d: Dom, i: u32, parent: Style) -> Style {
+    let s = style_of(d.all[i.to_u64()], parent, c.vw, c.vh)
+    // The first color of a separate document is black.
+    if c.embedded && s.color is .None { s.color = .Some(BLACK) }
+    s
+}
+
+/// The style of an element where the document has it: what is in gradients, clip paths and masks inherits
+/// from where they are, not from what they paint.
+priv fn own_style(mut c: Compiler, d: Dom, i: u32) -> Style {
+    if c.styles.lookup(i) is .Some(s) { return s }
+    let parent = d.all[i.to_u64()].parent
+    let above = if parent == NONE { Style {} } else { own_style(mut c, d, parent) }
+    let s = element_style(c, d, i, above)
+    c.styles.insert(i, s.clone())
+    s
+}
+
+/// The transform of an element around its origin.
+priv fn transform(c: Compiler, st: Style, bbox: Option<Area>) -> Matrix {
+    if st.transform.is_empty() { return IDENTITY }
+    let ref = Area { w: c.vw, h: c.vh }
+    if st.own_box && bbox is .Some(b) { ref = b }
+    let m = transform_in(st.transform, ref.w, ref.h, st.font_size) ?? IDENTITY
+    if m == IDENTITY { return m }
+    let o = at(ref.x, ref.y)
+    if !st.transform_origin.is_empty() && origin_in(st.transform_origin, ref, st.font_size) is .Some(p) { o = p }
+    if o.x == 0.0 && o.y == 0.0 { return m }
+    translation(o.x, o.y).mul(m).mul(translation(-o.x, -o.y))
+}
+
+priv fn children(mut c: Compiler, d: Dom, i: u32, st: Style, mut w: Watch) -> Vec<u32> fails { Error } {
+    let out: Vec<u32> = []
+    for k in d.all[i.to_u64()].kids { if element(mut c, d, k, st, mut w)? is .Some(n) { out.push(n) } }
+    out
+}
+
+/// Gives a node its opacity, clipping and masking, and its box.
+priv fn finish(mut c: Compiler, d: Dom, mut n: Node, st: Style, mut w: Watch) fails { Error } {
+    n.opacity = st.opacity
+    n.clip = clip_ref(mut c, d, st.clip_path, mut w)?
+    n.mask = mask_ref(mut c, d, st.mask, mut w)?
+    if n.shape != NONE {
+        let s: view Shape = c.scene.shapes[n.shape.to_u64()]
+        n.bbox = bounds(s.path)
+        n.single = s.fill is .Nothing || s.stroke is .Nothing
+    } else if n.text != NONE { n.bbox = .Some(estimated(c.scene.texts[n.text.to_u64()])) } else {
+        n.bbox = .None
+        for k in n.kids {
+            let kid: view Node = c.scene.nodes[k.to_u64()]
+            if kid.bbox is .Some(b) { let o = moved(b, kid.m); n.bbox = .Some(match n.bbox { .Some(a) => joined(a, o), .None => o }) }
+        }
+        n.single = n.kids.is_empty() || (n.kids.len() == 1 && c.scene.nodes[n.kids[0].to_u64()].flat)
+    }
+    n.flat = n.clip != NONE || n.mask != NONE || n.single
+}
+
+/// Compiles a graphics element. Others give nothing.
+priv fn element(mut c: Compiler, d: Dom, i: u32, parent: Style, mut w: Watch) -> Option<u32> fails { Error } {
+    let e: view Elem = d.all[i.to_u64()]
+    match e.name { "g" | "a" | "switch" | "svg" | "image" | "use" | "text" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => {}, _ => return .None }
+    if c.budget == 0 || c.nesting >= MAX_NESTING { return .None }
+    c.budget -= 1
+    if c.budget % 256 == 0 { stop_if_cancelled()? }
+    let st = element_style(c, d, i, parent)
+    if !st.display { return .None }
+    c.nesting += 1
+    let made = drawn_element(mut c, d, i, st, mut w)?
+    c.nesting -= 1
+    let .Some(n) = made else { return .None }
+    .Some(add_node(mut c.scene, n))
+}
+
+priv fn drawn_element(mut c: Compiler, d: Dom, i: u32, st: Style, mut w: Watch) -> Option<Node> fails { Error } {
+    let e: view Elem = d.all[i.to_u64()]
+    let n = Node {}
+    match e.name {
+        "g" | "a" => n.kids = children(mut c, d, i, st, mut w)?,
+        "switch" => n.kids = switched(mut c, d, i, st, mut w)?,
+        "svg" => {
+            let wide = length(e, "width", c.vw, c.vw)
+            let high = length(e, "height", c.vh, c.vh)
+            if wide <= 0.0 || high <= 0.0 { return .None }
+            n.kids = viewport(mut c, d, i, st, Area { x: length(e, "x", c.vw, 0.0), y: length(e, "y", c.vh, 0.0), w: wide, h: high }, mut w)?
+        },
+        "image" => {
+            if !st.visible { return .None }
+            let .Some(kid) = placed_image(mut c, e, i, st, mut w) else { return .None }
+            n.kids = [kid]
+        },
+        "use" => {
+            let .Some((m, kids)) = used(mut c, d, i, st, mut w)? else { return .None }
+            n.m = m
+            n.kids = kids.clone()
+        },
+        "text" => {
+            // Its runs may be visible where it is not.
+            let runs = text_runs(mut c, d, i, st, mut w)
+            if runs.is_empty() { return .None }
+            c.scene.texts.push(runs)
+            n.text = (c.scene.texts.len() - 1).to_u32()
+        },
+        _ => {
+            if !st.visible { return .None }
+            let pa = shape_path(c, e)
+            if pa.ops.is_empty() { return .None }
+            let fill = paint(mut c, d, st.fill, st, mut w)
+            let stroke = paint(mut c, d, st.stroke, st, mut w)
+            let marks = markers(mut c, d, e.name, pa, st, (fill, stroke), mut w)?
+            n.shape = add_shape(mut c.scene, Shape {
+                path: pa, fill, stroke, fill_opacity: st.fill_opacity, stroke_opacity: st.stroke_opacity, even_odd: st.fill_even_odd, width: st.stroke_width,
+                miter: st.miter_limit, cap: st.cap, join: st.join, dashes: st.dashes.clone(), dash_offset: st.dash_offset, stroke_first: st.stroke_first,
+            })
+            if !marks.is_empty() {
+                // The shape, then its markers over it.
+                let body = Node { shape: n.shape }
+                finish(mut c, d, mut body, Style {}, mut w)?
+                // What is in its objectBoundingBox units spans the shape alone.
+                let own = body.bbox
+                n.shape = NONE
+                n.kids = [add_node(mut c.scene, move body)]
+                for k in marks { n.kids.push(k) }
+                finish(mut c, d, mut n, st, mut w)?
+                n.bbox = own
+                n.m = transform(c, st, own)
+                return .Some(n)
+            }
+        },
+    }
+    if n.shape == NONE && n.text == NONE && n.kids.is_empty() { return .None }
+    finish(mut c, d, mut n, st, mut w)?
+    let m = transform(c, st, n.bbox)
+    if m != IDENTITY { n.m = m.mul(n.m) }
+    .Some(n)
+}
+
+/// The first child whose conditions hold: no extension is supported, and no `foreignObject` is drawn, so
+/// what follows one is for us.
+priv fn switched(mut c: Compiler, d: Dom, i: u32, st: Style, mut w: Watch) -> Vec<u32> fails { Error } {
+    for k in d.all[i.to_u64()].kids {
+        let e: view Elem = d.all[k.to_u64()]
+        if !attr(e, "requiredExtensions").is_empty() || e.name is "foreignObject" | "title" | "desc" | "metadata" { continue }
+        return match element(mut c, d, k, st, mut w)? { .Some(n) => [n], .None => [] }
+    }
+    []
+}
+
+/// The children of an `svg` or `symbol` drawn in a viewport, which clips them.
+priv fn viewport(mut c: Compiler, d: Dom, i: u32, st: Style, room: Area, mut w: Watch) -> Vec<u32> fails { Error } {
+    let (vw, vh) = (c.vw, c.vh)
+    let e: view Elem = d.all[i.to_u64()]
+    let inner = Node {}
+    if view_box(attr(e, "viewBox")) is .Some(vb) {
+        inner.m = fitted(vb, fit_of(attr(e, "preserveAspectRatio")), room.w, room.h)
+        c.vw = vb.w
+        c.vh = vb.h
+    } else {
+        c.vw = room.w
+        c.vh = room.h
+    }
+    inner.kids = children(mut c, d, i, st, mut w)?
+    c.vw = vw
+    c.vh = vh
+    if inner.kids.is_empty() { return [] }
+    finish(mut c, d, mut inner, Style {}, mut w)?
+    let clipped = Node { m: translation(room.x, room.y), kids: [add_node(mut c.scene, move inner)] }
+    finish(mut c, d, mut clipped, Style {}, mut w)?
+    clipped.clip = room_clip(mut c.scene, room.w, room.h)
+    clipped.flat = true
+    [add_node(mut c.scene, move clipped)]
+}
+
+/// Clips to a room `w` by `h` at the origin.
+priv fn room_clip(mut s: Scene, w: f64, h: f64) -> u32 {
+    let shape = add_shape(mut s, Shape { path: rect_path(0.0, 0.0, w, h) })
+    let kid = add_node(mut s, Node { shape })
+    s.clips.push(Clip { kids: [kid] })
+    (s.clips.len() - 1).to_u32()
+}
+
+/// The id a link inside the document refers to, "" for any other.
+priv fn link_id(e: Elem) -> str {
+    let v: str = attr(e, "href").trim().clone()
+    if v.starts_with("#") { rest(v, 1) } else { "" }
+}
+
+/// What a `use` draws, and where.
+priv fn used(mut c: Compiler, d: Dom, i: u32, st: Style, mut w: Watch) -> Option<(Matrix, Vec<u32>)> fails { Error } {
+    let e: view Elem = d.all[i.to_u64()]
+    let .Some(ref) = c.ids.lookup(link_id(e)) else { return .None }
+    if c.using.contains(ref) { return .None }
+    // It would draw itself.
+    let p = i
+    while p != NONE { if p == ref { return .None }; p = d.all[p.to_u64()].parent }
+    c.using.push(ref)
+    let x = length(e, "x", c.vw, 0.0)
+    let y = length(e, "y", c.vh, 0.0)
+    let out: Option<(Matrix, Vec<u32>)> = .None
+    if d.all[ref.to_u64()].name == "symbol" {
+        let inner = element_style(c, d, ref, st)
+        let wide = length(e, "width", c.vw, c.vw)
+        let high = length(e, "height", c.vh, c.vh)
+        if inner.display && wide > 0.0 && high > 0.0 {
+            let kids = viewport(mut c, d, ref, inner, Area { x, y, w: wide, h: high }, mut w)?
+            if !kids.is_empty() { out = .Some((IDENTITY, kids)) }
+        }
+    } else if element(mut c, d, ref, st, mut w)? is .Some(kid) { out = .Some((translation(x, y), [kid])) }
+    c.using.truncate(c.using.len() - 1)
+    out
+}
+
+priv fn is_shape(name: str) -> bool { match name { "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => true, _ => false } }
+
+priv fn shape_path(c: Compiler, e: Elem) -> Path {
+    let pa = Path {}
+    let (vw, vh) = (c.vw, c.vh)
+    match e.name {
+        "path" => return path_of(attr(e, "d")),
+        "rect" => {
+            let w = length(e, "width", vw, 0.0)
+            let h = length(e, "height", vh, 0.0)
+            if w > 0.0 && h > 0.0 {
+                let (rx, ry) = radii(e, vw, vh)
+                add_rect(mut pa, length(e, "x", vw, 0.0), length(e, "y", vh, 0.0), w, h, std.f64.min(rx, w / 2.0), std.f64.min(ry, h / 2.0))
+            }
+        },
+        "circle" => {
+            let r = length(e, "r", diagonal(c), 0.0)
+            if r > 0.0 { add_ellipse(mut pa, length(e, "cx", vw, 0.0), length(e, "cy", vh, 0.0), r, r) }
+        },
+        "ellipse" => {
+            let (rx, ry) = radii(e, vw, vh)
+            if rx > 0.0 && ry > 0.0 { add_ellipse(mut pa, length(e, "cx", vw, 0.0), length(e, "cy", vh, 0.0), rx, ry) }
+        },
+        "line" => {
+            move_to(mut pa, at(length(e, "x1", vw, 0.0), length(e, "y1", vh, 0.0)))
+            line_to(mut pa, at(length(e, "x2", vw, 0.0), length(e, "y2", vh, 0.0)))
+        },
+        _ => {
+            let n = numbers(attr(e, "points"))
+            for k in 0..n.len() / 2 {
+                let p = at(n[2 * k], n[2 * k + 1])
+                if k == 0 { move_to(mut pa, p) } else { line_to(mut pa, p) }
+            }
+            if e.name == "polygon" { close(mut pa) }
+        },
+    }
+    pa
+}
+
+/// The radii of a rect or ellipse: one that is missing, or in error, is the other.
+priv fn radii(e: Elem, vw: f64, vh: f64) -> (f64, f64) {
+    let rx = length_of(attr(e, "rx"), vw) ?? -1.0
+    let ry = length_of(attr(e, "ry"), vh) ?? -1.0
+    if rx < 0.0 && ry < 0.0 { return (0.0, 0.0) }
+    (if rx < 0.0 { ry } else { rx }, if ry < 0.0 { rx } else { ry })
+}
+
+priv fn paint(mut c: Compiler, d: Dom, p: PaintSpec, st: Style, mut w: Watch) -> Paint {
+    if !p.url.is_empty() && c.ids.lookup(p.url) is .Some(i) {
+        let name = d.all[i.to_u64()].name.clone()
+        if name is "linearGradient" | "radialGradient" {
+            let g = gradient(mut c, d, i)
+            return if g == NONE || c.scene.gradients[g.to_u64()].stops.is_empty() { .Nothing } else { .Gradient(g) }
+        }
+        // A pattern, or something nobody knows. Its fallback is painted.
+        note(mut w, "<$name>")
+    }
+    match p.base {
+        .Nothing => .Nothing,
+        .Fixed(color) => .Solid(color),
+        .Current => {
+            if st.color is .Some(color) { return .Solid(color) }
+            c.scene.current = true
+            .Current
+        },
+        .ContextFill => match c.context { .Some((fill, _)) => fill, .None => .Nothing },
+        .ContextStroke => match c.context { .Some((_, stroke)) => stroke, .None => .Nothing },
+    }
+}
+
+/// Compiles a gradient, with what it inherits from those it refers to.
+priv fn gradient(mut c: Compiler, d: Dom, i: u32) -> u32 {
+    if c.gradients.lookup(i) is .Some(g) { return g }
+    c.gradients.insert(i, NONE)
+    let chain: Vec<u32> = [i]
+    while chain.len() < 32 {
+        let .Some(ref) = c.ids.lookup(link_id(d.all[chain[chain.len() - 1].to_u64()])) else { break }
+        if !(d.all[ref.to_u64()].name is "linearGradient" | "radialGradient") || chain.contains(ref) { break }
+        chain.push(ref)
+    }
+    let g = Gradient { radial: d.all[i.to_u64()].name == "radialGradient" }
+    if chained(d, chain, "gradientUnits", false) is .Some(v) { g.boxed = v.trim() != "userSpaceOnUse" }
+    if chained(d, chain, "gradientTransform", false) is .Some(v) { g.m = transform_of(v) }
+    if chained(d, chain, "spreadMethod", false) is .Some(v) { g.spread = match v.trim() { "reflect" => .Reflect, "repeat" => .Repeat, _ => .Pad } }
+    let (bw, bh, diag): (f64, f64, f64) = if g.boxed { (1.0, 1.0, 1.0) } else { (c.vw, c.vh, diagonal(c)) }
+    if g.radial {
+        g.c = at(coordinate(d, chain, "cx", "50%", bw), coordinate(d, chain, "cy", "50%", bh))
+        g.r = coordinate(d, chain, "r", "50%", diag)
+        g.f = g.c
+        if chained(d, chain, "fx", true) is .Some(_) { g.f.x = coordinate(d, chain, "fx", "50%", bw) }
+        if chained(d, chain, "fy", true) is .Some(_) { g.f.y = coordinate(d, chain, "fy", "50%", bh) }
+        g.fr = coordinate(d, chain, "fr", "0%", diag)
+        // SVG 1.1 moves a focal point outside the circle onto it.
+        let far = std.f64.hypot(g.f.x - g.c.x, g.f.y - g.c.y)
+        if far > g.r * 0.999 && far > 0.0 {
+            let k = g.r * 0.999 / far
+            g.f = at(g.c.x + (g.f.x - g.c.x) * k, g.c.y + (g.f.y - g.c.y) * k)
+        }
+    } else {
+        g.from = at(coordinate(d, chain, "x1", "0%", bw), coordinate(d, chain, "y1", "0%", bh))
+        g.to = at(coordinate(d, chain, "x2", "100%", bw), coordinate(d, chain, "y2", "0%", bh))
+    }
+    // The stops of the first in the chain that has some.
+    for k in chain {
+        g.stops = stops(mut c, d, k)
+        if !g.stops.is_empty() { break }
+    }
+    c.scene.gradients.push(g)
+    let made = (c.scene.gradients.len() - 1).to_u32()
+    c.gradients.insert(i, made)
+    made
+}
+
+/// An attribute along a chain of gradients. With `own`, only from those of the same kind.
+priv fn chained(d: Dom, chain: Vec<u32>, name: str, own: bool) -> Option<str> {
+    for k in chain {
+        if own && d.all[k.to_u64()].name != d.all[chain[0].to_u64()].name { continue }
+        if attr_if(d.all[k.to_u64()], name) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+priv fn coordinate(d: Dom, chain: Vec<u32>, name: str, def: str, base: f64) -> f64 {
+    length_of(chained(d, chain, name, true) ?? def, base) ?? (length_of(def, base) ?? 0.0)
+}
+
+priv fn stops(mut c: Compiler, d: Dom, i: u32) -> Vec<Stop> {
+    let out: Vec<Stop> = []
+    let last: f64 = 0.0
+    for k in d.all[i.to_u64()].kids {
+        if d.all[k.to_u64()].name != "stop" { continue }
+        let st = own_style(mut c, d, k)
+        last = std.f64.max(match attr_if(d.all[k.to_u64()], "offset") { .Some(v) => opacity_of(v.trim(), 0.0), .None => 0.0 }, last)
+        let color: Option<Rgba> = match st.stop_color.base { .Fixed(x) => .Some(x), .Current => st.color, _ => .Some(BLACK) }
+        if color is .None { c.scene.current = true }
+        out.push(Stop { offset: last, color, opacity: st.stop_opacity })
+    }
+    out
+}
+
+priv fn clip_ref(mut c: Compiler, d: Dom, id: str, mut w: Watch) -> u32 fails { Error } {
+    if id.is_empty() { return NONE }
+    let .Some(i) = c.ids.lookup(id) else { return NONE }
+    let e: view Elem = d.all[i.to_u64()]
+    if e.name != "clipPath" || c.nesting >= MAX_NESTING { return NONE }
+    // Nothing while it is being compiled: it clips itself.
+    if c.clips.lookup(i) is .Some(k) { return k }
+    c.clips.insert(i, NONE)
+    let st = own_style(mut c, d, i)
+    let out = Clip { m: transform(c, st, .None), boxed: attr(e, "clipPathUnits").trim() == "objectBoundingBox" }
+    for k in e.kids { if clip_kid(mut c, d, k, st, 0, mut w)? is .Some(n) { out.kids.push(n) } }
+    c.nesting += 1
+    out.clip = clip_ref(mut c, d, st.clip_path, mut w)?
+    c.nesting -= 1
+    c.scene.clips.push(out)
+    let made = (c.scene.clips.len() - 1).to_u32()
+    c.clips.insert(i, made)
+    made
+}
+
+/// A child of a clip path: a shape, or a use of one. Only its geometry clips, filled with the clip-rule.
+priv fn clip_kid(mut c: Compiler, d: Dom, i: u32, parent: Style, depth: u64, mut w: Watch) -> Option<u32> fails { Error } {
+    if c.budget == 0 || depth > 1 { return .None }
+    c.budget -= 1
+    let e: view Elem = d.all[i.to_u64()]
+    let st = element_style(c, d, i, parent)
+    if !st.display || !st.visible { return .None }
+    if e.name == "use" {
+        let .Some(ref) = c.ids.lookup(link_id(e)) else { return .None }
+        if !is_shape(d.all[ref.to_u64()].name) { return .None }
+        let .Some(kid) = clip_kid(mut c, d, ref, st, depth + 1, mut w)? else { return .None }
+        let m = transform(c, st, .None).mul(translation(length(e, "x", c.vw, 0.0), length(e, "y", c.vh, 0.0)))
+        return .Some(add_node(mut c.scene, Node { m, kids: [kid] }))
+    }
+    if e.name == "text" { note(mut w, "<text> in <clipPath>") }
+    if !is_shape(e.name) { return .None }
+    let pa = shape_path(c, e)
+    if pa.ops.is_empty() { return .None }
+    let m = transform(c, st, bounds(pa))
+    let shape = add_shape(mut c.scene, Shape { path: pa, even_odd: st.clip_even_odd })
+    .Some(add_node(mut c.scene, Node { m, shape }))
+}
+
+priv fn mask_ref(mut c: Compiler, d: Dom, id: str, mut w: Watch) -> u32 fails { Error } {
+    if id.is_empty() { return NONE }
+    let .Some(i) = c.ids.lookup(id) else { return NONE }
+    let e: view Elem = d.all[i.to_u64()]
+    if e.name != "mask" { return NONE }
+    if c.masks.lookup(i) is .Some(k) { return k }
+    c.masks.insert(i, NONE)
+    let out = Mask { units: attr(e, "maskUnits").trim() != "userSpaceOnUse", content: attr(e, "maskContentUnits").trim() == "objectBoundingBox" }
+    let (bw, bh): (f64, f64) = if out.units { (1.0, 1.0) } else { (c.vw, c.vh) }
+    out.room = Area { x: length(e, "x", bw, -0.1 * bw), y: length(e, "y", bh, -0.1 * bh), w: length(e, "width", bw, 1.2 * bw), h: length(e, "height", bh, 1.2 * bh) }
+    let st = own_style(mut c, d, i)
+    out.alpha = st.mask_alpha
+    out.kids = children(mut c, d, i, st, mut w)?
+    c.scene.masks.push(out)
+    let made = (c.scene.masks.len() - 1).to_u32()
+    c.masks.insert(i, made)
+    made
+}

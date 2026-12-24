@@ -64,10 +64,13 @@ Nothing stands in the way of these. The row goes with the fix.
 | `app/theme` | The dots around an empty state's icon don't lean toward the pointer | It needs the pointer's place and a pressure per icon in the state, for a detail few would miss | `internal/ui/theme/orbit.go` |
 | `app/theme` | A lit surface (`contour`) has no drop shadow that follows its notch | Its shader draws only inside the surface; a style's shadow follows the full box | `internal/ui/theme/contour.go` |
 | `app/theme/sound` | Sounds play on macOS only | The original's audio library also plays on Linux and Windows; `pkg/audio` has no output, so `sound_mac.c` is ours | `internal/ui/theme/sound.go` |
+| `app/ui/composer` | Picking Full access doesn't shake the composer and the shield, and the hand of Ask for approval doesn't wiggle; the glow, the sweep and the trackpad's bump are there | A `pkg/ui` `Style` can scale a box as it is drawn, but not move or turn it | `internal/ui/thread/access_fx.go` |
+| `app/ui/composer` | The light that sweeps over the composer leaves out a square around the send button instead of following the round notch, and the glow after a change of permissions follows the full box | As the shadow of `contour` above | `internal/ui/thread/access_fx.go` |
 | `app/ui/pictures` | An SVG shown as a picture lacks its text, `<style>` rules, radial gradients, masks and filters, and doesn't follow light and dark | `pkg/svg` doesn't draw them | `internal/ui/visuals/image_view.go` (MyGo's `ui.ParseSVG`) |
 | `app/ui/state` | A shortcut on the Insert key does nothing | `ui.KeyIn` has no such key | `internal/ui/state/shortcuts.go` |
 | `app/ui/visuals` | A slider's knob doesn't grow into a lens of glass while it is held | The glass effect is the toolkit's own drawing there; `pkg/ui` has none for a control | MyGo's `ui/slider.go` |
 | `app/ui/visuals` | A visual that the hub can't send isn't read from this Mac's data folder instead | `Backend.download_visual` takes no path; only daemons older than its route need it | `cmd/nova/visuals.go` |
+| `app/svg/system` | SVGs have no text on Linux and Windows | Only Core Text is ported; Pango and DirectWrite are not | MyGo's `internal/text` |
 
 ## Text and diagrams
 

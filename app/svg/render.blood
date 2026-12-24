@@ -1,0 +1,531 @@
+/// Draws scenes into layers of premultiplied pixels.
+namespace nova.svg
+
+/// Whole pixels: from `x0`, `y0` up to `x1`, `y1`. Empty when `x1` isn't above `x0`.
+@derive(Copy)
+priv struct Cells { x0: u64 = 0, y0: u64 = 0, x1: u64 = 0, y1: u64 = 0 }
+
+priv fn is_empty_cells(r: Cells) -> bool { r.x1 <= r.x0 || r.y1 <= r.y0 }
+
+priv fn joined_cells(a: Cells, b: Cells) -> Cells {
+    if is_empty_cells(a) { return b }
+    if is_empty_cells(b) { return a }
+    Cells { x0: std.num.min<u64>(a.x0, b.x0), y0: std.num.min<u64>(a.y0, b.y0), x1: std.num.max<u64>(a.x1, b.x1), y1: std.num.max<u64>(a.y1, b.y1) }
+}
+
+/// A canvas of premultiplied RGBA. What was drawn is within `dirty`.
+priv struct Layer { pix: Vec<u8> = [], dirty: Cells = Cells {} }
+
+/// Pixels visited, over all passes, and as many again for each pixel of the canvas as `WORK_PER_PIXEL`:
+/// a second or two. Large diagrams take a hundredth.
+priv const MAX_PIXEL_WORK: u64 = 1_000_000_000
+priv const WORK_PER_PIXEL: u64 = 100
+/// Bytes of layers alive at once.
+priv const MAX_LAYER_BYTES: u64 = 1_073_741_824
+
+priv struct Renderer {
+    w: u64
+    h: u64
+    current: Rgba
+    z: Raster = Raster {}
+    /// The coverage of what is being drawn.
+    cov: Vec<u8> = []
+    flat: Polys = Polys {}
+    dashed: Polys = Polys {}
+    outline: Polys = Polys {}
+    free: Vec<Layer> = []
+    layers: u64 = 0
+    left: u64 = MAX_PIXEL_WORK
+    dark: bool = false
+}
+
+priv fn work(mut r: Renderer, pixels: u64) fails { Error } {
+    // Every step also costs something for itself.
+    let n = pixels + 200
+    if n > r.left { fail .TooComplex }
+    r.left -= n
+}
+
+priv fn take_layer(mut r: Renderer) -> Layer fails { Error } {
+    if !r.free.is_empty() { return r.free.pop() ?? Layer {} }
+    r.layers += 1
+    let bytes = r.w * r.h * 4
+    if r.layers * bytes > MAX_LAYER_BYTES && r.layers > 4 { fail .TooComplex }
+    work(mut r, r.w * r.h / 8)?
+    Layer { pix: Vec.filled(bytes, 0u8) }
+}
+
+/// Clears a layer for the next.
+priv fn give_layer(mut r: Renderer, move l: Layer) {
+    let d = l.dirty
+    if !is_empty_cells(d) { for y in d.y0..d.y1 { for i in (y * r.w + d.x0) * 4..(y * r.w + d.x1) * 4 { l.pix[i] = 0 } } }
+    l.dirty = Cells {}
+    r.free.push(move l)
+}
+
+/// Draws a node, whose parent's space maps to pixels by `ctm`.
+priv fn draw_node(mut r: Renderer, d: Doc, s: Scene, i: u32, ctm: Matrix, mut dst: Layer, alpha: f64) needs { Fonts } fails { Error } {
+    let n: view Node = s.nodes[i.to_u64()]
+    let a = alpha * n.opacity
+    if a <= 0.0 { return }
+    stop_if_cancelled()?
+    let m = ctm.mul(n.m)
+    if n.clip == NONE && n.mask == NONE && (n.opacity >= 1.0 || n.single) { draw_content(mut r, d, s, n, m, mut dst, a)?; return }
+    // Opacity, clipping and masking apply to the content as a whole.
+    let l = take_layer(mut r)?
+    draw_content(mut r, d, s, n, m, mut l, 1.0)?
+    if n.clip != NONE && !is_empty_cells(l.dirty) {
+        let mask = clip_mask(mut r, s, n.clip, m, n.bbox, l.dirty)?
+        scale_layer(mut r, mut l, mask)?
+    }
+    if n.mask != NONE && !is_empty_cells(l.dirty) { apply_mask(mut r, d, s, n.mask, m, n.bbox, mut l)? }
+    composite(mut r, mut dst, l, a)?
+    give_layer(mut r, move l)
+}
+
+priv fn draw_content(mut r: Renderer, d: Doc, s: Scene, n: Node, m: Matrix, mut dst: Layer, alpha: f64) needs { Fonts } fails { Error } {
+    if n.image != NONE {
+        let inner: view Doc = d.images[n.image.to_u64()]
+        let scene: view Scene = inner.scene(r.dark)
+        if scene.root != NONE { draw_node(mut r, inner, scene, scene.root, m, mut dst, alpha)? }
+        return
+    }
+    if n.text != NONE { draw_text(mut r, s, s.texts[n.text.to_u64()], m, mut dst, alpha)?; return }
+    if n.shape == NONE { for k in n.kids { draw_node(mut r, d, s, k, m, mut dst, alpha)? }; return }
+    let x: view Shape = s.shapes[n.shape.to_u64()]
+    if x.stroke_first { draw_stroke(mut r, s, x, m, mut dst, alpha, n.bbox)? }
+    if !(x.fill is .Nothing) {
+        clear_polys(mut r.flat)
+        flatten(x.path, m, true, mut r.flat)
+        let all = std.mem.replace<Polys>(mut r.flat, Polys {})
+        if cover(mut r, all, x.even_odd)? is .Some(rect) { paint_cover(mut r, s, mut dst, rect, x.fill, alpha * x.fill_opacity, m, n.bbox)? }
+        r.flat = all
+    }
+    if !x.stroke_first { draw_stroke(mut r, s, x, m, mut dst, alpha, n.bbox)? }
+}
+
+priv fn draw_stroke(mut r: Renderer, s: Scene, x: Shape, m: Matrix, mut dst: Layer, alpha: f64, bbox: Option<Area>) fails { Error } {
+    if x.stroke is .Nothing || x.width <= 0.0 { return }
+    let scale = m.stretch()
+    if !(scale > 0.0) { return }
+    clear_polys(mut r.flat)
+    flatten(x.path, m, false, mut r.flat)
+    clear_polys(mut r.outline)
+    let pen = Pen { hw: x.width / 2.0, join: x.join, cap: x.cap, miter: x.miter, tol: 0.1 / scale }
+    if x.dashes.is_empty() { stroke_polys(pen, r.flat, mut r.outline) } else {
+        clear_polys(mut r.dashed)
+        dash_polys(r.flat, x.dashes, x.dash_offset, mut r.dashed)
+        stroke_polys(pen, r.dashed, mut r.outline)
+    }
+    for p in mut r.outline.pts { p = m.apply(p) }
+    let all = std.mem.replace<Polys>(mut r.outline, Polys {})
+    if cover(mut r, all, false)? is .Some(rect) { paint_cover(mut r, s, mut dst, rect, x.stroke, alpha * x.stroke_opacity, m, bbox)? }
+    r.outline = all
+}
+
+/// Shapes farther from the canvas, or not finite, draw nothing.
+priv const FAR: f64 = 16_777_216.0
+
+/// Rasterizes polygons in pixels into `r.cov`, and gives the part of the canvas they cover.
+priv fn cover(mut r: Renderer, ps: Polys, even_odd: bool) -> Option<Cells> fails { Error } {
+    if ps.starts.is_empty() { return .None }
+    let x0 = FAR
+    let y0 = FAR
+    let x1 = -FAR
+    let y1 = -FAR
+    for p in ps.pts {
+        if !(p.x > -FAR && p.x < FAR && p.y > -FAR && p.y < FAR) { return .None }
+        x0 = std.f64.min(x0, p.x)
+        x1 = std.f64.max(x1, p.x)
+        y0 = std.f64.min(y0, p.y)
+        y1 = std.f64.max(y1, p.y)
+    }
+    let rect = Cells {
+        x0: std.f64.max(std.f64.floor(x0), 0.0).to_u64(), y0: std.f64.max(std.f64.floor(y0), 0.0).to_u64(),
+        x1: std.f64.max(std.f64.min(std.f64.ceil(x1) + 1.0, r.w.to_f64()), 0.0).to_u64(), y1: std.f64.max(std.f64.min(std.f64.ceil(y1) + 1.0, r.h.to_f64()), 0.0).to_u64(),
+    }
+    if is_empty_cells(rect) { return .None }
+    let w = rect.x1 - rect.x0
+    let h = rect.y1 - rect.y0
+    work(mut r, w * h + ps.pts.len() * 8)?
+    reset_raster(mut r.z, w, h)
+    let ox = rect.x0.to_f64()
+    let oy = rect.y0.to_f64()
+    for i in 0..ps.starts.len() {
+        let end = poly_end(ps, i)
+        let p = ps.pts[end - 1]
+        let last = at(p.x - ox, p.y - oy)
+                for j in ps.starts[i]..end {
+            let q = at(ps.pts[j].x - ox, ps.pts[j].y - oy)
+            if j > ps.starts[i] { add_edge(mut r.z, last, q) }
+            last = q
+        }
+        let f = ps.pts[ps.starts[i]]
+        add_edge(mut r.z, last, at(f.x - ox, f.y - oy))
+    }
+    make_room(mut r.cov, w * h)
+    write_mask(r.z, even_odd, mut r.cov)
+    .Some(rect)
+}
+
+priv fn make_room(mut v: Vec<u8>, n: u64) { if v.len() < n { v = Vec.filled(n, 0u8) } }
+
+/// Divides by 255, rounding, for up to 255 × 255.
+@inline
+priv fn div255(x: u32) -> u32 { (x + 128 + ((x + 128) >> 8)) >> 8 }
+
+/// Composites a premultiplied color over the pixel at `i`.
+@inline
+priv fn over(mut d: [u8], i: u64, c: [u32; 4]) {
+    let ia = 255 - c[3]
+    d[i] = (c[0] + div255(d[i].to_u32() * ia)).to_u8()
+    d[i + 1] = (c[1] + div255(d[i + 1].to_u32() * ia)).to_u8()
+    d[i + 2] = (c[2] + div255(d[i + 2].to_u32() * ia)).to_u8()
+    d[i + 3] = (c[3] + div255(d[i + 3].to_u32() * ia)).to_u8()
+}
+
+@inline
+priv fn scaled(c: [u32; 4], k: u32) -> [u32; 4] { [div255(c[0] * k), div255(c[1] * k), div255(c[2] * k), div255(c[3] * k)] }
+
+/// `c` with an opacity, premultiplied, from 0 to 255.
+priv fn premultiplied(c: Rgba, alpha: f64) -> [u32; 4] {
+    let a = unit_clamp(c.a * alpha)
+    [(unit_clamp(c.r) * a * 255.0 + 0.5).to_u32(), (unit_clamp(c.g) * a * 255.0 + 0.5).to_u32(), (unit_clamp(c.b) * a * 255.0 + 0.5).to_u32(), (a * 255.0 + 0.5).to_u32()]
+}
+
+/// Paints the coverage in `r.cov` of `rect`. `m` maps the user space of the shape to pixels.
+priv fn paint_cover(mut r: Renderer, s: Scene, mut dst: Layer, rect: Cells, p: Paint, alpha: f64, m: Matrix, bbox: Option<Area>) fails { Error } {
+    let w = rect.x1 - rect.x0
+    work(mut r, w * (rect.y1 - rect.y0))?
+    match p {
+        .Nothing => return,
+        .Solid(_) | .Current => {
+            let c = premultiplied(if p is .Solid(color) { color } else { r.current }, alpha)
+            if c[3] == 0 { return }
+            for y in rect.y0..rect.y1 {
+                let from = (y - rect.y0) * w
+                let cov: view [u8] = r.cov.view_of()[from..from + w]
+                let at_row = (y * r.w + rect.x0) * 4
+                let row = dst.pix.slice_mut(at_row, at_row + w * 4)
+                for x in 0..w {
+                    let v = cov[x]
+                    if v == 0 { continue }
+                    if v == 255 && c[3] == 255 {
+                        row[x * 4] = c[0].to_u8()
+                        row[x * 4 + 1] = c[1].to_u8()
+                        row[x * 4 + 2] = c[2].to_u8()
+                        row[x * 4 + 3] = 255
+                    } else { over(mut row, x * 4, scaled(c, v.to_u32())) }
+                }
+            }
+        },
+        .Gradient(gi) => {
+            let g: view Gradient = s.gradients[gi.to_u64()]
+            let gm = m
+            if g.boxed {
+                // Without a box there is nothing to span.
+                let b = bbox ?? Area {}
+                if b.w == 0.0 || b.h == 0.0 { return }
+                gm = gm.mul(unit_to(b))
+            }
+            let .Some(inv) = gm.mul(g.m).invert() else { return }
+            let colors = gradient_colors(g, r.current, alpha)
+            for y in rect.y0..rect.y1 {
+                let from = (y - rect.y0) * w
+                let at_row = (y * r.w + rect.x0) * 4
+                let row = dst.pix.slice_mut(at_row, at_row + w * 4)
+                for x in 0..w {
+                    let v = r.cov[from + x]
+                    if v == 0 { continue }
+                    let t = along(g, inv.apply(at((rect.x0 + x).to_f64() + 0.5, y.to_f64() + 0.5)))
+                    if t < 0.0 { continue }
+                    over(mut row, x * 4, scaled(colors[(t * 255.0 + 0.5).to_u64()], v.to_u32()))
+                }
+            }
+        },
+    }
+    dst.dirty = joined_cells(dst.dirty, rect)
+}
+
+/// Where a point in the gradient's space falls along it, in [0, 1], or -1 where a radial one doesn't reach.
+priv fn along(g: Gradient, p: Point) -> f64 {
+    let t: f64 = 0.0
+    if !g.radial {
+        let dx = g.to.x - g.from.x
+        let dy = g.to.y - g.from.y
+        let d = dx * dx + dy * dy
+        // The last stop's color.
+        if d == 0.0 { return 1.0 }
+        t = ((p.x - g.from.x) * dx + (p.y - g.from.y) * dy) / d
+    } else {
+        if g.r <= 0.0 { return 1.0 }
+        // The largest t for which p is on the circle around f + t(c - f) of radius fr + t(r - fr).
+        let cd = minus(g.c, g.f)
+        let pd = minus(p, g.f)
+        let dr = g.r - g.fr
+        let a = cd.x * cd.x + cd.y * cd.y - dr * dr
+        let b = pd.x * cd.x + pd.y * cd.y + g.fr * dr
+        let c = pd.x * pd.x + pd.y * pd.y - g.fr * g.fr
+        if std.f64.abs(a) < 1e-12 {
+            if b == 0.0 { return -1.0 }
+            t = c / (2.0 * b)
+        } else {
+            let disc = b * b - a * c
+            if disc < 0.0 { return -1.0 }
+            let q = std.f64.sqrt(disc)
+            let t0 = (b + q) / a
+            let t1 = (b - q) / a
+            t = std.f64.max(t0, t1)
+            if g.fr + t * dr < 0.0 {
+                t = std.f64.min(t0, t1)
+                if g.fr + t * dr < 0.0 { return -1.0 }
+            }
+        }
+    }
+    match g.spread {
+        .Reflect => { t = std.f64.abs(t) % 2.0; if t > 1.0 { t = 2.0 - t } },
+        .Repeat => t -= std.f64.floor(t),
+        .Pad => t = unit_clamp(t),
+    }
+    if t >= 0.0 && t <= 1.0 { t } else { -1.0 }
+}
+
+/// The gradient's colors at 256 places, premultiplied.
+priv fn gradient_colors(g: Gradient, current: Rgba, alpha: f64) -> Vec<[u32; 4]> {
+    let n = g.stops.len()
+    let color: Vec<Rgba> = []
+    for s in g.stops { let c = s.color ?? current; c.a = c.a * s.opacity; color.push(c) }
+    let out: Vec<[u32; 4]> = []
+    let j: u64 = 0
+    for i in 0..256u64 {
+        let t = i.to_f64() / 255.0
+        while j + 1 < n && g.stops[j + 1].offset <= t { j += 1 }
+        let c = color[j]
+        if t <= g.stops[0].offset { c = color[0] } else if j + 1 < n {
+            let b = color[j + 1]
+            let f = (t - g.stops[j].offset) / (g.stops[j + 1].offset - g.stops[j].offset)
+            c = Rgba { r: c.r + (b.r - c.r) * f, g: c.g + (b.g - c.g) * f, b: c.b + (b.b - c.b) * f, a: c.a + (b.a - c.a) * f }
+        }
+        out.push(premultiplied(c, alpha))
+    }
+    out
+}
+
+/// Draws `src` over `dst` with an opacity.
+priv fn composite(mut r: Renderer, mut dst: Layer, src: Layer, alpha: f64) fails { Error } {
+    let d = src.dirty
+    if is_empty_cells(d) { return }
+    work(mut r, (d.x1 - d.x0) * (d.y1 - d.y0))?
+    let k = (unit_clamp(alpha) * 255.0 + 0.5).to_u32()
+    for y in d.y0..d.y1 {
+        let from = (y * r.w + d.x0) * 4
+        let to = (y * r.w + d.x1) * 4
+        let s: view [u8] = src.pix.view_of()[from..to]
+        let t = dst.pix.slice_mut(from, to)
+        for x in 0..d.x1 - d.x0 {
+            let i = x * 4
+            if s[i + 3] == 0 { continue }
+            let c: [u32; 4] = [s[i].to_u32(), s[i + 1].to_u32(), s[i + 2].to_u32(), s[i + 3].to_u32()]
+            over(mut t, i, if k == 255 { c } else { scaled(c, k) })
+        }
+    }
+    dst.dirty = joined_cells(dst.dirty, d)
+}
+
+/// Multiplies what a layer has by `mask`, one byte per pixel of its dirty part.
+priv fn scale_layer(mut r: Renderer, mut l: Layer, mask: [u8]) fails { Error } {
+    let d = l.dirty
+    let w = d.x1 - d.x0
+    work(mut r, w * (d.y1 - d.y0))?
+    for y in d.y0..d.y1 {
+        for x in 0..w {
+            let v = mask[(y - d.y0) * w + x]
+            if v == 255 { continue }
+            let i = (y * r.w + d.x0 + x) * 4
+            for k in 0..4u64 { l.pix[i + k] = div255(l.pix[i + k].to_u32() * v.to_u32()).to_u8() }
+        }
+    }
+}
+
+/// The coverage of a clip path over `rect`, in the user space `m` of an element with a box.
+priv fn clip_mask(mut r: Renderer, s: Scene, i: u32, m: Matrix, bbox: Option<Area>, rect: Cells) -> Vec<u8> fails { Error } {
+    let cd: view Clip = s.clips[i.to_u64()]
+    let n = (rect.x1 - rect.x0) * (rect.y1 - rect.y0)
+    work(mut r, n)?
+    let mask: Vec<u8> = Vec.filled(n, 0u8)
+    let cm = m.mul(cd.m)
+    if cd.boxed {
+        let b = bbox ?? Area {}
+        if b.w == 0.0 || b.h == 0.0 { return mask }
+        cm = cm.mul(unit_to(b))
+    }
+    for k in cd.kids { add_clip(mut r, s, k, cm, rect, mut mask)? }
+    if cd.clip != NONE {
+        let inner = clip_mask(mut r, s, cd.clip, m, bbox, rect)?
+        for k in 0..n { mask[k] = div255(mask[k].to_u32() * inner[k].to_u32()).to_u8() }
+    }
+    mask
+}
+
+priv fn add_clip(mut r: Renderer, s: Scene, i: u32, ctm: Matrix, rect: Cells, mut mask: Vec<u8>) fails { Error } {
+    let n: view Node = s.nodes[i.to_u64()]
+    let m = ctm.mul(n.m)
+    if n.shape == NONE { for k in n.kids { add_clip(mut r, s, k, m, rect, mut mask)? }; return }
+    let x: view Shape = s.shapes[n.shape.to_u64()]
+    let all = std.mem.replace<Polys>(mut r.flat, Polys {})
+    clear_polys(mut all)
+    flatten(x.path, m, true, mut all)
+    let covered = cover(mut r, all, x.even_odd)?
+    r.flat = all
+    let .Some(c) = covered else { return }
+    let cw = c.x1 - c.x0
+    let w = rect.x1 - rect.x0
+    for y in std.num.max<u64>(c.y0, rect.y0)..std.num.max<u64>(std.num.min<u64>(c.y1, rect.y1), std.num.max<u64>(c.y0, rect.y0)) {
+        let from = std.num.max<u64>(c.x0, rect.x0)
+        for x in from..std.num.max<u64>(std.num.min<u64>(c.x1, rect.x1), from) {
+            let to = (y - rect.y0) * w + x - rect.x0
+            let a = mask[to].to_u32()
+            let b = r.cov[(y - c.y0) * cw + x - c.x0].to_u32()
+            mask[to] = (a + b - div255(a * b)).to_u8()
+        }
+    }
+}
+
+/// Masks what a layer has, in the user space `m` of an element with a box.
+priv fn apply_mask(mut r: Renderer, d: Doc, s: Scene, i: u32, m: Matrix, bbox: Option<Area>, mut l: Layer) needs { Fonts } fails { Error } {
+    let md: view Mask = s.masks[i.to_u64()]
+    let rect = l.dirty
+    let w = rect.x1 - rect.x0
+    let values: Vec<u8> = Vec.filled(w * (rect.y1 - rect.y0), 0u8)
+    let room = md.room
+    let cm = m
+    if md.units || md.content {
+        let b = bbox ?? Area {}
+        if b.w == 0.0 || b.h == 0.0 { scale_layer(mut r, mut l, values)?; return }
+        if md.units { room = Area { x: b.x + room.x * b.w, y: b.y + room.y * b.h, w: room.w * b.w, h: room.h * b.h } }
+        if md.content { cm = m.mul(unit_to(b)) }
+    }
+    let ml = take_layer(mut r)?
+    for k in md.kids { draw_node(mut r, d, s, k, cm, mut ml, 1.0)? }
+    // Its content shows within its region only.
+    let ps = Polys {}
+    flatten(rect_path(room.x, room.y, room.w, room.h), m, true, mut ps)
+    if cover(mut r, ps, false)? is .Some(c) {
+        for y in std.num.max<u64>(c.y0, rect.y0)..std.num.max<u64>(std.num.min<u64>(c.y1, rect.y1), std.num.max<u64>(c.y0, rect.y0)) {
+            let from = std.num.max<u64>(c.x0, rect.x0)
+            for x in from..std.num.max<u64>(std.num.min<u64>(c.x1, rect.x1), from) {
+                let p = (y * r.w + x) * 4
+                let v = ml.pix[p + 3].to_u32()
+                // Luminance, of premultiplied colors.
+                if !md.alpha { v = std.num.min<u32>((54 * ml.pix[p].to_u32() + 183 * ml.pix[p + 1].to_u32() + 19 * ml.pix[p + 2].to_u32() + 128) >> 8, 255) }
+                values[(y - rect.y0) * w + x - rect.x0] = div255(v * r.cov[(y - c.y0) * (c.x1 - c.x0) + x - c.x0].to_u32()).to_u8()
+            }
+        }
+    }
+    give_layer(mut r, move ml)
+    scale_layer(mut r, mut l, values)?
+}
+
+// --- Text ---
+
+/// Larger text is rasterized at this size and scaled.
+priv const MAX_FONT_PIXELS: f64 = 512.0
+
+/// The font in pixels, and how many pixels a user unit has in it.
+priv fn font_at(f: Font, k: f64) -> (Font, f64) {
+    let s = if f.size * k > MAX_FONT_PIXELS { MAX_FONT_PIXELS / f.size } else { k }
+    (Font { size: f.size * s, letter_spacing: f.letter_spacing * s, ..f.clone() }, s)
+}
+
+priv fn draw_text(mut r: Renderer, s: Scene, runs: Vec<TextRun>, m: Matrix, mut dst: Layer, alpha: f64) needs { Fonts } fails { Error } {
+    let k = std.f64.sqrt(std.f64.abs(m.a * m.d - m.b * m.c))
+    if !(k > 0.0) || !std.f64.is_finite(k) { return }
+    let sizes: Vec<Extent> = []
+    for run in runs {
+        let (f, by) = font_at(run.font, k)
+        work(mut r, 2000 + run.s.len() * 20)?
+        if f.size <= 0.0 { sizes.push(Extent {}); continue }
+        let e = Fonts.measure(run.s, f)
+        sizes.push(Extent { advance: e.advance / by, ascent: e.ascent / by, descent: e.descent / by })
+    }
+    let boxes: Vec<Placed> = []
+    let bbox = lay_out(runs, sizes, mut boxes)
+    for i in 0..runs.len() {
+        let run: view TextRun = runs[i]
+        let (f, by) = font_at(run.font, k)
+        if run.hidden || f.size < 0.5 { continue }
+        let b = boxes[i]
+        let x: view Shape = run.shape
+        // Runs off the canvas, with room for glyphs that reach past their box, are left out, and so are
+        // those too large to rasterize.
+        let pad = run.font.size + x.width
+        let on = moved(Area { x: b.pen.x - pad, y: b.pen.y - b.size.ascent - pad, w: b.size.advance + 2.0 * pad, h: b.size.ascent + b.size.descent + 2.0 * pad }, m)
+        if on.x > r.w.to_f64() || on.y > r.h.to_f64() || on.x + on.w < 0.0 || on.y + on.h < 0.0 || on.w * on.h * by * by / (k * k) > 16_777_216.0 { continue }
+        let stroke = if x.width > 0.0 { x.stroke } else { Paint.Nothing }
+        if x.stroke_first { draw_run(mut r, s, run.s, f, by, by == k, b.pen, m, mut dst, stroke, alpha * x.stroke_opacity, x.width, bbox)? }
+        draw_run(mut r, s, run.s, f, by, by == k, b.pen, m, mut dst, x.fill, alpha * x.fill_opacity, 0.0, bbox)?
+        if !x.stroke_first { draw_run(mut r, s, run.s, f, by, by == k, b.pen, m, mut dst, stroke, alpha * x.stroke_opacity, x.width, bbox)? }
+    }
+}
+
+/// Draws a line of text with one paint: its glyphs, or a stroke of a width in user units.
+priv fn draw_run(
+    mut r: Renderer, s: Scene, text: str, f: Font, by: f64, whole: bool, pen: Point, m: Matrix, mut dst: Layer, p: Paint, alpha: f64, stroke: f64, bbox: Area,
+) needs { Fonts } fails { Error } {
+    if p is .Nothing { return }
+    // The transform from the pixels of the bitmap, at the left edge of the one the pen starts in, to
+    // those of the canvas. Upright text only moves by whole pixels.
+    let start = m.apply(pen)
+    let upright = m.b == 0.0 && m.c == 0.0 && m.a > 0.0 && std.f64.abs(m.a - m.d) < 1e-9 && whole
+    let bm = if upright { translation(std.f64.floor(start.x), std.f64.round(start.y)) } else { m.mul(translation(pen.x, pen.y)).mul(scaling(1.0 / by, 1.0 / by)) }
+    let b = Fonts.rasterize(text, f, if upright { start.x - std.f64.floor(start.x) } else { 0.0 }, stroke * by)
+    if b.w == 0 || b.h == 0 || b.pixels.len() < b.w * b.h { return }
+    work(mut r, b.w * b.h * 4)?
+    if cover_bitmap(mut r, b, bm, upright)? is .Some(rect) { paint_cover(mut r, s, mut dst, rect, p, alpha, m, .Some(bbox))? }
+}
+
+/// Puts the coverage of a bitmap into `r.cov`, mapped to the canvas by `m`.
+priv fn cover_bitmap(mut r: Renderer, b: Coverage, m: Matrix, upright: bool) -> Option<Cells> fails { Error } {
+    let own = Area { x: b.left.to_f64(), y: b.top.to_f64(), w: b.w.to_f64(), h: b.h.to_f64() }
+    let on = if upright { Area { x: own.x + m.e, y: own.y + m.f, w: own.w, h: own.h } } else { moved(own, m) }
+    let (cw, ch) = (r.w.to_f64(), r.h.to_f64())
+    let rect = Cells {
+        x0: unit_to_cells(std.f64.floor(on.x), cw), y0: unit_to_cells(std.f64.floor(on.y), ch),
+        x1: unit_to_cells(std.f64.ceil(on.x + on.w), cw), y1: unit_to_cells(std.f64.ceil(on.y + on.h), ch),
+    }
+    if is_empty_cells(rect) { return .None }
+    let w = rect.x1 - rect.x0
+    let h = rect.y1 - rect.y0
+    work(mut r, w * h)?
+    make_room(mut r.cov, w * h)
+    if upright {
+        let dx = (rect.x0.to_f64() - on.x).to_u64()
+        let dy = (rect.y0.to_f64() - on.y).to_u64()
+        for y in 0..h { for x in 0..w { r.cov[y * w + x] = b.pixels[(dy + y) * b.w + dx + x] } }
+        return .Some(rect)
+    }
+    let .Some(inv) = m.invert() else { return .None }
+    for y in 0..h {
+        for x in 0..w {
+            // Between the centers of the bitmap's pixels.
+            let q = inv.apply(at((rect.x0 + x).to_f64() + 0.5, (rect.y0 + y).to_f64() + 0.5))
+            let u = q.x - own.x - 0.5
+            let v = q.y - own.y - 0.5
+            let fx = u - std.f64.floor(u)
+            let fy = v - std.f64.floor(v)
+            let i = std.f64.floor(u).to_i64()
+            let j = std.f64.floor(v).to_i64()
+            let top = value_at(b, i, j) * (1.0 - fx) + value_at(b, i + 1, j) * fx
+            let low = value_at(b, i, j + 1) * (1.0 - fx) + value_at(b, i + 1, j + 1) * fx
+            r.cov[y * w + x] = (top * (1.0 - fy) + low * fy + 0.5).to_u8()
+        }
+    }
+    .Some(rect)
+}
+
+priv fn unit_to_cells(x: f64, max: f64) -> u64 { std.f64.max(0.0, std.f64.min(x, max)).to_u64() }
+
+priv fn value_at(b: Coverage, x: i64, y: i64) -> f64 {
+    if x < 0 || y < 0 || x >= b.w.to_i64() || y >= b.h.to_i64() { return 0.0 }
+    b.pixels[y.to_u64() * b.w + x.to_u64()].to_f64()
+}
