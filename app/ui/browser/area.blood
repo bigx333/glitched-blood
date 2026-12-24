@@ -1,0 +1,278 @@
+/// The browser's messages and state. Pages belong to the UI thread but need services, which `on` has
+/// none of: it notes what is wanted, and `step`, which the window's loop runs after the messages of a
+/// round, does it.
+namespace nova.ui.browser
+
+/// What this area's controls send.
+@derive(Eq)
+pub enum Msg {
+    Nothing,
+    Page { tab: i64, does: Act },
+    /// The address field of a tab changed.
+    Edit { tab: i64, edit: nova.theme.FieldEdit },
+    /// Goes to what is in the address field.
+    Go(i64),
+    External(str),
+    CloseFloat(i64),
+    /// The size of a tab's page in its pane
+    PageSized { tab: i64, size: ui.Size },
+    Comment { tab: i64, text: str },
+    /// Escape in the comment: its marks stay, and the next one opens it again.
+    HideComment(i64),
+    CommentSized(ui.Size),
+    SendMarks(i64),
+    /// The pointer took the float's bar, or some of its edges, at a point of the window.
+    Hold { thread_id: str, edges: Edges, x: f32, y: f32 },
+    Drag { x: f32, y: f32 },
+    Release,
+    /// The size of a thread's timeline, which the composer is below. The window sends it.
+    TimelineSized { thread_id: str, size: ui.Size },
+}
+
+/// What `step` does to a tab.
+@derive(Copy, Eq, Show)
+pub enum Act { Back, Forward, Reload, Stop, Go, PopOut, Dock, Annotate, StopAnnotating }
+
+@derive(Eq)
+priv enum Want { Do { tab: i64, does: Act }, Toggle(str), Gone(str), Archived(str) }
+
+/// Work off the UI thread. `run` turns each into a message.
+@derive(Eq)
+pub enum Job { OpenLink(str) }
+
+/// An address field, and the address it last showed by itself.
+priv struct Bar { tab: i64, text: ui.TextField, rev: u64 }
+
+/// Where the user left a thread's float.
+@derive(Copy)
+priv struct Spot { at: ui.Rect, is_dragged: bool = false }
+
+/// The pointer holds the float.
+priv struct Hold { thread_id: str, edges: Edges, x: f32, y: f32, from: Option<ui.Rect> = .None }
+
+pub struct State {
+    pub tabs: nova.browse.Tabs
+    /// Pages rendered off screen for agents
+    pub previews: nova.webvisual.Previews
+    priv wants: Vec<Want> = []
+    priv bars: Vec<Bar> = []
+    /// Pages' sizes in their panes, by tab
+    priv sizes: Vec<(i64, ui.Size)> = []
+    priv comment_h: f32 = 0.0
+    /// By thread
+    priv spots: Map<str, Spot> = Map.new()
+    priv timelines: Map<str, ui.Size> = Map.new()
+    priv hold: Option<Hold> = .None
+    /// The window, and the composer in it that a float keeps clear of
+    priv window: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    priv composer: ui.Rect = ui.Rect.zero()
+    /// The pane that last made its tab the active one
+    priv active_pane: str = ""
+    priv active_tab: i64 = 0
+    /// The threads with tabs that were archived when last seen
+    priv archived: Map<str, bool> = Map.new()
+    priv seen: u64 = 0
+    priv seen_tabs: u64 = 0
+    priv palette_rev: u64 = 0
+}
+
+pub fn State.new() -> State { State { tabs: nova.browse.Tabs.new(), previews: nova.webvisual.Previews.new(nova.theme.dark_palette()) } }
+
+/// The setting that lets pages float by themselves.
+fn floats(app: nova.ui.state.AppState) -> bool { app.preferences.auto_show_floating_browser_enabled() }
+
+// ---- Messages -------------------------------------------------------------------------------
+
+/// Handles one message.
+pub fn on(mut _app: nova.ui.state.AppState, mut s: State, move msg: Msg, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    match move msg {
+        .Nothing => {},
+        .Page { tab, does } => s.wants.push(.Do { tab, does }),
+        .Edit { tab, edit } => if bar_of(s, tab) is .Some(i) { let _ = s.bars[i].text.apply_change(edit.change) },
+        .Go(tab) => s.wants.push(.Do { tab, does: .Go }),
+        .External(url) => if url != "" { cx.run(.OpenLink(url)) },
+        .CloseFloat(tab) => s.tabs.close_float(tab),
+        .PageSized { tab, size } => {
+            s.sizes.retain({ x => x.0 != tab })
+            s.sizes.push((tab, size))
+        },
+        .Comment { tab, text } => if s.tabs.index(tab) is .Some(i) { s.tabs.all[i].annotation.comment = text },
+        .HideComment(tab) => if s.tabs.index(tab) is .Some(i) { s.tabs.all[i].annotation.popover = .None },
+        .CommentSized(size) => s.comment_h = size.h,
+        .SendMarks(tab) => s.tabs.send_annotation(tab, size_of(s, tab).w.to_f64()),
+        .Hold { thread_id, edges, x, y } => s.hold = .Some(Hold { thread_id, edges, x, y }),
+        .Drag { x, y } => s.drag(x, y),
+        .Release => s.release(),
+        .TimelineSized { thread_id, size } => s.timelines.insert(thread_id, size),
+    }
+}
+
+/// The size `TimelineSized` last told, for the window to compare with.
+pub fn State.timeline(s: State, thread_id: str) -> ui.Size { s.timelines.get_cloned_str(thread_id) ?? ui.Size { w: 0.0, h: 0.0 } }
+
+fn bar_of(s: State, tab: i64) -> Option<u64> { s.bars.find_index({ b => b.tab == tab }) }
+
+fn size_of(s: State, tab: i64) -> ui.Size {
+    let i = s.sizes.find_index({ x => x.0 == tab }) ?? return ui.Size { w: 0.0, h: 0.0 }
+    s.sizes[i].1
+}
+
+/// Moves what the pointer holds by all it moved since it took it, so that it stays under the pointer. The
+/// first move places a float the user hadn't moved.
+priv fn State.drag(mut s: State, x: f32, y: f32) {
+    let h = match s.hold { .Some(h) => h.clone(), .None => return }
+    let (dx, dy) = (x - h.x, y - h.y)
+    let from = match h.from {
+        .Some(r) => r,
+        .None => {
+            if dx == 0.0 && dy == 0.0 { return }
+            s.shown_at(h.thread_id)
+        },
+    }
+    s.hold = .Some(Hold { from: .Some(from), ..h.clone() })
+    let to = if h.edges == (Edges {}) { clamp_float(ui.Rect.new(from.x + dx, from.y + dy, from.w, from.h), s.window) } else { resize_float(from, h.edges, dx, dy, s.window) }
+    s.spots.insert(h.thread_id, Spot { at: to, is_dragged: true })
+}
+
+priv fn State.release(mut s: State) {
+    let h = match s.hold { .Some(h) => h.clone(), .None => return }
+    s.hold = .None
+    if s.spots.get_cloned_str(h.thread_id) is .Some(p) { s.spots.insert(h.thread_id, Spot { is_dragged: false, ..p }) }
+}
+
+/// Where a thread's float shows. While it is dragged it may cover the composer.
+fn State.shown_at(s: State, thread_id: str) -> ui.Rect {
+    match s.spots.get_cloned_str(thread_id) {
+        .None => default_float(s.window, s.composer),
+        .Some(p) => if p.is_dragged { clamp_float(p.at, s.window) } else { clear_of_composer(clamp_float(p.at, s.window), s.composer, s.window) },
+    }
+}
+
+/// Hears what another area or the hub tells everyone.
+pub fn hear(mut _app: nova.ui.state.AppState, mut s: State, ev: nova.ui.state.Event, mut _cx: nova.ui.state.Cx<Msg, Job>) {
+    match ev {
+        .ToggleBrowser(id) => s.wants.push(.Toggle(id.clone())),
+        .ThreadGone(id) => {
+            s.wants.push(.Gone(id.clone()))
+            if id == "" { s.spots = Map.new() } else { let _ = s.spots.remove(id) }
+        },
+        _ => {},
+    }
+}
+
+/// Runs after every message: gives new Browser panes a tab, tells the tabs where they stand, and the
+/// headers what their button does.
+pub fn sync(mut app: nova.ui.state.AppState, mut s: State, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let now = app.rev([.Nav, .Tiles, .Threads, .Data, .Theme])
+    if s.seen == now && s.seen_tabs == s.tabs.rev { return }
+    s.seen = now
+    note_archived(app, mut s)
+    let thread_id = app.active_thread_id()
+    s.tabs.home_thread = thread_id.clone()
+    if app.can_browse && thread_id != "" { adopt_panes(app, mut s, thread_id) }
+    place_tabs(app, mut s)
+    if s.hold is .Some(h) && (h.thread_id != thread_id || s.tabs.floating(thread_id, floats(app)) is .None) { s.release() }
+    follow_addresses(mut s)
+    for k in 0..s.tabs.all.len() {
+        if !s.tabs.all[k].focus_address { continue }
+        s.tabs.all[k].focus_address = false
+        let id = s.tabs.all[k].id
+        if bar_of(s, id) is .Some(i) { s.bars[i].text.select_all() }
+        cx.cmds.focus(float_address(id))
+    }
+    tell_headers(mut app, mut s)
+    s.seen_tabs = s.tabs.rev
+}
+
+/// A Browser pane that came into view gets its tab, or the page of its thread that no pane shows. The
+/// one in the pane the user works in is the shown tab.
+priv fn adopt_panes(app: nova.ui.state.AppState, mut s: State, thread_id: str) {
+    let l = app.layout(thread_id)
+    for id in l.root.leaves() {
+        if l.expanded_pane != "" && l.expanded_pane != id { continue }
+        if l.pane(id) is .Some(p) && p.shown() is .Some(t) && t.kind == .Browser {
+            let tab = s.tabs.for_pane(thread_id, t.id, t.path)
+            if l.active_pane == id && (s.active_pane != id || s.active_tab != tab) {
+                s.active_pane = id.clone()
+                s.active_tab = tab
+                s.tabs.active = tab
+            }
+        }
+    }
+    if s.active_pane != l.active_pane {
+        s.active_pane = l.active_pane.clone()
+        s.active_tab = 0
+    }
+}
+
+/// The pane that holds a tab's pane tab, and where that is.
+priv fn stands(app: nova.ui.state.AppState, thread_id: str, pane: str) -> (str, nova.browse.Placed) {
+    let l = app.layout(thread_id)
+    for p in l.panes {
+        if p.tabs.find_index({ t => t.id == pane }) is .None { continue }
+        if !l.root.has(p.id) { return (p.id.clone(), .HiddenPanel) }
+        let shows = p.shown() is .Some(t) && t.id == pane && (l.expanded_pane == "" || l.expanded_pane == p.id)
+        return (p.id.clone(), if shows { .Shown } else { .Behind })
+    }
+    ("", .Nowhere)
+}
+
+priv fn place_tabs(app: nova.ui.state.AppState, mut s: State) {
+    let at: Vec<(i64, nova.browse.Placed)> = []
+    for x in s.tabs.all { if !x.is_detached && x.pane != "" { at.push((x.id, stands(app, x.thread, x.pane).1)) } }
+    // One that stands nowhere has closed, which `step` tells the tabs.
+    for (id, placed) in at { if placed != .Nowhere { s.tabs.place(id, placed) } }
+}
+
+/// As a thread with tabs turns archived, once.
+priv fn note_archived(app: nova.ui.state.AppState, mut s: State) {
+    let now: Map<str, bool> = Map.new()
+    for x in s.tabs.all {
+        if now.contains_str(x.thread) { continue }
+        let is_archived = app.find_thread(x.thread) is .Some(t) && t.archived
+        now.insert(x.thread.clone(), is_archived)
+        if is_archived && s.archived.get_cloned_str(x.thread) == .Some(false) { s.wants.push(.Archived(x.thread.clone())) }
+    }
+    s.archived = now
+}
+
+/// The address fields show where their tabs went.
+priv fn follow_addresses(mut s: State) {
+    s.bars.retain({ b => s.tabs.index(b.tab) is .Some(_) })
+    for x in s.tabs.all {
+        match bar_of(s, x.id) {
+            .Some(i) => if s.bars[i].rev != x.address_rev {
+                s.bars[i].text.set(x.url)
+                s.bars[i].rev = x.address_rev
+            },
+            .None => {
+                let text = ui.TextField {}
+                text.set(x.url)
+                s.bars.push(Bar { tab: x.id, text: move text, rev: x.address_rev })
+            },
+        }
+    }
+}
+
+priv fn tell_headers(mut app: nova.ui.state.AppState, mut s: State) {
+    let now: Map<str, nova.ui.state.BrowserToggle> = Map.new()
+    for x in s.tabs.all {
+        if now.contains_str(x.thread) { continue }
+        now.insert(x.thread.clone(), match s.tabs.toggle(x.thread, floats(app)) { .Open => .Open, .Show => .Show, .Hide => .Hide, .InPane => .InPane })
+    }
+    if now != app.browser_toggles { app.browser_toggles = now }
+}
+
+/// When something drawn here next moves, on the clock of `now_ns`. `.None` while all is still.
+pub fn next_frame(_app: nova.ui.state.AppState, s: State, _now_ns: u64) -> Option<u64> {
+    // Leases end and previews go on at a time of their own, on the same steady clock.
+    let next = s.tabs.next_due()
+    if s.previews.next_due() is .Some(at) { next = .Some(match next { .Some(n) => std.num.min(n, at), .None => at }) }
+    next
+}
+
+/// Does the job, off the UI thread.
+pub fn run(move job: Job) -> Msg needs { nova.ui.backend.Backend, nova.ui.backend.Desk, nova.ui.backend.Hubs } {
+    match move job { .OpenLink(url) => nova.ui.backend.Desk.open_url(url) }
+    .Nothing
+}
