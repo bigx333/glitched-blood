@@ -1,0 +1,53 @@
+# Porting Glitched Nova from Go/MyGo to Blood
+
+Goal: the same product. Same UI, same wire protocol, same database, same CLI and MCP tools.
+
+- **Original (READ ONLY, never edit, build or commit in it):** `/Users/ncamargo/.t3/worktrees/glitched-nova/t3-9ccbc220-00347a785ad440c6` at `3615bcc`. MyGo: `/Users/ncamargo/go/pkg/mod/github.com/egoist/mygo@v1.0.0-beta.15`.
+- **References (gitignored, main checkout only):** `/Users/ncamargo/Projects/glitched-nova-blood/reference/` holds `desktop/*.png` (42 scenes, dark and light, 1440x900 @2x), `mobile/*.png`, and `nova-go`, the original binary.
+- **Compiler:** Blood 0.0.22, `$HOME/.blood/toolchains/v0.0.22/blood`. Language guide: `/tmp/blood-src.xEF1/blood/skills/blood/SKILL.md` and its `references/`, else `blood guide list`. Read SKILL.md before writing code.
+
+## Rules
+
+1. **Compatibility is the spec.** JSON keys, omitted-when-empty behaviour, null vs [], error codes, SQL schema, file names, file modes, env vars, CLI flags and output match the Go code. A Go `nova` client must work against the Blood daemon and the reverse, on the same data directory.
+2. **Port behaviour, not Go syntax.** Write idiomatic Blood: services and layers for effects, `match`, structured tasks. Port the Go tests that pin behaviour next to the code (`*_tests.blood`); drop those that only test Go or MyGo mechanics, and say which.
+3. **No silent gaps.** Never stub, fake or hardcode a result to look finished. If something can't be done, fail with a clear error, add a row to `GAPS.md` (what, why, original file) and report it.
+4. **Stay in your directories.** Each package has one owner at a time. Need a change elsewhere? Report it. Changes under `pkg/` go in `pkg/UPSTREAM.md`.
+5. **Colors, type, spacing and radii come from `app/theme`**, never literals in views.
+6. **Never touch real user state:** no `~/.glitched-nova*`, no ports 28480/28481/27480/27481, no Keychain (`NOVA_DISABLE_KEYCHAIN=1`), no real provider logins or paid API calls. Use temp dirs and port 0. Stop only processes you started, by PID.
+7. **Be light on the machine:** about ten agents share 18 cores and 48 GB. Test the files you touch while iterating; run `blood check app/<pkg>`, `blood lint` and the package's tests once at the end. Split independent slow checks and run them in parallel, but at most two builds at once.
+8. **Commit on your branch in small commits.** Don't push, don't merge, don't open PRs.
+
+## Layout
+
+One package per directory, `Package { name: "nova.<name>" }`, namespace `nova.<name>`, dependencies as plain workspace `Dep`s.
+
+| Directory | Ports |
+|---|---|
+| `app/protocol` | `internal/protocol` except `rpc.go` |
+| `app/visual` | `internal/visual` |
+| `app/rpc` | `protocol/rpc.go`, HTTP + WebSocket transport, auth, streaming and credits, for server and client |
+| `app/store` | `internal/daemon/store` |
+| `app/secrets`, `app/lifecycle`, `app/cliupdate`, `app/browsermcp`, `app/exteditor`, `app/webtarget`, `app/annotate` | same-named Go packages |
+| `app/git`, `app/ptyhost`, `app/workspace` | `internal/daemon/runtime/{git,pty,workspace}` |
+| `app/skills`, `app/hosts`, `app/sandbox`, `app/accountpool`, `app/provider`, `app/orchestrator`, `app/mcp`, `app/server`, `app/client`, `app/poolcli` | same-named Go packages |
+| `app/theme` | `internal/ui/theme` |
+| `app/richtext` | `internal/ui/{blockedit,markdown,mermaid}` |
+| `app/ui` | the remaining `internal/ui/*`, one subdirectory each |
+| `app/nova`, `app/novad` | `cmd/nova`, `cmd/novad` |
+| `app/gallery` | the scenes of `cmd/nova/ui_gallery_test.go`, rendered headless to PNG |
+| `app/parity` | tools that compare the port with the original |
+
+## UI architecture
+
+Blood's `ui` is `draw(state, mut view)` plus `on(mut state, msg)`; MyGo is retained signals. So:
+
+- One `AppState` value holds everything the Go `AppState` and the view-local signals held. View-local state gets a struct in the state, keyed by thread, tab or pane id. `draw` never does I/O and never mutates.
+- One root `Msg` with one variant per area, each wrapping that area's own enum: `Msg.Shell(ShellMsg)`, `Msg.Thread(ThreadMsg)`, and so on. Areas define their enum and their `on_*` in their own directory.
+- Background work posts results to the UI thread as messages.
+- MyGo's flex layout differs from `ui.Box`. Match the reference picture, not the call structure.
+- Sizes are DIPs in the original and points here: 1:1.
+
+## Done means
+
+UI: the scene rendered by `app/gallery` matches `reference/desktop/<scene>.png` in dark and light: same text, icons, colors, and positions within 1 pt. Look at both images yourself; a diff score alone doesn't count. The references come from a software rasterizer without glass, blur or shaders: for those, port the Go code and `.kage` sources.
+Backend: ported tests pass, and the area's calls behave the same against `reference/nova-go`.
