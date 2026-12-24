@@ -3,7 +3,7 @@
 Goal: the same product. Same UI, same wire protocol, same database, same CLI and MCP tools.
 
 - **Original (READ ONLY, never edit, build or commit in it):** `/Users/ncamargo/.t3/worktrees/glitched-nova/t3-9ccbc220-00347a785ad440c6` at `3615bcc`. MyGo: `/Users/ncamargo/go/pkg/mod/github.com/egoist/mygo@v1.0.0-beta.15`.
-- **References (gitignored, main checkout only):** `/Users/ncamargo/Projects/glitched-nova-blood/reference/` holds `desktop/*.png` (42 scenes, dark and light, 1440x900 @2x), `mobile/*.png`, and `nova-go`, the original binary.
+- **References (gitignored):** `/Users/ncamargo/Projects/glitched-nova-blood/reference/` holds `desktop/*.png` (42 scenes, dark and light, 1440x900 @2x), `mobile/*.png`, and `nova-go`, the original binary.
 - **Compiler:** Blood 0.0.22, `$HOME/.blood/toolchains/v0.0.22/blood`. Language guide: `/tmp/blood-src.xEF1/blood/skills/blood/SKILL.md` and its `references/`, else `blood guide list`. Read SKILL.md before writing code.
 
 ## Rules
@@ -15,7 +15,13 @@ Goal: the same product. Same UI, same wire protocol, same database, same CLI and
 5. **Colors, type, spacing and radii come from `app/theme`**, never literals in views.
 6. **Never touch real user state:** no `~/.glitched-nova*`, no ports 28480/28481/27480/27481, no Keychain (`NOVA_DISABLE_KEYCHAIN=1`), no real provider logins or paid API calls. Use temp dirs and port 0. Stop only processes you started, by PID.
 7. **Be light on the machine:** about ten agents share 18 cores and 48 GB. Test the files you touch while iterating; run `blood check app/<pkg>`, `blood lint` and the package's tests once at the end. Split independent slow checks and run them in parallel, but at most two builds at once.
-8. **Commit on your branch in small commits.** Don't push, don't merge, don't open PRs.
+8. **One shared checkout.** Everyone works in `/Users/ncamargo/Projects/glitched-nova-blood` at the same time, on `main`. So:
+   - `cd` there in every command, or use absolute paths. Your session starts in the original's directory, which is read-only for you.
+   - Edit only files in directories you own. Never run `git stash`, `reset`, `checkout`, `restore`, `clean`, `rebase`, `commit -a` or `add -A`, and don't switch branches.
+   - Commit only your paths, often, and only when they compile: `git add <your paths> && git commit -m "..." -- <your paths>`. If `index.lock` exists, wait and retry; never delete it. Don't push.
+   - Use your own compiler store: `export BLOOD_DB=/tmp/nova-port/<area>/store`. Put build output and scratch files in `/tmp/nova-port/<area>/`.
+   - Someone else's package may be broken for a moment. Name your package in `check`, `test`, `lint` and `build`. If a dependency fails to compile, wait a minute and retry before reporting it; never fix it yourself.
+   - `workspace.blood` finds new packages by itself. `package.lock` should not need changes.
 
 ## Layout
 
