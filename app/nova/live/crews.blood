@@ -1,0 +1,127 @@
+/// Each Captain's crew, which the hub lists Captain by Captain, on hosts that may be slow, away or old.
+namespace nova.ui.live
+
+/// How many Captains are asked for at once, not counting those that take long.
+priv const PARALLEL: u64 = 4
+/// How many calls may be open in all; the rest wait, so that a dead host leaves workers for others.
+priv const MOST_OPEN: u64 = 12
+/// After this long a call no longer counts among the parallel ones.
+priv const SLOW_MS: i64 = 750
+/// How long a host that doesn't know the method is left alone.
+priv const OLD_HOST_NS: i64 = 600_000_000_000
+
+/// A Captain as far as its crew is concerned.
+@derive(Eq)
+priv struct CrewTarget { priv id: str, priv host_id: str, priv has_crew: bool }
+
+@derive(Eq)
+pub struct CrewCall {
+    priv id: u64
+    priv captain: str
+    priv host_id: str
+    priv ticket: nova.ui.state.RosterTicket
+    /// `Rosters.forgiven` when it was made
+    priv forgiven: u64
+}
+
+priv struct Rosters {
+    /// The Captains of the last list
+    priv targets: Vec<CrewTarget> = []
+    /// Those to ask for, in order
+    priv queue: Vec<CrewTarget> = []
+    priv ticket: Option<nova.ui.state.RosterTicket> = .None
+    /// Counts the calls
+    priv calls: u64 = 0
+    /// The Captains asked for
+    priv open: Set<str> = Set.new()
+    /// The calls that hold one of the parallel places
+    priv slots: Set<u64> = Set.new()
+    /// Captains asked for again while a call was open: its answer may be older than the change.
+    priv stale: Set<str> = Set.new()
+    /// Those whose last call failed go last.
+    priv failed: Set<str> = Set.new()
+    /// Hosts without the method, and until when they are left alone
+    priv muted: Map<str, nova.protocol.Time> = Map.new()
+    /// Counts the times everything was forgiven
+    priv forgiven: u64 = 0
+}
+
+/// Forgets which hosts and Captains failed.
+priv fn forgive(mut r: Rosters) {
+    r.forgiven += 1
+    r.failed = Set.new()
+    r.muted = Map.new()
+}
+
+priv fn free_slot(mut r: Rosters, call: u64) { let _ = r.slots.remove(call) }
+
+priv fn crew_targets(captains: [nova.protocol.Thread]) -> Vec<CrewTarget> {
+    [CrewTarget { id: c.id.clone(), host_id: c.host_id.clone(), has_crew: !c.archived && c.captain_meta is .Some(m) && m.crew_ids.len() > 0 } for c in captains]
+}
+
+/// Reads the crews of the Captains just listed.
+priv fn read_crews(mut app: nova.ui.state.AppState, mut s: State, move targets: Vec<CrewTarget>, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let ticket = app.begin_rosters()
+    s.rosters.ticket = .Some(ticket)
+    let empty: Map<str, Vec<nova.protocol.Thread>> = Map.new()
+    let first: Vec<CrewTarget> = []
+    let last: Vec<CrewTarget> = []
+    for t in targets {
+        if !t.has_crew { empty.insert(t.id.clone(), []); continue }
+        if is_muted(app, s, t.host_id) { continue }
+        if s.rosters.open.contains(t.id) { let _ = s.rosters.stale.insert(t.id.clone()); continue }
+        if s.rosters.failed.contains(t.id) { last.push(t.clone()) } else { first.push(t.clone()) }
+    }
+    for t in last { first.push(t.clone()) }
+    s.rosters.queue = move first
+    s.rosters.targets = move targets
+    // Those without crew are known at once. This also drops Captains that are gone.
+    app.apply_rosters(listed(s), move empty, ticket)
+    ask_crews(mut app, mut s, mut cx)
+}
+
+priv fn listed(s: State) -> Vec<nova.protocol.Thread> { [nova.protocol.Thread { id: t.id.clone() } for t in s.rosters.targets] }
+
+priv fn is_muted(app: nova.ui.state.AppState, s: State, host_id: str) -> bool { s.rosters.muted.get_cloned_str(host_id) is .Some(until) && app.now < until }
+
+priv fn ask_crews(mut _app: nova.ui.state.AppState, mut s: State, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    while s.rosters.slots.len() < PARALLEL && s.rosters.open.len() < MOST_OPEN && s.rosters.queue.len() > 0 {
+        let next: Option<CrewTarget> = s.rosters.queue.try_remove(0)
+        if next is .Some(t) && s.rosters.ticket is .Some(ticket) { ask_crew(mut s, t, ticket, mut cx) }
+    }
+}
+
+priv fn ask_crew(mut s: State, t: CrewTarget, ticket: nova.ui.state.RosterTicket, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    s.rosters.calls += 1
+    let id = s.rosters.calls
+    let _ = s.rosters.open.insert(t.id.clone())
+    let _ = s.rosters.slots.insert(id)
+    cx.run(.Crew(CrewCall { id, captain: t.id.clone(), host_id: t.host_id.clone(), ticket, forgiven: s.rosters.forgiven }))
+    wait_for(s, mut cx, SLOW_MS, .SlowCrew(id))
+}
+
+/// Whether the hub, or the host it asked, doesn't know the method.
+priv fn is_unknown_method(e: nova.ui.backend.CallError) -> bool { e is .Rpc { code, message, .. } && code == "not_found" && message.contains("unknown RPC method") }
+
+priv fn crew_answered(mut app: nova.ui.state.AppState, mut s: State, move call: CrewCall, move reply: Result<Vec<nova.protocol.Thread>, nova.ui.backend.CallError>, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    free_slot(mut s.rosters, call.id)
+    let _ = s.rosters.open.remove(call.captain)
+    match move reply {
+        .Ok(members) => {
+            let _ = s.rosters.failed.remove(call.captain)
+            let fetched: Map<str, Vec<nova.protocol.Thread>> = Map.new()
+            fetched.insert(call.captain.clone(), move members)
+            app.apply_rosters(listed(s), move fetched, call.ticket)
+        },
+        .Err(e) => {
+            if !is_unknown_method(e) { let _ = s.rosters.failed.insert(call.captain.clone()) }
+            // Not if everything was forgiven meanwhile: the answer is from before that.
+            else if call.forgiven == s.rosters.forgiven { s.rosters.muted.insert(call.host_id.clone(), app.now.add_nanos(OLD_HOST_NS)) }
+        },
+    }
+    if s.rosters.stale.remove(call.captain) {
+        let again = s.rosters.targets.filter({ t => t.id == call.captain && t.has_crew })
+        if again.len() > 0 && !is_muted(app, s, again[0].host_id) { ask_crew(mut s, again[0], app.begin_rosters(), mut cx) }
+    }
+    ask_crews(mut app, mut s, mut cx)
+}

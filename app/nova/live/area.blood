@@ -1,0 +1,182 @@
+/// The area's messages, state and jobs.
+namespace nova.ui.live
+
+@derive(Eq)
+pub enum Msg {
+    Nothing,
+    /// From the connection's side
+    Hub(News),
+    /// A read came back, with nothing when it failed
+    Read { read: Read, asked: Asked, items: Vec<Loaded> },
+    Crew { call: CrewCall, reply: Result<Vec<nova.protocol.Thread>, nova.ui.backend.CallError> },
+    CliUpdates(Vec<nova.protocol.CLIUpdateStatus>),
+    /// A wait is over. It says nothing once the hub has changed.
+    Due { session: u64, wait: Wait },
+}
+
+/// What happens to the connection. Whoever keeps it sends these, in order.
+@derive(Eq)
+pub enum News {
+    /// The list of hubs changed.
+    Hubs { list: Vec<nova.ui.backend.HubProfile>, active_id: str },
+    /// Another hub is being connected.
+    Switching,
+    /// The hub to show from now on. With `reset`, everything of the one before goes. `providers` are
+    /// those it had last time, so that models show at once.
+    Target { list: Vec<nova.ui.backend.HubProfile>, active_id: str, reset: bool, providers: Vec<nova.protocol.ProviderInfo> },
+    /// The hub answers.
+    Attached { list: Vec<nova.ui.backend.HubProfile>, active_id: str },
+    /// It couldn't be reached.
+    Failed { list: Vec<nova.ui.backend.HubProfile>, active_id: str, error: str },
+    /// Connecting was given up.
+    GaveUp,
+    /// The link went up or down.
+    Link(nova.ui.state.Connection),
+    /// Events flow. After a `gap` some may have been missed.
+    StreamStarted { gap: bool },
+    Event(nova.protocol.RealtimeEvent),
+    /// A machine was added to the active hub.
+    HostAdded(nova.protocol.Host),
+    Warn { title: str, body: str },
+}
+
+/// What a timer is for.
+@derive(Eq)
+pub enum Wait {
+    /// More changes to read together
+    Changes,
+    /// A crew call that takes long; it no longer keeps others waiting
+    SlowCrew(u64),
+    /// Another try at the preferences, the first being 0
+    Preferences(u64),
+    CliUpdates,
+}
+
+@derive(Eq)
+pub enum Job {
+    Read { read: Read, asked: Asked },
+    Crew(CrewCall),
+    CliUpdates,
+    Notify(Notice),
+}
+
+pub struct State {
+    /// Counts the connections, so that timers of an earlier one say nothing
+    priv session: u64 = 0
+    priv reads: Reads = Reads {}
+    priv hydration: Option<Hydration> = .None
+    /// Another full read is due once this one is done.
+    priv hydrate_again: bool = false
+    priv rosters: Rosters = Rosters {}
+    priv checked_cli: bool = false
+}
+
+pub fn State.new() -> State { State {} }
+
+/// Handles one message.
+pub fn on(mut app: nova.ui.state.AppState, mut s: State, move msg: Msg, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    match move msg {
+        .Nothing => {},
+        .Hub(news) => heard(mut app, mut s, move news, mut cx),
+        .Read { read, asked, items } => read_done(mut app, mut s, move read, asked, move items, mut cx),
+        .Crew { call, reply } => crew_answered(mut app, mut s, move call, move reply, mut cx),
+        .CliUpdates(updates) => if app.preferences.check_cli_updates_enabled() { app.apply_cli_updates(updates) },
+        .Due { session, wait } => if session == s.session { wait_over(mut app, mut s, move wait, mut cx) },
+    }
+}
+
+/// Does the job, off the UI thread.
+pub fn run(move job: Job) -> Msg needs { nova.ui.backend.Backend, nova.ui.backend.Desk, nova.ui.backend.Hubs } {
+    match move job {
+        .Read { read, asked } => {
+            let items = fetch(read, asked)
+            .Read { read, asked, items }
+        },
+        .Crew(call) => {
+            let r: Result<nova.protocol.ThreadListResult, nova.ui.backend.CallError> =
+                try nova.ui.backend.call(nova.protocol.METHOD_CAPTAIN_CREW_LIST, nova.protocol.IDParams { id: call.captain.clone() }, std.time.seconds(5))
+            .Crew { call, reply: match r { .Ok(x) => .Ok(x.threads.items.clone()), .Err(e) => .Err(e.clone()) } }
+        },
+        .CliUpdates => {
+            let r: Result<nova.protocol.ProviderCheckUpdatesResult, nova.ui.backend.CallError> =
+                try nova.ui.backend.call(nova.protocol.METHOD_PROVIDER_CHECK_UPDATES, nova.protocol.ProviderCheckUpdatesParams {}, std.time.seconds(20))
+            match r { .Ok(x) => .CliUpdates(x.updates.items.clone()), .Err(_) => .Nothing }
+        },
+        .Notify(n) => {
+            nova.ui.backend.Desk.notify(n.title, n.subtitle, n.body, n.group)
+            .Nothing
+        },
+    }
+}
+
+priv fn wait_for(s: State, mut cx: nova.ui.state.Cx<Msg, Job>, ms: i64, move wait: Wait) { cx.cmds.after(std.time.millis(ms), .Due { session: s.session, wait: move wait }) }
+
+priv fn wait_over(mut app: nova.ui.state.AppState, mut s: State, move wait: Wait, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    match move wait {
+        .Changes => read_changes(mut app, mut s, mut cx),
+        .SlowCrew(id) => {
+            free_slot(mut s.rosters, id)
+            ask_crews(mut app, mut s, mut cx)
+        },
+        .Preferences(tries) => retry_preferences(mut app, mut s, tries, mut cx),
+        .CliUpdates => if app.preferences.check_cli_updates_enabled() { cx.run(.CliUpdates) },
+    }
+}
+
+/// Follows the connection.
+priv fn heard(mut app: nova.ui.state.AppState, mut s: State, move news: News, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    match move news {
+        .Hubs { list, active_id } => if list.len() > 0 { app.apply_hubs(move list, active_id) },
+        .Switching => {
+            app.hub_switching = true
+            set_connection(mut app, .Reconnecting, "")
+        },
+        .Target { list, active_id, reset, providers } => {
+            let before = app.active_hub.id.clone()
+            s = State { session: s.session + 1 }
+            if reset { app.reset_for_hub() }
+            app.apply_hubs(move list, active_id)
+            if providers.len() > 0 && (reset || !app.providers_loaded || before != active_id) { app.set_providers(move providers) }
+        },
+        .Attached { list, active_id } => {
+            app.apply_hubs(move list, active_id)
+            app.hub_switching = false
+            set_connection(mut app, .Connected, "")
+            hydrate(mut app, mut s, mut cx)
+        },
+        .Failed { list, active_id, error } => {
+            if list.len() > 0 { app.apply_hubs(move list, active_id) }
+            app.hub_switching = false
+            set_connection(mut app, .Disconnected, error)
+        },
+        .GaveUp => {
+            app.hub_switching = false
+            app.touch(.Connection)
+        },
+        .Link(connection) => set_connection(mut app, connection, if connection == .Connected { "" } else { app.connection_error.clone() }),
+        .StreamStarted { gap } => {
+            if gap { hydrate(mut app, mut s, mut cx) }
+            // Only the hub's own events are replayed. Threads on sandboxes and other hosts have none,
+            // so a run that ended meanwhile would look active forever: read them again now.
+            want(mut s, [.Threads, .Subagents, .Captains, .Launches], mut cx)
+            app.note_stream_started()
+            if !s.checked_cli {
+                s.checked_cli = true
+                wait_for(s, mut cx, 2_000, .CliUpdates)
+            }
+        },
+        .Event(ev) => {
+            app.apply_event(ev)
+            react(mut app, ev, mut cx)
+            want(mut s, reads_after(ev), mut cx)
+        },
+        .HostAdded(h) => app.upsert_host(h),
+        .Warn { title, body } => { let _ = app.toast(.Warning, title, body) },
+    }
+}
+
+priv fn set_connection(mut app: nova.ui.state.AppState, c: nova.ui.state.Connection, error: str) {
+    app.connection = c
+    app.connection_error = error.clone()
+    app.touch(.Connection)
+}

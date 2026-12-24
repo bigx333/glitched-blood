@@ -1,0 +1,325 @@
+/// The area without a hub, or with a scripted one: `backend_wire_test.go`, `hydrate_*_test.go`,
+/// `prefs_gate_test.go`, `remote_reconnect_test.go` and `captain_rosters_test.go`, as far as they say
+/// what is read when and what of it counts.
+namespace nova.ui.live
+
+priv const T0: i64 = 1_796_000_000
+
+/// The window's part around the area: its jobs run at once or when told, and its timers when told.
+priv struct Desk {
+    app: nova.ui.state.AppState
+    live: State = State.new()
+    jobs: Vec<Job> = []
+    timers: Vec<Msg> = []
+}
+
+priv fn desk() -> Desk { Desk { app: nova.ui.state.AppState.new(nova.protocol.Time.from_unix(T0)) } }
+
+priv fn tell(mut d: Desk, move msg: Msg) {
+    let cx = nova.ui.state.Cx<Msg, Job> {}
+    on(mut d.app, mut d.live, move msg, mut cx)
+    let nova.ui.state.Cx { cmds, jobs } = move cx
+    cmds.drain { move e => if move e is .After { msg, .. } { d.timers.push(move msg) } }
+    for j in jobs { d.jobs.push(j.job.clone()) }
+}
+
+priv fn news(mut d: Desk, move n: News) { tell(mut d, .Hub(move n)) }
+
+/// Lets every timer that is running go off.
+priv fn tick(mut d: Desk) { for t in std.mem.replace(mut d.timers, []) { tell(mut d, t.clone()) } }
+
+/// Runs the jobs waiting, and those they order.
+priv fn work(mut d: Desk) needs { nova.ui.backend.Backend, nova.ui.backend.Desk, nova.ui.backend.Hubs } {
+    while d.jobs.len() > 0 { for j in std.mem.replace(mut d.jobs, []) { tell(mut d, run(j.clone())) } }
+}
+
+/// Lets timers and jobs go on until nothing waits.
+priv fn settle(mut d: Desk) needs { nova.ui.backend.Backend, nova.ui.backend.Desk, nova.ui.backend.Hubs } {
+    for _ in 0..20u64 {
+        work(mut d)
+        if d.timers.is_empty() { return }
+        tick(mut d)
+    }
+}
+
+priv fn hub(id: str) -> nova.ui.backend.HubProfile { nova.ui.backend.HubProfile { id: id.clone(), name: id.clone(), kind: if id == "local" { .Local } else { .Remote }, active: true } }
+priv fn attach(mut d: Desk, id: str) {
+    news(mut d, .Target { list: [hub(id)], active_id: id.clone(), reset: false, providers: [] })
+    news(mut d, .Attached { list: [hub(id)], active_id: id.clone() })
+}
+
+priv fn hint(table: str, thread: str = "") -> News {
+    .Event(nova.protocol.RealtimeEvent { r#type: .Hint, hint: .Some(nova.protocol.HintEvent { table: table.clone(), op: .Update, scopes: nova.protocol.HintScopes { thread_id: thread.clone() } }) })
+}
+priv fn delta(move d: nova.protocol.DeltaEvent) -> News { .Event(nova.protocol.RealtimeEvent { r#type: .Delta, delta: .Some(move d) }) }
+
+priv fn thread(id: str, title: str) -> nova.protocol.Thread { nova.protocol.Thread { id: id.clone(), title: title.clone(), kind: .Thread, status: .Idle } }
+priv fn threads(move list: Vec<nova.protocol.Thread>) -> nova.protocol.ThreadListResult { nova.protocol.ThreadListResult { total: list.len().to_i64(), threads: nova.protocol.List.made(move list) } }
+
+priv fn count(method: str) -> u64 needs { nova.ui.backend.Scripted } { nova.ui.backend.Scripted.calls().filter({ c => c.method == method }).len() }
+
+/// The reads a message orders once its changes have gathered.
+priv fn ordered(mut d: Desk) -> Vec<Read> {
+    tick(mut d)
+    let out: Vec<Read> = []
+    for j in std.mem.replace(mut d.jobs, []) { if j is .Read { read, .. } { out.push(read.clone()) } }
+    out
+}
+
+test "everything is read once connected, and applied together" {
+    provide { nova.ui.backend.Backend.Memory } {
+        nova.ui.backend.answer(nova.protocol.METHOD_THREAD_LIST, threads([thread("t1", "Fresh title")]))
+        nova.ui.backend.answer(nova.protocol.METHOD_SETTINGS_GET, nova.protocol.AppPreferences { theme_mode: "dark" })
+        nova.ui.backend.answer(nova.protocol.METHOD_PROVIDER_LIST, nova.protocol.ProviderListResult { providers: nova.protocol.List.made([nova.protocol.ProviderInfo { id: "claude" }]) })
+        nova.ui.backend.answer(nova.protocol.METHOD_SETTINGS_NOTIF_LIST, nova.protocol.SettingsNotifListResult { notifications: nova.protocol.List.made([nova.protocol.NotificationItem { id: "n1", kind: "error", title: "Old" }]) })
+        let d = desk()
+        d.app.open_thread("t1")
+        attach(mut d, "local")
+        assert d.app.connection == .Connected && !d.app.hub_switching && d.app.providers_loading
+        let first = std.mem.replace(mut d.jobs, [])
+        assert first.len() == everything().len()
+        // All but one: nothing shows yet.
+        for i in 1..first.len() { tell(mut d, run(first[i].clone())) }
+        assert d.app.threads.is_empty() && d.app.providers_loading
+        tell(mut d, run(first[0].clone()))
+        assert d.app.threads.len() == 1 && d.app.threads_seq == 1 && d.app.providers_loaded && !d.app.providers_loading
+        assert (match d.app.active_tab() { .Some(t) => t.title.clone(), .None => "" }) == "Fresh title"
+        assert d.app.dark && d.app.toasts.is_empty() && d.app.notifications.len() == 1
+        // Threads are read once more, as events may have overtaken the list.
+        assert ordered(mut d) == [.Threads, .Subagents, .Captains]
+        let asked = nova.ui.backend.asked<nova.protocol.ThreadListParams>(nova.protocol.METHOD_THREAD_LIST)?
+        assert asked.len() == 2 && asked.any({ p => p.kind == .Subagent && p.include_subagents && p.limit == 500 })
+        let usage = nova.ui.backend.asked<nova.protocol.UsageSummaryParams>(nova.protocol.METHOD_USAGE_SUMMARY)?
+        assert usage[0].to is .Some(to) && usage[0].from is .Some(from) && to.secs - from.secs == 30 * 86_400
+    }
+}
+
+test "a full read that finds no hub changes nothing" {
+    provide { nova.ui.backend.Backend.Memory } {
+        nova.ui.backend.answer(nova.protocol.METHOD_TAG_LIST, nova.protocol.TagListResult { tags: nova.protocol.List.made([nova.protocol.Tag { id: "x" }]) })
+        let d = desk()
+        d.app.threads = [thread("kept", "Kept")]
+        attach(mut d, "local")
+        work(mut d)
+        assert d.app.threads.len() == 1 && d.app.tags.is_empty() && d.timers.is_empty()
+    }
+}
+
+test "preferences that couldn't be read are asked for again" {
+    provide { nova.ui.backend.Backend.Memory } {
+        nova.ui.backend.answer(nova.protocol.METHOD_PROJECT_LIST, nova.protocol.ProjectListResult {})
+        let d = desk()
+        attach(mut d, "local")
+        settle(mut d)
+        // Once in the full read, then five times.
+        assert count(nova.protocol.METHOD_SETTINGS_GET) == 6
+        attach(mut d, "local")
+        work(mut d)
+        nova.ui.backend.answer(nova.protocol.METHOD_SETTINGS_GET, nova.protocol.AppPreferences { theme_mode: "light" })
+        settle(mut d)
+        assert d.app.theme_mode == .Light && count(nova.protocol.METHOD_SETTINGS_GET) == 8
+    }
+}
+
+test "what each table's change reads" {
+    let cases: Vec<(str, Vec<Read>)> = [
+        ("projects", [.Projects]), ("env_vars", [.Projects]), ("worktrees", [.Worktrees, .Projects]), ("threads", [.Threads, .Subagents, .Captains]),
+        ("runs", [.Threads, .Subagents, .Captains]), ("launches", [.Launches]), ("messages", [.Messages("t")]), ("turn_items", [.Messages("t")]),
+        ("runtime_requests", [.Requests("t")]), ("queued_messages", [.Queue("t")]), ("folder_items", [.Folders]), ("thread_tags", [.Tags]),
+        ("issue_comments", [.Issues]), ("issue_states", [.IssueStates]), ("issue_labels", [.IssueLabels]), ("automation_runs", [.Automations]),
+        ("drive_versions", [.Drive]), ("memory_topics", [.Memory]), ("skills", [.Skills]), ("mcp_servers", [.Mcp]), ("providers", [.Providers]),
+        ("custom_themes", [.Preferences]), ("usage", [.Usage]), ("account_pool", [.Pool]), ("notifications", [.Notifications]), ("hosts", [.Hosts]),
+        ("sandboxes", [.Sandboxes, .SandboxProviders, .Hosts]), ("checkpoints", []),
+    ]
+    for (table, want_reads) in cases {
+        let d = desk()
+        news(mut d, hint(table, "t"))
+        assert ordered(mut d) == want_reads
+    }
+    let d = desk()
+    news(mut d, hint("messages"))
+    assert ordered(mut d).is_empty()
+    news(mut d, delta(nova.protocol.DeltaEvent { kind: .RunEnd, thread_id: "t" }))
+    news(mut d, delta(nova.protocol.DeltaEvent { kind: .RuntimeRequest, thread_id: "t" }))
+    // One transaction over several tables is read once.
+    news(mut d, hint("runs"))
+    news(mut d, hint("messages", "t"))
+    assert d.timers.len() == 1
+    assert ordered(mut d) == [.Threads, .Subagents, .Captains, .Messages("t"), .Usage, .Requests("t")]
+}
+
+test "a change while its table is being read has it read again, and an older answer is dropped" {
+    provide { nova.ui.backend.Backend.Memory } {
+        nova.ui.backend.answer(nova.protocol.METHOD_PROJECT_LIST, nova.protocol.ProjectListResult { projects: nova.protocol.List.made([nova.protocol.Project { id: "old" }]) })
+        nova.ui.backend.answer(nova.protocol.METHOD_PROJECT_LIST, nova.protocol.ProjectListResult { projects: nova.protocol.List.made([nova.protocol.Project { id: "new" }]) })
+        let d = desk()
+        news(mut d, hint("projects"))
+        tick(mut d)
+        assert d.jobs.len() == 1
+        news(mut d, hint("projects"))
+        tick(mut d)
+        assert d.jobs.len() == 1
+        settle(mut d)
+        assert d.app.projects.len() == 1 && d.app.projects[0].id == "new" && count(nova.protocol.METHOD_PROJECT_LIST) == 2
+
+        // A read ordered before, such as the full one's, that comes last.
+        tell(mut d, .Read { read: .Projects, asked: Asked { number: 1 }, items: [.Projects([nova.protocol.Project { id: "stale" }])] })
+        assert d.app.projects[0].id == "new"
+    }
+}
+
+test "another hub: the state starts over, and earlier timers and reads say nothing" {
+    let d = desk()
+    attach(mut d, "local")
+    d.app.threads = [thread("t1", "Mine")]
+    news(mut d, hint("projects"))
+    let late = std.mem.replace(mut d.timers, [])
+    let epoch = d.app.hub_epoch
+    news(mut d, .Switching)
+    assert d.app.hub_switching && d.app.connection == .Reconnecting
+    news(mut d, .Target { list: [hub("vps")], active_id: "vps", reset: true, providers: [nova.protocol.ProviderInfo { id: "codex" }] })
+    assert d.app.threads.is_empty() && d.app.hub_epoch == epoch + 1 && d.app.active_hub.id == "vps"
+    assert d.app.providers.len() == 1 && d.app.providers_loaded
+    d.jobs = []
+    for t in late { tell(mut d, t.clone()) }
+    assert d.jobs.is_empty()
+    news(mut d, .Failed { list: [hub("vps")], active_id: "vps", error: "missing credentials" })
+    assert d.app.connection == .Disconnected && d.app.connection_error == "missing credentials" && !d.app.hub_switching
+}
+
+test "a lost connection: everything is read again after a gap, one full read at a time" {
+    let d = desk()
+    attach(mut d, "local")
+    let all = everything().len()
+    assert d.jobs.len() == all
+    news(mut d, .Link(.Reconnecting))
+    assert d.app.connection == .Reconnecting
+    news(mut d, .Link(.Connected))
+    news(mut d, .StreamStarted { gap: true })
+    assert d.app.connection == .Connected && d.app.event_stream_seq == 1 && d.jobs.len() == all
+    let first = std.mem.replace(mut d.jobs, [])
+    for j in first { if j is .Read { read, asked } { tell(mut d, .Read { read: read.clone(), asked, items: [] }) } }
+    assert d.jobs.len() == all
+}
+
+test "updates of the CLIs are looked for once, if the preferences allow it" {
+    provide { nova.ui.backend.Backend.Memory } {
+        nova.ui.backend.answer(nova.protocol.METHOD_PROVIDER_CHECK_UPDATES, nova.protocol.ProviderCheckUpdatesResult { updates: nova.protocol.List.made([nova.protocol.CLIUpdateStatus { provider: "claude", available: true }]) })
+        for allowed in [true, false] {
+            let d = desk()
+            d.app.preferences.check_cli_updates = .Some(allowed)
+            news(mut d, .StreamStarted { gap: false })
+            news(mut d, .StreamStarted { gap: false })
+            settle(mut d)
+            assert (d.app.cli_updates.list.len() == 1) == allowed
+        }
+        assert count(nova.protocol.METHOD_PROVIDER_CHECK_UPDATES) == 1
+    }
+}
+
+test "the Mac tells of runs that end and questions that wait" {
+    provide { nova.ui.backend.Backend.Memory } {
+        let d = desk()
+        d.app.threads = [thread("t", "Build")]
+        let ends: Vec<(nova.protocol.RunStatus, str)> = [(.Completed, ""), (.Failed, "out of credit"), (.Failed, ""), (.Interrupted, "")]
+        for (status, error) in ends {
+            news(mut d, delta(nova.protocol.DeltaEvent { kind: .RunEnd, thread_id: "t", run_end: .Some(nova.protocol.RunEndDelta { status: status.clone(), error: error.clone() }) }))
+        }
+        let q = nova.protocol.RuntimeRequest { id: "r1", thread_id: "t", kind: .Permission, status: .Pending }
+        news(mut d, delta(nova.protocol.DeltaEvent { kind: .RuntimeRequest, thread_id: "t", runtime_request: .Some(nova.protocol.RuntimeRequestDelta { request: q.clone() }) }))
+        d.app.preferences.system_notifications = false
+        news(mut d, delta(nova.protocol.DeltaEvent { kind: .RunEnd, thread_id: "t", run_end: .Some(nova.protocol.RunEndDelta { status: .Completed }) }))
+        for j in std.mem.replace(mut d.jobs, []) { if j is .Notify(_) { let _ = run(j.clone()) } }
+        assert nova.ui.backend.Scripted.desk() == [
+            "notify Turn completed | Build | Your agent finished its run. | nova.run.t",
+            "notify Run failed | Build | out of credit | nova.run.t",
+            "notify Run failed | Build | Your agent finished its run. | nova.run.t",
+            "notify Nova needs your input | Action required | Thread needs your permission response. | nova.req.r1",
+        ]
+        assert d.app.orders.any({ o => o.job == .PlaySound("knock") })
+    }
+}
+
+// Crews
+
+priv fn captain(id: str, host: str = "", crew: bool = true) -> nova.protocol.Thread {
+    nova.protocol.Thread { id: id.clone(), host_id: host.clone(), kind: .Captain, captain_meta: .Some(nova.protocol.CaptainMeta { crew_ids: if crew { ["m-$id"] } else { [] } }) }
+}
+priv fn list_captains(mut d: Desk, move list: Vec<nova.protocol.Thread>) {
+    d.live.reads.ordered += 1
+    tell(mut d, .Read { read: .Captains, asked: Asked { number: d.live.reads.ordered }, items: [.Captains(move list)] })
+}
+/// Takes the crew calls that were ordered.
+priv fn calls(mut d: Desk) -> Vec<CrewCall> {
+    let out: Vec<CrewCall> = []
+    for j in std.mem.replace(mut d.jobs, []) { if j is .Crew(c) { out.push(c.clone()) } }
+    out
+}
+priv fn names(list: [CrewCall]) -> str { std.text.join([c.captain.clone() for c in list], " ") }
+priv fn answer(mut d: Desk, c: CrewCall, member: str) { tell(mut d, .Crew { call: c.clone(), reply: .Ok([thread(member, member)]) }) }
+priv fn refuse(mut d: Desk, c: CrewCall, code: str, message: str) { tell(mut d, .Crew { call: c.clone(), reply: .Err(.Rpc { code: code.clone(), message: message.clone() }) }) }
+priv fn crew(d: Desk, id: str) -> str { std.text.join([t.id.clone() for t in d.app.captain_rosters.of(id)], " ") }
+
+test "crews are asked for four at a time, and a slow host only delays its own" {
+    let d = desk()
+    list_captains(mut d, [captain("a"), captain("b"), captain("c"), captain("d"), captain("e"), captain("none", "", false)])
+    let first = calls(mut d)
+    assert names(first) == "a b c d" && d.app.captain_rosters.has("none")
+    answer(mut d, first[1], "m1")
+    let next = calls(mut d)
+    assert names(next) == "e" && crew(d, "b") == "m1" && !d.app.captain_rosters.has("a")
+    // The rest take long. New Captains are asked for all the same, and late answers still count.
+    tick(mut d)
+    list_captains(mut d, [captain("a"), captain("f")])
+    assert names(calls(mut d)) == "f"
+    answer(mut d, first[0], "late")
+    assert crew(d, "a") == "late"
+}
+
+test "a crew that changed while it was asked for is asked for once more" {
+    let d = desk()
+    list_captains(mut d, [captain("a")])
+    let first = calls(mut d)
+    list_captains(mut d, [captain("a")])
+    list_captains(mut d, [captain("a")])
+    assert calls(mut d).is_empty()
+    answer(mut d, first[0], "old")
+    let again = calls(mut d)
+    assert names(again) == "a" && crew(d, "a") == "old"
+    answer(mut d, again[0], "new")
+    assert crew(d, "a") == "new" && calls(mut d).is_empty()
+    // Gone meanwhile: neither asked for again nor kept.
+    list_captains(mut d, [captain("a")])
+    let last = calls(mut d)
+    list_captains(mut d, [captain("a")])
+    list_captains(mut d, [captain("b", "", false)])
+    answer(mut d, last[0], "x")
+    assert calls(mut d).is_empty() && !d.app.captain_rosters.has("a")
+}
+
+test "a failed Captain goes last, and an old host is left alone until the next connection" {
+    let d = desk()
+    let all: Vec<nova.protocol.Thread> = [captain("a", "h1"), captain("b", "h2"), captain("c", "old"), captain("c2", "old")]
+    list_captains(mut d, all.clone())
+    let first = calls(mut d)
+    refuse(mut d, first[0], "internal", "boom")
+    answer(mut d, first[1], "m")
+    refuse(mut d, first[2], "not_found", "unknown RPC method \"captain.crewList\"")
+    answer(mut d, first[3], "m")
+    list_captains(mut d, all.clone())
+    let second = calls(mut d)
+    assert names(second) == "b a"
+    for c in second { answer(mut d, c, "m") }
+    // Ten minutes later it is asked again.
+    d.app.now = d.app.now.add_nanos(OLD_HOST_NS)
+    list_captains(mut d, all.clone())
+    let third = calls(mut d)
+    assert names(third) == "a b c c2"
+    // An answer from before a new connection mutes nobody.
+    forgive(mut d.live.rosters)
+    for c in third { refuse(mut d, c, "not_found", "unknown RPC method \"captain.crewList\"") }
+    list_captains(mut d, all.clone())
+    assert names(calls(mut d)) == "a b c c2"
+    // A crew that isn't found isn't an old host.
+    assert !is_unknown_method(.Rpc { code: "not_found", message: "thread not found" }) && !is_unknown_method(.Lost { message: "unknown RPC method" })
+}
