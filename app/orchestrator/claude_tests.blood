@@ -1,0 +1,321 @@
+/// Steers that Claude answers in a turn of its own, with a fake CLI, ported from `claude_steer_followup_test.go`.
+namespace nova.orchestrator
+
+/// Plays Claude Code 2.1.335 with a steer that is still queued when the turn ends: it says "queued",
+/// ends the turn, and then runs the steer as a turn of its own. `$1` is the scenario.
+/// - `boundary`: a second provider message comes between the steer and the first result.
+/// - `stop`: the steer never starts, and an interrupt cancels it after the result.
+/// - `extra`: the steer waits until a second one arrives.
+/// - `error`: the first turn fails.
+/// - `interrupted`: the steer's turn says nothing, and an interrupt ends it after a delay.
+priv const FAKE_CLAUDE: str = r#"#!/bin/sh
+say() { printf '{"type":"stream_event","event":{"type":"message_start","message":{"id":"%s"}}}\n' "$1"
+  printf '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"%s"}}}\n' "$2"; }
+result() { printf '{"type":"result","subtype":"%s","session_id":"fake_sess","is_error":%s}\n' "$1" "$2"; }
+state() { printf '{"type":"command_lifecycle","command_uuid":"%s","state":"%s"}\n' "$1" "$2"; }
+field() { v=${line#*\"$1\":\"}; if [ "$v" = "$line" ]; then v=; else v=${v%%\"*}; fi; }
+scenario=$NOVA_FAKE_CLAUDE_SCENARIO queued= started= prompts=0
+printf '{"type":"system","subtype":"init","session_id":"fake_sess","model":"claude-sonnet-4-6","cwd":"."}\n'
+while IFS= read -r line; do
+  case $line in
+  *'"type":"control_request"'*)
+    stop=; case $line in *'"subtype":"interrupt"'*) stop=1;; esac
+    if [ -n "$stop" ] && [ -n "$queued" ]; then case $line in *'"cancel_queued":true'*) state "$queued" cancelled; queued=;; esac; fi
+    field request_id
+    printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$v"
+    if [ -n "$stop" ] && [ -n "$started" ]; then /bin/sleep 0.3; result interrupted false; state "$started" cancelled; started=; fi;;
+  *'"type":"user"'*)
+    field uuid; id=$v
+    if [ -z "$id" ]; then prompts=$((prompts + 1)); say msg_p$prompts 'Working on it.'; continue; fi
+    state "$id" queued
+    if [ $scenario = extra ] && [ -n "$queued" ]; then
+      state "$queued" started; state "$id" started; say msg_3 'Steer reply.'; state "$queued" completed; state "$id" completed; result success false; continue
+    fi
+    case $scenario in boundary|stop) say msg_2 'Still on the first task.';; esac
+    if [ $scenario = error ]; then result error_max_turns true; else result success false; fi
+    case $scenario in stop|extra) queued=$id; continue;; interrupted) state "$id" started; started=$id; continue;; esac
+    state "$id" started; say msg_3 'Steer reply.'; state "$id" completed; result success false;;
+  esac
+done
+"#
+
+/// How often the ends of the thread's runs were announced.
+priv fn all_ends(thread_id: str) -> u64 needs { Deps, Stage } {
+    let n: u64 = 0
+    for r in runs(thread_id) { n += Stage.ends(r.id).len() }
+    n
+}
+
+/// How often clients were told of the run's end.
+priv fn published_ends(run_id: str) -> u64 needs { Stage } {
+    let n: u64 = 0
+    for ev in Stage.events() { if ev.delta is .Some(d) && d.kind == .RunEnd && d.run_id == run_id { n += 1 } }
+    n
+}
+
+priv fn claude_rig(name: str) -> Option<Rig> {
+    let rig = match name {
+        "Claude answers later, plain" => Rig { claude: "plain" },
+        "Claude answers later, boundary" => Rig { claude: "boundary" },
+        "Claude answers later, error" => Rig { claude: "error" },
+        "Claude stopped with a steer" => Rig { claude: "stop" },
+        "Claude takes two steers" => Rig { claude: "extra", config: Config { poll_ms: 20, follow_up_window_ms: 10_000 } },
+        "stop after an error" => Rig { turns: unconfirmed(["Before steer."]) },
+        "started follow-up, reply" => Rig { turns: unconfirmed(["Before steer."]), config: Config { poll_ms: 20, follow_up_window_ms: 60_000 } },
+        "started follow-up, stop" => Rig { turns: unconfirmed(["Before steer."]), config: Config { poll_ms: 20, follow_up_window_ms: 60_000 } },
+        "started follow-up, empty" => Rig { turns: unconfirmed(["Before steer."]), config: Config { poll_ms: 20, follow_up_window_ms: 60_000 } },
+        "interrupt a started follow-up" => Rig { claude: "interrupted" },
+        _ => return .None,
+    }
+    .Some(rig)
+}
+
+/// Runs the case, if it's one of these.
+priv fn claude_case(c: Core, name: str) -> bool needs { Deps, Stage } fails { nova.store.Error } {
+    match name {
+        "Claude answers later, plain" => case__laude_answers_later_plain(c)?,
+        "Claude answers later, boundary" => case__laude_answers_later_boundary(c)?,
+        "Claude answers later, error" => case__laude_answers_later_error(c)?,
+        "Claude stopped with a steer" => case__laude_stopped_with_a_steer(c)?,
+        "Claude takes two steers" => case__laude_takes_two_steers(c)?,
+        "stop after an error" => case_stop_after_an_error(c)?,
+        "started follow-up, reply" => case_started_follow_up_reply(c)?,
+        "started follow-up, stop" => case_started_follow_up_stop(c)?,
+        "started follow-up, empty" => case_started_follow_up_empty(c)?,
+        "interrupt a started follow-up" => case_interrupt_a_started_follow_up(c)?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn case__laude_answers_later_plain(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let t = nova.store.create_thread(nova.protocol.ThreadCreateParams { title: "Claude", provider_id: "claude", model_id: "claude-sonnet-4-6" })?
+    let sent = send_message(c, "", say(t.id, "Start long task", ""))?
+    let .Some(run) = sent.run else { fail other("no run") }
+    until("the reply begins", { => said(c, t.id) == "Working on it." })?
+
+    let _ = steer_message(c, "", say(t.id, WORDS, ""))?
+    let failed = "plain" == "error"
+    until("the runs end", { => all_ends(t.id) == (if failed { 2 } else { 1 }) && !has_active_run(c, t.id) && !is_held(c, t.id) })?
+    let all = messages(t.id)
+    let last = all[all.len() - 1].clone()
+    assert last.text == "Steer reply." && last.role == .Assistant && last.status == "complete"
+    assert count_user_messages(t.id, WORDS) == 1 && all.len() >= 4
+    let first = nova.store.get_run(run.id)?
+    if failed {
+        assert first.status == .Failed && !first.error.is_empty() && last.run_id != run.id && run_status(last.run_id) == .Completed
+    } else { assert first.status == .Completed && last.run_id == run.id }
+    pause(50)
+    for r in runs(t.id) { assert Stage.ends(r.id).len() == 1 && published_ends(r.id) == 1 }
+}
+
+test "claude: a steer Claude starts after its result is answered in one stored reply (plain)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("Claude answers later, plain")? }
+}
+
+priv fn case__laude_answers_later_boundary(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let t = nova.store.create_thread(nova.protocol.ThreadCreateParams { title: "Claude", provider_id: "claude", model_id: "claude-sonnet-4-6" })?
+    let sent = send_message(c, "", say(t.id, "Start long task", ""))?
+    let .Some(run) = sent.run else { fail other("no run") }
+    until("the reply begins", { => said(c, t.id) == "Working on it." })?
+
+    let _ = steer_message(c, "", say(t.id, WORDS, ""))?
+    let failed = "boundary" == "error"
+    until("the runs end", { => all_ends(t.id) == (if failed { 2 } else { 1 }) && !has_active_run(c, t.id) && !is_held(c, t.id) })?
+    let all = messages(t.id)
+    let last = all[all.len() - 1].clone()
+    assert last.text == "Steer reply." && last.role == .Assistant && last.status == "complete"
+    assert count_user_messages(t.id, WORDS) == 1 && all.len() >= 4
+    let first = nova.store.get_run(run.id)?
+    if failed {
+        assert first.status == .Failed && !first.error.is_empty() && last.run_id != run.id && run_status(last.run_id) == .Completed
+    } else { assert first.status == .Completed && last.run_id == run.id }
+    pause(50)
+    for r in runs(t.id) { assert Stage.ends(r.id).len() == 1 && published_ends(r.id) == 1 }
+}
+
+test "claude: a steer Claude starts after its result is answered in one stored reply (boundary)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("Claude answers later, boundary")? }
+}
+
+priv fn case__laude_answers_later_error(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let t = nova.store.create_thread(nova.protocol.ThreadCreateParams { title: "Claude", provider_id: "claude", model_id: "claude-sonnet-4-6" })?
+    let sent = send_message(c, "", say(t.id, "Start long task", ""))?
+    let .Some(run) = sent.run else { fail other("no run") }
+    until("the reply begins", { => said(c, t.id) == "Working on it." })?
+
+    let _ = steer_message(c, "", say(t.id, WORDS, ""))?
+    let failed = "error" == "error"
+    until("the runs end", { => all_ends(t.id) == (if failed { 2 } else { 1 }) && !has_active_run(c, t.id) && !is_held(c, t.id) })?
+    let all = messages(t.id)
+    let last = all[all.len() - 1].clone()
+    assert last.text == "Steer reply." && last.role == .Assistant && last.status == "complete"
+    assert count_user_messages(t.id, WORDS) == 1 && all.len() >= 4
+    let first = nova.store.get_run(run.id)?
+    if failed {
+        assert first.status == .Failed && !first.error.is_empty() && last.run_id != run.id && run_status(last.run_id) == .Completed
+    } else { assert first.status == .Completed && last.run_id == run.id }
+    pause(50)
+    for r in runs(t.id) { assert Stage.ends(r.id).len() == 1 && published_ends(r.id) == 1 }
+}
+
+test "claude: a steer Claude starts after its result is answered in one stored reply (error)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("Claude answers later, error")? }
+}
+
+priv fn case__laude_stopped_with_a_steer(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let t = nova.store.create_thread(nova.protocol.ThreadCreateParams { title: "Claude", provider_id: "claude", model_id: "claude-sonnet-4-6" })?
+    let sent = send_message(c, "", say(t.id, "Start long task", ""))?
+    let .Some(run) = sent.run else { fail other("no run") }
+    until("the reply begins", { => said(c, t.id) == "Working on it." })?
+
+    let _ = steer_message(c, "", say(t.id, WORDS, ""))?
+    until("the run is held", { => is_held(c, t.id) })?
+    stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: t.id.clone() })?
+    until("it ends and the steer is queued", { => Stage.ends(run.id).len() == 1 && queued_steers(t.id).len() == 1 })?
+    assert !is_held(c, t.id) && !has_active_run(c, t.id) && count_user_messages(t.id, WORDS) == 1 && runs(t.id).len() == 1
+    // The steer was only guessed to be answered, so nothing reopens the run.
+    let .Some(s) = live_session(c, t.id) else { fail other("no session") }
+    feed(c, Scene { id: t.id.clone(), run_id: run.id.clone(), sid: s.id, session: s.session }, text("msg_4", "stray"))
+    assert !has_active_run(c, t.id) && Stage.ends(run.id).len() == 1
+}
+
+test "claude: a stop while a steer is queued behind the result ends the run once and queues the steer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("Claude stopped with a steer")? }
+}
+
+priv fn case__laude_takes_two_steers(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let t = nova.store.create_thread(nova.protocol.ThreadCreateParams { title: "Claude", provider_id: "claude", model_id: "claude-sonnet-4-6" })?
+    let sent = send_message(c, "", say(t.id, "Start long task", ""))?
+    let .Some(run) = sent.run else { fail other("no run") }
+    until("the reply begins", { => said(c, t.id) == "Working on it." })?
+
+    let _ = steer_message(c, "", say(t.id, "First steer", ""))?
+    until("the run is held", { => is_held(c, t.id) })?
+    let _ = steer_message(c, "", say(t.id, "Second steer", ""))?
+    until("the run ends", { => Stage.ends(run.id).len() == 1 })?
+    assert !is_held(c, t.id) && !has_active_run(c, t.id)
+    let all = messages(t.id)
+    let last = all[all.len() - 1].clone()
+    assert last.role == .Assistant && last.text == "Steer reply." && last.status == "complete"
+    assert count_user_messages(t.id, "First steer") == 1 && count_user_messages(t.id, "Second steer") == 1
+}
+
+test "claude: a second steer started in the follow-up turn is answered with it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("Claude takes two steers")? }
+}
+
+priv fn case_stop_after_an_error(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let s = begin_said(c, "Before steer.")?
+    let steer = steer_and_wait(c, s, "Change of plan")?
+
+    feed(c, s, .TurnCompleted(nova.provider.TurnCompleted { outcome: "error", error: "error_max_turns", queued_steer_ids: [steer.clone()] }))
+    assert is_held(c, s.id) && Stage.ends(s.run_id).len() == 1
+    Stage.forget_events()
+    Stage.shut("reopen")
+    post(c, s, text("api-msg-2", "Reply."))
+    until("the message is written", { => Stage.is_reached("reopen") })?
+    stop_thread(c, "cmd-stop", nova.protocol.ThreadStopParams { thread_id: s.id.clone() })?
+    Stage.open("reopen")
+    until("the message is deleted", { => !deleted_message().is_empty() })?
+    until("the new run is gone", { => runs(s.id).len() == 1 })?
+    let left = runs(s.id)[0].clone()
+    assert left.id == s.run_id && left.status == .Failed && !left.error.is_empty()
+    assert !has_active_run(c, s.id) && !is_held(c, s.id) && all_ends(s.id) == 1
+    for ev in Stage.events() { if ev.delta is .Some(d) { assert d.run_id.is_empty() || d.run_id == s.run_id } }
+    for m in messages(s.id) { assert m.role != .Assistant || m.run_id == s.run_id }
+}
+
+test "claude: a stop while the answer to a failed turn's steer opens its run leaves nothing of that run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("stop after an error")? }
+}
+
+priv fn case_started_follow_up_reply(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let s = begin_said(c, "Before steer.")?
+    let steer = steer_and_wait(c, s, "Change of plan")?
+
+    feed(c, s, turn_end())
+    let .Some(f) = held_follow_up(c, s.sid) else { fail other("no follow-up") }
+    feed(c, s, steered(steer))
+    expire_follow_up(c, f.id)
+    assert is_held(c, s.id) && Stage.ends(s.run_id).is_empty()
+    feed(c, s, text("api-msg-2", "Slow reply."))
+    feed(c, s, turn_end())
+    let all = settled(c, s.id)?
+    let last = all[all.len() - 1].clone()
+    assert last.text == "Slow reply." && last.run_id == s.run_id && last.status == "complete"
+    until("the run ends", { => Stage.ends(s.run_id).len() == 1 })?
+    assert !is_held(c, s.id) && !has_active_run(c, s.id) && run_status(s.run_id) == .Completed
+    pause(50)
+    assert Stage.ends(s.run_id).len() == 1
+}
+
+test "claude: a follow-up turn that has started doesn't expire, and ends its run once (reply)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("started follow-up, reply")? }
+}
+
+priv fn case_started_follow_up_stop(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let s = begin_said(c, "Before steer.")?
+    let steer = steer_and_wait(c, s, "Change of plan")?
+
+    feed(c, s, turn_end())
+    let .Some(f) = held_follow_up(c, s.sid) else { fail other("no follow-up") }
+    feed(c, s, steered(steer))
+    expire_follow_up(c, f.id)
+    assert is_held(c, s.id) && Stage.ends(s.run_id).is_empty()
+    finish_thread_follow_up(c, s.id)
+    feed(c, s, turn_end())
+    until("the run ends", { => Stage.ends(s.run_id).len() == 1 })?
+    assert !is_held(c, s.id) && !has_active_run(c, s.id) && run_status(s.run_id) == .Completed
+    pause(50)
+    assert Stage.ends(s.run_id).len() == 1
+}
+
+test "claude: a follow-up turn that has started doesn't expire, and ends its run once (stop)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("started follow-up, stop")? }
+}
+
+priv fn case_started_follow_up_empty(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let s = begin_said(c, "Before steer.")?
+    let steer = steer_and_wait(c, s, "Change of plan")?
+
+    feed(c, s, turn_end())
+    let .Some(f) = held_follow_up(c, s.sid) else { fail other("no follow-up") }
+    feed(c, s, steered(steer))
+    expire_follow_up(c, f.id)
+    assert is_held(c, s.id) && Stage.ends(s.run_id).is_empty()
+    feed(c, s, turn_end())
+    until("the run ends", { => Stage.ends(s.run_id).len() == 1 })?
+    assert !is_held(c, s.id) && !has_active_run(c, s.id) && run_status(s.run_id) == .Completed
+    pause(50)
+    assert Stage.ends(s.run_id).len() == 1
+}
+
+test "claude: a follow-up turn that has started doesn't expire, and ends its run once (empty)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("started follow-up, empty")? }
+}
+
+priv fn case_interrupt_a_started_follow_up(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let t = nova.store.create_thread(nova.protocol.ThreadCreateParams { title: "Claude", provider_id: "claude", model_id: "claude-sonnet-4-6" })?
+    let sent = send_message(c, "", say(t.id, "Start long task", ""))?
+    let .Some(run) = sent.run else { fail other("no run") }
+    until("the reply begins", { => said(c, t.id) == "Working on it." })?
+
+    let _ = steer_message(c, "", say(t.id, WORDS, ""))?
+    let .Some(live) = live_session(c, t.id) else { fail other("no session") }
+    until("the follow-up turn starts", { => match held_follow_up(c, live.id) { .Some(f) => f.started, .None => false } })?
+    let _ = send_message(c, "", say(t.id, "Queued for later", "queue"))?
+    let before = queued(t.id)
+    assert before.len() == 1
+    let next = send_message(c, "", say(t.id, "New direction", "interrupt"))?
+    let .Some(second) = next.run else { fail other("no run") }
+    assert Stage.ends(run.id).len() == 1
+    // Past the CLI's late result, which must not end the new run.
+    pause(600)
+    assert Stage.ends(second.id).is_empty() && nova.store.get_thread(t.id)?.active_run_id == second.id && Stage.ends(run.id).len() == 1
+    assert queued(t.id).len() == 1 && queued(t.id)[0].id == before[0].id
+}
+
+test "claude: an interrupting send waits for the result of a follow-up turn that has started" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("interrupt a started follow-up")? }
+}
