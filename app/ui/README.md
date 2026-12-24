@@ -112,7 +112,7 @@ All 39 app scenes of the original are in `app/gallery/app_scenes.blood`, with it
 **Add a scene:** a line there, numbered from 90 if the original has none:
 
 ```blood
-g.scene(95, "threads-filtered", { dark => d.scene(dark) }) { mut s => go(mut s, .Threads); s.click("Filter threads"); s.type_text("relay") }
+app_scene(mut g, d, 95, "threads-filtered") { mut s => go(mut s, .Threads); s.click("Filter threads"); s.type_text("relay") }
 ```
 
 `change(mut s) { mut app => … }` sets up shared state. A scene draws `next_frame` when it's due, as the window does. `fit(mut s)` runs `lay_out`; `change` does it, and a script that types or clicks can call it again. `fixture/data.json` comes from the original (`fixture/original/dump.sh`); answers to other calls go in `ANSWERS` in `fixture/fixture.blood`. A call without one fails, as in the original's gallery.
