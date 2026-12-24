@@ -6,7 +6,7 @@ Runs the agent CLIs (Claude Code, Codex, and ACP agents such as Antigravity) as 
 
 ```blood
 let env = provider.HostEnv.new(std.sys.Env.vars())       // once, at the start: a forked task can't read it
-provide { provider.System, provider.Providers.Live(provider.Options { env, adapters }) } {
+provide { provider.System, provider.Providers.Live(provider.Options { env, adapters: provider.default_adapters() }) } {
     scope {
         fork { provider.Providers.serve() ?? () }
         let inbox = std.sync.Channel.new<provider.AgentEvent>(256)
@@ -80,11 +80,28 @@ Every 15 seconds (`heartbeat_ms`) while the process lives. A silent CLI is never
 
 stdin closes, the group gets SIGTERM, and SIGKILL after the grace period (5 s). A group member that outlives the leader is killed at the same deadline, also after the session is over. If output is still open 2 seconds after SIGKILL, held by something outside the group, the session ends without it. `serve` returns only when all of this is done. When a CLI exits by itself, what it left running stays, as in the original.
 
+## The drivers
+
+| Config | CLI | Files |
+|---|---|---|
+| `.Claude` | `claude`, stream-json on stdio | `claude.blood`, `claude_lines.blood`, `claude_context.blood`, `claude_models.blood`, `claude_settings.blood` |
+| `.Codex` | `codex app-server`, JSON-RPC | `codex.blood`, `codex_lines.blood`, `codex_models.blood` |
+| `.Acp` | `agy acp --stdio`, or another agent that speaks the Agent Client Protocol: set the first seven fields of `AcpConfig` | `acp.blood`, `acp_lines.blood`, `acp_models.blood` |
+| `.Mock` | none | `mock.blood` |
+
+Probes and lists of models start a CLI for a moment (`question.blood`), so they need `serve` too.
+
+## Importing sessions
+
+`discover_sessions` lists what Claude Code and Codex keep in the user's home, and `read_session` reads one as a thread with its messages and tool calls (`importer.blood`). Both only read files and need no `Providers`. Without `home` or roots they look nowhere.
+
 ## Writing a driver
 
 Put it in a file of its own: a config, a state struct, and functions for the cases in `driver.blood`. Under the lock you have `emit`, `emit_raw`, `write_value`, `send_request` and `settle` (`link.blood`), and must not block. For a request whose answer the driver handles itself, use `Then.Driver(tag)` with a deadline and get it in `on_reply`. For a timer, set `link.wake_at`. JSON goes out in Go's form: build it with `object`, `text`, `list`.
 
 ## Tests
+
+`golden/` has what the Go package did with a fake CLI, and the tests check that this one does the same: see `golden/README.md`.
 
 `HostEnv.sealed` knows no program outside its own `PATH` and `HOME`. Use it in every test, with a temporary `HOME`: the real CLIs are installed on developers' machines.
 

@@ -1,0 +1,476 @@
+/// Finds the sessions that Claude Code and Codex keep on this machine, and reads them as threads.
+/// Files are only read.
+namespace nova.provider
+
+pub struct ImporterOptions {
+    /// The user's home, where the two roots are unless they're given. With neither, nothing is looked at.
+    pub home: str = ""
+    /// Blank for `~/.claude/projects`.
+    pub claude_root: str = ""
+    /// Blank for `~/.codex/sessions`.
+    pub codex_root: str = ""
+    /// `claude` or `codex`; empty for both.
+    pub sources: Vec<str> = []
+    /// The candidates' IDs or paths that were imported before.
+    pub imported: Vec<str> = []
+    /// The most candidates to return; 0 for all.
+    pub limit: u64 = 0
+}
+
+/// A session as Nova stores it.
+@derive(nova.protocol.Wire)
+pub struct ImportedSession {
+    pub candidate: nova.protocol.ImportCandidate = nova.protocol.ImportCandidate {}
+    pub provider_session_id: str = ""
+    pub thread: nova.protocol.Thread = nova.protocol.Thread {}
+    pub messages: Vec<nova.protocol.Message> = []
+    pub turn_items: Vec<nova.protocol.TurnItem> = []
+}
+
+/// The sessions on this machine, the latest first. Files that can't be read, and those without
+/// messages, are left out.
+pub fn discover_sessions(o: ImporterOptions) -> Vec<nova.protocol.ImportCandidate> needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let wanted = [folded(s) for s in o.sources]
+    let imported: Map<str, bool> = Map.new()
+    for id in o.imported { imported.insert(id.clone(), true) }
+    let out: Vec<nova.protocol.ImportCandidate> = []
+    for x in [(CLAUDE_DRIVER_ID, o.claude_root.clone(), "/.claude/projects"), (CODEX_DRIVER_ID, o.codex_root.clone(), "/.codex/sessions")] {
+        if !wanted.is_empty() && !wanted.contains(x.0) { continue }
+        let root = trimmed(x.1)
+        if root.is_empty() && !o.home.is_empty() { root = "${o.home}${x.2}" }
+        if !root.is_empty() { find_sessions(x.0, root, imported, mut out)? }
+    }
+    out.sort_by(|a: nova.protocol.ImportCandidate, b: nova.protocol.ImportCandidate| -> Ordering { b.updated_at.cmp(a.updated_at).then(a.id.cmp(b.id)) })
+    if o.limit > 0 && out.len() > o.limit { out.truncate(o.limit) }
+    out
+}
+
+priv fn find_sessions(source: str, root: str, imported: Map<str, bool>, mut out: Vec<nova.protocol.ImportCandidate>) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root))) {
+        .Ok(st) => if !(st.kind is .Dir) { return },
+        .Err(e) => { if e.kind is .NotFound { return }; fail Error.failed("stat $source root $root: stat $root: ${io_text(e.kind)}") },
+    }
+    // A link isn't followed, not even as the root.
+    if (try std.sys.Fs.lstat(root)) is .Ok(st) && st.kind is .Symlink { return }
+    find_in(source, root, imported, mut out)?
+}
+
+priv fn find_in(source: str, dir: str, imported: Map<str, bool>, mut out: Vec<nova.protocol.ImportCandidate>) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        check_cancelled()?
+        let path = std.path.join(dir, entry.name)
+        if entry.kind is .Dir { find_in(source, path, imported, mut out)?; continue }
+        if !same_fold(extension(entry.name), ".jsonl") { continue }
+        let st = std.sys.Fs.lstat(path) ?? continue
+        if st.len == 0 { continue }
+        match (try read_transcript(source, path, nova.protocol.Time.from_unix_nanos(st.modified.ns))) {
+            .Ok(.Some(x)) => {
+                let found = x.candidate.clone()
+                found.already_imported = imported.contains(found.id) || imported.contains(path)
+                out.push(found)
+            },
+            .Ok(.None) => (),
+            .Err(e) => if e.kind == .Cancelled { fail e.clone() },
+        }
+    }
+}
+
+/// Reads a candidate's session.
+pub fn read_session(candidate: nova.protocol.ImportCandidate) -> ImportedSession needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    check_cancelled()?
+    let source = folded(candidate.source)
+    if source.is_empty() {
+        source = if candidate.id.starts_with("claude:") { CLAUDE_DRIVER_ID } else if candidate.id.starts_with("codex:") { CODEX_DRIVER_ID } else { "" }
+    }
+    if source != CLAUDE_DRIVER_ID && source != CODEX_DRIVER_ID { fail Error.failed("unsupported import source ${nova.protocol.go_quoted(candidate.source)}") }
+    let path = candidate.source_path.clone()
+    let st = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(x) => x,
+        .Err(e) => fail Error.failed("stat session $path: stat $path: ${io_text(e.kind)}"),
+    }
+    let at = if candidate.updated_at.is_zero() { nova.protocol.Time.from_unix_nanos(st.modified.ns) } else { candidate.updated_at.utc() }
+    let out = read_transcript(source, path, at)? ?? fail Error.failed("session $path has no messages")
+    if !candidate.id.is_empty() { out.candidate.id = candidate.id.clone() }
+    out.candidate.already_imported = candidate.already_imported
+    out
+}
+
+/// What was read of a session so far.
+priv struct Transcript {
+    source: str
+    thread_id: str
+    run_id: str
+    session_id: str = ""
+    cwd: str = ""
+    branch: str = ""
+    model_id: str = ""
+    title: str = ""
+    first_user: str = ""
+    first: nova.protocol.Time = nova.protocol.Time {}
+    last: nova.protocol.Time = nova.protocol.Time {}
+    messages: Vec<nova.protocol.Message> = []
+    /// Codex tells some sessions only as events.
+    events: Vec<nova.protocol.Message> = []
+    items: Vec<nova.protocol.TurnItem> = []
+    /// Where a tool call is in `items`.
+    item_at: Map<str, u64> = Map.new()
+    reasoning: str = ""
+    /// Claude: whether a line isn't a subagent's.
+    has_main: bool = false
+}
+
+priv fn read_transcript(source: str, path: str, fallback: nova.protocol.Time) -> Option<ImportedSession> needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let t = Transcript { source: source.clone(), thread_id: new_id("thr_"), run_id: new_id("run_") }
+    if (try each_line(path, mut t, fallback)) is .Err(e) { fail e.clone() }
+
+    if t.messages.is_empty() { t.messages = t.events.clone() }
+    let name = base_name(path)
+    if t.messages.is_empty() || (source == CLAUDE_DRIVER_ID && !t.has_main && name.starts_with("agent-")) { return .None }
+    if t.session_id.is_empty() { t.session_id = name[..name.len() - extension(name).len()].clone() }
+    if t.cwd.is_empty() && source == CLAUDE_DRIVER_ID {
+        // `/Users/me/repo` is kept in `-Users-me-repo`.
+        let dir = base_name(std.path.parent(path) ?? "")
+        if dir.starts_with("-") { t.cwd = dir.replace("-", "/") }
+    }
+    t.title = first_non_empty([t.title.clone(), clean_title(t.first_user), t.session_id.clone()])
+    if t.first.is_zero() { t.first = fallback }
+    if t.last.is_zero() { t.last = fallback }
+    .Some(ImportedSession {
+        candidate: nova.protocol.ImportCandidate {
+            id: "$source:${t.session_id}", source: source.clone(), source_path: path.clone(), title: t.title.clone(), project_path: t.cwd.clone(),
+            message_count: t.messages.len().to_i64(), updated_at: t.last,
+        },
+        provider_session_id: t.session_id.clone(),
+        thread: nova.protocol.Thread {
+            id: t.thread_id.clone(), kind: .Thread, title: t.title.clone(), status: .Idle, provider_id: source.clone(), model_id: t.model_id.clone(),
+            worktree_path: t.cwd.clone(), branch: t.branch.clone(), last_message_at: .Some(t.last), created_at: t.first, updated_at: t.last,
+        },
+        messages: t.messages.clone(), turn_items: t.items.clone(),
+    })
+}
+
+/// Reads the file a piece at a time, since sessions can be very long.
+priv fn each_line(path: str, mut t: Transcript, fallback: nova.protocol.Time) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let fd = match (try std.sys.Fs.open(path, .Read)) { .Ok(x) => x, .Err(e) => fail Error.failed("open $path: ${io_text(e.kind)}") }
+    defer std.sys.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let is_over = false
+    while !is_over {
+        check_cancelled()?
+        let from = buf.len()
+        is_over = match (try std.sys.Fs.read_some(fd, mut buf)) { .Ok(n) => n == 0, .Err(e) => fail Error.failed("read $path: ${io_text(e.kind)}") }
+        let b: [u8] = buf.view_of()
+        let start: u64 = 0
+        for at in from..b.len() {
+            if b[at] == '\n' {
+                read_line(mut t, go_lossy(b[start..at]), fallback)
+                start = at + 1
+            }
+        }
+        if is_over { read_line(mut t, go_lossy(b[start..]), fallback) } else if start > 0 {
+            let rest = std.bytes.Bytes.with_capacity(b.len() - start)
+            rest.push_bytes(b[start..])
+            buf = rest
+        }
+    }
+}
+
+priv fn read_line(mut t: Transcript, raw: str, fallback: nova.protocol.Time) needs { std.sys.Random } {
+    let line = trimmed(raw)
+    if line.is_empty() { return }
+    if t.source == CODEX_DRIVER_ID { read_codex_line(mut t, line, fallback) } else { read_claude_line(mut t, line, fallback) }
+}
+
+/// A time as the CLIs write it; one without a zone is in UTC.
+priv fn time_or(s: str, fallback: nova.protocol.Time) -> nova.protocol.Time { iso_time(.Some(s.clone())) ?? fallback }
+
+priv fn saw_time(mut t: Transcript, at: nova.protocol.Time) {
+    if at.is_zero() { return }
+    if t.first.is_zero() || at < t.first { t.first = at }
+    if at > t.last { t.last = at }
+}
+
+/// The first line of `s` as a title.
+priv fn clean_title(s: str) -> str {
+    let all = trimmed(s)
+    truncate_preview(joined_fields(all.split("\n")[0]), 80)
+}
+
+priv fn is_blank(s: str) -> bool { trimmed(s).is_empty() }
+
+priv fn told(t: Transcript, id: str, role: nova.protocol.MessageRole, body: str, at: nova.protocol.Time) -> nova.protocol.Message needs { std.sys.Random } {
+    nova.protocol.Message {
+        id: if id.is_empty() { new_id("msg_") } else { id.clone() }, thread_id: t.thread_id.clone(), run_id: t.run_id.clone(), role: role.clone(), status: "complete", text: body.clone(),
+        created_at: at, updated_at: at,
+    }
+}
+
+/// Adds a tool call. It counts as done until its result says otherwise.
+priv fn add_item(mut t: Transcript, id: str, name: str, message_id: str, raw_input: str, at: nova.protocol.Time) {
+    let input = parse_object(raw_input)
+    t.item_at.insert(id.clone(), t.items.len())
+    t.items.push(nova.protocol.TurnItem {
+        id: id.clone(), thread_id: t.thread_id.clone(), run_id: t.run_id.clone(), message_id: message_id.clone(), ordinal: t.items.len().to_i64(), kind: classify_tool_kind(name),
+        phase: .Done, tool_call_id: id.clone(), tool_name: name.clone(), title: name.clone(), input_summary: summarize_tool_input(name, input, raw_input),
+        touched_paths: touched_paths(input), created_at: at, updated_at: at,
+    })
+}
+
+// Claude Code
+
+@derive(nova.protocol.Wire)
+priv struct ClaudeRecord {
+    r#type: str = ""
+    uuid: str = ""
+    session_id: str = ""
+    cwd: str = ""
+    git_branch: str = ""
+    timestamp: str = ""
+    summary: str = ""
+    is_sidechain: bool = false
+    message: nova.protocol.RawJson = nova.protocol.RawJson.none()
+}
+
+@derive(nova.protocol.Wire)
+priv struct ClaudeSaid {
+    model: str = ""
+    content: nova.protocol.RawJson = nova.protocol.RawJson.none()
+    usage: nova.protocol.RawJson = nova.protocol.RawJson.none()
+}
+
+/// What counts of a user's message.
+@derive(nova.protocol.Wire)
+priv struct ClaudeContent { content: nova.protocol.RawJson = nova.protocol.RawJson.none() }
+
+@derive(nova.protocol.Wire)
+priv struct SessionTokens {
+    @nova.protocol.Wire(name: "input_tokens") input: i64 = 0
+    @nova.protocol.Wire(name: "output_tokens") output: i64 = 0
+    @nova.protocol.Wire(name: "cache_read_input_tokens") cache_read: i64 = 0
+    @nova.protocol.Wire(name: "cache_creation_input_tokens") cache_write: i64 = 0
+}
+
+@derive(nova.protocol.Wire)
+priv struct ClaudeUserPart {
+    r#type: str = ""
+    text: str = ""
+    @nova.protocol.Wire(name: "tool_use_id") tool_use_id: str = ""
+    content: nova.protocol.RawJson = nova.protocol.RawJson.none()
+    @nova.protocol.Wire(name: "is_error") is_error: bool = false
+}
+
+@derive(nova.protocol.Wire)
+priv struct ClaudeReplyPart {
+    r#type: str = ""
+    text: str = ""
+    thinking: str = ""
+    id: str = ""
+    name: str = ""
+    input: nova.protocol.RawJson = nova.protocol.RawJson.none()
+}
+
+priv fn read_claude_line(mut t: Transcript, line: str, fallback: nova.protocol.Time) needs { std.sys.Random } {
+    let x = nova.protocol.decode<ClaudeRecord>(line) ?? return
+    if t.session_id.is_empty() { t.session_id = x.session_id.clone() }
+    if t.cwd.is_empty() { t.cwd = x.cwd.clone() }
+    if t.branch.is_empty() { t.branch = x.git_branch.clone() }
+    let at = time_or(x.timestamp, fallback)
+    saw_time(mut t, at)
+    match x.r#type {
+        "summary" => if t.title.is_empty() { t.title = clean_title(x.summary) },
+        "user" => {
+            if !x.is_sidechain { t.has_main = true }
+            claude_user(mut t, x, at)
+        },
+        "assistant" => {
+            if !x.is_sidechain { t.has_main = true }
+            claude_reply(mut t, x, at)
+        },
+        _ => (),
+    }
+}
+
+priv fn claude_user(mut t: Transcript, x: ClaudeRecord, at: nova.protocol.Time) needs { std.sys.Random } {
+    let raw = (nova.protocol.decode<ClaudeContent>(x.message.text()) ?? return).content.text()
+    let plain: Option<str> = (try nova.protocol.decode<str>(raw)).ok()
+    let said: Vec<str> = []
+    if plain is .Some(s) { said.push(s.clone()) } else {
+        for p in nova.protocol.decode<Vec<ClaudeUserPart>>(raw) ?? [] {
+            if p.r#type == "text" && !is_blank(p.text) { said.push(p.text.clone()) }
+            if p.r#type == "tool_result" && t.item_at.lookup(p.tool_use_id) is .Some(i) {
+                let shown = truncate_preview(content_text(p.content.text()), 500)
+                t.items[i].output_preview = shown.clone()
+                t.items[i].updated_at = at
+                t.items[i].phase = if p.is_error { .Failed } else { .Done }
+                if p.is_error { t.items[i].error = shown }
+            }
+        }
+    }
+    let body = std.text.join(said, "\n")
+    if is_blank(body) { return }
+    if t.first_user.is_empty() { t.first_user = body.clone() }
+    t.messages.push(told(t, x.uuid, .User, body, at))
+}
+
+priv fn claude_reply(mut t: Transcript, x: ClaudeRecord, at: nova.protocol.Time) needs { std.sys.Random } {
+    let m = nova.protocol.decode<ClaudeSaid>(x.message.text()) ?? return
+    if !m.model.is_empty() { t.model_id = m.model.clone() }
+    let id = if x.uuid.is_empty() { new_id("msg_") } else { x.uuid.clone() }
+    let said: Vec<str> = []
+    let thought: Vec<str> = []
+    let plain: Option<str> = (try nova.protocol.decode<str>(m.content.text())).ok()
+    if plain is .Some(s) { said.push(s.clone()) } else {
+        for p in nova.protocol.decode<Vec<ClaudeReplyPart>>(m.content.text()) ?? [] {
+            match p.r#type {
+                "text" => if !p.text.is_empty() { said.push(p.text.clone()) },
+                "thinking" => if !p.thinking.is_empty() { thought.push(p.thinking.clone()) },
+                "tool_use" => add_item(mut t, if p.id.is_empty() { new_id("item_") } else { p.id.clone() }, p.name, id, p.input.text(), at),
+                _ => (),
+            }
+        }
+    }
+    let (body, reasoning) = (std.text.join(said, "\n"), std.text.join(thought, "\n"))
+    if is_blank(body) && is_blank(reasoning) { return }
+    let out = told(t, id, .Assistant, body, at)
+    out.reasoning = reasoning
+    out.model_id = m.model.clone()
+    out.usage = told_usage(m.usage.text())
+    t.messages.push(out)
+}
+
+priv fn told_usage(raw: str) -> Option<nova.protocol.TokenUsage> {
+    let u = nova.protocol.decode<SessionTokens>(raw) ?? return .None
+    let total = u.input + u.output + u.cache_read + u.cache_write
+    if total == 0 { return .None }
+    .Some(nova.protocol.TokenUsage {
+        input_tokens: u.input, output_tokens: u.output, cache_read_tokens: u.cache_read, cache_write_tokens: u.cache_write, total_tokens: total,
+    })
+}
+
+// Codex
+
+@derive(nova.protocol.Wire)
+priv struct CodexRecord {
+    timestamp: str = ""
+    r#type: str = ""
+    role: str = ""
+    content: nova.protocol.RawJson = nova.protocol.RawJson.none()
+    payload: nova.protocol.RawJson = nova.protocol.RawJson.none()
+}
+
+@derive(nova.protocol.Wire)
+priv struct CodexGit { branch: str = "" }
+
+@derive(nova.protocol.Wire)
+priv struct CodexMeta { id: str = "", timestamp: str = "", cwd: str = "", model: str = "", git: CodexGit = CodexGit {} }
+
+@derive(nova.protocol.Wire)
+priv struct CodexContext { cwd: str = "", model: str = "" }
+
+@derive(nova.protocol.Wire)
+priv struct SessionItem {
+    r#type: str = ""
+    id: str = ""
+    role: str = ""
+    content: nova.protocol.RawJson = nova.protocol.RawJson.none()
+    summary: Vec<TextPart> = []
+    name: str = ""
+    @nova.protocol.Wire(name: "call_id") call_id: str = ""
+    arguments: str = ""
+    input: str = ""
+    output: str = ""
+}
+
+@derive(nova.protocol.Wire)
+priv struct CodexEvent { r#type: str = "", message: str = "", text: str = "" }
+
+priv fn read_codex_line(mut t: Transcript, line: str, fallback: nova.protocol.Time) needs { std.sys.Random } {
+    let x = nova.protocol.decode<CodexRecord>(line) ?? return
+    let at = time_or(x.timestamp, fallback)
+    saw_time(mut t, at)
+    let raw = x.payload.text()
+    match x.r#type {
+        "session_meta" => {
+            let m = nova.protocol.decode<CodexMeta>(raw) ?? return
+            t.session_id = first_non_empty([m.id.clone(), t.session_id.clone()])
+            t.cwd = first_non_empty([m.cwd.clone(), t.cwd.clone()])
+            t.model_id = first_non_empty([m.model.clone(), t.model_id.clone()])
+            t.branch = first_non_empty([m.git.branch.clone(), t.branch.clone()])
+            saw_time(mut t, time_or(m.timestamp, at))
+        },
+        "turn_context" => {
+            let m = nova.protocol.decode<CodexContext>(raw) ?? return
+            t.cwd = first_non_empty([t.cwd.clone(), m.cwd.clone()])
+            t.model_id = first_non_empty([m.model.clone(), t.model_id.clone()])
+        },
+        "response_item" => codex_item(mut t, nova.protocol.decode<SessionItem>(raw) ?? return, at),
+        "event_msg" => codex_event(mut t, nova.protocol.decode<CodexEvent>(raw) ?? return, at),
+        // Old sessions have the messages themselves as lines.
+        _ => if x.role == "user" || x.role == "assistant" { t.messages.push(codex_said(mut t, "", x.role, parts_text(x.content.text()), at) ?? return) },
+    }
+}
+
+/// The text of a Codex message, or blank.
+priv fn parts_text(raw: str) -> str {
+    if (try nova.protocol.decode<str>(raw)) is .Ok(s) { return s.clone() }
+    std.text.join([p.text.clone() for p in nova.protocol.decode<Vec<TextPart>>(raw) ?? [] if !p.text.is_empty()], "\n")
+}
+
+/// A message of the user, or of the agent for any other role.
+priv fn codex_said(mut t: Transcript, id: str, role: str, body: str, at: nova.protocol.Time) -> Option<nova.protocol.Message> needs { std.sys.Random } {
+    if is_blank(body) { return .None }
+    let is_user = same_fold(role, "user")
+    if is_user && t.first_user.is_empty() { t.first_user = body.clone() }
+    let m = told(t, id, if is_user { .User } else { .Assistant }, body, at)
+    m.model_id = t.model_id.clone()
+    .Some(m)
+}
+
+priv fn codex_item(mut t: Transcript, x: SessionItem, at: nova.protocol.Time) needs { std.sys.Random } {
+    match x.r#type {
+        "message" => {
+            // Instructions that Codex put in itself.
+            if same_fold(x.role, "system") || same_fold(x.role, "developer") { return }
+            let m = codex_said(mut t, x.id, x.role, parts_text(x.content.text()), at) ?? return
+            if m.role is .Assistant {
+                m.reasoning = t.reasoning.clone()
+                t.reasoning = ""
+            }
+            t.messages.push(m)
+        },
+        "reasoning" => for s in x.summary { if !s.text.is_empty() { codex_thought(mut t, s.text) } },
+        "function_call" | "custom_tool_call" => {
+            let id = first_non_empty([x.call_id.clone(), x.id.clone()])
+            if id.is_empty() { id = new_id("item_") }
+            add_item(mut t, id, x.name, "", if x.arguments.is_empty() { x.input.clone() } else { x.arguments.clone() }, at)
+        },
+        "function_call_output" | "custom_tool_call_output" => if t.item_at.lookup(x.call_id) is .Some(i) {
+            t.items[i].output_preview = truncate_preview(x.output, 500)
+            t.items[i].updated_at = at
+        },
+        _ => (),
+    }
+}
+
+priv fn codex_thought(mut t: Transcript, s: str) {
+    if !t.reasoning.is_empty() { t.reasoning.push("\n") }
+    t.reasoning.push(s)
+}
+
+priv fn codex_event(mut t: Transcript, x: CodexEvent, at: nova.protocol.Time) needs { std.sys.Random } {
+    let body = first_non_empty([x.message.clone(), x.text.clone()])
+    if is_blank(body) { return }
+    match x.r#type {
+        "user_message" => {
+            if t.first_user.is_empty() { t.first_user = body.clone() }
+            t.events.push(told(t, "", .User, body, at))
+        },
+        "agent_message" => {
+            let m = told(t, "", .Assistant, body, at)
+            m.model_id = t.model_id.clone()
+            t.events.push(m)
+        },
+        "agent_reasoning" => codex_thought(mut t, body),
+        _ => (),
+    }
+}

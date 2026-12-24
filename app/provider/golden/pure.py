@@ -64,6 +64,41 @@ def segments():
     names = ["System prompt", "MCP tools", "Memory files", "Custom agents", "Messages", "Free space", "Tools (deferred)", "Skills", "?"]
     return {"isAutoCompactEnabled": True, "categories": [{"id": r.choice(ids), "name": r.choice(names), "tokens": r.choice([0, -5, 10, 700, 12345]), "kind": r.choice(["", "", "used", "free", "deferred"]), "isDeferred": r.random() < .1} for _ in range(r.randint(0, 8))], "messageBreakdown": num({"toolCallTokens": r.choice([0, 5, 9000]), "toolResultTokens": r.choice([-9, 7])})}
 def tokens(): return {k: v for k, v in {"input_tokens": num(0, 5), "output_tokens": num(0, 7), "cache_read_input_tokens": num(11), "cache_creation_input_tokens": num(13), "cache_creation": num({"ephemeral_1h_input_tokens": r.choice([0, 5]), "ephemeral_5m_input_tokens": r.choice([0, 5, 6])}), "service_tier": "x"}.items() if v is not None or r.random() < .1}
+# Sessions as Claude Code and Codex keep them, now and then with a wrong or missing part.
+def some(d, p=.85):
+    d = {k: v for k, v in d.items() if r.random() < p}
+    if r.random() < .04 and d: d[r.choice(list(d))] = r.choice([None, 5, "x", [], {}, True])
+    return d
+def stamp(): return r.choice(["2026-11-28T10:%02d:%02d%s" % (r.randint(0, 59), r.randint(0, 59), r.choice(["Z", "Z", ".5Z", ".123456789Z", "+05:30", "", ".25"])), "", "soon"] if r.random() < .3 else ["2026-11-28T1%d:00:0%dZ" % (r.randint(0, 9), r.randint(0, 9))])
+SAID = ["Fix the race", "  spaced\t out \n second line", "", " ", "é" * 60, "long " * 30, "<b> & c", "\n\n"]
+def tool_name(): return r.choice(["Bash", "Read", "shell_command", "mcp__a__b", "", "apply_patch"])
+def tool_in(): return r.choice([{"command": "go test ./..."}, {"file_path": "/a.go", "paths": ["b", 5]}, {}, None, "text", ["x"]])
+def claude_line():
+    content = lambda parts: r.choice([r.choice(SAID), r.choice(SAID), None, 5, *[[some(p()) if r.random() < .95 else 7 for p in r.choices(parts, k=r.randint(0, 4))] for _ in range(6)]])
+    user = [lambda: {"type": "text", "text": r.choice(SAID)}, lambda: {"type": "tool_result", "tool_use_id": r.choice(["t1", "t2", "t9"]), "content": r.choice(["PASS\nok", "out " * 200, [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}], None, {"k": 1}]), "is_error": r.random() < .3}, lambda: {"type": "image"}]
+    reply = [user[0], lambda: {"type": "thinking", "thinking": r.choice(SAID)}, lambda: {"type": "tool_use", "id": r.choice(["t1", "t2", ""]), "name": tool_name(), "input": tool_in()}]
+    usage = lambda: r.choice([None, some({"input_tokens": r.choice([0, 100]), "output_tokens": r.choice([0, 40]), "cache_read_input_tokens": 7, "cache_creation_input_tokens": r.choice([0, 3])}, .6)])
+    kind = r.choice(["summary", "user", "user", "assistant", "assistant", "assistant", "system"])
+    m = some({"role": kind, "content": content(user)}) if kind == "user" else some({"model": r.choice(["claude-opus-5-5", "claude-sonnet-5-5", ""]), "content": content(reply), "usage": usage()})
+    return some({"type": kind, "uuid": r.choice(["", "u%d" % r.randint(1, 99)]), "sessionId": r.choice(["s-1", "s-2", ""]), "cwd": r.choice(["/w/repo", ""]), "gitBranch": r.choice(["main", ""]), "timestamp": stamp(), "summary": r.choice(SAID), "isSidechain": r.random() < .5, "message": m}, .93)
+def codex_line():
+    parts = lambda: r.choice([r.choice(SAID), None, 5, *[[some({"type": "input_text", "text": r.choice(SAID)}) for _ in range(r.randint(0, 3))] for _ in range(5)]])
+    kind = r.choice(["session_meta", "turn_context", "response_item", "response_item", "response_item", "response_item", "event_msg", "event_msg", "", "old"])
+    if kind == "session_meta": p = {"id": r.choice(["c-1", "c-2", ""]), "timestamp": stamp(), "cwd": r.choice(["/w/app", "/w/b", ""]), "model": r.choice(["gpt-5.5", ""]), "git": r.choice([None, {"branch": "feat/x"}, {}])}
+    elif kind == "turn_context": p = {"cwd": "/w/ctx", "model": r.choice(["gpt-6", ""])}
+    elif kind == "response_item": p = r.choice([lambda: {"type": "message", "id": r.choice(["m1", ""]), "role": r.choice(["user", "User", "assistant", "assistant", "system", "Developer", ""]), "content": parts()}, lambda: {"type": "reasoning", "summary": [some({"type": "summary_text", "text": r.choice(SAID)}) for _ in range(2)]},
+        lambda: {"type": r.choice(["function_call", "custom_tool_call"]), "id": r.choice(["f1", ""]), "call_id": r.choice(["k1", "k2", ""]), "name": tool_name(), "arguments": r.choice(["", J(tool_in())]), "input": r.choice(["", "*** patch", J(tool_in())])}, lambda: {"type": r.choice(["function_call_output", "custom_tool_call_output"]), "call_id": r.choice(["k1", "k2", "k9"]), "output": r.choice(["ok", "out " * 200, ""])}])()
+    else: p = {"type": r.choice(["user_message", "agent_message", "agent_reasoning", "token_count"]), "message": r.choice(SAID), "text": r.choice(SAID)}
+    return some({"timestamp": stamp(), "type": kind, "role": r.choice(["user", "assistant", "User", ""]) if kind in ("", "old") else None, "content": parts(), "payload": some(p)}, .95)
+def session(line):
+    lines = [J(line()) for _ in range(r.randint(0, 14))]
+    if r.random() < .2: lines.insert(r.randint(0, len(lines)), r.choice(["{corrupt", "", "  ", "5", "null", "[]"]))
+    return "\n".join(lines) + r.choice(["", "\n", "\r\n"])
+def imports():
+    files = [["claude/" + n, session(claude_line)] for n in r.sample(["-w-my-repo/s-1.jsonl", "-w-my-repo/agent-7.jsonl", "plain/x.JSONL", "-w/deep/er/y.z.jsonl", "-w/note.txt", "top.jsonl"], r.randint(0, 5))]
+    files += [["codex/" + n, session(codex_line)] for n in r.sample(["2026/11/28/rollout-1.jsonl", "2026/11/29/rollout-2.jsonl", "a.jsonl", "b.json"], r.randint(0, 4))]
+    links = [["claude/link.jsonl", files[0][0]], ["claude/-dir.jsonl", "codex"]] if files and r.random() < .15 else []
+    return {"files": files, "links": links, "sources": r.choice([[], [], [], [" Claude "], ["codex"], ["codex", "claude"], ["x"]]), "imported": r.sample(["claude:s-1", "codex:c-1", "@HOME@/claude/top.jsonl"], r.randint(0, 2)), "limit": r.choice([0, 0, 0, 2])}
 out = []
 def add(fn, make, n): out.extend([fn, make()] for _ in range(n))
 add("policy", policy, 500); add("suggestion", lambda: words(6), 300); add("models", lambda: [wire_model() for _ in range(r.randint(0, 5))], 200)
@@ -71,4 +106,5 @@ add("claude_event", limits, 200); add("claude_usage", usage, 200); add("codex_up
 add("codex_read", lambda: {"rateLimits": num(codex(), codex()), **({"rateLimitsByLimitId": {"codex": codex()}} if r.random() < .4 else {})}, 100)
 add("tool", lambda: [r.choice(NAMES), tool()], 300); add("image", image, 150); add("segments", segments, 150); add("tokens", tokens, 100)
 add("uuid", lambda: r.choice(["11111111-2222-4333-8444-555555555555", "11111111222243338444555555555555", "{11111111-2222-4333-8444-555555555555}", "urn:uuid:11111111-2222-4333-8444-55555555555A", "11111111-2222-4333-8444-55555555555g", "11111111-2222-4333-8444_555555555555", "steer_1", ""]), 20)
+add("import", imports, 120)
 print("[\n" + ",\n".join(J(x) for x in out) + "\n]")
