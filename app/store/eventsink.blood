@@ -1,0 +1,363 @@
+/// The event sink: orchestrator decisions committed atomically with their events, an idempotence
+/// receipt and durable side effects, then replayed and worked off from here.
+namespace nova.store
+
+@derive(Eq, Show, nova.protocol.WireText, nova.protocol.Wire)
+pub enum OutboxStatus {
+    Pending,
+    Claimed,
+    Completed,
+    Failed,
+    Retired,
+    Unknown(str),
+}
+
+priv const DEFAULT_REPLAY_LIMIT: u64 = 128
+priv const DEFAULT_MAX_ATTEMPTS: i64 = 5
+
+/// One row of the bounded replay log.
+@derive(Eq, Show, nova.protocol.Wire)
+pub struct StoredEvent {
+    pub seq: i64 = 0,
+    @nova.protocol.Wire(omitempty: true) pub thread_id: str = "",
+    @nova.protocol.Wire(omitempty: true) pub run_id: str = "",
+    pub event_type: str = "",
+    pub payload: nova.protocol.RawJson,
+    pub occurred_at: nova.protocol.Time = nova.protocol.Time {},
+}
+
+/// An event to append in [[commit_events]].
+@derive(Eq, Show)
+pub struct EventInput {
+    /// The request's thread when empty.
+    pub thread_id: str = "",
+    pub run_id: str = "",
+    pub event_type: str = "",
+    /// JSON text; "" is `{}`.
+    pub payload: str = "",
+    /// The time of the commit when zero.
+    pub occurred_at: nova.protocol.Time = nova.protocol.Time {},
+}
+
+/// Proof that a client's command was accepted, so a retry isn't applied twice.
+@derive(Eq, Show, nova.protocol.Wire)
+pub struct CommandReceipt {
+    pub command_id: str = "",
+    @nova.protocol.Wire(omitempty: true) pub thread_id: str = "",
+    pub command_type: str = "",
+    pub result_seq: i64 = 0,
+    pub status: str = "",
+    @nova.protocol.Wire(omitempty: true) pub error: str = "",
+    pub accepted_at: nova.protocol.Time = nova.protocol.Time {},
+}
+
+/// A side effect to enqueue in [[commit_events]].
+@derive(Eq, Show)
+pub struct EffectInput {
+    /// The request's thread when empty.
+    pub thread_id: str = "",
+    pub kind: str = "",
+    /// JSON text; "" is `{}`.
+    pub payload: str = "",
+    /// Whether it can run again after a crash.
+    pub replay_safe: bool = false,
+    /// 5 when 0.
+    pub max_attempts: i64 = 0,
+    /// The time of the commit when zero.
+    pub available_at: nova.protocol.Time = nova.protocol.Time {},
+}
+
+/// One row of `effect_outbox`.
+@derive(Eq, Show, nova.protocol.Wire)
+pub struct OutboxEffect {
+    pub id: i64 = 0,
+    @nova.protocol.Wire(omitempty: true) pub thread_id: str = "",
+    pub kind: str = "",
+    pub payload: nova.protocol.RawJson,
+    pub replay_safe: bool = false,
+    pub attempts: i64 = 0,
+    pub max_attempts: i64 = 0,
+    pub status: OutboxStatus = .Unknown(""),
+    @nova.protocol.Wire(omitempty: true) pub last_error: str = "",
+    pub created_at: nova.protocol.Time = nova.protocol.Time {},
+    pub available_at: nova.protocol.Time = nova.protocol.Time {},
+    pub updated_at: nova.protocol.Time = nova.protocol.Time {},
+}
+
+/// Everything one decision writes, in one transaction.
+pub struct CommitRequest {
+    /// Makes the commit idempotent when set.
+    pub command_id: str = "",
+    /// `command` when empty.
+    pub command_type: str = "",
+    pub thread_id: str = "",
+    /// Changes to the tables clients read.
+    pub statements: Vec<sql.Query> = [],
+    pub events: Vec<EventInput> = [],
+    pub effects: Vec<EffectInput> = [],
+}
+
+@derive(Eq, Show)
+pub struct CommitResult {
+    /// The command was accepted before, and nothing was written.
+    pub duplicate: bool = false,
+    pub receipt: Option<CommandReceipt> = .None,
+    pub events: Vec<StoredEvent> = [],
+    pub effect_ids: Vec<i64> = [],
+}
+
+priv fn payload_text(text: str) -> str {
+    let t = text.trim()
+    if t.is_empty() { "{}" } else { t }
+}
+
+priv fn raw_json(text: str) -> nova.protocol.RawJson { nova.protocol.RawJson.parse(text) ?? nova.protocol.RawJson.zero() }
+
+priv fn or_text(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+priv fn receipt_query(command_id: str) -> sql.Query {
+    sql"SELECT command_id, thread_id, command_type, result_seq, status, error, accepted_at
+		FROM command_receipts WHERE command_id = $command_id"
+}
+
+priv fn scan_receipt(r: sql.Record) -> CommandReceipt {
+    CommandReceipt {
+        command_id: text_at(r, 0),
+        thread_id: text_at(r, 1),
+        command_type: text_at(r, 2),
+        result_seq: int_at(r, 3),
+        status: text_at(r, 4),
+        error: text_at(r, 5),
+        accepted_at: time_at(r, 6),
+    }
+}
+
+priv fn commit_in(w: Writer, req: CommitRequest) -> CommitResult needs { nova.store.sqlite.Sqlite, std.sys.Clock } fails { Error } {
+    if !req.command_id.is_empty() {
+        if w.read_first(receipt_query(req.command_id))? is .Some(r) {
+            return CommitResult { duplicate: true, receipt: .Some(scan_receipt(r)) }
+        }
+    }
+    let at = now()
+    let at_ns = time_ns(at)
+    for q in req.statements { let _ = w.write(q)? }
+
+    let out = CommitResult {}
+    for ev in req.events {
+        let occurred = if ev.occurred_at.is_zero() { at } else { ev.occurred_at }
+        let payload = payload_text(ev.payload)
+        let thread_id = or_text(ev.thread_id, req.thread_id)
+        let done = w.write(sql"INSERT INTO events (thread_id, run_id, event_type, payload_json, occurred_at)
+			      VALUES ($thread_id, ${ev.run_id}, ${ev.event_type}, $payload, ${time_ns(occurred)})")?
+        out.events.push(StoredEvent {
+            seq: done.last_id,
+            thread_id,
+            run_id: ev.run_id.clone(),
+            event_type: ev.event_type.clone(),
+            payload: raw_json(payload),
+            occurred_at: occurred,
+        })
+    }
+
+    if !req.command_id.is_empty() {
+        let result_seq = w.read_int(sql"SELECT COALESCE(MAX(seq), 0) FROM events")?
+        let command_type = or_text(req.command_type, "command")
+        let _ = w.write(sql"INSERT INTO command_receipts (command_id, thread_id, command_type, result_seq, status, error, accepted_at)
+			      VALUES (${req.command_id}, ${req.thread_id}, $command_type, $result_seq, 'accepted', '', $at_ns)")?
+        out.receipt = .Some(CommandReceipt {
+            command_id: req.command_id.clone(),
+            thread_id: req.thread_id.clone(),
+            command_type,
+            result_seq,
+            status: "accepted",
+            accepted_at: at,
+        })
+    }
+
+    for ef in req.effects {
+        let available = if ef.available_at.is_zero() { at_ns } else { time_ns(ef.available_at) }
+        let max_attempts = if ef.max_attempts <= 0 { DEFAULT_MAX_ATTEMPTS } else { ef.max_attempts }
+        let done = w.write(sql"INSERT INTO effect_outbox
+			      (thread_id, kind, payload_json, replay_safe, attempts, max_attempts, status, last_error, created_at, available_at, updated_at)
+			      VALUES (${or_text(ef.thread_id, req.thread_id)}, ${ef.kind}, ${payload_text(ef.payload)}, ${ef.replay_safe}, 0, $max_attempts, 'pending', '', $at_ns, $available, $at_ns)")?
+        out.effect_ids.push(done.last_id)
+    }
+    out
+}
+
+/// Commits `req` atomically. A `command_id` that was committed before writes nothing and returns
+/// its receipt with `duplicate` set.
+pub fn commit_events(req: CommitRequest) -> CommitResult needs { nova.store.sqlite.Sqlite, std.sys.Clock } fails { Error } {
+    if req.command_id.is_empty() && req.statements.is_empty() && req.events.is_empty() && req.effects.is_empty() { return CommitResult {} }
+    with_write(|w: Writer| -> CommitResult { commit_in(w, req)? })?
+}
+
+pub fn get_receipt(command_id: str) -> Option<CommandReceipt> needs { nova.store.sqlite.Sqlite } fails { Error } {
+    if command_id.is_empty() { return .None }
+    let row = read_first(receipt_query(command_id))?
+    if row is .Some(r) { .Some(scan_receipt(r)) } else { .None }
+}
+
+/// The newest event's `seq`, 0 when the log is empty.
+pub fn high_water_seq() -> i64 needs { nova.store.sqlite.Sqlite } fails { Error } {
+    read_int(sql"SELECT COALESCE(MAX(seq), 0) FROM events")?
+}
+
+/// A page of the replay log.
+@derive(Eq, Show)
+pub struct EventPage {
+    pub events: Vec<StoredEvent> = [],
+    /// More events match than fit, so a client that resumes should load a snapshot instead.
+    pub truncated: bool = false,
+}
+
+/// Events after `after_seq` in order, of one thread unless `thread_id` is empty. Stops at `limit`
+/// events (128 when 0) and about `max_bytes` bytes (0 is no limit).
+pub fn list_events_after(thread_id: str, after_seq: i64, limit: u64, max_bytes: u64) -> EventPage needs { nova.store.sqlite.Sqlite } fails { Error } {
+    let cap = if limit == 0 { DEFAULT_REPLAY_LIMIT } else { limit }
+    let rows = if thread_id.is_empty() {
+        read(sql"SELECT seq, thread_id, run_id, event_type, payload_json, occurred_at
+		         FROM events
+		         WHERE seq > $after_seq
+		         ORDER BY seq ASC
+		         LIMIT ${cap + 1}")?
+    } else {
+        read(sql"SELECT seq, thread_id, run_id, event_type, payload_json, occurred_at
+		         FROM events
+		         WHERE thread_id = $thread_id AND seq > $after_seq
+		         ORDER BY seq ASC
+		         LIMIT ${cap + 1}")?
+    }
+    let page = EventPage {}
+    let total: u64 = 0
+    for i in 0..rows.len() {
+        if i >= cap {
+            page.truncated = true
+            break
+        }
+        let r: view sql.Record = rows[i]
+        let payload = text_at(r, 4)
+        let ev = StoredEvent {
+            seq: int_at(r, 0),
+            thread_id: text_at(r, 1),
+            run_id: text_at(r, 2),
+            event_type: text_at(r, 3),
+            payload: raw_json(payload),
+            occurred_at: time_at(r, 5),
+        }
+        let size = payload.len() + ev.event_type.len() + ev.thread_id.len() + ev.run_id.len() + 64
+        if max_bytes > 0 && total + size > max_bytes {
+            page.truncated = true
+            break
+        }
+        total += size
+        page.events.push(ev)
+    }
+    page
+}
+
+/// Deletes events beyond the newest `keep_last`, and only those older than `older_than_ns` when
+/// it's positive. Returns how many.
+pub fn prune_events(keep_last: u64, older_than_ns: i64) -> i64 needs { nova.store.sqlite.Sqlite, std.sys.Clock } fails { Error } {
+    if keep_last == 0 && older_than_ns <= 0 { return 0 }
+    let before = now_ns() - older_than_ns
+    with_write(|w: Writer| -> i64 {
+        if keep_last == 0 { return w.write(sql"DELETE FROM events WHERE occurred_at < $before")?.rows }
+        let row = w.read_first(sql"SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET $keep_last")?
+        let .Some(r) = row else { return 0 }
+        let cutoff = int_at(r, 0)
+        if older_than_ns > 0 {
+            w.write(sql"DELETE FROM events WHERE seq <= $cutoff AND occurred_at < $before")?.rows
+        } else {
+            w.write(sql"DELETE FROM events WHERE seq <= $cutoff")?.rows
+        }
+    })?
+}
+
+priv fn scan_effect(r: sql.Record) -> OutboxEffect {
+    OutboxEffect {
+        id: int_at(r, 0),
+        thread_id: text_at(r, 1),
+        kind: text_at(r, 2),
+        payload: raw_json(text_at(r, 3)),
+        replay_safe: bool_at(r, 4),
+        attempts: int_at(r, 5),
+        max_attempts: int_at(r, 6),
+        status: OutboxStatus.from_text(text_at(r, 7)),
+        last_error: text_at(r, 8),
+        created_at: time_at(r, 9),
+        available_at: time_at(r, 10),
+        updated_at: time_at(r, 11),
+    }
+}
+
+/// Claims up to `limit` (16 when 0) pending effects of exactly `thread_id` that are due at `at`,
+/// and counts an attempt for each. "" claims only effects that belong to no thread.
+pub fn claim_outbox_effects(thread_id: str, limit: u64, at: nova.protocol.Time) -> Vec<OutboxEffect> needs { nova.store.sqlite.Sqlite } fails { Error } {
+    let at_ns = time_ns(at)
+    let cap: u64 = if limit == 0 { 16 } else { limit }
+    with_write(|w: Writer| -> Vec<OutboxEffect> {
+        let out: Vec<OutboxEffect> = []
+        for r in w.read(sql"SELECT id, thread_id, kind, payload_json, replay_safe, attempts, max_attempts, status, last_error, created_at, available_at, updated_at
+		          FROM effect_outbox
+		          WHERE status = 'pending' AND available_at <= $at_ns AND thread_id = $thread_id
+		          ORDER BY id ASC
+		          LIMIT $cap")? {
+            let ef = scan_effect(r)
+            ef.attempts += 1
+            ef.status = .Claimed
+            ef.updated_at = at
+            let _ = w.write(sql"UPDATE effect_outbox SET status = 'claimed', attempts = ${ef.attempts}, updated_at = $at_ns WHERE id = ${ef.id}")?
+            out.push(ef)
+        }
+        out
+    })?
+}
+
+pub fn complete_outbox_effect(id: i64) needs { nova.store.sqlite.Sqlite, std.sys.Clock } fails { Error } {
+    if write(sql"UPDATE effect_outbox SET status = 'completed', last_error = '', updated_at = ${now_ns()} WHERE id = $id")?.rows == 0 { fail .NotFound("") }
+}
+
+/// Records a failed attempt. The effect is due again after `retry_after_ns`, unless that's negative
+/// or it used up its attempts: then it has failed for good.
+pub fn fail_outbox_effect(id: i64, message: str, retry_after_ns: i64) needs { nova.store.sqlite.Sqlite, std.sys.Clock } fails { Error } {
+    let at = now_ns()
+    with_write(|w: Writer| -> () {
+        let row = w.read_first(sql"SELECT attempts, max_attempts FROM effect_outbox WHERE id = $id")?
+        let .Some(r) = row else { fail Error.NotFound("") }
+        let retry = retry_after_ns >= 0 && int_at(r, 0) < int_at(r, 1)
+        let status = if retry { "pending" } else { "failed" }
+        let available = if retry { at + retry_after_ns } else { at }
+        let _ = w.write(sql"UPDATE effect_outbox SET status = $status, last_error = $message, available_at = $available, updated_at = $at WHERE id = $id")?
+    })?
+}
+
+/// Startup crash recovery: retires unfinished effects that were bound to the dead process, and
+/// makes claimed ones that can run again pending. Returns how many it retired.
+pub fn retire_process_bound_effects(reason: str) -> i64 needs { nova.store.sqlite.Sqlite, std.sys.Clock } fails { Error } {
+    let why = if reason.trim().is_empty() { "retired after daemon restart (process-bound effect)" } else { reason.clone() }
+    let at = now_ns()
+    let done = write_all([
+        sql"UPDATE effect_outbox
+			      SET status = 'retired', last_error = $why, updated_at = $at
+			      WHERE replay_safe = 0 AND status IN ('pending', 'claimed')",
+        sql"UPDATE effect_outbox
+			      SET status = 'pending', available_at = $at, updated_at = $at
+			      WHERE replay_safe = 1 AND status = 'claimed'",
+    ])?
+    done[0].rows
+}
+
+/// Effects in id order, of one thread unless `thread_id` is empty, with one status if given.
+pub fn list_outbox_effects(thread_id: str, status: Option<OutboxStatus>) -> Vec<OutboxEffect> needs { nova.store.sqlite.Sqlite } fails { Error } {
+    let thread: Option<str> = if thread_id.is_empty() { .None } else { .Some(thread_id.clone()) }
+    let state: Option<str> = if status is .Some(s) { .Some(s.text()) } else { .None }
+    let filter = sql.where_all([
+        sql.opt(thread, |t| sql.eq(sql.ident("thread_id"), t)),
+        sql.opt(state, |s| sql.eq(sql.ident("status"), s)),
+    ])
+    let out: Vec<OutboxEffect> = []
+    for r in read(sql"SELECT id, thread_id, kind, payload_json, replay_safe, attempts, max_attempts, status, last_error, created_at, available_at, updated_at
+	          FROM effect_outbox $filter ORDER BY id ASC")? { out.push(scan_effect(r)) }
+    out
+}

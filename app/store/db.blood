@@ -1,0 +1,194 @@
+/// Reads, write transactions, health and maintenance.
+///
+/// The connections live in `nova.store.sqlite.Open`: one writer and a few read-only readers.
+/// [[Store.Live]] brings the schema up to date over them.
+namespace nova.store
+
+/// Where the store keeps its files.
+pub shareable service Store {
+    /// The daemon's data directory, which holds `artifacts/` and `journals/`.
+    fn data_dir() -> str
+}
+
+/// The database file in `data_dir`.
+pub fn db_path(data_dir: str) -> str { std.path.join(data_dir, "nova.sqlite") }
+
+/// Applies pending migrations, then provides [[Store]]. Needs `nova.store.sqlite.Open` on
+/// [[db_path]], which creates the directory.
+pub layer Store.Live(data_dir: str): Store needs { nova.store.sqlite.Sqlite, std.sys.Clock } fails { Error } {
+    let applied: u64 = migrate()?
+    fn data_dir() -> str { data_dir.clone() }
+}
+
+/// What a write did.
+@derive(Copy, Eq, Show)
+pub struct Changed {
+    /// Rows the statement changed itself.
+    pub rows: i64 = 0,
+    /// The rowid of the last row this connection inserted.
+    pub last_id: i64 = 0,
+}
+
+/// The writer inside [[with_write]].
+@derive(Copy)
+pub struct Writer { priv id: u64 }
+
+priv fn build(q: sql.Query) -> (str, Vec<sql.Val>) fails { Error } {
+    try { q.build(.Sqlite)? } catch { e => fail .Other("store: bad query: $e") }
+}
+
+priv fn run(tx: sql.TxScope, kind: sql.BatchKind, q: sql.Query) -> nova.store.sqlite.Done needs { nova.store.sqlite.Sqlite } fails { Error } {
+    let (text, params) = build(q)?
+    try { nova.store.sqlite.Sqlite.run(tx, kind, text, params)? } catch { e => fail from_sqlite(e) }
+}
+
+/// Runs a `SELECT` on a reader. It sees every committed write, and none of an open transaction's.
+pub fn read(q: sql.Query) -> Vec<sql.Record> needs { nova.store.sqlite.Sqlite } fails { Error } {
+    run(.Auto, .Query, q)?.rows.items
+}
+
+/// The first row of [[read]].
+pub fn read_first(q: sql.Query) -> Option<sql.Record> needs { nova.store.sqlite.Sqlite } fails { Error } {
+    read(q)?.get_cloned(0)
+}
+
+/// The first cell of [[read]] as an integer, 0 when there's no row.
+pub fn read_int(q: sql.Query) -> i64 needs { nova.store.sqlite.Sqlite } fails { Error } {
+    run(.Auto, .Query, q)?.first_int()
+}
+
+/// Runs a `SELECT` in the transaction, seeing its own writes.
+pub fn Writer.read(w: Writer, q: sql.Query) -> Vec<sql.Record> needs { nova.store.sqlite.Sqlite } fails { Error } {
+    run(.In(w.id), .Query, q)?.rows.items
+}
+
+pub fn Writer.read_first(w: Writer, q: sql.Query) -> Option<sql.Record> needs { nova.store.sqlite.Sqlite } fails { Error } {
+    w.read(q)?.get_cloned(0)
+}
+
+pub fn Writer.read_int(w: Writer, q: sql.Query) -> i64 needs { nova.store.sqlite.Sqlite } fails { Error } {
+    run(.In(w.id), .Query, q)?.first_int()
+}
+
+pub fn Writer.write(w: Writer, q: sql.Query) -> Changed needs { nova.store.sqlite.Sqlite } fails { Error } {
+    let done = run(.In(w.id), .Exec, q)?
+    Changed { rows: done.changes, last_id: done.last_id }
+}
+
+priv fn begin() -> u64 needs { nova.store.sqlite.Sqlite } fails { Error } {
+    try { nova.store.sqlite.Sqlite.begin(.Immediate)? } catch { e => fail from_sqlite(e) }
+}
+
+priv fn commit(id: u64) needs { nova.store.sqlite.Sqlite } fails { Error } {
+    try { nova.store.sqlite.Sqlite.commit(id)? } catch { e => fail from_sqlite(e) }
+}
+
+priv fn undo(id: u64) needs { nova.store.sqlite.Sqlite } { let _ = (try nova.store.sqlite.Sqlite.rollback(id)).ok() }
+
+/// Runs `body` in one `BEGIN IMMEDIATE` transaction, commits when it returns and rolls back when
+/// it fails. Replaces both `WriteTx` and `WithWriteLock` of the original.
+///
+/// Don't call another function that writes from inside it: that fails instead of deadlocking.
+/// Take a `Writer` parameter in helpers that take part in a caller's transaction.
+@inline
+pub fn with_write<T>(body: |Writer| -> T from { body } fails E) -> T needs { nova.store.sqlite.Sqlite } fails { Error, E } {
+    let id: u64 = begin()?
+    let committed: bool = false
+    defer { if !committed { undo(id) } }
+    let out = body(Writer { id })?
+    commit(id)?
+    committed = true
+    out
+}
+
+/// Runs one write in its own transaction.
+pub fn write(q: sql.Query) -> Changed needs { nova.store.sqlite.Sqlite } fails { Error } {
+    let id = begin()?
+    let w = Writer { id }
+    let out = match (try w.write(q)) { .Ok(c) => c, .Err(e) => { undo(id); fail e } }
+    if (try commit(id)) is .Err(e) { undo(id); fail e }
+    out
+}
+
+/// Runs writes in order in one transaction.
+pub fn write_all(qs: [sql.Query]) -> Vec<Changed> needs { nova.store.sqlite.Sqlite } fails { Error } {
+    if qs.len == 0 { return [] }
+    with_write(|w: Writer| -> Vec<Changed> {
+        let out: Vec<Changed> = []
+        for q in qs { out.push(w.write(q)?) }
+        out
+    })?
+}
+
+/// Fails unless both the writer and a reader answer a query.
+pub fn health_check() needs { nova.store.sqlite.Sqlite } fails { Error } {
+    let done = try { nova.store.sqlite.Sqlite.run(.Auto, .Returning, "SELECT 1", [])? } catch { e => fail .Other("store: writer health check: ${from_sqlite(e).text()}") }
+    if done.first_int() != 1 { fail .Other("store: writer health check returned unexpected result") }
+    let got = try { read_int(sql"SELECT 1")? } catch { e => fail .Other("store: reader health check: ${e.text()}") }
+    if got != 1 { fail .Other("store: reader health check returned unexpected result") }
+}
+
+/// When [[incremental_vacuum]] runs.
+@derive(Copy, Eq, Show)
+pub struct VacuumOptions {
+    /// Skip when fewer bytes are free.
+    pub min_free_bytes: i64 = 33554432,
+    /// Skip when a smaller part of the file is free.
+    pub min_free_ratio: f64 = 0.25,
+    /// Free at most this many pages; 0 is all of them.
+    pub max_pages: u64 = 0,
+    /// Run whenever any page is free.
+    pub force: bool = false,
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct VacuumResult {
+    pub ran: bool,
+    pub auto_vacuum_mode: i64,
+    pub page_size: i64,
+    pub page_count: i64,
+    pub freelist_before: i64,
+    pub freelist_after: i64,
+}
+
+/// How long maintenance waits for another process before it gives up.
+priv const MAINTENANCE_BUSY_MS: u64 = 250
+
+priv fn held(id: u64, text: str) -> i64 needs { nova.store.sqlite.Sqlite } fails { Error } {
+    let done = try { nova.store.sqlite.Sqlite.run(.In(id), .Query, text, [])? } catch { e => fail .Other("store: $text: ${from_sqlite(e).text()}") }
+    done.first_int()
+}
+
+priv fn hold() -> u64 needs { nova.store.sqlite.Sqlite } fails { Error } {
+    try { nova.store.sqlite.Sqlite.hold()? } catch { e => fail from_sqlite(e) }
+}
+
+priv fn release(id: u64) needs { nova.store.sqlite.Sqlite } { let _ = (try nova.store.sqlite.Sqlite.release(id)).ok() }
+
+/// Returns free pages to the file system when enough of them piled up.
+pub fn incremental_vacuum(options: VacuumOptions) -> VacuumResult needs { nova.store.sqlite.Sqlite } fails { Error } {
+    let id = hold()?
+    defer release(id)
+    let res = VacuumResult {
+        ran: false,
+        auto_vacuum_mode: held(id, "PRAGMA auto_vacuum")?,
+        page_size: held(id, "PRAGMA page_size")?,
+        page_count: held(id, "PRAGMA page_count")?,
+        freelist_before: held(id, "PRAGMA freelist_count")?,
+        freelist_after: 0,
+    }
+    res.freelist_after = res.freelist_before
+    if res.freelist_before <= 0 || res.auto_vacuum_mode != 2 { return res }
+    if !options.force {
+        let ratio = if res.page_count > 0 { res.freelist_before.to_f64() / res.page_count.to_f64() } else { 0.0 }
+        if res.freelist_before * res.page_size < options.min_free_bytes || ratio < options.min_free_ratio { return res }
+    }
+    let _ = held(id, "PRAGMA busy_timeout = $MAINTENANCE_BUSY_MS")?
+    let text = if options.max_pages > 0 { "PRAGMA incremental_vacuum(${options.max_pages})" } else { "PRAGMA incremental_vacuum" }
+    let vacuumed: Result<i64, Error> = try held(id, text)
+    let _ = held(id, "PRAGMA busy_timeout = ${nova.store.sqlite.Sqlite.busy_ms()}")?
+    let _ = vacuumed?
+    res.ran = true
+    res.freelist_after = held(id, "PRAGMA freelist_count")?
+    res
+}

@@ -1,0 +1,156 @@
+namespace nova.store
+
+/// A temporary data directory's database, migrated, for the length of the block.
+priv fn scalar(text: str) -> i64 needs { nova.store.sqlite.Sqlite } fails { Error } { read_int(sql.unsafe_raw(text))? }
+
+test "store: a new database is migrated, healthy and vacuums" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nova-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = dir.join("data")?
+        provide { nova.store.sqlite.Open(db_path(data), .{}), Store.Live(data) } {
+            assert Store.data_dir() == data
+            assert schema_version()? == 15
+            health_check()?
+            let names: Vec<str> = []
+            for r in read(sql"SELECT name FROM issue_states ORDER BY position")? { names.push(text_at(r, 0)) }
+            assert names == ["Backlog", "Todo", "In Progress", "In Review", "Done", "Canceled"]
+
+            let blob: str = std.text.repeat("x", 8192)
+            let rows: Vec<sql.Query> = []
+            for i in 0..60 { rows.push(sql"INSERT INTO settings (key, value_json, updated_at) VALUES (${"tmp_$i"}, $blob, 1)") }
+            let _ = write_all(rows)?
+            assert write(sql"DELETE FROM settings WHERE key LIKE 'tmp_%'")?.rows == 60
+            let skipped = incremental_vacuum(.{})?
+            assert !skipped.ran && skipped.freelist_before > 0 && skipped.auto_vacuum_mode == 2
+            let some = incremental_vacuum(force: true, max_pages: 1)?
+            assert some.ran && some.freelist_after == some.freelist_before - 1
+            let all_ = incremental_vacuum(force: true)?
+            assert all_.ran && all_.freelist_after == 0
+            // The writer waits for other processes as long as before.
+            let id = nova.store.sqlite.Sqlite.hold()?
+            assert nova.store.sqlite.Sqlite.run(.In(id), .Query, "PRAGMA busy_timeout", [])?.first_int() == 5000
+            nova.store.sqlite.Sqlite.release(id)?
+        }
+        // Opening it again applies nothing and keeps the data.
+        provide { nova.store.sqlite.Open(db_path(data), .{}) } {
+            assert migrate()? == 0
+            assert scalar("SELECT count(*) FROM issue_states")? == 6
+        }
+    }
+}
+
+test "store: errors carry the original's text" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let _ = write(sql"INSERT INTO tags VALUES('a', 'n', '', 1, 1)")?
+        let dup = (try write(sql"INSERT INTO tags VALUES('b', 'n', '', 1, 1)")).err()
+        assert dup == .Some(.AlreadyExists("UNIQUE constraint failed: tags.name"))
+        assert (dup ?? .Canceled).text() == "store: already exists: UNIQUE constraint failed: tags.name"
+        let missing = (try write(sql"INSERT INTO thread_tags VALUES('t', 'a', 1)")).err()
+        assert missing == .Some(.NotFound("FOREIGN KEY constraint failed"))
+        let null = (try write(sql"INSERT INTO tags VALUES('c', NULL, '', 1, 1)")).err()
+        assert null == .Some(.Conflict("NOT NULL constraint failed: tags.name"))
+        let bad = (try read(sql"SELECT nope FROM tags")).err()
+        assert (bad ?? .Canceled).text() == "sqlite: no such column: nope (code 1)"
+        // A failed batch keeps nothing.
+        let batch = (try write_all([sql"DELETE FROM tags", sql"INSERT INTO nope VALUES(1)"])).err()
+        assert batch is .Some(.Sqlite { .. })
+        assert scalar("SELECT count(*) FROM tags")? == 1
+        assert Error.NotFound("").text() == "store: not found"
+    }
+}
+
+test "store: values read as Go scans them" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}) } {
+        let t = nova.protocol.Time.from_unix_nanos(1_700_000_000_123_456_789)
+        let none: Option<nova.protocol.Time> = .None
+        let words: Option<Vec<str>> = .Some(["a"])
+        let row = read_first(sql"SELECT NULL, 7, 2.5, 'x', ${null_time(.Some(t))}, ${null_time_text(.Some(t))}, ${null_time(none)}, ${null_text("")}, ${null_json(words)}, '2026-01-02T03:04:05+02:00', 'soon'")?
+        let .Some(r) = row else { fail Error.NotFound("") }
+        assert text_at(r, 0) == "" && int_at(r, 0) == 0 && !bool_at(r, 0) && opt_int_at(r, 0) == .None && time_at(r, 0).is_zero()
+        assert text_at(r, 1) == "7" && float_at(r, 1) == 7.0 && bool_at(r, 1)
+        assert int_at(r, 2) == 2 && int_at(r, 3) == 0
+        assert time_at(r, 4) == t && opt_time_at(r, 4) == .Some(t)
+        assert text_at(r, 5) == "2023-11-14T22:13:20.123456789Z" && opt_time_text_at(r, 5) == .Some(t)
+        assert is_null_at(r, 6) && is_null_at(r, 7)
+        assert json_at<Vec<str>>(r, 8) == .Some(["a"]) && json_at<Vec<str>>(r, 3) == .None
+        assert opt_time_text_at(r, 9) == .Some(nova.protocol.Time.from_unix(1767315845)) && opt_time_text_at(r, 10) == .None
+        assert escape_like("50%_\\") == "%50\\%\\_\\\\%"
+        assert scalar("SELECT '50%_\\' LIKE '%50\\%\\_\\\\%' ESCAPE '\\'")? == 1
+    }
+}
+
+test "store: a drive condition guards version and quota" {
+    let guard = DriveCondition { max_bytes: 1 << 20 }
+    guard.check(false, "", 1 << 20)?
+    assert (try guard.check(true, "d", 0)).err() == .Some(.Conflict("Drive file changed since mount"))
+    assert (try guard.check(false, "", (1 << 20) + 1)).err() == .Some(.Other("Drive volume exceeds 1 MiB quota"))
+    DriveCondition { base_sha256: "d" }.check(true, "d", 1 << 40)?
+    assert (try DriveCondition { base_sha256: "d" }.check(false, "", 0)).err() is .Some(.Conflict(_))
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let _ = write(sql"INSERT INTO drive_volumes(id, scope, name, total_bytes, created_at, updated_at) VALUES('v', 'user', 'docs', 1048576, 1, 1)")?
+        let _ = write(sql"INSERT INTO drive_entries(volume_id, path, size, sha256, updated_at) VALUES('v', 'one', 1048576, 'd', 1)")?
+        with_write(|w: Writer| -> () {
+            DriveCondition { base_sha256: "d", max_bytes: 1 << 20 }.check_entry(w, "v", "one", 5)?
+            assert (try guard.check_entry(w, "v", "two", 1)).err() is .Some(.Other(_))
+            assert (try guard.check_entry(w, "gone", "two", 1)).err() == .Some(.NotFound(""))
+        })?
+    }
+}
+
+test "store: the event sink is idempotent, replays, prunes and recovers effects" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let _ = write(sql"INSERT INTO threads(id, title, created_at, updated_at) VALUES('t', 'Sink', 1, 1)")?
+        let req = CommitRequest {
+            command_id: "cmd-1",
+            command_type: "message.send",
+            thread_id: "t",
+            statements: [sql"UPDATE threads SET unread_count = unread_count + 1 WHERE id = ${"t"}"],
+            events: [EventInput { event_type: "message.created", payload: "{\"text\":\"hello\"}" }, EventInput { event_type: "run.started" }],
+            effects: [EffectInput { kind: "provider-turn.start", max_attempts: 2 }, EffectInput { kind: "checkpoint.capture", replay_safe: true, max_attempts: 2 }],
+        }
+        let first = commit_events(req)?
+        assert !first.duplicate && first.effect_ids.len() == 2
+        assert first.events[0].seq == 1 && first.events[1].seq == 2 && first.events[1].payload.text() == "{}"
+        let again = commit_events(req)?
+        assert again.duplicate && again.receipt == first.receipt && get_receipt("cmd-1")? == first.receipt
+        assert (first.receipt ?? CommandReceipt {}).result_seq == 2
+        assert scalar("SELECT unread_count FROM threads")? == 1
+
+        for _ in 0..6 { let _ = commit_events(CommitRequest { thread_id: "t", events: [EventInput { event_type: "text.delta", payload: "{\"chunk\":\"${std.text.repeat("a", 200)}\"}" }] })? }
+        assert high_water_seq()? == 8
+        let page = list_events_after("t", 1, 3, 0)?
+        assert page.truncated && page.events.len() == 3 && page.events[0].seq == 2
+        let small = list_events_after("", 2, 100, 450)?
+        assert small.truncated && small.events.len() == 1
+        assert prune_events(3, 0)? == 5
+        assert prune_events(0, 3_600_000_000_000)? == 0
+        assert list_events_after("t", 0, 100, 0)?.events.len() == 3
+
+        assert claim_outbox_effects("", 10, now())?.is_empty()
+        let claimed = claim_outbox_effects("t", 10, now())?
+        assert claimed.len() == 2 && claimed[0].attempts == 1 && claimed[1].status == .Claimed
+        assert retire_process_bound_effects("crash")? == 1
+        let retired = list_outbox_effects("t", .Some(.Retired))?
+        assert retired.len() == 1 && retired[0].kind == "provider-turn.start" && retired[0].last_error == "crash"
+        let back = claim_outbox_effects("t", 10, now())?
+        assert back.len() == 1 && back[0].attempts == 2
+        // Its attempts are used up, so it fails for good.
+        fail_outbox_effect(back[0].id, "git error", 1_000_000_000)?
+        assert list_outbox_effects("", .Some(.Failed))?[0].last_error == "git error"
+
+        let third = commit_events(CommitRequest { thread_id: "t", effects: [EffectInput { kind: "title", replay_safe: true, max_attempts: 3 }] })?
+        assert third.receipt == .None
+        let one = claim_outbox_effects("t", 1, now())?
+        assert one[0].id == third.effect_ids[0]
+        fail_outbox_effect(one[0].id, "transient", 60_000_000_000)?
+        assert claim_outbox_effects("t", 1, now())?.is_empty()
+        let later = claim_outbox_effects("t", 1, now().add_nanos(61_000_000_000))?
+        assert later[0].attempts == 2
+        complete_outbox_effect(later[0].id)?
+        assert list_outbox_effects("t", .Some(.Completed))?.len() == 1
+        assert list_outbox_effects("", .None)?.len() == 3
+        assert (try complete_outbox_effect(999)).err() == .Some(.NotFound(""))
+        assert (try fail_outbox_effect(999, "", 0)).err() == .Some(.NotFound(""))
+    }
+}
