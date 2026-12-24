@@ -1,0 +1,77 @@
+/// Where Autopilot has its fixes made and how they get to GitHub: a detached work tree of its own at the
+/// pull request's head, and a push that never forces. The checks before it are in `publisher.blood`.
+/// Ports the rest of `PRGitPublisher` in `pr_autopilot.go`.
+namespace nova.orchestrator
+
+priv const CLEANUP_MS: u64 = 15_000
+
+/// A new directory for temporary files that only the user may enter.
+priv fn make_temp_dir(prefix: str, mode: u32) -> str needs { Deps } fails { nova.store.Error } {
+    let base = nova.git.GitHub.env().get("TMPDIR")
+    let path = std.path.join(if base.is_empty() { "/tmp" } else { base }, "$prefix${new_uuid()?}")
+    std.os.mkdir(path, mode) catch { e => fail other(mount_failure("mkdir", path, e.code).message) }
+    path
+}
+
+priv fn background_git(dir: str, args: [str]) -> str needs { Deps } fails { nova.store.Error } {
+    nova.git.Git.text(dir, .Background, args) catch { e => fail git_failure(e) }
+}
+
+/// Gets a commit from the remote unless it's here.
+priv fn have_commit(dir: str, sha: str) needs { Deps } fails { nova.store.Error } {
+    if (try background_git(dir, ["cat-file", "-e", "$sha^{commit}"])) is .Ok(_) { return }
+    let _ = background_git(dir, ["fetch", "--no-tags", "--no-write-fetch-head", "origin", sha.clone()])?
+}
+
+priv fn add_detached_worktree(repo: str, dir: str, sha: str) needs { Deps } fails { nova.store.Error } {
+    let _ = background_git(repo, ["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", dir.clone(), sha.clone()])?
+}
+
+priv fn drop_worktree(c: Core, repo: str, dir: str) needs { Deps } {
+    let _ = try run_errand(c, .DropWorktree { repo: repo.clone(), dir: dir.clone() }, .Never, deadline_in(CLEANUP_MS))
+}
+
+/// Makes the work tree for an automatic fix, and gives its path.
+priv fn prepare_fix(c: Core, repo: str, a: nova.protocol.PRAutopilot, until: u64) -> str needs { Deps } fails { nova.store.Error } {
+    if !is_commit_id(a.head_sha) { fail other("invalid PR head commit") }
+    let _ = run_errand(c, .FetchFixHead { repo: repo.clone(), a: a.clone() }, .Preparing(a.thread_id.clone()), until)?
+    let dir = std.path.join(make_temp_dir("nova-pr-fix-", 0o700)?, "checkout")
+    let made = try run_errand(c, .FixWorktree { repo: repo.clone(), dir: dir.clone(), sha: a.head_sha.clone() }, .Preparing(a.thread_id.clone()), until)
+    if made is .Err(e) {
+        cleanup_fix(c, repo, dir)
+        fail e.clone()
+    }
+    dir
+}
+
+/// Removes the work tree of a fix, also when the engine is stopping.
+priv fn cleanup_fix(c: Core, repo: str, dir: str) needs { Deps } {
+    if dir.is_empty() || dir == repo { return }
+    if !repo.is_empty() { drop_worktree(c, repo, dir) }
+    let parent = std.path.parent(dir) ?? dir.clone()
+    let _ = try std.os.remove_all(if last_part(parent).starts_with("nova-pr-fix-") { parent } else { dir.clone() })
+}
+
+/// Commits what the agent left and pushes it to the head branch of `a`. Returns whether there was
+/// anything to push.
+priv fn publish_fix(dir: str, a: nova.protocol.PRAutopilot) -> bool needs { Deps } fails { nova.store.Error } {
+    let st = publish_status(dir, a.repo_full_name, a.head_branch)?
+    if (try background_git(dir, ["merge-base", "--is-ancestor", a.head_sha.clone(), "HEAD"])) is .Err(_) { fail other("local history diverged from the PR") }
+    reject_forbidden_paths(dir, a.head_sha, "")?
+    let sha = st.head_sha.clone()
+    if !st.clean { sha = nova.git.Git.commit(dir, "Fix feedback on PR #${a.pr_number}", []) catch { e => fail git_failure(e) } }
+    if sha == a.head_sha { return false }
+    reject_forbidden_paths(dir, a.head_sha, sha)?
+    let _ = background_git(dir, ["push", "--", "origin", "$sha:refs/heads/${a.head_branch}"])?
+    true
+}
+
+/// [[publish_fix]] with a time limit.
+priv fn publish_fix_within(c: Core, dir: str, a: nova.protocol.PRAutopilot, ms: u64) -> bool needs { Deps } fails { nova.store.Error } {
+    run_errand(c, .Publish { dir: dir.clone(), a: a.clone() }, .Stopping, deadline_in(ms))? is .Published(yes) && yes
+}
+
+/// The pull request as it is on GitHub.
+priv fn observe_pull(c: Core, a: nova.protocol.PRAutopilot, by: CallOff, until: u64) -> nova.git.PullObservation needs { Deps } fails { nova.store.Error } {
+    if run_errand(c, .Observe(a.clone()), by, until)? is .Seen(o) { o.clone() } else { fail .Canceled }
+}

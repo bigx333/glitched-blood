@@ -1,0 +1,382 @@
+/// The Drive folder in a work tree, ported from `drive_mount_test.go`.
+namespace nova.orchestrator
+
+priv struct DriveScene {
+    thread: nova.protocol.Thread
+    dir: str
+}
+
+priv fn drive_scene() -> DriveScene needs { Deps } fails { nova.store.Error } {
+    let dir = std.path.join(nova.store.Store.data_dir(), "work")
+    fs_dir(dir)?
+    let project = nova.store.create_project(nova.protocol.ProjectCreateParams { name: "Drive", root_path: dir.clone() })?
+    let thread = nova.store.create_thread(nova.protocol.ThreadCreateParams { project_id: project.id, worktree_path: dir.clone(), provider_id: "mock", model_id: "mock-fast" })?
+    DriveScene { thread, dir }
+}
+
+priv fn fs_dir(path: str) needs { std.sys.Fs } fails { nova.store.Error } { std.sys.Fs.make_dir_all(path) catch { e => fail other("make $path: ${e.kind.message()}") } }
+
+priv fn fs_put(path: str, text: [u8]) needs { std.sys.Fs } fails { nova.store.Error } {
+    fs_dir(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, text.to_vec()) catch { e => fail other("write $path: ${e.kind.message()}") }
+}
+
+priv fn fs_delete(path: str) needs { std.sys.Fs } fails { nova.store.Error } { std.sys.Fs.remove(path) catch { e => fail other("remove $path: ${e.kind.message()}") } }
+
+priv fn fs_link(target: str, path: str) needs { std.sys.Fs } fails { nova.store.Error } { std.sys.Fs.symlink(target, path) catch { e => fail other("link $path: ${e.kind.message()}") } }
+
+priv fn fs_has(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)) is .Ok(_) }
+
+/// The file's text, or "nothing".
+priv fn fs_text(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() ?? "nothing" }
+
+priv fn mount_clean(c: Core, t: nova.protocol.Thread) -> str needs { Deps } fails { nova.store.Error } {
+    let r = drive_sync_mount(c, t, "sync", "")?
+    assert r.mounted && r.warnings == []
+    r.path.clone()
+}
+
+priv fn flush_clean(c: Core, t: nova.protocol.Thread) needs { Deps } fails { nova.store.Error } {
+    let r = drive_sync_mount(c, t, "flush", "run-42")?
+    assert r.mounted && r.warnings == []
+}
+
+priv fn drive_volumes_of(kind: nova.protocol.DriveVolumeScope) -> Vec<nova.protocol.DriveVolume> needs { Deps } {
+    (try nova.store.list_drive_volumes(nova.protocol.DriveVolumeListParams { scope: kind.clone() })).ok() ?? []
+}
+
+/// What Drive has of a file, or "nothing".
+priv fn in_drive(volume: str, path: str) -> str needs { Deps } {
+    match (try nova.store.read_drive_content(volume, path, 0)) {
+        .Ok(got) => if drive_digest(got.data) == got.entry.sha256 { std.text.from_utf8_lossy(got.data) } else { "a wrong digest" },
+        .Err(_) => "nothing",
+    }
+}
+
+priv fn put_in_drive(volume: str, path: str, text: str) needs { Deps } fails { nova.store.Error } {
+    let _ = nova.store.put_drive_entry(nova.store.DrivePut { volume_id: volume.clone(), path: path.clone(), content: std.bytes.of_str(text), message: "UI" })?
+}
+
+priv fn drive_rig(name: str) -> Option<Rig> {
+    match name {
+        "drive round trip" | "drive conflicts" | "drive unsafe paths" | "drive first write" | "drive old volume" | "drive scopes" | "drive without a work tree" | "drive actions" | "drive blocked paths" => .Some(Rig {}),
+        "drive after a finished turn" => .Some(Rig { turns: [nova.provider.MockTurn { text: ["a", "b"], step_delay_ms: 400 }] }),
+        "drive after a failed turn" => .Some(Rig { turns: [nova.provider.MockTurn { text: ["a", "b"], step_delay_ms: 400, outcome: "error", error: "broken" }] }),
+        "drive after a stopped turn" => .Some(Rig { turns: [nova.provider.MockTurn { wait_until_stopped: true }] }),
+        _ => .None,
+    }
+}
+
+priv fn drive_case(c: Core, name: str) -> bool needs { Deps, Stage } fails { nova.store.Error } {
+    match name {
+        "drive round trip" => case_drive_round_trip(c)?,
+        "drive conflicts" => case_drive_conflicts(c)?,
+        "drive unsafe paths" => case_drive_unsafe_paths(c)?,
+        "drive blocked paths" => case_drive_blocked_paths(c)?,
+        "drive first write" => case_drive_first_write(c)?,
+        "drive old volume" => case_drive_old_volume(c)?,
+        "drive scopes" => case_drive_scopes(c)?,
+        "drive actions" => case_drive_actions(c)?,
+        "drive without a work tree" => case_drive_without_work_tree(c)?,
+        "drive after a finished turn" | "drive after a failed turn" => case_drive_after_a_turn(c, false)?,
+        "drive after a stopped turn" => case_drive_after_a_turn(c, true)?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn case_drive_round_trip(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let s = drive_scene()?
+    let t = s.thread.clone()
+    let _ = background_git(s.dir, ["init", "-q"])?
+    let vol = nova.store.create_drive_volume(nova.protocol.DriveVolumeCreateParams { scope: .Project, scope_id: t.project_id.clone(), name: "Docs" })?
+    put_in_drive(vol.id, "docs/file", "v1")?
+    let root = mount_clean(c, t)?
+    assert root == "${s.dir}/.nova/drive/${t.id}"
+    assert fs_text("${s.dir}/.nova/drive/.gitignore") == "*\n"
+    let file = "$root/project/docs/file"
+    assert fs_text(file) == "v1"
+    let was = std.sys.Fs.lstat(file) catch { _ => fail other("no file") }
+    assert was.mode & 0o777 == 0o600
+    let _ = mount_clean(c, t)?
+    let now = std.sys.Fs.lstat(file) catch { _ => fail other("no file") }
+    assert was.inode == now.inode && was.modified == now.modified
+    assert !fs_has("$root/thread") && !fs_has("$root/captain")
+    flush_clean(c, t)?
+
+    Stage.forget_events()
+    fs_put(file, "v2")?
+    fs_put("$root/user/new.bin", [0, 0xFF])?
+    fs_put("$root/thread/draft", "notes")?
+    fs_put("$root/user/.ignored.lock", "skip")?
+    fs_put("$root/user/.gitignore", "skip")?
+    flush_clean(c, t)?
+    assert background_git(s.dir, ["status", "--porcelain", "--untracked-files=all"])? == ""
+    assert in_drive(vol.id, "docs/file") == "v2"
+    let mine = drive_volumes_of(.User)
+    let threads = drive_volumes_of(.Thread)
+    assert mine.len() == 1 && mine[0].file_count == 1 && mine[0].name == "User Drive" && threads.len() == 1 && threads[0].file_count == 1
+    assert nova.store.read_drive_content(mine[0].id, "new.bin", 0)?.data == [0u8, 0xFF]
+    assert in_drive(threads[0].id, "draft") == "notes"
+    let raw = fs_text("$root/.state.json")
+    let state = nova.protocol.decode<Map<str, DriveBase>>(raw) ?? Map.new()
+    assert state.len() == 3 && state.lookup("project/docs/file") == .Some(DriveBase { volume_id: vol.id.clone(), sha256: drive_digest("v2"), version: 2 })
+
+    fs_delete(file)?
+    flush_clean(c, t)?
+    assert in_drive(vol.id, "docs/file") == "nothing" && !fs_has("$root/project/docs")
+    let versions = nova.store.list_drive_versions(vol.id)?
+    assert versions.len() == 3 && versions[0].message == "Drive sync from thread ${t.id} turn run-42"
+    let tables: Vec<str> = []
+    for ev in Stage.events() { if ev.hint is .Some(h) && h.scopes.volume_id == vol.id { tables.push("${h.table} ${h.op.text()}") } }
+    assert tables.contains("${nova.protocol.TABLE_DRIVE_ENTRIES} delete") && tables.contains("${nova.protocol.TABLE_DRIVE_VOLUMES} update") && tables.contains("${nova.protocol.TABLE_DRIVE_VERSIONS} insert")
+}
+
+priv fn expect_conflict(c: Core, t: nova.protocol.Thread, action: str) needs { Deps } fails { nova.store.Error } {
+    let r = drive_sync_mount(c, t, action, "run")?
+    assert r.warnings == ["project/rules/AGENTS.md: store: conflict: Drive file changed since mount"]
+}
+
+priv fn case_drive_conflicts(c: Core) needs { Deps } fails { nova.store.Error } {
+    let t = drive_scene()?.thread
+    let file = "${mount_clean(c, t)?}/project/rules/AGENTS.md"
+    fs_put(file, "one")?
+    flush_clean(c, t)?
+    let id = drive_volumes_of(.Project)[0].id.clone()
+    for deleted in [true, false] {
+        let _ = mount_clean(c, t)?
+        if deleted { fs_delete(file)? } else { fs_put(file, "local")? }
+        let theirs = if deleted { "new" } else { "newer" }
+        put_in_drive(id, "rules/AGENTS.md", theirs)?
+        expect_conflict(c, t, "flush")?
+        assert in_drive(id, "rules/AGENTS.md") == theirs
+        // The next turn keeps what's here, and says so again.
+        expect_conflict(c, t, "sync")?
+        assert in_drive(id, "rules/AGENTS.md") == theirs && fs_text(file) == (if deleted { "nothing" } else { "local" })
+        // Only an explicit mount gives it up.
+        assert drive_sync_mount(c, t, "mount", "")?.warnings == [] && fs_text(file) == theirs
+    }
+    // Deleted on both sides is no conflict.
+    fs_delete(file)?
+    let _ = nova.store.delete_drive_entry(id, "rules/AGENTS.md", "UI", .None)?
+    assert drive_sync_mount(c, t, "sync", "")?.warnings == [] && !fs_has(std.path.parent(file) ?? "")
+}
+
+priv fn case_drive_unsafe_paths(c: Core) needs { Deps } fails { nova.store.Error } {
+    let s = drive_scene()?
+    let t = nova.protocol.Thread { id: "../bad/id !", ..s.thread.clone() }
+    let root = mount_clean(c, t)?
+    assert root == "${s.dir}/.nova/drive/___bad_id__"
+    let out = std.path.join(nova.store.Store.data_dir(), "outside")
+    fs_put("$out/safe", "outside")?
+    fs_link(out, "$root/project/link")?
+    let vol = nova.store.create_drive_volume(nova.protocol.DriveVolumeCreateParams { scope: .Project, scope_id: t.project_id.clone(), name: "docs" })?
+    put_in_drive(vol.id, "link/safe", "db")?
+    assert drive_sync_mount(c, t, "sync", "")?.warnings == [
+        "project/link: refusing symlink or special file \"link\"",
+        "project/link/safe: refusing non-directory or symlink \"link\"",
+    ]
+    assert fs_text("$out/safe") == "outside"
+
+    fs_put("$root/project/big", [0u8 for _ in 0..DRIVE_FILE_LIMIT + 1])?
+    fs_link("$out/safe", "$root/project/leak")?
+    let state: Map<str, DriveBase> = Map.new()
+    state.insert("project/../../safe", DriveBase { volume_id: vol.id.clone(), sha256: "fake" })
+    state.insert("project/link/safe", DriveBase { volume_id: vol.id.clone(), sha256: drive_digest("db") })
+    fs_put("$root/.state.json", nova.protocol.encode(state))?
+    // Neither the file outside nor the one in Drive is taken for deleted.
+    assert drive_sync_mount(c, t, "flush", "run")?.warnings == [
+        "project/big: big exceeds 10 MiB file limit",
+        "project/leak: refusing symlink or special file \"leak\"",
+        "project/link: refusing symlink or special file \"link\"",
+    ]
+    assert in_drive(vol.id, "link/safe") == "db" && nova.store.get_drive_volume(vol.id)?.file_count == 1 && fs_text("$out/safe") == "outside"
+
+    let other_tree = std.path.join(nova.store.Store.data_dir(), "other")
+    fs_dir(other_tree)?
+    fs_link(out, "$other_tree/.nova")?
+    t.worktree_path = other_tree
+    let refused = try drive_sync_mount(c, t, "sync", "")
+    assert refused is .Err(e) && e.text() == "refusing non-directory or symlink \".nova\""
+    assert !fs_has("$out/drive") && !fs_has("$out/.gitignore")
+}
+
+/// Links in the way of the mount's own folders and files, a state file that is no such thing, and a
+/// file where Drive has a folder.
+priv fn case_drive_blocked_paths(c: Core) needs { Deps } fails { nova.store.Error } {
+    let s = drive_scene()?
+    let t = s.thread.clone()
+    let out = std.path.join(nova.store.Store.data_dir(), "outside")
+    fs_put("$out/keep", "outside")?
+    let root = mount_clean(c, t)?
+    fs_put("$root/project/a", "one")?
+    flush_clean(c, t)?
+    let vol = drive_volumes_of(.Project)[0].id.clone()
+
+    // The scope's folder itself is a link: nothing is stored, deleted or written through it.
+    let _ = try std.os.remove_all("$root/project")
+    fs_link(out, "$root/project")?
+    let r = drive_sync_mount(c, t, "sync", "")?
+    assert r.warnings == ["project: refusing non-directory or symlink \"project\""]
+    assert in_drive(vol, "a") == "one" && fs_text("$out/keep") == "outside" && !fs_has("$out/a") && in_drive(vol, "keep") == "nothing"
+    fs_delete("$root/project")?
+
+    // Without the folder, its files count as deleted.
+    let gone = drive_sync_mount(c, t, "flush", "")?
+    assert gone.warnings == [] && in_drive(vol, "a") == "nothing"
+
+    // Drive has `d/x`, and here `d` is a file that the last sync didn't know.
+    fs_put("$root/project/d", "mine")?
+    put_in_drive(vol, "d/x", "theirs")?
+    let mixed = drive_sync_mount(c, t, "mount", "")?
+    assert mixed.warnings == ["project/d/x: refusing non-directory or symlink \"d\""] && fs_text("$root/project/d") == "mine"
+
+    fs_delete("$root/.state.json")?
+    fs_link("$out/keep", "$root/.state.json")?
+    assert (try drive_sync_mount(c, t, "sync", "")) is .Err(_) && fs_text("$out/keep") == "outside"
+    fs_delete("$root/.state.json")?
+    for bad in ["null", "[]", "{\"a\":", ""] {
+        fs_put("$root/.state.json", bad)?
+        let refused = try drive_sync_mount(c, t, "sync", "")
+        assert refused is .Err(e) && e.text() == "invalid Drive mount state for ${t.id}"
+    }
+}
+
+priv fn case_drive_first_write(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let a = drive_scene()?.thread
+    let b = nova.protocol.Thread { id: "another", ..a.clone() }
+    for t in [a, b] { fs_put("${mount_clean(c, t)?}/project/${t.id}", "shared")? }
+    scope {
+        let both: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for n in 0..2 { both.push_linear(fork { flush_numbered(c, n) }) }
+        for t in move both { t.join_ok() }
+    }
+    assert Stage.logs() == []
+    let all = drive_volumes_of(.Project)
+    assert all.len() == 1 && all[0].current_version == 2 && all[0].file_count == 2
+}
+
+/// Flushes the scene's thread, or with 1 the other one. A `fork` only takes plain numbers along.
+priv fn flush_numbered(c: Core, n: u64) needs { Deps } {
+    let page = (try nova.store.list_threads(nova.protocol.ThreadListParams {})).ok()
+    let .Some(found) = page else { return }
+    let t = found.threads.items[0].clone()
+    if n == 1 { t.id = "another" }
+    flush_drive(c, t, "run")
+}
+
+priv fn case_drive_old_volume(c: Core) needs { Deps } fails { nova.store.Error } {
+    let t = drive_scene()?.thread
+    let v = nova.workspace.DriveFiles.create_volume(.Project, t.project_id, "existing") catch { e => fail other(e.message) }
+    let _ = nova.workspace.DriveFiles.write(v.id, "doc", std.bytes.of_str("before"), "before", .None) catch { _ => fail other("write") }
+    let file = "${mount_clean(c, t)?}/project/doc"
+    assert fs_text(file) == "before"
+    fs_put(file, "after")?
+    flush_clean(c, t)?
+    let texts = [nova.workspace.DriveFiles.read(v.id, "doc", n) ?? nova.protocol.FileContent {} for n in [1i64, 2]]
+    assert texts[0].content == "before" && texts[1].content == "after"
+}
+
+priv fn case_drive_scopes(c: Core) needs { Deps } fails { nova.store.Error } {
+    let t = drive_scene()?.thread
+    let captain = nova.store.create_captain(nova.protocol.CaptainCreateParams { title: "Owner", project_id: t.project_id.clone() })?
+    let own = mount_clean(c, captain)?
+    fs_put("$own/captain/AGENTS.md", "Owner instructions")?
+    fs_put("$own/project/AGENTS.md", "Project instructions")?
+    flush_clean(c, captain)?
+    let shared = drive_volumes_of(.Captain)[0].id.clone()
+
+    t.captain_id = captain.id.clone()
+    let root = mount_clean(c, t)?
+    assert fs_text("$root/captain/AGENTS.md") == "Owner instructions" && fs_text("$root/project/AGENTS.md") == "Project instructions"
+    assert drive_prompt(c, t) == "## Nova Drive\nMounted at `.nova/drive/${t.id}/` in this workspace (user/, project/, captain/ (read-only for crew)). Check applicable AGENTS.md files there. Changes sync automatically with Nova Drive after the turn. Drive MCP tools remain available."
+    // What a crew does to its captain's files is never stored, and gone with the next turn.
+    fs_put("$root/captain/AGENTS.md", "changed")?
+    fs_put("$root/captain/more/x", "added")?
+    flush_clean(c, t)?
+    assert in_drive(shared, "AGENTS.md") == "Owner instructions" && in_drive(shared, "more/x") == "nothing"
+    let _ = mount_clean(c, t)?
+    assert fs_text("$root/captain/AGENTS.md") == "Owner instructions" && !fs_has("$root/captain/more")
+
+    t.captain_id = ""
+    t.project_id = ""
+    let _ = mount_clean(c, t)?
+    assert !fs_has("$root/project") && !fs_has("$root/captain") && fs_text("$root/.state.json") == "{}"
+}
+
+priv fn case_drive_actions(c: Core) needs { Deps } fails { nova.store.Error } {
+    let s = drive_scene()?
+    let t = s.thread.clone()
+    for action in ["", "inspect", "flush"] {
+        let r = drive_sync_mount(c, t, action, "")?
+        assert !r.mounted && r.path == "${s.dir}/.nova/drive/${t.id}" && r.scopes == [.User, .Project] && !fs_has("${s.dir}/.nova")
+    }
+    let bad = try drive_sync_mount(c, t, "pull", "")
+    assert bad is .Err(e) && e.text() == "store: invalid input: unknown Drive mount action \"pull\""
+    let _ = mount_clean(c, t)?
+    assert drive_sync_mount(c, t, "inspect", "")?.mounted
+    // A thread without a work tree or project has no folder.
+    let bare = nova.protocol.Thread { id: t.id.clone() }
+    assert drive_sync_mount(c, bare, "sync", "")? == nova.protocol.DriveSyncMountResult {} && drive_prompt(c, bare) == ""
+}
+
+priv fn case_drive_without_work_tree(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let s = drive_scene()?
+    let _ = try std.os.remove_all(s.dir)
+    let sent = send_message(c, "cmd", say(s.thread.id, "continue", ""))?
+    let .Some(run) = sent.run else { fail other("no run") }
+    until("the run is stored as done", { => run_status(run.id) == .Completed })?
+    let logs = nova.provider.Providers.mock_sessions()
+    assert logs.len() == 1 && !logs[0].request.system_prompt.contains(".nova/drive/") && !fs_has(s.dir)
+    assert Stage.logs().any({ l => l.contains("Drive worktree unavailable: ${s.dir}") })
+}
+
+priv fn case_drive_after_a_turn(c: Core, stop: bool) needs { Deps } fails { nova.store.Error } {
+    let s = drive_scene()?
+    let _ = send_message(c, "cmd", say(s.thread.id, "drive test", ""))?
+    until("the turn is sent", { => turns_sent().len() == 1 })?
+    let logs = nova.provider.Providers.mock_sessions()
+    assert logs[0].request.system_prompt.contains(".nova/drive/${s.thread.id}/") && logs[0].request.system_prompt.contains("project/")
+    fs_put("${s.dir}/.nova/drive/${s.thread.id}/project/test", "partial")?
+    if stop { stop_thread(c, "stop", nova.protocol.ThreadStopParams { thread_id: s.thread.id.clone() })? }
+    until("the change is stored", { =>
+        let all = drive_volumes_of(.Project)
+        all.len() == 1 && all[0].file_count == 1
+    })?
+    assert in_drive(drive_volumes_of(.Project)[0].id, "test") == "partial"
+}
+
+test "drive mount: files go to the work tree and back, with versions and hints" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("drive round trip")? }
+}
+test "drive mount: a conflict keeps both sides until someone mounts again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("drive conflicts")? }
+}
+test "drive mount: links, bad ids and large files can't lead out or get in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("drive unsafe paths")? }
+}
+test "drive mount: what blocks a path is never written through or taken for a deletion" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("drive blocked paths")? }
+}
+test "drive mount: two threads' first files share one volume" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("drive first write")? }
+}
+test "drive mount: a volume with a manifest keeps its history" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("drive old volume")? }
+}
+test "drive mount: scopes follow the thread, and a crew only reads its captain's" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("drive scopes")? }
+}
+test "drive mount: looking creates nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("drive actions")? }
+}
+test "drive mount: a missing work tree doesn't stop the turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("drive without a work tree")? }
+}
+test "drive mount: changes are stored after a turn, however it ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } {
+        run_case("drive after a finished turn")?
+        run_case("drive after a failed turn")?
+        run_case("drive after a stopped turn")?
+    }
+}

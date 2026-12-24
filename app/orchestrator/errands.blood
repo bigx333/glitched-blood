@@ -1,0 +1,134 @@
+/// Calls of `git` and `gh` that end at a deadline, or as soon as nobody wants them any more. The process
+/// is killed then; the worker that waits for it is never cancelled.
+namespace nova.orchestrator
+
+/// What may end an errand before its deadline.
+priv enum CallOff {
+    /// Only the deadline: a cleanup goes on while the engine stops.
+    Never
+    Stopping
+    /// Or the user stops the automatic run of this thread that is being prepared.
+    Preparing(str)
+    /// Or the review of this thread's pull request isn't wanted any more.
+    Review(str)
+}
+
+priv enum Errand {
+    Observe(nova.protocol.PRAutopilot)
+    FetchFixHead { repo: str, a: nova.protocol.PRAutopilot }
+    FixWorktree { repo: str, dir: str, sha: str }
+    DropWorktree { repo: str, dir: str }
+    Publish { dir: str, a: nova.protocol.PRAutopilot }
+    FetchReviewed(PullReview)
+    ReviewDiff { review: PullReview, dir: str }
+    PostReport { claim: nova.protocol.PRAutopilot, report: nova.protocol.PRReviewReport }
+}
+
+priv enum ErrandResult {
+    Done
+    Text(str)
+    Seen(nova.git.PullObservation)
+    Published(bool)
+}
+
+priv struct ErrandSlot {
+    id: u64
+    errand: Errand
+    by: CallOff
+    until: u64
+    result: Option<Result<ErrandResult, nova.store.Error>> = .None
+    /// Why it was given up, if it was.
+    given_up: Option<nova.store.Error> = .None
+}
+
+priv fn deadline_in(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ms * 1_000_000 }
+
+priv fn is_called_off_now(st: State, by: CallOff) -> bool {
+    match by {
+        .Never => false,
+        .Stopping => st.closed,
+        .Preparing(id) => st.closed || (st.pulls.preparing.lookup(id) is .Some(p) && p.is_stopped),
+        .Review(id) => st.closed || (st.pulls.reviews.lookup(id) ?? true),
+    }
+}
+
+priv fn is_called_off(c: Core, by: CallOff) -> bool { c.state.with { mut st => is_called_off_now(st, by) } }
+
+/// Does the errand on this task, and waits for it. For slow jobs only.
+priv fn run_errand(c: Core, errand: Errand, by: CallOff, until: u64) -> ErrandResult needs { Deps } fails { nova.store.Error } {
+    let id = c.state.with { mut st =>
+        let id = take_id(mut st)
+        st.pulls.errands.push(ErrandSlot { id, errand: errand.clone(), by: by.clone(), until })
+        id
+    }
+    race_errand(c, id)
+    let slot = c.state.with { mut st =>
+        let found: Option<ErrandSlot> = .None
+        for s in st.pulls.errands { if s.id == id { found = .Some(s.clone()) } }
+        st.pulls.errands.retain({ s => s.id != id })
+        found
+    }
+    let .Some(s) = slot else { fail .Canceled }
+    // What was done in time counts, even if it was given up in the same moment.
+    if s.result is .Some(.Ok(done)) { return done.clone() }
+    if s.given_up is .Some(why) { fail why.clone() }
+    if s.result is .Some(.Err(e)) { fail e.clone() }
+    fail .Canceled
+}
+
+/// The two sides only take the errand's number: the compiler checks a `race` that takes text along, and
+/// then can't build it.
+priv fn race_errand(c: Core, id: u64) needs { Deps } { race { do_errand(c, id), watch_errand(c, id) } }
+
+priv fn do_errand(c: Core, id: u64) needs { Deps } {
+    let found = c.state.with { mut st =>
+        for s in st.pulls.errands { if s.id == id { return Option<Errand>.Some(s.errand.clone()) } }
+        .None
+    }
+    let .Some(errand) = found else { return }
+    let result = try carry_out(errand)
+    c.state.with { mut st => for s in mut st.pulls.errands { if s.id == id { s.result = .Some(result.clone()) } } }
+}
+
+priv fn watch_errand(c: Core, id: u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let now = std.sys.Clock.now()
+        let is_over = c.state.with { mut st =>
+            let why: Option<nova.store.Error> = .None
+            for s in st.pulls.errands {
+                if s.id != id { continue }
+                if is_called_off_now(st, s.by) { why = .Some(.Canceled) } else if now >= s.until { why = .Some(.Other("context deadline exceeded")) }
+            }
+            if why is .None { return false }
+            for s in mut st.pulls.errands { if s.id == id { s.given_up = why.clone() } }
+            true
+        }
+        if is_over || (try std.tasks.sleep(std.time.millis(20))) is .Err(_) { return }
+    }
+}
+
+priv fn carry_out(e: Errand) -> ErrandResult needs { Deps } fails { nova.store.Error } {
+    match e {
+        .Observe(a) => .Seen(nova.git.GitHub.observe(a.repo_full_name, a.pr_number) catch { why => fail git_failure(why) }),
+        .FetchFixHead { repo, a } => {
+            verify_push_origin(repo, a.repo_full_name)?
+            have_commit(repo, a.head_sha)?
+            .Done
+        },
+        .FixWorktree { repo, dir, sha } => {
+            add_detached_worktree(repo, dir, sha)?
+            .Done
+        },
+        .DropWorktree { repo, dir } => .Text(background_git(repo, ["worktree", "remove", "--force", dir.clone()])?),
+        .Publish { dir, a } => .Published(publish_fix(dir, a)?),
+        .FetchReviewed(r) => {
+            fetch_review_commits(r)?
+            .Done
+        },
+        .ReviewDiff { review, dir } => .Text(diff_in_worktree(review, dir)?),
+        .PostReport { claim, report } => {
+            nova.git.GitHub.post_review(claim, report) catch { why => fail git_failure(why) }
+            .Done
+        },
+    }
+}

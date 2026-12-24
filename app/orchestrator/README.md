@@ -71,7 +71,7 @@ Each part has a file with its state, jobs, start and stop; `parts.blood` joins t
 | Part | Files | Original |
 |---|---|---|
 | `crew.blood` | `reactor`, `scheduler` with `cron`, `subagents`, `subagent_git` with `publisher` | `captain_reactor.go` from `CaptainReactorConfig` on, `scheduler.go`, `subagent_manager.go`, `subagent_git.go` |
-| `pulls.blood` | `autopilot`, `review`, `drive_mount` | `pr_autopilot.go`, `pr_review_agent.go`, `drive_mount.go`, `drive_mount_fs.go` |
+| `pulls.blood` | `autopilot`, `publish_fix`, `review`, `errands` (calls of `git` and `gh` that can be called off), `drive_mount`, `drive_mount_fs` | `pr_autopilot.go`, `pr_review_agent.go`, `drive_mount.go`, `drive_mount_fs.go` |
 | `upkeep.blood` | `handoff`, `idle_compact`, `keep_awake`, `suggestions` | `handoff.go`, `idle_compact.go`, `keepawake.go`, `prompt_suggestions.go` |
 
 What the core calls is in those files already, with its final signature. What isn't ported fails with "not implemented" or does nothing, as `GAPS.md` lists.
