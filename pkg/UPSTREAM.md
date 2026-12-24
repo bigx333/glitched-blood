@@ -63,6 +63,17 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - New, ours: `ui/motion/press.blood` (`Style.press_scale`, over `Tracks.pressed`), `ui/scale_tests.blood`. Hooks: `Tracks.press_to` before `commit` in `ui/step.blood`; `Tracks.held_scale` in `commit` and `style_change`; `Style.enter_scale` beside `enter_dy` in `ui/slab/motion.blood`. `Shadows.scaled` in `ui/gpu/shadow.blood`.
 - `size_of<ui.Style>()` grows by 24.
 
+### ui: web pages in a window (macOS)
+
+- New package `ui/webview/` (`ui.webview`), `ui/examples/nova/pages.blood`, `ui/mac/ui_surface.h`, `ui/mac/surface_mac.inc`, `ui/mac/surface_order_mac.inc`, `ui/gpu/surface_images.blood`.
+- A frame carries its `View.surface` placements as its last images, marked by bit 29 of `image`. `blood_ui_present_frame` cuts them off before anything counts or draws images and hands them to the package that registered with `UiSurfaceHost`. No host ABI struct, `WindowHost` call or run loop changed.
+- Hook, `ui/mac/shell_mac.m`: the includes; `surface_split` and `shell_place_surfaces` in `blood_ui_present_frame`; `surface_top_below_overlay` in `sync_overlay_metal_view_in` and `surface_is_overlay` in `shell_overlay_blocks_view`, so a page inside an overlay stays above it; the wheel branch asks `surface_passes_wheel`.
+- Hook, Blood: `SurfacePlacement.opacity` and `scale` in `ui/window/surface.blood`; `emit_surfaces` at the end of `encode_gpu`, and room for it in `reserve`.
+
+### ui.app: other packages may depend on it
+
+- Hook: `ffi: Ffi {}` in `ui/app/package.blood`, without which its tests are refused as soon as a package depends on it (a dependent then needs `allow_ffi: true`), and `main` in `ui/app/guide_tests.blood` needs `ui.WindowHost` instead of providing it.
+
 ### Known upstream test failure here
 
 `ui.rounded_clip_tests.rounded_clip_abi_nested_hit_and_metal` reads `tools/ui-preview/build.sh`, which we don't vendor.

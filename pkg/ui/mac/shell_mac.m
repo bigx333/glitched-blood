@@ -43,6 +43,7 @@
 #include "../ui_shell_core.h"
 #include "../ui_ime.h"
 #include "../ui_inbox.h"
+#include "ui_surface.h"
 
 #define INBOX_CAP 256
 #define BENCH_MAX 512
@@ -1168,6 +1169,8 @@ static inline const UiOverlayRect *shell_overlay_rects_locked(const MacShell *s)
     return (s->overlay_hits_len <= UI_OVERLAY_INLINE_CAP) ? s->overlay_hits_inline : s->overlay_hits_heap;
 }
 
+#include "surface_order_mac.inc"
+
 static bool shell_overlay_has_hits(MacShell *s) {
     if (!s) return false;
     pthread_mutex_lock(&s->mu);
@@ -1192,7 +1195,7 @@ static inline void shell_clear_pointer_latch(MacShell *s) {
 // blood_ui_set_overlay_hits block everything while visible; explicit callers block only when a
 // `blocks_input: true` rect in `0..overlay_hits_blocking` covers `view`'s visible bounds in metal_view).
 static bool shell_overlay_blocks_view(MacShell *s, bool overlay_active, NSView *view) {
-    if (!s || !overlay_active) return false;
+    if (!s || !overlay_active || surface_is_overlay(view)) return false;
     NSView *mv = s->metal_view;
     if (!view || !mv || view.window != mv.window) return false;
     NSRect sr = NSIntersectionRect([mv convertRect:view.bounds fromView:view], mv.bounds);
@@ -3070,7 +3073,8 @@ static uint64_t blood_ui_poll_impl(
                             }
                         }
                     } else if (t == NSEventTypeScrollWheel) {
-                        if (has_sibling && hosted_sibling_for_view(dst, shell_hit_view(dst, e.locationInWindow))) {
+                        NSView *wheel_sib = has_sibling ? hosted_sibling_root(dst, shell_hit_view(dst, e.locationInWindow)) : nil;
+                        if (wheel_sib && !surface_passes_wheel(wheel_sib)) {
                             end_shell_borrow(dst);
                             dst = NULL;
                             tl_live_poll.in_appkit_send = true;
@@ -3337,7 +3341,7 @@ static bool sync_overlay_metal_view_in(MacShell *s, NSView *root, bool want_ov) 
         fresh.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
         fresh.wantsLayer = YES;
         fresh.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        [root addSubview:fresh positioned:NSWindowAbove relativeTo:root.subviews.lastObject];
+        [root addSubview:fresh positioned:NSWindowAbove relativeTo:surface_top_below_overlay(root)];
         s->overlay_metal_view = fresh;
         ov = fresh;
         toggled = true;
@@ -3348,8 +3352,9 @@ static bool sync_overlay_metal_view_in(MacShell *s, NSView *root, bool want_ov) 
             ov.frame = s->metal_view.frame;
             [CATransaction commit];
         }
-        if (root.subviews.lastObject != ov) {
-            [root addSubview:ov positioned:NSWindowAbove relativeTo:root.subviews.lastObject];
+        NSView *top = surface_top_below_overlay(root);
+        if (top != ov) {
+            [root addSubview:ov positioned:NSWindowAbove relativeTo:top];
         }
     }
     if (ov.layer) {
@@ -3368,6 +3373,8 @@ static _Thread_local uint32_t tl_test_last_present_flags = 0u;
 static _Thread_local bool tl_test_last_present_sync_tx = false;
 static _Thread_local uint32_t tl_test_present_seq = 0u;
 #endif
+
+#include "surface_mac.inc"
 
 // Every slice is lent for this call only: ui_metal_render_frame copies them, and keeps no pointer.
 uint64_t blood_ui_present_frame(
@@ -3399,7 +3406,8 @@ uint64_t blood_ui_present_frame(
     uint32_t ic_n = (uint32_t)(icon_count < UINT32_MAX ? icon_count : UINT32_MAX);
     uint32_t rn = (uint32_t)(run_count < UINT32_MAX ? run_count : UINT32_MAX);
     uint32_t sn = (uint32_t)(stroke_count < UINT32_MAX ? stroke_count : UINT32_MAX);
-    uint32_t img_n = (uint32_t)(image_count < UINT32_MAX ? image_count : UINT32_MAX);
+    uint32_t all_images = (uint32_t)(image_count < UINT32_MAX ? image_count : UINT32_MAX);
+    uint32_t img_n = surface_split(images, all_images);
     uint32_t clip_n = (uint32_t)(clip_count < UINT32_MAX ? clip_count : UINT32_MAX);
     float side_w = (float)sidebar_w_milli / 256.0f;
     if (side_w != s->side_w && on_main) {
@@ -3411,6 +3419,7 @@ uint64_t blood_ui_present_frame(
     if (!offscreen_only && !s->headless) {
         if (on_main) {
             @autoreleasepool {
+                shell_place_surfaces(s, images + img_n, all_images - img_n);
                 bool has_sib = shell_has_sibling_above_metal(s);
                 bool want_ov = has_sib && (shell_overlay_has_hits(s)
                     || frame_has_overlay(quads, qn, tris, tn, icons, ic_n, runs, rn, strokes, sn, images, img_n));

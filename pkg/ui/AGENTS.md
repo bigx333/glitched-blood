@@ -35,6 +35,7 @@ Retained UI toolkit layered over `abi`, `ui.authority`, `ui.doc`, `ui.handoff`, 
 - `inspect/tape.blood`, `inspect/test.blood` — headless host (`FakeShell`, `OutlineText`, `Tape`) and deterministic text metrics
 - `kit/` — reusable `ui.kit` widgets and widget tests
 - `mac/`, `linux/`, `win/`, `ios/` — native shells, renderers, shaders, and accessibility bridges (paired with `ui_host_abi.h`, `ui_host_abi_gen.h`, `ui_clips.h`, `ui_ime.h`)
+- `webview/` — separate package `ui.webview`: web pages in `View.surface` slots (WKWebView; its C side is `webview_abi.h`), placed by the frame itself (`gpu/surface_images.blood`, `mac/surface_mac.inc`)
 - `android/`, `app/`, `terminal/` — separate packages: Android surface driver (`ui.android`) with `AndroidApp.h` and C23 NDK host/Vulkan/JNI sources under `android/host/`, desktop pull-yield application runner (`ui.app`), and embeddable terminal pane widget library (`ui.terminal`)
 - `examples/`: separate package (`ui.examples`, no default `entry`: `ui.smoke.main`, `ui.checklist.main`, `ui.motion_lab.main`) with `smoke.blood`, `checklist.blood`, `settings_profile.blood`, `motion_lab.blood`, and `motion_lab_views.blood`
 - `*_tests.blood` — unit, integration, and platform-shell tests

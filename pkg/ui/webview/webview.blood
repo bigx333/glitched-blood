@@ -1,0 +1,301 @@
+/// Pages in a window. `open` makes one, `WebView.show` puts it at a node, and `next_event` says what
+/// it did. All of it belongs to the main thread, as the window does.
+///
+/// A page is a native view: it draws over the window's own drawing and under its overlay layer
+/// (`Style.overlay`), so menus and dialogs cover it. Inside an overlay it goes on top instead.
+namespace ui.webview
+
+/// The C side (`webview_abi.h`).
+pub extern service WebHost {
+    @target(os = "macos", os = "linux", os = "windows")
+    fn open(packet: [u8]) -> u64 = "blood_ui_webview_open"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn op(view: u64, op: u32, arg: f64, text: [u8]) -> u64 = "blood_ui_webview_op"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn state(view: u64) -> u64 = "blood_ui_webview_state"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn text(view: u64, what: u32, mut out: [u8]) -> u64 = "blood_ui_webview_text"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn event_fd() -> i32 = "blood_ui_webview_event_fd"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn next(mut out: [u8]) -> u64 = "blood_ui_webview_next"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn respond(request: u64, status: u32, headers: [u8], body: [u8]) -> u64 = "blood_ui_webview_respond"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn pump(ms: u64) = "blood_ui_webview_pump"
+}
+
+/// Where a page's cookies, storage and cache live.
+pub enum Store {
+    /// The app's own, kept between runs.
+    Default
+    /// In memory. Pages with the same `group` share it; an empty one is the page's alone.
+    Private { group: str = "" }
+    /// On disk, apart from the default's. `uuid` names it (macOS 14 and later).
+    Named { uuid: str }
+}
+
+/// JavaScript every document runs.
+pub struct UserScript {
+    source: str
+    /// Once the document is parsed, rather than before its own scripts.
+    at_end: bool = false
+    all_frames: bool = false
+}
+
+pub struct Options {
+    /// Loaded at once; `html` is used when it is empty.
+    url: str = ""
+    html: str = ""
+    /// Fills the view until its page paints.
+    background: Option<ui.Color> = .None
+    /// Shows the window through the parts the page leaves clear.
+    transparent: bool = false
+    /// For a page someone else wrote: it can't leave its origin, open windows or dialogs, download, or
+    /// use the camera or microphone.
+    untrusted: bool = false
+    scripts: Vec<ui.webview.UserScript> = []
+    /// Gives pages `window.webkit.messageHandlers.nova.postMessage(value)`, heard as `Event.Message`.
+    messages: bool = false
+    /// Schemes the app serves, without `://`: each load is an `Event.Request` to `respond` to.
+    schemes: Vec<str> = []
+    store: ui.webview.Store = ui.webview.Store.Default
+    user_agent: str = ""
+    zoom: f64 = 1.0
+    /// Keeps timers and animations running while the page is hidden.
+    background_work: bool = false
+    /// The wheel over the page scrolls the interface around it. For a page as tall as its content.
+    scroll_container: bool = false
+    /// Lets Safari's inspector attach.
+    inspectable: bool = false
+    /// Two-finger swipes go back and forward.
+    swipe: bool = false
+    /// Pinching magnifies.
+    pinch: bool = false
+    /// Where downloads go: the user's Downloads folder when empty.
+    downloads: str = ""
+}
+
+/// A page. It lives until `close`, whether or not anything shows it.
+@derive(Eq, Copy)
+pub struct WebView { id: u32 }
+
+/// Why no page opened.
+@derive(Eq, Show, Copy)
+pub enum OpenError {
+    /// This system has no engine here, the address or store name is wrong, or a scheme is one the
+    /// engine serves itself.
+    Refused
+}
+
+/// What a page did. `view` is the page.
+pub enum Event {
+    Loading { view: ui.webview.WebView, loading: bool }
+    /// A new document's address, as it starts to show.
+    Navigated { view: ui.webview.WebView, url: str }
+    /// The address changed within the document.
+    UrlChanged { view: ui.webview.WebView, url: str }
+    Titled { view: ui.webview.WebView, title: str }
+    Loaded { view: ui.webview.WebView, url: str }
+    /// `code` is the engine's (`ui.webview.is_cancelled` tells a load given up for another).
+    Failed { view: ui.webview.WebView, url: str, code: i64, why: str }
+    /// The page asked for a window: none opens unless the app opens one.
+    WindowOpen { view: ui.webview.WebView, url: str }
+    /// The page's process ended. `reload` brings it back.
+    Gone { view: ui.webview.WebView, url: str }
+    /// `json` is what the page posted, from a document of `origin`.
+    Message { view: ui.webview.WebView, json: str, origin: str, main_frame: bool }
+    /// The end of `WebView.eval`: the script's result as JSON, or why it failed.
+    Evaluated { view: ui.webview.WebView, request: u64, ok: bool, text: str }
+    /// The end of `WebView.snapshot`: a PNG at the screen's resolution. It is empty with no `why` for a
+    /// page that was never shown, which has no size.
+    Snapshot { view: ui.webview.WebView, request: u64, png: Vec<u8>, why: str }
+    /// A load of one of `Options.schemes`, for `ui.webview.respond`. `headers` has a `Name: value` per line.
+    Request { view: ui.webview.WebView, request: u64, method: str, url: str, headers: str, body: Vec<u8> }
+    /// The page no longer wants a `Request`.
+    RequestCancelled { view: ui.webview.WebView, request: u64 }
+    /// `why` is empty when the file at `path` is whole.
+    Downloaded { view: ui.webview.WebView, url: str, path: str, why: str }
+}
+
+// ---- Packets --------------------------------------------------------------------------------
+
+fn put_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+struct Reader { at: u64 = 0 }
+
+fn Reader.number(mut r: Reader, b: [u8], n: u64) -> u64 {
+    let x: u64 = 0
+    for i in 0..n { if r.at + i < b.len { x |= b[r.at + i].to_u64() << (i * 8) } }
+    r.at += n
+    x
+}
+
+fn Reader.bytes(mut r: Reader, b: [u8]) -> Vec<u8> {
+    let n = r.number(b, 4)
+    let from = std.num.min(r.at, b.len)
+    let to = std.num.min(from + n, b.len)
+    r.at = to
+    std.slice.to_vec(b[from..to])
+}
+
+fn Reader.text(mut r: Reader, b: [u8]) -> str { std.text.from_utf8_lossy(r.bytes(b)) }
+
+fn decode(b: [u8]) -> Option<ui.webview.Event> {
+    let r = Reader {}
+    let kind = r.number(b, 4)
+    let view = WebView { id: r.number(b, 4).to_u32() }
+    let request = r.number(b, 8)
+    let code = r.number(b, 8).to_i64()
+    let _ = r.number(b, 4)
+    .Some(match kind {
+        1 => .Loading { view, loading: code == 1 }
+        2 => .Navigated { view, url: r.text(b) }
+        3 => .UrlChanged { view, url: r.text(b) }
+        4 => .Titled { view, title: r.text(b) }
+        5 => .Loaded { view, url: r.text(b) }
+        6 => .Failed { view, url: r.text(b), code, why: r.text(b) }
+        7 => .WindowOpen { view, url: r.text(b) }
+        8 => .Gone { view, url: r.text(b) }
+        9 => .Message { view, json: r.text(b), origin: r.text(b), main_frame: code == 1 }
+        10 => .Evaluated { view, request, ok: code == 1, text: r.text(b) }
+        11 => .Snapshot { view, request, png: r.bytes(b), why: r.text(b) }
+        12 => .Request { view, request, method: r.text(b), url: r.text(b), headers: r.text(b), body: r.bytes(b) }
+        13 => .RequestCancelled { view, request }
+        14 => .Downloaded { view, url: r.text(b), path: r.text(b), why: r.text(b) }
+        _ => return .None
+    })
+}
+
+// ---- The API --------------------------------------------------------------------------------
+
+/// Makes a page and starts its first load.
+pub fn open(o: ui.webview.Options) -> ui.webview.WebView needs { ui.webview.WebHost } fails { ui.webview.OpenError } {
+    let out = std.bytes.Bytes.new()
+    let bg = o.background ?? ui.Color.clear()
+    let (store, private): (str, bool) = match o.store {
+        .Default => ("", false)
+        .Private { group } => (group.clone(), true)
+        .Named { uuid } => (uuid.clone(), false)
+    }
+    let on = [o.transparent, o.background is .Some(_), o.untrusted, o.messages, o.background_work, o.scroll_container, o.inspectable, o.swipe, o.pinch, private]
+    let flags: u32 = 0
+    for i in 0..on.len() { if on[i] { flags |= 1u32 << i.to_u32() } }
+    out.push_u32_le(flags)
+    for c in [bg.r, bg.g, bg.b] { out.push_u32_le((ui.linear_to_srgb_u8(c).to_f32() / 255.0).to_bits()) }
+    out.push_u32_le(bg.a.to_bits())
+    out.push_u64_le(o.zoom.to_bits())
+    put_str(mut out, o.url)
+    put_str(mut out, o.html)
+    put_str(mut out, o.user_agent)
+    put_str(mut out, store)
+    put_str(mut out, std.text.join(o.schemes, "\n"))
+    put_str(mut out, o.downloads)
+    out.push_u32_le(o.scripts.len().to_u32())
+    for s in o.scripts {
+        out.push_u32_le((if s.at_end { 1u32 } else { 0u32 }) | (if s.all_frames { 2u32 } else { 0u32 }))
+        put_str(mut out, s.source)
+    }
+    let id = WebHost.open(out.view_of())
+    if id == 0 { fail .Refused }
+    WebView { id: id.to_u32() }
+}
+
+fn WebView.does(w: ui.webview.WebView, op: u32, text: str = "", arg: f64 = 0.0) -> u64 needs { ui.webview.WebHost } {
+    WebHost.op(w.id.to_u64(), op, arg, std.bytes.of_str(text))
+}
+
+/// Goes to `url`, which has a scheme. Returns whether it is one.
+pub fn WebView.load(w: ui.webview.WebView, url: str) -> bool needs { ui.webview.WebHost } { w.does(1, url) == 1 }
+
+/// Shows `html` at `about:blank`.
+pub fn WebView.load_html(w: ui.webview.WebView, html: str) needs { ui.webview.WebHost } { let _ = w.does(2, html) }
+
+pub fn WebView.reload(w: ui.webview.WebView) needs { ui.webview.WebHost } { let _ = w.does(3) }
+
+/// Reloads past the cache.
+pub fn WebView.reload_fresh(w: ui.webview.WebView) needs { ui.webview.WebHost } { let _ = w.does(4) }
+
+pub fn WebView.stop(w: ui.webview.WebView) needs { ui.webview.WebHost } { let _ = w.does(5) }
+
+/// Returns whether there was a page to go back to.
+pub fn WebView.back(w: ui.webview.WebView) -> bool needs { ui.webview.WebHost } { w.does(6) == 1 }
+
+pub fn WebView.forward(w: ui.webview.WebView) -> bool needs { ui.webview.WebHost } { w.does(7) == 1 }
+
+/// Runs `body` in the top document as the body of an async function, past its Content Security Policy.
+/// Its result, awaited, comes as an `Event.Evaluated` with the returned request (0 for a closed page).
+pub fn WebView.eval(w: ui.webview.WebView, body: str) -> u64 needs { ui.webview.WebHost } { w.does(8, body) }
+
+/// Takes a picture of the page, shown or not, as an `Event.Snapshot` with the returned request.
+pub fn WebView.snapshot(w: ui.webview.WebView) -> u64 needs { ui.webview.WebHost } { w.does(9) }
+
+/// Lays the page out as if the view were `1 / factor` as wide, and shows it to fit.
+pub fn WebView.zoom(w: ui.webview.WebView, factor: f64) needs { ui.webview.WebHost } { let _ = w.does(10, "", factor) }
+
+/// Ends the page. Of what it told and nobody read, only answers to `eval` and `snapshot` remain.
+pub fn WebView.close(w: ui.webview.WebView) needs { ui.webview.WebHost } { let _ = w.does(11) }
+
+/// Gives a shown page the keyboard.
+pub fn WebView.focus(w: ui.webview.WebView) -> bool needs { ui.webview.WebHost } { w.does(12) == 1 }
+
+/// An empty agent is the engine's own.
+pub fn WebView.set_user_agent(w: ui.webview.WebView, agent: str) needs { ui.webview.WebHost } { let _ = w.does(13, agent) }
+
+/// A page's state now.
+@derive(Eq, Copy)
+pub struct State { open: bool, loading: bool, can_go_back: bool, can_go_forward: bool, shown: bool, focused: bool }
+
+pub fn WebView.state(w: ui.webview.WebView) -> ui.webview.State needs { ui.webview.WebHost } {
+    let s = WebHost.state(w.id.to_u64())
+    State { open: (s & 1) != 0, loading: (s & 2) != 0, can_go_back: (s & 4) != 0, can_go_forward: (s & 8) != 0, shown: (s & 16) != 0, focused: (s & 32) != 0 }
+}
+
+fn WebView.text(w: ui.webview.WebView, what: u32) -> str needs { ui.webview.WebHost } {
+    let buf: Vec<u8> = Vec.filled(1024, 0)
+    let n = WebHost.text(w.id.to_u64(), what, mut buf)
+    if n > buf.len() {
+        buf = Vec.filled(n, 0)
+        n = std.num.min(WebHost.text(w.id.to_u64(), what, mut buf), n)
+    }
+    std.text.from_utf8_lossy(buf[0..n])
+}
+
+pub fn WebView.url(w: ui.webview.WebView) -> str needs { ui.webview.WebHost } { w.text(0) }
+
+pub fn WebView.title(w: ui.webview.WebView) -> str needs { ui.webview.WebHost } { w.text(1) }
+
+/// The page at a node of `width` by `height`. A frame that doesn't show it takes it out of the window.
+pub fn WebView.show<Msg>(w: ui.webview.WebView, mut v: ui.View<Msg>, key: str, width: ui.Sizing, height: ui.Sizing, style: ui.StyleId = ui.StyleId.none()) {
+    v.surface_styled(key, w.id, width, height, style)
+}
+
+/// Readable while events wait: `sh.fd(ui.webview.event_fd(), .WebEvents)` in an app's `shell`.
+/// Read until `next_event` has none.
+pub fn event_fd() -> i32 needs { ui.webview.WebHost } { WebHost.event_fd() }
+
+/// The oldest event nobody read.
+pub fn next_event() -> Option<ui.webview.Event> needs { ui.webview.WebHost } {
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let n = WebHost.next(mut buf)
+    if n > buf.len() {
+        buf = Vec.filled(n, 0)
+        n = WebHost.next(mut buf)
+    }
+    if n == 0 || n > buf.len() { return .None }
+    decode(buf[0..n])
+}
+
+/// Answers an `Event.Request`; `headers` has a `Name: value` per line. Returns whether the page still waited.
+pub fn respond(request: u64, status: u32, headers: str, body: [u8]) -> bool needs { ui.webview.WebHost } {
+    WebHost.respond(request, status, std.bytes.of_str(headers), body) == 1
+}
+
+/// Lets pages work for up to `ms`, or until an event waits, in a program with no window loop.
+pub fn pump(ms: u64) needs { ui.webview.WebHost } { WebHost.pump(ms) }
+
+/// Whether `Event.Failed.code` is a load given up for another, which is no failure.
+pub fn is_cancelled(code: i64) -> bool { code == -999 || code == 102 }

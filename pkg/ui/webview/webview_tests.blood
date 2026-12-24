@@ -1,0 +1,228 @@
+/// Pages without a window: loading, scripts, messages, served schemes and the limits on untrusted ones.
+/// Every store is private, so nothing outlives a test.
+namespace ui.webview_tests
+
+enum TestError { Silent }
+
+fn page(html: str) -> ui.webview.Options { ui.webview.Options { html: html.clone(), store: .Private {} } }
+
+/// The next event `want` accepts, read past others for up to ten seconds.
+fn wait(want: |ui.webview.Event| -> bool) -> ui.webview.Event needs { ui.webview.WebHost } fails { TestError } {
+    for _ in 0..200u64 {
+        while ui.webview.next_event() is .Some(e) { if want(e) { return e } }
+        ui.webview.pump(50)
+    }
+    fail .Silent
+}
+
+fn eval(w: ui.webview.WebView, js: str) -> (bool, str) needs { ui.webview.WebHost } fails { TestError } {
+    let id = w.eval(js)
+    assert id != 0
+    match wait({ e => match e { .Evaluated { request, .. } => request == id, _ => false } })? {
+        .Evaluated { ok, text, .. } => (ok, text)
+        _ => (false, "")
+    }
+}
+
+fn loaded(w: ui.webview.WebView) needs { ui.webview.WebHost } fails { TestError } {
+    let _ = wait({ e => match e { .Loaded { view, .. } => view == w, _ => false } })?
+}
+
+test "a page loads, tells its title, and runs scripts as async functions" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.webview.WebHost } {
+        let w = ui.webview.open(page("<title>One</title><p id=p>hello</p>"))?
+        loaded(w)?
+        let _ = w.eval("document.title = 'Two'")
+        let _ = wait({ e => match e { .Titled { title, view } => title == "Two" && view == w, _ => false } })?
+        assert w.title() == "Two"
+        let (ok, text) = eval(w, "return document.getElementById('p').textContent")?
+        assert ok && text == "\"hello\""
+        let (ok2, text2) = eval(w, "await new Promise(r => setTimeout(r, 20)); return {a: [1, null], b: 'ü'}")?
+        assert ok2 && text2 == "{\"a\":[1,null],\"b\":\"ü\"}"
+        let (ok3, text3) = eval(w, "let x = 1")?
+        assert ok3 && text3 == "null"
+        let (ok4, text4) = eval(w, "throw new Error('no such thing')")?
+        assert !ok4 && text4.contains("no such thing")
+        w.close()
+        assert !w.state().open && w.eval("return 1") == 0
+    }
+}
+
+test "scripts run first in every document, and messages come with their origin" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.webview.WebHost } {
+        let first = ui.webview.UserScript { source: "window.early = document.body === null" }
+        let last = ui.webview.UserScript { source: "window.webkit.messageHandlers.nova.postMessage({early: window.early, seen: window.seen})", at_end: true }
+        let w = ui.webview.open(ui.webview.Options { messages: true, scripts: [first, last], ..page("<script>window.seen = window.early</script>") })?
+        let m = wait({ e => e is .Message { .. } })?
+        assert match m {
+            .Message { json, main_frame, .. } => main_frame && json.contains("\"early\":true") && json.contains("\"seen\":true")
+            _ => false
+        }
+        w.close()
+    }
+}
+
+test "the app serves its own scheme, posts included" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.webview.WebHost } {
+        let w = ui.webview.open(ui.webview.Options { url: "novatest://v/one/index.html?t=1", schemes: ["novatest"], untrusted: true, store: .Private {} })?
+        let r = wait({ e => e is .Request { .. } })?
+        let (id, url): (u64, str) = match r { .Request { request, url, method, .. } => { assert method == "GET"; (request, url.clone()) }, _ => (0, "") }
+        assert url == "novatest://v/one/index.html?t=1"
+        assert ui.webview.respond(id, 200, "Content-Type: text/html; charset=utf-8\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; connect-src novatest:", std.bytes.of_str("<title>served</title>"))
+        assert !ui.webview.respond(id, 200, "", [])
+        loaded(w)?
+        assert w.url() == "novatest://v/one/index.html?t=1"
+        let asked = w.eval("const r = await fetch('novatest://v/one/bridge', {method: 'POST', body: JSON.stringify({height: 120})}); return [r.status, await r.text()]")
+        let post = wait({ e => e is .Request { .. } })?
+        match post {
+            .Request { request, method, url, body, .. } => {
+                assert method == "POST" && url == "novatest://v/one/bridge"
+                assert std.text.from_utf8_lossy(body) == "{\"height\":120}"
+                assert ui.webview.respond(request, 200, "Content-Type: application/json", std.bytes.of_str("{\"ok\":true}"))
+            }
+            _ => ()
+        }
+        let done = wait({ e => match e { .Evaluated { request, .. } => request == asked, _ => false } })?
+        assert match done { .Evaluated { ok, text, .. } => ok && text == "[200,\"{\\\"ok\\\":true}\"]", _ => false }
+        // An untrusted page stays at its origin and opens nothing, whatever it tries.
+        let _ = eval(w, "window.open('novatest://other/'); location.href = 'novatest://other/index.html'")?
+        ui.webview.pump(150)
+        let left = false
+        while ui.webview.next_event() is .Some(e) { if e is .Request { .. } | .WindowOpen { .. } | .Navigated { .. } { left = true } }
+        assert !left && w.url() == "novatest://v/one/index.html?t=1"
+        w.close()
+    }
+}
+
+test "history, changes within a document, windows asked for and failures are told" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.webview.WebHost } {
+        let w = ui.webview.open(ui.webview.Options { url: "novatest://v/a", schemes: ["novatest"], store: .Private {} })?
+        for at in ["novatest://v/a", "novatest://v/b"] {
+            let r = wait({ e => e is .Request { .. } })?
+            assert match r { .Request { request, url, .. } => url == at && ui.webview.respond(request, 200, "Content-Type: text/html", std.bytes.of_str("<p>page</p>")), _ => false }
+            let n = wait({ e => e is .Navigated { .. } })?
+            assert match n { .Navigated { url, .. } => url == at, _ => false }
+            loaded(w)?
+            if at == "novatest://v/a" { assert !w.state().can_go_back && !w.back() && w.load("novatest://v/b") }
+        }
+        assert w.state().can_go_back && !w.state().can_go_forward
+        let _ = w.eval("history.pushState({}, '', '/b2'); window.open('https://example.invalid/new'); return 1")
+        let u = wait({ e => e is .UrlChanged { .. } })?
+        assert match u { .UrlChanged { url, .. } => url == "novatest://v/b2", _ => false }
+        let o = wait({ e => e is .WindowOpen { .. } })?
+        assert match o { .WindowOpen { url, .. } => url == "https://example.invalid/new", _ => false }
+        assert !w.load("no scheme")
+        assert w.load("http://127.0.0.1:1/")
+        let f = wait({ e => e is .Failed { .. } })?
+        assert match f { .Failed { url, code, why, .. } => url == "http://127.0.0.1:1/" && !ui.webview.is_cancelled(code) && why != "", _ => false }
+        w.close()
+    }
+}
+
+fn cookies(group: str, set: str) -> str needs { ui.webview.WebHost } fails { TestError, ui.webview.OpenError } {
+    let w = ui.webview.open(ui.webview.Options { url: "novatest://v/a", schemes: ["novatest"], store: .Private { group: group.clone() } })?
+    let r = wait({ e => e is .Request { .. } })?
+    assert match r { .Request { request, .. } => ui.webview.respond(request, 200, "Content-Type: text/html", std.bytes.of_str("<p>page</p>")), _ => false }
+    loaded(w)?
+    let (_, text) = eval(w, "if ('$set') localStorage.setItem('k', '$set'); return localStorage.getItem('k')")?
+    w.close()
+    text
+}
+
+test "private stores are apart unless they share a group" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.webview.WebHost } {
+        assert cookies("g", "one")? == "\"one\""
+        assert cookies("g", "")? == "\"one\""
+        assert cookies("other", "")? == "null" && cookies("", "")? == "null"
+    }
+}
+
+test "closing answers what was asked, and silences the rest" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.webview.WebHost } {
+        let w = ui.webview.open(page("<title>x</title>"))?
+        loaded(w)?
+        let asked = w.eval("await new Promise(() => {})")
+        w.close()
+        let e = wait({ _e => true })?
+        assert match e { .Evaluated { request, ok, .. } => request == asked && !ok, _ => false }
+        ui.webview.pump(50)
+        assert ui.webview.next_event() is .None
+        let bad = try { let _ = ui.webview.open(ui.webview.Options { schemes: ["https"] })?; false } catch { ui.webview.OpenError.Refused => true }
+        assert bad
+    }
+}
+
+// ---- In a window ----------------------------------------------------------------------------
+
+struct Scene { w: ui.webview.WebView, show: bool = true, page_h: f32 = 100.0, seen: f32 = 60.0, scale: f32 = 1.0, over: bool = false }
+
+@derive(Copy)
+enum Msg { None }
+
+fn draw(s: Scene, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { pad: ui.Insets.all(10.0) }) }) { mut v =>
+        if s.show {
+            v.col("cut", ui.Box { w: .Fixed(80.0), h: .Fixed(s.seen), style: v.style(ui.Style { clip_children: true, radius: 6.0, scale: s.scale, anchor_x: 0.0, anchor_y: 0.0 }) }) { mut v =>
+                s.w.show(mut v, "page", .Fixed(80.0), .Fixed(s.page_h))
+            }
+        }
+        if s.over { v.col("menu", ui.Box { w: .Fixed(40.0), h: .Fixed(20.0), style: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(255, 0, 0, 1.0)) }) }) { mut _v => } }
+    }
+}
+
+fn frame(s: Scene, mut w: ui.Scene<Msg>, mut sh: ui.Window) needs { ui.WindowHost } {
+    w.invalidate()
+    let kind = w.step_host_text_with(s, mut sh, sh.host_text(), draw)
+    let _ = sh.present(mut w, kind, false)
+}
+
+/// A PNG's size in pixels, or zeros.
+fn png_size(b: [u8]) -> (u64, u64) {
+    if b.len < 24 { return (0, 0) }
+    ((b[18].to_u64() << 8) | b[19].to_u64(), (b[22].to_u64() << 8) | b[23].to_u64())
+}
+
+fn shot(w: ui.webview.WebView) -> (u64, u64) needs { ui.webview.WebHost } fails { TestError } {
+    let id = w.snapshot()
+    let e = wait({ e => match e { .Snapshot { request, .. } => request == id, _ => false } })?
+    match e { .Snapshot { png, .. } => png_size(png), _ => (0, 0) }
+}
+
+test "a frame puts a page in the window, cut to what shows, and takes it out again" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.webview.WebHost, ui.WindowHost } {
+        let w = ui.webview.open(page("<body style='margin:0;background:red'>x"))?
+        loaded(w)?
+        // Never shown, it has no size to take a picture of.
+        assert shot(w)? == (0, 0) && !w.state().shown
+        let sh = ui.Window.open(200.0, 160.0, "page", .Dark, .Standard { start_hidden: true })
+        let scene = ui.Scene.open<Msg>(32, 200.0, 160.0)
+        let s = Scene { w }
+        frame(s, mut scene, mut sh)
+        assert w.state().shown
+        let (_, size) = eval(w, "await new Promise(r => setTimeout(r, 50)); return [innerWidth, innerHeight]")?
+        assert size == "[80,100]"
+        let (pw, ph) = shot(w)?
+        assert pw >= 80 && ph * 80 == pw * 100
+        // Scaled, it keeps its layout.
+        s.scale = 0.5
+        frame(s, mut scene, mut sh)
+        let (_, same) = eval(w, "return [innerWidth, innerHeight]")?
+        assert same == "[80,100]"
+        assert w.focus() && w.state().focused
+        s.show = false
+        frame(s, mut scene, mut sh)
+        assert !w.state().shown && !w.state().focused
+        // Hidden, it still has its last size.
+        let (hw, _) = shot(w)?
+        assert hw == pw
+        w.close()
+        sh.close()
+    }
+}

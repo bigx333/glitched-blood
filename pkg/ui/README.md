@@ -203,6 +203,17 @@ v.shader("glow", .Fill, .Fill, ui.ShaderDraw { shader: ui.ShaderId.new(1), unifo
 
 [`shader.blood`](shader.blood) describes the source, passes that feed one another, instances and text filled by a shader. Colors are sRGB and blend in sRGB. [`examples/nova/shimmer.blood`](examples/nova/shimmer.blood) is a complete one.
 
+## Web pages
+
+On macOS the `ui.webview` package (depend on it with `allow_ffi: true`) puts WebKit pages in a window:
+
+```blood
+let page = ui.webview.open(ui.webview.Options { url: "https://example.com", background: .Some(t.surface) })?
+page.show(mut v, "page", .Fill, .Fill)
+```
+
+`show` goes in `draw`. A page follows its node's place, clip, corners, opacity and scale, and leaves the window in a frame that doesn't show it, keeping its state until `close`. It covers what the window draws around it; `Style.overlay` content covers the page, and a page inside an overlay goes on top. What pages do arrives through `ui.webview.next_event()`: declare `sh.fd(ui.webview.event_fd(), .Pages)` and read until it has none. `eval`, `snapshot` and requests for the app's own `schemes` are answered there too.
+
 ## Clicks and keys
 
 `v.on_click(msg)` makes the preceding leaf or container clickable, by pointer and by keyboard. Call it either first inside a container or immediately after the container closes to make the whole container clickable. `v.key(key, mods, msg)` adds a shortcut.
