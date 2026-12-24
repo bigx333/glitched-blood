@@ -43,6 +43,24 @@ static inline double text_key_tracking(uint32_t key, uint16_t size_milli) {
     return (key & UI_TEXT_KEY_NEGATIVE) != 0u ? -pt : pt;
 }
 
+// The features of a face and a text key together, or NULL: setting them twice would keep only the last.
+// `tnum` is asked for by its OpenType tag, which app fonts know as well as the system's; many of them
+// ignore Core Text's older number spacing, and ignore the tag too when that is set beside it.
+static CFArrayRef copy_key_features(CFArrayRef own, uint32_t key) {
+    bool tnum = (key & UI_TEXT_KEY_TNUM) != 0u;
+    if (!tnum) return own ? CFRetain(own) : NULL;
+    CFMutableArrayRef all = own ? CFArrayCreateMutableCopy(NULL, 0, own) : CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    int on = 1;
+    CFNumberRef one = CFNumberCreate(NULL, kCFNumberIntType, &on);
+    const void *keys[2] = { kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue };
+    const void *vals[2] = { CFSTR("tnum"), one };
+    CFDictionaryRef feat = one ? CFDictionaryCreate(NULL, keys, vals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+    if (all && feat) CFArrayAppendValue(all, feat);
+    if (feat) CFRelease(feat);
+    if (one) CFRelease(one);
+    return all;
+}
+
 // Attributes for text in `font`: an owned dictionary, with tracking when the key asks for it.
 static CFDictionaryRef copy_text_attrs(CTFontRef font, uint32_t key, uint16_t size_milli, CTParagraphStyleRef para) {
     const void *keys[3];

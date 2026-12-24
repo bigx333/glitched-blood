@@ -1002,8 +1002,9 @@ static CTFontRef get_font_locked(UiMetal *m, uint16_t size_milli, uint32_t key) 
     if (!base) base = CTFontCreateWithName(CFSTR("Helvetica"), pt, NULL);
     if (!base) return NULL;
     if (system_face) base = with_optical_size(base, pt);
-    if (m->faces[face].features) base = with_feature_array(base, pt, m->faces[face].features);
-    if ((key & UI_TEXT_KEY_TNUM) != 0u && face != FACE_TABULAR_MONO) base = with_tabular_digits(base, pt);
+    CFArrayRef features = copy_key_features(m->faces[face].features, key);
+    if (features) base = with_feature_array(base, pt, features);
+    if (features) CFRelease(features);
     // The cache always owns the face it returns: a new one takes a free slot, and a full cache
     // releases its coldest face before overwriting it, so a frame never adds an uncached +1
     // reference that nothing ever gives back. Evicting a face leaves the glyph atlas alone: each

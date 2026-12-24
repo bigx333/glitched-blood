@@ -41,6 +41,7 @@ Backported from upstream `origin/dev` (`7d6d509`), same fields, defaults and wir
 - With font smoothing on, baselines rest on the pixel at or below them (`snap_baseline`), as in AppKit; upstream rounds to nearest.
 - With font smoothing on, a glyph starts at one of `ceil(100 / (3 * em))` places in a pixel, five at most, `em` in pixels: Core Graphics' own rule for AppKit's text. `glyph_phase` packs the place and their number; upstream's four are the plain numbers 0 to 3, so its atlas keys are unchanged.
 - `blood_ui_set_face_smoothing` leaves a font slot out: its runs take the shade `UI_SHADE_FLAT` and upstream's places.
+- `Font.tabular_digits` asks for `tnum` by its OpenType tag (`copy_key_features`), beside a face's own features, as many app fonts ignore Core Text's number spacing. `FACE_TABULAR_MONO` keeps upstream's way.
 - Text a shader fills is placed glyph by glyph by the same rules, and smoothed for `ShaderText.color`. Tests: `ui/glyph_tests.blood`.
 - Hook, `ui/mac/metal_mac.m`: `UiMetal.encoded`, `font_smoothing` and `glyph_shade`; `target_format` wherever a render target or its pipeline is made; `quad_pipeline`; the glyph cache key has the shade in bits 51 and 52; live shader reload is refused while blending in sRGB.
 - Hook, `ui/mac/{shell_mac.m,ui_abi.h}`: `blood_ui_set_render_options`.
