@@ -128,6 +128,24 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - `ui/text/measure_cache.blood` keeps 32,768 widths (2 MiB of text) instead of 1,024 and measures 8,192 a pass instead of 256: a long chat has thousands of words. The memory is only taken as it fills. Two tests in `ui/measure_text_tests.blood` read the limits instead of stating them.
 - `ui.desktop.clipboard_write_rich` copies text with its HTML and Markdown as one item (macOS only): `RichText`, a call in `Host` and `MemoryDesktopCtrl`, and `blood_ui_desktop_clipboard_write_rich` in the three native files.
 
+### ui: rotation, and moving a box without laying it out
+
+- New: `ui/gpu/turn.blood`, `ui/mac/turn_mac.inc`, `ui/turn_tests.blood`.
+- `Style.rotation` is upstream `origin/dev`'s field and motion track (`Prop.Rotation`), drawn another way: there only Android draws it, one subtree a frame. Here a turned subtree gets draw bands of its own, named by a transparent quad of kind 35 (`QUAD_TURN`), and the shaders turn those bands. Up to 32 a layer. `Style.dx` and `dy` are ours.
+- Hook, Blood: the fields in `ui/slab/slab.blood` and `View.style`; `r.x`, `r.y` and `turned` in `ui/routing/projection.blood`; `turn_rows` in `encode_rows` and at the end of `encode_gpu`; `Rotation` beside `Scale` in `ui/slab/motion.blood`, `ui/motion/style.blood`, `ui/window/reserve.blood`, `ui/step.blood` and `ui/slab_motion_tests.blood`. `size_of<ui.Style>()` grows by 8.
+- Hook, `ui/mac/shaders.metal.inc`: `TURNED`, `FRAG_PT` and `TURN_ARG`, which are nothing without `UI_NOVA_PAINT` (the library's hash is restamped). `ui/mac/metal_mac.m`: `draw_layer` and `bind_target_px`.
+
+### ui: symbols that fill a share of their box (macOS)
+
+- New: `ui/mac/icon_fill_mac.inc`, `ui/icon_fill_tests.blood`. `IconSpec.fill` travels in `IconRun.size_milli` with the top bit set.
+- Hook: `emit_icon` in `ui/gpu/encode.blood`; `lookup_or_raster_icon` and `shape_icons_to_insts` in `ui/mac/metal_mac.m`.
+
+### ui: windows nobody can see, and late drawables (macOS)
+
+- New: `ui/mac/cover_mac.inc`, `ui/mac/drawable_mac.inc`; `check_cover` in `ui/mac/nova_smoke_mac.m`, and by hand `nova_smoke --cover SECONDS`.
+- `nextDrawable` can wait a second. `take_drawable` asks on a queue of its own and gives up after 50 ms, or 4 ms behind other windows; the drawable brings a new frame when it comes. An occluded window ticks ten times a second instead of with the display.
+- Hook: both `nextDrawable` calls, `ui_metal_destroy` and the fields in `ui/mac/metal_mac.m`; `set_display_link_active`, `windowDidChangeOcclusionState:` and `detach_appkit` in `ui/mac/shell_mac.m`.
+
 ### ui.app: other packages may depend on it
 
 - Hook: `ffi: Ffi {}` in `ui/app/package.blood`, without which its tests are refused as soon as a package depends on it (a dependent then needs `allow_ffi: true`), and `main` in `ui/app/guide_tests.blood` needs `ui.WindowHost` instead of providing it.

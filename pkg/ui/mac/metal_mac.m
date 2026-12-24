@@ -402,6 +402,7 @@ static atomic_uint_fast64_t g_trace_win_seq = 0;
 
 @class UiShaderLane;
 
+@class UiDrawableGate;
 struct UiMetal {
     bool                       encoded;        // UI_RENDER_SRGB_BLEND
     bool                       font_smoothing; // UI_RENDER_FONT_SMOOTHING
@@ -421,6 +422,8 @@ struct UiMetal {
     CAMetalLayer              *layer;
     // Optional transparent overlay CAMetalLayer drawn above hosted sibling NSViews when live.
     CAMetalLayer              *overlay_layer;
+    UiDrawableGate            *gate, *overlay_gate; // drawable_mac.inc
+    atomic_bool                covered; // Nobody sees the window.
     bool                       overlay_dirty;
     bool                       overlay_allocated;
     id<MTLTexture>             offscreen_tex;
@@ -4419,6 +4422,8 @@ static bool raster_emoji_bgra(NSString *str, uint16_t pw, uint16_t ph, uint8_t *
     return drew;
 }
 
+#include "icon_fill_mac.inc"
+
 static const AtlasEntry *lookup_or_raster_icon(
     UiMetal *m,
     uint8_t kind,
@@ -4448,7 +4453,7 @@ static const AtlasEntry *lookup_or_raster_icon(
     }
 
     uint64_t key = fnv1a_icon_key(kind, key_w, key_sm, pw, ph, bytes, len);
-    if (kind == UI_ICON_SYMBOL && size_milli > 0u && dst_w > 0u && dst_h > 0u && (dst_w != pw || dst_h != ph)) {
+    if (kind == UI_ICON_SYMBOL && !icon_is_filled(kind, size_milli) && size_milli > 0u && dst_w > 0u && dst_h > 0u && (dst_w != pw || dst_h != ph)) {
         key = (key ^ (uint64_t)dst_w) * 1099511628211uLL;
         key = (key ^ (uint64_t)dst_h) * 1099511628211uLL;
         if (key == 0uLL) key = 1uLL;
@@ -4480,6 +4485,10 @@ static const AtlasEntry *lookup_or_raster_icon(
 
     if (kind == UI_ICON_EMOJI) {
         if (!raster_emoji_bgra(str, pw, ph, m->icon_raster_buf)) return NULL;
+#if !TARGET_OS_IOS
+    } else if (icon_is_filled(kind, size_milli)) {
+        if (!raster_symbol_filled(str, weight, size_milli, pw, ph, m->icon_raster_buf)) return NULL;
+#endif
     } else if (kind == UI_ICON_SYMBOL) {
 #if TARGET_OS_IOS
         UIImageSymbolWeight weights[] = { UIImageSymbolWeightRegular, UIImageSymbolWeightMedium,
@@ -4727,8 +4736,12 @@ static void shape_icons_to_insts(
             };
         }
 
-        float quad_wf = fmaxf(0.0f, fminf(65504.0f, ir->rect[2] * m->scale));
-        float quad_hf = fmaxf(0.0f, fminf(65504.0f, ir->rect[3] * m->scale));
+        // A filled symbol's bitmap has the pixels of its box on the grid, so it's drawn as it is.
+        float box[4] = { ir->rect[0], ir->rect[1], ir->rect[2], ir->rect[3] };
+        if (icon_is_filled(base_kind, ir->size_milli)) snap_edges(box, m->scale);
+        float quad_wf = fmaxf(0.0f, fminf(65504.0f, box[2] * m->scale));
+        float quad_hf = fmaxf(0.0f, fminf(65504.0f, box[3] * m->scale));
+        if (icon_is_filled(base_kind, ir->size_milli)) { quad_wf = roundf(quad_wf); quad_hf = roundf(quad_hf); }
         float raw_wf = roundf(quad_wf);
         float raw_hf = roundf(quad_hf);
         uint32_t dst_w = (uint32_t)fmaxf(1.0f, raw_wf);
@@ -4740,8 +4753,8 @@ static void shape_icons_to_insts(
         if (!e || e->w == 0u || e->h == 0u) continue;
 
         GlyphInst *inst = &out_insts[(*out_count)++];
-        inst->pos[0] = roundf(ir->rect[0] * m->scale);
-        inst->pos[1] = roundf(ir->rect[1] * m->scale);
+        inst->pos[0] = roundf(box[0] * m->scale);
+        inst->pos[1] = roundf(box[1] * m->scale);
         inst->size[0] = (_Float16)quad_wf;
         inst->size[1] = (_Float16)quad_hf;
         inst->uv_pos[0] = (_Float16)((float)e->ax * inv_atlas);
@@ -5604,12 +5617,14 @@ static void draw_glyphs_range(
     draw_glyphs(m, glyph_pso, color_glyph_pso, enc, ri, start, count);
 }
 
+#include "turn_mac.inc"
+
 static void draw_layer(
     UiMetal *m,
     id<MTLRenderCommandEncoder> enc,
     uint32_t ri,
     const FrameUniforms *u,
-    const UiMetalPipelines *psos,
+    const UiMetalPipelines *own_psos,
     const UiMaterialPipelines *mats,
     uint32_t q_start, uint32_t q_count,
     uint32_t t_start, uint32_t t_count,
@@ -5626,6 +5641,7 @@ static void draw_layer(
     const TriInst *tdst = slot->tris.items;
     const ImageInst *idst = slot->images.items;
     const StrokeInst *sdst = slot->strokes.items;
+    const UiMetalPipelines *psos = own_psos;
     if (max_band == 0u) {
         draw_quads_range(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, q_start, q_count);
         draw_tris(m, psos->state[PIPE_TRI], enc, ri, t_start, t_count, u);
@@ -5639,7 +5655,10 @@ static void draw_layer(
     uint32_t ti = t_start, te = t_start + t_count;
     uint32_t ii = i_start, ie = i_start + i_count;
     uint32_t si = s_start, se = s_start + s_count;
+    UiTurns turns;
+    turns_read(m, qdst, q_start, q_count, own_psos, &turns);
     for (uint32_t b = ui_band_mask_next(band_mask, 0u); b <= UI_MAX_DRAW_BAND; b = ui_band_mask_next(band_mask, b + 1u)) {
+        if (turns.n) psos = turn_band(enc, &turns, b, own_psos);
         if (qi < qe) {
             uint32_t q_end = ui_quad_band_end(qdst, qi, qe, b);
             if (q_end > qi) {
@@ -5675,6 +5694,7 @@ static void draw_layer(
             draw_glyphs_range(m, psos->state[PIPE_GLYPH], psos->state[PIPE_GLYPH_COLOR], enc, ri, bands->glyphs.start[b], bands->glyphs.count[b], u);
         }
     }
+    if (turns.n) (void)turn_band(enc, &turns, UINT32_MAX, own_psos);
 }
 
 // Bind the active render-target pixel dimensions for frag_pt, since live CAMetalLayer
@@ -5682,6 +5702,7 @@ static void draw_layer(
 static inline void bind_target_px(id<MTLRenderCommandEncoder> enc, id<MTLTexture> tex) {
     float px[2] = { (float)(tex ? tex.width : 1u), (float)(tex ? tex.height : 1u) };
     [enc setFragmentBytes:px length:sizeof(px) atIndex:4];
+    turn_bind(enc, NULL);
 }
 
 static bool encode_frame_passes(
@@ -6063,6 +6084,8 @@ void ui_metal_test_reset_icon_atlas_idle(UiMetal *m) {
     if (m) reset_icon_atlas_idle(m);
 }
 #endif
+
+#include "drawable_mac.inc"
 
 // The host only borrows the input slices. Every submitted instance belongs
 // to this frame's ring slot.
@@ -6526,7 +6549,8 @@ uint64_t ui_metal_render_frame(
             target_tex = m->offscreen_tex;
         } else {
             m->layer.presentsWithTransaction = sync_transaction ? YES : NO;
-            drawable = [m->layer nextDrawable];
+            m->gate = drawable_gate(m, m->gate, m->layer);
+            drawable = take_drawable(m, m->gate);
             if (!drawable) {
                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);
                 return drop_frame(m);
@@ -6539,7 +6563,8 @@ uint64_t ui_metal_render_frame(
                 if (has_overlay || m->overlay_dirty) {
                     m->overlay_layer.presentsWithTransaction = sync_transaction ? YES : NO;
                     uint64_t t_ov0 = tracing ? now_ns(m) : 0uLL;
-                    ov_drawable = [m->overlay_layer nextDrawable];
+                    m->overlay_gate = drawable_gate(m, m->overlay_gate, m->overlay_layer);
+                    ov_drawable = take_drawable(m, m->overlay_gate);
                     if (tracing) tf.ph[TRACE_PH_OV_DRAWABLE] = trace_ns_to_us(trace_ns_diff(now_ns(m), t_ov0));
                     if (ov_drawable) {
                         m->overlay_allocated = true;
@@ -7048,6 +7073,8 @@ uint64_t ui_metal_read_pixels(UiMetal *m, uint8_t *dst, uint64_t dst_cap) {
 void ui_metal_destroy(UiMetal *m) {
     if (!m) return;
     ui_metal_set_post_pass(m, NULL, NULL);
+    m->gate = drawable_gate(m, m->gate, nil);
+    m->overlay_gate = drawable_gate(m, m->overlay_gate, nil);
     atomic_store_explicit(&m->icon_shutdown, true, memory_order_release);
     atomic_store(&m->shader_shutdown, true);
     if (m->pso_mu_init) {

@@ -6,6 +6,7 @@
 #import <Cocoa/Cocoa.h>
 #import <Carbon/Carbon.h>
 #include <math.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdio.h>
 #include <string.h>
@@ -572,6 +573,131 @@ static bool resize_real(int ms) {
     return true;
 }
 
+static double now_s(void) { return CACurrentMediaTime(); }
+
+// Draws one red quad with ticks asked for; answers how long that took.
+static double present_red(uint64_t host) {
+    QuadInst q;
+    memset(&q, 0, sizeof(q));
+    q.rect = (blood_f32x4){ 0.0f, 0.0f, 400.0f, 300.0f };
+    q.fill = (blood_f16x4){ (_Float16)1.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)1.0f };
+    double t = now_s();
+    (void)blood_ui_present_frame(host, &q, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 1uLL | 6uLL, 0);
+    return now_s() - t;
+}
+
+// Polls for `secs`, counting ticks and sizes, which ask for a frame.
+static void hear(uint64_t host, double secs, int *ticks, int *sizes) {
+    *ticks = *sizes = 0;
+    for (double end = now_s() + secs; now_s() < end;) {
+        HostEvent evs[32];
+        uint64_t n = blood_ui_poll(host, 10, evs, 32);
+        for (uint64_t i = 0; i < n; i++) {
+            if (evs[i].kind == 1u) (*ticks)++;
+            if (evs[i].kind == 2u) (*sizes)++;
+        }
+    }
+}
+
+static double g_drawable_delay;
+static id slow_drawable(id self, SEL cmd) {
+    if (g_drawable_delay > 0.0) usleep((useconds_t)(g_drawable_delay * 1e6));
+    struct objc_super up = { self, class_getSuperclass(object_getClass(self)) };
+    return ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&up, cmd);
+}
+static bool g_seen = true;
+static NSWindowOcclusionState seen_state(id self, SEL cmd) { (void)self; (void)cmd; return g_seen ? NSWindowOcclusionStateVisible : 0; }
+
+static void tell_seen(NSWindow *win, bool seen) {
+    g_seen = seen;
+    [win.delegate windowDidChangeOcclusionState:[NSNotification notificationWithName:NSWindowDidChangeOcclusionStateNotification object:win]];
+}
+
+static void slow_down(CALayer *layer) {
+    SEL sel = @selector(nextDrawable);
+    Class c = objc_allocateClassPair(object_getClass(layer), "SlowLayer", 0);
+    class_addMethod(c, sel, (IMP)slow_drawable, method_getTypeEncoding(class_getInstanceMethod(object_getClass(layer), sel)));
+    objc_registerClassPair(c);
+    object_setClass(layer, c);
+}
+
+// A drawable that comes late costs a frame, not a wait, and brings another; a window nobody sees ticks
+// slowly and draws itself once it's seen.
+static bool check_cover(void) {
+    // Shown, as only a shown window asks for frames, but off the screen, and it never takes the keyboard.
+    uint64_t host = blood_ui_open(400, 300, (const uint8_t *)"cover", 5, UI_WINDOW_OVERLAY_HUD | UI_WINDOW_NO_KEY | UI_WINDOW_START_HIDDEN);
+    CHECK(host != 0u, "open");
+    NSWindow *win = window_of(host);
+    Method state = class_getInstanceMethod(NSWindow.class, @selector(occlusionState));
+    IMP real_state = method_setImplementation(state, (IMP)seen_state);
+    [win setFrameOrigin:NSMakePoint(-9000, -9000)];
+    (void)blood_ui_set_visible(host, 1);
+    int ticks, sizes;
+    (void)present_red(host);
+    hear(host, 0.1, &ticks, &sizes);
+
+    slow_down(metal_view_of(host).layer);
+    g_drawable_delay = 0.6;
+    double first = present_red(host), second = present_red(host);
+    CHECK(first < 0.3 && second < 0.3, "waited %.3f and %.3f s", first, second);
+    g_drawable_delay = 0.0;
+    hear(host, 1.0, &ticks, &sizes);
+    CHECK(sizes >= 1, "no frame asked for when the drawable came");
+    CHECK(present_red(host) < 0.3, "slow after that");
+
+    tell_seen(win, false);
+    hear(host, 0.2, &ticks, &sizes);
+    (void)present_red(host);
+    hear(host, 1.0, &ticks, &sizes);
+    CHECK(ticks >= 4 && ticks <= 12, "%d ticks in a second unseen", ticks);
+    tell_seen(win, true);
+    hear(host, 0.2, &ticks, &sizes);
+    CHECK(sizes >= 1, "no frame asked for when seen again");
+    method_setImplementation(state, real_state);
+    blood_ui_close(host);
+    printf("cover=ok ");
+    return true;
+}
+
+// nova_smoke --cover SECONDS: a small window drawing all the time, by hand, seen, then behind another of
+// this process, then seen again. Neither takes the keyboard.
+static bool cover_real(double secs) {
+    uint64_t host = open_hidden(400, 300);
+    CHECK(host != 0u, "open");
+    NSWindow *win = window_of(host);
+    NSRect vis = NSScreen.mainScreen.visibleFrame;
+    NSRect at = NSMakeRect(NSMinX(vis) + 60, NSMinY(vis) + 60, 400, 300);
+    [win setFrame:at display:YES];
+    win.level = NSFloatingWindowLevel;
+    [win orderFrontRegardless];
+    NSWindow *cover = [[NSWindow alloc] initWithContentRect:NSInsetRect(at, -40, -40) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    cover.releasedWhenClosed = NO;
+    cover.backgroundColor = NSColor.darkGrayColor;
+    cover.level = NSFloatingWindowLevel;
+    const char *names[] = { "seen", "covered", "seen again" };
+    for (int phase = 0; phase < 3; phase++) {
+        if (phase == 1) [cover orderFrontRegardless];
+        if (phase == 2) [cover orderOut:nil];
+        int frames = 0, all_ticks = 0, all_sizes = 0;
+        double worst = 0.0;
+        (void)present_red(host);
+        for (double end = now_s() + secs; now_s() < end;) {
+            int ticks, sizes;
+            hear(host, 0.004, &ticks, &sizes);
+            all_ticks += ticks;
+            all_sizes += sizes;
+            if (!ticks && !sizes) continue;
+            worst = fmax(worst, present_red(host));
+            frames++;
+        }
+        printf("%s: visible=%d ticks=%d asks=%d frames=%d worst=%.1f ms\n", names[phase],
+               (win.occlusionState & NSWindowOcclusionStateVisible) != 0, all_ticks, all_sizes, frames, worst * 1000.0);
+    }
+    [cover close];
+    blood_ui_close(host);
+    return true;
+}
+
 static int second_instance(const char *name) {
     NSMutableData *args = [NSMutableData data];
     put_u32(args, 2);
@@ -597,11 +723,13 @@ int main(int argc, char **argv) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         if (argc == 2 && strcmp(argv[1], "--secure-exit") == 0) return secure_exit();
         if (argc >= 2 && strcmp(argv[1], "--resize") == 0) return resize_real(argc > 2 ? atoi(argv[2]) : 0) ? 0 : 1;
+        if (argc >= 2 && strcmp(argv[1], "--cover") == 0) return cover_real(argc > 2 ? atof(argv[2]) : 2.0) ? 0 : 1;
         if (argc == 2 && strcmp(argv[1], "--secure-real") == 0) return secure_real();
         bool ok = check_pointer();
         ok = check_text_style() && ok;
         ok = check_app(argv[0]) && ok;
         ok = check_secure() && ok;
+        ok = check_cover() && ok;
         printf("done=%d\n", ok);
         return ok ? 0 : 1;
     }

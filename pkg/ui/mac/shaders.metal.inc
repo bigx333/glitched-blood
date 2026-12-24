@@ -77,6 +77,26 @@ static inline float2 frag_pt(float4 pos, float2 viewport_pt, float2 target_px, f
     return select((pos.xy * vp) / px, pos.xy / s, px == vp * s);
 }
 
+#if UI_NOVA_PAINT
+// Style.rotation (turn_mac.inc): what turns is placed about `at`, clockwise, and each pixel is taken back
+// to where it was, so distances, clips and texture coordinates stay those of the box at rest.
+struct Turn { float2 at; float c; float s; };
+#define TURN_ARG , constant Turn &turn [[buffer(5)]]
+#define IS_TURNED (turn.s != 0.0f || turn.c != 1.0f)
+#define TURNED(p) (turn.at + float2(turn.c * ((p).x - turn.at.x) - turn.s * ((p).y - turn.at.y), turn.s * ((p).x - turn.at.x) + turn.c * ((p).y - turn.at.y)))
+static inline float2 straight_pt(float2 p, constant Turn &turn) {
+    if (!IS_TURNED) return p;
+    float2 d = p - turn.at;
+    return turn.at + float2(turn.c * d.x + turn.s * d.y, turn.c * d.y - turn.s * d.x);
+}
+#define FRAG_PT(pos, v, t, sc) straight_pt(frag_pt(pos, v, t, sc), turn)
+#else
+#define TURN_ARG
+#define IS_TURNED false
+#define TURNED(p) (p)
+#define FRAG_PT frag_pt
+#endif
+
 // Slots in the clip table the host uploads (UI_CLIP_CAP in ui_clips.h / MAX_CLIPS in the hosts).
 // A clip index at or past this bound is treated as unclipped here, but the hosts drop it first.
 // Half-open [x0, x1) x [y0, y1) prevents double-blending or 1px gaps at fractional-scale edges.
@@ -245,7 +265,7 @@ vertex QuadVOut quad_vs(
     uint vid [[vertex_id]],
     uint iid [[instance_id]],
     device const QuadInst *quads [[buffer(0)]],
-    constant FrameUniforms &u    [[buffer(1)]]
+    constant FrameUniforms &u    [[buffer(1)]] TURN_ARG
 ) {
     device const QuadInst &q = quads[iid];
     float blur = float(q.shadow.x);
@@ -267,7 +287,7 @@ vertex QuadVOut quad_vs(
         float2(x1, y0), float2(x1, y1), float2(x0, y1)
     };
     float2 pt = corners[vid];
-    float2 ndc = to_ndc_pt(pt, u.viewport_pt);
+    float2 ndc = to_ndc_pt(TURNED(pt), u.viewport_pt);
     QuadVOut out;
     out.pos = float4(ndc, 0.0f, 1.0f);
     out.pt = pt;
@@ -280,10 +300,10 @@ fragment QuadFOut quad_fs(
     device const QuadInst *quads   [[buffer(0)]],
     constant FrameUniforms &u      [[buffer(1)]],
     device const ClipRect *clips   [[buffer(2)]],
-    constant float2 &target_px     [[buffer(4)]]
+    constant float2 &target_px     [[buffer(4)]] TURN_ARG
 ) {
     device const QuadInst &q = quads[in.iid];
-    float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
+    float2 pt = FRAG_PT(in.pos, u.viewport_pt, target_px, u.scale);
     float aa = 0.5f / max(u.scale, 1.0f);
     // Per-instance clip: bit 5 (UI_FLAG_CLIP_INDEX) selects clips[flags >> 16] (rounded);
     // otherwise q.clip is an inline AABB where all-zero is none and zero-area hides the quad.
@@ -308,7 +328,7 @@ fragment QuadFOut quad_fs(
     // Sharp axis-aligned rectangles (panes, 1px hairlines, scrims) use direct half-open corner
     // bounds against `pt` (avoiding `center +/- half_sz` rounding drift) so adjacent quads share
     // an exact boundary with zero 1px gaps or double-blended seams.
-    float fill_cov = (max_rad <= 0.01f)
+    float fill_cov = (max_rad <= 0.01f && !IS_TURNED)
         ? ((pt.x >= q.rect.x && pt.x < q.rect.x + q.rect.z &&
             pt.y >= q.rect.y && pt.y < q.rect.y + q.rect.w) ? 1.0f : 0.0f)
         : clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);
@@ -520,13 +540,13 @@ static inline float tri_edge_cov(float d, float2 e, float sgn, float aa, bool sh
 // One 64-byte Gouraud-shaded triangle over its padded bounding quad for analytical edge AA.
 vertex QuadVOut tri_vs(
     uint vid [[vertex_id]], uint iid [[instance_id]],
-    device const TriInst *tris [[buffer(0)]], constant FrameUniforms &u [[buffer(1)]]
+    device const TriInst *tris [[buffer(0)]], constant FrameUniforms &u [[buffer(1)]] TURN_ARG
 ) {
     device const TriInst &t = tris[iid];
     float2 lo = min(t.a, min(t.b, t.c)) - 1.5f, hi = max(t.a, max(t.b, t.c)) + 1.5f;
     float2 c[6] = { { lo.x, lo.y }, { hi.x, lo.y }, { lo.x, hi.y }, { hi.x, lo.y }, { hi.x, hi.y }, { lo.x, hi.y } };
     float2 pt = c[vid];
-    float2 ndc = to_ndc_pt(pt, u.viewport_pt);
+    float2 ndc = to_ndc_pt(TURNED(pt), u.viewport_pt);
     return QuadVOut { float4(ndc, 0.0f, 1.0f), pt, iid };
 }
 
@@ -535,10 +555,10 @@ fragment float4 tri_fs(
     device const TriInst *tris   [[buffer(0)]],
     constant FrameUniforms &u    [[buffer(1)]],
     device const ClipRect *clips [[buffer(2)]],
-    constant float2 &target_px   [[buffer(4)]]
+    constant float2 &target_px   [[buffer(4)]] TURN_ARG
 ) {
     device const TriInst &t = tris[in.iid];
-    float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
+    float2 pt = FRAG_PT(in.pos, u.viewport_pt, target_px, u.scale);
     float aa = 0.5f / max(u.scale, 1.0f);
     float clip_cov = 1.0f;
     uint cix = t.meta.x;
@@ -572,7 +592,7 @@ vertex GlyphVOut glyph_vs(
     uint vid [[vertex_id]],
     uint iid [[instance_id]],
     device const GlyphInst *glyphs [[buffer(0)]],
-    constant FrameUniforms &u      [[buffer(1)]]
+    constant FrameUniforms &u      [[buffer(1)]] TURN_ARG
 ) {
     device const GlyphInst &g = glyphs[iid];
     // Text at rest and every icon sit on whole pixels, where px0 is g.pos and frac and grow are
@@ -592,7 +612,7 @@ vertex GlyphVOut glyph_vs(
     float2 o = offs[vid];
     float2 px = px0 + o * sz + o * grow;
     float2 pt = px / max(u.scale, 1e-4f);
-    float2 ndc = to_ndc_pt(pt, u.viewport_pt);
+    float2 ndc = to_ndc_pt(TURNED(pt), u.viewport_pt);
     GlyphVOut out;
     out.pos = float4(ndc, 0.0f, 1.0f);
     out.uv = uv0 + o * uvs + o * grow * (uvs / max(sz, float2(1.0f)));
@@ -643,7 +663,7 @@ fragment float4 glyph_fs(
     constant FrameUniforms &u     [[buffer(1)]],
     texture2d<float> atlas        [[texture(0)]],
     device const ClipRect *clips  [[buffer(2)]],
-    constant float2 &target_px    [[buffer(4)]]
+    constant float2 &target_px    [[buffer(4)]] TURN_ARG
 ) {
     float coverage_scale = 1.0f;
     // Bits 0..15 select one of MAX_CLIPS (0xFFFF = none); bits 16..29 carry a 14-bit vertical
@@ -651,7 +671,7 @@ fragment float4 glyph_fs(
     uint pol = in.clip_ix >> 30;
     uint slot = in.clip_ix & 0xFFFFu;
     if (slot < 16384u) {
-        float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
+        float2 pt = FRAG_PT(in.pos, u.viewport_pt, target_px, u.scale);
         ClipRect cr = clips[slot];
         float aa = 0.5f / max(u.scale, 1.0f);
         float cc = clip_coverage(cr, pt, aa);
@@ -666,6 +686,9 @@ fragment float4 glyph_fs(
     }
     constexpr sampler s(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
     float cov = atlas.sample(s, in.uv).r;
+#if UI_NOVA_PAINT
+    if (IS_TURNED) cov = atlas.sample(sampler(mag_filter::linear, min_filter::linear, address::clamp_to_edge), in.uv).r;
+#endif
     if (in.frac.x > 0.0f || in.frac.y > 0.0f) {
         // The glyph is frac of a pixel right of and below this pixel grid, so each pixel takes its
         // own texel and the ones to the left and above, weighted by frac: the bitmap moved by a
@@ -699,12 +722,12 @@ fragment float4 color_glyph_fs(
     constant FrameUniforms &u     [[buffer(1)]],
     texture2d<float> color_atlas  [[texture(0)]],
     device const ClipRect *clips  [[buffer(2)]],
-    constant float2 &target_px    [[buffer(4)]]
+    constant float2 &target_px    [[buffer(4)]] TURN_ARG
 ) {
     float clip_cov = 1.0f;
     uint slot = in.clip_ix & 0xFFFFu;
     if (slot < 16384u) {
-        float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
+        float2 pt = FRAG_PT(in.pos, u.viewport_pt, target_px, u.scale);
         ClipRect cr = clips[slot];
         float aa = 0.5f / max(u.scale, 1.0f);
         float cc = clip_coverage(cr, pt, aa);
@@ -720,6 +743,9 @@ fragment float4 color_glyph_fs(
     }
     constexpr sampler s(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
     float4 tex = color_atlas.sample(s, in.uv);
+#if UI_NOVA_PAINT
+    if (IS_TURNED) tex = color_atlas.sample(sampler(mag_filter::linear, min_filter::linear, address::clamp_to_edge), in.uv);
+#endif
     if (in.frac.x > 0.0f || in.frac.y > 0.0f) {
         float2 texel = 1.0f / float2(color_atlas.get_width(), color_atlas.get_height());
         float2 here = step(in.cell, in.size);
@@ -748,12 +774,12 @@ fragment float4 icon_fs(
     constant FrameUniforms &u     [[buffer(1)]],
     texture2d<float> icon_atlas   [[texture(0)]],
     device const ClipRect *clips  [[buffer(2)]],
-    constant float2 &target_px    [[buffer(4)]]
+    constant float2 &target_px    [[buffer(4)]] TURN_ARG
 ) {
     float clip_cov = 1.0f;
     if (in.clip_ix != 0xFFFFFFFFu && in.clip_ix < 16384u) {
         float aa = 0.5f / max(u.scale, 1.0f);
-        clip_cov = clip_coverage(clips[in.clip_ix], frag_pt(in.pos, u.viewport_pt, target_px, u.scale), aa);
+        clip_cov = clip_coverage(clips[in.clip_ix], FRAG_PT(in.pos, u.viewport_pt, target_px, u.scale), aa);
         if (clip_cov <= 0.0005f) discard_fragment();
     }
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
@@ -775,7 +801,7 @@ vertex StrokeVOut stroke_vs(
     uint vid [[vertex_id]],
     uint iid [[instance_id]],
     device const StrokeInst *strokes [[buffer(0)]],
-    constant FrameUniforms &u      [[buffer(1)]]
+    constant FrameUniforms &u      [[buffer(1)]] TURN_ARG
 ) {
     device const StrokeInst &s = strokes[iid];
     float pad = float(s.end_w.z) + 2.0f;
@@ -798,7 +824,7 @@ vertex StrokeVOut stroke_vs(
         float2(hi.x, lo.y), float2(hi.x, hi.y), float2(lo.x, hi.y)
     };
     float2 pt = corners[vid];
-    float2 ndc = to_ndc_pt(pt, u.viewport_pt);
+    float2 ndc = to_ndc_pt(TURNED(pt), u.viewport_pt);
     StrokeVOut out;
     out.pos = float4(ndc, 0.0f, 1.0f);
     out.pt = pt;
@@ -866,13 +892,13 @@ fragment float4 stroke_fs(
     device const StrokeInst *strokes [[buffer(0)]],
     constant FrameUniforms &u        [[buffer(1)]],
     device const ClipRect *clips     [[buffer(2)]],
-    constant float2 &target_px       [[buffer(4)]]
+    constant float2 &target_px       [[buffer(4)]] TURN_ARG
 ) {
     device const StrokeInst &s = strokes[in.iid];
     float aa = 0.75f / max(u.scale, 1.0f);
     float clip_cov = 1.0f;
     uint cix = s.meta.x;
-    float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
+    float2 pt = FRAG_PT(in.pos, u.viewport_pt, target_px, u.scale);
     if (cix != 0xFFFFFFFFu && cix < 16384u) {
         clip_cov = clip_coverage(clips[cix], pt, 0.5f / max(u.scale, 1.0f));
         if (clip_cov <= 0.0005f) discard_fragment();
@@ -1009,7 +1035,7 @@ vertex ImageVOut image_vs(
     uint vid [[vertex_id]],
     uint iid [[instance_id]],
     device const ImageInst *images [[buffer(0)]],
-    constant FrameUniforms &u      [[buffer(1)]]
+    constant FrameUniforms &u      [[buffer(1)]] TURN_ARG
 ) {
     device const ImageInst &m = images[iid];
     float2 offs[6] = {
@@ -1018,7 +1044,7 @@ vertex ImageVOut image_vs(
     };
     float2 o = offs[vid];
     float2 pt = m.rect.xy + o * m.rect.zw;
-    float2 ndc = to_ndc_pt(pt, u.viewport_pt);
+    float2 ndc = to_ndc_pt(TURNED(pt), u.viewport_pt);
     ImageVOut out;
     out.pos = float4(ndc, 0.0f, 1.0f);
     out.pt = pt;
@@ -1036,11 +1062,11 @@ fragment float4 image_fs(
     device const ClipRect *clips   [[buffer(2)]],
     constant FrameUniforms &u      [[buffer(3)]],
     constant float2 &target_px     [[buffer(4)]],
-    texture2d<float> tex           [[texture(0)]]
+    texture2d<float> tex           [[texture(0)]] TURN_ARG
 ) {
     device const ImageInst &m = images[in.iid];
     float clip_cov = 1.0f;
-    float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
+    float2 pt = FRAG_PT(in.pos, u.viewport_pt, target_px, u.scale);
     if ((m.flags & 32u) != 0u) {
         uint cslot = m.flags >> 16u;
         if (cslot >= 16384u) discard_fragment();
@@ -1052,6 +1078,12 @@ fragment float4 image_fs(
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float4 c = tex.sample(s, in.uv);
     float4 pm = (texels & 1u) != 0u ? c : float4(c.rgb * c.a, c.a);
+#if UI_NOVA_PAINT
+    if (IS_TURNED) {
+        float2 edge = m.rect.zw * 0.5f - abs(pt - m.rect.xy - m.rect.zw * 0.5f);
+        clip_cov *= saturate(min(edge.x, edge.y) * u.scale);
+    }
+#endif
     float4 out_col = pm * float4(m.tint) * clip_cov;
     if (out_col.a <= 0.0005f) discard_fragment();
     return ui_out(out_col);

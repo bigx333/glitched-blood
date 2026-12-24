@@ -151,6 +151,9 @@ typedef struct MacShell {
     // CADisplayLink instance on macOS 14.0+ (typed as id for pre-14 deployment-target safety).
     id                 display_link;
     bool               link_running;
+    bool               wants_ticks; // As the last frame asked.
+    bool               covered;     // Nobody sees the window (cover_mac.inc).
+    NSTimer           *cover_timer;
     bool               in_live_resize;
     bool               in_set_frame_size;
     atomic_bool        sync_next_present;
@@ -925,8 +928,12 @@ static void on_shader_ready(void *ctx) {
     if (!s->headless) post_wakeup_event();
 }
 
+#include "cover_mac.inc"
+
 static void set_display_link_active(MacShell *s, bool active) {
     if (!s || s->headless || !s->display_link) return;
+    s->wants_ticks = active;
+    if (cover_ticks(s, active)) active = false;
     if (@available(macOS 14.0, *)) {
         CADisplayLink *dl = (CADisplayLink *)s->display_link;
         if (active && !s->link_running) {
@@ -1985,6 +1992,11 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
     secure_sync();
     if (resync) sync_close_menu_for_key_window(win);
 }
+- (void)windowDidChangeOcclusionState:(NSNotification *)n {
+    (void)n;
+    BORROW_SHELL(s, self.shellHandle);
+    if (s && s->window) cover_changed(s, (s->window.occlusionState & NSWindowOcclusionStateVisible) == 0);
+}
 - (void)windowDidBecomeKey:(NSNotification *)n {
     (void)n;
     bool have = false;
@@ -2068,6 +2080,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
 // only when it is assigned, and free(s) assigns nothing, so each one goes to nil here first.
 // Leaves the singleton NSApp delegate intact for any other open or future windows.
 static void detach_appkit(MacShell *s) {
+    cover_stop(s);
     if (s->display_link) {
         if (@available(macOS 14.0, *)) {
             CADisplayLink *dl = (CADisplayLink *)s->display_link;
