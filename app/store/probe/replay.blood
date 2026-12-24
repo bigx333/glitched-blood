@@ -1,0 +1,118 @@
+/// Replays SQL the original ran and compares every result.
+namespace nova.store.probe
+
+/// One call the original made to SQLite, as a traced build of it wrote down.
+@derive(std.Json)
+priv struct Call {
+    /// The connection it ran on.
+    priv conn: i64,
+    /// `run`, or `control` for `BEGIN IMMEDIATE`, `COMMIT` and `ROLLBACK`.
+    priv op: str,
+    priv sql: str,
+    /// Values are `["n"]`, `["i", digits]`, `["r", bits in hex]`, `["t", text]` or `["b", hex]`.
+    priv args: Vec<Vec<str>>,
+    priv query: bool,
+    /// The extended error code, 0 for success and -1 for an error that isn't SQLite's.
+    priv err: i64,
+    priv msg: str,
+    priv cols: Vec<str>,
+    priv rows: Vec<Vec<Vec<str>>>,
+    priv changes: i64,
+    priv lastid: i64,
+}
+
+priv fn value(v: Vec<str>) -> sql.Val {
+    match v[0] {
+        "i" => sql.int(std.num.parse_i64(v[1]) ?? 0),
+        "t" => sql.text(v[1]),
+        "b" => sql.bytes(std.enc.hex_decode_vec(v[1]) ?? []),
+        "r" => {
+            let bits: u64 = 0
+            for i in 0..v[1].len() { bits = (bits << 4) | (std.enc.hex_nibble(v[1].byte(i)) ?? 0).to_u64() }
+            sql.real(std.f64.from_bits(bits))
+        },
+        _ => sql.null(),
+    }
+}
+
+/// Results that depend on the file rather than the statement.
+priv fn is_layout(text: str) -> bool { text.starts_with("PRAGMA page_count") || text.starts_with("PRAGMA freelist_count") }
+
+/// How `got` differs from what the original saw, or "".
+priv fn difference(c: Call, got: Result<nova.store.sqlite.Done, nova.store.sqlite.Failure>) -> str {
+    match got {
+        .Err(e) => match e {
+            .Sqlite { code, message } => if code.to_i64() == c.err && message == c.msg { "" } else { "failed: $e, want ${c.err} ${c.msg}" },
+            _ => "failed: $e",
+        },
+        .Ok(d) => {
+            if c.err != 0 { return "succeeded, want ${c.err} ${c.msg}" }
+            if d.changes != c.changes || d.last_id != c.lastid { return "changes ${d.changes} id ${d.last_id}, want ${c.changes} and ${c.lastid}" }
+            if !c.query || is_layout(c.sql) { return "" }
+            if d.rows.columns != c.cols { return "columns ${d.rows.columns}, want ${c.cols}" }
+            if d.rows.items.len() != c.rows.len() { return "${d.rows.items.len()} rows, want ${c.rows.len()}" }
+            for i in 0..c.rows.len() {
+                for j in 0..c.rows[i].len() {
+                    let want = value(c.rows[i][j])
+                    if d.rows.items[i].vals[j] != want { return "row $i column $j is ${d.rows.items[i].vals[j]}, want $want" }
+                }
+            }
+            ""
+        },
+    }
+}
+
+/// Replays the trace at `path` and prints each difference. Returns calls made and differences.
+pub fn replay(path: str) -> (u64, u64) needs { nova.store.sqlite.Sqlite, std.sys.Fs, std.sys.Stdio } {
+    let calls: u64 = 0
+    let bad: u64 = 0
+    let tx: u64 = 0
+    let tx_conn: i64 = -1
+    for line in (std.sys.Fs.read_text(path) ?? "").lines() {
+        let parsed = (try std.json.decode<Call>(line)).ok()
+        let .Some(c) = parsed else {
+            std.sys.Stdio.eprintln("bad line in $path")
+            bad += 1
+            continue
+        }
+        // Interrupted and refused before SQLite saw it: nothing to compare.
+        if c.err == 9 || c.err == -1 { continue }
+        calls += 1
+        let why = ""
+        if c.op == "control" {
+            let res: Result<(), nova.store.sqlite.Failure> = try {
+                if c.sql.starts_with("BEGIN") {
+                    tx = nova.store.sqlite.Sqlite.begin(.Immediate)?
+                    tx_conn = c.conn
+                } else {
+                    let id = tx
+                    tx = 0
+                    if c.sql.starts_with("COMMIT") { nova.store.sqlite.Sqlite.commit(id)? } else { nova.store.sqlite.Sqlite.rollback(id)? }
+                }
+            }
+            if res is .Err(e) { why = "$e" }
+        } else {
+            let params: Vec<sql.Val> = []
+            for a in c.args { params.push(value(a)) }
+            // Pragmas set up a connection, and this pool already did.
+            if c.sql.trim().starts_with("PRAGMA") && !(tx != 0 && c.conn == tx_conn) {
+                if !c.sql.contains("foreign_keys") && !c.sql.contains("vacuum") { continue }
+            }
+            let scope: sql.TxScope = if tx != 0 && c.conn == tx_conn { .In(tx) } else { .Auto }
+            let kind: sql.BatchKind = if c.query && !c.sql.contains("RETURNING") && !c.sql.contains("PRAGMA") && c.err == 0 { .Query } else { .Returning }
+            let got: Result<nova.store.sqlite.Done, nova.store.sqlite.Failure> = try nova.store.sqlite.Sqlite.run(scope, kind, c.sql, params)
+            // A read's rowid and changes belong to the reader it ran on.
+            if kind is .Query {
+                c.changes = 0
+                c.lastid = if got is .Ok(d) { d.last_id } else { 0 }
+            }
+            why = difference(c, got)
+        }
+        if !why.is_empty() {
+            bad += 1
+            let words: str = std.text.join(c.sql.trim().split_whitespace(), " ")
+            std.sys.Stdio.eprintln("$why\t$words")
+        }
+    }
+    (calls, bad)
+}

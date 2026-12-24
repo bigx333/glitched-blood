@@ -1,0 +1,285 @@
+/// Artifact files: the drop directory in a workspace, reading files a provider made without
+/// following links out of the workspace, and checking what they are.
+namespace nova.store
+
+/// `id` as a directory name. One that has to change also gets its hash, so two ids never share a
+/// directory.
+pub fn artifact_segment(id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let changed = false
+    for c in id.chars() {
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if ok { out.push_byte(c.to_u8()) } else { out.push_byte('_'); changed = true }
+    }
+    let safe = out.to_str() ?? ""
+    if changed { "${safe}_${std.enc.hex_32(std.crypto.sha256(id))}" } else { safe }
+}
+
+/// A thread's drop directory, relative to its worktree.
+pub fn artifact_directory(thread_id: str) -> str { ".nova/artifacts/${artifact_segment(thread_id)}" }
+
+/// Opens `name` in `dir`, making it (mode 0700) when missing. A link is refused, wherever it points.
+priv fn enter_dir(dir: std.os.DirFd, name: str) -> std.os.DirFd needs { std.os.Libc } fails { Error } {
+    try { dir.mkdir_at_bytes(name, 0o700)? } catch { e => if e.code != std.os.EEXIST { fail os_error("mkdir $name", e) } }
+    try { dir.open_dir_at_nofollow(name)? } catch {
+        e => if e.code == std.os.ELOOP || e.code == std.os.ENOTDIR {
+            fail .InvalidInput("unsafe artifact directory ${nova.protocol.encode(name)}")
+        } else {
+            fail os_error("open $name", e)
+        },
+    }
+}
+
+/// Opens the directory `parts` lead to below `base`, making what's missing and refusing links on
+/// the way.
+pub fn open_artifact_dir(base: str, parts: [str]) -> std.os.DirFd needs { std.os.Libc } fails { Error } {
+    if base.is_empty() { fail .InvalidInput("missing artifact root") }
+    let dir = try { std.os.DirFd.open_dir(base)? } catch { e => fail os_error("open $base", e) }
+    for part in parts {
+        let next = match move (try enter_dir(dir, part)) {
+            .Ok(d) => move d,
+            .Err(e) => {
+                std.os.DirFd.close_quiet(move dir)
+                fail e
+            },
+        }
+        std.os.DirFd.close_quiet(move dir)
+        dir = move next
+    }
+    dir
+}
+
+/// Writes `name` in `dir` in full or not at all, with mode 0600.
+pub fn write_artifact_atomic(dir: std.os.DirFd, name: str, data: [u8]) needs { std.os.Libc, std.sys.Random } fails { Error } {
+    let tmp = new_id(".tmp-")?
+    let wrote: Result<(), std.os.Errno> = try {
+        let fd = dir.open_at_bytes(tmp, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600)?
+        let res: Result<(), std.os.Errno> = try std.os.write_all(fd, data)
+        std.os.close(move fd)?
+        res?
+        dir.rename_at_bytes(tmp, dir, name)?
+    }
+    if wrote is .Err(e) {
+        let _ = (try dir.unlink_at(tmp, 0)).ok()
+        fail os_error("write $name", e)
+    }
+}
+
+/// Opens a thread's drop directory in `worktree`, after making sure that git ignores everything in
+/// it. The caller closes it.
+pub fn open_workspace_artifacts(worktree: str, thread_id: str) -> std.os.DirFd needs { std.os.Libc, std.sys.Random } fails { Error } {
+    if thread_id.is_empty() { fail .InvalidInput("") }
+    let dir = open_artifact_dir(worktree, [".nova", "artifacts"])?
+    let res = try {
+        write_ignore_rule(dir)?
+        enter_dir(dir, artifact_segment(thread_id))?
+    }
+    std.os.DirFd.close_quiet(move dir)
+    match move res { .Ok(d) => move d, .Err(e) => fail e }
+}
+
+priv fn write_ignore_rule(dir: std.os.DirFd) needs { std.os.Libc, std.sys.Random } fails { Error } {
+    let found: Result<std.sys.CStat, std.os.Errno> = try dir.fstatat(".gitignore", std.os.AT_SYMLINK_NOFOLLOW)
+    match found {
+        .Ok(st) => {
+            let meta = std.sys.stat_meta(st)
+            if !(meta.kind is .File) { fail .InvalidInput("unsafe artifacts .gitignore") }
+            if meta.len == 2 && read_artifact_file(dir, ".gitignore", 2)?.view_of().eq("*\n") { return }
+        },
+        .Err(e) => if e.code != std.os.ENOENT { fail os_error("stat .gitignore", e) },
+    }
+    write_artifact_atomic(dir, ".gitignore", "*\n")?
+}
+
+/// The kind an artifact's extension makes it, and the most bytes that kind can have.
+pub fn artifact_type(name: str) -> (nova.protocol.ArtifactKind, i64) {
+    match extension(name) {
+        ".png" | ".jpg" | ".jpeg" | ".gif" | ".webp" => (.Screenshot, nova.protocol.MAX_SCREENSHOT_BYTES),
+        ".mp4" | ".webm" | ".mov" => (.Recording, nova.protocol.MAX_RECORDING_BYTES),
+        _ => (.File, nova.protocol.MAX_ARTIFACT_FILE_BYTES),
+    }
+}
+
+/// Go's `strings.ToLower(filepath.Ext(name))`: from the last dot of the last element.
+priv fn extension(name: str) -> str {
+    let i = name.len()
+    while i > 0 && name.byte(i - 1) != '/' {
+        i -= 1
+        if name.byte(i) == '.' { return std.text.lower(name[i..]) }
+    }
+    ""
+}
+
+/// What `visual.ValidateImageBytes` finds in a valid image.
+@derive(Eq, Show)
+pub struct ImageType {
+    /// `.png`, `.jpg`, `.gif` or `.webp`.
+    pub ext: str,
+    pub mime: str,
+}
+
+priv fn has_control(s: str) -> bool {
+    for c in s.chars() { if c < 0x20 || (c >= 0x7f && c < 0xa0) { return true } }
+    false
+}
+
+/// The type of an MP4 or QuickTime file from its first box.
+priv fn movie_type(data: [u8], ext: str) -> str fails { Error } {
+    if data.len < 16 || !data[4..8].eq("ftyp") || big_endian(data[0..4]) < 16 || big_endian(data[0..4]) > data.len {
+        fail .InvalidInput("invalid recording header")
+    }
+    let brand = data[8..12]
+    if ext == ".mov" && brand.eq("qt  ") { return "video/quicktime" }
+    let known = brand[0..3].eq("iso") || brand[0..3].eq("mp4") || brand.eq("avc1") || brand.eq("M4V ") || brand.eq("dash") || brand.eq("MSNV")
+    if ext == ".mp4" && known { return "video/mp4" }
+    fail .InvalidInput("unexpected $ext recording format")
+}
+
+/// Checks an artifact's name, size and contents, and fills in its kind, size, content type and
+/// hash. `image` is what image validation (`app/visual`) found, or none when that failed; it only
+/// matters for screenshots.
+pub fn validate_artifact(mut a: nova.protocol.ThreadArtifact, data: [u8], image: Option<ImageType>) fails { Error } {
+    let name = a.file_name.clone()
+    if name.is_empty() || name.len() > 255 || name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains(":") || has_control(name) {
+        fail .InvalidInput("invalid artifact filename")
+    }
+    let (kind, limit) = artifact_type(name)
+    if !a.kind.text().is_empty() && a.kind != kind { fail .InvalidInput("extension does not match artifact kind") }
+    a.kind = kind.clone()
+    a.size_bytes = data.len.to_i64()
+    if a.size_bytes == 0 || a.size_bytes > limit { fail .InvalidInput("${kind.text()} must contain 1 to $limit bytes") }
+    let d = a.duration_seconds
+    if d < 0.0 || d.is_nan() || d.is_infinite() || (!(kind is .Recording) && d != 0.0) { fail .InvalidInput("invalid recording duration") }
+    let ext = extension(name)
+    a.content_type = match kind {
+        .Screenshot => {
+            let .Some(im) = image else { fail Error.InvalidInput("invalid $ext image") }
+            if im.ext != ext && !(ext == ".jpeg" && im.ext == ".jpg") { fail Error.InvalidInput("invalid $ext image") }
+            im.mime
+        },
+        .Recording => if ext == ".webm" {
+            if !is_webm(data) { fail Error.InvalidInput("invalid WebM header") }
+            "video/webm"
+        } else {
+            movie_type(data, ext)?
+        },
+        // Never serve a workspace's HTML or scripts as active content.
+        _ => "application/octet-stream",
+    }
+    a.sha256 = std.enc.hex_32(std.crypto.sha256(data))
+}
+
+/// Opens the file `path` names below `dir`, refusing a link at any step.
+priv fn open_nofollow(dir: std.os.DirFd, path: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let parts = path.split("/")
+    if parts.len() == 1 { return dir.open_at_bytes(path, flags, 0)? }
+    let at = dir.open_dir_at_nofollow(parts[0])?
+    for i in 1..parts.len() - 1 {
+        let next: Result<std.os.DirFd, std.os.Errno> = try at.open_dir_at_nofollow(parts[i])
+        std.os.DirFd.close_quiet(move at)
+        at = match move next { .Ok(d) => move d, .Err(e) => fail e }
+    }
+    let fd: Result<std.os.Fd, std.os.Errno> = try at.open_at_bytes(parts[parts.len() - 1], flags, 0)
+    std.os.DirFd.close_quiet(move at)
+    match move fd { .Ok(f) => move f, .Err(e) => fail e }
+}
+
+priv fn read_open_artifact(fd: std.os.Fd, limit: i64) -> Vec<u8> needs { std.os.Libc } fails { Error } {
+    let before = std.sys.stat_meta(try { fd.fstat()? } catch { e => fail os_error("stat artifact", e) })
+    if !(before.kind is .File) || before.len == 0 || before.len.to_i64() > limit {
+        fail .InvalidInput("expected a regular file of 1 to $limit bytes")
+    }
+    let out = std.bytes.Bytes.new()
+    // One byte more than expected, to notice a file that grew.
+    try { while out.len() <= before.len && out.read_from_fd_upto(fd, before.len + 1 - out.len())? > 0 {} } catch { e => fail os_error("read artifact", e) }
+    let after = std.sys.stat_meta(try { fd.fstat()? } catch { e => fail os_error("stat artifact", e) })
+    if out.len() != before.len || after.len != before.len || after.modified != before.modified {
+        fail .InvalidInput("artifact changed during read")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reads the regular file `path` below `dir`, of 1 to `limit` bytes. Links are refused, and so is a
+/// file that changes while it's read.
+pub fn read_artifact_file(dir: std.os.DirFd, path: str, limit: i64) -> Vec<u8> needs { std.os.Libc } fails { Error } {
+    let fd = try { open_nofollow(dir, path)? } catch {
+        e => if e.code == std.os.ELOOP || e.code == std.os.ENOTDIR {
+            fail .InvalidInput("expected a regular file of 1 to $limit bytes")
+        } else {
+            fail os_error("open $path", e)
+        },
+    }
+    let res: Result<Vec<u8>, Error> = try read_open_artifact(fd, limit)
+    std.os.close_quiet(move fd)
+    res?
+}
+
+/// `.git`, also as Windows would read it.
+priv fn is_protected_segment(seg: str) -> bool {
+    let end = seg.len()
+    while end > 0 && (seg.byte(end - 1) == '.' || seg.byte(end - 1) == ' ') { end -= 1 }
+    let name = std.text.ascii_lower_str(seg[..end].clone())
+    name == ".git" || name == "git~1"
+}
+
+priv fn within_dir(base: str, target: str) -> bool {
+    !base.is_empty() && !target.is_empty() && (base == target || std.path.is_under_in(.Posix, target, base))
+}
+
+/// An artifact a client named, and its contents.
+pub struct ArtifactSource {
+    pub artifact: nova.protocol.ThreadArtifact,
+    pub data: Vec<u8>,
+}
+
+/// Loads the artifact of a save request: decoded from the request itself, or read from `worktree`.
+/// A path can't leave the worktree, reach into `.git`, or name the daemon's own files in `data_dir`.
+/// The result still needs [[validate_artifact]].
+pub fn explicit_artifact(worktree: str, data_dir: str, p: nova.protocol.ArtifactSaveParams) -> ArtifactSource needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    let a = nova.protocol.ThreadArtifact {
+        file_name: p.file_name.clone(),
+        kind: p.kind.clone(),
+        duration_seconds: p.duration_seconds,
+        public_url: p.public_url.clone(),
+    }
+    if p.path.is_empty() == p.content_base64.is_empty() { fail .InvalidInput("supply exactly one of path or contentBase64") }
+    if p.path.is_empty() {
+        let (_, limit) = artifact_type(a.file_name)
+        if p.content_base64.len() > std.enc.base64_encoded_len(limit.to_u64(), .Standard) { fail .InvalidInput("artifact too large") }
+        // Go's decoder skips line breaks.
+        let text = p.content_base64.replace("\n", "").replace("\r", "")
+        let data = try { std.enc.base64_decode_vec(text, .Standard)? } catch { std.Malformed { .. } => fail Error.InvalidInput("invalid contentBase64") }
+        return ArtifactSource { artifact: a, data }
+    }
+    for part in p.path.replace("\\", "/").split("/") {
+        if part == ".." { fail .InvalidInput("path traversal") }
+        if is_protected_segment(part) { fail .InvalidInput("protected workspace path") }
+    }
+    let path = if p.path.starts_with("/") {
+        if !within_dir(std.path.normalize(worktree), std.path.normalize(p.path)) { fail .InvalidInput("artifact must be in workspace") }
+        std.path.relative(worktree, p.path)
+    } else {
+        std.path.normalize(p.path)
+    }
+    if worktree.is_empty() || path.is_empty() || path == "." { fail .InvalidInput("artifact must be in workspace") }
+    let root = try { std.sys.Fs.resolve(worktree)? } catch { e => fail io_error("resolve", e) }
+    let target = try { std.sys.Fs.resolve(std.path.join(root, path))? } catch { e => fail io_error("resolve", e) }
+    if !std.path.is_under_in(.Posix, target, root) { fail .InvalidInput("artifact escapes workspace") }
+    let inside = std.path.relative(root, target)
+    for part in inside.split("/") { if is_protected_segment(part) { fail .InvalidInput("protected workspace path") } }
+    if !data_dir.is_empty() {
+        let data_root = std.sys.Fs.resolve(data_dir) ?? ""
+        // A worktree the daemon keeps in its own directory is fine, and nothing else there is.
+        if within_dir(data_root, target) && !within_dir(data_root, root) { fail .InvalidInput("protected daemon data path") }
+    }
+    if a.file_name.is_empty() { a.file_name = std.path.file_name(path) ?? "" }
+    a.source_path = path.clone()
+    let (kind, limit) = artifact_type(path)
+    let (named, _) = artifact_type(a.file_name)
+    if named != kind { fail .InvalidInput("artifact filename changes file type") }
+    let dir = try { std.os.DirFd.open_dir(root)? } catch { e => fail os_error("open $root", e) }
+    let data: Result<Vec<u8>, Error> = try read_artifact_file(dir, inside, limit)
+    std.os.DirFd.close_quiet(move dir)
+    ArtifactSource { artifact: a, data: data? }
+}

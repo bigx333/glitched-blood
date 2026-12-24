@@ -1,0 +1,132 @@
+namespace nova.store
+
+priv fn append_raw(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+priv fn size_of_file(path: str) -> i64 needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)).ok() is .Some(st) { st.len.to_i64() } else { -1 } }
+
+test "journal: batches, pages, heals a torn tail and records shutdowns" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-journal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("journals")?
+        provide { RunJournal.Live(dir, flush_ms: 60_000, flush_bytes: 4096) } {
+            let path = journal_path(dir, "thr_1")?
+            let first = append_tool_output("thr_1", "run_1", "item_a", "stdout", "line 1\n")?
+            assert first.offset == 0 && first.length > 0
+            assert size_of_file(path) == -1
+            // A full buffer is written at once.
+            let big_text: str = std.text.repeat("Z", 5000)
+            let big = append_tool_output("thr_1", "run_1", "item_a", "stdout", big_text)?
+            assert big.offset == first.length
+            assert size_of_file(path) == first.length + big.length
+            assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+            assert std.sys.Fs.stat(dir)?.mode & 0o777 == 0o700
+
+            let b = append_tool_output("thr_1", "run_1", "item_b", "stderr", "err line 1\n")?
+            let _ = append_tool_output("thr_1", "run_1", "item_b", "stderr", "err line 2\n")?
+            let page1 = read_tool_output("thr_1", "", b.offset, 12)?
+            assert page1.content == "err line 1\n" && !page1.eof
+            let page2 = read_tool_output("thr_1", "", page1.next_offset, 64)?
+            assert page2.content == "err line 2\n" && page2.eof
+            assert read_tool_output("thr_1", "item_a", 0, 1 << 20)?.content == "line 1\n$big_text"
+            assert read_tool_output("thr_1", "", 1 << 30, 0)? == nova.protocol.ThreadReadToolOutputResult { next_offset: page2.next_offset, eof: true }
+
+            append_raw(path, "{\"seq\":99,\"kind\":\"tool_output\",\"data\":\"partial")?
+            let torn = read_journal("thr_1", 0)?
+            assert torn.had_torn_tail && torn.entries.len() == 4
+            assert read_journal("thr_1", 3)?.entries.len() == 1
+            let past = read_tool_output("thr_1", "", b.offset, 1024)?
+            assert past.content == "err line 1\nerr line 2\n" && past.eof
+            let before = inspect_journal("thr_1")?
+            assert before.exists && before.had_torn_tail && !before.ended_with_done && !before.graceful_shutdown
+            assert close_unfinished_journal("thr_1", "recovered after crash")?
+            let healed = inspect_journal("thr_1")?
+            assert healed.ended_with_done && !healed.had_torn_tail && healed.last_seq == 5
+            assert !close_unfinished_journal("thr_1", "again")?
+
+            let _ = RunJournal.append("thr_2", JournalEntry { payload: .Some(nova.protocol.RawJson.parse("{\"ev\": \"<start>\"}")?) })?
+            write_shutdown_marker("thr_2")?
+            assert has_shutdown_marker("thr_2")
+            assert std.sys.Fs.read_text(shutdown_marker_path(dir, "thr_2")?)?.starts_with("{\"shutdownAt\":\"20")
+            assert close_unfinished_journal("thr_2", "daemon restarted")?
+            let text = std.sys.Fs.read_text(journal_path(dir, "thr_2")?)?
+            assert text.starts_with("{\"seq\":1,\"kind\":\"event\",\"payload\":{\"ev\":\"\\u003cstart\\u003e\"},\"timestamp\":\"20")
+            assert text.contains("{\"seq\":2,\"kind\":\"done\",\"payload\":{\"gracefulShutdown\":true,\"hadTornTail\":false,\"reason\":\"daemon restarted\",\"status\":\"aborted\"},\"timestamp\":\"")
+            clear_shutdown_marker("thr_2")?
+            clear_shutdown_marker("thr_2")?
+            assert !has_shutdown_marker("thr_2")
+            assert std.sys.Fs.list(dir)?.len() == 2
+            let _ = RunJournal.append("thr_3", JournalEntry { data: "kept" })?
+        }
+        // Leaving the scope wrote what was buffered, and numbering goes on from the file.
+        provide { RunJournal.Live(dir, .{}) } {
+            let _ = RunJournal.append("thr_3", JournalEntry { data: "more" })?
+            let page = read_journal("thr_3", 0)?
+            assert page.entries.len() == 2 && page.entries[0].data == "kept" && page.entries[1].seq == 2
+            // A corrupt line in the middle is an error, not a torn tail.
+            append_raw(journal_path(dir, "thr_4")?, "nope\n{\"seq\":2,\"kind\":\"done\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n")?
+            assert (try read_journal("thr_4", 0)).err() is .Some(.Other(_))
+            assert (try read_tool_output("thr_4", "", 0, 0)).err() is .Some(.Other(_))
+        }
+    }
+}
+
+test "journal: ids can't leave the directory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-journal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { RunJournal.Live(tmp.join("j")?, .{}) } {
+            for id in ["../escape", "a/b", "a\\b", "..", " ", ""] {
+                assert (try RunJournal.append(id, JournalEntry {})).err() is .Some(.InvalidInput(_))
+            }
+            assert std.sys.Fs.list(tmp.join("j")?)?.is_empty()
+        }
+    }
+}
+
+test "journal: long output is cut between characters" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-journal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { RunJournal.Live(tmp.join("j")?, .{}) } {
+            let text: str = std.text.repeat("日本", 10_000)
+            let span = append_tool_output("t", "", "i", "stdout", text)?
+            let page = read_journal("t", 0)?
+            assert page.entries.len() == 4
+            assert page.entries[0].data.len() == 16383
+            assert read_tool_output("t", "i", span.offset, 1 << 20)?.content == text
+            // An empty output still leaves an entry.
+            assert append_tool_output("t", "", "i", "stdout", "")?.length > 0
+        }
+    }
+}
+
+priv fn wait_for_size(path: str, want: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..200 {
+        if size_of_file(path) == want { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "journal: the flush loop writes what nobody flushes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-journal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("j")?
+        provide { RunJournal.Live(dir, flush_ms: 30) } {
+            scope {
+                let loop_task = fork { RunJournal.flush_loop() }
+                defer std.tasks.Task.cancel(move loop_task)
+                let span = append_tool_output("t", "", "i", "stdout", "hello")?
+                assert wait_for_size(journal_path(dir, "t")?, span.length)
+                let more = append_tool_output("t", "", "i", "stdout", "hello")?
+                assert wait_for_size(journal_path(dir, "t")?, span.length + more.length)
+            }
+        }
+    }
+}

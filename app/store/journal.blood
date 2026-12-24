@@ -1,0 +1,591 @@
+/// Per-thread run journals: append-only JSON lines in `{data_dir}/journals/{thread_id}.jsonl` with
+/// raw tool output and full run traces. Appends are batched and reach the disk within
+/// [[JournalOptions.flush_ms]] while [[RunJournal.flush_loop]] runs.
+namespace nova.store
+
+pub const JOURNAL_EVENT: str = "event"
+pub const JOURNAL_TOOL_OUTPUT: str = "tool_output"
+pub const JOURNAL_DONE: str = "done"
+
+priv const READ_LIMIT: i64 = 65536
+priv const MAX_CHUNK: u64 = 16384
+priv const READ_STEP: u64 = 65536
+
+/// One line of a journal.
+@derive(Eq, Show, nova.protocol.Wire)
+pub struct JournalEntry {
+    /// The next number when 0.
+    pub seq: i64 = 0,
+    /// One of the `JOURNAL_` kinds, `event` when empty.
+    pub kind: str = "",
+    @nova.protocol.Wire(omitempty: true) pub run_id: str = "",
+    @nova.protocol.Wire(omitempty: true) pub item_id: str = "",
+    /// `stdout`, `stderr` or `combined`.
+    @nova.protocol.Wire(omitempty: true) pub stream: str = "",
+    @nova.protocol.Wire(omitempty: true) pub data: str = "",
+    @nova.protocol.Wire(omitempty: true) pub payload: Option<nova.protocol.RawJson> = .None,
+    /// Now when zero.
+    pub timestamp: nova.protocol.Time = nova.protocol.Time {},
+}
+
+@derive(Copy, Eq, Show)
+pub struct JournalOptions {
+    pub flush_ms: u64 = 100,
+    pub flush_bytes: u64 = 65536,
+}
+
+/// Where entries are in the journal file, in bytes.
+@derive(Copy, Eq, Show)
+pub struct JournalSpan {
+    pub offset: i64 = 0,
+    pub length: i64 = 0,
+}
+
+@derive(Eq, Show)
+pub struct JournalPage {
+    pub entries: Vec<JournalEntry> = [],
+    /// The file ends in a partial line, left by a crash.
+    pub had_torn_tail: bool = false,
+}
+
+/// A thread's journal as startup recovery sees it.
+@derive(Copy, Eq, Show)
+pub struct JournalStatus {
+    pub exists: bool = false,
+    pub last_seq: i64 = 0,
+    pub ended_with_done: bool = false,
+    pub graceful_shutdown: bool = false,
+    pub had_torn_tail: bool = false,
+    pub file_size: i64 = 0,
+}
+
+@derive(nova.protocol.Wire)
+priv struct Unfinished {
+    priv graceful_shutdown: bool = false,
+    priv had_torn_tail: bool = false,
+    priv reason: str = "",
+    priv status: str = "",
+}
+
+pub shareable service RunJournal {
+    fn dir() -> str
+    /// Buffers one entry. It's on disk when this returns if it's a `done` entry, if the buffer is
+    /// full, or if the oldest buffered entry is older than the flush interval.
+    fn append(thread_id: str, entry: JournalEntry) -> JournalSpan fails { Error }
+    /// Writes a thread's buffered entries.
+    fn flush(thread_id: str) fails { Error }
+    fn flush_all() fails { Error }
+    /// Writes entries as they reach the flush interval, until the calling task is cancelled. Fork
+    /// it once beside whatever uses the journal.
+    fn flush_loop()
+}
+
+priv struct Buffer {
+    /// The size of the file.
+    priv file_offset: i64,
+    priv next_seq: i64,
+    priv pending: std.bytes.Bytes,
+    /// When the first pending byte was added, on the monotonic clock.
+    priv oldest_ns: u64,
+}
+
+/// The buffer of every thread that was written to. `index` maps an id to its place in `items`.
+priv struct Buffers {
+    priv index: Map<str, u64>,
+    priv ids: Vec<str>,
+    priv items: Vec<Buffer>,
+}
+
+priv struct JournalState {
+    priv dir: str,
+    priv flush_ns: u64,
+    priv flush_bytes: u64,
+    priv threads: std.sync.Mutex<Buffers>,
+    priv wake: std.sync.Channel<()>,
+}
+
+priv fn safe_thread_id(thread_id: str) -> str fails { Error } {
+    let id = thread_id.trim()
+    if id.is_empty() { fail .InvalidInput("threadID is required") }
+    if id.contains("/") || id.contains("\\") || id.contains("..") || id.contains("\0") {
+        fail .InvalidInput("invalid threadID ${nova.protocol.encode(thread_id)}")
+    }
+    id
+}
+
+/// `{dir}/{thread_id}.jsonl`. Fails for an id that could leave the directory.
+pub fn journal_path(dir: str, thread_id: str) -> str fails { Error } { std.path.join(dir, "${safe_thread_id(thread_id)?}.jsonl") }
+
+/// The file that marks a graceful shutdown for a thread.
+pub fn shutdown_marker_path(dir: str, thread_id: str) -> str fails { Error } { std.path.join(dir, "${safe_thread_id(thread_id)?}.shutdown") }
+
+// ---- Lines ----
+
+priv struct Line {
+    priv text: Vec<u8>,
+    /// Whether it ended in a newline, rather than at the end of the file.
+    priv ended: bool,
+}
+
+/// Reads a file line by line from an offset, a bounded piece at a time.
+priv struct Lines {
+    /// Where the next read from the file starts.
+    priv file_at: u64,
+    /// What was read and not returned yet, from `from`.
+    priv buf: std.bytes.Bytes,
+    priv from: u64,
+    priv eof: bool,
+}
+
+priv fn copy_of(b: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    out.push_bytes(b)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn Lines.at(offset: u64) -> Lines { Lines { file_at: offset, buf: std.bytes.Bytes.new(), from: 0, eof: false } }
+
+priv fn Lines.fill(mut l: Lines, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if l.from > 0 {
+        l.buf.consume(l.from)
+        l.from = 0
+    }
+    let n = std.sys.Fs.read_at(fd, l.file_at, READ_STEP, mut l.buf)?
+    l.file_at += n
+    if n == 0 { l.eof = true }
+}
+
+/// The next line without its newline, or none at the end of the file.
+priv fn Lines.next(mut l: Lines, fd: std.os.Fd) -> Option<Line> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let scanned: u64 = l.from
+    loop {
+        while scanned < l.buf.len() {
+            if l.buf.byte(scanned) == '\n' {
+                let text = copy_of(l.buf.view_range(l.from, scanned))
+                l.from = scanned + 1
+                return .Some(Line { text, ended: true })
+            }
+            scanned += 1
+        }
+        if l.eof {
+            if l.from == l.buf.len() { return .None }
+            let text = copy_of(l.buf.view_range(l.from, l.buf.len()))
+            l.from = l.buf.len()
+            return .Some(Line { text, ended: false })
+        }
+        scanned -= l.from
+        l.fill(fd)?
+    }
+}
+
+/// Whether nothing follows.
+priv fn Lines.done(mut l: Lines, fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    while l.from == l.buf.len() && !l.eof { l.fill(fd)? }
+    l.from == l.buf.len()
+}
+
+/// The line's length in the file.
+priv fn Line.size(l: Line) -> i64 { l.text.len().to_i64() + (if l.ended { 1 } else { 0 }) }
+
+priv fn Line.is_blank(l: Line) -> bool {
+    for c in l.text { if !(c == ' ' || (c >= '\t' && c <= '\r')) { return false } }
+    true
+}
+
+priv fn Line.entry(l: Line) -> Option<JournalEntry> { (try nova.protocol.decode_bytes<JournalEntry>(l.text)).ok() }
+
+priv fn open_read(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { Error } {
+    match move (try std.sys.Fs.open(path, .Read)) {
+        .Ok(fd) => .Some(move fd),
+        .Err(e) => if e.kind is .NotFound { .None } else { fail io_error("journal: open", e) },
+    }
+}
+
+// ---- Writing ----
+
+@derive(Copy)
+priv struct Tail {
+    /// Where the last complete entry ends, or the size of a file that needs no repair.
+    priv end: i64,
+    priv last_seq: i64,
+    priv torn: bool,
+}
+
+priv fn scan_tail(fd: std.os.Fd) -> Tail needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines = Lines.at(0)
+    let t = Tail { end: 0, last_seq: 0, torn: false }
+    while lines.next(fd)? is .Some(line) {
+        if !line.ended {
+            t.torn = true
+            break
+        }
+        if !line.is_blank() {
+            if line.entry() is .Some(e) {
+                if e.seq > t.last_seq { t.last_seq = e.seq }
+            } else {
+                t.torn = true
+                break
+            }
+        }
+        t.end += line.size()
+    }
+    t
+}
+
+/// Finds the last sequence number, and cuts what follows the last complete entry so the next
+/// append starts on a new line.
+priv fn repair(path: str) -> Tail needs { std.sys.Fs } fails { Error } {
+    let opened = open_read(path)?
+    let .Some(fd) = opened else { return Tail { end: 0, last_seq: 0, torn: false } }
+    let scanned: Result<Tail, std.sys.IoError> = try scan_tail(fd)
+    std.sys.Fs.close_quiet(move fd)
+    let t = try { scanned? } catch { e => fail io_error("journal: scan", e) }
+    if t.torn {
+        try {
+            let w = std.sys.Fs.open(path, .WriteOnly)?
+            defer std.sys.Fs.close_quiet(move w)
+            std.sys.Fs.truncate(w, t.end.to_u64())?
+        } catch { e => fail io_error("journal: truncate torn tail", e) }
+    }
+    t
+}
+
+priv fn write_pending(path: str, mut b: Buffer) needs { std.sys.Fs } fails { Error } {
+    if b.pending.is_empty() { return }
+    let wrote: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, b.pending)?
+    }
+    if wrote is .Err(e) {
+        // A full disk can take part of it: keep only what's missing.
+        let size: i64 = if (try std.sys.Fs.stat(path)).ok() is .Some(st) { st.len.to_i64() } else { b.file_offset }
+        let landed = size - b.file_offset
+        if landed > 0 && landed <= b.pending.len().to_i64() {
+            b.pending.consume(landed.to_u64())
+            b.file_offset = size
+        }
+        fail io_error("journal: write", e)
+    }
+    b.file_offset += b.pending.len().to_i64()
+    b.pending.clear()
+}
+
+/// Brings a buffer with nothing pending in line with the file, which may have changed under it.
+priv fn refresh(mut b: Buffer, path: str) needs { std.sys.Fs } fails { Error } {
+    if !b.pending.is_empty() { return }
+    let size: i64 = match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => st.len.to_i64(),
+        .Err(e) => if e.kind is .NotFound { return } else { fail io_error("journal: stat", e) },
+    }
+    if size == b.file_offset { return }
+    let t = repair(path)?
+    b.file_offset = t.end
+    if t.last_seq > b.next_seq { b.next_seq = t.last_seq }
+}
+
+priv fn append_to_buffer(st: JournalState, path: str, mut b: Buffer, move e: JournalEntry) -> JournalSpan needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    refresh(mut b, path)?
+    if e.seq <= 0 {
+        b.next_seq += 1
+        e.seq = b.next_seq
+    } else if e.seq > b.next_seq {
+        b.next_seq = e.seq
+    }
+    let start = b.pending.len()
+    if start == 0 { b.oldest_ns = std.sys.Clock.now() }
+    nova.protocol.encode_into(e, mut b.pending)
+    b.pending.push_byte('\n')
+    let span = JournalSpan { offset: b.file_offset + start.to_i64(), length: (b.pending.len() - start).to_i64() }
+    if e.kind == JOURNAL_DONE || b.pending.len() >= st.flush_bytes || std.sys.Clock.now() - b.oldest_ns >= st.flush_ns {
+        write_pending(path, mut b)?
+    } else {
+        let _ = st.wake.try_send(())
+    }
+    span
+}
+
+priv fn append_to(st: JournalState, thread_id: str, entry: JournalEntry) -> JournalSpan needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let path = journal_path(st.dir, thread_id)?
+    let e = entry.clone()
+    if e.kind.is_empty() { e.kind = JOURNAL_EVENT }
+    if e.timestamp.is_zero() { e.timestamp = now() }
+    st.threads.with(|mut threads: Buffers| -> JournalSpan {
+        let i = threads.index.get_cloned(thread_id) ?? threads.items.len()
+        if i == threads.items.len() {
+            threads.index.insert(thread_id.clone(), i)
+            threads.ids.push(thread_id.clone())
+            threads.items.push(Buffer { file_offset: 0, next_seq: 0, pending: std.bytes.Bytes.new(), oldest_ns: 0 })
+        }
+        append_to_buffer(st, path, mut threads.items[i], e.clone())?
+    })
+}
+
+priv fn flush_one(st: JournalState, thread_id: str) needs { std.sys.Fs } fails { Error } {
+    let path = journal_path(st.dir, thread_id)?
+    st.threads.with(|mut threads: Buffers| -> () {
+        if threads.index.get_cloned(thread_id) is .Some(i) { write_pending(path, mut threads.items[i])? }
+    })
+}
+
+/// Writes every buffer that's at least `min_age` old, or all of them for 0. Returns how long until
+/// the next one is due, if any is left, and the first error.
+priv fn flush_aged(st: JournalState, min_age: u64) -> (Option<u64>, Option<Error>) needs { std.sys.Fs, std.sys.Clock } {
+    st.threads.with(|mut threads: Buffers| -> (Option<u64>, Option<Error>) {
+        let next: Option<u64> = .None
+        let first: Option<Error> = .None
+        let at = std.sys.Clock.now()
+        for i in 0..threads.items.len() {
+            if threads.items[i].pending.is_empty() { continue }
+            let age = at - threads.items[i].oldest_ns
+            if age >= min_age {
+                let path = journal_path(st.dir, threads.ids[i]) ?? ""
+                if (try write_pending(path, mut threads.items[i])) is .Err(e) { if first is .None { first = .Some(e) } }
+            } else {
+                let left = min_age - age
+                next = if next is .Some(n) && n < left { .Some(n) } else { .Some(left) }
+            }
+        }
+        (next, first)
+    })
+}
+
+priv fn run_flush_loop(st: JournalState) needs { std.sys.Fs, std.sys.Clock } {
+    loop {
+        // As in the original, an entry that can't be written stays buffered and the next append,
+        // read or flush reports it.
+        let (due, _) = flush_aged(st, st.flush_ns)
+        let woken = if due is .Some(ns) {
+            match st.wake.recv_timeout(ns) { .Err(.Closed) => false, _ => true }
+        } else {
+            (try st.wake.recv()).is_ok()
+        }
+        if !woken { return }
+    }
+}
+
+priv fn open_state(dir: str, options: JournalOptions) -> JournalState needs { std.sys.Fs } fails { Error } {
+    if dir.is_empty() { fail .InvalidInput("journal dir is required") }
+    try { nova.store.sqlite.make_private_dirs(dir)? } catch { e => fail io_error("journal: create dir", e) }
+    JournalState {
+        dir: dir.clone(),
+        flush_ns: options.flush_ms * 1_000_000,
+        flush_bytes: options.flush_bytes,
+        threads: std.sync.Mutex.new(Buffers { index: Map.new(), ids: [], items: [] }),
+        wake: std.sync.Channel.new<()>(1),
+    }
+}
+
+priv fn close_state(move st: JournalState) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = flush_aged(st, 0)
+    let JournalState { threads, wake, .. } = move st
+    let _ = std.sync.Mutex.into_inner(move threads)
+    std.sync.Channel.release(move wake)
+}
+
+/// Journals in `dir`, which is created with mode 0700. Leaving the scope writes what's buffered;
+/// call [[RunJournal.flush_all]] first to learn whether that works.
+pub layer RunJournal.Live(dir: str, options: JournalOptions): RunJournal needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let st: JournalState = open_state(dir, options)?
+    defer close_state(move st)
+
+    fn dir() -> str { st.dir.clone() }
+    fn append(thread_id: str, entry: JournalEntry) -> JournalSpan fails { Error } { append_to(st, thread_id, entry)? }
+    fn flush(thread_id: str) fails { Error } { flush_one(st, thread_id)? }
+    fn flush_all() fails { Error } {
+        let (_, failed) = flush_aged(st, 0)
+        if failed is .Some(e) { fail e }
+    }
+    fn flush_loop() { run_flush_loop(st) }
+}
+
+/// Appends a tool's output in pieces of at most 16 KiB, so reads can page through it. Returns the
+/// first piece's offset and the length of all of them.
+///
+/// The original cuts at exactly 16 KiB and so garbles a character that spans the cut. This cuts
+/// before it.
+pub fn append_tool_output(thread_id: str, run_id: str, item_id: str, stream: str, data: str) -> JournalSpan needs { RunJournal } fails { Error } {
+    let all_ = JournalSpan {}
+    let from: u64 = 0
+    loop {
+        let to = if data.len() - from > MAX_CHUNK { data.floor_char_boundary(from + MAX_CHUNK) } else { data.len() }
+        let span = RunJournal.append(thread_id, JournalEntry {
+            kind: JOURNAL_TOOL_OUTPUT,
+            run_id: run_id.clone(),
+            item_id: item_id.clone(),
+            stream: stream.clone(),
+            data: data[from..to].clone(),
+        })?
+        if from == 0 { all_.offset = span.offset }
+        all_.length += span.length
+        from = to
+        if from >= data.len() { return all_ }
+    }
+}
+
+// ---- Reading ----
+
+priv fn entries_from(fd: std.os.Fd, after_seq: i64) -> Result<JournalPage, u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let page = JournalPage {}
+    let lines = Lines.at(0)
+    let at: u64 = 0
+    while lines.next(fd)? is .Some(line) {
+        if !line.is_blank() {
+            if line.entry() is .Some(e) {
+                if e.seq > after_seq { page.entries.push(e) }
+            } else if !line.ended || lines.done(fd)? {
+                page.had_torn_tail = true
+                break
+            } else {
+                return .Err(at)
+            }
+        }
+        at += line.size().to_u64()
+    }
+    .Ok(page)
+}
+
+/// Every entry after `after_seq`. A partial last line is skipped and reported.
+pub fn read_journal(thread_id: str, after_seq: i64) -> JournalPage needs { RunJournal, std.sys.Fs } fails { Error } {
+    RunJournal.flush(thread_id)?
+    let path = journal_path(RunJournal.dir(), thread_id)?
+    let opened = open_read(path)?
+    let .Some(fd) = opened else { return JournalPage {} }
+    let got: Result<Result<JournalPage, u64>, std.sys.IoError> = try entries_from(fd, after_seq)
+    std.sys.Fs.close_quiet(move fd)
+    match (try { got? } catch { e => fail io_error("journal: read", e) }) {
+        .Ok(page) => page,
+        .Err(at) => fail .Other("journal: corrupt line in $path at offset $at"),
+    }
+}
+
+priv fn output_from(fd: std.os.Fd, item_id: str, offset: i64, limit: i64) -> Result<nova.protocol.ThreadReadToolOutputResult, i64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?.to_i64()
+    if offset >= size { return .Ok(nova.protocol.ThreadReadToolOutputResult { next_offset: size, eof: true }) }
+    let lines = Lines.at(offset.to_u64())
+    let out = std.bytes.Bytes.new()
+    let at = offset
+    let eof = false
+    loop {
+        let next = lines.next(fd)?
+        let .Some(line) = next else {
+            eof = true
+            break
+        }
+        if !line.is_blank() {
+            let parsed = line.entry()
+            let .Some(e) = parsed else {
+                if line.ended && !lines.done(fd)? { return .Err(at) }
+                eof = true
+                break
+            }
+            if item_id.is_empty() || e.item_id == item_id {
+                let chunk: str = if e.kind == JOURNAL_TOOL_OUTPUT || !e.data.is_empty() {
+                    e.data
+                } else if item_id.is_empty() && e.payload is .Some(p) {
+                    "${p.text()}\n"
+                } else {
+                    ""
+                }
+                // The next page starts with this line.
+                if out.len() > 0 && (out.len() + chunk.len()).to_i64() > limit { break }
+                out.push_str(chunk)
+                at += line.size()
+                if !line.ended || at >= size {
+                    eof = true
+                    break
+                }
+                if out.len().to_i64() >= limit {
+                    eof = lines.done(fd)?
+                    break
+                }
+                continue
+            }
+        }
+        at += line.size()
+        if !line.ended {
+            eof = true
+            break
+        }
+    }
+    .Ok(nova.protocol.ThreadReadToolOutputResult { content: out.to_str() ?? "", next_offset: at, eof })
+}
+
+/// Tool output from byte `offset` on, about `limit` bytes of it (64 KiB when not positive), only of
+/// `item_id` unless that's empty. `next_offset` is where the next page starts.
+pub fn read_tool_output(thread_id: str, item_id: str, offset: i64, limit: i64) -> nova.protocol.ThreadReadToolOutputResult needs { RunJournal, std.sys.Fs } fails { Error } {
+    if offset < 0 { fail .InvalidInput("offset must be >= 0") }
+    RunJournal.flush(thread_id)?
+    let path = journal_path(RunJournal.dir(), thread_id)?
+    let opened = open_read(path)?
+    let .Some(fd) = opened else { return nova.protocol.ThreadReadToolOutputResult { next_offset: offset, eof: true } }
+    let got: Result<Result<nova.protocol.ThreadReadToolOutputResult, i64>, std.sys.IoError> = try output_from(fd, item_id, offset, if limit <= 0 { READ_LIMIT } else { limit })
+    std.sys.Fs.close_quiet(move fd)
+    match (try { got? } catch { e => fail io_error("journal: read", e) }) {
+        .Ok(page) => page,
+        .Err(at) => fail .Other("journal: corrupt line at offset $at"),
+    }
+}
+
+// ---- Shutdown and recovery ----
+
+/// Marks that the daemon stopped `thread_id` on purpose, so recovery can tell it from a crash.
+pub fn write_shutdown_marker(thread_id: str) needs { RunJournal, std.sys.Fs, std.sys.Clock } fails { Error } {
+    RunJournal.flush(thread_id)?
+    let path = shutdown_marker_path(RunJournal.dir(), thread_id)?
+    let at = now()
+    let tmp = "$path.tmp.${at.unix_nanos()}"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600)?
+        let wrote: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.write_all(fd, "{\"shutdownAt\":\"${at.text()}\"}\n")?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        std.sys.Fs.close(move fd)?
+        wrote?
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        e => {
+            let _ = (try std.sys.Fs.remove(tmp)).ok()
+            fail io_error("journal: write shutdown marker", e)
+        }
+    }
+}
+
+pub fn has_shutdown_marker(thread_id: str) -> bool needs { RunJournal, std.sys.Fs } {
+    let path = shutdown_marker_path(RunJournal.dir(), thread_id) ?? ""
+    !path.is_empty() && (std.sys.Fs.exists(path) ?? false)
+}
+
+pub fn clear_shutdown_marker(thread_id: str) needs { RunJournal, std.sys.Fs } fails { Error } {
+    let path = shutdown_marker_path(RunJournal.dir(), thread_id)?
+    try { std.sys.Fs.remove(path)? } catch { e => if !(e.kind is .NotFound) { fail io_error("journal: remove shutdown marker", e) } }
+}
+
+/// What startup recovery needs to know about a thread's journal.
+pub fn inspect_journal(thread_id: str) -> JournalStatus needs { RunJournal, std.sys.Fs } fails { Error } {
+    let path = journal_path(RunJournal.dir(), thread_id)?
+    let graceful_shutdown = has_shutdown_marker(thread_id)
+    let st = match (try std.sys.Fs.stat(path)) {
+        .Ok(s) => s,
+        .Err(e) => if e.kind is .NotFound { return JournalStatus { graceful_shutdown } } else { fail io_error("journal: stat", e) },
+    }
+    let page = read_journal(thread_id, 0)?
+    let out = JournalStatus { exists: true, graceful_shutdown, had_torn_tail: page.had_torn_tail, file_size: st.len.to_i64() }
+    if !page.entries.is_empty() {
+        let last: view JournalEntry = page.entries[page.entries.len() - 1]
+        out.last_seq = last.seq
+        out.ended_with_done = last.kind == JOURNAL_DONE
+    }
+    out
+}
+
+/// Ends a journal whose last entry isn't `done` with one that says it was aborted and why.
+/// Returns whether it had to.
+pub fn close_unfinished_journal(thread_id: str, reason: str) -> bool needs { RunJournal, std.sys.Fs } fails { Error } {
+    let st = inspect_journal(thread_id)?
+    if !st.exists || st.last_seq == 0 || st.ended_with_done { return false }
+    let payload = nova.protocol.RawJson.of(Unfinished { graceful_shutdown: st.graceful_shutdown, had_torn_tail: st.had_torn_tail, reason: reason.clone(), status: "aborted" })
+    let _ = RunJournal.append(thread_id, JournalEntry { kind: JOURNAL_DONE, payload: .Some(payload) })?
+    true
+}
