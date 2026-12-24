@@ -1,0 +1,376 @@
+/// Managed subagents, ported from `subagent_manager_test.go`. Most cases run on an engine that doesn't
+/// serve, so that each run ends exactly when the test says so, also between a commit and its dispatch.
+namespace nova.orchestrator
+
+priv fn subagent_rig(name: str) -> Option<Rig> {
+    match name {
+        "deferred reports" | "report batch" | "ownership" | "parent stopped" | "stop races" => .Some(Rig { is_idle: true }),
+        "busy subagent" => .Some(Rig {
+            turns: [nova.provider.MockTurn { text: ["Initial reply."], wait_until_stopped: true, ack_steers: false }],
+            config: Config { poll_ms: 20, follow_up_window_ms: 60_000 },
+        }),
+        "reports delivered" => .Some(Rig {}),
+        _ => .None,
+    }
+}
+
+priv fn subagent_case(c: Core, name: str) -> bool needs { Deps, Stage } fails { nova.store.Error } {
+    match name {
+        "deferred reports" => case_deferred_reports(c)?,
+        "report batch" => case_report_batch(c)?,
+        "ownership" => case_ownership(c)?,
+        "parent stopped" => case_parent_stopped(c)?,
+        "stop races" => case_stop_races(c)?,
+        "busy subagent" => case_busy_subagent(c)?,
+        "reports delivered" => case_reports_delivered(c)?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn root_thread() -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
+    let dir = std.path.join(nova.store.Store.data_dir(), "root")
+    std.sys.Fs.make_dir_all(dir) catch { e => fail other("$e") }
+    nova.store.create_thread(nova.protocol.ThreadCreateParams { title: "root", worktree_path: dir, provider_id: "mock", permission_mode: .FullAccess })?
+}
+
+priv fn draft_of(c: Core, parent_id: str, prompt: str) -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
+    draft_subagent(c, nova.protocol.SubagentDraftParams { parent_thread_id: parent_id.clone(), prompt: prompt.clone(), title: "Child" }, .None)?.thread
+}
+
+/// A subagent that has started in its parent's work tree.
+priv fn shared_child(c: Core, parent_id: str) -> nova.protocol.SubagentResult needs { Deps } fails { nova.store.Error } {
+    let draft = draft_of(c, parent_id, "inspect")?
+    let a = subagent_of(draft)
+    assert a.status == .Draft && a.prompt == "inspect"
+    let res = start_subagent(c, nova.protocol.SubagentStartParams { parent_thread_id: parent_id.clone(), ref: draft.id.clone(), placement: .Shared }, .None)?
+    let b = subagent_of(res.thread)
+    assert res.started && b.status == .Working && b.prompt == "" && b.placement == .Shared && res.thread.permission_mode == .Plan
+    res
+}
+
+/// Ends a run as its provider would have.
+priv fn end_run(c: Core, thread_id: str, run_id: str, status: nova.protocol.RunStatus) needs { Deps } fails { nova.store.Error } {
+    let why = if status == .Failed { "failed for test" } else { "" }
+    nova.store.update_run_status(run_id, status, nova.store.RunUpdate { error: why.clone(), completed_at: .Some(nova.store.now()) })?
+    run_ended(c, thread_id, run_id, status, why)
+}
+
+priv fn end_child(c: Core, child: nova.protocol.SubagentResult, status: nova.protocol.RunStatus) needs { Deps } fails { nova.store.Error } { end_run(c, child.thread.id, child.run_id, status)? }
+
+priv fn case_deferred_reports(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let root = root_thread()?
+    let a = shared_child(c, root.id)?
+    let b = shared_child(c, a.thread.id)?
+    let deep = shared_child(c, b.thread.id)?
+    assert deep.thread.worktree_path == root.worktree_path && subagent_of(deep.thread).path == "1.1.1"
+    assert refusal_text(try draft_of(c, deep.thread.id, "too deep")) == "store: invalid input: maximum subagent depth reached"
+    let busy = nova.protocol.SubagentMessageParams { parent_thread_id: root.id.clone(), ref: deep.thread.id.clone(), text: "busy" }
+    assert refusal_text(try message_subagent(c, busy, .None)) == "store: invalid input: cannot message a draft or working subagent"
+
+    // A report waits until everything below has settled and been read.
+    end_child(c, a, .Completed)?
+    end_child(c, b, .Completed)?
+    for id in [a.thread.id.clone(), b.thread.id.clone()] {
+        let now = subagent_of(nova.store.get_thread(id)?)
+        assert now.status == .Waiting && now.report_at is .None
+    }
+    let stopped = stop_subagents(c, nova.protocol.SubagentStopParams { parent_thread_id: root.id.clone(), ref: "Subagent 1.1.1" }, .None)?
+    assert stopped.count == 1 && stopped.stopped.items == [deep.thread.id.clone()]
+    let sb = nova.store.get_subagent_state(b.thread.id)?
+    assert sb.report_at.is_some() && sb.deferred_report_at is .None && sb.report_run_id == b.run_id && sb.report_released_by_run_id == deep.run_id
+    let sa = nova.store.get_subagent_state(a.thread.id)?
+    assert sa.report_at is .None && sa.deferred_report_at.is_some()
+    let sc = nova.store.get_subagent_state(deep.thread.id)?
+    assert sc.report_at is .None && sc.rest_state == .Idle
+
+    deliver_subagent_reports(c, a.thread.id)
+    let woken = nova.store.get_thread(a.thread.id)?
+    assert !woken.active_run_id.is_empty()
+    end_run(c, woken.id, woken.active_run_id, .Completed)?
+    let after = nova.store.get_subagent_state(woken.id)?
+    assert after.report_run_id == woken.active_run_id && after.report_at.is_some() && after.deferred_report_at is .None
+}
+
+test "subagents: a report waits for those below, and a stop releases the ones above" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("deferred reports")? }
+}
+
+priv fn report_turns(id: str) -> i64 needs { Deps } fails { nova.store.Error } { nova.store.read_int(sql"SELECT subagent_report_turns FROM threads WHERE id=$id")? }
+
+priv fn case_report_batch(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let root = root_thread()?
+    let a = shared_child(c, root.id)?
+    let b = shared_child(c, root.id)?
+    end_child(c, a, .Completed)?
+    end_child(c, b, .Failed)?
+    // The card, the reports' state and the run stand or fall together.
+    let _ = nova.store.write(sql"CREATE TRIGGER fail_wake BEFORE INSERT ON turn_items BEGIN SELECT RAISE(ABORT,'test rollback'); END")?
+    assert (try notify(c, nova.server.engine.AgentNotification { target_thread_id: root.id.clone() }, true)) is .Err(_)
+    assert nova.store.pending_subagent_reports(root.id)?.len() == 2 && report_turns(root.id)? == 0
+    let _ = nova.store.write(sql"DROP TRIGGER fail_wake")?
+
+    // Thirty wakes in a row without the user are the most.
+    let _ = nova.store.write(sql"UPDATE threads SET subagent_report_turns=30 WHERE id=${root.id}")?
+    deliver_subagent_reports(c, root.id)
+    assert cards(root.id).is_empty()
+    let sent = send_message(c, "", say(root.id, "continue", ""))?
+    assert report_turns(root.id)? == 0
+    deliver_subagent_reports(c, root.id)
+    assert cards(root.id).is_empty()
+    end_run(c, root.id, (sent.run ?? nova.protocol.Run {}).id, .Completed)?
+
+    let _ = recover_in(c)?
+    let items = cards(root.id)
+    assert items.len() == 1 && items[0].kind == .Notification
+    assert items[0].input_summary.contains("failed for test") && items[0].input_summary.contains("Subagent 1 · Child")
+    assert messages(root.id).len() == 1 && nova.store.pending_subagent_reports(root.id)?.is_empty() && report_turns(root.id)? == 1
+
+    let _ = nova.store.write(sql"UPDATE threads SET subagent_report_turns=30 WHERE id=${a.thread.id}")?
+    let again = message_subagent(c, nova.protocol.SubagentMessageParams { parent_thread_id: root.id.clone(), ref: "1", text: "continue" }, .None)?
+    assert again.started && !again.run_id.is_empty() && report_turns(a.thread.id)? == 0
+}
+
+test "subagents: reports are delivered as one batch or not at all, also after a restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("report batch")? }
+}
+
+priv fn case_ownership(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let root = root_thread()?
+    let kinds: Vec<nova.protocol.ThreadKind> = [.Captain, .Automation, .SideThread]
+    for kind in kinds {
+        let parent = nova.store.create_thread(nova.protocol.ThreadCreateParams { kind: kind.clone() })?
+        assert refusal_text(try draft_of(c, parent.id, "denied")) == "store: invalid input: this thread cannot manage subagents"
+    }
+    let a = shared_child(c, root.id)?
+    let b = shared_child(c, root.id)?
+    assert (try resolve_subagent(c, a.thread.id, b.thread.id, .None)) is .Err(.NotFound(_))
+    for _ in 2..nova.protocol.MAX_SUBAGENTS_PER_THREAD.to_u64() { let _ = draft_of(c, root.id, "task")? }
+    assert refusal_text(try draft_of(c, root.id, "extra")) == "store: invalid input: maximum active subagents reached"
+
+    // An archived one makes room, but its number isn't used again.
+    let _ = nova.store.set_thread_archived(a.thread.id, true)?
+    assert subagent_of(draft_of(c, root.id, "new")?).path == "13"
+    assert (try resolve_subagent(c, root.id, "1", .None)) is .Err(.NotFound(_))
+    let some = nova.protocol.SubagentStopParams { parent_thread_id: root.id.clone(), refs: ["2", "garbage"] }
+    assert (try stop_subagents(c, some, .None)) is .Err(_)
+    assert nova.store.get_thread(b.thread.id)?.active_run_id == b.run_id
+    let neither = nova.protocol.SubagentStopParams { parent_thread_id: root.id.clone() }
+    assert refusal_text(try stop_subagents(c, neither, .None)) == "store: invalid input: provide refs or all=true"
+    let both = nova.protocol.SubagentStopParams { parent_thread_id: root.id.clone(), refs: ["2"], all: true }
+    assert (try stop_subagents(c, both, .None)) is .Err(.InvalidInput(_))
+    let twice = nova.protocol.SubagentStopParams { parent_thread_id: root.id.clone(), ref: "Subagent 2", refs: ["2", b.thread.id.clone()] }
+    assert subagent_stop_targets(c, twice, .None)?.len() == 1
+
+    // A draft can be changed until it starts, by its own parent only.
+    let d = draft_of(c, b.thread.id, "first")?
+    let change = nova.protocol.SubagentDraftParams { parent_thread_id: b.thread.id.clone(), ref: "1", prompt: "second", effort: .High }
+    let changed = draft_subagent(c, change, .None)?.thread
+    assert changed.id == d.id && subagent_of(changed).prompt == "second" && changed.title == "Child" && changed.effort == .High
+    assert refusal_text(try draft_subagent(c, nova.protocol.SubagentDraftParams { project_id: "other", ..change.clone() }, .None)) == "store: invalid input: cannot move a draft to another host or project"
+    assert refusal_text(try draft_subagent(c, nova.protocol.SubagentDraftParams { ref: "2", parent_thread_id: root.id.clone(), prompt: "late" }, .None)) == "store: invalid input: only drafts can be revised"
+    assert refusal_text(try send_message(c, "", say(d.id, "hello", ""))) == "store: invalid input: start the draft with subagent.start"
+    let start = nova.protocol.SubagentStartParams { parent_thread_id: b.thread.id.clone(), ref: "1" }
+    assert refusal_text(try start_subagent(c, start, .None)) == "store: invalid input: placement must be shared or fresh"
+    let stacked = nova.protocol.SubagentStartParams { placement: .Shared, stack_on: "1", ..start.clone() }
+    assert refusal_text(try start_subagent(c, stacked, .None)) == "store: invalid input: stackOn and baseBranch require fresh placement"
+    let fresh = nova.protocol.SubagentStartParams { placement: .Fresh, ..start.clone() }
+    assert refusal_text(try start_subagent(c, fresh, .None)).starts_with("fresh placement requires a git checkout: ")
+    assert subagent_of(nova.store.get_thread(d.id)?).status == .Draft
+
+    let tree = list_subagents(c, nova.protocol.SubagentListParams { parent_thread_id: root.id.clone(), tree: true }, .None)?.subagents.items
+    let direct = list_subagents(c, nova.protocol.SubagentListParams { parent_thread_id: root.id.clone() }, .None)?.subagents.items
+    assert direct.len() == 12 && tree.len() == 13 && tree.any({ t => t.id == d.id })
+}
+
+test "subagents: only a parent reaches them, by paths that are never used twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("ownership")? }
+}
+
+priv fn case_parent_stopped(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let root = root_thread()?
+    let parent = shared_child(c, root.id)?
+    let child = shared_child(c, parent.thread.id)?
+    stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: parent.thread.id.clone() })?
+    // The provider says so too late.
+    end_child(c, parent, .Completed)?
+    let active = nova.store.get_thread(child.thread.id)?
+    assert active.active_run_id == child.run_id && subagent_of(active).status == .Working
+    let _ = stop_subagents(c, nova.protocol.SubagentStopParams { parent_thread_id: root.id.clone(), all: true }, .None)?
+    for id in [parent.thread.id.clone(), child.thread.id.clone()] {
+        let s = nova.store.get_subagent_state(id)?
+        assert s.rest_state == .Idle && s.deferred_report_at is .None && s.report_at is .None
+    }
+}
+
+test "subagents: stopping a parent leaves its children, and a late end reports nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("parent stopped")? }
+}
+
+test "subagents: the prompts say what each kind of agent may do" {
+    let a = nova.protocol.SubagentSummary { path: "2.3", placement: .Shared }
+    let t = nova.protocol.Thread { id: "thr_s1", kind: .Subagent, subagent: .Some(a) }
+    let shared = subagent_prompt(t)
+    for want in ["## Subagent Role", "Subagent 2.3", "read-only", "may delegate", "Do not call `clarify_questions`"] { assert shared.contains(want) }
+    let base = base_prompt(t, false)
+    assert base.contains("**Subagents:**") && !base.contains("ALWAYS call `clarify_questions`") && !base.contains("**Reply Actions:**")
+
+    t.subagent = .Some(nova.protocol.SubagentSummary { path: "2.3.1", placement: .Fresh })
+    let fresh = subagent_prompt(t)
+    for want in ["Subagent 2.3.1", "uncommitted", "subagent_diff", "Do not spawn"] { assert fresh.contains(want) }
+    let deepest = base_prompt(t, false)
+    assert !deepest.contains("**Subagents:**") && !deepest.contains("subagent_create")
+
+    let ordinary = base_prompt(nova.protocol.Thread { id: "thr_root", kind: .Thread }, false)
+    for want in ["**Subagents:**", "`subagent_draft`", "`subagent_start`", "`stack_on`", "Never poll or `wait` on subagents", "subagent_draft` or `subagent_create"] { assert ordinary.contains(want) }
+    let captain = base_prompt(nova.protocol.Thread { id: "thr_cap", kind: .Captain }, false)
+    assert !captain.contains("**Subagents:**") && !captain.contains("subagent_create") && captain.contains("crew_spawn")
+    let crew = base_prompt(nova.protocol.Thread { id: "thr_crew", kind: .Subagent, captain_id: "thr_cap" }, false)
+    assert !crew.contains("**Subagents:**") && !crew.contains("subagent_create") && crew.contains("cannot call `request_credentials` directly")
+}
+
+/// The thread's live session, for reports made by the test.
+priv fn scene_of(c: Core, thread_id: str, run_id: str) -> Scene fails { nova.store.Error } {
+    let live = live_session(c, thread_id)
+    let .Some(s) = live else { fail other("no live session") }
+    Scene { id: thread_id.clone(), run_id: run_id.clone(), sid: s.id, session: s.session }
+}
+
+priv fn case_busy_subagent(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    gather_for(c, 3_600_000)
+    let root = root_thread()?
+    let parent = shared_child(c, root.id)?
+    let child = shared_child(c, parent.thread.id)?
+    let id = child.thread.id.clone()
+    until("the child replies", { => said(c, id) == "Initial reply." })?
+    let s = scene_of(c, id, child.run_id)?
+
+    // Input queues, and never steers into the turn.
+    let res = steer_message(c, "", say(id, "adjust", ""))?
+    assert res.queued is .Some(q) && q.text == "adjust"
+    let _ = deliver_notification(c, nova.server.engine.AgentNotification { target_thread_id: id.clone(), summary: "note", wake_prompt: "note", delivery: "steer" })?
+    assert steers_sent().is_empty() && pending_of(c, s.sid).is_empty()
+
+    end_child(c, parent, .Completed)?
+    let waiting = nova.store.get_subagent_state(parent.thread.id)?
+    assert waiting.deferred_report_at.is_some() && waiting.report_at is .None
+
+    // The stop ends the session without a second run. What was queued stays, and the parent's report is free.
+    stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: id.clone(), teardown: true })?
+    until("the child's session ends", { => session_now(c, s.sid) is .None })?
+    let stopped = nova.store.get_subagent_state(id)?
+    assert stopped.report_at is .None && stopped.deferred_report_at is .None && stopped.rest_state == .Idle
+    assert runs(id).len() == 1 && [q.text.clone() for q in queued(id)] == ["adjust", "note"]
+    assert nova.store.pending_subagent_reports(parent.thread.id)?.is_empty()
+    let free = nova.store.get_subagent_state(parent.thread.id)?
+    assert free.report_at.is_some() && free.deferred_report_at is .None
+
+    // A captain's crew is steered as before, and a stop ends its held run as completed.
+    let captain = nova.store.create_thread(nova.protocol.ThreadCreateParams { kind: .Captain, title: "Cap", provider_id: "mock" })?
+    let crew = nova.store.create_thread(nova.protocol.ThreadCreateParams { kind: .Subagent, parent_thread_id: captain.id.clone(), captain_id: captain.id.clone(), title: "Crew", provider_id: "mock" })?
+    let sent = send_message(c, "", say(crew.id, "go", ""))?
+    until("the crew replies", { => said(c, crew.id) == "Initial reply." })?
+    let run_id = (sent.run ?? nova.protocol.Run {}).id.clone()
+    let cs = scene_of(c, crew.id, run_id)?
+    let _ = steer_and_wait(c, cs, "extra")?
+    feed(c, cs, turn_end())
+    assert Stage.ends(run_id).is_empty()
+    stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: crew.id.clone() })?
+    assert Stage.ends(run_id) == [.Completed]
+}
+
+test "subagents: a busy one queues its input, and a stop doesn't start it again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("busy subagent")? }
+}
+
+/// Runs the drains that wait for a worker, on an engine that has none.
+priv fn run_waiting_drains(c: Core) needs { Deps } {
+    loop {
+        let job = c.state.with { mut st => st.work.quick.pop_front() }
+        let .Some(j) = job else { return }
+        if j is .Drain(p) { run_drain(c, p) }
+    }
+}
+
+priv fn case_stop_races(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let root = root_thread()?
+    let child = shared_child(c, root.id)?
+    let id = child.thread.id.clone()
+    let queued_one = send_message(c, "", say(id, "after stop", ""))?
+    assert queued_one.queued.is_some()
+
+    // The run has completed, and the stop comes before the drain that its end asked for.
+    let epoch = stop_epoch(c, id)
+    end_child(c, child, .Completed)?
+    stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: id.clone(), teardown: true })?
+    run_drain(c, DrainPlan { thread_id: id.clone(), project_id: "", after_run_id: child.run_id.clone(), stop_epoch: epoch, managed: true })
+    assert runs(id).len() == 1 && runs(id)[0].status == .Completed
+    assert [q.text.clone() for q in queued(id)] == ["after stop"]
+
+    // A turn that the provider starts after the stop belongs to the time after it, and drains again.
+    let session = nova.provider.Providers.start_session("mock", nova.provider.SessionRequest { thread_id: id.clone() }, c.inbox.sink()) catch { e => fail provider_error(e) }
+    let clock = std.sys.Clock.now()
+    c.state.with { mut st =>
+        let sid = take_id(mut st)
+        st.sessions.push(ActiveSession {
+            id: sid, thread_id: id.clone(), provider_id: "mock", model_id: "mock-fast", effort: .Default, speed: .Standard, permission_mode: .Plan, cwd: "",
+            provider_session_id: "", session, managed_subagent: true, run_stop_epoch: epoch,
+        })
+        arm_provider_turn(c, mut st, st.sessions.len() - 1, nova.store.now(), clock)
+    }
+    let sid = c.state.with { mut st => st.sessions[0].id }
+    settle_turn(c, sid, TurnEnd { outcome: "settled" }, true)
+    run_waiting_drains(c)
+    assert runs(id).len() == 2 && queued(id).is_empty()
+
+    // "Send now" while the run is still starting: it replaces that run, whose late failure changes nothing.
+    let cold = shared_child(c, root.id)?
+    let placeholder = nova.store.create_message(nova.protocol.Message { id: "msg-placeholder", thread_id: cold.thread.id.clone(), run_id: cold.run_id.clone(), role: .Assistant, status: "streaming" })?
+    let q = send_message(c, "", say(cold.thread.id, "replace starting", ""))?
+    let .Some(item) = q.queued else { fail other("not queued") }
+    let replaced = queue_send_now(c, "", cold.thread.id, item.id)?
+    let .Some(new_run) = replaced.run else { fail other("no new run") }
+    assert new_run.id != cold.run_id
+    assert run_status(cold.run_id) == .Interrupted && run_status(new_run.id) == .Starting
+    fail_run(c, cold.thread, cold.run_id, placeholder.id, "late provider start failure")
+    assert run_status(cold.run_id) == .Interrupted && run_status(new_run.id) == .Starting
+    assert nova.store.get_message(placeholder.id)?.status == "aborted"
+    assert !messages(cold.thread.id).any({ m => m.run_id == cold.run_id && m.role == .Assistant && m.status == "error" })
+}
+
+test "subagents: a stop beats the drain, and sending now replaces a run that is starting" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("stop races")? }
+}
+
+priv fn is_wake_planned(c: Core, parent_id: str) -> bool {
+    c.state.with { mut st =>
+        for b in st.crew.batches { if b.is_reports && b.target_id == parent_id { return true } }
+        false
+    }
+}
+
+priv fn case_reports_delivered(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    gather_for(c, 300)
+    let root = root_thread()?
+    let a = shared_child(c, root.id)?
+    let b = shared_child(c, root.id)?
+    until("the parent wakes once for both", { => has_completed(root.id, 1) })?
+    pause(400)
+    let items = cards(root.id)
+    assert runs(root.id).len() == 1 && items.len() == 1 && items[0].title == "2 subagent runs completed"
+    let prompt = prompts_to(root.id)[0].clone()
+    assert prompt.starts_with("[Subagent completion notification]\n2 subagent threads finished their runs:\n")
+    assert prompt.contains("- Subagent: Subagent 1 · Child (${a.thread.id})\n") && prompt.contains("- Subagent: Subagent 2 · Child (${b.thread.id})\n") && prompt.contains("  Summary: mock reply: inspect\n")
+    for t in [a.thread.id.clone(), b.thread.id.clone()] { assert subagent_of(nova.store.get_thread(t)?).status == .Done && nova.store.get_subagent_state(t)?.report_at is .None }
+
+    // A stop of the parent withdraws the wake that was planned, and the report waits.
+    let _ = message_subagent(c, nova.protocol.SubagentMessageParams { parent_thread_id: root.id.clone(), ref: "1", text: "more" }, .None)?
+    until("the report waits", { => is_wake_planned(c, root.id) })?
+    stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: root.id.clone() })?
+    pause(500)
+    assert runs(root.id).len() == 1 && nova.store.pending_subagent_reports(root.id)?.len() == 1
+}
+
+test "subagents: reports that come close together wake the parent once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("reports delivered")? }
+}

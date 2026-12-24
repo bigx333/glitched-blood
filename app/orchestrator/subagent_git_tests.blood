@@ -1,0 +1,208 @@
+/// A subagent's worktree, diff and pull request, ported from `subagent_git_test.go` and the parts of the
+/// server's `subagent_test.go` that are about worktrees. `git` is the real one; its SSH command leads to
+/// a bare repository next door. `gh` is a script.
+namespace nova.orchestrator
+
+/// Does as the daemon: asks `gh`.
+priv layer nova.server.engine.Hooks.AskGh: nova.server.engine.Hooks needs { nova.git.GitHub, nova.git.Git, std.sys.Fs, std.sys.Clock } {
+    fn run_ended(_thread_id: str, _run_id: str, _status: nova.protocol.RunStatus, _error: str) {}
+    fn session_routing(_provider_id: str, _thread_id: str) -> nova.server.engine.SessionRouting { nova.server.engine.SessionRouting {} }
+    fn create_pull(p: nova.protocol.PRCreateParams) -> nova.protocol.PullRequest fails { nova.store.Error } { nova.git.GitHub.create_pull(p) catch { e => fail git_failure(e) } }
+    fn pull_detail(repo_path: str, number: i64, repo: str) -> nova.protocol.PullRequest fails { nova.store.Error } {
+        nova.git.GitHub.pull_detail(repo_path, number, repo) catch { e => fail git_failure(e) }
+    }
+}
+
+priv const FAKE_SSH: str = r#"#!/bin/sh
+for last; do :; done
+case "$last" in
+git-upload-pack*) exec git-upload-pack "$NOVA_TEST_DIR/origin.git";;
+git-receive-pack*) exec git-receive-pack "$NOVA_TEST_DIR/origin.git";;
+esac
+exit 1
+"#
+
+/// Knows one pull request, whose state is in the file `state`.
+priv const FAKE_GH: str = r#"#!/bin/sh
+cd "$NOVA_TEST_DIR" || exit 1
+echo "$1 $2" >> calls
+test "$1" = pr || exit 1
+case "$2" in
+create)
+  while test $# -gt 0; do
+    case "$1" in --head) echo "$2" > head;; --base) echo "$2" > base;; --repo) test "$2" = org/repo || exit 1;; esac
+    shift
+  done
+  echo https://github.com/org/repo/pull/42;;
+view)
+  test "$3" = 42 || exit 1
+  printf '{"number":42,"title":"Changes","state":"%s","url":"https://github.com/org/repo/pull/42","headRefName":"%s","baseRefName":"%s"}\n' "$(cat state)" "$(cat head)" "$(cat base)";;
+*) exit 1;;
+esac
+"#
+
+priv fn run_git_case(name: str) needs { nova.provider.System, nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.Tasks } fails { nova.store.Error, nova.store.sqlite.Failure, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("nova-subagent-git")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    let ssh = std.path.join(dir, "ssh")
+    let gh = std.path.join(dir, "gh")
+    write_script(ssh, FAKE_SSH)?
+    write_script(gh, FAKE_GH)?
+    let env = nova.git.HostEnv.capture()
+    for (k, v) in [("NOVA_TEST_DIR", dir.clone()), ("GIT_SSH_COMMAND", ssh), ("GIT_SSH_VARIANT", "simple"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_SYSTEM", "/dev/null")] {
+        env.vars.push((k.clone(), v.clone()))
+    }
+    provide {
+        nova.store.sqlite.Open(nova.store.db_path(dir), .{}), nova.store.Store.Live(dir), nova.store.RunJournal.Live(std.path.join(dir, "journals"), .{}),
+        nova.provider.Providers.Live(mock_options(Rig {})), nova.secrets.Vault.Live(nova.secrets.under(dir)),
+        nova.git.Git.Live(nova.git.Options { env: env.clone() }), nova.git.Worktrees.Live(nova.git.WorktreeOptions { env: env.clone(), data_dir: dir.clone() }),
+        nova.git.GitHub.Live(nova.git.GitHubOptions { env: env.clone(), gh: gh.clone() }), nova.workspace.MimeTypes.Builtin, nova.workspace.DriveFiles.Live(dir),
+        nova.rpc.Server.Live(nova.rpc.ServerConfig {}), nova.server.engine.Realtime.Live, nova.server.engine.Hooks.AskGh, Surroundings.Missing, Seams.None,
+        Host.Live(Config {}),
+    } {
+        let done: Result<(), nova.store.Error> = .Ok(())
+        Host.with_core { c => done = try git_case(c, name, dir) }
+        if done is .Err(e) { std.sys.Stdio.eprintln("case $name: ${e.text()}") }
+        done?
+    }
+}
+
+priv fn write_script(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o700)?
+    let done = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    std.sys.close_quiet(move fd)
+    done?
+}
+
+priv fn git_case(c: Core, name: str, dir: str) needs { Deps } fails { nova.store.Error } {
+    let root = repo_thread(dir)?
+    match name {
+        "publication" => case_publication(c, dir, root)?,
+        "diff and cleanup" => case_diff_and_cleanup(c, dir, root)?,
+        _ => fail missing("case $name"),
+    }
+}
+
+/// A thread in a repository whose `main` is on `origin`.
+priv fn repo_thread(dir: str) -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
+    let root = root_thread()?
+    let repo = root.worktree_path.clone()
+    let _ = git_in(dir, ["init", "--bare", "-b", "main", std.path.join(dir, "origin.git")])?
+    let steps: Vec<Vec<str>> = [
+        ["init", "-b", "main"], ["config", "user.name", "Nova"], ["config", "user.email", "test@example.org"], ["config", "commit.gpgsign", "false"],
+        ["commit", "--allow-empty", "-m", "base"], ["remote", "add", "origin", "git@github.com:org/repo.git"], ["push", "origin", "main"],
+    ]
+    for args in steps { let _ = git_in(repo, args)? }
+    root
+}
+
+/// A subagent with its own worktree, whose first run has ended.
+priv fn fresh_child(c: Core, root_id: str, stack_on: str) -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
+    let d = draft_of(c, root_id, "ship")?
+    let started = start_subagent(c, nova.protocol.SubagentStartParams { parent_thread_id: root_id.clone(), ref: d.id.clone(), placement: .Fresh, stack_on: stack_on.clone() }, .None)?
+    end_child(c, started, .Completed)?
+    nova.store.get_thread(d.id)?
+}
+
+priv fn case_publication(c: Core, dir: str, root: nova.protocol.Thread) needs { Deps } fails { nova.store.Error } {
+    write_in(dir, "state", "OPEN")?
+    let child = fresh_child(c, root.id, "")?
+    let work = child.worktree_path.clone()
+    assert child.branch == "nova/subagent-${child.id[4..]}" && work != root.worktree_path && git_in(work, ["branch", "--show-current"])? == child.branch
+    let p = nova.protocol.SubagentOpenPRParams { parent_thread_id: root.id.clone(), ref: "1", title: "Changes" }
+    assert refusal_text(try open_subagent_pr(c, p, .None)) == "no subagent commits to publish"
+    let early = nova.protocol.SubagentStartParams { parent_thread_id: root.id.clone(), ref: draft_of(c, root.id, "too early")?.id, placement: .Fresh, stack_on: "1" }
+    assert refusal_text(try start_subagent(c, early, .None)) == "push the sibling branch before stacking on it"
+
+    write_in(work, ".nova/drive/hidden", "new")?
+    assert refusal_text(try open_subagent_pr(c, p, .None)) == REFUSED
+    delete_in(work, ".nova/drive/hidden")?
+    write_in(work, "first", "new")?
+    let pr = open_subagent_pr(c, p, .None)?
+    assert pr.number == 42 && pr.linked_thread_id == child.id && pr.head_branch == child.branch && pr.base_branch == "main"
+    let origin = std.path.join(dir, "origin.git")
+    assert git_in(origin, ["rev-parse", "refs/heads/${child.branch}"])? == pr.head_sha && git_in(work, ["log", "-1", "--format=%s"])? == "Changes"
+    let a = subagent_of(nova.store.get_thread(child.id)?)
+    assert a.pushed && a.pull_request is .Some(x) && x.number == 42
+
+    // Another one can go on from there.
+    let stack = fresh_child(c, root.id, "Subagent 1")?
+    let s = subagent_of(stack)
+    assert s.stack_on_thread_id == child.id && s.base_branch == child.branch && git_in(stack.worktree_path, ["rev-parse", "HEAD"])? == pr.head_sha
+
+    // The next time updates the same pull request.
+    write_in(work, "second", "new")?
+    let updated = open_subagent_pr(c, p, .None)?
+    assert updated.head_sha != pr.head_sha && git_in(origin, ["rev-parse", "refs/heads/${child.branch}"])? == updated.head_sha
+    let calls = std.sys.Fs.read_text(std.path.join(dir, "calls")) catch { _ => fail other("no calls") }
+    assert std.text.count(calls, "pr create") == 1
+
+    // One that is merged gets no more commits.
+    write_in(dir, "state", "MERGED")?
+    write_in(work, "third", "new")?
+    assert refusal_text(try open_subagent_pr(c, p, .None)) == "linked pull request #42 is merged; cannot push follow-up commits"
+    assert git_in(work, ["rev-parse", "HEAD"])? == updated.head_sha
+    delete_in(work, "third")?
+    write_in(dir, "state", "OPEN")?
+
+    // Someone else has pushed to the branch.
+    let _ = git_in(origin, ["update-ref", "refs/heads/${child.branch}", pr.head_sha.clone()])?
+    assert refusal_text(try open_subagent_pr(c, p, .None)) == "origin branch already exists or changed since the last push"
+    let _ = git_in(origin, ["update-ref", "refs/heads/${child.branch}", updated.head_sha.clone()])?
+
+    write_in(work, ".nova/artifacts/hidden", "new")?
+    let steps: Vec<Vec<str>> = [["add", "-A", "-f"], ["commit", "-m", "forbidden intermediate"], ["rm", ".nova/artifacts/hidden"], ["commit", "-m", "remove"]]
+    for args in steps { let _ = git_in(work, args)? }
+    assert refusal_text(try open_subagent_pr(c, p, .None)) == REFUSED
+    let _ = git_in(work, ["remote", "set-url", "--push", "origin", "git@github.com:other/repo.git"])?
+    assert refusal_text(try open_subagent_pr(c, p, .None)) == "origin does not push to this GitHub repository"
+    assert git_in(origin, ["rev-parse", "refs/heads/${child.branch}"])? == updated.head_sha
+}
+
+test "subagents: publishing commits, pushes and opens one pull request, and refuses what it can't vouch for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_git_case("publication")? }
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn case_diff_and_cleanup(c: Core, dir: str, root: nova.protocol.Thread) needs { Deps } fails { nova.store.Error } {
+    let child = fresh_child(c, root.id, "")?
+    let work = child.worktree_path.clone()
+    write_in(work, "go.sum", "a lock file\n")?
+    write_in(work, "committed.txt", "one\n")?
+    let _ = git_in(work, ["add", "-A"])?
+    let _ = git_in(work, ["commit", "-m", "work"])?
+    write_in(work, "loose.txt", "two\n")?
+    let p = nova.protocol.SubagentDiffParams { parent_thread_id: root.id.clone(), ref: "1" }
+    let diff = subagent_diff(c, p, .None)?
+    assert diff.scope == .PRPreview && [f.path.clone() for f in diff.files.items] == ["committed.txt", "go.sum", "loose.txt"]
+    for f in diff.files.items { assert f.truncated == (f.path == "go.sum") && f.patch.is_empty() == (f.path == "go.sum") }
+    let one = subagent_diff(c, nova.protocol.SubagentDiffParams { path: "go.sum", ..p.clone() }, .None)?
+    assert one.files.len() == 1 && one.files.items[0].patch.contains("+a lock file")
+
+    let shared = shared_child(c, root.id)?
+    assert refusal_text(try subagent_diff(c, nova.protocol.SubagentDiffParams { ref: "2", ..p.clone() }, .None)) == "store: invalid input: expected a fresh subagent"
+    cleanup_subagent_worktree(c, shared.thread, true)?
+
+    // Archiving keeps the edits, and deleting takes the worktree but not the branch.
+    cleanup_subagent_worktree(c, child, false)?
+    assert is_there(std.path.join(work, "loose.txt")) && nova.store.get_worktree_by_path(work)?.archived_at.is_some()
+    cleanup_subagent_worktree(c, child, true)?
+    assert !is_there(work) && (try nova.store.get_worktree_by_path(work)) is .Err(.NotFound(_))
+    assert is_there(root.worktree_path) && git_in(root.worktree_path, ["rev-parse", "--verify", "refs/heads/${child.branch}"])? != ""
+
+    // A start that can't be stored leaves no worktree behind.
+    let d = draft_of(c, root.id, "again")?
+    let _ = nova.store.write(sql"CREATE TRIGGER no_runs BEFORE INSERT ON runs BEGIN SELECT RAISE(ABORT,'test refusal'); END")?
+    let start = nova.protocol.SubagentStartParams { parent_thread_id: root.id.clone(), ref: d.id.clone(), placement: .Fresh }
+    assert refusal_text(try start_subagent(c, start, .None)).contains("test refusal")
+    let branch = "nova/subagent-${d.id[4..]}"
+    assert (try git_in(root.worktree_path, ["rev-parse", "--verify", "refs/heads/$branch"])) is .Err(_)
+    assert !git_in(root.worktree_path, ["worktree", "list"])?.contains(branch)
+    assert subagent_of(nova.store.get_thread(d.id)?).status == .Draft
+}
+
+test "subagents: a diff has everything since the base, and cleaning up touches only their own worktree" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_git_case("diff and cleanup")? }
+}
