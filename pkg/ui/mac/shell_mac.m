@@ -130,6 +130,10 @@ typedef struct MacShell {
     // Left-button drag owner latched at LeftMouseDown (main thread only): 0 none, 1 Blood, 2 hosted sibling.
     uint8_t            left_drag_owner;
     NSView            *left_drag_sibling;
+    // Right [1] and middle [2] press owners, and whether the held left button is a Control click
+    // (mac/pointer_mac.inc; main thread only).
+    uint8_t            alt_owner[3];
+    bool               ctrl_click;
     // Native glass and frost behind the whole window, made the first time blood_ui_set_glass asks
     // for them; glass_native says glass_view is an NSGlassEffectView rather than its fallback.
     NSView            *glass_view;
@@ -2862,6 +2866,8 @@ static NSView *shell_hit_view(const MacShell *s, NSPoint win_pt) {
     return [root hitTest:local_pt];
 }
 
+#include "pointer_mac.inc"
+
 static uint64_t blood_ui_poll_impl(
     uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap,
     UiLiveEventFn on_live, uint64_t ctx
@@ -2921,7 +2927,20 @@ static uint64_t blood_ui_poll_impl(
                     double inv_ui = (dst->ui_scale > 0.0f) ? (1.0 / (double)dst->ui_scale) : 1.0;
                     bool has_sibling = shell_has_sibling_above_metal(dst);
                     bool overlay_active = dst->overlay_metal_view && !dst->overlay_metal_view.isHidden;
-                    if (t == NSEventTypeMouseMoved || t == NSEventTypeLeftMouseDragged) {
+                    if (shell_alt_button(dst, e) != 0u && shell_route_alt_button(dst, e, has_sibling, overlay_active)) {
+                        if (t == NSEventTypeRightMouseDown || t == NSEventTypeOtherMouseDown || t == NSEventTypeLeftMouseDown) {
+                            NSWindow *win = dst->window;
+                            NSView *mv = dst->metal_view;
+                            bool is_panel = dst->is_panel;
+                            bool resign = has_sibling && [win.firstResponder isKindOfClass:[NSView class]]
+                                && hosted_sibling_for_view(dst, (NSView *)win.firstResponder);
+                            end_shell_borrow(dst);
+                            dst = NULL;
+                            tl_live_poll.in_appkit_send = true;
+                            shell_focus_after_alt_press(win, mv, is_panel, resign);
+                            tl_live_poll.in_appkit_send = false;
+                        }
+                    } else if (t == NSEventTypeMouseMoved || t == NSEventTypeLeftMouseDragged) {
                         if (t == NSEventTypeMouseMoved) {
                             dst->left_drag_owner = 0u;
                             dst->left_drag_sibling = nil;
@@ -3035,7 +3054,7 @@ static uint64_t blood_ui_poll_impl(
                             // drag that ended somewhere else.
                             if (dst->metal_view) {
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 5u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 5u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                                 if (!NSPointInRect(pt, dst->metal_view.bounds)) {
                                     inbox_push(dst, (HostEvent){ .kind = 3u, .a = -16, .b = -16, .t_ns = ts });
                                 } else {
