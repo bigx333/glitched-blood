@@ -1,0 +1,169 @@
+/// The Drive tools. A captain has a volume of its own, made when it's first needed; its crew may read
+/// it but not write it.
+namespace nova.mcp
+
+priv const DRIVE_READ_ONLY: str = "Captain Drive is read-only for crew"
+priv const NOT_A_CAPTAIN: str = "current thread is not a Captain"
+
+/// The session's thread, or why it can't be had.
+priv fn own_thread(s: Session) -> nova.protocol.Thread needs { Daemon } fails { ToolError } {
+    let id = require_thread(s)?
+    require_client()?
+    thread_get(id)?
+}
+
+priv fn is_captain(t: nova.protocol.Thread) -> bool { lower(t.kind.text()) == "captain" }
+
+/// Whether the calling thread is a captain; from the session's role when the daemon doesn't say.
+priv fn acts_as_captain(s: Session) -> bool needs { Daemon } {
+    match try own_thread(s) { .Ok(t) => is_captain(t), .Err(_) => !s.thread_id.is_empty() && s.role.kind == "captain" }
+}
+
+priv fn volumes(scope: nova.protocol.DriveVolumeScope, scope_id: str) -> nova.protocol.DriveVolumeListResult needs { Daemon } fails { ToolError } {
+    ask(nova.protocol.METHOD_DRIVE_VOLUME_LIST, nova.protocol.encode(nova.protocol.DriveVolumeListParams { scope: scope.clone(), scope_id: scope_id.clone() }))?
+}
+
+priv fn create_volume(scope: nova.protocol.DriveVolumeScope, scope_id: str, name: str) -> nova.protocol.DriveVolume needs { Daemon } fails { ToolError } {
+    ask(nova.protocol.METHOD_DRIVE_VOLUME_CREATE, nova.protocol.encode(nova.protocol.DriveVolumeCreateParams { scope: scope.clone(), scope_id: scope_id.clone(), name: name.clone() }))?
+}
+
+/// The first volume of the captain this session is pinned to.
+priv fn first_captain_volume(s: Session) -> Option<nova.protocol.DriveVolume> needs { Daemon } {
+    let found = volumes(.Captain, s.thread_id) ?? return .None
+    if found.volumes.items.is_empty() { .None } else { .Some(found.volumes.items[0].clone()) }
+}
+
+/// The calling captain's volume, made if there is none.
+priv fn ensure_captain_volume(s: Session) -> nova.protocol.DriveVolume needs { Daemon } fails { ToolError } {
+    require_client()?
+    let id = require_thread(s)?
+    let thread = try thread_get(id)
+    if thread is .Ok(t) && !is_captain(t) { fail failed(NOT_A_CAPTAIN) }
+    if first_captain_volume(s) is .Some(v) { return v.clone() }
+    let title: str = match thread {
+        .Ok(t) => t.title.clone(),
+        .Err(e) => {
+            if s.role.kind != "captain" { fail e.clone() }
+            ""
+        },
+    }
+    create_volume(.Captain, id, "${first_of([title, "Captain"])} Drive")?
+}
+
+/// Whether a volume id stands for the calling captain's own volume.
+priv fn means_own_volume(s: Session, volume: str) -> bool {
+    volume.is_empty() || volume == s.thread_id || match lower(volume) { "captain" | "default" | "this" => true, _ => false }
+}
+
+/// The volume id to use, and whether `raw` only stood for the captain's own.
+priv fn resolve_volume(s: Session, raw: str, to_write: bool) -> (str, bool) needs { Daemon } fails { ToolError } {
+    if !means_own_volume(s, raw) { return (raw.clone(), false) }
+    if !s.thread_id.is_empty() {
+        if !to_write && first_captain_volume(s) is .Some(v) { return (v.id.clone(), true) }
+        if (try ensure_captain_volume(s)) is .Ok(v) && !v.id.is_empty() { return (v.id.clone(), true) }
+    }
+    if raw.is_empty() { fail bad_args("volumeId is required") }
+    (raw.clone(), true)
+}
+
+priv fn drive_scope(a: Args) -> nova.protocol.DriveVolumeScope fails { ToolError } {
+    let text = first_arg(a, "scope")
+    let scope = nova.protocol.DriveVolumeScope.from_text(text)
+    if !text.is_empty() && scope is .Unknown(_) { fail bad_args("scope ${quoted(text)} must be one of user, project, captain, automation, thread") }
+    scope
+}
+
+priv fn drive_volumes(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "scope scopeId scope_id")?
+    let scope = drive_scope(a)?
+    require_client()?
+    let scope_id = first_arg(a, "scopeId scope_id")
+    let r = volumes(scope, scope_id)?
+    let asks_own = (scope is .Captain || scope.text().is_empty()) && (scope_id.is_empty() || scope_id == s.thread_id) && !s.thread_id.is_empty()
+    if asks_own && !r.volumes.items.any({ v => v.scope is .Captain && v.scope_id == s.thread_id }) {
+        if (try ensure_captain_volume(s)) is .Ok(v) && !v.id.is_empty() { r.volumes.items.push(v.clone()) }
+    }
+    json_of(r)
+}
+
+priv fn drive_create_volume(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "scope scopeId scope_id name")?
+    let scope = drive_scope(a)?
+    require_client()?
+    if scope.text().is_empty() { scope = if acts_as_captain(s) { .Captain } else if !s.project_id.is_empty() { .Project } else { .User } }
+    let scope_id = first_arg(a, "scopeId scope_id")
+    if scope_id.is_empty() {
+        scope_id = match scope { .Captain | .Thread => s.thread_id.clone(), .Project => s.project_id.clone(), _ => "" }
+    }
+    let name = first_arg(a, "name")
+    if name.is_empty() {
+        name = match scope {
+            .Captain => {
+                let title: str = ""
+                if !scope_id.is_empty() && (try thread_get(scope_id)) is .Ok(t) { title = t.title.clone() }
+                "${first_of([title, "Captain"])} Drive"
+            },
+            .Project => "Project Drive",
+            .Automation => "Automation Drive",
+            .Thread => "Thread Drive",
+            _ => "User Drive",
+        }
+    }
+    json_of(create_volume(scope, scope_id, name)?)
+}
+
+priv fn drive_tree(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "volumeId volume_id prefix")?
+    require_client()?
+    let (volume, _) = resolve_volume(s, first_arg(a, "volumeId volume_id"), false)?
+    relay<nova.protocol.DriveTreeResult>(nova.protocol.METHOD_DRIVE_TREE, nova.protocol.encode(nova.protocol.DriveTreeParams { volume_id: volume, prefix: first_arg(a, "prefix") }))?
+}
+
+priv fn drive_read(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "volumeId volume_id path version:int")?
+    let path = first_arg(a, "path")
+    if path.is_empty() { fail bad_args("path is required") }
+    let version = int_arg(a, "version") ?? 0
+    if version < 0 { fail bad_args("version must be >= 0") }
+    require_client()?
+    let (volume, _) = resolve_volume(s, first_arg(a, "volumeId volume_id"), false)?
+    relay<nova.protocol.FileContent>(nova.protocol.METHOD_DRIVE_READ, nova.protocol.encode(nova.protocol.DriveReadParams { volume_id: volume, path, version }))?
+}
+
+priv fn drive_write(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "volumeId volume_id path content message")?
+    let path = first_arg(a, "path")
+    if path.is_empty() { fail bad_args("path is required") }
+    let .Some(content) = maybe_text(a, "content") else { fail bad_args("content is required") }
+    require_client()?
+    let asked = first_arg(a, "volumeId volume_id")
+    let (volume, stood_for_own) = resolve_volume(s, asked, true)?
+    if !s.thread_id.is_empty() && !stood_for_own { refuse_crew_write(s, volume)? }
+    let p = nova.protocol.DriveWriteParams { volume_id: volume.clone(), path, content, message: first_arg(a, "message") }
+    match try ask<nova.protocol.DriveEntry>(nova.protocol.METHOD_DRIVE_WRITE, nova.protocol.encode(p)) {
+        .Ok(file) => json_of(file),
+        .Err(e) => {
+            // The volume may be gone, or never was: write to the captain's own instead.
+            if !is_missing_volume(e) || s.thread_id.is_empty() { fail e.clone() }
+            let retry = stood_for_own || lower(asked).contains("captain") || (acts_as_captain(s) && has_no_volume(s))
+            if !retry { fail e.clone() }
+            let own = ensure_captain_volume(s) catch { _ => fail e.clone() }
+            if own.id.is_empty() || own.id == volume { fail e.clone() }
+            p.volume_id = own.id.clone()
+            relay<nova.protocol.DriveEntry>(nova.protocol.METHOD_DRIVE_WRITE, nova.protocol.encode(p))?
+        },
+    }
+}
+
+/// Refuses a crew member that names its captain's volume to get around its read-only checkout.
+priv fn refuse_crew_write(s: Session, volume: str) needs { Daemon } fails { ToolError } {
+    let me = thread_get(s.thread_id)?
+    if me.captain_id.is_empty() || me.captain_id == me.id { return }
+    if volumes(.Captain, me.captain_id)?.volumes.items.any({ v => v.id == volume }) { fail failed(DRIVE_READ_ONLY) }
+}
+
+priv fn has_no_volume(s: Session) -> bool needs { Daemon } { match try volumes(.Captain, s.thread_id) { .Ok(r) => r.volumes.items.is_empty(), .Err(_) => false } }
+
+priv fn is_missing_volume(e: ToolError) -> bool {
+    match e { .Failed { message, code } => code == nova.rpc.CODE_NOT_FOUND || lower(message).contains("not found"), .BadArgs(_) => false }
+}

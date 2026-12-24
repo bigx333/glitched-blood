@@ -1,0 +1,156 @@
+/// Files the tools may read, and where they leave what they make when there's no daemon.
+namespace nova.mcp
+
+/// Go's `filepath.IsLocal`: relative, and not leading out of its folder.
+priv fn is_local_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") { return false }
+    let clean = std.path.normalize(path)
+    clean != ".." && !clean.starts_with("../")
+}
+
+/// Go's `filepath.Abs`.
+priv fn absolute(s: Session, path: str) -> str { std.path.normalize(if path.starts_with("/") { path.clone() } else { "${s.cwd}/$path" }) }
+
+/// Go's `filepath.Ext`.
+priv fn extension(path: str) -> str {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 && b[i - 1] != '/' {
+        i -= 1
+        if b[i] == '.' { return path[i..].clone() }
+    }
+    ""
+}
+
+priv fn data_dir_of(s: Session) -> str { first_of([s.data_dir.clone(), s.env_data_dir.clone()]) }
+
+/// The folders the thread works in: files are read only from there.
+priv fn workspace_roots(s: Session) -> Vec<str> needs { Daemon } {
+    let found: Vec<str> = [s.workspace_dir.clone()]
+    if Daemon.is_connected() && !s.thread_id.is_empty() && (try thread_get(s.thread_id)) is .Ok(t) {
+        found.push(t.worktree_path.clone())
+        found.push(project_root(first_of([t.project_id.clone(), s.project_id.clone()])))
+    }
+    let out = absolute_roots(s, found)
+    if out.is_empty() { absolute_roots(s, [s.cwd.clone(), s.data_dir.clone()]) } else { out }
+}
+
+priv fn absolute_roots(s: Session, dirs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in dirs {
+        if trim(d).is_empty() { continue }
+        let full = absolute(s, trim(d))
+        if !out.any({ x => x == full }) { out.push(full) }
+    }
+    out
+}
+
+/// A file of the workspace, named from its root or in full: its bytes and real path. `label` is what
+/// the messages call it.
+priv fn read_workspace_file(s: Session, path: str, max: i64, label: str) -> (Vec<u8>, str) needs { Daemon, std.sys.Fs } fails { ToolError } {
+    let roots = workspace_roots(s)
+    if roots.is_empty() { fail bad_args("cannot resolve workspace root for path ${quoted(path)}") }
+    let full = std.path.normalize(path)
+    if !path.starts_with("/") {
+        if full == "." || !is_local_path(full) { fail bad_args("path ${quoted(path)} must stay inside the workspace") }
+        let holder = roots[0].clone()
+        for root in roots {
+            if std.sys.Fs.exists("$root/$full") ?? false {
+                holder = root.clone()
+                break
+            }
+        }
+        full = std.path.normalize("$holder/$full")
+    }
+    let unread = "read $label ${quoted(path)}"
+    let real = std.sys.Fs.resolve(full) catch { e => fail failed("$unread: ${lstat_error(full, e.kind, 0)}") }
+    // `resolve` leaves a missing last part as it is.
+    let st = std.sys.Fs.stat(real) catch { e => fail failed("$unread: ${lstat_error(full, e.kind, 0)}") }
+    if !roots.any({ r => is_inside(std.sys.Fs.resolve(r) ?? r.clone(), real) }) { fail bad_args("path ${quoted(path)} must be inside the workspace") }
+    if !(st.kind is .File) { fail bad_args("path ${quoted(path)} must be a regular file") }
+    if st.len > max.to_u64() { fail bad_args("$label ${quoted(path)} exceeds maximum size of $max bytes") }
+    let data = std.sys.Fs.read(real) catch { e => fail failed("open $label ${quoted(path)}: open $real: ${system_text(e.kind)}") }
+    if data.len() > max.to_u64() { fail bad_args("$label ${quoted(path)} exceeds maximum size of $max bytes") }
+    (data, real)
+}
+
+/// Whether `target` lies below `root`; the root itself doesn't.
+priv fn is_inside(root: str, target: str) -> bool { if root == "/" { target != "/" } else { target.starts_with("$root/") } }
+
+/// The system's reason in Go's words.
+priv fn system_text(kind: std.sys.IoKind) -> str { std.text.lower(kind.message()) }
+
+/// What Go's `filepath.EvalSymlinks` says of `path`: it names the first part that isn't there, with the
+/// links before it followed, but not a file in a folder's place.
+priv fn lstat_error(path: str, kind: std.sys.IoKind, depth: i64) -> str needs { std.sys.Fs } {
+    if kind is .NotDir { return system_text(kind) }
+    let missing = path.clone()
+    while missing != "/" && depth < 40 {
+        let up = std.path.parent(missing) ?? "/"
+        if std.sys.Fs.exists(up) ?? false {
+            let real = std.sys.Fs.resolve(up) ?? up.clone()
+            let full = std.path.normalize("$real/${std.path.file_name(missing) ?? ""}")
+            if (try std.sys.Fs.read_link(full)) is .Ok(to) { return lstat_error(std.path.normalize(if to.starts_with("/") { to.clone() } else { "$real/$to" }), kind, depth + 1) }
+            return "lstat $full: ${system_text(kind)}"
+        }
+        missing = up
+    }
+    "lstat $path: ${system_text(kind)}"
+}
+
+// --- What is made without a daemon ---
+
+/// Writes `data` as `name` among the thread's own files of a kind: its path, and whether it replaced
+/// an earlier one. `what` is what the messages call it.
+priv fn keep_locally(s: Session, folder: str, name: str, data: [u8], folder_name: str, what: str) -> (str, bool) needs { std.sys.Fs, std.sys.Random } fails { ToolError } {
+    let base = data_dir_of(s)
+    if base.is_empty() { base = "${s.temp_dir}/nova-mcp" }
+    let thread = first_of([safe_segment(s.thread_id), "default"])
+    let dir = absolute(s, "$base/$folder/$thread")
+    nova.lifecycle.make_dirs(dir, 0o700) catch { e => fail failed("create $folder_name: $e") }
+    let path = "$dir/$name"
+    let is_new = !(std.sys.Fs.exists(path) ?? false)
+    nova.lifecycle.write_file_atomic(path, data, 0o600) catch { e => fail failed("write $what: $e") }
+    (path, !is_new)
+}
+
+priv fn is_id_char(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' }
+
+/// `raw` as one part of a path.
+priv fn safe_segment(raw: str) -> str {
+    let out: str = ""
+    for c in trim(raw).chars() { if is_id_char(c) { out.push_char(c) } else { out.push("_") } }
+    while out.starts_with("_") { out = out[1..].clone() }
+    while out.ends_with("_") { out = out[..out.len() - 1].clone() }
+    out
+}
+
+/// A new id: what it is, a short form of the title, and four random bytes.
+priv fn new_visual_id(prefix: str, title: str, fallback: str) -> str needs { std.sys.Random } {
+    let slug = slug_of(title)
+    if slug == "memory" && trim(title) != "memory" { slug = fallback.clone() }
+    if slug.len() > 32 { slug = slug[..32].clone() }
+    while slug.ends_with("-") { slug = slug[..slug.len() - 1].clone() }
+    let random: str = match try std.sys.Random.bytes(4) { .Ok(b) => std.enc.hex_str(b), .Err(_) => "00000000" }
+    "${prefix}_${slug}_$random"
+}
+
+/// A path as a `file:` URL, escaped as Go's `url.URL` does.
+priv fn file_url(path: str) -> str {
+    let out: str = "file://"
+    let b: [u8] = path
+    for i in 0..b.len() {
+        let c = b[i]
+        let is_plain = std.text.is_ascii_alnum(c) || match c { '-' | '_' | '.' | '~' | '$' | '&' | '+' | ',' | '/' | ':' | ';' | '=' | '@' => true, _ => false }
+        if is_plain { out.push(path[i..i + 1]) } else {
+            let hex = [std.enc.hex_digit_upper((c >> 4).to_u64()), std.enc.hex_digit_upper((c & 15).to_u64())]
+            out.push("%${std.text.from_utf8_lossy(hex)}")
+        }
+    }
+    out
+}
+
+priv fn path_of_url(raw: str) -> str {
+    let u = nova.protocol.parse_url(trim(raw)) ?? nova.protocol.Url {}
+    if u.scheme == "file" { u.path.clone() } else { "" }
+}

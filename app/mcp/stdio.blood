@@ -1,0 +1,85 @@
+/// `nova mcp`: the server on standard input and output, for the daemon of a data directory.
+namespace nova.mcp
+
+priv const CONNECT_MS: u64 = 60_000
+/// How long a read waits before it looks for a cancellation again.
+priv const READ_SLICE_NS: u64 = 200_000_000
+
+/// Tools that call the daemon through a client.
+pub layer Daemon.Through(client: nova.rpc.Client): Daemon {
+    let c: nova.rpc.Client = nova.rpc.Client.share(client)
+    defer nova.rpc.Client.release(move c)
+
+    fn is_connected() -> bool { true }
+    fn call(method: str, params: str, timeout_ms: u64) -> str fails { nova.rpc.ClientError } { c.call(method, params, timeout_ms)? }
+}
+
+/// The daemon of `dir`, with the token for agents. Read again before every connection.
+priv layer AgentAccess(dir: str): nova.rpc.Bootstrap needs { std.sys.Clock, std.sys.Fs } {
+    fn load() -> nova.rpc.Endpoint fails { nova.rpc.ClientError } {
+        let info = nova.lifecycle.read_daemon_info(dir) catch { e => fail nova.rpc.ClientError.Answer("read daemon info: $e") }
+        let token = nova.lifecycle.read_token(std.path.join(dir, nova.lifecycle.AGENT_TOKEN_FILE_NAME)) catch { e => fail nova.rpc.ClientError.Answer("read agent token: $e") }
+        nova.rpc.Endpoint { http_url: info.daemon.http_url.clone(), ws_url: info.daemon.ws_url.clone(), token }
+    }
+}
+
+/// Answers the agent that writes to `input` and reads from `output` until `input` ends or the calling
+/// task is cancelled. Fails with the text for the user when the daemon can't be reached.
+pub fn run(input: i32, output: i32, config: Config)
+    needs {
+        http.HostLookup, std.Log, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
+    }
+    fails { ToolError } {
+    let dir = first_of([config.data_dir.clone(), config.env_data_dir.clone()])
+    if dir.is_empty() { fail failed("mcp: dataDir is required") }
+    let c = nova.rpc.Client.new(nova.rpc.ClientConfig {})
+    let done: Result<(), ToolError> = provide { AgentAccess(dir), nova.rpc.ClientEvents.None } {
+        scope {
+            let running = fork { let _ = try c.run() }
+            let done = match try c.wait_connected(CONNECT_MS) {
+                .Ok(_) => provide { Daemon.Through(c) } { try serve(input, output, Session.new(Config { data_dir: dir.clone(), ..config.clone() })) },
+                .Err(e) => Result<(), ToolError>.Err(failed("mcp: connect to novad: ${match e { .Dial(why) => why.clone(), _ => "$e" }}")),
+            }
+            c.close()
+            running.join_ok()
+            done
+        }
+    }
+    c.release()
+    if done is .Err(e) { fail e.clone() }
+}
+
+/// Answers the lines of `input` on `output`, one after the other.
+pub fn serve(input: i32, output: i32, move s: Session)
+    needs { Daemon, std.Log, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { ToolError } {
+    let held = std.bytes.Bytes.new()
+    let seen: u64 = 0
+    loop {
+        if std.bytes.find_byte_opt(held.view_range(seen, held.len()), '\n') is .Some(at) {
+            let end = seen + at
+            answer_to(output, mut s, held.view_range(0, end))?
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(held.view_range(end + 1, held.len()))
+            held = rest
+            seen = 0
+            continue
+        }
+        seen = held.len()
+        if std.tasks.scope_cancelled() { return }
+        match try std.sys.read_fd_within(input, "", mut held, READ_SLICE_NS, false) {
+            .Ok(0) => {
+                // The last line may have no end.
+                answer_to(output, mut s, held.view_of())?
+                return
+            },
+            .Ok(_) => (),
+            .Err(e) => if !(e.kind is .TimedOut) && !e.is_interrupted() { fail failed("read |0: ${system_text(e.kind)}") },
+        }
+    }
+}
+
+priv fn answer_to(output: i32, mut s: Session, line: [u8])
+    needs { Daemon, std.Log, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { ToolError } {
+    let .Some(answer) = answer_line(mut s, line) else { return }
+    std.os.write_raw_all(output, "$answer\n") catch { _ => fail failed("write |1: broken pipe") }
+}

@@ -1,0 +1,177 @@
+/// Pull requests, their autopilot, and the artifacts saved for them.
+namespace nova.mcp
+
+priv const PULL_ARGS: str = "number:int repo_path repoPath repo_full_name repoFullName refresh:bool"
+
+/// The checkout to ask about: the one named, the thread's, or its project's.
+priv fn repo_of(s: Session, a: Args) -> str needs { Daemon } {
+    let named = first_arg(a, "repo_path repoPath")
+    if !named.is_empty() { return named }
+    if !s.thread_id.is_empty() && (try thread_get(s.thread_id)) is .Ok(t) {
+        if !trim(t.worktree_path).is_empty() { return t.worktree_path.clone() }
+        let root = project_root(t.project_id)
+        if !root.is_empty() { return root }
+    }
+    project_root(s.project_id)
+}
+
+/// The project's folder, empty when it can't be had.
+priv fn project_root(id: str) -> str needs { Daemon } {
+    if id.is_empty() { return "" }
+    match try ask<nova.protocol.Project>(nova.protocol.METHOD_PROJECT_GET, id_param(id)) { .Ok(p) => p.root_path.clone(), .Err(_) => "" }
+}
+
+priv fn number_arg(a: Args) -> i64 fails { ToolError } {
+    let n = int_arg(a, "number") ?? 0
+    if n <= 0 { fail bad_args("number must be > 0") }
+    n
+}
+
+/// Reads the arguments that name one pull request.
+priv fn pull_params(s: Session, raw: str) -> nova.protocol.PRGetParams needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, PULL_ARGS)?
+    let number = number_arg(a)?
+    require_client()?
+    nova.protocol.PRGetParams { repo_path: repo_of(s, a), repo_full_name: first_arg(a, "repo_full_name repoFullName"), number, refresh: is_set(a, "refresh") }
+}
+
+priv fn pr_list(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "project_id projectId repo_path repoPath state author refresh:bool")?
+    let state = nova.protocol.PullState.from_text(first_arg(a, "state"))
+    if state is .Unknown(text) && !text.is_empty() { fail bad_args("state ${quoted(text)} must be one of open, draft, merged, closed") }
+    require_client()?
+    relay<nova.protocol.PRListResult>(nova.protocol.METHOD_PR_LIST, nova.protocol.encode(nova.protocol.PRListParams {
+        project_id: project_of(s, first_arg(a, "project_id projectId")),
+        repo_path: first_arg(a, "repo_path repoPath"),
+        state,
+        author: first_arg(a, "author"),
+        refresh: is_set(a, "refresh"),
+    }))?
+}
+
+priv fn pr_overview(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    relay<nova.protocol.PullRequest>(nova.protocol.METHOD_PR_GET, nova.protocol.encode(pull_params(s, raw)?))?
+}
+
+priv fn pr_comments(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    relay<nova.protocol.PRCommentsResult>(nova.protocol.METHOD_PR_COMMENTS, nova.protocol.encode(pull_params(s, raw)?))?
+}
+
+@derive(nova.protocol.Wire)
+priv struct Checks {
+    number: i64 = 0
+    verdict: str = ""
+    checks: Vec<nova.protocol.PullCheck> = []
+}
+
+priv fn pr_checks(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let p = pull_params(s, raw)?
+    let r: nova.protocol.PRChecksResult = ask(nova.protocol.METHOD_PR_CHECKS, nova.protocol.encode(p))?
+    json_of(Checks { number: p.number, verdict: verdict_of(r.checks.items), checks: r.checks.items.clone() })
+}
+
+/// One word for all checks: a failure counts before one still running, and that before a success.
+priv fn verdict_of(checks: Vec<nova.protocol.PullCheck>) -> str {
+    let failures: i64 = 0
+    let running: i64 = 0
+    let passes: i64 = 0
+    for c in checks {
+        let status = lower(c.status)
+        if !status.is_empty() && status != "completed" {
+            running += 1
+            continue
+        }
+        match lower(c.conclusion) {
+            "failure" | "timed_out" | "cancelled" | "canceled" | "action_required" | "startup_failure" => failures += 1,
+            "pending" | "" => running += 1,
+            "success" => passes += 1,
+            _ => (),
+        }
+    }
+    if checks.is_empty() { "none" } else if failures > 0 { "failed" } else if running > 0 { "running" } else if passes > 0 { "green" } else { "no_pass" }
+}
+
+priv fn pr_comment(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "number:int body repo_path repoPath path line:int side")?
+    let number = number_arg(a)?
+    if first_arg(a, "body").is_empty() { fail bad_args("body is required") }
+    let side = first_arg(a, "side")
+    if !side.is_empty() && side != "LEFT" && side != "RIGHT" { fail bad_args("side ${quoted(side)} must be LEFT or RIGHT") }
+    require_client()?
+    relay<nova.protocol.PullComment>(nova.protocol.METHOD_PR_COMMENT, nova.protocol.encode(nova.protocol.PRCommentParams {
+        repo_path: repo_of(s, a),
+        number,
+        body: text_arg(a, "body"),
+        path: first_arg(a, "path"),
+        line: int_arg(a, "line") ?? 0,
+        side,
+    }))?
+}
+
+// --- Autopilot ---
+
+priv fn autopilot(s: Session, method: str) -> Answer needs { Daemon } fails { ToolError } {
+    let thread_id = require_thread(s)?
+    require_client()?
+    relay<nova.protocol.PRAutopilot>(method, nova.protocol.encode(nova.protocol.PRAutopilotParams { thread_id }))?
+}
+
+priv fn autopilot_set(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "repo_full_name number:int enabled:bool auto_review_enabled:bool")?
+    let enabled = flag_arg(a, "enabled")
+    let review = flag_arg(a, "auto_review_enabled")
+    if enabled is .None && review is .None { fail bad_args("provide enabled or auto_review_enabled") }
+    let thread_id = require_thread(s)?
+    require_client()?
+    relay<nova.protocol.PRAutopilot>(nova.protocol.METHOD_PR_AUTOPILOT_SET, nova.protocol.encode(nova.protocol.PRAutopilotSetParams {
+        thread_id,
+        repo_full_name: text_arg(a, "repo_full_name"),
+        pr_number: int_arg(a, "number") ?? 0,
+        enabled,
+        auto_review_enabled: review,
+    }))?
+}
+
+// --- Artifacts ---
+
+/// The thread whose artifacts are meant. Without a daemon that is what's wrong, before anything else.
+priv fn artifact_thread(s: Session) -> str needs { Daemon } fails { ToolError } {
+    require_client()?
+    require_thread(s)?
+}
+
+priv fn artifact_list(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let thread_id = artifact_thread(s)?
+    let a = read_args(raw, "pr_number:int kind:protocol.ArtifactKind")?
+    relay<nova.protocol.ArtifactListResult>(nova.protocol.METHOD_ARTIFACT_LIST, nova.protocol.encode(nova.protocol.ArtifactListParams {
+        thread_id,
+        pr_number: int_arg(a, "pr_number") ?? 0,
+        kind: nova.protocol.ArtifactKind.from_text(text_arg(a, "kind")),
+    }))?
+}
+
+priv fn artifact_save(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let thread_id = artifact_thread(s)?
+    let a = read_args(raw, "path public_url duration_seconds:float")?
+    if first_arg(a, "path").is_empty() { fail bad_args("path is required") }
+    relay<nova.protocol.ArtifactGetResult>(nova.protocol.METHOD_ARTIFACT_SAVE, nova.protocol.encode(nova.protocol.ArtifactSaveParams {
+        thread_id,
+        path: text_arg(a, "path"),
+        public_url: text_arg(a, "public_url"),
+        duration_seconds: match given(a, "duration_seconds") { .Some(n) => std.num.parse_f64(n) ?? 0.0, .None => 0.0 },
+    }))?
+}
+
+priv fn artifact_attach_pr(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let thread_id = artifact_thread(s)?
+    let a = read_args(raw, "pr_number:int pr_url artifact_ids:list update_body:bool")?
+    let number = int_arg(a, "pr_number") ?? 0
+    if number <= 0 { fail bad_args("pr_number must be positive") }
+    relay<nova.protocol.ArtifactListResult>(nova.protocol.METHOD_ARTIFACT_ATTACH_PR, nova.protocol.encode(nova.protocol.ArtifactAttachPRParams {
+        thread_id,
+        pr_number: number,
+        pr_url: text_arg(a, "pr_url"),
+        artifact_ids: list_arg(a, "artifact_ids").items.clone(),
+        update_body: is_set(a, "update_body"),
+    }))?
+}

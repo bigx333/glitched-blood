@@ -1,0 +1,579 @@
+/// Captains and their crew: listing, spawning, messaging, waiting and stopping.
+namespace nova.mcp
+
+priv const MAX_WAIT_SECONDS: i64 = 600
+priv const DEFAULT_WAIT_SECONDS: i64 = 120
+priv const POLL_MS: u64 = 100
+
+/// What a tool tells of a thread.
+@derive(nova.protocol.Wire)
+priv struct ThreadSummary {
+    id: str = ""
+    @nova.protocol.Wire(omitempty: true) link: str = ""
+    @nova.protocol.Wire(omitempty: true) host_id: str = ""
+    @nova.protocol.Wire(omitempty: true) code: str = ""
+    kind: nova.protocol.ThreadKind = .Unknown("")
+    title: str = ""
+    status: nova.protocol.ThreadStatus = .Unknown("")
+    @nova.protocol.Wire(omitempty: true) active_run_id: str = ""
+    @nova.protocol.Wire(omitempty: true) project_id: str = ""
+    @nova.protocol.Wire(omitempty: true) parent_thread_id: str = ""
+    @nova.protocol.Wire(omitempty: true) captain_id: str = ""
+    @nova.protocol.Wire(omitempty: true) provider_id: str = ""
+    @nova.protocol.Wire(omitempty: true) model_id: str = ""
+    @nova.protocol.Wire(omitempty: true) branch: str = ""
+    @nova.protocol.Wire(omitempty: true) worktree_path: str = ""
+    @nova.protocol.Wire(omitempty: true) worktree_mode: str = ""
+    unread_count: i64 = 0
+    needs_attention: bool = false
+    settled: bool = false
+    updated_at: nova.protocol.Time = nova.protocol.Time {}
+}
+
+priv fn link_to(id: str) -> str { if trim(id).is_empty() { "" } else { "nova://thread/${trim(id)}" } }
+
+priv fn summary_of(t: nova.protocol.Thread) -> ThreadSummary {
+    ThreadSummary {
+        id: t.id.clone(),
+        link: link_to(t.id),
+        host_id: t.host_id.clone(),
+        code: t.code.clone(),
+        kind: t.kind.clone(),
+        title: t.title.clone(),
+        status: t.status.clone(),
+        active_run_id: t.active_run_id.clone(),
+        project_id: t.project_id.clone(),
+        parent_thread_id: t.parent_thread_id.clone(),
+        captain_id: t.captain_id.clone(),
+        provider_id: t.provider_id.clone(),
+        model_id: t.model_id.clone(),
+        branch: t.branch.clone(),
+        worktree_path: t.worktree_path.clone(),
+        worktree_mode: t.worktree_mode.clone(),
+        unread_count: t.unread_count,
+        needs_attention: t.needs_attention,
+        settled: t.settled,
+        updated_at: t.updated_at.clone(),
+    }
+}
+
+/// The captain `t` is or works for; empty when there's none.
+priv fn captain_of(t: nova.protocol.Thread) -> str { if t.kind is .Captain { t.id.clone() } else { t.captain_id.clone() } }
+
+priv fn is_running(t: nova.protocol.Thread) -> bool {
+    if wants_user(t) { return false }
+    match t.status { .Working => true, .Idle | .Error => false, .Unknown("running") | .Unknown("starting") => true, _ => !t.active_run_id.is_empty() }
+}
+
+priv fn wants_user(t: nova.protocol.Thread) -> bool { t.needs_attention || t.status is .Waiting }
+
+priv fn crew_of(captain: str) -> Vec<nova.protocol.Thread> needs { Daemon } fails { ToolError } {
+    let r: nova.protocol.ThreadListResult = ask(nova.protocol.METHOD_CAPTAIN_CREW_LIST, id_param(captain))?
+    r.threads.items.clone()
+}
+
+priv fn children_of(id: str) -> Vec<nova.protocol.Thread> needs { Daemon } fails { ToolError } {
+    let r: nova.protocol.ThreadChildrenResult = ask(nova.protocol.METHOD_THREAD_CHILDREN, id_param(id))?
+    r.children.items.clone()
+}
+
+/// The crew of `me`'s captain and `me`'s children, each once and without `me`.
+priv fn owned_threads(me: nova.protocol.Thread) -> Vec<nova.protocol.Thread> needs { Daemon } fails { ToolError } {
+    let captain = captain_of(me)
+    let all: Vec<nova.protocol.Thread> = if captain.is_empty() { [] } else { crew_of(captain)? }
+    for t in children_of(me.id)? { all.push(t.clone()) }
+    let out: Vec<nova.protocol.Thread> = []
+    for t in all { if !t.id.is_empty() && t.id != me.id && !out.any({ x => x.id == t.id }) { out.push(t.clone()) } }
+    out
+}
+
+/// The calling thread and `target`, which must be its child or in its crew.
+priv fn owned_thread(s: Session, target: str) -> (nova.protocol.Thread, nova.protocol.Thread) needs { Daemon } fails { ToolError } {
+    let me = own_thread(s)?
+    let t = thread_get(target)?
+    let captain = captain_of(me)
+    if t.parent_thread_id != me.id && (captain.is_empty() || t.captain_id != captain || t.id == me.id) {
+        fail failed("thread ${quoted(target)} is not a crew or child thread owned by ${quoted(me.id)}")
+    }
+    (me, t)
+}
+
+@derive(nova.protocol.Wire)
+priv struct CrewList {
+    thread_id: str = ""
+    @nova.protocol.Wire(omitempty: true) captain_id: str = ""
+    crew: Vec<ThreadSummary> = []
+}
+
+priv fn crew_list(s: Session) -> Answer needs { Daemon } fails { ToolError } {
+    let me = own_thread(s)?
+    json_of(CrewList { thread_id: me.id.clone(), captain_id: captain_of(me), crew: owned_threads(me)?.map({ t => summary_of(t) }) })
+}
+
+/// Saves the captain's Drive before its crew starts from it. That it can't, with no workspace or an
+/// older daemon, doesn't keep the work from being handed over.
+priv fn flush_drive(me: nova.protocol.Thread) needs { Daemon, std.Log } {
+    if !(me.kind is .Captain) { return }
+    let p = nova.protocol.DriveSyncMountParams { thread_id: me.id.clone(), action: "flush" }
+    if (try ask<nova.protocol.DriveSyncMountResult>(nova.protocol.METHOD_DRIVE_SYNC_MOUNT, nova.protocol.encode(p))) is .Err(e) {
+        std.Log.warn("mcp: flush Captain Drive for ${me.id}: ${e.message()}")
+    }
+}
+
+@derive(nova.protocol.Wire)
+priv struct Spawned {
+    thread: ThreadSummary = ThreadSummary {}
+    started: bool = false
+    @nova.protocol.Wire(omitempty: true) run_id: str = ""
+}
+
+priv fn crew_spawn(s: Session, raw: str) -> Answer needs { Daemon, std.Log } fails { ToolError } {
+    let a = read_args(raw, "title prompt initialPrompt kind project_id projectId host_id hostId provider_id providerId model_id modelId effort permission_mode permissionMode worktree worktreeMode base_branch baseBranch")?
+    let title = first_arg(a, "title")
+    if title.is_empty() { fail bad_args("title is required") }
+    let kind = nova.protocol.ThreadKind.from_text(first_of([text_arg(a, "kind"), "subagent"]))
+    if !(kind is .Subagent | .Thread | .SideThread) { fail bad_args("kind ${quoted(kind.text())} must be one of subagent, thread, side_thread") }
+    let worktree = first_arg(a, "worktree worktreeMode")
+    match worktree { "" | "worktree" | "checkout" | "scratch" => (), _ => fail bad_args("worktree ${quoted(worktree)} must be one of worktree, checkout, scratch") }
+    let mode = permission_arg(a)?
+    let me = own_thread(s)?
+    enforce_ceiling(me.permission_mode, mode)?
+    let host_id = me.host_id.clone()
+    let same_host = true
+    let asked_host = first_arg(a, "host_id hostId")
+    if !asked_host.is_empty() {
+        let host = target_host(asked_host)?
+        host_id = host.id.clone()
+        same_host = is_same_host(me.host_id, host)
+    }
+    let captain = captain_of(me)
+    if captain.is_empty() && kind is .Subagent { return subagent_create(s, raw)? }
+
+    if mode.text().is_empty() { mode = me.permission_mode.clone() }
+    let p = nova.protocol.ThreadCreateParams {
+        host_id,
+        kind,
+        project_id: first_of([text_arg(a, "project_id"), text_arg(a, "projectId"), s.project_id.clone()]),
+        parent_thread_id: me.id.clone(),
+        captain_id: captain.clone(),
+        title,
+        provider_id: first_of([first_arg(a, "provider_id providerId"), me.provider_id.clone()]),
+        model_id: first_of([first_arg(a, "model_id modelId"), me.model_id.clone()]),
+        effort: nova.protocol.ReasoningEffort.from_text(first_of([text_arg(a, "effort"), me.effort.text()])),
+        permission_mode: mode.clone(),
+        worktree_mode: worktree.clone(),
+        base_branch: first_arg(a, "base_branch baseBranch"),
+    }
+    if p.project_id.is_empty() { p.project_id = me.project_id.clone() }
+    if same_host && worktree.is_empty() && !me.worktree_path.is_empty() {
+        p.worktree_path = me.worktree_path.clone()
+        p.worktree_mode = me.worktree_mode.clone()
+    }
+    flush_drive(me)
+    let made: nova.protocol.Thread = ask(nova.protocol.METHOD_THREAD_CREATE, nova.protocol.encode(p))?
+    if !captain.is_empty() && !made.id.is_empty() {
+        let join = nova.protocol.CaptainCrewParams { captain_id: captain, thread_id: made.id.clone() }
+        let _: nova.protocol.OKResult = ask(nova.protocol.METHOD_CAPTAIN_CREW_ADD, nova.protocol.encode(join))?
+    }
+    let r = Spawned {}
+    let prompt = first_arg(a, "prompt initialPrompt")
+    if !prompt.is_empty() && !made.id.is_empty() {
+        let sent = send_message(nova.protocol.MessageSendParams {
+            thread_id: made.id.clone(),
+            text: prompt,
+            provider_id: p.provider_id.clone(),
+            model_id: p.model_id.clone(),
+            effort: p.effort.clone(),
+            permission_mode: mode,
+        })?
+        r.started = true
+        if sent.run is .Some(run) { r.run_id = run.id.clone() }
+        if (try thread_get(made.id)) is .Ok(fresh) { made = fresh.clone() }
+    }
+    r.thread = summary_of(made)
+    json_of(r)
+}
+
+priv fn send_message(p: nova.protocol.MessageSendParams) -> nova.protocol.MessageSendResult needs { Daemon } fails { ToolError } {
+    ask(nova.protocol.METHOD_MESSAGE_SEND, nova.protocol.encode(p))?
+}
+
+/// The `thread_id` argument, which must be there.
+priv fn target_arg(a: Args) -> str fails { ToolError } {
+    let id = first_arg(a, "thread_id threadId")
+    if id.is_empty() { fail bad_args("thread_id is required") }
+    id
+}
+
+priv fn crew_message(s: Session, raw: str) -> Answer needs { Daemon, std.Log } fails { ToolError } {
+    let a = read_args(raw, "thread_id threadId text delivery provider_id providerId model_id modelId effort permission_mode permissionMode")?
+    let target = target_arg(a)?
+    if first_arg(a, "text").is_empty() { fail bad_args("text is required") }
+    let delivery = delivery_arg(a)?
+    let mode = permission_arg(a)?
+    let (me, _) = owned_thread(s, target)?
+    enforce_ceiling(me.permission_mode, mode)?
+    flush_drive(me)
+    json_of(send_message(nova.protocol.MessageSendParams {
+        thread_id: target,
+        text: text_arg(a, "text"),
+        delivery,
+        provider_id: first_arg(a, "provider_id providerId"),
+        model_id: first_arg(a, "model_id modelId"),
+        effort: nova.protocol.ReasoningEffort.from_text(first_arg(a, "effort")),
+        permission_mode: mode,
+    })?)
+}
+
+@derive(nova.protocol.Wire)
+priv struct CrewRead {
+    thread: ThreadSummary = ThreadSummary {}
+    messages: Vec<nova.protocol.Message> = []
+    @nova.protocol.Wire(omitempty: true) requests: Vec<nova.protocol.RuntimeRequest> = []
+    has_more: bool = false
+    high_seq: i64 = 0
+}
+
+priv fn messages_of(id: str, before: str, limit: i64) -> nova.protocol.MessageListResult needs { Daemon } fails { ToolError } {
+    ask(nova.protocol.METHOD_MESSAGE_LIST, nova.protocol.encode(nova.protocol.MessageListParams { thread_id: id.clone(), before_id: before.clone(), limit }))?
+}
+
+priv fn crew_read(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "thread_id threadId limit:int before_id beforeId")?
+    let target = target_arg(a)?
+    let limit = int_arg(a, "limit") ?? 0
+    if limit == 0 { limit = 20 }
+    if limit < 1 || limit > 200 { fail bad_args("limit must be between 1 and 200") }
+    let (_, t) = owned_thread(s, target)?
+    let r = messages_of(target, first_arg(a, "before_id beforeId"), limit)?
+    json_of(CrewRead { thread: summary_of(t), messages: r.messages.items.clone(), requests: r.requests.clone(), has_more: r.has_more, high_seq: r.high_seq })
+}
+
+// --- Waiting ---
+
+@derive(nova.protocol.Wire)
+priv struct WaitEntry {
+    thread: ThreadSummary = ThreadSummary {}
+    settled: bool = false
+    needs_attention: bool = false
+    @nova.protocol.Wire(omitempty: true) latest_assistant_message: str = ""
+    @nova.protocol.Wire(omitempty: true) latest_message_id: str = ""
+    @nova.protocol.Wire(omitempty: true) latest_message_status: str = ""
+    @nova.protocol.Wire(omitempty: true) pending_requests: i64 = 0
+}
+
+priv struct Waited {
+    timed_out: bool = false
+    elapsed_ms: i64 = 0
+    threads: Vec<WaitEntry> = []
+}
+
+priv fn elapsed_ms(since: u64) -> i64 needs { std.sys.Clock } { ((std.sys.Clock.now() - since) / 1_000_000).to_i64() }
+
+/// Sleeps `ms`, or fails when the call is given up.
+priv fn pause(ms: u64) needs { std.sys.Clock } fails { ToolError } {
+    let left = ms
+    while left > 0 {
+        if std.tasks.scope_cancelled() { fail failed("context canceled") }
+        let step = std.num.min<u64>(left, POLL_MS)
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        left -= step
+    }
+}
+
+/// Waits until one thread of `ids`, or all, rest or need the user, at most `seconds`.
+priv fn wait_for(ids: Vec<str>, for_all: bool, seconds: i64) -> Waited needs { Daemon, std.sys.Clock } fails { ToolError } {
+    let start = std.sys.Clock.now()
+    let limit_ms = seconds * 1000
+    let r = Waited {}
+    let seen: Vec<nova.protocol.Thread> = []
+    loop {
+        seen = []
+        for id in ids { seen.push(thread_get(id)?) }
+        let running = seen.filter({ t => is_running(t) }).len()
+        if running == 0 || (!for_all && running < seen.len()) { break }
+        let left = limit_ms - elapsed_ms(start)
+        if left <= 0 {
+            r.timed_out = true
+            break
+        }
+        pause(std.num.min<u64>(left.to_u64(), POLL_MS))?
+    }
+    for t in seen { r.threads.push(wait_entry(t)) }
+    r.elapsed_ms = elapsed_ms(start)
+    r
+}
+
+priv fn wait_entry(t: nova.protocol.Thread) -> WaitEntry needs { Daemon } {
+    let e = WaitEntry { thread: summary_of(t), settled: !is_running(t) && !wants_user(t), needs_attention: wants_user(t) }
+    let r = messages_of(t.id, "", 20) ?? return e
+    for m in r.messages.items {
+        if !(m.role is .Assistant) { continue }
+        e.latest_assistant_message = m.text.clone()
+        e.latest_message_id = m.id.clone()
+        e.latest_message_status = m.status.clone()
+    }
+    for q in r.requests { if q.status is .Pending { e.pending_requests += 1 } }
+    e
+}
+
+@derive(nova.protocol.Wire)
+priv struct CrewWait {
+    timed_out: bool = false
+    elapsed_ms: i64 = 0
+    threads: Vec<WaitEntry> = []
+}
+
+priv fn crew_wait(s: Session, raw: str) -> Answer needs { Daemon, std.sys.Clock } fails { ToolError } {
+    let a = read_args(raw, "thread_ids:list threadIds:list thread_id threadId timeout_seconds:int timeoutSeconds:int wait_all:bool waitAll:bool")?
+    let seconds = int_between(a, "timeout_seconds timeoutSeconds", DEFAULT_WAIT_SECONDS, 1, MAX_WAIT_SECONDS)?
+    let ids = ids_arg(a, "thread_ids threadIds thread_id threadId")
+    if ids.is_empty() { ids = owned_threads(own_thread(s)?)?.map({ t => t.id.clone() }) } else { for id in ids { owned_thread(s, id)? } }
+    if ids.is_empty() { return json_of(CrewWait {}) }
+    let w = wait_for(ids, flag_arg(a, "wait_all waitAll") ?? true, seconds)?
+    json_of(CrewWait { timed_out: w.timed_out, elapsed_ms: w.elapsed_ms, threads: w.threads })
+}
+
+@derive(nova.protocol.Wire)
+priv struct WaitResult {
+    @nova.protocol.Wire(omitempty: true) description: str = ""
+    @nova.protocol.Wire(omitempty: true) return_when: str = ""
+    waited: bool = true
+    timed_out: bool = false
+    elapsed_ms: i64 = 0
+    threads: Vec<WaitEntry> = []
+}
+
+/// Waits for threads, or just for a while.
+priv fn wait(raw: str) -> Answer needs { Daemon, std.sys.Clock } fails { ToolError } {
+    let a = read_args(raw, "thread_ids:list threadIds:list duration_seconds:int durationSeconds:int return_when returnWhen description")?
+    let ids = ids_arg(a, "thread_ids threadIds")
+    let when = lower(first_of([first_arg(a, "return_when returnWhen"), "any"]))
+    if when != "any" && when != "all" { fail bad_args("return_when ${quoted(when)} must be 'any' or 'all'") }
+    let seconds = int_arg(a, "duration_seconds durationSeconds") ?? if ids.is_empty() { 0i64 } else { DEFAULT_WAIT_SECONDS }
+    if ids.is_empty() && seconds <= 0 { fail bad_args("thread_ids or duration_seconds is required") }
+    if seconds < 1 || seconds > MAX_WAIT_SECONDS { fail bad_args("duration_seconds must be between 1 and $MAX_WAIT_SECONDS") }
+    let description = first_arg(a, "description")
+    if ids.is_empty() {
+        let start = std.sys.Clock.now()
+        pause((seconds * 1000).to_u64())?
+        return json_of(WaitResult { description, elapsed_ms: elapsed_ms(start) })
+    }
+    require_client()?
+    let w = wait_for(ids, when == "all", seconds)?
+    json_of(WaitResult { description, return_when: when, timed_out: w.timed_out, elapsed_ms: w.elapsed_ms, threads: w.threads })
+}
+
+// --- Stopping and removing ---
+
+@derive(nova.protocol.Wire)
+priv struct CrewStopped {
+    ok: bool = true
+    thread: ThreadSummary = ThreadSummary {}
+}
+
+priv fn stop_thread(id: str, teardown: bool) needs { Daemon } fails { ToolError } {
+    let _: nova.protocol.OKResult = ask(nova.protocol.METHOD_THREAD_STOP, nova.protocol.encode(nova.protocol.ThreadStopParams { thread_id: id.clone(), teardown }))?
+}
+
+priv fn crew_stop(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "thread_id threadId teardown:bool")?
+    let target = target_arg(a)?
+    let (_, t) = owned_thread(s, target)?
+    stop_thread(target, is_set(a, "teardown"))?
+    if (try thread_get(target)) is .Ok(fresh) { t = fresh.clone() }
+    json_of(CrewStopped { thread: summary_of(t) })
+}
+
+@derive(nova.protocol.Wire)
+priv struct CrewRemoved {
+    captain_id: str = ""
+    removed: Vec<str> = []
+    @nova.protocol.Wire(omitempty: true) reason: str = ""
+}
+
+priv fn crew_remove(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "thread_id threadId thread_ids:list threadIds:list reason")?
+    let ids = ids_arg(a, "thread_id threadId thread_ids threadIds")
+    if ids.is_empty() { fail bad_args("thread_id or thread_ids is required") }
+    require_client()?
+    let captain = find_captain(s, "this")?
+    for id in ids {
+        let p = nova.protocol.CaptainCrewParams { captain_id: captain.id.clone(), thread_id: id.clone() }
+        let _: nova.protocol.OKResult = ask(nova.protocol.METHOD_CAPTAIN_CREW_REMOVE, nova.protocol.encode(p))?
+    }
+    json_of(CrewRemoved { captain_id: captain.id.clone(), removed: ids, reason: first_arg(a, "reason") })
+}
+
+// --- Captains ---
+
+priv fn captain_create(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "name title alias description avatar_emoji avatarEmoji color system_note systemNote project_id projectId provider_id providerId model_id modelId")?
+    let title = first_arg(a, "name title")
+    if title.is_empty() { fail bad_args("name is required") }
+    let project = project_of(s, first_arg(a, "project_id projectId"))
+    if project.is_empty() { fail bad_args("project_id is required to create a Captain") }
+    require_client()?
+    relay<nova.protocol.Thread>(nova.protocol.METHOD_CAPTAIN_CREATE, nova.protocol.encode(nova.protocol.CaptainCreateParams {
+        title,
+        project_id: project,
+        provider_id: first_arg(a, "provider_id providerId"),
+        model_id: first_arg(a, "model_id modelId"),
+        meta: nova.protocol.CaptainMeta {
+            alias: first_arg(a, "alias"),
+            description: first_arg(a, "description"),
+            avatar_emoji: first_arg(a, "avatar_emoji avatarEmoji"),
+            color: first_arg(a, "color"),
+            system_note: first_arg(a, "system_note systemNote"),
+        },
+    }))?
+}
+
+priv fn captains() -> Vec<nova.protocol.Thread> needs { Daemon } fails { ToolError } {
+    let r: nova.protocol.CaptainListResult = ask(nova.protocol.METHOD_CAPTAIN_LIST, "")?
+    r.captains.items.clone()
+}
+
+priv fn captain_list(raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "search query")?
+    require_client()?
+    let wanted = lower(first_arg(a, "search query"))
+    let found = captains()?.filter({ t =>
+        let m = t.captain_meta ?? nova.protocol.CaptainMeta {}
+        wanted.is_empty() || std.text.lower("${t.id} ${t.code} ${t.title} ${m.alias} ${m.description}").contains(wanted)
+    })
+    json_of(nova.protocol.CaptainListResult { captains: nova.protocol.List.made(found) })
+}
+
+/// The captain `asked` names by id, code, title or alias; the calling thread's for `this` and nothing.
+priv fn find_captain(s: Session, asked: str) -> nova.protocol.Thread needs { Daemon } fails { ToolError } {
+    let name = trim(asked)
+    if name.is_empty() || same_text(name, "this") {
+        let me = own_thread(s)?
+        if me.kind is .Captain { return me }
+        if me.captain_id.is_empty() { fail failed("current thread is neither a Captain nor attached to a Captain") }
+        return thread_get(me.captain_id)?
+    }
+    if (try thread_get(name)) is .Ok(t) && t.kind is .Captain { return t.clone() }
+    for t in captains()? {
+        let alias = (t.captain_meta ?? nova.protocol.CaptainMeta {}).alias
+        if t.id == name || same_text(t.code, name) || same_text(t.title, name) || (!alias.is_empty() && same_text(alias, name)) { return t.clone() }
+    }
+    fail failed("captain ${quoted(name)} not found")
+}
+
+@derive(nova.protocol.Wire)
+priv struct CaptainStatus {
+    as_of: nova.protocol.Time = nova.protocol.Time {}
+    captain: ThreadSummary = ThreadSummary {}
+    crew: CrewHealth = CrewHealth {}
+    usage: nova.protocol.TokenUsage = nova.protocol.TokenUsage {}
+}
+
+@derive(nova.protocol.Wire)
+priv struct CrewHealth {
+    total: i64 = 0
+    active: i64 = 0
+    needs_attention: i64 = 0
+    by_status: Map<str, i64> = Map.new()
+    threads: Vec<ThreadSummary> = []
+}
+
+/// Adds what the thread has used, if the daemon knows.
+priv fn add_usage(mut sum: nova.protocol.TokenUsage, id: str) needs { Daemon } {
+    let r: nova.protocol.UsageThreadResult = ask<nova.protocol.UsageThreadResult>(nova.protocol.METHOD_USAGE_THREAD, id_param(id)) ?? return
+    sum.input_tokens += r.usage.input_tokens
+    sum.output_tokens += r.usage.output_tokens
+    sum.cache_read_tokens += r.usage.cache_read_tokens
+    sum.cache_write_tokens += r.usage.cache_write_tokens
+    sum.reasoning_tokens += r.usage.reasoning_tokens
+    sum.total_tokens += r.usage.total_tokens
+    sum.estimated_cost_usd += r.usage.estimated_cost_usd
+}
+
+priv fn captain_status(s: Session, raw: str) -> Answer needs { Daemon, std.sys.Clock } fails { ToolError } {
+    let a = read_args(raw, "captain")?
+    require_client()?
+    let captain = find_captain(s, text_arg(a, "captain"))?
+    let all = crew_of(captain.id)?
+    for t in children_of(captain.id)? { all.push(t.clone()) }
+    let crew = CrewHealth {}
+    for status in ["idle", "working", "waiting", "error"] { crew.by_status.insert(status.clone(), 0) }
+    let usage = nova.protocol.TokenUsage {}
+    add_usage(mut usage, captain.id)
+    for t in all {
+        if t.id.is_empty() || t.id == captain.id || crew.threads.any({ x => x.id == t.id }) { continue }
+        crew.threads.push(summary_of(t))
+        let status = t.status.text()
+        crew.by_status.insert(status.clone(), (crew.by_status.get_cloned(status) ?? 0) + 1)
+        if is_running(t) { crew.active += 1 }
+        if wants_user(t) { crew.needs_attention += 1 }
+        add_usage(mut usage, t.id)
+    }
+    crew.total = crew.threads.len().to_i64()
+    json_of(CaptainStatus { as_of: nova.protocol.Time.now(), captain: summary_of(captain), crew, usage })
+}
+
+// --- Reporting ---
+
+@derive(nova.protocol.Wire)
+priv struct Reported {
+    from_thread_id: str = ""
+    to_thread_id: str = ""
+    @nova.protocol.Wire(omitempty: true) to_code: str = ""
+    @nova.protocol.Wire(omitempty: true) to_title: str = ""
+    upward: bool = false
+    state: str = ""
+    @nova.protocol.Wire(omitempty: true) notification_item_id: str = ""
+    @nova.protocol.Wire(omitempty: true) result: Option<nova.protocol.MessageSendResult> = .None
+}
+
+/// Sends a report to another thread, or to the one the caller works for.
+priv fn message_agent(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "to message text state delivery")?
+    let body = first_arg(a, "message text")
+    if body.is_empty() { fail bad_args("message is required") }
+    let state = first_of([lower(text_arg(a, "state")), "working"])
+    match state { "working" | "final" | "needs_you" => (), _ => fail bad_args("state ${quoted(state)} must be one of working, final, needs_you") }
+    let delivery = delivery_arg(a)?
+    let me = own_thread(s)?
+    let to = first_arg(a, "to")
+    let target = if to.is_empty() {
+        let up = first_of([me.parent_thread_id.clone(), me.captain_id.clone()])
+        if up.is_empty() || up == me.id { fail failed("current thread has no parent or captain to report upward to") }
+        thread_get(up)?
+    } else { find_thread(s, to)? }
+    let r = Reported {
+        from_thread_id: me.id.clone(),
+        to_thread_id: target.id.clone(),
+        to_code: target.code.clone(),
+        to_title: target.title.clone(),
+        upward: to.is_empty(),
+        state: state.clone(),
+    }
+    let notice = nova.protocol.ThreadNotifyParams {
+        thread_id: target.id.clone(),
+        from_thread_id: me.id.clone(),
+        from_title: first_of([me.title.clone(), me.code.clone(), me.id.clone()]),
+        state: state.clone(),
+        summary: body.clone(),
+        delivery: delivery.clone(),
+    }
+    match try ask<nova.protocol.ThreadNotifyResult>(nova.protocol.METHOD_THREAD_NOTIFY, nova.protocol.encode(notice)) {
+        .Ok(sent) => {
+            r.notification_item_id = sent.item.id.clone()
+            r.result = .Some(sent.result.clone())
+        },
+        .Err(.Failed { code: "not_found", .. }) => {
+            // The thread can't take a notice: send it as a message.
+            let from = first_of([me.code.clone(), me.title.clone(), me.id.clone()])
+            r.result = .Some(send_message(nova.protocol.MessageSendParams {
+                thread_id: target.id.clone(),
+                text: "[agent report from $from (${me.id}) | state=$state]\n$body",
+                delivery,
+            })?)
+        },
+        .Err(e) => fail e.clone(),
+    }
+    json_of(r)
+}

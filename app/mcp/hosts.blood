@@ -1,0 +1,357 @@
+/// Other machines, sandboxes, their providers and the account pool. No answer holds a credential, a
+/// token, a network address or an internal URL.
+namespace nova.mcp
+
+@derive(nova.protocol.Wire)
+priv struct HostSandbox {
+    provider_id: nova.protocol.SandboxProviderID = .Unknown("")
+    sandbox_id: str = ""
+    @nova.protocol.Wire(omitempty: true) sandbox_state: str = ""
+    @nova.protocol.Wire(omitempty: true) size: str = ""
+    @nova.protocol.Wire(omitempty: true) image: str = ""
+    @nova.protocol.Wire(omitempty: true) ephemeral: bool = false
+}
+
+@derive(nova.protocol.Wire)
+priv struct HostSummary {
+    id: str = ""
+    name: str = ""
+    kind: nova.protocol.HostKind = .Unknown("")
+    status: nova.protocol.HostStatus = .Unknown("")
+    @nova.protocol.Wire(omitempty: true) is_local: bool = false
+    @nova.protocol.Wire(omitempty: true) platform: str = ""
+    @nova.protocol.Wire(omitempty: true) arch: str = ""
+    @nova.protocol.Wire(omitempty: true) version: str = ""
+    @nova.protocol.Wire(omitempty: true) capabilities: Vec<str> = []
+    @nova.protocol.Wire(omitempty: true) providers: Vec<str> = []
+    @nova.protocol.Wire(omitempty: true) models: Vec<str> = []
+    @nova.protocol.Wire(omitempty: true) active_runs: i64 = 0
+    @nova.protocol.Wire(omitempty: true) active_terminals: i64 = 0
+    @nova.protocol.Wire(omitempty: true) latency_ms: i64 = 0
+    @nova.protocol.Wire(omitempty: true) sandbox: Option<HostSandbox> = .None
+}
+
+@derive(nova.protocol.Wire)
+priv struct HostSummaries { hosts: Vec<HostSummary> = [] }
+
+priv fn host_summary(h: nova.protocol.Host) -> HostSummary {
+    let capabilities = h.capabilities.map({ c => trim(c) }).filter({ c => !c.is_empty() })
+    HostSummary {
+        id: h.id.clone(),
+        name: h.name.clone(),
+        kind: h.kind.clone(),
+        status: h.status.clone(),
+        is_local: h.is_local,
+        platform: h.platform.clone(),
+        arch: h.arch.clone(),
+        version: h.version.clone(),
+        providers: tagged(capabilities, "provider:"),
+        models: tagged(capabilities, "model:"),
+        capabilities,
+        active_runs: h.active_runs,
+        active_terminals: h.active_terminals,
+        latency_ms: h.latency_ms,
+        sandbox: match h.sandbox {
+            .Some(b) => .Some(HostSandbox {
+                provider_id: b.provider_id.clone(),
+                sandbox_id: b.sandbox_id.clone(),
+                sandbox_state: b.sandbox_state.clone(),
+                size: b.size.clone(),
+                image: b.image.clone(),
+                ephemeral: b.ephemeral,
+            }),
+            .None => .None,
+        },
+    }
+}
+
+/// What follows `tag` in the capabilities that start with it, each once.
+priv fn tagged(capabilities: Vec<str>, tag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in capabilities {
+        if !c.starts_with(tag) { continue }
+        let name = trim(c[tag.len()..])
+        if !name.is_empty() && !out.any({ x => x == name }) { out.push(name) }
+    }
+    out
+}
+
+priv fn all_hosts(kind: nova.protocol.HostKind) -> Vec<nova.protocol.Host> needs { Daemon } fails { ToolError } {
+    let r: nova.protocol.HostListResult = ask(nova.protocol.METHOD_HOST_LIST, nova.protocol.encode(nova.protocol.HostListParams { kind: kind.clone() }))?
+    r.hosts.items.clone()
+}
+
+priv fn host_list(raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "kind")?
+    let kind = nova.protocol.HostKind.from_text(first_arg(a, "kind"))
+    if kind is .Unknown(text) && !text.is_empty() { fail bad_args("kind ${quoted(text)} must be one of local, machine, sandbox") }
+    require_client()?
+    json_of(HostSummaries { hosts: all_hosts(kind)?.filter({ h => h.enabled || h.is_local }).map({ h => host_summary(h) }) })
+}
+
+/// The enabled and reachable host `asked` names by id, by `local`, or by a name no other host has.
+priv fn target_host(asked: str) -> nova.protocol.Host needs { Daemon } fails { ToolError } {
+    let hosts = all_hosts(.Unknown("")) catch {
+        ToolError.BadArgs(m) => fail .BadArgs(m.clone()),
+        ToolError.Failed { message, code } => fail .Failed { message: "list hosts to validate ${quoted(asked)}: $message", code: code.clone() },
+    }
+    let found = hosts.filter({ h => h.id == asked })
+    if found.is_empty() && same_text(asked, "local") { found = hosts.filter({ h => h.is_local || h.kind is .Local || same_text(h.id, "local") }) }
+    if found.is_empty() {
+        found = hosts.filter({ h => same_text(trim(h.name), asked) })
+        if found.len() > 1 {
+            let ids = std.text.join(found.map({ h => h.id.clone() }), ", ")
+            fail failed("ambiguous host name ${quoted(asked)} matches multiple hosts ($ids); specify an exact host_id")
+        }
+    }
+    if found.is_empty() { fail failed("host ${quoted(asked)} not found") }
+    let h = found[0].clone()
+    if !h.enabled && !h.is_local { fail failed("host ${quoted(h.name)} (${h.id}) is disabled") }
+    if !is_reachable(h) { fail failed("host ${quoted(h.name)} (${h.id}) is not reachable (status: ${h.status.text()})") }
+    h
+}
+
+priv fn is_reachable(h: nova.protocol.Host) -> bool {
+    match h.status {
+        .Online => true,
+        .Unknown("") => h.is_local || h.kind is .Local,
+        // The daemon wakes a stopped sandbox by itself.
+        .Stopped => h.kind is .Sandbox,
+        _ => false,
+    }
+}
+
+priv fn is_same_host(current: str, target: nova.protocol.Host) -> bool {
+    let id = trim(current)
+    if id.is_empty() || same_text(id, "local") { return target.is_local || target.kind is .Local || target.id.is_empty() || same_text(target.id, "local") }
+    id == target.id
+}
+
+/// From least to most allowed; `None` for a mode that isn't known.
+priv fn mode_rank(mode: nova.protocol.PermissionMode) -> Option<(i64, str)> {
+    match lower(mode.text()) {
+        "plan" => .Some((0, "plan")),
+        "" | "supervised" | "ask" => .Some((1, "supervised")),
+        "auto_edit" => .Some((2, "auto_edit")),
+        "full_access" => .Some((3, "full_access")),
+        _ => .None,
+    }
+}
+
+/// Refuses to give a child more than its parent may do itself.
+priv fn enforce_ceiling(parent: nova.protocol.PermissionMode, asked: nova.protocol.PermissionMode) fails { ToolError } {
+    if trim(asked.text()).is_empty() { return }
+    let .Some((want, want_name)) = mode_rank(asked) else { fail bad_args("permission_mode ${quoted(asked.text())} is invalid") }
+    let .Some((have, have_name)) = mode_rank(parent) else { fail failed("permission escalation denied: unrecognized parent thread permission_mode ${quoted(parent.text())}") }
+    if want > have { fail failed("permission escalation denied: requested permission_mode ${quoted(want_name)} exceeds parent thread ceiling ${quoted(have_name)}") }
+}
+
+// --- Sandboxes ---
+
+@derive(nova.protocol.Wire)
+priv struct SandboxProvider {
+    id: nova.protocol.SandboxProviderID = .Unknown("")
+    name: str = ""
+    @nova.protocol.Wire(omitempty: true) description: str = ""
+    available: bool = false
+    configured: bool = false
+    capabilities: nova.protocol.SandboxCapabilities = nova.protocol.SandboxCapabilities {}
+    @nova.protocol.Wire(omitempty: true) sizes: Vec<nova.protocol.SandboxSizeSpec> = []
+}
+
+@derive(nova.protocol.Wire)
+priv struct SandboxProviders { providers: Vec<SandboxProvider> = [] }
+
+@derive(nova.protocol.Wire)
+priv struct SandboxSummary {
+    id: str = ""
+    provider_id: nova.protocol.SandboxProviderID = .Unknown("")
+    @nova.protocol.Wire(omitempty: true) host_id: str = ""
+    @nova.protocol.Wire(omitempty: true) name: str = ""
+    status: str = ""
+    @nova.protocol.Wire(omitempty: true) size: str = ""
+    @nova.protocol.Wire(omitempty: true) image: str = ""
+    @nova.protocol.Wire(omitempty: true) platform: str = ""
+    @nova.protocol.Wire(omitempty: true) arch: str = ""
+    @nova.protocol.Wire(omitempty: true) work_dir: str = ""
+    created_at: nova.protocol.Time = nova.protocol.Time {}
+    updated_at: nova.protocol.Time = nova.protocol.Time {}
+}
+
+@derive(nova.protocol.Wire)
+priv struct Sandboxes { sandboxes: Vec<SandboxSummary> = [] }
+
+@derive(nova.protocol.Wire)
+priv struct SandboxMade {
+    sandbox: SandboxSummary = SandboxSummary {}
+    @nova.protocol.Wire(omitempty: true) host: Option<HostSummary> = .None
+}
+
+@derive(nova.protocol.Wire)
+priv struct SandboxStopped {
+    ok: bool = true
+    @nova.protocol.Wire(omitempty: true) sandbox_id: str = ""
+    @nova.protocol.Wire(omitempty: true) host_id: str = ""
+}
+
+priv fn sandbox_summary(b: nova.protocol.SandboxInstance) -> SandboxSummary {
+    SandboxSummary {
+        id: b.id.clone(),
+        provider_id: b.provider_id.clone(),
+        host_id: b.host_id.clone(),
+        name: b.name.clone(),
+        status: b.state.clone(),
+        size: b.size.clone(),
+        image: b.image.clone(),
+        platform: b.platform.clone(),
+        arch: b.arch.clone(),
+        work_dir: b.work_dir.clone(),
+        created_at: b.created_at.clone(),
+        updated_at: b.updated_at.clone(),
+    }
+}
+
+priv fn sandbox_providers() -> Answer needs { Daemon } fails { ToolError } {
+    require_client()?
+    let r: nova.protocol.SandboxProvidersResult = ask(nova.protocol.METHOD_SANDBOX_PROVIDERS, "")?
+    json_of(SandboxProviders { providers: r.providers.items.map({ p => SandboxProvider {
+        id: p.id.clone(),
+        name: p.name.clone(),
+        description: p.description.clone(),
+        available: p.available,
+        configured: p.credentials.configured,
+        capabilities: p.capabilities.clone(),
+        sizes: p.capabilities.sizes.clone(),
+    } }) })
+}
+
+/// The sandbox provider named, or an empty one.
+priv fn provider_arg(a: Args) -> nova.protocol.SandboxProviderID fails { ToolError } {
+    let id = nova.protocol.SandboxProviderID.from_text(first_arg(a, "provider_id providerId"))
+    if id is .Unknown(text) && !text.is_empty() { fail bad_args("provider_id ${quoted(text)} must be one of boat, docker") }
+    id
+}
+
+priv fn sandbox_list(raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "provider_id providerId refresh:bool")?
+    let provider_id = provider_arg(a)?
+    require_client()?
+    let r: nova.protocol.SandboxListResult = ask(nova.protocol.METHOD_SANDBOX_LIST, nova.protocol.encode(nova.protocol.SandboxListParams { provider_id, refresh: is_set(a, "refresh") }))?
+    json_of(Sandboxes { sandboxes: r.sandboxes.items.map({ b => sandbox_summary(b) }) })
+}
+
+priv fn sandbox_create(raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "provider_id providerId name size image repo_url repoUrl snapshot_id snapshotId ephemeral:bool")?
+    let provider_id = provider_arg(a)?
+    if provider_id.text().is_empty() { fail bad_args("provider_id is required") }
+    require_client()?
+    let r: nova.protocol.SandboxCreateResult = ask(nova.protocol.METHOD_SANDBOX_CREATE, nova.protocol.encode(nova.protocol.SandboxCreateParams {
+        provider_id,
+        name: first_arg(a, "name"),
+        size: first_arg(a, "size"),
+        image: first_arg(a, "image"),
+        repo_url: first_arg(a, "repo_url repoUrl"),
+        snapshot_id: first_arg(a, "snapshot_id snapshotId"),
+        ephemeral: is_set(a, "ephemeral"),
+    }))?
+    json_of(SandboxMade { sandbox: sandbox_summary(r.sandbox), host: match r.host { .Some(h) => .Some(host_summary(h)), .None => .None } })
+}
+
+/// The sandbox to start or stop, by its own id or its host's.
+priv fn sandbox_target(raw: str) -> nova.protocol.SandboxActionParams needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "sandbox_id sandboxId id host_id hostId provider_id providerId")?
+    let sandbox_id = first_arg(a, "sandbox_id sandboxId id")
+    let host_id = first_arg(a, "host_id hostId")
+    if sandbox_id.is_empty() && host_id.is_empty() { fail bad_args("sandbox_id or host_id is required") }
+    let provider_id = provider_arg(a)?
+    require_client()?
+    nova.protocol.SandboxActionParams { provider_id, sandbox_id, host_id }
+}
+
+priv fn sandbox_start(raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let b: nova.protocol.SandboxInstance = ask(nova.protocol.METHOD_SANDBOX_START, nova.protocol.encode(sandbox_target(raw)?))?
+    json_of(sandbox_summary(b))
+}
+
+priv fn sandbox_stop(raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let p = sandbox_target(raw)?
+    let r: nova.protocol.OKResult = ask(nova.protocol.METHOD_SANDBOX_STOP, nova.protocol.encode(p))?
+    json_of(SandboxStopped { ok: r.ok, sandbox_id: p.sandbox_id.clone(), host_id: p.host_id.clone() })
+}
+
+// --- Providers and the pool ---
+
+priv fn provider_capabilities(raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "host_id hostId refresh:bool")?
+    require_client()?
+    let p = nova.protocol.ProviderCapabilitiesParams { host_id: first_arg(a, "host_id hostId"), refresh: is_set(a, "refresh") }
+    let r: nova.protocol.ProviderCapabilitiesResult = ask(nova.protocol.METHOD_PROVIDER_CAPABILITIES, nova.protocol.encode(p))?
+    json_of(nova.protocol.ProviderCapabilitiesResult { providers: nova.protocol.List.made(r.providers.items.clone()) })
+}
+
+@derive(nova.protocol.Wire)
+priv struct PoolView {
+    route: str = ""
+    accepting: bool = false
+    enabled_account_count: i64 = 0
+    in_flight: i64 = 0
+    routing: nova.protocol.PoolAvailability = nova.protocol.PoolAvailability {}
+    routing_mode: nova.protocol.PoolRoutingMode = .Unknown("")
+    switch_threshold: f64 = 0.0
+    @nova.protocol.Wire(omitempty: true) parent: Option<PoolParent> = .None
+    accounts: Vec<PoolAccount> = []
+}
+
+@derive(nova.protocol.Wire)
+priv struct PoolParent {
+    mode: nova.protocol.PoolParentMode = .Unknown("")
+    availability: nova.protocol.PoolAvailability = nova.protocol.PoolAvailability {}
+}
+
+@derive(nova.protocol.Wire)
+priv struct PoolAccount {
+    id: str = ""
+    provider: nova.protocol.PoolProvider = .Unknown("")
+    kind: nova.protocol.PoolAccountKind = .Unknown("")
+    label: str = ""
+    @nova.protocol.Wire(omitempty: true) subscription_type: str = ""
+    enabled: bool = false
+    priority: i64 = 0
+    status: nova.protocol.PoolAccountStatus = .Unknown("")
+    in_flight: i64 = 0
+    @nova.protocol.Wire(embed: true) quota: nova.protocol.PoolQuotaState = nova.protocol.PoolQuotaState {}
+}
+
+/// The pool without anything that identifies its accounts' owners.
+priv fn pool_status() -> Answer needs { Daemon } fails { ToolError } {
+    require_client()?
+    let st: nova.protocol.PoolStatus = ask(nova.protocol.METHOD_POOL_STATUS, "")?
+    let accounts: Vec<PoolAccount> = []
+    for x in st.accounts.items {
+        let a = x.pool_account.clone()
+        let shows_email = a.label.contains("@") || (!a.email.is_empty() && same_text(trim(a.label), trim(a.email)))
+        accounts.push(PoolAccount {
+            id: a.id.clone(),
+            provider: a.provider.clone(),
+            kind: a.kind.clone(),
+            label: if shows_email { "${a.provider.text()} #${accounts.len() + 1}" } else { a.label.clone() },
+            subscription_type: a.subscription_type.clone(),
+            enabled: a.enabled,
+            priority: a.priority,
+            status: x.status.clone(),
+            in_flight: x.in_flight,
+            quota: nova.protocol.PoolQuotaState { error: "", ..x.pool_quota_state.clone() },
+        })
+    }
+    json_of(PoolView {
+        route: st.route.clone(),
+        accepting: st.accepting,
+        enabled_account_count: st.enabled_account_count,
+        in_flight: st.in_flight,
+        routing: st.routing.clone(),
+        routing_mode: st.config.routing_mode.clone(),
+        switch_threshold: st.config.switch_threshold,
+        parent: match st.parent { .Some(p) => .Some(PoolParent { mode: p.mode.clone(), availability: p.availability.clone() }), .None => .None },
+        accounts,
+    })
+}

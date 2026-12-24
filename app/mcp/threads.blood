@@ -1,0 +1,416 @@
+/// Threads: finding, reading, renaming and archiving them, their todo lists, and questions to the user.
+namespace nova.mcp
+
+/// The thread `asked` names by id or code; the calling one for `this` and nothing.
+priv fn find_thread(s: Session, asked: str) -> nova.protocol.Thread needs { Daemon } fails { ToolError } {
+    let name = trim(asked)
+    if name.is_empty() || same_text(name, "this") { return thread_get(require_thread(s)?)? }
+    if (try thread_get(name)) is .Ok(t) { return t.clone() }
+    let r: nova.protocol.ThreadListResult = ask(nova.protocol.METHOD_THREAD_LIST, nova.protocol.encode(nova.protocol.ThreadListParams {
+        query: name.clone(),
+        include_archived: true,
+        include_subagents: true,
+        limit: 50,
+    }))?
+    for t in r.threads.items { if t.id == name || same_text(t.code, name) { return t.clone() } }
+    fail failed("thread ${quoted(name)} not found")
+}
+
+// --- Todos ---
+
+@derive(nova.protocol.Wire)
+priv struct Todos {
+    thread_id: str = ""
+    todos: Vec<nova.protocol.TodoItem> = []
+}
+
+priv fn todos_get(s: Session) -> Answer needs { Daemon } fails { ToolError } {
+    let t = own_thread(s)?
+    json_of(Todos { thread_id: t.id.clone(), todos: t.todos.clone() })
+}
+
+@derive(nova.protocol.Wire)
+priv struct TodoArgs { todos: Option<Vec<nova.protocol.TodoItem>> = .None }
+
+priv fn todos_set(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let args = arguments<TodoArgs>(raw, [("todos", "[]protocol.TodoItem")])?
+    let .Some(todos) = args.todos else { fail bad_args("todos array is required") }
+    let items: Vec<nova.protocol.TodoItem> = []
+    for item in todos {
+        let i = items.len()
+        let title = trim(item.title)
+        if title.is_empty() { fail bad_args("todos[$i].title is required") }
+        let status = first_of([item.status.clone(), "pending"])
+        match status {
+            "pending" | "in_progress" | "completed" | "canceled" => (),
+            _ => fail bad_args("todos[$i].status ${quoted(status)} must be one of pending, in_progress, completed, canceled"),
+        }
+        items.push(nova.protocol.TodoItem { id: first_of([item.id.clone(), "todo-${i + 1}"]), title, status })
+    }
+    let id = require_thread(s)?
+    require_client()?
+    let t: nova.protocol.Thread = ask(nova.protocol.METHOD_THREAD_UPDATE, nova.protocol.encode(nova.protocol.ThreadUpdateParams { id, todos: .Some(items) }))?
+    json_of(Todos { thread_id: t.id.clone(), todos: t.todos.clone() })
+}
+
+// --- Listing and changing ---
+
+@derive(nova.protocol.Wire)
+priv struct LinkedThread {
+    @nova.protocol.Wire(embed: true) thread: nova.protocol.Thread = nova.protocol.Thread {}
+    @nova.protocol.Wire(omitempty: true) link: str = ""
+}
+
+@derive(nova.protocol.Wire)
+priv struct LinkedThreads {
+    threads: Vec<LinkedThread> = []
+    total: i64 = 0
+}
+
+priv fn thread_list(raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "host_id hostId project_id projectId captain_id captainId kind status query search include_archived:bool includeArchived:bool include_subagents:bool includeSubagents:bool limit:int offset:int")?
+    let limit = int_arg(a, "limit") ?? 0
+    if limit < 0 || limit > 200 { fail bad_args("limit must be between 0 and 200") }
+    let offset = int_arg(a, "offset") ?? 0
+    if offset < 0 { fail bad_args("offset must be >= 0") }
+    require_client()?
+    let r: nova.protocol.ThreadListResult = ask(nova.protocol.METHOD_THREAD_LIST, nova.protocol.encode(nova.protocol.ThreadListParams {
+        host_id: first_arg(a, "host_id hostId"),
+        project_id: first_arg(a, "project_id projectId"),
+        captain_id: first_arg(a, "captain_id captainId"),
+        kind: nova.protocol.ThreadKind.from_text(first_arg(a, "kind")),
+        status: nova.protocol.ThreadStatus.from_text(first_arg(a, "status")),
+        query: first_arg(a, "query search"),
+        include_archived: is_set(a, "include_archived includeArchived"),
+        include_subagents: is_set(a, "include_subagents includeSubagents"),
+        limit,
+        offset,
+    }))?
+    json_of(LinkedThreads { threads: r.threads.items.map({ t => LinkedThread { thread: t.clone(), link: link_to(t.id) } }), total: r.total })
+}
+
+@derive(nova.protocol.Wire)
+priv struct ThreadAndMessages {
+    thread: nova.protocol.Thread = nova.protocol.Thread {}
+    @nova.protocol.Wire(omitempty: true) link: str = ""
+    @nova.protocol.Wire(omitempty: true) messages: Vec<nova.protocol.Message> = []
+}
+
+priv fn thread_show(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "thread_id threadId include_messages:bool includeMessages:bool message_limit:int messageLimit:int")?
+    require_client()?
+    let t = find_thread(s, first_arg(a, "thread_id threadId"))?
+    let r = ThreadAndMessages { thread: t.clone(), link: link_to(t.id) }
+    if is_set(a, "include_messages includeMessages") {
+        let limit: i64 = 20
+        for name in ["messageLimit", "message_limit"] { if (int_arg(a, name) ?? 0) != 0 { limit = int_arg(a, name) ?? 0 } }
+        if limit < 1 || limit > 200 { fail bad_args("message_limit must be between 1 and 200") }
+        if (try messages_of(t.id, "", limit)) is .Ok(found) { r.messages = found.messages.items.clone() }
+    }
+    json_of(r)
+}
+
+priv fn thread_rename(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "thread_id threadId title")?
+    let title = first_arg(a, "title")
+    if title.is_empty() { fail bad_args("title is required") }
+    require_client()?
+    let t = find_thread(s, first_arg(a, "thread_id threadId"))?
+    relay<nova.protocol.Thread>(nova.protocol.METHOD_THREAD_UPDATE, nova.protocol.encode(nova.protocol.ThreadUpdateParams { id: t.id.clone(), title: .Some(title), title_custom: .Some(true) }))?
+}
+
+priv fn thread_archive(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "thread_id threadId archived:bool")?
+    require_client()?
+    let t = find_thread(s, first_arg(a, "thread_id threadId"))?
+    relay<nova.protocol.Thread>(nova.protocol.METHOD_THREAD_ARCHIVE, nova.protocol.encode(nova.protocol.ThreadToggleParams { id: t.id.clone(), value: flag_arg(a, "archived") ?? true }))?
+}
+
+// --- Questions ---
+
+@derive(nova.protocol.Wire)
+priv struct QuestionInput {
+    id: str = ""
+    question: str = ""
+    prompt: str = ""
+    @nova.protocol.Wire(name: "multi_select") multi_select: Option<bool> = .None
+    @nova.protocol.Wire(name: "multiSelect") multi_select_camel: Option<bool> = .None
+    @nova.protocol.Wire(name: "allow_other") allow_other: Option<bool> = .None
+    @nova.protocol.Wire(name: "allowOther") allow_other_camel: Option<bool> = .None
+    options: Vec<nova.protocol.RawJson> = []
+}
+
+@derive(nova.protocol.Wire)
+priv struct ClarifyArgs {
+    title: str = ""
+    description: str = ""
+    questions: Vec<QuestionInput> = []
+    options: Vec<nova.protocol.RawJson> = []
+    @nova.protocol.Wire(name: "allow_other") allow_other: Option<bool> = .None
+    @nova.protocol.Wire(name: "allowOther") allow_other_camel: Option<bool> = .None
+    @nova.protocol.Wire(name: "multi_select") multi_select: Option<bool> = .None
+    @nova.protocol.Wire(name: "multiSelect") multi_select_camel: Option<bool> = .None
+    blocking: Option<bool> = .None
+    wait: Option<bool> = .None
+    @nova.protocol.Wire(name: "timeout_seconds") timeout_seconds: Option<i64> = .None
+    @nova.protocol.Wire(name: "timeoutSeconds") timeout_seconds_camel: Option<i64> = .None
+}
+
+@derive(nova.protocol.Wire)
+priv struct OptionInput {
+    id: str = ""
+    label: str = ""
+    description: str = ""
+    recommended: bool = false
+}
+
+@derive(nova.protocol.Wire)
+priv struct Asked {
+    status: str = "waiting_for_user"
+    request_id: str = ""
+    title: str = ""
+    message: str = "Posted Needs you card. End your turn and wait for the user's selection."
+}
+
+@derive(nova.protocol.Wire)
+priv struct Answered {
+    request_id: str = ""
+    status: nova.protocol.RuntimeRequestStatus = .Unknown("")
+    @nova.protocol.Wire(omitempty: true) timed_out: bool = false
+    @nova.protocol.Wire(omitempty: true) decision: str = ""
+    @nova.protocol.Wire(omitempty: true) answers: Map<str, nova.protocol.List<str>> = Map.new()
+    @nova.protocol.Wire(omitempty: true) note: str = ""
+    @nova.protocol.Wire(omitempty: true) resolution: Option<nova.protocol.RuntimeRequestResolution> = .None
+}
+
+/// Options given as text or objects.
+priv fn clarify_options(question: u64, given: Vec<nova.protocol.RawJson>) -> Vec<nova.protocol.ClarifyOption> fails { ToolError } {
+    let out: Vec<nova.protocol.ClarifyOption> = []
+    for raw in given {
+        let place = "questions[$question].options[${out.len()}]"
+        let default_id = "opt-${out.len() + 1}"
+        if (try raw.decode<str>()) is .Ok(text) {
+            if trim(text).is_empty() { fail bad_args("$place cannot be empty") }
+            out.push(nova.protocol.ClarifyOption { id: default_id, label: trim(text) })
+            continue
+        }
+        let o = raw.decode<OptionInput>() catch { _ => fail bad_args("$place must be a string or option object") }
+        if trim(o.label).is_empty() { fail bad_args("$place.label is required") }
+        out.push(nova.protocol.ClarifyOption { id: first_of([o.id.clone(), default_id]), label: trim(o.label), description: trim(o.description), recommended: o.recommended })
+    }
+    out
+}
+
+priv fn clarify_questions(s: Session, raw: str) -> Answer needs { Daemon, std.sys.Clock } fails { ToolError } {
+    let args = arguments<ClarifyArgs>(raw, [("questions", "[]mcp.clarifyQuestionInput"), ("options", "[]jsontext.Value"), ("questions.options", "[]jsontext.Value")])?
+    if args.questions.is_empty() && args.options.is_empty() { fail bad_args("questions or options must contain at least one item") }
+    let seconds = args.timeout_seconds ?? args.timeout_seconds_camel ?? 300
+    if seconds < 1 || seconds > MAX_WAIT_SECONDS { fail bad_args("timeout_seconds must be between 1 and $MAX_WAIT_SECONDS") }
+    let description = trim(args.description)
+    let questions: Vec<nova.protocol.ClarifyQuestion> = []
+    for q in args.questions {
+        let i = questions.len()
+        let prompt = first_of([q.question.clone(), q.prompt.clone()])
+        if prompt.is_empty() { fail bad_args("questions[$i].question is required") }
+        questions.push(nova.protocol.ClarifyQuestion {
+            id: first_of([q.id.clone(), "q-${i + 1}"]),
+            prompt,
+            multi_select: q.multi_select ?? q.multi_select_camel ?? false,
+            allow_other: q.allow_other ?? q.allow_other_camel ?? true,
+            options: clarify_options(i, q.options)?,
+        })
+    }
+    if questions.is_empty() {
+        questions.push(nova.protocol.ClarifyQuestion {
+            id: "q-1",
+            prompt: first_of([args.title.clone(), description.clone(), "Choose an option"]),
+            multi_select: args.multi_select ?? args.multi_select_camel ?? false,
+            allow_other: args.allow_other ?? args.allow_other_camel ?? true,
+            options: clarify_options(0, args.options)?,
+        })
+    }
+    let thread_id = require_thread(s)?
+    require_client()?
+    let request: nova.protocol.RuntimeRequest = ask(nova.protocol.METHOD_REQUEST_CREATE, nova.protocol.encode(nova.protocol.RequestCreateParams {
+        thread_id,
+        kind: .Clarify,
+        title: first_of([args.title.clone(), "Clarification needed"]),
+        description,
+        tool_name: "clarify_questions",
+        questions,
+    }))?
+    if !(args.blocking ?? args.wait ?? false) { return json_of(Asked { request_id: request.id.clone(), title: request.title.clone() }) }
+    let id = request.id.clone()
+    let start = std.sys.Clock.now()
+    let r = Answered {}
+    while request.status is .Pending {
+        let left = seconds * 1000 - elapsed_ms(start)
+        if left <= 0 { r.timed_out = true; break }
+        pause(std.num.min<u64>(left.to_u64(), POLL_MS))?
+        request = ask<nova.protocol.RuntimeRequest>(nova.protocol.METHOD_REQUEST_GET, id_param(id))?
+    }
+    r.request_id = request.id.clone()
+    r.status = request.status.clone()
+    r.resolution = request.resolution.clone()
+    if request.resolution is .Some(answer) {
+        r.decision = answer.decision.clone()
+        r.answers = answer.answers.clone()
+        r.note = answer.note.clone()
+    }
+    json_of(r)
+}
+
+// --- Reply buttons ---
+
+@derive(nova.protocol.Wire)
+priv struct ActionInput {
+    label: str = ""
+    prompt: str = ""
+    target: str = ""
+    model: str = ""
+    @nova.protocol.Wire(name: "model_id") model_id: str = ""
+    @nova.protocol.Wire(name: "modelId") model_id_camel: str = ""
+    cwd: str = ""
+}
+
+@derive(nova.protocol.Wire)
+priv struct ActionArgs { actions: Vec<ActionInput> = [] }
+
+@derive(nova.protocol.Wire)
+priv struct PlacedAction {
+    @nova.protocol.Wire(embed: true) action: nova.protocol.ReplyAction = nova.protocol.ReplyAction {}
+    /// The link that puts the button inside the reply.
+    @nova.protocol.Wire(omitempty: true) markdown: str = ""
+}
+
+@derive(nova.protocol.Wire)
+priv struct PlacedActions {
+    actions: Vec<PlacedAction> = []
+    placement_hint: str = "Put each [label](action:<id>) inline in your reply on the bullet or sentence it belongs to. Any button you do not place inline still renders below the reply."
+}
+
+/// Go's type name for the elements of `actions`, an unnamed struct.
+priv const ACTION_TYPE: str = "[]struct { Label string \"json:\\\"label\\\"\"; Prompt string \"json:\\\"prompt\\\"\"; Target string \"json:\\\"target\\\"\"; Model string \"json:\\\"model\\\"\"; ModelIDSnake string \"json:\\\"model_id\\\"\"; ModelID string \"json:\\\"modelId\\\"\"; Cwd string \"json:\\\"cwd\\\"\" }"
+
+priv fn reply_actions(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let args = arguments<ActionArgs>(raw, [("actions", ACTION_TYPE)])?
+    if args.actions.is_empty() { fail bad_args("actions must hold at least one button") }
+    let inputs: Vec<nova.protocol.ReplyActionInput> = []
+    for a in args.actions {
+        let i = inputs.len()
+        let target = nova.protocol.ReplyActionTarget.from_text(trim(a.target))
+        if trim(a.label).is_empty() { fail bad_args("actions[$i].label is required") }
+        if trim(a.prompt).is_empty() { fail bad_args("actions[$i].prompt is required") }
+        if !target.valid() { fail bad_args("actions[$i].target must be 'thread' or 'subagent'") }
+        inputs.push(nova.protocol.ReplyActionInput {
+            label: a.label.clone(),
+            prompt: a.prompt.clone(),
+            target,
+            model_id: first_of([a.model.clone(), a.model_id.clone(), a.model_id_camel.clone()]),
+            cwd: a.cwd.clone(),
+        })
+    }
+    let thread_id = require_thread(s)?
+    require_client()?
+    let r: nova.protocol.ReplyActionCreateResult = ask(nova.protocol.METHOD_REPLY_ACTION_CREATE, nova.protocol.encode(nova.protocol.ReplyActionCreateParams { thread_id, actions: nova.protocol.List.made(inputs) }))?
+    json_of(PlacedActions { actions: r.actions.items.map({ x => PlacedAction { action: x.clone(), markdown: nova.protocol.format_reply_action_markdown(x) } }) })
+}
+
+// --- Reading one item ---
+
+@derive(nova.protocol.Wire)
+priv struct ItemPage {
+    item_id: str = ""
+    kind: str = ""
+    role: str = ""
+    title: str = ""
+    total_chars: i64 = 0
+    text_offset: i64 = 0
+    returned_chars: i64 = 0
+    has_more: bool = false
+    next_offset: i64 = 0
+    text: str = ""
+}
+
+/// The part of `text` from character `offset`, at most `max` long.
+priv fn item_page(id: str, kind: str, role: str, title: str, text: str, offset: i64, max: i64) -> ItemPage {
+    let total = char_count(text)
+    let start = std.num.min<i64>(offset, total)
+    let end = std.num.min<i64>(start + max, total)
+    ItemPage {
+        item_id: id.clone(),
+        kind: kind.clone(),
+        role: role.clone(),
+        title: title.clone(),
+        total_chars: total,
+        text_offset: offset,
+        returned_chars: end - start,
+        has_more: end < total,
+        next_offset: end,
+        text: char_slice(text, start, end - start),
+    }
+}
+
+priv const ITEM_PAGE_SIZE: i64 = 200
+priv const MAX_ITEM_PAGES: i64 = 25
+priv const MAX_TOOL_OUTPUT: i64 = 1_048_576
+
+priv fn thread_read_item(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+    let a = read_args(raw, "item_id itemId thread_id threadId text_offset:int textOffset:int max_chars:int maxChars:int")?
+    let item = first_arg(a, "item_id itemId")
+    if item.is_empty() { fail bad_args("item_id is required") }
+    let offset = int_arg(a, "text_offset textOffset") ?? 0
+    if offset < 0 { fail bad_args("text_offset must be >= 0") }
+    let max = int_between(a, "max_chars maxChars", 8000, 256, 32000)?
+    let thread = first_arg(a, "thread_id threadId")
+    if thread.is_empty() || same_text(thread, "this") { thread = require_thread(s)? }
+    require_client()?
+    let before: str = ""
+    for page in 0..MAX_ITEM_PAGES {
+        let r = messages_of(thread, before, ITEM_PAGE_SIZE)?
+        for m in r.messages.items {
+            if m.id != item { continue }
+            let role = m.role.text()
+            let title: str = if trim(m.model_id).is_empty() { "$role message" } else { "$role message (${trim(m.model_id)})" }
+            return json_of(item_page(m.id, "message", role, title, message_text(m), offset, max))
+        }
+        if page == 0 {
+            for t in r.turn_items {
+                if t.id != item && (t.tool_call_id.is_empty() || t.tool_call_id != item) { continue }
+                let kind = t.kind.text()
+                if kind.is_empty() { kind = "turn_item" }
+                return json_of(item_page(t.id, kind, "tool", first_of([t.title.clone(), t.tool_name.clone(), kind.clone()]), turn_item_text(thread, t), offset, max))
+            }
+        }
+        if !r.has_more || r.messages.items.is_empty() { break }
+        let oldest = r.messages.items[0].id.clone()
+        if oldest.is_empty() || oldest == before { break }
+        before = oldest
+    }
+    fail failed("thread item ${quoted(item)} not found in thread $thread")
+}
+
+priv fn message_text(m: nova.protocol.Message) -> str {
+    if !m.text.is_empty() { return m.text.clone() }
+    let parts: Vec<str> = []
+    for p in m.parts { if !p.text.is_empty() { parts.push(p.text.clone()) } }
+    if parts.is_empty() { m.reasoning.clone() } else { std.text.join(parts, "\n") }
+}
+
+/// What a tool was given and what came of it, whole when the daemon kept it.
+priv fn turn_item_text(thread: str, t: nova.protocol.TurnItem) -> str needs { Daemon } {
+    let output = t.output_preview.clone()
+    if t.journal_length > 0 || output.is_empty() {
+        let p = nova.protocol.ThreadReadToolOutputParams { thread_id: thread.clone(), item_id: t.id.clone(), limit: MAX_TOOL_OUTPUT }
+        if (try ask<nova.protocol.ThreadReadToolOutputResult>(nova.protocol.METHOD_THREAD_READ_TOOL_OUTPUT, nova.protocol.encode(p))) is .Ok(kept) && !kept.content.is_empty() {
+            output = kept.content.clone()
+        }
+    }
+    let input = trim(t.input_summary)
+    let error = trim(t.error)
+    if error.is_empty() && output.is_empty() { return input }
+    if error.is_empty() && input.is_empty() { return output }
+    let sections: Vec<str> = []
+    for (name, text) in [("Input", input), ("Output", output), ("Error", error)] { if !text.is_empty() { sections.push("$name:\n$text") } }
+    std.text.join(sections, "\n\n")
+}

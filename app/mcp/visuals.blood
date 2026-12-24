@@ -1,0 +1,275 @@
+/// Visuals in the thread: native widgets, HTML pages and images. The daemon keeps them; without one
+/// they go into a folder of the thread.
+namespace nova.mcp
+
+priv const VISUAL_NOTE: str = "Shown inline above your reply. Don't announce or restate what the visual already shows."
+priv const IMAGE_NOTE: str = "Shown inline above your reply. Don't describe what the image already shows."
+
+/// Whether visuals go to the daemon.
+priv fn publishes(s: Session) -> bool needs { Daemon } { Daemon.is_connected() && !s.thread_id.is_empty() }
+
+priv fn publish(p: nova.protocol.VisualPublishParams) -> nova.protocol.VisualArtifact needs { Daemon } fails { ToolError } {
+    let r: nova.protocol.VisualPublishResult = ask(nova.protocol.METHOD_VISUAL_PUBLISH, nova.protocol.encode(p))?
+    r.artifact.clone()
+}
+
+/// The id of a visual to replace, or an empty one.
+priv fn visual_id_arg(a: Args) -> str fails { ToolError } {
+    let id = first_arg(a, "id")
+    let is_safe = id.len() <= 96
+    for c in id.chars() { if !is_id_char(c) { is_safe = false } }
+    if !is_safe { fail bad_args("invalid visual id ${quoted(id)}") }
+    id
+}
+
+@derive(nova.protocol.Wire)
+priv struct WidgetShown {
+    id: str = ""
+    version: i64 = 1
+    kind: str = nova.visual.PAYLOAD_KIND_WIDGET
+    visual_kind: str = "widget"
+    title: str = ""
+    @nova.protocol.Wire(omitempty: true) description: str = ""
+    @nova.protocol.Wire(name: "apiUrl", omitempty: true) api_url: str = ""
+    @nova.protocol.Wire(name: "fileUrl", omitempty: true) file_url: str = ""
+    bytes: i64 = 0
+    spec: nova.visual.WidgetSpec
+    message: str = VISUAL_NOTE
+}
+
+priv fn show_visual(s: Session, raw: str) -> Answer needs { Daemon, std.sys.Fs, std.sys.Random } fails { ToolError } {
+    let a = read_args(raw, "title spec:any description id")?
+    let title = first_arg(a, "title")
+    if title.is_empty() { fail bad_args("title is required") }
+    let .Some(given_spec) = given(a, "spec") else { fail bad_args("spec is required") }
+    let id = visual_id_arg(a)?
+    let spec = nova.visual.validate_widget_raw(given_spec) catch { e => fail failed(e.message) }
+    let json = nova.protocol.encode(spec)
+    let description = first_arg(a, "description")
+    if publishes(s) {
+        let v = publish(nova.protocol.VisualPublishParams {
+            id,
+            thread_id: s.thread_id.clone(),
+            kind: .Widget,
+            title,
+            description,
+            content_type: "application/json; charset=utf-8",
+            content_base64: std.enc.base64_str(json, .Standard),
+        })?
+        return json_of(WidgetShown { id: v.id.clone(), version: v.version, title: v.title.clone(), description: v.description.clone(), api_url: v.api_url.clone(), file_url: v.file_url.clone(), bytes: v.bytes, spec })
+    }
+    if id.is_empty() { id = new_visual_id("vis_widget", title, "visual") }
+    let (path, replaced) = keep_locally(s, "visuals", "$id.json", json, "visuals dir", "widget artifact")?
+    json_of(WidgetShown { id, version: if replaced { 2 } else { 1 }, title, description, file_url: file_url(path), bytes: json.len().to_i64(), spec })
+}
+
+// --- HTML ---
+
+/// A page to show, with its images inlined, and where they were looked for.
+priv fn load_page(s: Session, a: Args, is_strict: bool) -> nova.visual.PreparedHTML needs { Daemon, std.sys.Fs } fails { ToolError } {
+    let html = text_arg(a, "html")
+    let path = first_arg(a, "path")
+    let roots = workspace_roots(s)
+    let max = nova.visual.MAX_HTML_BYTES
+    if path.is_empty() {
+        if html.len() > max.to_u64() { fail bad_args("html exceeds maximum size of $max bytes") }
+    } else {
+        match std.text.lower(extension(path)) { ".html" | ".htm" => (), _ => fail bad_args("path ${quoted(path)} must reference an .html or .htm file") }
+        let (data, real) = read_workspace_file(s, path, max, "html file")?
+        html = std.text.from_utf8_lossy(data)
+        if trim(html).is_empty() { fail bad_args("html file ${quoted(path)} is empty") }
+        // Last, so that images beside the page don't hide the workspace's.
+        let dir = std.path.parent(real) ?? "/"
+        if !roots.any({ r => r == dir }) { roots.push(dir) }
+    }
+    nova.visual.prepare_html(html, nova.visual.PrepareHTMLOptions { allowed_roots: roots, strict_images: is_strict }) catch { e => fail failed(e.message) }
+}
+
+/// Refuses no page and two pages.
+priv fn check_page_args(a: Args) fails { ToolError } {
+    let has_html = !first_arg(a, "html").is_empty()
+    let has_path = !first_arg(a, "path").is_empty()
+    if !has_html && !has_path { fail bad_args("either html or path is required") }
+    if has_html && has_path { fail bad_args("provide either html or path, not both") }
+}
+
+@derive(nova.protocol.Wire)
+priv struct Preview {
+    rendered: bool = true
+    @nova.protocol.Wire(omitempty: true) reason: str = ""
+    width: i64 = 0
+    @nova.protocol.Wire(omitempty: true) content_height: i64 = 0
+    @nova.protocol.Wire(omitempty: true) captured_height: i64 = 0
+    @nova.protocol.Wire(omitempty: true) console_messages: Vec<str> = []
+    @nova.protocol.Wire(omitempty: true) warnings: Vec<str> = []
+    @nova.protocol.Wire(omitempty: true) missing_images: Vec<str> = []
+    @nova.protocol.Wire(omitempty: true) inlined_images: i64 = 0
+    @nova.protocol.Wire(omitempty: true) message: str = ""
+}
+
+priv fn html_preview(s: Session, raw: str) -> Answer needs { Daemon, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { ToolError } {
+    let a = read_args(raw, "html path width:int appearance title")?
+    check_page_args(a)?
+    let width = int_between(a, "width", nova.visual.DEFAULT_PREVIEW_WIDTH, nova.visual.MIN_PREVIEW_WIDTH, nova.visual.MAX_PREVIEW_WIDTH)?
+    let appearance = lower(text_arg(a, "appearance"))
+    match appearance { "" | "dark" | "light" => (), _ => fail bad_args("appearance must be 'dark' or 'light'") }
+    let page = load_page(s, a, false)?
+    let r = Preview { width, warnings: page.warnings.clone(), missing_images: page.missing_images.clone(), inlined_images: page.inlined_images }
+    let request = nova.browsermcp.VisualPreviewRequest { html: page.html.clone(), width, appearance, title: first_arg(a, "title") }
+    match try nova.browsermcp.call_visual_preview(data_dir_of(s), s.thread_id, request) {
+        .Ok(shot) => {
+            if shot.width > 0 { r.width = shot.width }
+            r.content_height = shot.content_height
+            r.captured_height = shot.captured_height
+            r.console_messages = shot.console_messages.clone()
+            let content: Vec<ContentBlock> = [text_block(indented(nova.protocol.encode(r)))]
+            if !shot.png.is_empty() { content.push(ContentBlock { r#type: "image", mime_type: "image/png", data: std.enc.base64_str(shot.png, .Standard) }) }
+            .Direct(CallToolResult { content })
+        },
+        .Err(.NoApp) => {
+            r.rendered = false
+            r.reason = "desktop_app_unavailable"
+            r.message = "Static HTML checks passed; desktop visual preview renderer is not running on this host."
+            json_of(r)
+        },
+        .Err(e) => fail failed("$e"),
+    }
+}
+
+@derive(nova.protocol.Wire)
+priv struct PageShown {
+    id: str = ""
+    version: i64 = 1
+    title: str = ""
+    @nova.protocol.Wire(omitempty: true) description: str = ""
+    @nova.protocol.Wire(omitempty: true) height: i64 = 0
+    @nova.protocol.Wire(omitempty: true) artifact_path: str = ""
+    @nova.protocol.Wire(name: "apiUrl", omitempty: true) api_url: str = ""
+    @nova.protocol.Wire(name: "fileUrl") file_url: str = ""
+    bytes: i64 = 0
+    kind: str = nova.visual.PAYLOAD_KIND_HTML
+    visual_kind: str = "html"
+    @nova.protocol.Wire(omitempty: true) warnings: Vec<str> = []
+    @nova.protocol.Wire(omitempty: true) inlined_images: i64 = 0
+    message: str = VISUAL_NOTE
+}
+
+priv fn html_render(s: Session, raw: str) -> Answer needs { Daemon, std.sys.Fs, std.sys.Random } fails { ToolError } {
+    let a = read_args(raw, "title html path description height:int id")?
+    let title = first_arg(a, "title")
+    if title.is_empty() { fail bad_args("title is required") }
+    check_page_args(a)?
+    let height: i64 = 0
+    if given(a, "height") is .Some(_) { height = int_between(a, "height", 0, nova.visual.MIN_HEIGHT, nova.visual.MAX_HEIGHT)? }
+    let id = visual_id_arg(a)?
+    let page = load_page(s, a, true)?
+    let description = first_arg(a, "description")
+    if publishes(s) {
+        let v = publish(nova.protocol.VisualPublishParams {
+            id,
+            thread_id: s.thread_id.clone(),
+            kind: .HTML,
+            title,
+            description,
+            height,
+            content_type: "text/html; charset=utf-8",
+            content_base64: std.enc.base64_str(page.html, .Standard),
+        })?
+        return json_of(PageShown {
+            id: v.id.clone(),
+            version: v.version,
+            title: v.title.clone(),
+            description: v.description.clone(),
+            height: v.height,
+            artifact_path: path_of_url(v.file_url),
+            api_url: v.api_url.clone(),
+            file_url: v.file_url.clone(),
+            bytes: v.bytes,
+            warnings: page.warnings.clone(),
+            inlined_images: page.inlined_images,
+        })
+    }
+    if id.is_empty() { id = new_visual_id("html", title, "visual") }
+    let (path, replaced) = keep_locally(s, "html-artifacts", "$id.html", page.html, "html artifact dir", "html artifact")?
+    json_of(PageShown {
+        id,
+        version: if replaced { 2 } else { 1 },
+        title,
+        description,
+        height,
+        file_url: file_url(path),
+        artifact_path: path,
+        bytes: page.html.len().to_i64(),
+        warnings: page.warnings.clone(),
+        inlined_images: page.inlined_images,
+    })
+}
+
+// --- Images ---
+
+@derive(nova.protocol.Wire)
+priv struct ImageShown {
+    id: str = ""
+    version: i64 = 1
+    kind: str = nova.visual.PAYLOAD_KIND_IMAGE
+    visual_kind: str = "image"
+    title: str = ""
+    @nova.protocol.Wire(omitempty: true) description: str = ""
+    width: i64 = 0
+    height: i64 = 0
+    content_type: str = ""
+    bytes: i64 = 0
+    @nova.protocol.Wire(name: "apiUrl", omitempty: true) api_url: str = ""
+    @nova.protocol.Wire(name: "fileUrl") file_url: str = ""
+    @nova.protocol.Wire(omitempty: true) artifact_path: str = ""
+    message: str = IMAGE_NOTE
+}
+
+priv fn show_image(s: Session, raw: str) -> Answer needs { Daemon, std.sys.Fs, std.sys.Random } fails { ToolError } {
+    let a = read_args(raw, "path title caption")?
+    let path = first_arg(a, "path")
+    if path.is_empty() { fail bad_args("path is required") }
+    let (data, real) = read_workspace_file(s, path, nova.visual.MAX_IMAGE_BYTES, "image file")?
+    let meta = nova.visual.validate_image_bytes(data) catch { e => fail failed(e.message) }
+    let file_name = std.path.file_name(real) ?? real.clone()
+    let title = first_of([text_arg(a, "title"), file_name[..file_name.len() - extension(file_name).len()].clone(), file_name.clone()])
+    let caption = first_arg(a, "caption")
+    if publishes(s) {
+        let v = publish(nova.protocol.VisualPublishParams {
+            thread_id: s.thread_id.clone(),
+            kind: .Image,
+            title,
+            description: caption,
+            width: meta.width,
+            height: meta.height,
+            content_type: meta.mime_type.clone(),
+            content_base64: std.enc.base64_str(data, .Standard),
+        })?
+        return json_of(ImageShown {
+            id: v.id.clone(),
+            version: v.version,
+            title: v.title.clone(),
+            description: v.description.clone(),
+            width: v.width,
+            height: v.height,
+            content_type: v.content_type.clone(),
+            bytes: v.bytes,
+            api_url: v.api_url.clone(),
+            file_url: v.file_url.clone(),
+            artifact_path: path_of_url(v.file_url),
+        })
+    }
+    let id = new_visual_id("vis_image", title, "image")
+    let (kept, _) = keep_locally(s, "visuals", "$id${meta.ext}", data, "visuals dir", "image artifact")?
+    json_of(ImageShown {
+        id,
+        title,
+        description: caption,
+        width: meta.width,
+        height: meta.height,
+        content_type: meta.mime_type.clone(),
+        bytes: meta.bytes,
+        file_url: file_url(kept),
+        artifact_path: kept,
+    })
+}
