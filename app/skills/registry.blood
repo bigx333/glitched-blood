@@ -1,0 +1,264 @@
+/// Searching skills.sh, and installing and updating skills.
+namespace nova.skills
+
+pub const DEFAULT_BASE_URL: str = "https://skills.sh"
+pub const DEFAULT_CLONE_BASE: str = "https://github.com"
+priv const SEARCH_MS: u64 = 20_000
+priv const MAX_SEARCH_BYTES: u64 = 4_194_304
+
+/// Where to search and clone, and where the user's skills are.
+pub struct Registry {
+    /// The environment for `git`, which is found on its `PATH`; `TMPDIR` is where clones go.
+    pub env: std.sys.EnvMap
+    pub home_dir: str
+    pub data_dir: str
+    pub base_url: str = DEFAULT_BASE_URL
+    /// Before `/<owner>/<repo>.git`. A folder works too, also as a `file://` URL.
+    pub clone_base: str = DEFAULT_CLONE_BASE
+    pub git: str = "git"
+}
+
+/// The registry for a daemon with this folder and environment.
+pub fn Registry.new(data_dir: str, env: std.sys.EnvMap) -> Registry { Registry { env: env.clone(), home_dir: env.get("HOME") ?? "", data_dir: data_dir.clone() } }
+
+priv fn without_slashes(url: str) -> str {
+    let out = url.trim()
+    while out.ends_with("/") { out = out[..out.len() - 1].clone() }
+    out
+}
+
+// Search
+
+@derive(nova.protocol.Wire)
+priv struct SearchItem {
+    id: str = ""
+    source: str = ""
+    @nova.protocol.Wire(name: "skill_id") snake_id: str = ""
+    @nova.protocol.Wire(name: "skillId") camel_id: str = ""
+    name: str = ""
+    description: str = ""
+    installs: i64 = 0
+    url: str = ""
+    hash: str = ""
+}
+
+@derive(nova.protocol.Wire)
+priv struct SearchReply {
+    skills: Vec<SearchItem> = []
+    results: Vec<SearchItem> = []
+    data: Vec<SearchItem> = []
+}
+
+/// Searches skills.sh. At most 100 results, 20 without a `limit`.
+pub fn Registry.search(r: Registry, query: str, limit: i64) -> Vec<nova.protocol.SkillRegistryItem> needs { nova.sandbox.Web, std.sys.Clock } fails { Error } {
+    let q = query.trim()
+    if q.is_empty() { q = "agent" }
+    let most = if limit <= 0 { 20 } else { std.num.min<i64>(limit, 100) }
+    let base = without_slashes(r.base_url)
+    let url: str = "$base/api/search?q=${nova.sandbox.query_escape(q)}&limit=$most"
+    let reply = try {
+        nova.sandbox.Web.send(nova.sandbox.WebRequest {
+            url: url.clone(),
+            headers: [("Accept", "application/json"), ("User-Agent", "nova-daemon/1.0")],
+            deadline_ns: std.sys.Clock.now() + SEARCH_MS * 1_000_000,
+            max_reply: MAX_SEARCH_BYTES,
+        })?
+    } catch { e => fail from_web("skills: search request failed: Get ${quoted(url)}", e) }
+    if reply.broken is .Some(e) { fail from_web("skills: read search response", e) }
+    let body = nova.workspace.lossy(reply.body).trim()
+    if reply.status != 200 { fail other("skills: search returned HTTP ${reply.status}: $body") }
+    [registry_item(base, w) for w in search_items(body)?]
+}
+
+priv fn from_web(prefix: str, e: nova.sandbox.Error) -> Error {
+    Error { kind: match e.kind { .Cancelled => .Cancelled, .TimedOut => .TimedOut, _ => .Other }, message: "$prefix: ${e.message}" }
+}
+
+/// Either a list, or an object with one of the names that skills.sh has used.
+priv fn search_items(body: str) -> Vec<SearchItem> fails { Error } {
+    if body.is_empty() { return [] }
+    if body.starts_with("[") { return nova.protocol.decode<Vec<SearchItem>>(body) catch { bad => fail other("skills: decode search array: ${bad.format()}") } }
+    let reply = nova.protocol.decode<SearchReply>(body) catch { bad => fail other("skills: decode search response: ${bad.format()}") }
+    if !reply.skills.is_empty() { return reply.skills }
+    if !reply.results.is_empty() { return reply.results }
+    reply.data
+}
+
+priv fn registry_item(base: str, w: SearchItem) -> nova.protocol.SkillRegistryItem {
+    let source = w.source.trim()
+    let skill = w.snake_id.trim()
+    if skill.is_empty() { skill = w.camel_id.trim() }
+    if skill.is_empty() && w.id.contains("/") { skill = w.id[(w.id.rfind("/") ?? 0) + 1..].clone() }
+    if skill.is_empty() { skill = w.name.trim() }
+    let id = w.id.trim()
+    if id.is_empty() { id = if source.is_empty() || skill.is_empty() { skill.clone() } else { "$source/$skill" } }
+    let url = w.url.trim()
+    if url.is_empty() && !source.is_empty() && !skill.is_empty() { url = "$base/$source/$skill" }
+    nova.protocol.SkillRegistryItem {
+        id,
+        source,
+        name: if w.name.trim().is_empty() { skill.clone() } else { w.name.trim() },
+        skill_id: skill,
+        description: w.description.trim(),
+        installs: w.installs,
+        url,
+        hash: w.hash.trim(),
+    }
+}
+
+// Git
+
+/// Where to clone a repository from.
+priv fn repo_url(r: Registry, s: Source) -> str needs { std.sys.Fs } {
+    let base = without_slashes(r.clone_base)
+    if base.is_empty() { base = DEFAULT_CLONE_BASE.clone() }
+    let scheme: str = if base.starts_with("file://") { "file://" } else { "" }
+    if scheme.is_empty() && base.contains("://") { return "$base/${s.owner}/${s.repo}.git" }
+    let folder: str = base[scheme.len()..].clone()
+    let bare = nova.workspace.join(folder, "${s.owner}/${s.repo}.git")
+    let plain = nova.workspace.join(folder, "${s.owner}/${s.repo}")
+    if !(nova.workspace.stat_of(bare) is .Some(_)) && nova.workspace.stat_of(plain) is .Some(_) { return "$scheme$plain" }
+    "$scheme$bare"
+}
+
+/// What `git` prints. Its own message is the error.
+priv fn run_git(r: Registry, dir: str, args: Vec<str>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+    let shown: str = "git ${std.text.join(args, " ")}"
+    let argv: Vec<str> = [nova.workspace.look_path(r.env, r.git) ?? fail other("$shown: exec: ${quoted(r.git)}: executable file not found in $$PATH")]
+    for a in args { argv.push(a.clone()) }
+    let ran = nova.workspace.run_program(argv, dir, nova.lifecycle.child_env(r.env, ["GIT_TERMINAL_PROMPT=0"]), nova.workspace.Limit {}) catch {
+        e => fail wrap(shown, from_workspace(e)),
+    }
+    if std.tasks.scope_cancelled() { fail Error { kind: .Cancelled, message: "$shown: context canceled" } }
+    if ran.code == 0 { return nova.workspace.lossy(ran.stdout) }
+    let said = ran.stderr.trim()
+    fail other("$shown: ${if said.is_empty() { "exit status ${ran.code}" } else { said }}")
+}
+
+/// The commit at the repository's default branch.
+priv fn remote_head(r: Registry, s: Source) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+    for line in run_git(r, "", ["ls-remote", "--", repo_url(r, s), "HEAD"])?.trim().split("\n") {
+        let f = line.split_whitespace()
+        if f.len() >= 1 && f[0].len() >= 7 { return f[0].clone() }
+    }
+    fail other("skills: no HEAD ref for ${s.owner}/${s.repo}")
+}
+
+// Install
+
+pub struct InstallOptions {
+    /// `owner/repo` or `owner/repo@skill`.
+    pub source: str
+    pub skill_id: str = ""
+    /// `global`, `project` or `drive`.
+    pub scope: str = ""
+    pub project_id: str = ""
+    pub project_root: str = ""
+    /// Instead of the scope's.
+    pub target_root: str = ""
+    pub lock_path: str = ""
+}
+
+/// Clones the repository, copies the skill's folder in place of an older one, and notes it in the
+/// lock file.
+pub fn Registry.install(r: Registry, o: InstallOptions) -> nova.protocol.SkillInstallResult
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Error } {
+    let source = parse_source(o.source, o.skill_id)?
+    let scope = std.text.lower(o.scope.trim())
+    if scope.is_empty() { scope = "global" }
+    let target = Target { root: o.target_root.trim(), lock: o.lock_path.trim() }
+    if target.root.is_empty() || target.lock.is_empty() {
+        let usual = r.target(scope, o.project_root)?
+        if target.root.is_empty() { target.root = usual.root }
+        if target.lock.is_empty() { target.lock = usual.lock }
+    }
+
+    let tmp = temp_dir(r.env.get("TMPDIR") ?? "/tmp", "nova-skill-clone-") catch { e => fail wrap("skills: create temp dir", e) }
+    defer remove_quiet(tmp)
+    let clone: str = "$tmp/repo"
+    let _ = run_git(r, "", ["clone", "--depth=1", "--", repo_url(r, source), clone.clone()]) catch { e => fail wrap("skills: clone ${source.owner}/${source.repo}", e) }
+    let commit = (run_git(r, clone, ["rev-parse", "HEAD"]) catch { e => fail wrap("skills: read HEAD commit", e) }).trim()
+
+    let found = locate_skill(clone, source)?
+    let parsed = nova.workspace.parse_skill_file("${found.dir}/SKILL.md", scope, o.project_id) catch { e => fail wrap("skills: parse SKILL.md", from_workspace(e)) }
+    let name = source.skill.clone()
+    if name.is_empty() {
+        let folder = nova.workspace.base_name(found.dir)
+        name = if !found.is_top && is_safe_name(folder) { folder } else if is_safe_name(parsed.name) { parsed.name.clone() } else { nova.workspace.slug_of(parsed.name) }
+    }
+    if name.is_empty() { name = source.repo.clone() }
+    if !is_safe_name(name) { fail traversal("unsafe install name ${quoted(name)}") }
+
+    nova.lifecycle.make_dirs(target.root, 0o755) catch { nova.lifecycle.Error { message, .. } => fail other("skills: create target root: $message") }
+    let dest = nova.workspace.join(target.root, name)
+    check_within(target.root, dest)?
+    replace_skill(found.dir, target.root, name)?
+    let entry = nova.protocol.SkillLockEntry {
+        source: "${source.owner}/${source.repo}",
+        commit,
+        source_type: "github",
+        skill_path: found.path.clone(),
+        computed_hash: hash_dir(dest) catch { e => fail wrap("skills: hash installed skill", e) },
+    }
+    let lock = read_lock_file(target.lock)?
+    let skills = lock.skills ?? Map.new()
+    skills.insert(name, entry.clone())
+    write_lock_file(target.lock, nova.protocol.SkillLockFile { version: LOCK_FILE_VERSION, skills: .Some(skills) })?
+    let skill = nova.workspace.parse_skill_file("$dest/SKILL.md", scope, o.project_id) ?? nova.protocol.Skill { source_path: "$dest/SKILL.md", ..parsed }
+    nova.protocol.SkillInstallResult { skill, lock_entry: entry, path: dest }
+}
+
+// Updates
+
+/// Compares each installed skill's commit with its repository's. A repository that can't be asked
+/// has no `latest_commit`.
+pub fn Registry.check_updates(r: Registry, lock_path: str) -> Vec<nova.protocol.SkillUpdateInfo> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+    let skills = read_lock_file(lock_path)?.skills ?? Map.new()
+    let names = skills.keys()
+    names.sort()
+    let heads: Map<str, str> = Map.new()
+    let out: Vec<nova.protocol.SkillUpdateInfo> = []
+    for name in names {
+        let entry = skills.get_cloned_str(name) ?? continue
+        let info = nova.protocol.SkillUpdateInfo { name: name.clone(), source: entry.source.clone(), skill_id: skill_of_entry(name, entry), installed_commit: entry.commit.trim() }
+        if (try parse_source(entry.source, "")) is .Ok(source) {
+            let repo: str = "${source.owner}/${source.repo}"
+            if !heads.contains_str(repo) {
+                let head = remote_head(r, source) catch { e => if e.kind is .Cancelled { fail e } else { "" } }
+                heads.insert(repo.clone(), head)
+            }
+            info.latest_commit = heads.get_cloned_str(repo) ?? ""
+            info.update_available = !info.latest_commit.is_empty() && info.installed_commit != info.latest_commit
+        }
+        out.push(info)
+    }
+    out
+}
+
+/// Installs the skills that have changed upstream again, only those in `names` when there are any.
+pub fn Registry.update(r: Registry, lock_path: str, target_root: str, names: Vec<str>) -> nova.protocol.SkillUpdateResult
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Error } {
+    let wanted: Set<str> = Set.new()
+    for n in names { if !n.trim().is_empty() { wanted.insert(n.trim()) } }
+    let only = !wanted.is_empty()
+    let out = nova.protocol.SkillUpdateResult {}
+    for u in r.check_updates(lock_path)? {
+        if only && !wanted.remove(u.name) { continue }
+        if !u.update_available {
+            out.up_to_date.push(u.name.clone())
+            continue
+        }
+        match try r.install(InstallOptions { source: u.source.clone(), skill_id: u.skill_id.clone(), target_root: target_root.clone(), lock_path: lock_path.clone() }) {
+            .Ok(_) => out.updated.push(u.name.clone()),
+            .Err(e) => {
+                if e.kind is .Cancelled { fail e.clone() }
+                out.errors.push("${u.name}: ${e.message}")
+            }
+        }
+    }
+    for name in wanted.items() { out.errors.push("$name: not found in lockfile") }
+    out.updated.sort()
+    out.up_to_date.sort()
+    out.errors.sort()
+    out
+}

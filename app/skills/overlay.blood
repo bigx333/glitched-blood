@@ -1,0 +1,192 @@
+/// Nova's own skills for one agent run, staged as a read-only Claude Code plugin in
+/// `<data dir>/run-skills/<hash>`.
+///
+/// Skills in `.agents/skills` and `.claude/skills` aren't staged: the agents find those themselves.
+namespace nova.skills
+
+priv const MAX_OVERLAY_SKILLS: u64 = 256
+priv const PLUGIN_MANIFEST: str = r#"{"name":"glitched-nova","version":"1.0.0","description":"Skills Glitched Nova gives its agents"}"#
+
+/// Where a skill was found. Of two with the same name, the one from the earlier place counts.
+@derive(Copy, Eq, Show)
+pub enum OverlaySource {
+    Project
+    DataDir
+    Home
+    Drive
+}
+
+pub struct OverlaySkill {
+    /// Its folder's name.
+    pub name: str
+    pub description: str
+    pub disable_model_invocation: bool
+    pub source: OverlaySource
+    /// Its folder, resolved.
+    pub dir: str
+    /// A digest of everything in it.
+    pub hash: str
+    /// Which folder that was, so that another one in its place is noticed.
+    priv folder: std.sys.FileId
+}
+
+/// The skills for a run, by name.
+pub struct OverlaySet { pub skills: Vec<OverlaySkill> = [] }
+
+/// The same for the same names and contents.
+pub fn OverlaySet.hash(s: OverlaySet) -> str {
+    let h = std.crypto.Sha256.new()
+    for sk in s.skills { h.update("${sk.name}\0${sk.hash}\n") }
+    let hex = std.enc.hex_32(h.finish())
+    hex[..32].clone()
+}
+
+pub fn overlay_runs_dir(data_dir: str) -> str { nova.workspace.join(data_dir, "run-skills") }
+
+/// The staged `SKILL.md` of the skill `name`.
+pub fn overlay_skill_file(root: str, name: str) -> str { nova.workspace.join(root, "skills/$name/SKILL.md") }
+
+/// Where to look for a run's skills.
+pub struct OverlayPlaces {
+    pub data_dir: str
+    pub home_dir: str
+    /// Where the agent runs.
+    pub cwd: str
+    /// Where the project's skills are when `cwd` has none, as in a worktree.
+    pub project_root: str = ""
+    /// Names in lower case of skills that are turned off.
+    pub disabled: Set<str> = Set.new()
+}
+
+/// Collects the skills: the project's, the daemon's, the user's, and Drive's. Folders that lead
+/// elsewhere, have links in them, or are too big are left out.
+pub fn find_overlay_skills(places: OverlayPlaces) -> OverlaySet needs { std.os.Libc, std.sys.Fs } {
+    let data_dir = places.data_dir.trim()
+    let home_dir = places.home_dir.trim()
+    let data = if data_dir.is_empty() { "" } else { nova.workspace.canonical(data_dir) }
+    let out = OverlaySet {}
+    let seen: Set<str> = Set.new()
+    let (base, base_dir) = project_skills_dir(data, places.cwd.trim(), places.project_root.trim())
+    if !base_dir.is_empty() { add_tier(Tier { source: .Project, dir: base_dir, project: nova.workspace.canonical(base), data: data.clone() }, places.disabled, mut seen, mut out) }
+    let own: str = if data_dir.is_empty() { "" } else { nova.workspace.join(data_dir, "skills") }
+    if !own.is_empty() { add_tier(Tier { source: .DataDir, dir: own.clone(), data: data.clone() }, places.disabled, mut seen, mut out) }
+    if !home_dir.is_empty() {
+        let dir = nova.workspace.join(home_dir, ".glitched-nova/skills")
+        if own.is_empty() || nova.workspace.canonical(dir) != nova.workspace.canonical(own) { add_tier(Tier { source: .Home, dir, data: data.clone() }, places.disabled, mut seen, mut out) }
+    }
+    if !data_dir.is_empty() { add_tier(Tier { source: .Drive, dir: nova.workspace.join(data_dir, "drive/skills"), data: data.clone() }, places.disabled, mut seen, mut out) }
+    out.skills.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+/// One place with skills.
+priv struct Tier {
+    source: OverlaySource
+    dir: str
+    /// The project's folder, resolved.
+    project: str = ""
+    /// The daemon's folder, resolved.
+    data: str
+}
+
+/// The project's folder and its folder of skills, or nothing when that's the daemon's own.
+priv fn project_skills_dir(data: str, cwd: str, project_root: str) -> (str, str) needs { std.sys.Fs } {
+    if cwd.is_empty() { return ("", "") }
+    let base = cwd.clone()
+    if !project_root.is_empty() {
+        let missing = match try std.sys.Fs.stat(nova.workspace.join(cwd, ".glitched-nova/skills")) { .Ok(_) => false, .Err(e) => e.kind is .NotFound | .NotDir }
+        if missing { base = project_root.clone() }
+    }
+    let real = nova.workspace.canonical(base)
+    if !data.is_empty() && is_within(real, data) && !is_within(real, nova.workspace.join(data, "worktrees")) { return ("", "") }
+    (base, nova.workspace.join(base, ".glitched-nova/skills"))
+}
+
+priv fn add_tier(t: Tier, disabled: Set<str>, mut seen: Set<str>, mut out: OverlaySet) needs { std.os.Libc, std.sys.Fs } {
+    let root = nova.workspace.canonical(t.dir)
+    if !(nova.workspace.stat_of(root) is .Some(st) && st.kind is .Dir) { return }
+    if t.source is .Project && !is_within(root, t.project) { return }
+    if t.source is .Home && !t.data.is_empty() && is_within(root, t.data) { return }
+    let count: u64 = 0
+    for e in nova.workspace.entries_of(root) {
+        if count >= MAX_OVERLAY_SKILLS { return }
+        if !is_overlay_name(e.name) || disabled.contains(e.name) || !(e.kind is .Dir | .Symlink) { continue }
+        let sk = load_overlay_skill(t, root, e.name, disabled) ?? continue
+        count += 1
+        if seen.insert(sk.name.clone()) { out.skills.push(sk) }
+    }
+}
+
+priv fn load_overlay_skill(t: Tier, root: str, name: str, disabled: Set<str>) -> Option<OverlaySkill> needs { std.os.Libc, std.sys.Fs } {
+    let dir = nova.workspace.canonical("$root/$name")
+    let st = nova.workspace.stat_of(dir)?
+    if !(st.kind is .Dir) { return .None }
+    if t.source is .Project {
+        if !is_within(dir, t.project) { return .None }
+    } else if !t.data.is_empty() && is_within(dir, t.data) && !is_within(dir, root) { return .None }
+    let folder = st.file_id()?
+    let text: Option<Vec<u8>> = .None
+    let walked = try walk_tree(dir, folder, { rel, _, data =>
+        if rel == "SKILL.md" { text = .Some(data.to_vec()) }
+        Result.Ok(())
+    })
+    let hash = walked.ok()?
+    let head = nova.workspace.skill_header(text?)
+    if !head.name.is_empty() && disabled.contains(std.text.lower(head.name)) { return .None }
+    .Some(OverlaySkill { name: name.clone(), description: head.description, disable_model_invocation: head.disable_model_invocation, source: t.source, dir, hash, folder })
+}
+
+/// `[a-z0-9]([a-z0-9_-]*[a-z0-9])?`, at most 64 long.
+priv fn is_overlay_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || std.text.is_ascii_digit(c)
+        let inside = i > 0 && i + 1 < name.len()
+        if !plain && !(inside && (c == '-' || c == '_')) { return false }
+    }
+    true
+}
+
+/// Stages the skills and returns the plugin's folder, `""` for no skills. The same set is only staged
+/// once.
+pub fn build_overlay(data_dir: str, set: OverlaySet) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Random } fails { Error } {
+    if data_dir.trim().is_empty() || set.skills.is_empty() { return "" }
+    let runs = overlay_runs_dir(data_dir.trim())
+    let root: str = "$runs/${set.hash()}"
+    if (try std.sys.Fs.stat(root)) is .Ok(_) { return root }
+    nova.lifecycle.make_dirs(runs, 0o700) catch { nova.lifecycle.Error { message, .. } => fail other(message) }
+    let tmp = temp_dir(runs, ".build-")?
+    errdefer remove_quiet(tmp)
+    fill_overlay(tmp, set)?
+    if (try std.sys.Fs.rename(tmp, root)) is .Err(e) {
+        // Another run may have staged it meanwhile.
+        if (try std.sys.Fs.stat(root)) is .Err(_) { fail from_io("rename", "$tmp $root", e) }
+        remove_quiet(tmp)
+    }
+    root
+}
+
+priv fn fill_overlay(dir: str, set: OverlaySet) needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    make_dir("$dir/.claude-plugin")?
+    write_new("$dir/.claude-plugin/plugin.json", "$PLUGIN_MANIFEST\n", 0o444)?
+    for sk in set.skills {
+        let to: str = "$dir/skills/${sk.name}"
+        let hash = walk_tree(sk.dir, sk.folder, { rel, is_program, data => try stage_file("$to/$rel", data, is_program) }) catch { e => fail wrap("skills: stage ${sk.name}", e) }
+        if hash != sk.hash { fail wrap("skills: stage ${sk.name}", changed()) }
+    }
+}
+
+priv fn stage_file(path: str, data: [u8], is_program: bool) needs { std.sys.Fs } fails { Error } {
+    make_dir(nova.workspace.dir_of(path))?
+    write_new(path, data, if is_program { 0o555 } else { 0o444 })?
+}
+
+priv fn make_dir(path: str) needs { std.sys.Fs } fails { Error } { nova.lifecycle.make_dirs(path, 0o755) catch { nova.lifecycle.Error { message, .. } => fail other(message) } }
+
+/// Deletes all staged skills.
+pub fn clear_overlays(data_dir: str) needs { std.sys.Fs } fails { Error } {
+    if data_dir.trim().is_empty() { return }
+    let runs = overlay_runs_dir(data_dir)
+    if (try std.sys.Fs.remove_tree(runs)) is .Err(e) && !(e.kind is .NotFound) { fail from_io("unlinkat", runs, e) }
+}

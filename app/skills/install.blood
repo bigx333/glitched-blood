@@ -1,0 +1,160 @@
+/// Finding a skill in a cloned repository and copying its folder.
+namespace nova.skills
+
+priv const MAX_COPIED_BYTES: u64 = 16_777_216
+/// Where a repository keeps skills.
+priv const REPO_SKILL_DIRS: [str; 3] = ["skills", ".glitched-nova/skills", ".agents/skills"]
+
+priv struct FoundSkill {
+    /// The skill's folder, resolved.
+    dir: str
+    /// Its `SKILL.md` in the repository.
+    path: str
+    /// It's the repository itself.
+    is_top: bool
+}
+
+/// The skill that `source` names, or the only one.
+priv fn locate_skill(clone: str, source: Source) -> FoundSkill needs { std.sys.Fs } fails { Error } {
+    let root = nova.workspace.eval_links(clone) catch { e => fail wrap("skills: resolve clone dir", from_workspace(e)) }
+    let name = source.skill.clone()
+    if !name.is_empty() {
+        for rel in ["skills/$name", ".glitched-nova/skills/$name", ".agents/skills/$name", "$name"] { if skill_at(root, rel)? is .Some(found) { return found.clone() } }
+        // The repository itself, when it is the skill.
+        if skill_at(root, "")? is .Some(found) {
+            let parsed = nova.workspace.parse_skill_file("${found.dir}/SKILL.md", "global", "") ?? nova.protocol.Skill {}
+            if name == source.repo || std.text.lower(parsed.name) == std.text.lower(name) { return found.clone() }
+        }
+        fail Error { kind: .SkillNotFound, message: "skills: SKILL.md not found in repository: ${quoted(name)}" }
+    }
+    for rel in ["", "skills/${source.repo}", ".glitched-nova/skills/${source.repo}", ".agents/skills/${source.repo}"] { if skill_at(root, rel)? is .Some(found) { return found.clone() } }
+    let all: Vec<FoundSkill> = []
+    let names: Vec<str> = []
+    for base in REPO_SKILL_DIRS {
+        for e in nova.workspace.entries_of("$root/$base") {
+            if !(e.kind is .Dir) || !is_safe_name(e.name) { continue }
+            let found = (skill_at(root, "$base/${e.name}") ?? continue) ?? continue
+            if all.any({ f => f.dir == found.dir }) { continue }
+            all.push(found)
+            names.push(e.name.clone())
+        }
+    }
+    if all.is_empty() { fail Error { kind: .SkillNotFound, message: "skills: SKILL.md not found in repository" } }
+    if all.len() == 1 { return all[0].clone() }
+    names.sort()
+    fail Error { kind: .Ambiguous, message: "skills: repository contains multiple skills; specify skillId (${std.text.join(names, ", ")})" }
+}
+
+/// The skill in the folder `rel` of the repository at `root`, if there is one. Fails when its file is
+/// elsewhere.
+priv fn skill_at(root: str, rel: str) -> Option<FoundSkill> needs { std.sys.Fs } fails { Error } {
+    let file = nova.workspace.join(root, "$rel/SKILL.md")
+    let st = std.sys.Fs.stat(file) ?? return .None
+    if st.kind is .Dir { return .None }
+    let real = nova.workspace.eval_links(file) catch { e => fail traversal(e.message) }
+    check_within(root, real)?
+    let dir = nova.workspace.dir_of(real)
+    .Some(FoundSkill { is_top: dir == root, dir, path: nova.workspace.relative(root, real) })
+}
+
+/// Fails unless `path` is `root` or in it. Both are absolute, or start at the same folder.
+priv fn check_within(root: str, path: str) fails { Error } {
+    if !is_within(std.path.normalize(path), std.path.normalize(root)) { fail traversal("${quoted(path)} escapes ${quoted(root)}") }
+}
+
+priv fn is_within(path: str, root: str) -> bool { path == root || path.starts_with(if root == "/" { "/" } else { "$root/" }) }
+
+/// Copies the skill at `src` to `<root>/<name>`. An older one is only gone once the new one is there.
+priv fn replace_skill(src: str, root: str, name: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let from = nova.workspace.eval_links(src) catch { e => fail wrap("skills: resolve source dir", from_workspace(e)) }
+    let stage = temp_dir(root, ".nova-skill-stage-") catch { e => fail wrap("skills: create staging dir", e) }
+    errdefer remove_quiet(stage)
+    copy_folder(from, from, stage)?
+    let dest = nova.workspace.join(root, name)
+    let backup: str = ""
+    if (try std.sys.Fs.stat(dest)) is .Ok(_) {
+        backup = "$dest.bak-${std.time.wall_ns()}"
+        try { std.sys.Fs.rename(dest, backup)? } catch { e => fail from_io("skills: backup existing skill dir: rename", "$dest $backup", e) }
+    }
+    try { std.sys.Fs.rename(stage, dest)? } catch {
+        e => {
+            if !backup.is_empty() { let _ = try std.sys.Fs.rename(backup, dest) }
+            fail from_io("skills: activate installed skill dir: rename", "$stage $dest", e)
+        }
+    }
+    if !backup.is_empty() { remove_quiet(backup) }
+}
+
+/// Copies the files below `dir`, which is in `top`, to `to`. Links inside are left out; a link that
+/// leaves `top` fails.
+priv fn copy_folder(top: str, dir: str, to: str) needs { std.sys.Fs } fails { Error } {
+    if std.tasks.scope_cancelled() { fail Error { kind: .Cancelled, message: "context canceled" } }
+    for e in list_dir(dir)? {
+        let path: str = "$dir/${e.name}"
+        let dest: str = "$to/${e.name}"
+        if e.kind is .Dir {
+            if e.name == ".git" { continue }
+            nova.lifecycle.make_dirs(dest, 0o755) catch { nova.lifecycle.Error { message, .. } => fail other(message) }
+            copy_folder(top, path, dest)?
+            continue
+        }
+        if e.kind is .Symlink {
+            check_within(top, nova.workspace.eval_links(path) ?? fail traversal("unreadable symlink ${nova.workspace.relative(top, path)}"))?
+            continue
+        }
+        let st = std.sys.Fs.stat(path) catch { e2 => fail from_io("lstat", path, e2) }
+        if !(st.kind is .File) { continue }
+        if st.len > MAX_COPIED_BYTES { fail other("skills: file ${nova.workspace.relative(top, path)} exceeds max size ($MAX_COPIED_BYTES bytes)") }
+        let data = try { std.sys.Fs.read(path)? } catch { e2 => fail from_io("open", path, e2) }
+        write_new(dest, data, if st.mode & 0o111 != 0 { 0o755 } else { 0o644 })?
+    }
+}
+
+/// What's in `dir` by name.
+priv fn list_dir(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Error } {
+    let out = std.sys.Fs.list(dir) catch { e => fail from_io("open", dir, e) }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+/// Writes a file that isn't there yet, with `mode` less the umask.
+priv fn write_new(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { Error } {
+    let fd = match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)) { .Ok(fd) => fd, .Err(e) => fail from_io("open", path, e) }
+    let written = try std.sys.Fs.write_all(fd, data)
+    let closed = try std.sys.Fs.close(move fd)
+    if written is .Err(e) { fail from_io("write", path, e) }
+    if closed is .Err(e) { fail from_io("close", path, e) }
+}
+
+/// A new folder in `dir` that only its owner can enter.
+priv fn temp_dir(dir: str, prefix: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let id = std.Uuid.v4() catch { std.os.Errno { code } => fail other("read random bytes: errno $code") }
+    let path = nova.workspace.join(dir, "$prefix${id.text()}")
+    if !(nova.workspace.stat_of(dir) is .Some(st) && st.kind is .Dir) { fail other("mkdir $path: no such file or directory") }
+    nova.lifecycle.make_dirs(path, 0o700) catch { nova.lifecycle.Error { message, .. } => fail other(message) }
+    path
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+
+/// A digest of the names and contents of the files below `dir`, without `.git` and links.
+priv fn hash_dir(dir: str) -> str needs { std.sys.Fs } fails { Error } {
+    let files: Vec<str> = []
+    collect_files(dir, "", mut files)?
+    files.sort()
+    let h = std.crypto.Sha256.new()
+    for rel in files {
+        h.update(rel)
+        h.update("\0")
+        h.update(try { std.sys.Fs.read("$dir/$rel")? } catch { e => fail from_io("open", "$dir/$rel", e) })
+        h.update("\0")
+    }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn collect_files(dir: str, below: str, mut out: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    for e in list_dir("$dir/$below")? {
+        let rel: str = if below.is_empty() { e.name.clone() } else { "$below/${e.name}" }
+        if e.kind is .Dir { if e.name != ".git" { collect_files(dir, rel, mut out)? } } else if e.kind is .File { out.push(rel) }
+    }
+}

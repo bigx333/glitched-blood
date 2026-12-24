@@ -1,0 +1,78 @@
+/// Reading a skill's folder so that nothing outside it can get in, even while someone changes it:
+/// each file and folder is opened by name in its open parent, never through a link.
+namespace nova.skills
+
+priv const MAX_TREE_FILES: u64 = 1000
+priv const MAX_TREE_DEPTH: u64 = 24
+priv const MAX_TREE_BYTES: u64 = 8_388_608
+
+priv struct TreeFile {
+    rel: str
+    is_program: bool
+    size: u64
+    digest: str
+}
+
+priv fn changed() -> Error { other("skills: skill directory changed during overlay copy") }
+priv fn at_errno(op: str, path: str, code: i32) -> Error { from_io("skills: $op", path, std.sys.io_of(code, "")) }
+
+/// Hands each file below `dir` to `visit` (its path, whether it's a program, its contents) and returns
+/// a digest of them all. Fails when `visit` does, for links, also hard ones, for anything else that isn't a file, for too
+/// much of anything, and unless `dir` is still the folder `folder`.
+priv fn walk_tree(dir: str, folder: std.sys.FileId, visit: |str, bool, [u8]| -> Result<(), Error>) -> str needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    let root = match move (try std.os.DirFd.open_dir(dir)) { .Ok(d) => d, .Err(e) => fail at_errno("open", dir, e.code) }
+    defer std.os.DirFd.close_quiet(move root)
+    if dir_id(root) != .Some(folder) { fail changed() }
+    let files: Vec<TreeFile> = []
+    walk_dir(root, "", 0, mut files, visit)?
+    files.sort_by { a, b => a.rel.cmp(b.rel) }
+    let h = std.crypto.Sha256.new()
+    for f in files { h.update("${f.rel}\0${if f.is_program { "755" } else { "644" }}\0${f.size}\0${f.digest}\n") }
+    std.enc.hex_32(h.finish())
+}
+
+/// Which folder an open one is.
+priv fn dir_id(dir: std.os.DirFd) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let fd = std.os.from_raw(dir.raw_fd())
+    let st = try std.sys.Fs.stat_fd(fd)
+    let _ = std.os.into_raw(move fd)
+    st.ok()?.file_id()
+}
+
+priv fn walk_dir(dir: std.os.DirFd, below: str, depth: u64, mut files: Vec<TreeFile>, visit: |str, bool, [u8]| -> Result<(), Error>) needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    if depth > MAX_TREE_DEPTH { fail other("skills: directory nesting exceeds $MAX_TREE_DEPTH") }
+    let entries = dir.list_dir() catch { std.os.Errno { code } => fail at_errno("list", if below.is_empty() { "." } else { below }, code) }
+    for e in entries {
+        let rel: str = if below.is_empty() { e.name.clone() } else { "$below/${e.name}" }
+        match e.kind {
+            .Dir => {
+                let sub = match move (try dir.open_dir_at_nofollow(e.name)) { .Ok(d) => d, .Err(e2) => fail at_errno("read", rel, e2.code) }
+                defer std.os.DirFd.close_quiet(move sub)
+                walk_dir(sub, rel, depth + 1, mut files, visit)?
+            }
+            .File => walk_file(dir, e.name, rel, mut files, visit)?,
+            .Symlink => fail other("skills: nested symlink rejected: $rel"),
+            _ => fail other("skills: unsupported file type: $rel"),
+        }
+    }
+}
+
+priv fn walk_file(dir: std.os.DirFd, name: str, rel: str, mut files: Vec<TreeFile>, visit: |str, bool, [u8]| -> Result<(), Error>) needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    if files.len() >= MAX_TREE_FILES { fail other("skills: exceeds $MAX_TREE_FILES files") }
+    // Without waiting, in case it's a pipe by now.
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = match move (try dir.open_at_bytes(name, flags, 0)) { .Ok(fd) => fd, .Err(e) => fail at_errno("open", rel, e.code) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? fail changed()
+    if !(st.kind is .File) { fail changed() }
+    if st.nlink > 1 { fail other("skills: hard link rejected: $rel") }
+    let before: u64 = 0
+    for f in files { before += f.size }
+    let room = MAX_TREE_BYTES - std.num.min<u64>(before, MAX_TREE_BYTES) + 1
+    let data = std.bytes.Bytes.new()
+    try { while data.len() < room && std.sys.Fs.read_some_max(fd, mut data, room - data.len())? > 0 {} } catch { e => fail from_io("skills: read", rel, e) }
+    if data.len() >= room { fail other("skills: exceeds ${MAX_TREE_BYTES >> 20} MiB") }
+    let is_program = st.mode & 0o100 != 0
+    files.push(TreeFile { rel: rel.clone(), is_program, size: data.len(), digest: nova.workspace.sha256_hex(data.view_of()) })
+    if visit(rel, is_program, data.view_of()) is .Err(e) { fail e.clone() }
+}
