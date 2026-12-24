@@ -1,0 +1,208 @@
+/// Remembers the latest version of each CLI, so that asking often costs little.
+namespace nova.cliupdate
+
+/// How long an answer, or a failure to get one, is reused.
+pub const DEFAULT_TTL_MS: u64 = 21_600_000
+
+/// What is known about one CLI on one host. `available` needs both versions to be SemVer and
+/// `latest` to be the newer one. `command` and `manual` are [[Install]]'s.
+@derive(Eq, Show)
+pub struct Status {
+    pub provider: str
+    pub installed: str
+    /// Empty until a lookup has succeeded.
+    pub latest: str = ""
+    pub checked: Option<std.time.Timestamp> = .None
+    pub available: bool = false
+    pub command: Vec<str>
+    pub manual: str
+    pub host_id: str = ""
+    pub host_name: str = ""
+}
+
+@derive(Eq)
+pub struct LookupError {
+    pub message: str
+    /// The asking task was cancelled, which says nothing about the source.
+    pub cancelled: bool = false
+}
+
+impl Show for LookupError {
+    fn show(x: Self, mut s: str) { s.push(x.message) }
+}
+
+/// Asks a [[Source]] for its latest version.
+pub shareable service Lookup {
+    fn latest(source: Source) -> str fails { LookupError };
+}
+
+/// Answers whether CLIs have updates.
+pub shareable service Checker {
+    /// The status of `provider`'s CLI at version `installed`. `force` skips a fresh cached answer.
+    /// Callers that ask for the same source at once share one lookup. A failed lookup keeps the
+    /// last known version.
+    fn check(provider: str, installed: str, install: Install, force: bool) -> Status;
+}
+
+/// [[Checker.check]] with the host's id and name in the answer.
+pub fn Checker.check_host(host_id: str, host_name: str, provider: str, installed: str, install: Install, force: bool) -> Status
+    needs { Checker } {
+    Status { host_id: host_id.clone(), host_name: host_name.clone(), ..Checker.check(provider, installed, install, force) }
+}
+
+/// Never asks anyone: `latest` stays empty.
+pub layer Checker.Offline: Checker {
+    fn check(provider: str, installed: str, install: Install, force: bool) -> Status {
+        let _ = force
+        unknown_status(provider, installed, install)
+    }
+}
+
+/// Asks [[Lookup]] at most once per `ttl_ms` ([[DEFAULT_TTL_MS]] when `0`) and source, and keeps
+/// the answers in `cache_file`, or only in memory when that is empty.
+pub layer Checker.Live(move cache_file: str, ttl_ms: u64): Checker needs { Lookup, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let state: std.sync.Mutex<CheckerState> = start_state(cache_file)
+
+    fn check(provider: str, installed: str, install: Install, force: bool) -> Status {
+        let out = unknown_status(provider, installed, install)
+        if install.source.url.is_empty() { return out }
+        let ttl = if ttl_ms == 0 { DEFAULT_TTL_MS } else { ttl_ms }
+        let entry = latest_entry(state, cache_file, ttl, "$provider ${install.source.url}", install.source, force) ?? return out
+        out.available = newer(installed, entry.latest).newer
+        out.latest = entry.latest.clone()
+        out.checked = .Some(entry.at)
+        out
+    }
+}
+
+priv fn unknown_status(provider: str, installed: str, install: Install) -> Status {
+    Status { provider: provider.clone(), installed: installed.clone(), command: install.command.clone(), manual: install.manual.clone() }
+}
+
+@derive(Eq)
+priv struct Entry {
+    priv latest: str
+    priv at: std.time.Timestamp
+}
+
+/// [[Entry]] in the cache file, as Go writes it.
+@derive(std.Json)
+priv struct EntryJson {
+    @std.Json(omit_empty) latest: str = ""
+    at: str
+}
+
+priv struct CheckerState {
+    priv cache: Map<str, Entry>
+    /// The number of the lookup under way for each key.
+    priv asking: Map<str, u64> = Map.new()
+    /// The number of the last lookup that ended with an answer or a failure.
+    priv ended: Map<str, u64> = Map.new()
+    priv lookups: u64 = 0
+}
+
+priv fn start_state(file: str) -> std.sync.Mutex<CheckerState> needs { std.Log, std.sys.Fs } {
+    std.sync.Mutex.new<CheckerState>(CheckerState { cache: load_cache(file) })
+}
+
+priv enum Turn {
+    Fresh { entry: Entry }
+    /// This caller does the lookup.
+    Ask { id: u64 }
+    /// Another caller does.
+    Wait { id: u64 }
+}
+
+/// The entry for `key`, looked up when needed; `None` once the calling task is cancelled.
+priv fn latest_entry(state: std.sync.Mutex<CheckerState>, file: str, ttl_ms: u64, key: str, source: Source, force: bool) -> Option<Entry>
+    needs { Lookup, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    loop {
+        let now = std.sys.Clock.wall()
+        match state.with({ mut st => take_turn(mut st, key, now, ttl_ms, force) }) {
+            .Fresh { entry } => return .Some(entry.clone()),
+            .Ask { id } => {
+                let answer = try Lookup.latest(source)
+                if answer is .Err(e) && !e.cancelled {
+                    std.Log.info("cliupdate: source lookup failed", [.Str("url", source.url), .Str("err", e.message)])
+                }
+                let at = std.sys.Clock.wall()
+                return state.with { mut st => end_turn(mut st, file, key, id, answer, at) }
+            },
+            .Wait { id } => {
+                while state.with({ mut st => st.asking.get_cloned(key) == .Some(id) }) {
+                    if std.tasks.scope_cancelled() { return .None }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                let done = state.with { mut st =>
+                    if (st.ended.get_cloned(key) ?? 0) >= id { st.cache.get_cloned(key) } else { Option<Entry>.None }
+                }
+                if done is .Some(entry) { return .Some(entry.clone()) }
+                // The one who asked was cancelled, so someone else has to.
+            },
+        }
+    }
+}
+
+priv fn take_turn(mut st: CheckerState, key: str, now: std.time.Timestamp, ttl_ms: u64, force: bool) -> Turn {
+    if st.asking.get_cloned(key) is .Some(id) { return .Wait { id } }
+    if !force && st.cache.get_cloned(key) is .Some(entry) && now.ns - entry.at.ns < ttl_ms.to_i64() * 1_000_000 {
+        return .Fresh { entry: entry.clone() }
+    }
+    st.lookups += 1
+    st.asking.insert(key.clone(), st.lookups)
+    .Ask { id: st.lookups }
+}
+
+priv fn end_turn(mut st: CheckerState, file: str, key: str, id: u64, answer: Result<str, LookupError>, at: std.time.Timestamp) -> Option<Entry>
+    needs { std.Log, std.sys.Fs, std.sys.Random } {
+    let _ = st.asking.remove(key)
+    let latest = match answer {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            if e.cancelled { return .None }
+            match st.cache.get_cloned(key) {
+                .Some(old) => old.latest,
+                .None => "",
+            }
+        },
+    }
+    let entry = Entry { latest, at }
+    st.cache.insert(key.clone(), entry.clone())
+    st.ended.insert(key.clone(), id)
+    if !file.is_empty() { save_cache(file, st.cache) }
+    .Some(entry)
+}
+
+priv fn load_cache(file: str) -> Map<str, Entry> needs { std.Log, std.sys.Fs } {
+    let out: Map<str, Entry> = Map.new()
+    if file.is_empty() { return out }
+    let why = try {
+        let saved = std.json.decode<Map<str, EntryJson>>(std.sys.Fs.read_text(file)?)?
+        for key in saved.keys_view() {
+            let e = saved.get_view(key) ?? continue
+            out.insert(key.clone(), Entry { latest: e.latest.clone(), at: std.time.parse_rfc3339(e.at)? })
+        }
+        return out
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return out,
+        std.sys.IoError { kind, .. } => kind.message(),
+        std.json.Bad { .. } => "not a cache file",
+        std.Malformed { .. } => "not text, or a bad time",
+    }
+    std.Log.warn("cliupdate: reading cache", [.Str("file", file), .Str("err", why)])
+    out
+}
+
+priv fn save_cache(file: str, cache: Map<str, Entry>) needs { std.Log, std.sys.Fs, std.sys.Random } {
+    let keys = cache.keys()
+    keys.sort()
+    let out: Map<str, EntryJson> = Map.new()
+    for key in keys {
+        let e = cache.get_view(key) ?? continue
+        out.insert(key.clone(), EntryJson { latest: e.latest.clone(), at: std.time.format_rfc3339(e.at) })
+    }
+    let text = std.json.format_pretty(std.json.encode(out)) ?? "{}"
+    try { nova.lifecycle.write_file_atomic(file, "$text\n", 0o600)? } catch {
+        e => std.Log.warn("cliupdate: writing cache", [.Str("file", file), .Str("err", e.message)]),
+    }
+}

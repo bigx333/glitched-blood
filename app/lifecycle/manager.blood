@@ -19,8 +19,8 @@ pub struct ManagerOptions {
     pub binary_path: str = ""
     /// Its arguments; `None` means `daemon --data-dir DIR --port PORT`.
     pub args: Option<Vec<str>> = .None
-    /// Variables added to the inherited environment.
-    pub env: Vec<(str, str)> = []
+    /// `KEY=VALUE`s added to the inherited environment.
+    pub env: Vec<str> = []
     pub http_timeout_ms: u64 = 2_000
     /// The least time between two starts.
     pub spawn_spacing_ms: u64 = 10_000
@@ -42,6 +42,8 @@ pub struct ManagerOptions {
 /// lets go of it, and only [[DaemonManager.stop]] ends it.
 pub struct DaemonManager {
     pub options: ManagerOptions
+    /// This process's environment, as a forked task can't read it.
+    priv inherited: std.sys.EnvMap
     priv last_spawn_ns: Option<u64>
     priv last_pid: i64
     priv child: Option<std.sys.IoChild>
@@ -53,13 +55,14 @@ pub struct DaemonManager {
 /// A healthy daemon: its answer to `/healthz` and its `daemon.json`.
 @derive(Eq)
 pub struct ProbeResult {
-    pub status: HealthStatus
+    pub status: nova.protocol.HealthStatus
     pub info: DaemonInfo
 }
 
-pub fn DaemonManager.new(move options: ManagerOptions) -> DaemonManager {
+pub fn DaemonManager.new(move options: ManagerOptions) -> DaemonManager needs { std.sys.Env } {
     DaemonManager {
         options,
+        inherited: std.sys.Env.snapshot(),
         last_spawn_ns: .None,
         last_pid: 0,
         child: .None,
@@ -71,7 +74,7 @@ pub fn DaemonManager.new(move options: ManagerOptions) -> DaemonManager {
 
 /// Lets go of the daemon without stopping it.
 pub fn DaemonManager.close(move m: DaemonManager) needs { std.sys.Process, std.sys.Fs } {
-    let DaemonManager { options: _, last_spawn_ns: _, last_pid: _, child, stderr, stderr_at: _, tail: _ } = move m
+    let DaemonManager { options: _, inherited: _, last_spawn_ns: _, last_pid: _, child, stderr, stderr_at: _, tail: _ } = move m
     drop_child(move child)
     drop_file(move stderr)
 }
@@ -98,7 +101,7 @@ pub fn DaemonManager.probe(m: DaemonManager) -> ProbeResult
 
     let resp = send(http.ClientRequest.get("${base_url(url)}/healthz").with_max_response_bytes(65_536), m.options.http_timeout_ms)?
     if resp.status != 200 { fail err(.Unhealthy, "healthz returned HTTP ${resp.status}: ${body_start(resp)}") }
-    let status = try { std.json.decode<HealthStatus>(std.text.from_utf8_lossy(resp.bytes()))? } catch {
+    let status = try { nova.protocol.decode<nova.protocol.HealthStatus>(std.text.from_utf8_lossy(resp.bytes()))? } catch {
         bad => fail err(.Unhealthy, "decode healthz response: ${bad.format()}"),
     }
 
@@ -115,8 +118,8 @@ pub fn DaemonManager.probe(m: DaemonManager) -> ProbeResult
 
 /// Returns a ready daemon's status, starting one if needed. A daemon that is already starting is
 /// waited for, and an idle one of another build is replaced.
-pub fn DaemonManager.ensure_running(mut m: DaemonManager) -> HealthStatus
-    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } fails { Error } {
+pub fn DaemonManager.ensure_running(mut m: DaemonManager) -> nova.protocol.HealthStatus
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Error } {
     let deadline = std.sys.Clock.now() + m.options.ready_timeout_ms * NS_PER_MS
     let dir = m.options.paths.data_dir.clone()
 
@@ -183,8 +186,8 @@ pub fn DaemonManager.ensure_running(mut m: DaemonManager) -> HealthStatus
 }
 
 /// How to connect to the daemon, starting it first if `daemon.json` is missing.
-pub fn DaemonManager.bootstrap(mut m: DaemonManager) -> BootstrapConfig
-    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } fails { Error } {
+pub fn DaemonManager.bootstrap(mut m: DaemonManager) -> nova.protocol.BootstrapConfig
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Error } {
     let dir = m.options.paths.data_dir.clone()
     let first = try read_daemon_info(dir)
     if first is .Err(e) && e.kind is .NotFound {
@@ -202,7 +205,7 @@ pub fn DaemonManager.bootstrap(mut m: DaemonManager) -> BootstrapConfig
     if m.options.use_ws_ticket {
         ticket = try { request_ws_ticket(m.options, info.daemon.http_url, token)? } catch { e => fail wrap("mint ws ticket", e) }
     }
-    BootstrapConfig {
+    nova.protocol.BootstrapConfig {
         http_url: info.daemon.http_url.clone(),
         ws_url: info.daemon.ws_url.clone(),
         socket_path: info.daemon.socket_path.clone(),
@@ -210,7 +213,7 @@ pub fn DaemonManager.bootstrap(mut m: DaemonManager) -> BootstrapConfig
         ticket,
         scope: .Full,
         protocol_version: info.daemon.protocol_version,
-        daemon: info.daemon,
+        daemon: info.daemon.clone(),
     }
 }
 
@@ -265,7 +268,7 @@ pub fn executable_build_id(configured: str) -> str needs { std.sys.Fs, std.sys.P
 /// goes to an unlinked private file rather than a pipe, so it neither blocks nor dies when this
 /// process stops reading or exits.
 priv fn spawn_detached(mut m: DaemonManager) -> i64
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } fails { Error } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Error } {
     let program = m.options.binary_path.clone()
     if program.is_empty() {
         program = try { std.sys.Process.self_path()? } catch {
@@ -285,7 +288,7 @@ priv fn spawn_detached(mut m: DaemonManager) -> i64
 
     let cmd = std.sys.command(program)
     cmd.args = args
-    if !m.options.env.is_empty() { cmd.env = .Some(child_env(m.options.env)?) }
+    cmd.env = .Some(child_env(m.inherited, m.options.env))
     let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null,
         stdout: .Null,
@@ -310,13 +313,21 @@ priv fn spawn_detached(mut m: DaemonManager) -> i64
     pid
 }
 
-/// This process's environment with `extra` on top, as `KEY=VALUE`.
-priv fn child_env(extra: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } fails { Error } {
-    let out: Vec<str> = []
-    for (key, value) in std.sys.Env.vars() {
-        if !extra.any({ e => e.0 == key }) { out.push("$key=$value") }
+/// `base` as `KEY=VALUE` strings, with those of `extra` in the place of the same names. Variables
+/// that aren't UTF-8 are left out, as a command's environment is text.
+pub fn child_env(base: std.sys.EnvMap, extra: Vec<str>) -> Vec<str> {
+    let env = base.clone()
+    for kv in extra {
+        let at = std.text.split_once(kv, "=") ?? continue
+        // A malformed name or value can't be passed on.
+        env = env.clone().set(at.before, at.after) ?? env
     }
-    for (key, value) in extra { out.push("$key=$value") }
+    let out: Vec<str> = []
+    for e in env.entries_bytes() {
+        let key = e.key.to_str() ?? continue
+        let value = e.value.to_str() ?? continue
+        out.push("$key=$value")
+    }
     out
 }
 
@@ -356,7 +367,7 @@ priv fn read_stderr(mut m: DaemonManager) needs { std.sys.Fs } {
 }
 
 /// Waits for the started daemon to answer, or for its exit.
-priv fn poll_until_ready(mut m: DaemonManager, deadline: u64) -> HealthStatus
+priv fn poll_until_ready(mut m: DaemonManager, deadline: u64) -> nova.protocol.HealthStatus
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
     loop {
         if (try m.probe()) is .Ok(found) { return found.status.clone() }
@@ -386,7 +397,7 @@ priv fn exit_of(mut m: DaemonManager) -> Option<std.sys.Exit> needs { std.sys.Pr
 }
 
 /// Waits for whoever holds the lock to become ready. Fails `Unhealthy` once the lock is free.
-priv fn wait_while_held(m: DaemonManager, deadline: u64) -> HealthStatus
+priv fn wait_while_held(m: DaemonManager, deadline: u64) -> nova.protocol.HealthStatus
     needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Error } {
     loop {
         if (try m.probe()) is .Ok(found) { return found.status.clone() }
@@ -519,14 +530,14 @@ priv fn request_ws_ticket(options: ManagerOptions, http_url: str, token: str) ->
     }
     let resp = send(req, options.http_timeout_ms)?
     if resp.status != 200 { fail err(.Unhealthy, "ws-ticket returned HTTP ${resp.status}: ${body_start(resp)}") }
-    let reply = try { std.json.decode<TicketReply>(std.text.from_utf8_lossy(resp.bytes()))? } catch {
+    let reply = try { nova.protocol.decode<TicketReply>(std.text.from_utf8_lossy(resp.bytes()))? } catch {
         bad => fail err(.Unhealthy, "decode ws-ticket response: ${bad.format()}"),
     }
     if reply.ticket.trim().is_empty() { fail err(.Unhealthy, "ws-ticket response contained empty ticket") }
     reply.ticket
 }
 
-@derive(std.Json)
+@derive(nova.protocol.Wire)
 priv struct TicketReply { ticket: str = "" }
 
 // Time

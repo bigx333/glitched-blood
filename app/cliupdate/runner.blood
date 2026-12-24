@@ -1,0 +1,173 @@
+/// Runs an updater, without leaving anything of it behind.
+namespace nova.cliupdate
+
+pub const DEFAULT_UPDATE_TIMEOUT_MS: u64 = 600_000
+/// How much of the end of the output is kept.
+pub const DEFAULT_MAX_OUTPUT: u64 = 65_536
+priv const DEFAULT_WAIT_DELAY_MS: u64 = 5_000
+
+/// Limits for [[Runner.run]]; `0` and empty mean the defaults.
+@derive(Eq)
+pub struct Runner {
+    pub timeout_ms: u64 = 0
+    pub max_output: u64 = 0
+    /// How long output may still arrive once the program itself has exited.
+    pub wait_delay_ms: u64 = 0
+    pub dir: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum RunFailure {
+    /// It didn't start, or exited with another status than 0.
+    Failed
+    TimedOut
+    Cancelled
+}
+
+@derive(Eq)
+pub struct RunError {
+    pub failure: RunFailure
+    pub message: str
+}
+
+/// What an updater printed on stdout and stderr, at most the end of it, and how it failed.
+@derive(Eq)
+pub struct RunResult {
+    pub output: str
+    pub error: Option<RunError>
+}
+
+/// Runs `command` with the default limits. It gets the environment `inherited`, usually
+/// `std.sys.Env.snapshot()`, with the `KEY=VALUE`s of `env` in the place of the same names. The
+/// environment is passed in because a forked task can't read it.
+pub fn run_update(command: Vec<str>, env: Vec<str>, inherited: std.sys.EnvMap) -> RunResult needs { std.sys.Process, std.sys.Clock } {
+    Runner {}.run(command, env, inherited)
+}
+
+/// Runs `command` without input, in its own process group. When it ends, is out of time or the
+/// calling task is cancelled, everything left of that group is killed. See [[run_update]] for the
+/// environment.
+pub fn Runner.run(r: Runner, command: Vec<str>, env: Vec<str>, inherited: std.sys.EnvMap) -> RunResult needs { std.sys.Process, std.sys.Clock } {
+    if command.is_empty() || command[0].is_empty() { return failed("", .Failed, "cliupdate: empty update command") }
+    let shown = std.text.join(command, " ")
+    let timeout = if r.timeout_ms == 0 { DEFAULT_UPDATE_TIMEOUT_MS } else { r.timeout_ms }
+    let wait_delay = if r.wait_delay_ms == 0 { DEFAULT_WAIT_DELAY_MS } else { r.wait_delay_ms }
+
+    let cmd = std.sys.command(command[0])
+    for i in 1..command.len() { cmd.args.push(command[i].clone()) }
+    cmd.cwd = r.dir.clone()
+    cmd.env = .Some(nova.lifecycle.child_env(inherited, env))
+    let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+    })
+    let child = match move started {
+        .Ok(c) => c,
+        .Err(e) => return failed("", .Failed, "$shown failed: $e"),
+    }
+    // Ends the whole group, also when the program itself is done.
+    defer std.sys.IoChild.abort(move child)
+
+    let tail = nova.lifecycle.RingBuffer.new(if r.max_output == 0 { DEFAULT_MAX_OUTPUT } else { r.max_output })
+    let end = follow(mut child, mut tail, timeout, wait_delay)
+    let output = tail.text()
+    match end {
+        .Exited { code: 0 } => RunResult { output, error: .None },
+        .Exited { code } => failed(output, .Failed, "$shown failed: exit status $code"),
+        .Signalled { number } => failed(output, .Failed, "$shown failed: signal: ${signal_name(number)}"),
+        .StillOpen => failed(output, .Failed, "$shown failed: exec: WaitDelay expired before I/O complete"),
+        .Lost => failed(output, .Failed, "$shown failed: its exit status is unknown"),
+        .TimedOut => failed(output, .TimedOut, "$shown ran for ${duration(timeout)} and was stopped: context deadline exceeded"),
+        .Cancelled => failed(output, .Cancelled, "$shown was canceled: context canceled"),
+    }
+}
+
+@derive(Copy)
+priv enum End {
+    Exited { code: u8 }
+    Signalled { number: u8 }
+    /// It exited well, but something it started kept its output open.
+    StillOpen
+    Lost
+    TimedOut
+    Cancelled
+}
+
+/// Collects output until the program has exited and its output has ended, or a limit is reached.
+priv fn follow(mut child: std.sys.IoChild, mut tail: nova.lifecycle.RingBuffer, timeout_ms: u64, wait_delay_ms: u64) -> End needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let drain_until: Option<u64> = .None
+    let is_open = true
+    loop {
+        if std.tasks.scope_cancelled() { return .Cancelled }
+        let exit = child.try_wait() ?? .Some(.Unknown)
+        if exit is .Some(how) && !is_open { return end_of(how) }
+        let now = std.sys.Clock.now()
+        if exit is .Some(how) {
+            let until = drain_until ?? now + wait_delay_ms * 1_000_000
+            drain_until = .Some(until)
+            if now >= until { return if how is .Code { code: 0 } { .StillOpen } else { end_of(how) } }
+        } else if now >= deadline {
+            return .TimedOut
+        }
+        if is_open {
+            let chunk = std.bytes.Bytes.new()
+            match try child.read_stdout_within(mut chunk, 20_000_000) {
+                .Ok(0) => is_open = false,
+                .Ok(_) => tail.write(chunk),
+                .Err(e) => if !(e.kind is .TimedOut) && !std.tasks.scope_cancelled() { is_open = false },
+            }
+        } else {
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+}
+
+priv fn end_of(how: std.sys.Exit) -> End {
+    match how {
+        .Code { code } => .Exited { code },
+        .Signal { number } => .Signalled { number },
+        .Unknown => .Lost,
+    }
+}
+
+priv fn failed(output: str, failure: RunFailure, message: str) -> RunResult {
+    RunResult { output: output.clone(), error: .Some(RunError { failure, message: message.clone() }) }
+}
+
+priv fn signal_name(number: u8) -> str {
+    match number {
+        1 => "hangup",
+        2 => "interrupt",
+        3 => "quit",
+        6 => "abort trap",
+        9 => "killed",
+        11 => "segmentation fault",
+        13 => "broken pipe",
+        15 => "terminated",
+        _ => "signal $number",
+    }
+}
+
+/// Milliseconds as Go prints a duration: `200ms`, `1.5s`, `10m0s`.
+priv fn duration(ms: u64) -> str {
+    if ms < 1000 { return if ms == 0 { "0s" } else { "${ms}ms" } }
+    let hours = ms / 3_600_000
+    let minutes = ms / 60_000 % 60
+    let fraction = ms % 1000
+    let out: str = ""
+    if hours > 0 { out.push("${hours}h") }
+    if hours > 0 || minutes > 0 { out.push("${minutes}m") }
+    out.push_u64(ms / 1000 % 60)
+    if fraction > 0 {
+        let digits: str = "${1000 + fraction}"
+        let end = if fraction % 100 == 0 { 2u64 } else if fraction % 10 == 0 { 3 } else { 4 }
+        out.push(".")
+        out.push(digits[1..end])
+    }
+    out.push("s")
+    out
+}
