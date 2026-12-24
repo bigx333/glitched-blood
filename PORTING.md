@@ -20,7 +20,7 @@ Goal: the same product. Same UI, same wire protocol, same database, same CLI and
    - Edit only files in directories you own. Never run `git stash`, `reset`, `checkout`, `restore`, `clean`, `rebase`, `commit -a` or `add -A`, and don't switch branches.
    - Commit only your paths, often, and only when they compile: `git add <your paths> && git commit -m "..." -- <your paths>`. If `index.lock` exists, wait and retry; never delete it. Don't push.
    - Use your own compiler store: `export BLOOD_DB=/tmp/nova-port/<area>/store`. Put build output and scratch files in `/tmp/nova-port/<area>/`.
-   - Someone else's package may be broken for a moment. Name your package in `check`, `test`, `lint` and `build`. If a dependency fails to compile, wait a minute and retry before reporting it; never fix it yourself.
+   - Blood refuses to run if any package in the workspace fails to load, even one you don't name. So build, check and test in a private copy: `cd "$(tools/scratch.sh <area> <your paths>)"`. It holds everyone's committed code plus your live files; rerun it after each edit. Edit and commit in the shared checkout only.
    - `workspace.blood` finds new packages by itself. `package.lock` should not need changes.
 
 ## Layout
