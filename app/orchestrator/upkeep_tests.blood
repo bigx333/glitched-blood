@@ -1,0 +1,361 @@
+/// Handoffs, silent compactions, keeping the machine awake and predictions, against the mock provider.
+/// Ported from `handoff_test.go`, `idle_compact_test.go` and `orchestrator_test.go`.
+namespace nova.orchestrator
+
+priv fn plain_caps() -> nova.protocol.ProviderCapabilities { nova.protocol.ProviderCapabilities { streaming: true, resume_session: true } }
+
+priv fn mock_named(driver_id: str, turns: Vec<nova.provider.MockTurn>) -> nova.provider.MockConfig {
+    nova.provider.MockConfig { driver_id: driver_id.clone(), turns: turns.clone(), capabilities: plain_caps() }
+}
+
+priv fn upkeep_rig(name: str) -> Option<Rig> {
+    let adapters: Vec<nova.provider.MockConfig> = match name {
+        "handoff on a switch" => [
+            mock_named("mock-a", [
+                nova.provider.MockTurn {
+                    text: ["Found the missing rotation check."],
+                    tools: [nova.provider.MockTool { item_id: "item_a", tool_name: "edit_file", kind: .Some(.FileEdit), title: "Update token.go", touched_paths: ["auth/token.go"], output_chunks: ["updated 14 lines"] }],
+                },
+                nova.provider.MockTurn { text: ["Added refresh token rotation."] },
+            ]),
+            mock_named("mock-b", []),
+        ],
+        "compaction when due" => [mock_named("claude", [nova.provider.MockTurn {
+            text: ["ok"], step_delay_ms: 150, context: .Some(nova.protocol.ContextUsage { used_tokens: 45_000, limit_tokens: 200_000 }),
+        }])],
+        "message during a compaction" => [mock_named("claude", [nova.provider.MockTurn { text: ["busy"], wait_until_stopped: true }])],
+        "compaction of a busy thread" => [mock_named("claude", [nova.provider.MockTurn { text: ["ok"] }])],
+        "kept awake" => [mock_named("mock", [nova.provider.MockTurn { text: ["working"], wait_until_stopped: true } for _ in 0..4])],
+        "predicted by the provider" => return .Some(Rig { turns: [
+            nova.provider.MockTurn { text: ["Implemented."], prompt_suggestion: "Run go test ./internal/auth/..." },
+            nova.provider.MockTurn { text: ["Tests pass."], prompt_suggestion: "Commit the changes" },
+        ] }),
+        "predicted by a model" | "message during a prediction" => {
+            let one = mock_named("antigravity", [nova.provider.MockTurn { text: ["\"Run the ", "integration tests\""], step_delay_ms: 300 }])
+            one.models = [
+                nova.protocol.ModelInfo { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", enabled: true },
+                nova.protocol.ModelInfo { id: "gemini-2.5-flash", name: "Gemini 2.5 Flash", enabled: true },
+            ]
+            [one]
+        },
+        _ => return .None,
+    }
+    .Some(Rig { adapters })
+}
+
+/// Runs the case, if it's one of these.
+priv fn upkeep_case(c: Core, name: str) -> bool needs { Deps, Stage } fails { nova.store.Error } {
+    if upkeep_rig(name) is .None { return false }
+    // The stored preferences would undo what a case sets before.
+    until("the engine starts", { => c.state.with { mut st => st.upkeep.has_started } })?
+    match name {
+        "handoff on a switch" => case_handoff(c)?,
+        "compaction when due" => case_compaction(c)?,
+        "message during a compaction" => case_compaction_preempted(c)?,
+        "compaction of a busy thread" => case_compaction_busy(c)?,
+        "kept awake" => case_awake(c)?,
+        "predicted by the provider" => case_predicted(c)?,
+        "predicted by a model" => case_guessed(c)?,
+        "message during a prediction" => case_guess_dropped(c)?,
+        _ => {},
+    }
+    true
+}
+
+priv fn thread_on(provider_id: str, model_id: str, kind: nova.protocol.ThreadKind) -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
+    nova.store.create_thread(nova.protocol.ThreadCreateParams {
+        title: "Auth Rotation Refactor", provider_id: provider_id.clone(), model_id: model_id.clone(), kind: kind.clone(), base_branch: "feat/auth-rotation",
+    })?
+}
+
+/// Sends a message and waits for the end of its run, and of what follows that.
+priv fn tell(c: Core, thread_id: str, text: str, provider_id: str) needs { Deps, Stage } fails { nova.store.Error } {
+    let before = runs(thread_id).len()
+    let settles = Stage.settles()
+    let _ = send_message(c, "cmd-$thread_id-$text", nova.protocol.MessageSendParams { thread_id: thread_id.clone(), text: text.clone(), provider_id: provider_id.clone() })?
+    until("\"$text\" is answered", { =>
+        let all = runs(thread_id)
+        all.len() == before + 1 && all[before].status == .Completed && Stage.settles() > settles
+    })?
+}
+
+/// The provider's sessions that live, for a thread.
+priv fn sessions_of(thread_id: str) -> Vec<nova.provider.MockLog> needs { nova.provider.Providers } {
+    [log.clone() for log in nova.provider.Providers.mock_sessions() if log.request.thread_id == thread_id]
+}
+
+// --- Handoffs ---
+
+priv fn case_handoff(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let t = thread_on("mock-a", "mock-sonnet", .Thread)?
+    tell(c, t.id, "Inspect auth/token.go", "mock-a")?
+    tell(c, t.id, "Implement rotation", "mock-a")?
+    assert [x.text.clone() for x in sessions_of(t.id)[0].turns] == ["Inspect auth/token.go", "Implement rotation"]
+
+    tell(c, t.id, "Now write tests", "mock-b")?
+    until("the first provider's session is gone", { => sessions_of(t.id).len() == 1 })?
+    let b = sessions_of(t.id)[0].clone()
+    assert b.request.provider_session_id == ""
+    let said = b.turns[0].text.clone()
+    assert said.starts_with("# Context handoff (full_thread_summary)\n- Previous provider(s): mock-a\n- New provider: mock-b\n- Thread: Auth Rotation Refactor (${t.id})\n")
+    assert said.contains("\n\n### Turn 1 (mock-a)\n**User**: Inspect auth/token.go\n**Assistant**: Found the missing rotation check.\n- Touched files: auth/token.go\n- Tool [file_edit] Update token.go [files: auth/token.go]: updated 14 lines [itemId=item_a, ")
+    assert said.contains(" chars]\n\n### Turn 2 (mock-a)\n**User**: Implement rotation\n**Assistant**: Added refresh token rotation.\n")
+    assert said.ends_with("\n\n---\n\nCurrent user message:\nNow write tests")
+    let mine = [m.text.clone() for m in messages(t.id) if m.role == .User]
+    assert mine == ["Inspect auth/token.go", "Implement rotation", "Now write tests"]
+
+    // Neither the live session nor one that is resumed is told again.
+    tell(c, t.id, "Also expired tokens", "mock-b")?
+    assert sessions_of(t.id)[0].turns[1].text == "Also expired tokens"
+    stop_thread(c, "cmd-stop", nova.protocol.ThreadStopParams { thread_id: t.id.clone(), teardown: true })?
+    until("the session is torn down", { => sessions_of(t.id).is_empty() })?
+    tell(c, t.id, "Run them", "mock-b")?
+    let resumed = sessions_of(t.id)[0].clone()
+    assert !resumed.request.provider_session_id.is_empty() && resumed.turns[0].text == "Run them"
+}
+
+// --- Compactions ---
+
+/// Has the thread's cache expire so that its compaction has been due for ten seconds.
+priv fn make_due(c: Core, thread_id: str) needs { Deps } fails { nova.store.Error } {
+    nova.store.update_thread_cache_expires(thread_id, .Some(nova.store.now().add_nanos(350_000_000_000)))?
+    thread_changed(c, thread_id)
+}
+
+priv fn compacting(thread_id: str) -> Option<nova.provider.MockLog> needs { nova.provider.Providers } {
+    for log in sessions_of(thread_id) { if log.request.resume_only && log.turns.len() == 1 { return .Some(log.clone()) } }
+    .None
+}
+
+priv fn cache_of(thread_id: str) -> Option<nova.protocol.Time> needs { Deps } {
+    match (try nova.store.get_thread(thread_id)) { .Ok(t) => t.cache_expires, .Err(_) => .None }
+}
+
+priv fn case_compaction(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    set_idle_compaction(c, false)
+    let t = thread_on("claude", "claude-opus-5-5", .Thread)?
+    tell(c, t.id, "build feature", "")?
+    let .Some(ref) = live_session(c, t.id) else { fail other("no parked session") }
+    let .Some(parked) = session_now(c, ref.id) else { fail other("no parked session") }
+    make_due(c, t.id)?
+    pause(100)
+    assert compacting(t.id) is .None && cache_of(t.id).is_some()
+
+    set_idle_compaction(c, true)
+    until("the compaction runs", { => compacting(t.id).is_some() })?
+    let .Some(log) = compacting(t.id) else { fail other("no compaction") }
+    assert log.turns[0].text == "/compact" && log.request.provider_session_id == parked.provider_session_id
+    assert log.request.model == "claude-opus-5-5" && Option.Some(log.request.cache_expires) == cache_of(t.id)
+    assert session_now(c, parked.id) is .None
+    until("the cache's time is forgotten", { => cache_of(t.id) is .None })?
+    until("the context is known", { => (try nova.store.get_thread(t.id)) is .Ok(now) && now.context_usage is .Some(u) && u.used_tokens == 45_000 })?
+    // The thread shows nothing of it, and it isn't done twice.
+    assert texts(t.id) == ["build feature", "ok"] && runs(t.id).len() == 1
+    until("its session is over", { => sessions_of(t.id).is_empty() })?
+    make_due(c, t.id)?
+    pause(150)
+    assert sessions_of(t.id).is_empty()
+    // The next turn goes on from the summary.
+    tell(c, t.id, "go on", "")?
+    assert sessions_of(t.id)[0].request.provider_session_id == parked.provider_session_id && sessions_of(t.id)[0].turns[0].text == "go on"
+}
+
+/// A thread whose turn ended without this daemon.
+priv fn finished_thread() -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
+    let t = thread_on("claude", "claude-opus-5-5", .Thread)?
+    let at = nova.store.now()
+    let _ = nova.store.create_message(nova.protocol.Message { id: "msg_${t.id}", thread_id: t.id.clone(), role: .User, status: "complete", text: "build", created_at: at, updated_at: at })?
+    let run = nova.store.create_run(nova.protocol.Run { thread_id: t.id.clone(), ordinal: 1, provider_id: "claude", provider_session_id: "cs_1", model_id: "claude-opus-5-5", status: .Starting, started_at: at })?
+    nova.store.update_run_status(run.id, .Completed, nova.store.RunUpdate { provider_session_id: "cs_1", completed_at: .Some(at) })?
+    t
+}
+
+priv fn case_compaction_preempted(c: Core) needs { Deps } fails { nova.store.Error } {
+    let t = finished_thread()?
+    make_due(c, t.id)?
+    until("the compaction runs", { => compacting(t.id).is_some() })?
+    let began = std.sys.Clock.now()
+    let _ = send_message(c, "cmd-1", say(t.id, "urgent", ""))?
+    assert std.sys.Clock.now() - began < 1_500_000_000
+    assert compacting(t.id) is .None
+    until("the turn is sent", { => sessions_of(t.id).len() == 1 && sessions_of(t.id)[0].turns.len() == 1 })?
+    assert sessions_of(t.id)[0].turns[0].text == "urgent" && sessions_of(t.id)[0].request.provider_session_id == "cs_1"
+    // It was only put off.
+    assert cache_of(t.id).is_some()
+}
+
+priv fn case_compaction_busy(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let t = thread_on("claude", "claude-opus-5-5", .Thread)?
+    tell(c, t.id, "build feature", "")?
+    let .Some(s) = live_session(c, t.id) else { fail other("no session") }
+    // The provider has begun a turn of its own, which has no run yet.
+    c.state.with { mut st => if session_index(st, s.id) is .Some(i) { st.sessions[i].follow_up = 999_999 } }
+    make_due(c, t.id)?
+    pause(200)
+    assert session_now(c, s.id).is_some() && compacting(t.id) is .None && cache_of(t.id).is_some()
+    c.state.with { mut st => if session_index(st, s.id) is .Some(i) { st.sessions[i].follow_up = 0 } }
+    until("it's compacted after that", { => cache_of(t.id) is .None })?
+}
+
+// --- Awake ---
+
+/// Where a test's stand-in for `caffeinate` says that it runs.
+priv fn awake_mark() -> str needs { std.sys.Process } { "/tmp/nova-awake-test-${std.sys.Process.pid()}" }
+
+priv fn is_marked(mark: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(mark) ?? false }
+
+priv fn awake_pid(c: Core) -> u32 { c.state.with { mut st => st.upkeep.awake.pid } }
+
+priv fn is_alive(pid: u32) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid.to_u64(), 0)) is .Ok(_) }
+
+priv fn case_awake(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let mark = awake_mark()
+    c.state.with { mut st =>
+        assert st.upkeep.awake.command == ["/usr/bin/caffeinate", "-di"] && !st.upkeep.awake.enabled
+        st.upkeep.awake.command = ["/bin/sh", "-c", "trap 'rm -f $mark; exit 0' TERM; touch $mark; while :; do sleep 0.05; done"]
+        st.upkeep.awake.cooldown_ms = 60_000
+    }
+    let t = mock_thread("Awake")?
+    let _ = send_message(c, "cmd-1", say(t.id, "work", ""))?
+    until("the turn runs", { => said(c, t.id) == "working" })?
+    pause(50)
+    assert awake_pid(c) == 0
+
+    set_keep_awake(c, true)
+    until("it's kept awake", { => awake_pid(c) != 0 && is_marked(mark) })?
+    let first = awake_pid(c)
+
+    // Back-to-back runs share one process.
+    let settles = Stage.settles()
+    stop_thread(c, "cmd-2", nova.protocol.ThreadStopParams { thread_id: t.id.clone() })?
+    until("the run ends", { => active_runs(c) == 0 && Stage.settles() > settles })?
+    assert awake_pid(c) == first
+    let _ = send_message(c, "cmd-3", say(t.id, "more", ""))?
+    until("the next run", { => active_runs(c) == 1 && c.state.with({ mut st => st.upkeep.awake.timer }) == 0 })?
+    assert awake_pid(c) == first && is_alive(first)
+    c.state.with { mut st => st.upkeep.awake.cooldown_ms = 100 }
+
+    stop_thread(c, "cmd-4", nova.protocol.ThreadStopParams { thread_id: t.id.clone() })?
+    until("the cooldown is over", { => active_runs(c) == 0 && awake_pid(c) == 0 && !is_alive(first) && !is_marked(mark) })?
+
+    let _ = send_message(c, "cmd-5", say(t.id, "again", ""))?
+    until("it's kept awake again", { => awake_pid(c) != 0 && is_marked(mark) })?
+    let second = awake_pid(c)
+    set_keep_awake(c, false)
+    until("turned off, it ends without a cooldown", { => awake_pid(c) == 0 && !is_alive(second) })?
+    set_keep_awake(c, true)
+    until("it's back", { => awake_pid(c) != 0 && is_marked(mark) })?
+    // The engine stops now, and takes the process along.
+}
+
+// --- Predictions ---
+
+/// What clients were told to suggest in the thread.
+priv fn suggested(thread_id: str) -> Vec<str> needs { Stage } {
+    let out: Vec<str> = []
+    for ev in Stage.events() {
+        if ev.delta is .Some(d) && d.kind == .PromptSuggestion && d.thread_id == thread_id && d.prompt_suggestion is .Some(s) { out.push(s.text.clone()) }
+    }
+    out
+}
+
+priv fn suggestion_text(c: Core, thread_id: str) -> str needs { Deps } {
+    let s = prompt_suggestion(c, thread_id)
+    match s { .Some(d) => d.text.clone(), .None => "" }
+}
+
+priv fn case_predicted(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    for i in 0..300 { keep_suggestion(c, nova.protocol.PromptSuggestionDelta { thread_id: "lru_$i", text: "Next step $i" }, 0) }
+    assert suggestion_text(c, "lru_43") == "" && suggestion_text(c, "lru_44") == "Next step 44" && suggestion_text(c, "lru_299") == "Next step 299"
+    // 44 was looked at last, so 45 goes first.
+    keep_suggestion(c, nova.protocol.PromptSuggestionDelta { thread_id: "one more", text: "x" }, 0)
+    assert suggestion_text(c, "lru_45") == "" && suggestion_text(c, "lru_44") == "Next step 44"
+    set_suggestions(c, false)
+    assert suggestion_text(c, "lru_44") == "" && suggested("lru_44") == ["Next step 44", ""]
+    set_suggestions(c, true)
+
+    let t = mock_thread("Auth")?
+    tell(c, t.id, "Add auth middleware", "")?
+    until("the prediction comes", { => suggestion_text(c, t.id) == "Run go test ./internal/auth/..." })?
+    let .Some(first) = prompt_suggestion(c, t.id) else { fail other("no prediction") }
+    assert first.run_id == runs(t.id)[0].id && suggested(t.id) == ["Run go test ./internal/auth/..."]
+    // One for an older run, one that is no message, and one while a card waits for the user don't count.
+    take_suggestion(c, t.id, "run_old", "Late")
+    take_suggestion(c, t.id, "", "none")
+    assert suggestion_text(c, t.id) == "Run go test ./internal/auth/..."
+
+    tell(c, t.id, "Run them", "")?
+    until("the next prediction comes", { => suggestion_text(c, t.id) == "Commit the changes" })?
+    assert suggested(t.id) == ["Run go test ./internal/auth/...", "", "Commit the changes"]
+    assert sessions_of(t.id)[0].suggestions_enabled
+    set_suggestions(c, false)
+    assert suggestion_text(c, t.id) == "" && suggested(t.id).len() == 4 && !sessions_of(t.id)[0].suggestions_enabled
+    take_suggestion(c, t.id, "", "Not now")
+    assert suggestion_text(c, t.id) == "" && suggested(t.id).len() == 4
+}
+
+priv fn guessing(thread_id: str) -> Option<nova.provider.MockLog> needs { nova.provider.Providers } {
+    for log in sessions_of(thread_id) { if log.request.permission_mode == .Plan && log.turns.len() == 1 { return .Some(log.clone()) } }
+    .None
+}
+
+priv fn case_guessed(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    for (kind, name, instruction) in [
+        (nova.protocol.ThreadKind.Thread, "User", nova.provider.PROMPT_SUGGESTION_USER_PROMPT), (nova.protocol.ThreadKind.Captain, "Operator", nova.provider.PROMPT_SUGGESTION_CAPTAIN_PROMPT),
+    ] {
+        let t = thread_on("antigravity", "gemini-2.5-pro", kind)?
+        tell(c, t.id, "Refactor API client", "")?
+        until("a model is asked", { => guessing(t.id).is_some() })?
+        let .Some(log) = guessing(t.id) else { fail other("nobody was asked") }
+        assert log.request.model == "gemini-2.5-flash" && log.request.is_captain == (kind == .Captain)
+        assert log.request.mcp_config_path == "" && log.request.codex_mcp_args.is_empty() && log.request.provider_session_id == "" && !log.request.prompt_suggestions
+        assert log.turns[0].text == "$instruction\n\nRecent conversation:\n$name: Refactor API client\nAssistant: \"Run the integration tests\""
+        until("its guess is kept", { => suggestion_text(c, t.id) == "Run the integration tests" })?
+        assert suggested(t.id) == ["Run the integration tests"] && runs(t.id).len() == 1 && messages(t.id).len() == 2
+    }
+}
+
+priv fn case_guess_dropped(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let t = thread_on("antigravity", "gemini-2.5-pro", .Thread)?
+    tell(c, t.id, "Refactor API client", "")?
+    until("a model is asked", { => guessing(t.id).is_some() })?
+    clear_prompt_suggestion(c, t.id)
+    until("its session ends", { => guessing(t.id) is .None })?
+    pause(200)
+    assert suggestion_text(c, t.id) == "" && suggested(t.id).is_empty()
+}
+
+test "upkeep: a provider that takes over a thread gets a summary, once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("handoff on a switch")? }
+}
+
+test "upkeep: an idle thread is compacted before its cache expires, unseen and once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("compaction when due")? }
+}
+
+test "upkeep: a message ends a compaction in progress" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("message during a compaction")? }
+}
+
+test "upkeep: a thread whose provider begins a turn isn't compacted until later" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("compaction of a busy thread")? }
+}
+
+test "upkeep: the machine is kept awake by one process while runs are active" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } {
+        run_case("kept awake")?
+        assert !is_marked(awake_mark())
+    }
+}
+
+test "upkeep: a provider's prediction is kept until something happens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("predicted by the provider")? }
+}
+
+test "upkeep: a fast model predicts for providers that don't" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("predicted by a model")? }
+}
+
+test "upkeep: a prediction that is no longer wanted is dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("message during a prediction")? }
+}

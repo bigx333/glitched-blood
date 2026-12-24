@@ -1,7 +1,110 @@
-/// Keeps the machine awake while runs are active. Not ported yet: `keepawake.go`.
+/// Keeps the Mac awake while runs are active, if the user wants that, with a `caffeinate` that runs
+/// as long. It stays a few seconds after the last run, so that queued turns don't start one each.
+/// Other systems aren't kept awake.
 namespace nova.orchestrator
 
-/// The number of active runs may have changed.
-priv fn sync_keep_awake(_c: Core) needs { Deps } {}
+priv const AWAKE_COOLDOWN_MS: u64 = 5_000
+/// How soon a `caffeinate` that isn't wanted any more is ended.
+priv const AWAKE_CHECK_NS: u64 = 200_000_000
+/// How long it may take to end before it's killed.
+priv const AWAKE_GRACE_NS: u64 = 500_000_000
 
-priv fn set_keep_awake(_c: Core, _enabled: bool) needs { Deps } {}
+priv struct AwakeState {
+    enabled: bool = false
+    /// What keeps the machine awake while it runs. Tests put something harmless here.
+    command: Vec<str> = ["/usr/bin/caffeinate", "-di"]
+    cooldown_ms: u64 = AWAKE_COOLDOWN_MS
+    /// A job runs it, or is about to.
+    is_held: bool = false
+    /// 0 while there's no process.
+    pid: u32 = 0
+    /// The job should end it.
+    is_released: bool = false
+    timer: u64 = 0
+    /// When the cooldown is over, on the monotonic clock.
+    cooldown_until: u64 = 0
+}
+
+priv fn is_awake_wanted(st: State) -> bool { !st.closed && st.upkeep.awake.enabled && st.sessions.any({ s => !s.detached && !s.run_id.is_empty() }) }
+
+/// The number of active runs may have changed.
+priv fn sync_keep_awake(c: Core) needs { Deps } {
+    let now = std.sys.Clock.now()
+    let start = c.state.with { mut st =>
+        if is_awake_wanted(st) {
+            end_cooldown(mut st)
+            st.upkeep.awake.is_released = false
+            return !std.mem.replace<bool>(mut st.upkeep.awake.is_held, true)
+        }
+        if st.closed || !st.upkeep.awake.is_held || st.upkeep.awake.is_released { return false }
+        if !st.upkeep.awake.enabled {
+            end_cooldown(mut st)
+            st.upkeep.awake.is_released = true
+            return false
+        }
+        end_cooldown(mut st)
+        let until = now + st.upkeep.awake.cooldown_ms * 1_000_000
+        st.upkeep.awake.cooldown_until = until
+        let timer = set_timer(mut st, until, .Part(.Upkeep(.CooldownOver)))
+        st.upkeep.awake.timer = timer
+        false
+    }
+    if start { push_job(c, .Part(.Upkeep(.StayAwake))) }
+    ring(c)
+}
+
+priv fn end_cooldown(mut st: State) {
+    let timer = std.mem.replace<u64>(mut st.upkeep.awake.timer, 0)
+    drop_timer(mut st, timer)
+}
+
+priv fn awake_cooldown_over(c: Core) needs { Deps } {
+    let now = std.sys.Clock.now()
+    c.state.with { mut st =>
+        // It may have been set anew since this was queued.
+        if st.upkeep.awake.timer == 0 || now < st.upkeep.awake.cooldown_until || is_awake_wanted(st) { return }
+        st.upkeep.awake.timer = 0
+        st.upkeep.awake.is_released = true
+    }
+}
+
+priv fn set_keep_awake(c: Core, enabled: bool) needs { Deps } {
+    c.state.with { mut st => st.upkeep.awake.enabled = enabled }
+    sync_keep_awake(c)
+}
+
+/// Runs the process until it's released. If it ends by itself, the next run starts another.
+priv fn stay_awake(c: Core) needs { Deps } {
+    let command = c.state.with { mut st => st.upkeep.awake.command.clone() }
+    if !(std.os.target() is .MacOs) || command.is_empty() {
+        c.state.with { mut st => st.upkeep.awake.is_held = false }
+        return
+    }
+    let cmd = std.sys.command(command[0])
+    cmd.args = command.slice(1, command.len())
+    let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })
+    match move started {
+        .Err(e) => {
+            log("keep awake: $e")
+            c.state.with { mut st => st.upkeep.awake.is_held = false }
+        },
+        .Ok(child) => {
+            let pid = child.pid()
+            c.state.with { mut st => st.upkeep.awake.pid = pid }
+            loop {
+                let ended = !((try child.wait_within(AWAKE_CHECK_NS)) is .Ok(.None))
+                let done = c.state.with { mut st =>
+                    if !ended && !st.upkeep.awake.is_released && !st.closed { return false }
+                    st.upkeep.awake.pid = 0
+                    st.upkeep.awake.is_held = false
+                    st.upkeep.awake.is_released = false
+                    true
+                }
+                if done { break }
+            }
+            let _ = try std.sys.Process.kill(pid.to_u64(), 15)
+            let _ = try child.wait_within(AWAKE_GRACE_NS)
+            std.sys.IoChild.abort(move child)
+        },
+    }
+}

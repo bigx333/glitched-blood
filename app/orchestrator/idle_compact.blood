@@ -1,10 +1,371 @@
-/// Compacts idle threads before their prompt cache expires. Not ported yet: `idle_compact.go`.
+/// Compacts idle threads shortly before the provider's prompt cache of their conversation expires:
+/// while it's warm, a summary costs little, and the next turn starts from that. The thread doesn't
+/// see it. A minute after its time has passed, as after a sleep, a compaction is skipped, because it
+/// would read the whole conversation from a cold cache.
 namespace nova.orchestrator
 
-priv fn set_idle_compaction(c: Core, enabled: bool) needs { Deps } { c.state.with { mut st => st.upkeep.idle_compaction = enabled } }
+/// Threads of Antigravity with less in their context aren't worth it.
+pub const MIN_IDLE_COMPACT_TOKENS: i64 = 200_000
+
+/// Both providers keep a cache for an hour. The compaction is due when a tenth of that is left.
+priv const CACHE_TTL_NS: i64 = 3_600_000_000_000
+priv const COMPACT_LAPSE_NS: i64 = 60_000_000_000
+priv const MAX_COMPACTIONS: u64 = 2
+/// The original waits for ever.
+priv const COMPACT_TIMEOUT_MS: u64 = 3_600_000
+/// Before a thread that was busy is looked at again.
+priv const BUSY_WAIT_NS: u64 = 500_000_000
+priv const PREEMPT_WAIT_NS: u64 = 3_000_000_000
+
+/// What the plan needs to know of a thread's latest turn, and what waits for the thread.
+@derive(nova.protocol.Wire)
+priv struct LastTurn {
+    run_id: str = ""
+    provider_id: str = ""
+    model_id: str = ""
+    provider_session_id: str = ""
+    status: nova.protocol.RunStatus = .Unknown("")
+    ended_at: nova.protocol.Time = nova.protocol.Time {}
+    /// It was followed by a compaction already.
+    silent: bool = false
+    last_user_text: str = ""
+    has_queued: bool = false
+    has_pending: bool = false
+}
+
+priv struct CompactTimer {
+    thread_id: str
+    after_run: str
+    start: nova.protocol.Time
+    timer: u64
+}
+
+priv struct Compaction {
+    thread_id: str
+    after_run: str
+    has_begun: bool = false
+    is_cancelled: bool = false
+}
+
+/// Something for [[plan_compactions]] to look at.
+@derive(Eq)
+priv enum CompactAsk {
+    Everything
+    /// `again` plans anew even if nothing seems to have changed.
+    Thread { thread_id: str, again: bool }
+    Due { thread_id: str, after_run: str }
+}
+
+priv struct CompactState {
+    asks: Vec<CompactAsk> = []
+    /// A job looks at them. There's one at a time, so that plans don't cross.
+    is_planning: bool = false
+    timers: Vec<CompactTimer> = []
+    /// Compactions whose time has come, as the thread and its last run.
+    due: Vec<(str, str)> = []
+    running: Vec<Compaction> = []
+    /// Threads with the run after which they were compacted.
+    silent: Map<str, str> = Map.new()
+}
+
+/// From when until when the thread may be compacted, or `.None` when it may not.
+priv fn compact_window(t: nova.protocol.Thread, last: LastTurn, now: nova.protocol.Time) -> Option<(nova.protocol.Time, nova.protocol.Time)> {
+    if is_blank(t.id) || t.archived || t.disposition == .Settled || t.settled { return .None }
+    if t.kind is .Subagent | .SideThread || !is_blank(t.parent_thread_id) { return .None }
+    if t.status is .Working | .Waiting || !is_blank(t.active_run_id) || last.has_queued || last.has_pending { return .None }
+    if last.status != .Completed || last.ended_at.is_zero() || last.silent { return .None }
+    if folded(last.last_user_text) == "/compact" { return .None }
+    let provider_id = folded(t.provider_id)
+    if folded(last.provider_id) != provider_id || is_blank(last.provider_session_id) { return .None }
+
+    let expires = match provider_id {
+        "claude" => {
+            let .Some(at) = t.cache_expires else { return .None }
+            if at.is_zero() { return .None }
+            at.utc()
+        },
+        "antigravity" => {
+            let .Some(u) = t.context_usage else { return .None }
+            if u.used_tokens < MIN_IDLE_COMPACT_TOKENS || !is_gemini(first_of([t.model_id.clone(), last.model_id.clone()])) { return .None }
+            if !is_blank(last.model_id) && !is_gemini(last.model_id) { return .None }
+            last.ended_at.utc().add_nanos(CACHE_TTL_NS)
+        },
+        _ => return .None,
+    }
+    let start = expires.add_nanos(0 - CACHE_TTL_NS / 10)
+    let end = start.add_nanos(COMPACT_LAPSE_NS)
+    if t.disposition == .Snoozed && t.snoozed_until is .Some(until) && until > start { start = until.utc() }
+    if start < end && now < end { .Some((start, end)) } else { .None }
+}
+
+/// Antigravity also has other models, without such a cache.
+priv fn is_gemini(model: str) -> bool { folded(model).starts_with("gemini") }
+
+priv fn load_last_turn(c: Core, t: nova.protocol.Thread) -> Option<LastTurn> needs { Deps } {
+    let runs = (try nova.store.list_runs(t.id)).ok() ?? []
+    if runs.is_empty() { return .None }
+    let run = runs[runs.len() - 1].clone()
+    let ended = run.completed_at ?? nova.protocol.Time {}
+    if ended.is_zero() { ended = t.last_turn_ended_at ?? nova.protocol.Time {} }
+    let said: str = ""
+    if (try nova.store.list_messages(nova.protocol.MessageListParams { thread_id: t.id.clone(), limit: 20 })) is .Ok(page) {
+        for m in page.messages.items { if m.role == .User { said = m.text.clone() } }
+    }
+    let session = trimmed(run.provider_session_id)
+    if session.is_empty() { session = resumable_session(c, t.id, t.provider_id) }
+    let silent = c.state.with { mut st => !run.id.is_empty() && st.upkeep.compact.silent.lookup(t.id) == .Some(run.id.clone()) }
+    .Some(LastTurn {
+        run_id: run.id.clone(), provider_id: run.provider_id.clone(), model_id: run.model_id.clone(), provider_session_id: session, status: run.status.clone(),
+        ended_at: ended.utc(), silent, last_user_text: said, has_queued: !((try nova.store.list_queued_messages(t.id)).ok() ?? []).is_empty(),
+        has_pending: (pending_requests(t.id) ?? 0) > 0,
+    })
+}
+
+/// The thread as it is, its last turn, and when it may be compacted.
+priv struct CompactPlan {
+    thread: nova.protocol.Thread
+    last: LastTurn
+    start: nova.protocol.Time
+    end: nova.protocol.Time
+}
+
+priv fn plan_of(c: Core, thread_id: str) -> Option<CompactPlan> needs { Deps } {
+    let found = (try nova.store.get_thread(thread_id)).ok()
+    let .Some(t) = found else { return .None }
+    // Most threads are ruled out here, before their history is read.
+    if !(folded(t.provider_id) is "claude" | "antigravity") { return .None }
+    let .Some(last) = load_last_turn(c, t) else { return .None }
+    let .Some((start, end)) = compact_window(t, last, nova.store.now()) else { return .None }
+    .Some(CompactPlan { thread: t.clone(), last, start, end })
+}
+
+// --- Planning ---
+
+priv fn set_idle_compaction(c: Core, enabled: bool) needs { Deps } {
+    let changed = c.state.with { mut st => std.mem.replace<bool>(mut st.upkeep.idle_compaction, enabled) != enabled }
+    if changed { plan_later(c, .Everything) }
+}
 
 /// Has the thread's compaction planned again.
-priv fn thread_changed(_c: Core, _thread_id: str) needs { Deps } {}
+priv fn thread_changed(c: Core, thread_id: str) needs { Deps } {
+    if !is_blank(thread_id) { plan_later(c, .Thread { thread_id: thread_id.clone(), again: false }) }
+}
+
+priv fn plan_later(c: Core, ask: CompactAsk) {
+    let start = c.state.with { mut st =>
+        if st.closed || st.upkeep.compact.asks.contains(ask) { return false }
+        // Turned off, there are no plans to change.
+        if !st.upkeep.idle_compaction && !(ask is .Everything) { return false }
+        st.upkeep.compact.asks.push(ask.clone())
+        !std.mem.replace<bool>(mut st.upkeep.compact.is_planning, true)
+    }
+    if start { push_job(c, .Part(.Upkeep(.PlanCompactions))) }
+}
+
+priv fn plan_compactions(c: Core) needs { Deps } {
+    loop {
+        let next = c.state.with { mut st =>
+            if st.closed { st.upkeep.compact.asks = [] }
+            let ask = (try st.upkeep.compact.asks.remove(0)).ok()
+            if ask is .None { st.upkeep.compact.is_planning = false }
+            ask
+        }
+        let .Some(ask) = next else { return }
+        match ask {
+            .Everything => plan_everything(c),
+            .Thread { thread_id, again } => plan_thread(c, thread_id, again),
+            .Due { thread_id, after_run } => c.state.with { mut st =>
+                if st.upkeep.compact.timers.any({ t => t.thread_id == thread_id && t.after_run == after_run }) {
+                    st.upkeep.compact.timers.retain({ t => t.thread_id != thread_id })
+                    st.upkeep.compact.due.retain({ d => d.0 != thread_id })
+                    st.upkeep.compact.due.push((thread_id.clone(), after_run.clone()))
+                }
+            },
+        }
+        start_due_compactions(c)
+    }
+}
+
+/// Drops the thread's plan, if it has one.
+priv fn drop_plan(mut st: State, thread_id: str) {
+    let timers: Vec<u64> = []
+    for t in st.upkeep.compact.timers { if t.thread_id == thread_id { timers.push(t.timer) } }
+    for id in timers { drop_timer(mut st, id) }
+    st.upkeep.compact.timers.retain({ t => t.thread_id != thread_id })
+    st.upkeep.compact.due.retain({ d => d.0 != thread_id })
+}
+
+priv fn plan_everything(c: Core) needs { Deps } {
+    let wanted: Vec<str> = []
+    if c.state.with({ mut st => st.upkeep.idle_compaction }) {
+        let all = try nova.store.list_idle_compact_candidates()
+        match all { .Ok(threads) => for t in threads { wanted.push(t.id.clone()) }, .Err(_) => return }
+    }
+    let planned = c.state.with { mut st =>
+        let out = [t.thread_id.clone() for t in st.upkeep.compact.timers]
+        for d in st.upkeep.compact.due { out.push(d.0.clone()) }
+        out
+    }
+    for id in planned { if !wanted.contains(id) { c.state.with { mut st => drop_plan(mut st, id) } } }
+    for id in wanted { plan_thread(c, id, true) }
+}
+
+priv fn plan_thread(c: Core, thread_id: str, again: bool) needs { Deps } {
+    if c.state.with({ mut st => st.upkeep.compact.running.any({ r => r.thread_id == thread_id }) }) { return }
+    let plan = if c.state.with({ mut st => st.upkeep.idle_compaction }) { plan_of(c, thread_id) } else { Option<CompactPlan>.None }
+    let .Some(p) = plan else {
+        c.state.with { mut st => drop_plan(mut st, thread_id) }
+        return
+    }
+    let run = p.last.run_id.clone()
+    let wait = p.start.sub(nova.store.now())
+    let at = std.sys.Clock.now() + std.num.max<i64>(wait, 0).to_u64()
+    c.state.with { mut st =>
+        let same = st.upkeep.compact.timers.any({ t => t.thread_id == thread_id && t.after_run == run && t.start == p.start })
+            || st.upkeep.compact.due.any({ d => d.0 == thread_id && d.1 == run })
+        if same && !again { return }
+        drop_plan(mut st, thread_id)
+        if wait <= 0 { st.upkeep.compact.due.push((thread_id.clone(), run.clone())); return }
+        let timer = set_timer(mut st, at, .Part(.Upkeep(.CompactionDue { thread_id: thread_id.clone(), after_run: run.clone() })))
+        st.upkeep.compact.timers.push(CompactTimer { thread_id: thread_id.clone(), after_run: run.clone(), start: p.start, timer })
+    }
+    ring(c)
+}
+
+/// Starts what is due, what expires first before the rest, but only two at a time.
+priv fn start_due_compactions(c: Core) needs { Deps } {
+    loop {
+        let due = c.state.with { mut st =>
+            if st.closed || !st.upkeep.idle_compaction || st.upkeep.compact.running.len() >= MAX_COMPACTIONS { Vec.new<(str, str)>() } else { st.upkeep.compact.due.clone() }
+        }
+        let first: Option<(str, str, nova.protocol.Time)> = .None
+        for (id, after_run) in due {
+            let plan = plan_of(c, id)
+            if plan is .Some(p) && p.last.run_id == after_run && nova.store.now() >= p.start {
+                if first is .None || (first is .Some(f) && p.end < f.2) { first = .Some((id.clone(), after_run.clone(), p.end)) }
+                continue
+            }
+            c.state.with { mut st => drop_plan(mut st, id) }
+            plan_thread(c, id, true)
+        }
+        let .Some((id, after_run, _)) = first else { return }
+        c.state.with { mut st =>
+            drop_plan(mut st, id)
+            st.upkeep.compact.running.push(Compaction { thread_id: id.clone(), after_run: after_run.clone() })
+        }
+        push_job(c, .Part(.Upkeep(.Compact { thread_id: id, after_run })))
+    }
+}
+
+// --- Compacting ---
+
+priv fn compact_key(thread_id: str) -> str { "compact:$thread_id" }
+
+/// Whether the thread's compaction should go on.
+priv fn may_compact(c: Core, thread_id: str) -> bool {
+    c.state.with { mut st =>
+        if st.closed || !st.upkeep.idle_compaction { return false }
+        if st.upkeep.compact.running.any({ r => r.thread_id == thread_id && r.is_cancelled }) { return false }
+        // Whoever holds the thread may be about to start a turn, which would share the conversation.
+        if st.locks.any({ l => l.refs > 0 && l.key == thread_id }) { return false }
+        // One whose provider has begun a turn of its own is busy too.
+        match current_index(st, thread_id) { .Some(i) => st.sessions[i].run_id.is_empty() && st.sessions[i].follow_up == 0, .None => true }
+    }
+}
 
 /// Ends a silent compaction of the thread, and waits up to 3 seconds for its session to be over.
-priv fn preempt_idle_compaction(_c: Core, _thread_id: str) needs { Deps } {}
+priv fn preempt_idle_compaction(c: Core, thread_id: str) needs { Deps } {
+    let running = c.state.with { mut st =>
+        for r in mut st.upkeep.compact.running {
+            if r.thread_id == thread_id {
+                r.is_cancelled = true
+                // One that is still queued looks at this first.
+                return r.has_begun
+            }
+        }
+        false
+    }
+    if !running { return }
+    let _ = cancel_aside(c, compact_key(thread_id))
+    let give_up = std.sys.Clock.now() + PREEMPT_WAIT_NS
+    while std.sys.Clock.now() < give_up && !std.tasks.scope_cancelled() {
+        if !c.state.with({ mut st => st.upkeep.compact.running.any({ r => r.thread_id == thread_id }) }) { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+priv fn run_compaction(c: Core, thread_id: str, after_run: str) needs { Deps } {
+    c.state.with { mut st => for r in mut st.upkeep.compact.running { if r.thread_id == thread_id { r.has_begun = true } } }
+    compact_silently(c, thread_id, after_run)
+    let at = std.sys.Clock.now() + BUSY_WAIT_NS
+    let done = c.state.with { mut st =>
+        st.upkeep.compact.running.retain({ r => r.thread_id != thread_id })
+        let done = st.upkeep.compact.silent.lookup(thread_id) == .Some(after_run.clone())
+        if !done && !st.closed { let _ = set_timer(mut st, at, .Part(.Upkeep(.PlanAgain(thread_id.clone())))) }
+        done
+    }
+    // The next in line may start.
+    if done { plan_later(c, .Thread { thread_id: thread_id.clone(), again: true }) } else { ring(c) }
+}
+
+/// The run was compacted after, or can't be: either way, not again.
+priv fn mark_compacted(c: Core, thread_id: str, run_id: str) needs { Deps } {
+    c.state.with { mut st => st.upkeep.compact.silent.insert(thread_id.clone(), run_id.clone()) }
+    let _ = try nova.store.update_thread_cache_expires(thread_id, .None)
+}
+
+/// Takes the thread's parked session away and waits for its end, so that two processes don't work on
+/// one conversation. `false` if the thread is busy after all.
+priv fn evict_session(c: Core, thread_id: str) -> bool needs { Deps } {
+    let parked = c.state.with { mut st =>
+        let .Some(i) = current_index(st, thread_id) else { return Option<Option<(u64, nova.provider.Session)>>.Some(.None) }
+        if !st.sessions[i].run_id.is_empty() || st.sessions[i].follow_up != 0 || st.sessions[i].settling { return .None }
+        st.sessions[i].detached = true
+        .Some(.Some((st.sessions[i].id, st.sessions[i].session)))
+    }
+    let .Some(found) = parked else { return false }
+    if found is .Some((sid, session)) {
+        nova.provider.Providers.cancel(session)
+        while c.state.with({ mut st => session_index(st, sid).is_some() }) && may_compact(c, thread_id) { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    true
+}
+
+priv fn compact_silently(c: Core, thread_id: str, after_run: str) needs { Deps } {
+    if !may_compact(c, thread_id) { return }
+    let plan = plan_of(c, thread_id)
+    let .Some(p) = plan else { return }
+    if p.last.run_id != after_run || nova.store.now() < p.start { return }
+    let t = p.thread.clone()
+    if !nova.provider.Providers.drivers().contains(t.provider_id) {
+        mark_compacted(c, t.id, after_run)
+        return
+    }
+    if !evict_session(c, t.id) || !may_compact(c, t.id) { return }
+
+    let mcp = prepare_mcp(t)
+    let pool = nova.server.engine.Hooks.session_routing(t.provider_id, t.id)
+    let env = session_env(t)
+    for (name, value) in pool.env { env.insert(name.clone(), value.clone()) }
+    let model = first_of([t.model_id.clone(), p.last.model_id.clone()])
+    let was_sent = false
+    let answer = ask_aside(c, SideQuestion {
+        key: compact_key(t.id), provider_id: t.provider_id.clone(), timeout_ms: COMPACT_TIMEOUT_MS,
+        req: nova.provider.SessionRequest {
+            thread_id: t.id.clone(), provider_session_id: p.last.provider_session_id.clone(), cwd: thread_dir(t), model: model.clone(), effort: t.effort.clone(),
+            speed: t.speed.clone(), permission_mode: t.permission_mode.clone(), mcp_config_path: mcp.path.clone(), codex_mcp_args: mcp.codex_args.clone(), env,
+            extra_args: pool.extra_args.clone(), resume_only: true, cache_expires: t.cache_expires ?? nova.protocol.Time {},
+        },
+        turn: nova.provider.TurnInput { text: "/compact", model },
+    }, { =>
+        was_sent = may_compact(c, t.id)
+        was_sent
+    })
+    let interrupted = c.state.with { mut st => st.closed || st.upkeep.compact.running.any({ r => r.thread_id == t.id && r.is_cancelled }) }
+    if interrupted || (!was_sent && answer.error is .None) { return }
+    mark_compacted(c, t.id, after_run)
+    if answer.outcome is .Some(_) && answer.context is .Some(_) {
+        let _ = try nova.store.update_thread_context_usage(t.id, answer.context)
+        hint_thread(t)
+    }
+}

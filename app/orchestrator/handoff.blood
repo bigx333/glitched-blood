@@ -1,5 +1,482 @@
-/// Summarizes a thread for a provider that starts on it anew. Not ported yet: `handoff.go`.
+/// Summarizes a thread for a provider that starts on it anew: the first turn after a switch carries
+/// what came before, cut to a budget, with the IDs of what was left out. The text goes to models, so
+/// it's the original's to the byte.
 namespace nova.orchestrator
 
+priv const HANDOFF_BUDGET: i64 = 12_000
+/// The latest turns are kept whole if they fit.
+priv const HANDOFF_RECENT_TURNS: i64 = 3
+priv const HANDOFF_TOOL_CHARS: i64 = 400
+priv const EARLIER_USER_CHARS: i64 = 180
+priv const EARLIER_REPLY_CHARS: i64 = 240
+priv const HANDOFF_MAX_MESSAGES: i64 = 1000
+
+/// Sizes in characters. What isn't positive is the default.
+@derive(Copy, Eq, nova.protocol.Wire)
+priv struct HandoffLimits {
+    budget: i64 = 0
+    recent_turns: i64 = 0
+    tool_chars: i64 = 0
+}
+
+/// A thread's history, and which part of it is the turn that starts.
+@derive(nova.protocol.Wire)
+priv struct HandoffInput {
+    thread: nova.protocol.Thread = nova.protocol.Thread {}
+    provider_id: str = ""
+    run_id: str = ""
+    user_message_id: str = ""
+    reply_id: str = ""
+    runs: Vec<nova.protocol.Run> = []
+    messages: Vec<nova.protocol.Message> = []
+    items: Vec<nova.protocol.TurnItem> = []
+    diffs: Vec<nova.protocol.TurnDiff> = []
+}
+
 /// What came before the turn `p`, or "" on a thread without history.
-priv fn handoff_preamble(_c: Core, _t: nova.protocol.Thread, _p: TurnStart, _assistant_message_id: str) -> str needs { Deps } { "" }
+priv fn handoff_preamble(_c: Core, t: nova.protocol.Thread, p: TurnStart, assistant_message_id: str) -> str needs { Deps } {
+    let messages = match (try handoff_messages(t.id)) { .Ok(all) => all, .Err(_) => return "" }
+    context_handoff(HandoffInput {
+        thread: t.clone(), provider_id: p.provider_id.clone(), run_id: p.run_id.clone(), user_message_id: p.user_message_id.clone(),
+        reply_id: assistant_message_id.clone(), messages,
+        runs: (try nova.store.list_runs(t.id)).ok() ?? [],
+        items: (try nova.store.list_turn_items(t.id, "")).ok() ?? [],
+        diffs: (try nova.store.list_turn_diffs(t.id)).ok() ?? [],
+    }, HandoffLimits {})
+}
+
+/// The thread's newest messages, oldest first.
+priv fn handoff_messages(thread_id: str) -> Vec<nova.protocol.Message> needs { Deps } fails { nova.store.Error } {
+    let pages: Vec<Vec<nova.protocol.Message>> = []
+    let before: str = ""
+    let total: i64 = 0
+    while total < HANDOFF_MAX_MESSAGES {
+        let page = nova.store.list_messages(nova.protocol.MessageListParams {
+            thread_id: thread_id.clone(), before_id: before.clone(), limit: std.num.min<i64>(250, HANDOFF_MAX_MESSAGES - total),
+        })?
+        if page.messages.items.is_empty() { break }
+        total += page.messages.items.len().to_i64()
+        before = page.messages.items[0].id.clone()
+        pages.push(page.messages.items.clone())
+        if !page.has_more || before.is_empty() { break }
+    }
+    pages.reverse()
+    let out: Vec<nova.protocol.Message> = []
+    for page in pages { for m in page { out.push(m.clone()) } }
+    out
+}
+
+// --- The history as turns ---
+
+priv struct HandoffTurn {
+    index: i64 = 0
+    run_id: str = ""
+    provider_id: str = ""
+    status: nova.protocol.RunStatus = .Unknown("")
+    messages: Vec<nova.protocol.Message> = []
+    items: Vec<nova.protocol.TurnItem> = []
+    diffs: Vec<nova.protocol.TurnDiff> = []
+    touched: Vec<str> = []
+}
+
+/// A message or item that was cut or left out, for the new agent to read on demand.
+priv struct Omitted {
+    id: str
+    kind: str
+    turn: i64
+    label: str
+    chars: i64
+}
+
+priv fn omit(mut all: Vec<Omitted>, id: str, kind: str, turn: i64, label: str, chars: i64) {
+    let key = trimmed(id)
+    if key.is_empty() || all.any({ o => o.id == key }) { return }
+    all.push(Omitted { id: key, kind: kind.clone(), turn, label: label.clone(), chars })
+}
+
+priv fn chars_of(s: str) -> i64 { std.text.char_count(s).to_i64() }
+
+/// `s` in at most `max` characters, the last an ellipsis if it was cut.
+priv fn cut_text(s: str, max: i64) -> str {
+    if max <= 0 || chars_of(s) <= max { return s.clone() }
+    if max == 1 { return "…" }
+    let kept: str = ""
+    let n: i64 = 0
+    for ch in s.chars() {
+        if n == max - 1 { break }
+        kept.push_char(ch)
+        n += 1
+    }
+    "${trim_right_of(kept, " \t\n\r")}…"
+}
+
+/// `s` on one line.
+priv fn flat_text(s: str) -> str { single_spaced(trimmed(s)) }
+
+priv fn omit_message(mut all: Vec<Omitted>, m: nova.protocol.Message, kind: str, turn: i64) {
+    let text = trimmed(m.text)
+    omit(mut all, m.id, kind, turn, cut_text(flat_text(text), 60), chars_of(text))
+}
+
+priv fn item_title(it: nova.protocol.TurnItem) -> str { first_of([trimmed(it.title), trimmed(it.tool_name), it.kind.text()]) }
+
+/// How long an item's whole output is. The journal knows, if it was too long for the preview.
+priv fn item_chars(it: nova.protocol.TurnItem) -> i64 { std.num.max<i64>(it.journal_length, chars_of(it.output_preview)) }
+
+priv fn omit_item(mut all: Vec<Omitted>, it: nova.protocol.TurnItem, turn: i64) { omit(mut all, it.id, it.kind.text(), turn, item_title(it), item_chars(it)) }
+
+priv fn omit_turn(mut all: Vec<Omitted>, t: HandoffTurn) {
+    for m in t.messages { if !is_blank(m.text) { omit_message(mut all, m, "${m.role.text()}_message", t.index) } }
+    for it in t.items { if item_chars(it) > 0 { omit_item(mut all, it, t.index) } }
+}
+
+priv fn add_path(mut all: Vec<str>, path: str) {
+    let p = trimmed(path)
+    if !p.is_empty() && !all.contains(p) { all.push(p) }
+}
+
+/// The providers that worked on the thread, in order.
+priv fn earlier_providers(x: HandoffInput) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in x.runs { if r.id != x.run_id { add_path(mut out, r.provider_id) } }
+    if out.is_empty() && trimmed(x.thread.provider_id) != trimmed(x.provider_id) { add_path(mut out, x.thread.provider_id) }
+    out
+}
+
+/// Whether a message without a run begins a turn: a question does, and a second reply.
+priv fn begins_turn(turns: Vec<HandoffTurn>, m: nova.protocol.Message) -> bool {
+    if turns.is_empty() || m.role == .User { return true }
+    m.role == .Assistant && turns[turns.len() - 1].messages.any({ x => x.role == .Assistant })
+}
+
+priv fn turn_of(by_run: Map<str, u64>, by_message: Map<str, u64>, run_id: str, message_id: str) -> Option<u64> {
+    if !run_id.is_empty() { if by_run.lookup(run_id) is .Some(i) { return .Some(i) } }
+    if message_id.is_empty() { .None } else { by_message.lookup(message_id) }
+}
+
+priv fn handoff_turns(x: HandoffInput) -> Vec<HandoffTurn> {
+    let turns: Vec<HandoffTurn> = []
+    let by_run: Map<str, u64> = Map.new()
+    let by_message: Map<str, u64> = Map.new()
+    for m in x.messages {
+        if m.id == x.user_message_id || m.id == x.reply_id || (!x.run_id.is_empty() && m.run_id == x.run_id) || m.status == "streaming" { continue }
+        if is_blank(m.text) && m.attachments.is_empty() { continue }
+        let at: u64 = 0
+        if m.run_id.is_empty() {
+            // Imported history has no runs.
+            if begins_turn(turns, m) { turns.push(HandoffTurn {}) }
+            at = turns.len() - 1
+        } else if by_run.lookup(m.run_id) is .Some(i) {
+            at = i
+        } else {
+            at = turns.len()
+            let t = HandoffTurn { run_id: m.run_id.clone() }
+            // Of runs with the same ID the last one counts.
+            for r in x.runs { if r.id == m.run_id { t.provider_id = r.provider_id.clone(); t.status = r.status.clone() } }
+            turns.push(t)
+            by_run.insert(m.run_id.clone(), at)
+        }
+        turns[at].messages.push(m.clone())
+        if !m.id.is_empty() { by_message.insert(m.id.clone(), at) }
+    }
+    for it in x.items {
+        if (!x.run_id.is_empty() && it.run_id == x.run_id) || turns.is_empty() { continue }
+        // What belongs to no turn, such as a notification, goes to the latest.
+        let at = turn_of(by_run, by_message, it.run_id, it.message_id) ?? turns.len() - 1
+        turns[at].items.push(it.clone())
+    }
+    for d in x.diffs {
+        if !x.run_id.is_empty() && d.run_id == x.run_id { continue }
+        let at = turn_of(by_run, by_message, d.run_id, "")
+        if at is .None && d.turn_index > 0 && d.turn_index <= turns.len().to_i64() { at = .Some((d.turn_index - 1).to_u64()) }
+        if at is .Some(i) { turns[i].diffs.push(d.clone()) }
+    }
+    for i in 0..turns.len() {
+        turns[i].index = i.to_i64() + 1
+        let touched: Vec<str> = []
+        for d in turns[i].diffs { for p in d.changed_paths { add_path(mut touched, p) } }
+        for it in turns[i].items { for p in it.touched_paths { add_path(mut touched, p) } }
+        turns[i].touched = touched
+    }
+    turns
+}
+
+/// Whether the history has a turn worth telling of: one that completed, imported messages, or a reply
+/// of another provider. Only failed attempts of the same provider aren't.
+priv fn has_history(turns: Vec<HandoffTurn>, provider_id: str) -> bool {
+    let next = trimmed(provider_id)
+    for t in turns {
+        if t.status == .Completed { return true }
+        if t.run_id.is_empty() && t.messages.any({ m => m.status == "" || m.status == "complete" }) { return true }
+        if !t.provider_id.is_empty() && !next.is_empty() && !std.text.eq_fold(t.provider_id, next) {
+            if t.messages.any({ m => m.role == .Assistant && !is_blank(m.text) }) { return true }
+        }
+    }
+    false
+}
+
+// --- The text ---
+
+/// The summary, or "" when there's nothing to tell.
+priv fn context_handoff(x: HandoffInput, given: HandoffLimits) -> str {
+    let budget = if given.budget <= 0 { HANDOFF_BUDGET } else { given.budget }
+    let recent_turns = if given.recent_turns <= 0 { HANDOFF_RECENT_TURNS } else { given.recent_turns }
+    let tool_chars = if given.tool_chars <= 0 { HANDOFF_TOOL_CHARS } else { given.tool_chars }
+    let turns = handoff_turns(x)
+    if turns.is_empty() || !has_history(turns, x.provider_id) { return "" }
+
+    let header = handoff_header(x, turns.len())
+    if chars_of(header) >= budget { return cut_text(header, budget) }
+    let split = std.u64.saturating_sub(turns.len(), recent_turns.to_u64())
+    let remaining = budget - chars_of(header) - 2
+    if remaining <= 0 { return header }
+
+    // Part of the budget is for the list of what is left out.
+    let reserve = remaining * 3 / 10
+    if reserve < 480 && remaining > 960 { reserve = 480 }
+    reserve = std.num.min<i64>(reserve, 2800)
+    let body = remaining - reserve
+    if body < 200 { body = remaining * 2 / 3 }
+
+    let omitted: Vec<Omitted> = []
+    let earlier: str = ""
+    if split > 0 {
+        let share = body * 32 / 100
+        if share < 260 && body > 520 { share = 260 }
+        earlier = earlier_section(turns.view_of()[0..split], share, mut omitted)
+    }
+    let used_by_earlier = if earlier.is_empty() { 0 } else { chars_of(earlier) + 2 }
+    let for_recent = body - used_by_earlier
+    if for_recent < 120 { for_recent = std.num.max<i64>(remaining - used_by_earlier - 240, 120) }
+    let recent = recent_section(turns.view_of()[split..turns.len()], for_recent, tool_chars, mut omitted)
+
+    let parts: Vec<str> = [header]
+    for s in [earlier, recent] { if !s.is_empty() { parts.push(s.clone()) } }
+    if !omitted.is_empty() {
+        let rest = budget - chars_of(std.text.join(parts, "\n\n")) - 2
+        if rest > 80 {
+            let list = omitted_section(omitted, rest)
+            if !list.is_empty() { parts.push(list) }
+        }
+    }
+    cut_text(std.text.join(parts, "\n\n"), budget)
+}
+
+priv fn handoff_header(x: HandoffInput, turns: u64) -> str {
+    let earlier = earlier_providers(x)
+    let out: str = "# Context handoff (full_thread_summary)\n"
+    out.push("- Previous provider(s): ${if earlier.is_empty() { "unknown" } else { std.text.join(earlier, ", ") }}\n")
+    out.push("- New provider: ${first_of([trimmed(x.provider_id), "unknown"])}\n")
+    let t: view nova.protocol.Thread = x.thread
+    let title = first_of([trimmed(t.title), trimmed(t.code), t.id.clone()])
+    if !t.id.is_empty() && title != t.id { out.push("- Thread: $title (${t.id})\n") } else if !title.is_empty() { out.push("- Thread: $title\n") }
+    if !is_blank(t.branch) { out.push("- Branch: ${trimmed(t.branch)}\n") }
+    if !is_blank(t.worktree_path) { out.push("- Worktree: ${trimmed(t.worktree_path)}\n") }
+    out.push("- Prior turns: $turns")
+    out
+}
+
+/// One line per turn, as many of the newest as fit.
+priv fn earlier_section(turns: [HandoffTurn], budget: i64, mut omitted: Vec<Omitted>) -> str {
+    if turns.len() == 0 || budget <= 0 { return "" }
+    let heading: str = "## Earlier turns summary"
+    let lines: Vec<str> = []
+    for t in turns { lines.push(earlier_line(t, mut omitted)) }
+    let used = chars_of(heading)
+    let first = lines.len()
+    while first > 0 && used + 1 + chars_of(lines[first - 1]) <= budget {
+        first -= 1
+        used += 1 + chars_of(lines[first])
+    }
+    for i in 0..first { omit_turn(mut omitted, turns[i]) }
+    let out = heading.clone()
+    if first > 0 { out.push("\n- ($first oldest turn(s) omitted from summary; see omitted itemIds below)") }
+    for i in first..lines.len() {
+        out.push("\n")
+        out.push(lines[i])
+    }
+    out
+}
+
+priv fn turn_label(t: HandoffTurn) -> str { if t.provider_id.is_empty() { "Turn ${t.index}" } else { "Turn ${t.index} (${t.provider_id})" } }
+
+priv fn earlier_line(t: HandoffTurn, mut omitted: Vec<Omitted>) -> str {
+    let parts: Vec<str> = []
+    // The first message of each side is shown.
+    let shown: Vec<nova.protocol.Message> = []
+    for m in t.messages {
+        if is_blank(m.text) || !(m.role is .User | .Assistant) { continue }
+        if shown.any({ s => s.role == m.role }) { omit_message(mut omitted, m, "${m.role.text()}_message", t.index) } else { shown.push(m.clone()) }
+    }
+    for (role, name, max) in [(nova.protocol.MessageRole.User, "User", EARLIER_USER_CHARS), (nova.protocol.MessageRole.Assistant, "Assistant", EARLIER_REPLY_CHARS)] {
+        for m in shown {
+            if m.role != role { continue }
+            if chars_of(trimmed(m.text)) > max { omit_message(mut omitted, m, "${role.text()}_message", t.index) }
+            parts.push("$name: ${cut_text(flat_text(m.text), max)}")
+        }
+    }
+    let files = files_text(t)
+    if !files.is_empty() { parts.push(files) }
+    for it in t.items { if item_chars(it) > 0 { omit_item(mut omitted, it, t.index) } }
+    "- ${turn_label(t)}: ${if parts.is_empty() { "(no text)" } else { std.text.join(parts, " | ") }}"
+}
+
+/// About how many characters a turn needs.
+priv fn turn_need(t: HandoffTurn) -> i64 {
+    let n: i64 = 40
+    for m in t.messages { n += 20 + chars_of(trimmed(m.text)) }
+    for it in t.items { n += 60 + std.num.min<i64>(chars_of(trimmed(it.output_preview)), 200) }
+    n
+}
+
+/// The latest turns, in full where they fit. The newest is written first, but leaves the others a
+/// share, so that one giant message doesn't starve them.
+priv fn recent_section(turns: [HandoffTurn], budget: i64, tool_chars: i64, mut omitted: Vec<Omitted>) -> str {
+    if turns.len() == 0 || budget <= 0 { return "" }
+    let heading: str = "## Recent turns (intact)"
+    let rem = budget - chars_of(heading)
+    if rem <= 40 {
+        for t in turns { omit_turn(mut omitted, t) }
+        return ""
+    }
+    let blocks: Vec<str> = []
+    for back in 0..turns.len() {
+        let i = turns.len() - 1 - back
+        let share = rem - 2
+        if i > 0 {
+            let need: i64 = 0
+            for older in turns[0..i] { need += turn_need(older) }
+            let kept = std.num.min<i64>(need, rem * i.to_i64() / (i.to_i64() + 1))
+            if kept > rem - 320 { kept = std.num.max<i64>(rem - 320, 0) }
+            if share - kept >= 240 { share -= kept }
+        }
+        if share <= 60 { omit_turn(mut omitted, turns[i]); continue }
+        let block = recent_turn(turns[i], share, tool_chars, mut omitted)
+        if block.is_empty() { continue }
+        rem -= 2 + chars_of(block)
+        blocks.push(block)
+    }
+    if blocks.is_empty() { return "" }
+    blocks.push(heading)
+    blocks.reverse()
+    std.text.join(blocks, "\n\n")
+}
+
+priv fn recent_turn(t: HandoffTurn, budget: i64, tool_chars: i64, mut omitted: Vec<Omitted>) -> str {
+    let out = "### ${turn_label(t)}"
+    let has_body = false
+    let rem = budget - chars_of(out)
+    // Some room for the tools when a message is huge.
+    let for_tools = std.num.min<i64>(std.num.min<i64>(t.items.len().to_i64() * 100, 300), rem / 4)
+    for i in 0..t.messages.len() {
+        let m = t.messages[i].clone()
+        let text = trimmed(m.text)
+        if text.is_empty() { continue }
+        let (name, kind): (str, str) = match m.role { .User => ("User", "user_message"), .Assistant => ("Assistant", "assistant_message"), _ => ("System", "system_message") }
+        let size = chars_of(text)
+        let prefix = "\n**$name**: "
+        let after = (t.messages.len() - i - 1).to_i64()
+        let avail = rem - for_tools - chars_of(prefix)
+        if avail < 60 { avail = rem - chars_of(prefix) }
+        if after > 0 && avail > 400 {
+            // A message that would starve the later ones gets its share only.
+            let share = std.num.max<i64>(avail / (after + 1), 300)
+            if size > share && size > avail - 240 { avail = share }
+        }
+        if avail < 60 {
+            omit_message(mut omitted, m, kind, t.index)
+            let note = "$prefix[omitted $size chars; itemId=${m.id}]"
+            if chars_of(note) <= rem {
+                out.push(note)
+                rem -= chars_of(note)
+            }
+            continue
+        }
+        has_body = true
+        if size <= avail {
+            out.push(prefix)
+            out.push(text)
+            rem -= chars_of(prefix) + size
+            continue
+        }
+        let keep = std.num.max<i64>(avail - chars_of("… [truncated $size->$avail chars; itemId=${m.id}]"), 32)
+        let line = "$prefix${cut_text(text, keep)} [truncated; total $size chars, itemId=${m.id}]"
+        out.push(line)
+        rem -= chars_of(line)
+        omit_message(mut omitted, m, kind, t.index)
+    }
+    let files = files_text(t)
+    if !files.is_empty() && chars_of(files) + 3 <= rem {
+        out.push("\n- $files")
+        rem -= chars_of(files) + 3
+    }
+    for it in t.items {
+        let (line, cut) = tool_line(it, rem, tool_chars)
+        if cut { omit_item(mut omitted, it, t.index) }
+        if chars_of(line) <= rem {
+            out.push(line)
+            rem -= chars_of(line)
+            has_body = true
+        } else if item_chars(it) > 0 {
+            omit_item(mut omitted, it, t.index)
+        }
+    }
+    if has_body { out } else { "" }
+}
+
+/// A tool call on one line, and whether its output isn't all there.
+priv fn tool_line(it: nova.protocol.TurnItem, rem: i64, tool_chars: i64) -> (str, bool) {
+    let line = "\n- Tool [${it.kind.text()}] ${item_title(it)}"
+    if !it.error.is_empty() { line.push(" (error: ${cut_text(flat_text(it.error), 140)})") }
+    if !it.touched_paths.is_empty() { line.push(" [files: ${std.text.join(it.touched_paths, ", ")}]") }
+    let preview = trimmed(it.output_preview)
+    if preview.is_empty() { return (line, item_chars(it) > 0) }
+    let max = std.num.min<i64>(tool_chars, rem - chars_of(line) - 32)
+    if max < 48 { return (line, true) }
+    if chars_of(preview) > max || preview.len().to_i64() < it.journal_length {
+        line.push(": ${cut_text(flat_text(preview), max)} [itemId=${it.id}, ${item_chars(it)} chars]")
+        return (line, true)
+    }
+    line.push(": ${flat_text(preview)}")
+    (line, false)
+}
+
+/// The IDs of what is missing, the newest turns and the longest texts first.
+priv fn omitted_section(all: Vec<Omitted>, budget: i64) -> str {
+    let out: str = "## Omitted or truncated items\nSome earlier messages or large outputs were shortened to fit the handoff budget. Inspect any omitted item on demand via `thread_read_item(itemId, textOffset)`."
+    if chars_of(out) > budget { return cut_text(out, budget) }
+    let sorted = all.clone()
+    sorted.sort_by { a, b => if a.turn != b.turn { b.turn.cmp(a.turn) } else { b.chars.cmp(a.chars) } }
+    let used = chars_of(out)
+    for i in 0..sorted.len() {
+        let o = sorted[i].clone()
+        let label = cut_text(flat_text(o.label), 40)
+        let line = "\n- `itemId=${o.id}` (${o.kind}, turn ${o.turn}, ${o.chars} chars)${if label.is_empty() { "" } else { ": $label" }}"
+        // Room for the last line, unless this is it.
+        let tail_room: i64 = if i + 1 < sorted.len() { 36 } else { 0 }
+        if used + chars_of(line) + tail_room > budget {
+            let tail = "\n- ... and ${sorted.len() - i} more omitted item(s)"
+            if used + chars_of(tail) <= budget { out.push(tail) }
+            break
+        }
+        out.push(line)
+        used += chars_of(line)
+    }
+    out
+}
+
+priv fn files_text(t: HandoffTurn) -> str {
+    let (added, deleted): (i64, i64) = (0, 0)
+    for d in t.diffs {
+        added += d.stats.additions
+        deleted += d.stats.deletions
+    }
+    if t.touched.is_empty() && added == 0 && deleted == 0 { return "" }
+    let out: str = "Touched files: "
+    if t.touched.is_empty() { out.push("(diff)") } else {
+        out.push(std.text.join(t.touched.slice(0, std.num.min<u64>(t.touched.len(), 8)), ", "))
+        if t.touched.len() > 8 { out.push(" (+${t.touched.len() - 8} more)") }
+    }
+    if added > 0 || deleted > 0 { out.push(" (+$added/-$deleted)") }
+    out
+}

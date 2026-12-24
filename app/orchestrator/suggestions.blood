@@ -1,17 +1,211 @@
-/// Guesses at the user's next message, kept in memory only. Not ported yet: `prompt_suggestions.go`.
+/// Guesses at the user's next message, kept in memory only. Some providers make them; for the others
+/// a small model is asked after each run.
 namespace nova.orchestrator
+
+priv const MAX_GUESSES: u64 = 256
+priv const GUESS_TIMEOUT_MS: u64 = 15_000
+priv const GUESS_MESSAGES: i64 = 4
+priv const GUESS_HISTORY_CHARS: i64 = 2500
+
+/// A question to a model about a thread's next message.
+priv struct Guess {
+    id: u64
+    thread_id: str
+    run_id: str
+    provider_id: str
+    model_id: str
+    cwd: str
+}
+
+priv struct GuessState {
+    /// The one used last at the end.
+    kept: Vec<nova.protocol.PromptSuggestionDelta> = []
+    /// Threads and the [[Guess]] they wait for. One that isn't here is no longer wanted.
+    running: Vec<(str, u64)> = []
+}
 
 /// Whether a thread of this kind gets suggestions.
 priv fn may_suggest(t: nova.protocol.Thread) -> bool { !t.archived && (t.kind is .Thread | .Captain | .SideThread || t.kind.text().is_empty()) }
 
-priv fn set_suggestions(c: Core, enabled: bool) needs { Deps } { c.state.with { mut st => st.upkeep.suggestions = enabled } }
+priv fn guess_key(id: u64) -> str { "guess:$id" }
 
-priv fn prompt_suggestion(_c: Core, _thread_id: str) -> Option<nova.protocol.PromptSuggestionDelta> needs { Deps } { .None }
+priv fn publish_suggestion(c: Core, d: nova.protocol.PromptSuggestionDelta) needs { Deps } {
+    if is_closed(c) { return }
+    send_delta(nova.protocol.DeltaEvent {
+        kind: .PromptSuggestion, thread_id: d.thread_id.clone(), run_id: d.run_id.clone(), timestamp: nova.store.now(), prompt_suggestion: .Some(d.clone()),
+    })
+}
 
-priv fn clear_prompt_suggestion(_c: Core, _thread_id: str) needs { Deps } {}
+priv fn set_suggestions(c: Core, enabled: bool) needs { Deps } {
+    let (live, dropped, ids) = c.state.with { mut st =>
+        st.upkeep.suggestions = enabled
+        let live = [(s.thread_id.clone(), s.session) for s in st.sessions if !s.detached]
+        if enabled { return (live, Vec.new<nova.protocol.PromptSuggestionDelta>(), Vec.new<u64>()) }
+        let ids = [r.1 for r in st.upkeep.guesses.running]
+        st.upkeep.guesses.running = []
+        (live, std.mem.replace<Vec<nova.protocol.PromptSuggestionDelta>>(mut st.upkeep.guesses.kept, []), ids)
+    }
+    for (thread_id, session) in live {
+        let thread = if enabled { (try nova.store.get_thread(thread_id)).ok() } else { Option<nova.protocol.Thread>.None }
+        nova.provider.Providers.set_prompt_suggestions(session, thread is .Some(t) && may_suggest(t))
+    }
+    for id in ids { let _ = cancel_aside(c, guess_key(id)) }
+    for d in dropped { publish_suggestion(c, nova.protocol.PromptSuggestionDelta { thread_id: d.thread_id.clone() }) }
+}
+
+priv fn prompt_suggestion(c: Core, thread_id: str) -> Option<nova.protocol.PromptSuggestionDelta> needs { Deps } {
+    let id = trimmed(thread_id)
+    c.state.with { mut st =>
+        if !st.upkeep.suggestions { return Option<nova.protocol.PromptSuggestionDelta>.None }
+        let .Some(i) = st.upkeep.guesses.kept.find_index({ d => d.thread_id == id }) else { return .None }
+        let found = st.upkeep.guesses.kept[i].clone()
+        let _ = try st.upkeep.guesses.kept.remove(i)
+        st.upkeep.guesses.kept.push(found.clone())
+        .Some(found)
+    }
+}
+
+/// Keeps a guess that was cleaned up, in place of the thread's last one, and sends it. With `asked`,
+/// only while that question still stands.
+priv fn keep_suggestion(c: Core, d: nova.protocol.PromptSuggestionDelta, asked: u64) needs { Deps } {
+    let kept = c.state.with { mut st =>
+        if !st.upkeep.suggestions || st.closed { return false }
+        if asked != 0 && !st.upkeep.guesses.running.any({ r => r.1 == asked }) { return false }
+        st.upkeep.guesses.kept.retain({ k => k.thread_id != d.thread_id })
+        st.upkeep.guesses.kept.push(d.clone())
+        if st.upkeep.guesses.kept.len() > MAX_GUESSES { let _ = try st.upkeep.guesses.kept.remove(0) }
+        true
+    }
+    if kept { publish_suggestion(c, d) }
+}
+
+/// Forgets the thread's guess, also one that is being made.
+priv fn clear_prompt_suggestion(c: Core, thread_id: str) needs { Deps } {
+    let id = trimmed(thread_id)
+    let (asked, had) = c.state.with { mut st =>
+        let asked: u64 = 0
+        for r in st.upkeep.guesses.running { if r.0 == id { asked = r.1 } }
+        st.upkeep.guesses.running.retain({ r => r.0 != id })
+        let had = st.upkeep.guesses.kept.any({ d => d.thread_id == id })
+        st.upkeep.guesses.kept.retain({ d => d.thread_id != id })
+        (asked, had)
+    }
+    if asked != 0 { let _ = cancel_aside(c, guess_key(asked)) }
+    if had { publish_suggestion(c, nova.protocol.PromptSuggestionDelta { thread_id: id }) }
+}
+
+/// The run a guess may be shown after: the thread's latest, which has to be `run_id` unless that's
+/// empty, once it completed and nothing goes on or waits for the user.
+priv fn run_to_follow(c: Core, thread_id: str, run_id: str) -> Option<str> needs { Deps } {
+    let thread = (try nova.store.get_thread(thread_id)).ok()
+    if !(thread is .Some(t) && may_suggest(t)) || has_active_run(c, thread_id) || (pending_requests(thread_id) ?? 0) > 0 { return .None }
+    let runs = (try nova.store.list_runs(thread_id)).ok() ?? []
+    if runs.is_empty() { return .None }
+    let last = runs[runs.len() - 1].clone()
+    if last.status != .Completed || (!run_id.is_empty() && last.id != run_id) { .None } else { .Some(last.id) }
+}
 
 /// A provider predicted the next message after run `run_id`, or after its last one when that's empty.
-priv fn take_suggestion(_c: Core, _thread_id: str, _run_id: str, _text: str) needs { Deps } {}
+priv fn take_suggestion(c: Core, thread_id: str, run_id: str, text: str) needs { Deps } {
+    let clean = nova.provider.sanitize_prompt_suggestion(text)
+    if clean.is_empty() || !c.state.with({ mut st => st.upkeep.suggestions }) { return }
+    if run_to_follow(c, thread_id, trimmed(run_id)) is .Some(run) {
+        keep_suggestion(c, nova.protocol.PromptSuggestionDelta { thread_id: thread_id.clone(), run_id: run, text: clean }, 0)
+    }
+}
 
 /// A run ended well and nothing was queued: asks a model for a prediction if its provider makes none.
-priv fn suggest_after_run(_c: Core, _run: RunEnd) needs { Deps } {}
+priv fn suggest_after_run(c: Core, run: RunEnd) needs { Deps } {
+    if !c.state.with({ mut st => st.upkeep.suggestions && !st.closed }) || !may_suggest(run.thread) { return }
+    let caps = (try nova.provider.Providers.capabilities(run.provider_id)).ok()
+    if !(caps is .Some(k) && !k.prompt_suggestions) { return }
+    let thread_id = run.thread.id.clone()
+    let (id, old) = c.state.with { mut st =>
+        let old: u64 = 0
+        for r in st.upkeep.guesses.running { if r.0 == thread_id { old = r.1 } }
+        st.upkeep.guesses.running.retain({ r => r.0 != thread_id })
+        let id = take_id(mut st)
+        st.upkeep.guesses.running.push((thread_id.clone(), id))
+        (id, old)
+    }
+    if old != 0 { let _ = cancel_aside(c, guess_key(old)) }
+    push_job(c, .Part(.Upkeep(.Guess(Guess { id, thread_id, run_id: run.run_id.clone(), provider_id: run.provider_id.clone(), model_id: run.model_id.clone(), cwd: run.cwd.clone() }))))
+}
+
+priv fn is_guess_wanted(c: Core, id: u64) -> bool { c.state.with { mut st => !st.closed && st.upkeep.guesses.running.any({ r => r.1 == id }) } }
+
+priv fn guess_next(c: Core, g: Guess) needs { Deps } {
+    if is_guess_wanted(c, g.id) && ask_for_guess(c, g) is .Some(text) && run_to_follow(c, g.thread_id, g.run_id) is .Some(run) {
+        keep_suggestion(c, nova.protocol.PromptSuggestionDelta { thread_id: g.thread_id.clone(), run_id: run, text }, g.id)
+    }
+    c.state.with { mut st => st.upkeep.guesses.running.retain({ r => r.1 != g.id }) }
+}
+
+/// Asks a fast model of the provider, without tools and in a session of its own.
+priv fn ask_for_guess(c: Core, g: Guess) -> Option<str> needs { Deps } {
+    let thread = (try nova.store.get_thread(g.thread_id)).ok()
+    let .Some(t) = thread else { return .None }
+    let is_captain = t.kind == .Captain
+    let page = (try nova.store.list_messages(nova.protocol.MessageListParams { thread_id: t.id.clone(), limit: GUESS_MESSAGES })).ok()
+    let recent = guess_history(if page is .Some(got) { got.messages.items.clone() } else { [] }, is_captain, GUESS_HISTORY_CHARS)
+    if recent.is_empty() { return .None }
+    let model = fast_model((try nova.provider.Providers.models(g.provider_id)).ok() ?? [], g.model_id)
+    let a = ask_aside(c, SideQuestion {
+        key: guess_key(g.id), provider_id: g.provider_id.clone(), timeout_ms: GUESS_TIMEOUT_MS,
+        req: nova.provider.SessionRequest { thread_id: t.id.clone(), cwd: g.cwd.clone(), model: model.clone(), permission_mode: .Plan, is_captain },
+        turn: nova.provider.TurnInput { text: guess_prompt(recent, is_captain), model },
+    }, { => is_guess_wanted(c, g.id) })
+    if a.is_cancelled || a.has_strayed || a.error.is_some() || !(a.outcome is .Some(o) && o is "" | "settled" | "completed") { return .None }
+    let clean = nova.provider.sanitize_prompt_suggestion(nova.secrets.redact(a.text, nova.secrets.Vault.redact_values(t.id)))
+    if clean.is_empty() { .None } else { .Some(clean) }
+}
+
+priv fn guess_prompt(recent: str, is_captain: bool) -> str {
+    "${if is_captain { nova.provider.PROMPT_SUGGESTION_CAPTAIN_PROMPT } else { nova.provider.PROMPT_SUGGESTION_USER_PROMPT }}\n\nRecent conversation:\n$recent"
+}
+
+/// A "flash" model, best one that is enabled, or `fallback`.
+priv fn fast_model(models: Vec<nova.protocol.ModelInfo>, fallback: str) -> str {
+    let any: str = ""
+    for m in models {
+        let id = trimmed(m.id)
+        if id.is_empty() || !(std.text.lower(id).contains("flash") || std.text.lower(m.name).contains("flash")) { continue }
+        if m.enabled { return id }
+        if any.is_empty() { any = id }
+    }
+    if any.is_empty() { fallback.clone() } else { any }
+}
+
+/// The end of the conversation in at most `max` characters, a line per message.
+priv fn guess_history(messages: Vec<nova.protocol.Message>, is_captain: bool, max: i64) -> str {
+    let lines: Vec<str> = []
+    let rem = max
+    for back in 0..messages.len() {
+        let m = messages[messages.len() - 1 - back].clone()
+        let text = trimmed(m.text)
+        if text.is_empty() || !(m.role is .User | .Assistant) { continue }
+        let label = if m.role == .Assistant { "Assistant: " } else if is_captain { "Operator: " } else { "User: " }
+        let gap: i64 = if lines.is_empty() { 0 } else { 1 }
+        let avail = rem - chars_of(label) - gap
+        if avail <= 0 { break }
+        let line = "$label${text_end(text, avail)}"
+        rem -= chars_of(line) + gap
+        lines.push(line)
+    }
+    lines.reverse()
+    std.text.join(lines, "\n")
+}
+
+/// The last `max` characters of `s`, with an ellipsis before them if it was cut.
+priv fn text_end(s: str, max: i64) -> str {
+    let size = chars_of(s)
+    if size <= max { return s.clone() }
+    let skip = if max <= 3 { size - max } else { size - max + 3 }
+    let out: str = if max <= 3 { "" } else { "..." }
+    let n: i64 = 0
+    for ch in s.chars() {
+        if n >= skip { out.push_char(ch) }
+        n += 1
+    }
+    out
+}
