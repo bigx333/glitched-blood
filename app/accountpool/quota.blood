@@ -1,0 +1,490 @@
+/// What providers say about an account's usage windows, in response headers and from their usage
+/// endpoints, and what that means for routing.
+namespace nova.accountpool
+
+// Headers are pairs of a name in lower case and a value, in arrival order, as in
+// `nova.rpc.HttpRequest`.
+
+/// The first value of the header `name`, which must be in lower case.
+priv fn header_value(h: [(str, str)], name: str) -> Option<str> {
+    for f in h { if f.0 == name { return .Some(f.1.clone()) } }
+    .None
+}
+
+priv const CLAUDE_LIMIT_PREFIX: str = "anthropic-ratelimit-unified-"
+priv const WEEKLY_WINDOW_MINUTES: i64 = 10080
+
+/// The family whose weekly quota a model draws from.
+pub fn model_family(model: str) -> nova.protocol.PoolModelFamily {
+    let m = std.text.lower(model)
+    if m.contains("fable") { return .Fable }
+    if m.contains("sonnet") { return .Sonnet }
+    if m.contains("opus") { return .Opus }
+    if m.contains("haiku") { .Haiku } else { .Other }
+}
+
+/// Milliseconds since 1970 from seconds or milliseconds: anything below 1e12 is seconds.
+pub fn epoch_ms(v: f64) -> i64 { std.f64.round(if v < 1000000000000.0 { v * 1000.0 } else { v }).to_i64() }
+
+/// A finite number, written as Go's `strconv.ParseFloat` takes it.
+priv fn parse_number(text: str) -> Option<f64> {
+    let s: str = nova.protocol.trim_space(text).to_owned()
+    if s.starts_with("+") { s = s[1..].clone() }
+    if !has_digit(s) { return .None }
+    let v: Option<f64> = (try std.num.parse_f64(s)).ok()
+    if v is .Some(x) && std.f64.is_finite(x) { .Some(x) } else { .None }
+}
+
+/// Whether there is an ASCII digit, which leaves out "inf" and "nan".
+priv fn has_digit(s: str) -> bool {
+    for i in 0..s.len() { if std.text.is_ascii_digit(s.byte(i)) { return true } }
+    false
+}
+
+priv const MONTH_NAMES: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+/// `Fri, 15 Jan 2027 08:00:00 +0100`, or with a zone's name, which counts as UTC.
+priv fn parse_rfc1123(s: str) -> Option<nova.protocol.Time> {
+    let p = s.split(" ")
+    if p.len() != 6 || p[0].len() != 4 || !p[0].ends_with(",") || p[1].len() != 2 || p[2].len() != 3 { return .None }
+    let month = MONTH_NAMES.find(p[2]) ?? 1
+    if month % 3 != 0 { return .None }
+    let mm = month / 3 + 1
+    let zone = p[5]
+    let offset = if zone.starts_with("+") || zone.starts_with("-") {
+        if zone.len() != 5 { return .None }
+        "${zone[0..3]}:${zone[3..5]}"
+    } else {
+        "Z"
+    }
+    (try nova.protocol.Time.parse("${p[3]}-${if mm < 10 { "0" } else { "" }}$mm-${p[1]}T${p[4]}$offset")).ok()
+}
+
+/// A time in seconds or milliseconds since 1970, or as a date.
+pub fn parse_reset_ms(text: str) -> Option<i64> {
+    if parse_number(text) is .Some(n) { return .Some(epoch_ms(n)) }
+    let s: str = nova.protocol.trim_space(text).to_owned()
+    let t: Option<nova.protocol.Time> = (try nova.protocol.Time.parse(s)).ok()
+    if t is .Some(at) { return .Some(at.unix_millis()) }
+    if parse_rfc1123(s) is .Some(at) { .Some(at.unix_millis()) } else { .None }
+}
+
+/// How long a `Retry-After` value says to wait: seconds or a date, and 1 second for anything else.
+pub fn retry_after_ms(value: str, now_ms: i64) -> i64 {
+    if value.is_empty() { return 1000 }
+    if parse_number(value) is .Some(n) { return std.num.max(0, std.f64.ceil(n * 1000.0).to_i64()) }
+    if http.parse_date(value) is .Some(t) { std.num.max(0, t.ns / 1_000_000 - now_ms) } else { 1000 }
+}
+
+/// The scope and field of `anthropic-ratelimit-unified-7d_<scope>-<field>`.
+priv fn claude_scoped_name(name: str) -> Option<(str, str)> {
+    let prefix = "${CLAUDE_LIMIT_PREFIX}7d_"
+    if !name.starts_with(prefix) { return .None }
+    let rest: str = name[prefix.len()..].clone()
+    for field in ["utilization", "reset", "status"] {
+        let tail = "-$field"
+        if rest.ends_with(tail) && rest.len() > tail.len() { return .Some((rest[..rest.len() - tail.len()].clone(), field.clone())) }
+    }
+    .None
+}
+
+@derive(Default)
+priv struct ScopedLimit {
+    utilization: Option<f64>,
+    reset_at: Option<i64>,
+    status: str,
+}
+
+/// The weekly window of one model family, from the scope that sorts first.
+priv fn claude_scoped(h: [(str, str)]) -> Option<ScopedLimit> {
+    let first: Option<str> = .None
+    let out = ScopedLimit { utilization: .None, reset_at: .None, status: "" }
+    for f in h {
+        if claude_scoped_name(f.0) is .Some((scope, field)) {
+            if first is .Some(s) && s < scope { continue }
+            if first != .Some(scope.clone()) {
+                first = .Some(scope.clone())
+                out = ScopedLimit { utilization: .None, reset_at: .None, status: "" }
+            }
+            match field {
+                "utilization" => { out.utilization = parse_number(f.1) },
+                "reset" => { out.reset_at = parse_reset_ms(f.1) },
+                _ => { out.status = f.1.clone() },
+            }
+        }
+    }
+    if first is .Some(_) { .Some(out) } else { .None }
+}
+
+/// `a`, or `b` when it's none.
+priv fn first_some<T: std.Clone>(a: Option<T>, b: Option<T>) -> Option<T> { if a is .Some(_) { a.clone() } else { b.clone() } }
+
+/// `a`, or `b` when it's empty.
+priv fn or_text(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+priv fn claude_header(h: [(str, str)], suffix: str) -> Option<str> { header_value(h, "$CLAUDE_LIMIT_PREFIX$suffix") }
+
+/// Folds Anthropic's `anthropic-ratelimit-unified-*` headers into `prev`. What they leave out stays.
+pub fn quota_from_claude_headers(prev: nova.protocol.PoolQuota, h: [(str, str)], family: nova.protocol.PoolModelFamily, now_ms: i64) -> nova.protocol.PoolQuota {
+    let five_used = parse_number(claude_header(h, "5h-utilization") ?? "")
+    let five_reset = parse_reset_ms(claude_header(h, "5h-reset") ?? "")
+    let five_status = claude_header(h, "5h-status")
+    let seven_used = parse_number(claude_header(h, "7d-utilization") ?? "")
+    let seven_reset = parse_reset_ms(claude_header(h, "7d-reset") ?? "")
+    let seven_status = claude_header(h, "7d-status")
+    let claim = claude_header(h, "representative-claim")
+    let scoped = claude_scoped(h)
+    let q = prev.clone()
+    let old = prev.pool_quota_state
+    let s = old.clone()
+    s.limit_windows = nova.protocol.List.made(old.limit_windows.items.clone())
+    if scoped is .Some(w) {
+        let prior = old.family_weekly.get(family) ?? nova.protocol.PoolFamilyQuota {}
+        s.family_weekly.set(family, .Some(nova.protocol.PoolFamilyQuota {
+            utilization: first_some(w.utilization, prior.utilization),
+            reset_at: first_some(w.reset_at, prior.reset_at),
+            status: or_text(w.status, prior.status),
+            observed_at: now_ms,
+            source: .Header,
+        }))
+    }
+    s.five_hour_utilization = first_some(five_used, old.five_hour_utilization)
+    s.five_hour_reset_at = first_some(five_reset, old.five_hour_reset_at)
+    if five_status is .Some(t) { s.five_hour_status = t.clone() }
+    s.seven_day_utilization = first_some(seven_used, old.seven_day_utilization)
+    s.seven_day_reset_at = first_some(seven_reset, old.seven_day_reset_at)
+    if seven_status is .Some(t) { s.seven_day_status = t.clone() }
+    if claim is .Some(t) { s.representative_claim = t.clone() }
+    if five_used is .Some(_) || five_reset is .Some(_) || five_status is .Some(_) || seven_used is .Some(_) || seven_reset is .Some(_) || seven_status is .Some(_) || claim is .Some(_) || scoped is .Some(_) {
+        s.observed_at = .Some(now_ms)
+    }
+    q.pool_quota_state = s
+    q
+}
+
+/// Whether a 429 from Anthropic means that a window is used up, rather than that requests came too
+/// fast.
+pub fn is_claude_quota_rejection(h: [(str, str)]) -> bool {
+    for f in h {
+        if !std.text.eq_ignore_ascii_case(f.1, "rejected") { continue }
+        if f.0 == "${CLAUDE_LIMIT_PREFIX}5h-status" || f.0 == "${CLAUDE_LIMIT_PREFIX}7d-status" || claude_scoped_name(f.0) is .Some(_) { return true }
+    }
+    false
+}
+
+/// The text of a JSON string, or none for another value.
+priv fn raw_text(raw: Option<nova.protocol.RawJson>) -> Option<str> {
+    if raw is .Some(r) && r.text().starts_with("\"") { (try r.decode<str>()).ok() } else { .None }
+}
+
+/// The number in a JSON number or string.
+priv fn raw_number(raw: Option<nova.protocol.RawJson>) -> Option<f64> {
+    if raw_text(raw) is .Some(t) { return parse_number(t) }
+    if raw is .Some(r) { (try r.decode<f64>()).ok() } else { .None }
+}
+
+/// The time in a JSON number or string, in milliseconds since 1970.
+priv fn raw_reset(raw: Option<nova.protocol.RawJson>) -> Option<i64> {
+    if raw_text(raw) is .Some(t) { return parse_reset_ms(t) }
+    if raw_number(raw) is .Some(n) { .Some(epoch_ms(n)) } else { .None }
+}
+
+@derive(nova.protocol.Wire)
+priv struct UsageBucket {
+    utilization: Option<nova.protocol.RawJson> = .None,
+    @nova.protocol.Wire(name: "used_percentage") used_percentage: Option<nova.protocol.RawJson> = .None,
+    @nova.protocol.Wire(name: "usedPercentage") used_percentage_camel: Option<nova.protocol.RawJson> = .None,
+    @nova.protocol.Wire(name: "resets_at") resets_at: Option<nova.protocol.RawJson> = .None,
+    @nova.protocol.Wire(name: "reset_at") reset_at: Option<nova.protocol.RawJson> = .None,
+    @nova.protocol.Wire(name: "resetAt") reset_at_camel: Option<nova.protocol.RawJson> = .None,
+    status: Option<str> = .None,
+}
+
+@derive(nova.protocol.Wire)
+priv struct UsageModel { @nova.protocol.Wire(name: "display_name") display_name: Option<str> = .None }
+
+@derive(nova.protocol.Wire)
+priv struct UsageScope { model: Option<UsageModel> = .None }
+
+@derive(nova.protocol.Wire)
+priv struct UsageLimit {
+    kind: Option<str> = .None,
+    group: Option<str> = .None,
+    percent: Option<nova.protocol.RawJson> = .None,
+    @nova.protocol.Wire(name: "resets_at") resets_at: Option<nova.protocol.RawJson> = .None,
+    status: Option<str> = .None,
+    scope: Option<UsageScope> = .None,
+}
+
+@derive(nova.protocol.Wire)
+priv struct ClaudeUsage {
+    @nova.protocol.Wire(name: "five_hour") five_hour: Option<UsageBucket> = .None,
+    @nova.protocol.Wire(name: "seven_day") seven_day: Option<UsageBucket> = .None,
+    @nova.protocol.Wire(name: "seven_day_fable") seven_day_fable: Option<UsageBucket> = .None,
+    @nova.protocol.Wire(name: "seven_day_sonnet") seven_day_sonnet: Option<UsageBucket> = .None,
+    @nova.protocol.Wire(name: "seven_day_opus") seven_day_opus: Option<UsageBucket> = .None,
+    @nova.protocol.Wire(name: "seven_day_haiku") seven_day_haiku: Option<UsageBucket> = .None,
+    limits: Option<Vec<UsageLimit>> = .None,
+}
+
+/// A window from the usage endpoint, which counts in percent. None when it says nothing.
+priv fn usage_window(percent: Option<f64>, reset_at: Option<i64>, status: Option<str>, now_ms: i64) -> Option<nova.protocol.PoolFamilyQuota> {
+    if percent is .None && reset_at is .None && status is .None { return .None }
+    let used: Option<f64> = if percent is .Some(p) { .Some(p / 100.0) } else { .None }
+    let guess = if used is .Some(u) { if u >= 1.0 { "rejected" } else { "allowed" } } else { "" }
+    .Some(nova.protocol.PoolFamilyQuota { utilization: used, reset_at, status: status.clone() ?? guess, observed_at: now_ms, source: .Usage })
+}
+
+priv fn bucket_window(bucket: Option<UsageBucket>, now_ms: i64) -> Option<nova.protocol.PoolFamilyQuota> {
+    let .Some(b) = bucket else { return .None }
+    let used = first_some(raw_number(b.used_percentage), first_some(raw_number(b.utilization), raw_number(b.used_percentage_camel)))
+    let reset = first_some(raw_reset(b.resets_at), first_some(raw_reset(b.reset_at), raw_reset(b.reset_at_camel)))
+    usage_window(used, reset, b.status, now_ms)
+}
+
+priv fn utilization_or_less(q: Option<nova.protocol.PoolFamilyQuota>) -> f64 {
+    if q is .Some(w) { w.utilization ?? -1.0 } else { -1.0 }
+}
+
+/// Folds the answer of Claude's usage endpoint into `prev`. None when it has no usage.
+pub fn quota_from_claude_usage(prev: nova.protocol.PoolQuota, payload: [u8], now_ms: i64) -> Option<nova.protocol.PoolQuota> {
+    let parsed: Option<ClaudeUsage> = (try nova.protocol.decode_bytes<ClaudeUsage>(payload)).ok()
+    let .Some(p) = parsed else { return .None }
+    if p.five_hour is .None && p.seven_day is .None && p.seven_day_fable is .None && p.seven_day_sonnet is .None && p.seven_day_opus is .None && p.seven_day_haiku is .None && p.limits is .None { return .None }
+    let q = prev.clone()
+    let old = prev.pool_quota_state
+    let s = old.clone()
+    if p.limits is .Some(limits) {
+        s.family_weekly = nova.protocol.PoolFamilyWeekly {}
+        for l in limits {
+            let display: Option<str> = if l.scope is .Some(sc) { if sc.model is .Some(m) { m.display_name.clone() } else { .None } } else { .None }
+            let .Some(name) = display else { continue }
+            if l.kind != .Some("weekly_scoped") && l.group != .Some("weekly") { continue }
+            // Several limits can cover one family: the fullest counts.
+            let family = model_family(name)
+            let window = usage_window(raw_number(l.percent), raw_reset(l.resets_at), l.status, now_ms)
+            let current = s.family_weekly.get(family)
+            if window is .Some(_) && (current is .None || utilization_or_less(window) > utilization_or_less(current)) { s.family_weekly.set(family, window) }
+        }
+    }
+    let scoped = [bucket_window(p.seven_day_fable, now_ms), bucket_window(p.seven_day_sonnet, now_ms), bucket_window(p.seven_day_opus, now_ms), bucket_window(p.seven_day_haiku, now_ms)]
+    if scoped[0] is .Some(_) { s.family_weekly.fable = scoped[0].clone() }
+    if scoped[1] is .Some(_) { s.family_weekly.sonnet = scoped[1].clone() }
+    if scoped[2] is .Some(_) { s.family_weekly.opus = scoped[2].clone() }
+    if scoped[3] is .Some(_) { s.family_weekly.haiku = scoped[3].clone() }
+    if bucket_window(p.five_hour, now_ms) is .Some(w) {
+        s.five_hour_utilization = first_some(w.utilization, old.five_hour_utilization)
+        s.five_hour_reset_at = first_some(w.reset_at, old.five_hour_reset_at)
+        s.five_hour_status = or_text(w.status, old.five_hour_status)
+    }
+    if bucket_window(p.seven_day, now_ms) is .Some(w) {
+        s.seven_day_utilization = first_some(w.utilization, old.seven_day_utilization)
+        s.seven_day_reset_at = first_some(w.reset_at, old.seven_day_reset_at)
+        s.seven_day_status = or_text(w.status, old.seven_day_status)
+    }
+    s.observed_at = .Some(now_ms)
+    q.pool_quota_state = s
+    .Some(q)
+}
+
+// --- Codex ---
+
+priv fn header_number(h: [(str, str)], name: str) -> Option<f64> {
+    if header_value(h, name) is .Some(v) { parse_number(v) } else { .None }
+}
+
+priv fn codex_reset_at(h: [(str, str)], prefix: str, now_ms: i64) -> Option<i64> {
+    if header_number(h, "$prefix-reset-at") is .Some(at) && at > 0.0 { return .Some(epoch_ms(at)) }
+    if header_number(h, "$prefix-reset-after-seconds") is .Some(after) { .Some(now_ms + std.f64.round(after * 1000.0).to_i64()) } else { .None }
+}
+
+priv fn window_in(q: nova.protocol.PoolQuota, slot: nova.protocol.PoolLimitWindowSlot) -> Option<nova.protocol.PoolLimitWindow> {
+    for w in q.pool_quota_state.limit_windows.items { if w.slot == slot { return .Some(w.clone()) } }
+    .None
+}
+
+/// `x` within 0 and 1.
+priv fn clamp_ratio(x: f64) -> f64 { if x > 1.0 { 1.0 } else if x > 0.0 { x } else { 0.0 } }
+
+/// The window in `slot` after `h`, and whether the headers changed it.
+priv fn codex_window(h: [(str, str)], slot: nova.protocol.PoolLimitWindowSlot, prev: Option<nova.protocol.PoolLimitWindow>, now_ms: i64) -> (Option<nova.protocol.PoolLimitWindow>, bool) {
+    let prefix = "x-codex-${slot.text()}"
+    let used = header_number(h, "$prefix-used-percent")
+    let reset = codex_reset_at(h, prefix, now_ms)
+    let over = std.text.eq_ignore_ascii_case(header_value(h, "$prefix-over-limit") ?? "", "true")
+    if used is .None && reset is .None && !over { return (prev.clone(), false) }
+    let old = prev.clone() ?? nova.protocol.PoolLimitWindow {}
+    let utilization: Option<f64> = if used is .Some(u) { .Some(clamp_ratio(u / 100.0)) } else { old.pool_family_quota.utilization }
+    let sent = header_number(h, "$prefix-window-minutes") ?? 0.0
+    let minutes: Option<i64> = if sent > 0.0 { .Some(std.f64.round(sent).to_i64()) } else { old.window_minutes }
+    let still: Option<i64> = if (old.pool_family_quota.reset_at ?? 0) > now_ms { old.pool_family_quota.reset_at } else { .None }
+    let next = first_some(reset, still)
+    if minutes is .None && next is .None && !over && (utilization ?? 0.0) == 0.0 { return (.None, prev is .Some(_)) }
+    let quota = nova.protocol.PoolFamilyQuota { utilization, reset_at: next, status: if over || (utilization ?? 0.0) >= 1.0 { "rejected" } else { "" }, observed_at: now_ms, source: .Header }
+    (.Some(nova.protocol.PoolLimitWindow { slot: slot.clone(), window_minutes: minutes, pool_family_quota: quota }), true)
+}
+
+/// `prev` with these Codex windows and none of Claude's.
+priv fn with_codex_windows(prev: nova.protocol.PoolQuota, primary: Option<nova.protocol.PoolLimitWindow>, secondary: Option<nova.protocol.PoolLimitWindow>, now_ms: i64) -> nova.protocol.PoolQuota {
+    let windows: Vec<nova.protocol.PoolLimitWindow> = []
+    if primary is .Some(w) { windows.push(w.clone()) }
+    if secondary is .Some(w) { windows.push(w.clone()) }
+    nova.protocol.PoolQuota {
+        account_id: prev.account_id.clone(),
+        pool_quota_state: nova.protocol.PoolQuotaState {
+            limit_windows: nova.protocol.List.made(windows),
+            observed_at: .Some(now_ms),
+            held_until: prev.pool_quota_state.held_until,
+            error: prev.pool_quota_state.error.clone(),
+        },
+    }
+}
+
+/// Folds the `x-codex-{primary,secondary}-*` headers into `prev`.
+pub fn quota_from_codex_headers(prev: nova.protocol.PoolQuota, h: [(str, str)], now_ms: i64) -> nova.protocol.PoolQuota {
+    let (primary, first) = codex_window(h, .Primary, window_in(prev, .Primary), now_ms)
+    let (secondary, second) = codex_window(h, .Secondary, window_in(prev, .Secondary), now_ms)
+    if !first && !second { return prev.clone() }
+    let q = with_codex_windows(prev, primary, secondary, now_ms)
+    q.pool_quota_state.held_until = .None
+    q
+}
+
+/// Whether a 429 from ChatGPT means that a window is used up.
+pub fn is_codex_quota_rejection(h: [(str, str)]) -> bool {
+    for slot in ["primary", "secondary"] {
+        if (header_number(h, "x-codex-$slot-used-percent") ?? 0.0) >= 100.0 { return true }
+        if std.text.eq_ignore_ascii_case(header_value(h, "x-codex-$slot-over-limit") ?? "", "true") { return true }
+    }
+    false
+}
+
+@derive(nova.protocol.Wire)
+priv struct CodexUsageWindow {
+    @nova.protocol.Wire(name: "used_percent") used_percent: Option<f64> = .None,
+    @nova.protocol.Wire(name: "reset_at") reset_at: Option<f64> = .None,
+    @nova.protocol.Wire(name: "reset_after_seconds") reset_after_seconds: Option<f64> = .None,
+    @nova.protocol.Wire(name: "limit_window_seconds") limit_window_seconds: Option<f64> = .None,
+}
+
+@derive(nova.protocol.Wire)
+priv struct CodexRateLimit {
+    @nova.protocol.Wire(name: "primary_window") primary: Option<CodexUsageWindow> = .None,
+    @nova.protocol.Wire(name: "secondary_window") secondary: Option<CodexUsageWindow> = .None,
+}
+
+@derive(nova.protocol.Wire)
+priv struct CodexUsage {
+    @nova.protocol.Wire(name: "plan_type") plan_type: Option<nova.protocol.RawJson> = .None,
+    @nova.protocol.Wire(name: "rate_limit") rate_limit: Option<CodexRateLimit> = .None,
+}
+
+priv fn codex_usage_window(slot: nova.protocol.PoolLimitWindowSlot, window: Option<CodexUsageWindow>, now_ms: i64) -> Option<nova.protocol.PoolLimitWindow> {
+    let .Some(w) = window else { return .None }
+    let .Some(percent) = w.used_percent else { return .None }
+    let used = clamp_ratio(percent / 100.0)
+    let minutes = std.f64.round((w.limit_window_seconds ?? 0.0) / 60.0).to_i64()
+    let reset: Option<i64> = if w.reset_at is .Some(at) {
+        .Some(epoch_ms(at))
+    } else if w.reset_after_seconds is .Some(after) {
+        .Some(now_ms + std.f64.round(after * 1000.0).to_i64())
+    } else {
+        .None
+    }
+    .Some(nova.protocol.PoolLimitWindow {
+        slot: slot.clone(),
+        window_minutes: if minutes > 0 { .Some(minutes) } else { .None },
+        pool_family_quota: nova.protocol.PoolFamilyQuota { utilization: .Some(used), reset_at: reset, status: if used >= 1.0 { "rejected" } else { "allowed" }, observed_at: now_ms, source: .Usage },
+    })
+}
+
+/// Folds the answer of ChatGPT's usage endpoint into `prev`: the quota, or none when it has no rate
+/// limits, and the plan's name, which may be empty.
+pub fn quota_from_codex_usage(prev: nova.protocol.PoolQuota, payload: [u8], now_ms: i64) -> (Option<nova.protocol.PoolQuota>, str) {
+    let parsed: Option<CodexUsage> = (try nova.protocol.decode_bytes<CodexUsage>(payload)).ok()
+    let .Some(p) = parsed else { return (.None, "") }
+    let plan: str = nova.protocol.trim_space(raw_text(p.plan_type) ?? "").to_owned()
+    let .Some(limits) = p.rate_limit else { return (.None, plan) }
+    let q = with_codex_windows(prev, codex_usage_window(.Primary, limits.primary, now_ms), codex_usage_window(.Secondary, limits.secondary, now_ms), now_ms)
+    (.Some(q), plan)
+}
+
+// --- Routing ---
+
+/// Whether the provider refuses requests in this window. How full it is only counts when the
+/// provider sent no status.
+priv fn is_refused(w: nova.protocol.PoolFamilyQuota, now_ms: i64) -> bool {
+    if w.reset_at is .Some(at) && at <= now_ms { return false }
+    if !w.status.is_empty() { return std.text.eq_ignore_ascii_case(w.status, "rejected") }
+    (w.utilization ?? 0.0) >= 1.0
+}
+
+/// Stands for the windows that every model draws from, without any family's own.
+priv fn shared_quota() -> nova.protocol.PoolModelFamily { .Unknown("") }
+
+/// The windows that every model draws from, then the one of `family`.
+priv fn quota_windows(q: nova.protocol.PoolQuota, family: nova.protocol.PoolModelFamily) -> Vec<nova.protocol.PoolFamilyQuota> {
+    let s = q.pool_quota_state
+    let out = [
+        nova.protocol.PoolFamilyQuota { utilization: s.five_hour_utilization, status: s.five_hour_status.clone(), reset_at: s.five_hour_reset_at },
+        nova.protocol.PoolFamilyQuota { utilization: s.seven_day_utilization, status: s.seven_day_status.clone(), reset_at: s.seven_day_reset_at },
+    ]
+    for w in s.limit_windows.items { out.push(w.pool_family_quota.clone()) }
+    if s.family_weekly.get(family) is .Some(w) { out.push(w.clone()) }
+    out
+}
+
+/// Whether the provider refuses `family` on this account.
+pub fn is_quota_exhausted(q: nova.protocol.PoolQuota, family: nova.protocol.PoolModelFamily, now_ms: i64) -> bool {
+    for w in quota_windows(q, family) { if is_refused(w, now_ms) { return true } }
+    false
+}
+
+/// Whether other accounts come first for `family`. The provider may still accept this one.
+pub fn is_past_threshold(q: nova.protocol.PoolQuota, family: nova.protocol.PoolModelFamily, threshold: f64, now_ms: i64) -> bool {
+    for w in quota_windows(q, family) {
+        let live = if w.reset_at is .Some(at) { at > now_ms } else { true }
+        if is_refused(w, now_ms) || (live && (w.utilization ?? -1.0) >= threshold) { return true }
+    }
+    false
+}
+
+/// When the last refused window resets. None when no window is refused, or one doesn't say.
+pub fn blocking_reset_at(q: nova.protocol.PoolQuota, family: nova.protocol.PoolModelFamily, now_ms: i64) -> Option<i64> {
+    let latest: Option<i64> = .None
+    for w in quota_windows(q, family) {
+        if !is_refused(w, now_ms) { continue }
+        let .Some(at) = w.reset_at else { return .None }
+        latest = .Some(std.num.max(at, latest ?? at))
+    }
+    latest
+}
+
+/// The weekly reset that weekly-reset routing sorts by: the family's window, else the shared one of
+/// 7 days, else a Codex window of a week.
+pub fn governing_weekly_reset_at(q: nova.protocol.PoolQuota, family: nova.protocol.PoolModelFamily) -> Option<i64> {
+    let s = q.pool_quota_state
+    if s.family_weekly.get(family) is .Some(w) && w.reset_at is .Some(_) { return w.reset_at }
+    if s.seven_day_reset_at is .Some(_) { return s.seven_day_reset_at }
+    for w in s.limit_windows.items { if w.window_minutes == .Some(WEEKLY_WINDOW_MINUTES) { return w.pool_family_quota.reset_at } }
+    .None
+}
+
+/// How full the fullest running window is that `family` draws from, 0 when that's unknown.
+pub fn effective_utilization(q: nova.protocol.PoolQuota, family: nova.protocol.PoolModelFamily, now_ms: i64) -> f64 {
+    let highest: f64 = 0.0
+    for w in quota_windows(q, family) {
+        let live = if w.reset_at is .Some(at) { at > now_ms } else { true }
+        let used = w.utilization ?? 0.0
+        if live && used > highest { highest = used }
+    }
+    highest
+}
+
+/// The router's view of an account.
+pub fn account_status(a: nova.protocol.PoolAccount, q: nova.protocol.PoolQuota, now_ms: i64) -> nova.protocol.PoolAccountStatus {
+    if !a.enabled { return .Disabled }
+    if !q.pool_quota_state.error.is_empty() { return .Error }
+    if (q.pool_quota_state.held_until ?? now_ms) > now_ms { return .Held }
+    if is_quota_exhausted(q, shared_quota(), now_ms) { .Exhausted } else { .Ready }
+}

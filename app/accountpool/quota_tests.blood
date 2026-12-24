@@ -1,0 +1,141 @@
+namespace nova.accountpool
+
+priv fn quota_with(s: nova.protocol.PoolQuotaState) -> nova.protocol.PoolQuota { nova.protocol.PoolQuota { account_id: "a", pool_quota_state: s.clone() } }
+
+priv fn no_quota() -> nova.protocol.PoolQuota { quota_with(nova.protocol.PoolQuotaState { limit_windows: nova.protocol.List.made([]) }) }
+
+test "quota: model families and times" {
+    let models: Vec<(str, nova.protocol.PoolModelFamily)> = [("claude-fable-5", .Fable), ("Claude-Sonnet-4.5", .Sonnet), ("claude-opus-5-5", .Opus), ("claude-haiku-5", .Haiku), ("gpt-5", .Other), ("", .Other)]
+    for m in models { assert model_family(m.0) == m.1 }
+    assert epoch_ms(1800000000.0) == 1_800_000_000_000 && epoch_ms(1800000000123.0) == 1_800_000_000_123
+    let at: Option<i64> = .Some(1_800_000_000_000)
+    for s in ["2027-01-15T08:00:00Z", " 2027-01-15T09:00:00+01:00 ", "1800000000", "1.8e9", "+1800000000", "Fri, 15 Jan 2027 08:00:00 GMT", "Fri, 15 Jan 2027 10:00:00 +0200"] { assert parse_reset_ms(s) == at }
+    for s in ["", "  ", "soon", "inf", "NaN", "Fri, 15 Foo 2027 08:00:00 GMT"] { assert parse_reset_ms(s) is .None }
+    assert retry_after_ms("", 0) == 1000 && retry_after_ms("2.5", 0) == 2500 && retry_after_ms("junk", 0) == 1000 && retry_after_ms("-3", 0) == 0
+    assert retry_after_ms("Thu, 01 Jan 1970 00:00:10 GMT", 4000) == 6000 && retry_after_ms("Thu, 01 Jan 1970 00:00:10 GMT", 40000) == 0
+    assert parse_number(".5") == .Some(0.5) && parse_number("5.") == .Some(5.0) && parse_number(" 7 ") == .Some(7.0) && parse_number("7x") is .None
+}
+
+test "quota: Claude's headers fold into what is known" {
+    let h: Vec<(str, str)> = [
+        ("anthropic-ratelimit-unified-5h-utilization", "0.5"),
+        ("anthropic-ratelimit-unified-5h-status", "allowed"),
+        ("anthropic-ratelimit-unified-7d-reset", "1800000100"),
+        ("anthropic-ratelimit-unified-7d_opus-utilization", "0.99"),
+        ("anthropic-ratelimit-unified-7d_opus-reset", "1800000200"),
+    ]
+    let q = quota_from_claude_headers(no_quota(), h, .Opus, 42)
+    let s = q.pool_quota_state
+    assert s.five_hour_utilization == .Some(0.5) && s.five_hour_status == "allowed" && s.seven_day_reset_at == .Some(1_800_000_100_000) && s.observed_at == .Some(42)
+    let opus = s.family_weekly.opus.clone() ?? nova.protocol.PoolFamilyQuota {}
+    assert opus.utilization == .Some(0.99) && opus.reset_at == .Some(1_800_000_200_000) && opus.source is .Header
+    assert is_past_threshold(q, .Opus, 0.98, 0) && !is_past_threshold(q, .Sonnet, 0.98, 0) && !is_quota_exhausted(q, .Opus, 0)
+    assert quota_from_claude_headers(q, [], .Opus, 99) == q
+    // A status alone keeps the numbers of the window.
+    let again = quota_from_claude_headers(q, [("anthropic-ratelimit-unified-7d_opus-status", "rejected")], .Opus, 99)
+    let refused = again.pool_quota_state.family_weekly.opus.clone() ?? nova.protocol.PoolFamilyQuota {}
+    assert refused.utilization == .Some(0.99) && refused.status == "rejected" && again.pool_quota_state.observed_at == .Some(99)
+    assert is_claude_quota_rejection([("anthropic-ratelimit-unified-7d_sonnet-status", "Rejected")]) && !is_claude_quota_rejection([("retry-after", "5")])
+    assert !is_claude_quota_rejection([("anthropic-ratelimit-unified-7d_-status", "rejected")]) && is_claude_quota_rejection([("anthropic-ratelimit-unified-5h-status", "rejected")])
+}
+
+test "quota: Claude's usage endpoint" {
+    let payload = r#"{
+        "five_hour": {"utilization": 40, "resets_at": "2027-01-15T08:00:00Z"},
+        "seven_day": {"utilization": "100"},
+        "seven_day_sonnet": {"utilization": 10, "resets_at": 1800000000},
+        "limits": [
+            {"kind": "weekly_scoped", "percent": 50, "scope": {"model": {"display_name": "Opus"}}},
+            {"kind": "weekly_scoped", "percent": 70, "scope": {"model": {"display_name": "Opus"}}},
+            {"group": "session", "percent": 99, "scope": {"model": {"display_name": "Haiku"}}}
+        ]
+    }"#
+    let q = quota_from_claude_usage(no_quota(), payload, 7) ?? no_quota()
+    let s = q.pool_quota_state
+    assert s.five_hour_utilization == .Some(0.4) && s.five_hour_reset_at == .Some(1_800_000_000_000) && s.five_hour_status == "allowed"
+    assert s.seven_day_utilization == .Some(1.0) && s.seven_day_status == "rejected" && s.observed_at == .Some(7)
+    assert (s.family_weekly.opus.clone() ?? nova.protocol.PoolFamilyQuota {}).utilization == .Some(0.7)
+    assert (s.family_weekly.sonnet.clone() ?? nova.protocol.PoolFamilyQuota {}).reset_at == .Some(1_800_000_000_000)
+    assert s.family_weekly.haiku is .None
+    for bad in ["{}", "[]", "{\"five_hour\": 3}", "{\"five_hour\": {\"status\": 3}}", "nope"] { assert quota_from_claude_usage(no_quota(), bad, 7) is .None }
+}
+
+test "quota: Codex's headers and usage endpoint" {
+    let h: Vec<(str, str)> = [
+        ("x-codex-primary-used-percent", "100"),
+        ("x-codex-primary-window-minutes", "300"),
+        ("x-codex-primary-reset-after-seconds", "60"),
+        ("x-codex-secondary-used-percent", "20"),
+        ("x-codex-secondary-window-minutes", "10080"),
+        ("x-codex-secondary-reset-at", "1800000500"),
+    ]
+    let q = quota_from_codex_headers(quota_with(nova.protocol.PoolQuotaState { held_until: .Some(5), seven_day_status: "rejected" }), h, 1000)
+    let w = q.pool_quota_state.limit_windows.items
+    assert w.len() == 2 && w[0].pool_family_quota.status == "rejected" && w[0].pool_family_quota.reset_at == .Some(61_000) && w[1].pool_family_quota.status == ""
+    assert q.pool_quota_state.held_until is .None && q.pool_quota_state.seven_day_status == ""
+    assert is_codex_quota_rejection(h) && !is_codex_quota_rejection([("x-codex-primary-used-percent", "99")]) && is_codex_quota_rejection([("x-codex-secondary-over-limit", "TRUE")])
+    assert governing_weekly_reset_at(q, .Other) == .Some(1_800_000_500_000)
+    assert quota_from_codex_headers(q, [], 2000) == q
+    // A window that is empty again goes away.
+    let gone = quota_from_codex_headers(q, [("x-codex-primary-used-percent", "0")], 70_000)
+    assert gone.pool_quota_state.limit_windows.items.len() == 2
+    let bare = quota_from_codex_headers(no_quota(), [("x-codex-primary-used-percent", "0")], 5)
+    assert bare == no_quota()
+
+    let usage = r#"{"plan_type":" pro ","rate_limit":{"primary_window":{"used_percent":50,"limit_window_seconds":18000,"reset_after_seconds":10},"secondary_window":{"used_percent":100,"limit_window_seconds":604800,"reset_at":1800000000}}}"#
+    let (got, plan) = quota_from_codex_usage(no_quota(), usage, 1000)
+    let u = (got ?? no_quota()).pool_quota_state.limit_windows.items
+    assert plan == "pro" && u.len() == 2 && u[0].window_minutes == .Some(300) && u[0].pool_family_quota.reset_at == .Some(11_000) && u[0].pool_family_quota.source is .Usage
+    assert u[0].pool_family_quota.status == "allowed" && u[1].pool_family_quota.status == "rejected"
+    assert quota_from_codex_usage(no_quota(), "{\"plan_type\":\"plus\"}", 0) == (.None, "plus") && quota_from_codex_usage(no_quota(), "x", 0) == (.None, "")
+}
+
+test "quota: which weekly reset counts" {
+    let s = nova.protocol.PoolQuotaState {}
+    assert governing_weekly_reset_at(quota_with(s), .Opus) is .None
+    s.limit_windows = nova.protocol.List.made([
+        nova.protocol.PoolLimitWindow { slot: .Primary, window_minutes: .Some(300), pool_family_quota: nova.protocol.PoolFamilyQuota { reset_at: .Some(1) } },
+        nova.protocol.PoolLimitWindow { slot: .Secondary, window_minutes: .Some(10080), pool_family_quota: nova.protocol.PoolFamilyQuota { reset_at: .Some(3) } },
+    ])
+    assert governing_weekly_reset_at(quota_with(s), .Opus) == .Some(3)
+    s.seven_day_reset_at = .Some(2)
+    assert governing_weekly_reset_at(quota_with(s), .Opus) == .Some(2)
+    s.family_weekly.opus = .Some(nova.protocol.PoolFamilyQuota { reset_at: .Some(4) })
+    assert governing_weekly_reset_at(quota_with(s), .Opus) == .Some(4) && governing_weekly_reset_at(quota_with(s), .Sonnet) == .Some(2)
+}
+
+test "quota: an account's status and what blocks it" {
+    let a = nova.protocol.PoolAccount { enabled: true }
+    let s = nova.protocol.PoolQuotaState {}
+    assert account_status(a, quota_with(s), 10) is .Ready
+    s.five_hour_status = "rejected"
+    s.five_hour_reset_at = .Some(100)
+    assert account_status(a, quota_with(s), 10) is .Exhausted && account_status(a, quota_with(s), 100) is .Ready
+    s.seven_day_utilization = .Some(0.99)
+    assert blocking_reset_at(quota_with(s), .Other, 10) == .Some(100)
+    // A used-up window that doesn't say when it resets makes the answer unknown.
+    s.seven_day_utilization = .Some(1.0)
+    assert blocking_reset_at(quota_with(s), .Other, 10) is .None
+    s.held_until = .Some(50)
+    assert account_status(a, quota_with(s), 10) is .Held
+    s.error = "boom"
+    assert account_status(a, quota_with(s), 10) is .Error
+    a.enabled = false
+    assert account_status(a, quota_with(s), 10) is .Disabled
+}
+
+test "quota: the fullest running window counts" {
+    let s = nova.protocol.PoolQuotaState {}
+    assert effective_utilization(quota_with(s), .Opus, 1000) == 0.0
+    s.five_hour_utilization = .Some(0.3)
+    s.five_hour_reset_at = .Some(1001)
+    s.seven_day_utilization = .Some(0.5)
+    assert effective_utilization(quota_with(s), .Opus, 1000) == 0.5
+    s.family_weekly.opus = .Some(nova.protocol.PoolFamilyQuota { utilization: .Some(0.8), reset_at: .Some(1001) })
+    assert effective_utilization(quota_with(s), .Opus, 1000) == 0.8 && effective_utilization(quota_with(s), .Sonnet, 1000) == 0.5
+    s.family_weekly.opus = .Some(nova.protocol.PoolFamilyQuota { utilization: .Some(0.8), reset_at: .Some(1000) })
+    s.seven_day_reset_at = .Some(999)
+    assert effective_utilization(quota_with(s), .Opus, 1000) == 0.3
+    let codex = nova.protocol.PoolQuotaState { limit_windows: nova.protocol.List.made([nova.protocol.PoolLimitWindow { slot: .Secondary, pool_family_quota: nova.protocol.PoolFamilyQuota { utilization: .Some(0.7) } }]) }
+    assert effective_utilization(quota_with(codex), .Other, 1000) == 0.7
+}

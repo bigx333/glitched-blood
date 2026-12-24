@@ -1,0 +1,172 @@
+/// What routing needs from a request's body: the model's family and the conversation it belongs to.
+namespace nova.accountpool
+
+/// What routing knows about a request.
+pub struct ParsedRequest {
+    pub family: nova.protocol.PoolModelFamily = .Other,
+    /// Pins a conversation to an account: `session:<id>`, `cache:<key>`, or "" when the request says
+    /// neither.
+    pub affinity_id: str = "",
+    /// The conversation this one was started from.
+    pub parent_affinity_id: str = "",
+    /// The parts of a Claude request that name the account.
+    priv claude: Option<ClaudeRequest> = .None,
+}
+
+priv struct ClaudeRequest {
+    members: Map<str, nova.protocol.RawJson>,
+    metadata: Map<str, nova.protocol.RawJson>,
+    user_id: str,
+}
+
+/// Whether `s` is a UUID, in any letter case.
+priv fn is_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        let c = s.byte(i)
+        let ok = if i == 8 || i == 13 || i == 18 || i == 23 { c == '-' } else { std.enc.hex_nibble(c) is .Some(_) }
+        if !ok { return false }
+    }
+    true
+}
+
+/// `s` if it can name a conversation, else "".
+priv fn affinity_identifier(s: str) -> str {
+    if s.len() > 512 || nova.protocol.trim_space(s).is_empty() { return "" }
+    for c in s.chars() { if nova.protocol.is_control(c) { return "" } }
+    s.clone()
+}
+
+/// The text of the member `name`, "" when it's missing or not a string.
+priv fn text_member(v: std.json.Value, name: str) -> str {
+    if v.get_view(name) is .Some(.Str(s)) { s.clone() } else { "" }
+}
+
+/// `text` as a JSON object, or an empty one.
+priv fn json_object(text: str) -> std.json.Value {
+    let v: Option<std.json.Value> = (try nova.protocol.decode<std.json.Value>(text)).ok()
+    if v is .Some(x) && x is .Object { .. } { x.clone() } else { std.json.Value.Null }
+}
+
+/// The sessions named in Claude Code's `metadata.user_id`: a JSON object, or in older versions
+/// `user_<hash>_account_<uuid>_session_<uuid>`.
+priv fn claude_sessions(user_id: str) -> (str, str) {
+    let user = json_object(user_id)
+    if user is .Object { .. } {
+        let session = affinity_identifier(text_member(user, "session_id"))
+        let parent = affinity_identifier(text_member(user, "parent_session_id"))
+        return (session.clone(), if session.is_empty() || parent == session { "" } else { parent })
+    }
+    let tail = 45
+    if user_id.len() < tail - 1 { return ("", "") }
+    let at = user_id.len() - 44
+    let named = std.text.eq_ignore_ascii_case(user_id[at..at + 8].clone(), "session_") && (at == 0 || user_id.byte(at - 1) == '_')
+    let id: str = user_id[at + 8..].clone()
+    (if named && is_uuid(id) { id } else { "" }, "")
+}
+
+/// Where the account's UUID is in an old `user_id`.
+priv fn legacy_account_at(user_id: str) -> Option<u64> {
+    let b: [u8] = user_id
+    if b.len() < 44 { return .None }
+    for i in 0..b.len() - 43 {
+        if i > 0 && b[i - 1] != '_' { continue }
+        if i + 44 < b.len() && b[i + 44] != '_' { continue }
+        if !user_id.is_char_boundary(i) || !user_id.is_char_boundary(i + 8) || !user_id.is_char_boundary(i + 44) { continue }
+        if std.text.eq_ignore_ascii_case(user_id[i..i + 8].clone(), "account_") && is_uuid(user_id[i + 8..i + 44].clone()) { return .Some(i + 8) }
+    }
+    .None
+}
+
+/// `user_id` with `account_uuid` as its account; none when it names no account that can be replaced,
+/// or this one already.
+priv fn user_id_for(user_id: str, account_uuid: str) -> Option<str> {
+    let user = json_object(user_id)
+    if user is .Object { .. } {
+        let replaceable = match user.get_view("account_uuid") {
+            .Some(.Null) => true,
+            .Some(.Str(s)) => is_uuid(s) && s != account_uuid,
+            _ => false,
+        }
+        if !replaceable { return .None }
+        let next: Map<str, std.json.Value> = Map.new()
+        for m in nova.protocol.value_members(user) { next.insert(m.0.clone(), m.1.clone()) }
+        next.insert("account_uuid", .Str(account_uuid.clone()))
+        return .Some(nova.protocol.encode(next))
+    }
+    let .Some(at) = legacy_account_at(user_id) else { return .None }
+    let next = "${user_id[..at]}$account_uuid${user_id[at + 36..]}"
+    if next == user_id { .None } else { .Some(next) }
+}
+
+/// Reads an Anthropic Messages request. One that isn't a JSON object is passed on as it is.
+pub fn parse_claude_request(body: [u8]) -> ParsedRequest {
+    let read_: Option<Map<str, nova.protocol.RawJson>> = (try nova.protocol.decode_bytes<Map<str, nova.protocol.RawJson>>(body)).ok()
+    let .Some(members) = read_ else { return ParsedRequest {} }
+    let family = model_family(raw_text(members.lookup("model")) ?? "")
+    let metadata: Map<str, nova.protocol.RawJson> = if members.get_view("metadata") is .Some(raw) { raw.decode<Map<str, nova.protocol.RawJson>>() ?? Map.new() } else { Map.new() }
+    let .Some(user_id) = raw_text(metadata.lookup("user_id")) else { return ParsedRequest { family } }
+    let (session, parent) = claude_sessions(user_id)
+    ParsedRequest {
+        family,
+        affinity_id: if session.is_empty() { "" } else { "session:$session" },
+        parent_affinity_id: if parent.is_empty() { "" } else { "session:$parent" },
+        claude: .Some(ClaudeRequest { members, metadata, user_id }),
+    }
+}
+
+/// The body to send for the account with this Anthropic UUID: `body` itself, unless it names another
+/// account.
+pub fn ParsedRequest.body_for(p: ParsedRequest, body: [u8], account_uuid: str) -> Vec<u8> {
+    if !account_uuid.is_empty() && p.claude is .Some(c) {
+        if user_id_for(c.user_id, account_uuid) is .Some(user_id) {
+            let metadata = c.metadata.clone()
+            metadata.insert("user_id", nova.protocol.RawJson.of(user_id))
+            let members = c.members.clone()
+            members.insert("metadata", nova.protocol.RawJson.of(metadata))
+            return std.bytes.of_str(nova.protocol.encode(members))
+        }
+    }
+    std.slice.to_vec(body)
+}
+
+/// Reads a Responses request. Codex's models share one quota, so its family is always `.Other`.
+pub fn parse_codex_request(body: [u8], h: [(str, str)]) -> ParsedRequest {
+    let request = json_object(std.text.from_utf8_lossy(body))
+    let client: std.json.Value = request.get("client_metadata") ?? .Null
+    let header_turn = json_object(header_value(h, "x-codex-turn-metadata") ?? "")
+    let body_turn = json_object(text_member(client, "x-codex-turn-metadata"))
+    let session = first_identifier([
+        header_value(h, "thread-id") ?? "",
+        text_member(header_turn, "thread_id"),
+        text_member(client, "thread_id"),
+        text_member(body_turn, "thread_id"),
+        header_value(h, "session-id") ?? "",
+        header_value(h, "session_id") ?? "",
+        text_member(header_turn, "session_id"),
+        text_member(client, "session_id"),
+        text_member(body_turn, "session_id"),
+    ], "")
+    if session.is_empty() {
+        let cache_key = affinity_identifier(text_member(request, "prompt_cache_key"))
+        return ParsedRequest { affinity_id: if cache_key.is_empty() { "" } else { "cache:$cache_key" } }
+    }
+    let parent = first_identifier([
+        text_member(header_turn, "forked_from_thread_id"),
+        text_member(body_turn, "forked_from_thread_id"),
+        header_value(h, "x-codex-parent-thread-id") ?? "",
+        text_member(header_turn, "parent_thread_id"),
+        text_member(client, "x-codex-parent-thread-id"),
+        text_member(body_turn, "parent_thread_id"),
+    ], session)
+    ParsedRequest { affinity_id: "session:$session", parent_affinity_id: if parent.is_empty() { "" } else { "session:$parent" } }
+}
+
+/// The first usable identifier other than `except`, or "".
+priv fn first_identifier(candidates: [str], except: str) -> str {
+    for c in candidates {
+        let id = affinity_identifier(c)
+        if !id.is_empty() && id != except { return id }
+    }
+    ""
+}
