@@ -1,0 +1,64 @@
+# nova.theme
+
+The design system every screen draws from: palettes, type, spacing, icons and controls. Ported from `internal/ui/theme`. Views never write a literal color, size, weight or radius.
+
+## Build a screen
+
+Everything hangs off a `Look`: the palette plus the color behind what you draw next.
+
+```blood
+fn draw_card(t: nova.theme.Look, mut v: ui.View<Msg>, title: str) {
+    let c = t.within(t.p.card)   // the look for what sits on the card
+    v.col("card", ui.Box { gap: 8.0, pad: nova.theme.edge_pad(12.0, 12.0), style: v.style(t.card_style()) }) { mut v =>
+        c.text(mut v, "title", title, .{ style: .Title, w: .Fill })
+        c.text(mut v, "body", "Two lines at most.", .{ w: .Fill, wrap: true })
+        c.button(mut v, "open", .{ variant: .Primary, icon: "plus", label: "Open" }, .Open)
+    }
+}
+```
+
+- Make one `Look` per frame: `Look { now_ns: v.now_ns, reduce_motion: …, ..Look.new(palette_for(dark, overrides)) }`.
+- `.{ … }` fills in the options struct (`Text`, `Button`, `Chip`, `ListRow`, `Field`…), so you don't spell its name.
+- On each window, call `install_fonts(mut sh, "<repo>/app/theme/fonts")` before the first frame, or text falls back to the system font and app icons go missing.
+- Containers (`list_row`, `section_label_with`, `empty_state`) hand their body the right `Look`: `{ mut v, move t => … }`.
+- See each control in `app/gallery/kitchen_sink.blood` and `extras.blood`.
+
+**`within` matters.** `pkg/ui` blends in linear light and the original in sRGB, so `t.fill(color)` flattens translucent tokens over `t.on`. With the wrong `on`, hovers and borders come out slightly off. This goes away when `pkg/ui` blends in sRGB.
+
+## From MyGo to `ui.Box`
+
+| MyGo | Here |
+|---|---|
+| `Grow(1), MinWidth(0)` on a text | `w: .Fill` |
+| `Grow(1), Basis(0)` on siblings | `w: .Fill`, if their paddings are equal. MyGo shares out the *content* width, so with different paddings give fixed widths |
+| `Width(Fill)` | the default: `ui.Box` fills its width and hugs its height |
+| no width, or `NoShrink` | `w: .Hug` |
+| `Align(Center)` in a row | `align: .Center`. The default is `.Start`, not stretch |
+| `Align(Stretch)` in a row | `h: .Fill` on each child |
+| `Padding(v, h)` | `pad(v, h)`. `ui.Insets.xy` takes horizontal first |
+| `BorderWidth(1)` with padding | `edge_pad(v, h)`. A border takes room in MyGo and none here |
+| `Margin(16, 0, 0, 0)` | a `v.spacer`, or `pad` on a wrapper |
+| `Wrap(true)` | `t.wrap_row`, with widths from `button_width`, `chip_width`, `segmented_width` or `text_width` |
+| `SingleLine(true)` | the default of `t.text`; `wrap: true` turns it off |
+| `Balance(true)` | `t.balanced` |
+| `Hover(TextColor(…))` | `hover:` on `t.text`, `t.icon` and `t.glyph`; it follows the control around it |
+| `Position(Absolute)` over a box | a `v.stack` with a `.Fill` child |
+| `Icon("plus", 14, c)` | `t.icon(mut v, "key", "plus", 14.0, c)` |
+| `GlitchedSVG("clock")` | `t.glyph(mut v, "key", .Clock, 14.0, c)` |
+
+A new SF Symbol needs a line in `tools/symbols.txt` and a run of `tools/symbols.swift`; without it `t.icon` draws a circle. A new SVG goes in `icons/`; then run `tools/iconfont.swift` and add it to `Glyph`, in file name order.
+
+## Traps
+
+- `draw` runs when something changes, not every frame. Anything drawn at `now_ns` (orbit, activity, strike) moves only while the app asks for redraws. The constants say for how long: `ORBIT_NS`, `STRIKE_NS`, `ZAP_NS`.
+- Text cut with an ellipsis needs a bounded parent: `w: .Fill`, or `.Hug` in a row that is too narrow. `pkg/ui` lets text run over by up to 1 pt before it cuts.
+- `v.on_click` goes first inside a container, or right after it closes. After a child, it attaches to that child.
+- An icon-only control needs a `tooltip`: that is its accessible name. A container can't be given a name in `pkg/ui`, so group labels ("View", "Grouping") are missing.
+- A handler that answers a press with `.Send` takes the pointer, so the control no longer sees its click. `charged_button` shows how to send both.
+- Measured widths (`button_width`…) are exact only with the window's fonts, not with `ui.OutlineText` in tests.
+- In a row, a hidden or empty child still costs a `gap`.
+- A trailing closure can't be called from two places in an `@inline` function; take a `fn(…) -> Msg` instead.
+
+## Check it
+
+`palette_tests.blood` holds every token of 20 themes as the original prints them. Pixels and positions are checked by `app/gallery` and `app/parity`.
