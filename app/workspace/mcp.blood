@@ -1,0 +1,306 @@
+/// Connections to MCP servers, over stdio or HTTP. They stay open for later calls until the server's
+/// settings change.
+namespace nova.workspace
+
+/// Go's `http.Client{Timeout: 60 * time.Second}`.
+priv const MCP_HTTP_MS: u64 = 60_000
+priv const MAX_MCP_REPLY: u64 = 8_388_608
+priv const MAX_TOOL_PAGES: u64 = 16
+priv const SESSION_HEADER: str = "MCP-Session-Id"
+
+pub shareable service McpHost {
+    /// Connects anew and returns `server` with what it says about itself: `status` is `ready`, or
+    /// `error` with `last_error`.
+    fn probe(server: nova.protocol.MCPServer) -> nova.protocol.MCPServer;
+    fn list_tools(server: nova.protocol.MCPServer) -> Vec<nova.protocol.MCPTool> fails { Error };
+    /// Calls a tool; `args` is a JSON object, or nothing. A reply without `content` is returned whole.
+    fn call_tool(server: nova.protocol.MCPServer, tool: str, args: nova.protocol.RawJson) -> nova.protocol.MCPCallResult fails { Error };
+    /// Ends the connection to the server with this id.
+    fn disconnect(id: str);
+    fn close_all();
+}
+
+/// A server's open connection.
+priv struct McpEntry {
+    /// `MCPServer.id`; `""` for one that isn't kept.
+    server: str
+    digest: str
+    conn: u64
+    http: bool
+    instructions: str = ""
+    tools: Vec<nova.protocol.MCPTool> = []
+}
+
+/// What an HTTP connection remembers.
+priv struct McpWeb {
+    conn: u64
+    url: str
+    headers: Map<str, str>
+    next_id: i64 = 0
+    session: str = ""
+}
+
+priv linear struct McpPool {
+    next_conn: u64 = 0
+    entries: Vec<McpEntry> = []
+    webs: Vec<McpWeb> = []
+    children: Vec<McpChild>
+}
+
+/// `env` is what stdio servers start with, apart from the daemon's own tokens.
+pub layer McpHost.Live(move env: std.sys.EnvMap): McpHost
+    needs { nova.sandbox.Web, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
+    let pool: std.sync.Mutex<McpPool> = new_pool()
+    defer end_pool(move pool)
+
+    fn probe(server: nova.protocol.MCPServer) -> nova.protocol.MCPServer {
+        let out = server.clone()
+        match try connect_mcp(pool, env, server, true) {
+            .Ok(e) => {
+                out.status = "ready"
+                out.last_error = ""
+                out.instructions = e.instructions.clone()
+                out.tools = e.tools.clone()
+                end_unkept(pool, e)
+            }
+            .Err(e) => {
+                out.status = "error"
+                out.last_error = e.message.clone()
+            }
+        }
+        out.updated_at = nova.protocol.Time.now()
+        out
+    }
+
+    fn list_tools(server: nova.protocol.MCPServer) -> Vec<nova.protocol.MCPTool> fails { Error } {
+        let e = connect_mcp(pool, env, server, false)?
+        defer end_unkept(pool, e)
+        let tools = fetch_tools(pool, e)?
+        std.sync.Mutex.with(pool) { mut p => for i in 0..p.entries.len() { if p.entries[i].conn == e.conn { p.entries[i].tools = tools.clone() } } }
+        tools
+    }
+
+    fn call_tool(server: nova.protocol.MCPServer, tool: str, args: nova.protocol.RawJson) -> nova.protocol.MCPCallResult fails { Error } {
+        if tool.trim().is_empty() { fail other("mcp: toolName is required") }
+        let e = connect_mcp(pool, env, server, false)?
+        defer end_unkept(pool, e)
+        let given = args.text().trim()
+        if given.is_empty() || given == "null" { given = "{}" }
+        let raw = ask_mcp(pool, e, "tools/call", "{\"arguments\":$given,\"name\":${nova.protocol.encode(tool)}}")?
+        let out = raw.decode<ToolReply>() ?? return nova.protocol.MCPCallResult { content: raw, is_error: false }
+        nova.protocol.MCPCallResult { content: if out.content.is_none() { raw } else { out.content }, is_error: out.is_error }
+    }
+
+    fn disconnect(id: str) { drop_entries(pool, { e => e.server == id }) }
+    fn close_all() { drop_entries(pool, { _ => true }) }
+}
+
+@derive(nova.protocol.Wire)
+priv struct ToolReply {
+    content: nova.protocol.RawJson = nova.protocol.RawJson.none()
+    is_error: bool = false
+}
+
+@derive(nova.protocol.Wire)
+priv struct ToolHints { read_only_hint: bool = false }
+
+@derive(nova.protocol.Wire)
+priv struct ToolInfo {
+    name: str = ""
+    description: str = ""
+    input_schema: nova.protocol.RawJson = nova.protocol.RawJson.none()
+    annotations: Option<ToolHints> = .None
+}
+
+@derive(nova.protocol.Wire)
+priv struct ToolPage {
+    tools: Vec<ToolInfo> = []
+    next_cursor: str = ""
+}
+
+@derive(nova.protocol.Wire)
+priv struct McpHello { instructions: str = "" }
+
+priv fn new_pool() -> std.sync.Mutex<McpPool> { std.sync.Mutex.new<McpPool>(McpPool { children: Vec.new_linear<McpChild>() }) }
+
+priv fn end_pool(move pool: std.sync.Mutex<McpPool>) needs { std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    let McpPool { children, .. } = std.sync.Mutex.into_inner<McpPool>(move pool)
+    children.drain_with { move c => stop_mcp(move c) }
+}
+
+/// A connection is only good for the settings it was made with.
+priv fn mcp_digest(s: nova.protocol.MCPServer) -> str {
+    sha256_hex(std.text.join(
+        [s.transport.text(), nova.protocol.encode(s.command), nova.protocol.encode(s.args), nova.protocol.encode(s.cwd), nova.protocol.encode(s.env), nova.protocol.encode(s.url), nova.protocol.encode(s.headers)],
+        "\n",
+    ))
+}
+
+/// The open connection to `server`, or a new one that has said hello and listed its tools.
+priv fn connect_mcp(pool: std.sync.Mutex<McpPool>, env: std.sys.EnvMap, server: nova.protocol.MCPServer, anew: bool) -> McpEntry
+    needs { nova.sandbox.Web, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.ProcSys } fails { Error } {
+    let digest = mcp_digest(server)
+    if !anew && !server.id.is_empty() {
+        let known = std.sync.Mutex.with(pool) { mut p => p.entries.find({ e => e.server == server.id && e.digest == digest }) }
+        if known is .Some(e) { return e.clone() }
+    }
+    let http = server.transport is .HTTP || server.transport is .SSE
+    if !http && !(server.transport is .Stdio) && !server.transport.text().is_empty() { fail other("mcp: unsupported transport ${nova.protocol.go_quoted(server.transport.text())}") }
+    if http && server.url.trim().is_empty() { fail other("mcp http: url is required") }
+    let conn = std.sync.Mutex.with(pool) { mut p => p.next_conn += 1; p.next_conn }
+    if http {
+        std.sync.Mutex.with(pool) { mut p => p.webs.push(McpWeb { conn, url: server.url.trim(), headers: server.headers.clone() }) }
+    } else {
+        let child = start_mcp(conn, env, server)?
+        std.sync.Mutex.with(pool) { mut p => p.children.push(move child) }
+    }
+    errdefer close_conn(pool, conn)
+    let entry = McpEntry { server: server.id.clone(), digest, conn, http }
+    let hello = try {
+        ask_mcp(pool, entry, "initialize", "{\"capabilities\":{},\"clientInfo\":{\"name\":\"nova\",\"version\":\"0.1.0\"},\"protocolVersion\":\"$MCP_PROTOCOL_VERSION\"}")?
+    } catch { e => fail wrap("mcp initialize", e) }
+    tell_mcp(pool, entry, "notifications/initialized")
+    entry.instructions = (hello.decode<McpHello>() ?? McpHello {}).instructions
+    entry.tools = try { fetch_tools(pool, entry)? } catch { e => fail wrap("mcp tools/list", e) }
+    if !server.id.is_empty() {
+        // Replaces the one before, which is closed after the lock is free again.
+        drop_entries(pool, { e => e.server == server.id })
+        std.sync.Mutex.with(pool) { mut p => p.entries.push(entry.clone()) }
+    }
+    entry
+}
+
+/// Closes a connection that nobody can find again.
+priv fn end_unkept(pool: std.sync.Mutex<McpPool>, e: McpEntry) needs { std.sys.Clock, std.sys.Process, std.sys.ProcSys } { if e.server.is_empty() { close_conn(pool, e.conn) } }
+
+priv fn drop_entries(pool: std.sync.Mutex<McpPool>, which: |McpEntry| -> bool) needs { std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    let gone: Vec<u64> = std.sync.Mutex.with(pool) { mut p =>
+        let out: Vec<u64> = []
+        for e in p.entries { if which(e) { out.push(e.conn) } }
+        p.entries.retain { e => !out.contains(e.conn) }
+        out
+    }
+    for conn in gone { close_conn(pool, conn) }
+}
+
+priv fn close_conn(pool: std.sync.Mutex<McpPool>, conn: u64) needs { std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    let child: Option<McpChild> = std.sync.Mutex.with(pool) { mut p =>
+        p.webs.retain { w => w.conn != conn }
+        match child_at(p, conn) { .Some(at) => p.children.try_remove(at), .None => .None }
+    }
+    // Stopping takes a while, so the lock is free by now.
+    match move child { .Some(c) => stop_mcp(move c), .None => () }
+}
+
+priv fn child_at(p: McpPool, conn: u64) -> Option<u64> {
+    for i in 0..p.children.len() { if p.children[i].conn == conn { return .Some(i) } }
+    .None
+}
+
+priv fn fetch_tools(pool: std.sync.Mutex<McpPool>, e: McpEntry) -> Vec<nova.protocol.MCPTool> needs { nova.sandbox.Web, std.sys.Clock, std.sys.Process } fails { Error } {
+    let out: Vec<nova.protocol.MCPTool> = []
+    let cursor: str = ""
+    for _ in 0..MAX_TOOL_PAGES {
+        let raw = ask_mcp(pool, e, "tools/list", if cursor.is_empty() { "{}" } else { "{\"cursor\":${nova.protocol.encode(cursor)}}" })?
+        if raw.is_none() { fail other("unexpected end of JSON input") }
+        let page = raw.decode<ToolPage>() catch { bad => fail other("json: ${bad.format()}") }
+        for t in page.tools {
+            out.push(nova.protocol.MCPTool {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                input_schema: t.input_schema.clone(),
+                enabled: true,
+                read_only: t.annotations is .Some(a) && a.read_only_hint,
+            })
+        }
+        cursor = page.next_cursor
+        if cursor.is_empty() { break }
+    }
+    out
+}
+
+/// Sends a request and waits for its result, until the calling task scope is cancelled.
+priv fn ask_mcp(pool: std.sync.Mutex<McpPool>, e: McpEntry, method: str, params: str) -> nova.protocol.RawJson
+    needs { nova.sandbox.Web, std.sys.Clock, std.sys.Process } fails { Error } {
+    if e.http { return ask_web(pool, e.conn, method, params)? }
+    let id = std.sync.Mutex.with(pool) { mut p => queue_request(mut p.children[child_at(p, e.conn) ?? fail mcp_closed()], method, params)? }
+    let wait: u64 = 1
+    loop {
+        let reply = std.sync.Mutex.with(pool) { mut p =>
+            let at = child_at(p, e.conn) ?? fail mcp_closed()
+            let now = std.sys.Clock.now()
+            pump(mut p.children[at], now)
+            if std.tasks.scope_cancelled() {
+                forget_request(mut p.children[at], id)
+                fail err(.Cancelled, "context canceled")
+            }
+            take_reply(mut p.children[at], id, now)?
+        }
+        if reply is .Some(result) { return result.clone() }
+        std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
+        wait = std.num.min<u64>(wait * 2, 10)
+    }
+}
+
+priv fn mcp_closed() -> Error { other("mcp stdio exited: signal: terminated") }
+
+/// Sends a notification. Failures don't matter: the next request has them too.
+priv fn tell_mcp(pool: std.sync.Mutex<McpPool>, e: McpEntry, method: str) needs { nova.sandbox.Web, std.sys.Clock, std.sys.Process } {
+    if e.http {
+        let _ = try post_mcp(pool, e.conn, rpc_text(.None, method, "{}"))
+        return
+    }
+    std.sync.Mutex.with(pool) { mut p =>
+        if child_at(p, e.conn) is .Some(at) {
+            p.children[at].unsent.push_str("${rpc_text(.None, method, "{}")}\n")
+            pump(mut p.children[at], std.sys.Clock.now())
+        }
+    }
+}
+
+// Streamable HTTP
+
+priv fn ask_web(pool: std.sync.Mutex<McpPool>, conn: u64, method: str, params: str) -> nova.protocol.RawJson needs { nova.sandbox.Web, std.sys.Clock } fails { Error } {
+    let id = std.sync.Mutex.with(pool) { mut p =>
+        let at = p.webs.find_index({ w => w.conn == conn }) ?? fail mcp_closed()
+        p.webs[at].next_id += 1
+        p.webs[at].next_id
+    }
+    let reply = post_mcp(pool, conn, rpc_text(.Some(id), method, params))?
+    if reply.broken is .Some(e) { fail from_web(e) }
+    if reply.status < 200 || reply.status >= 300 { fail other("mcp http $method: status ${reply.status}: ${lossy(reply.body).trim()}") }
+    let kind: str = ""
+    for (name, value) in reply.headers { if name == "Content-Type" { kind = std.text.lower(value) } }
+    if kind.contains("text/event-stream") { return reply_result(reply_in_events(reply.body, id) ?? fail other("mcp sse $method: no JSON-RPC response in event stream"))? }
+    reply_result(nova.protocol.decode_bytes<RpcReply>(reply.body) catch { bad => fail other("mcp http $method: decode response: ${bad.format()}") })?
+}
+
+priv fn post_mcp(pool: std.sync.Mutex<McpPool>, conn: u64, body: str) -> nova.sandbox.WebReply needs { nova.sandbox.Web, std.sys.Clock } fails { Error } {
+    let web = std.sync.Mutex.with(pool) { mut p => p.webs.find({ w => w.conn == conn }) } ?? fail mcp_closed()
+    let headers: Map<str, str> = Map.new()
+    headers.insert("content-type", "application/json")
+    headers.insert("accept", "application/json, text/event-stream")
+    headers.insert("mcp-protocol-version", MCP_PROTOCOL_VERSION.clone())
+    if !web.session.is_empty() { headers.insert(std.text.lower(SESSION_HEADER), web.session.clone()) }
+    // The server's settings win. Go ignores `Host` there.
+    web.headers.for_each { name, value => if std.text.ascii_lower_str(name) != "host" { headers.insert(std.text.ascii_lower_str(name), value.clone()) } }
+    let reply = try {
+        nova.sandbox.Web.send(nova.sandbox.WebRequest {
+            method: .Post,
+            url: web.url.clone(),
+            headers: headers.entries(),
+            body: std.bytes.of_str(body),
+            deadline_ns: std.sys.Clock.now() + MCP_HTTP_MS * NS_PER_MS,
+            max_reply: MAX_MCP_REPLY,
+            want_headers: ["Content-Type", SESSION_HEADER.clone()],
+        })?
+    } catch { e => fail wrap("Post ${nova.protocol.go_quoted(nova.sandbox.redact_url(web.url))}", from_web(e)) }
+    for (name, value) in reply.headers {
+        if name == SESSION_HEADER && !value.trim().is_empty() {
+            std.sync.Mutex.with(pool) { mut p => for i in 0..p.webs.len() { if p.webs[i].conn == conn { p.webs[i].session = value.trim() } } }
+        }
+    }
+    reply
+}
+
+priv fn from_web(e: nova.sandbox.Error) -> Error { err(match e.kind { .Cancelled => .Cancelled, .TimedOut => .TimedOut, _ => .Other }, e.message.clone()) }

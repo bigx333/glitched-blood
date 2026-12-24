@@ -1,0 +1,148 @@
+/// Ports `TestMCPHostStdioAndHTTPSSE` and `TestMCPStdioEnvScrubsDaemonTokens`. The stdio server is a
+/// shell script, and the HTTP one a layer instead of the network.
+namespace nova.workspace
+
+/// Speaks MCP. `slow` answers later, `never` not at all, and `die` ends the server.
+priv const FAKE_MCP: str = r##"#!/bin/sh
+echo "starting up"
+sleep 60 &
+helper=$!
+echo "$$ $helper" > pids
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> seen
+  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\).*/\1/p')
+  case "$line" in
+  *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","instructions":"Use echo_tool to echo text."}}\n' "$id" ;;
+  *'"cursor":"next"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"second"}]}}\n' "$id" ;;
+  *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","method":"notifications/progress"}\n{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo_tool","description":"Echoes message back","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}],"nextCursor":"next"}}\n' "$id" ;;
+  *'"name":"slow"'*) (sleep 0.4; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":"slow"}}\n' "$id") & ;;
+  *'"name":"never"'*) ;;
+  *'"name":"die"'*) echo "out of memory" >&2; kill $helper; exit 3 ;;
+  *'"name":"whole"'*) printf '{"jsonrpc":"2.0","id":%s,"result":[1]}\n' "$id" ;;
+  *'"name":"env"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":"%s"}}\n' "$id" "$NOVA_HUB_TOKEN$NOVA_REMOTE_TOKEN$NOVA_MCP_KEEP$OWN" ;;
+  *'"method":"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"echo:%s"}],"isError":true}}\n' "$id" "$(printf '%s' "$line" | sed 's/.*"message":"\([^"]*\)".*/\1/')" ;;
+  *) [ -n "$id" ] && printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"method not found"}}\n' "$id" ;;
+  esac
+done
+"##
+
+priv layer NoWeb: nova.sandbox.Web { fn send(req: nova.sandbox.WebRequest) -> nova.sandbox.WebReply fails { nova.sandbox.Error } { nova.sandbox.WebReply { status: 500 } } }
+
+priv fn call(server: nova.protocol.MCPServer, tool: str, args: str = "") -> str needs { McpHost } {
+    let given = nova.protocol.RawJson.parse(args) ?? nova.protocol.RawJson.none()
+    match try McpHost.call_tool(server, tool, given) { .Ok(r) => "${r.content.text()} ${r.is_error}", .Err(e) => "error: ${e.message}" }
+}
+
+priv fn is_running(pid: str) -> bool needs { std.sys.ProcSys } { std.sys.ProcSys.kill(std.num.parse_i32(pid) ?? 0, 0) == 0 }
+
+test "stdio servers: calls overlap, and nothing is left running" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, NoWeb } {
+        let t = std.r#test.TempDir.with_prefix("nova-mcp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        put("$dir/server", FAKE_MCP, 0o755)?
+        let env = std.sys.Env.snapshot().set("NOVA_HUB_TOKEN", "hub")?.set("NOVA_REMOTE_TOKEN", "remote")?.set("NOVA_MCP_KEEP", "base-ok ")?
+        let server = nova.protocol.MCPServer { id: "one", transport: .Stdio, command: "$dir/server", cwd: dir.clone() }
+        server.env.insert("OWN", "own")
+        provide { McpHost.Live(env) } {
+            let probed = McpHost.probe(server)
+            assert probed.status == "ready" && probed.last_error == "" && probed.instructions == "Use echo_tool to echo text."
+            assert probed.tools.len() == 2 && probed.tools[0].name == "echo_tool" && probed.tools[0].read_only && probed.tools[0].enabled && probed.tools[0].input_schema.text() == "{\"type\":\"object\"}" && !probed.tools[1].read_only
+            assert McpHost.list_tools(server)?.len() == 2
+            assert call(server, "echo_tool", "{\"message\":\"hello-mcp\"}") == "[{\"type\":\"text\",\"text\":\"echo:hello-mcp\"}] true"
+            assert call(server, "whole") == "[1] false" && call(server, " ") == "error: mcp: toolName is required"
+            assert call(server, "env") == "\"base-ok own\" false"
+            let seen = std.sys.Fs.read_text("$dir/seen")?.split("\n")
+            assert seen[0] == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{},\"clientInfo\":{\"name\":\"nova\",\"version\":\"0.1.0\"},\"protocolVersion\":\"2025-03-26\"}}"
+            assert seen[1] == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}" && seen[2] == "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
+            assert seen.contains("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"arguments\":{},\"name\":\"whole\"}}")
+
+            // A fast call isn't held up by a slow one, nor by one that was given up.
+            let timer = std.time.Timer.start()
+            scope {
+                let slow = fork { call(server, "slow") }
+                let gave_up = try { with_timeout(std.time.millis(100)) { call(server, "never") } } catch { std.tasks.Timeout { .. } => "timeout" }
+                assert gave_up == "timeout" || gave_up == "error: context canceled"
+                assert call(server, "echo_tool", "{\"message\":\"x\"}").contains("echo:x") && timer.elapsed_ms() < 390
+                assert std.tasks.Task.join_ok(move slow) == "\"slow\" false"
+            }
+
+            let pids = std.sys.Fs.read_text("$dir/pids")?.trim().split(" ")
+            assert is_running(pids[0]) && is_running(pids[1])
+            assert call(server, "die") == "error: mcp stdio exited (exit status 3): out of memory"
+            // It stays ended until it's probed again or its settings change.
+            assert call(server, "echo_tool") == "error: mcp stdio exited (exit status 3): out of memory"
+            assert McpHost.probe(server).status == "ready"
+            let again = std.sys.Fs.read_text("$dir/pids")?.trim().split(" ")
+            McpHost.disconnect("one")
+            assert !is_running(again[0]) && !is_running(again[1])
+            assert call(server, "whole") == "[1] false"
+
+            let missing = McpHost.probe(nova.protocol.MCPServer { command: "$dir/nothing", ..server.clone() })
+            assert missing.status == "error" && missing.last_error == "mcp stdio: start \"$dir/nothing\": fork/exec $dir/nothing: no such file or directory"
+            assert McpHost.probe(nova.protocol.MCPServer { command: "true", ..server.clone() }).last_error.starts_with("mcp initialize: ")
+            assert McpHost.probe(nova.protocol.MCPServer { command: " ", ..server.clone() }).last_error == "mcp stdio: command is required"
+            assert McpHost.probe(nova.protocol.MCPServer { transport: .Unknown("carrier"), ..server.clone() }).last_error == "mcp: unsupported transport \"carrier\""
+        }
+        // Ending the host ends its servers, also the kept one.
+        let last = std.sys.Fs.read_text("$dir/pids")?.trim().split(" ")
+        assert !is_running(last[0]) && !is_running(last[1])
+    }
+}
+
+/// Notes the requests it gets.
+priv shareable service Heard { fn note(line: str); fn all() -> Vec<str>; }
+priv struct HeardLines { lines: Vec<str> = [] }
+priv layer HeardInMemory: Heard {
+    let kept: std.sync.Mutex<HeardLines> = std.sync.Mutex.new<HeardLines>(HeardLines {})
+    fn note(line: str) { std.sync.Mutex.with(kept) { mut k => k.lines.push(line.clone()) } }
+    fn all() -> Vec<str> { std.sync.Mutex.with(kept) { mut k => k.lines.clone() } }
+}
+
+@derive(nova.protocol.Wire)
+priv struct Asked { id: i64 = 0, method: str = "" }
+
+priv layer FakeWeb: nova.sandbox.Web needs { Heard } {
+    fn send(req: nova.sandbox.WebRequest) -> nova.sandbox.WebReply fails { nova.sandbox.Error } {
+        let asked = nova.protocol.decode<Asked>(lossy(req.body)) ?? Asked {}
+        let session: str = ""
+        let extra: str = ""
+        for (name, value) in req.headers { if name == "mcp-session-id" { session = value.clone() } else if name == "x-test" { extra = value.clone() } }
+        Heard.note("${req.url} ${asked.method} session=$session test=$extra")
+        let (status, kind, body): (i64, str, str) = match asked.method {
+            "initialize" => (200, "application/json", "{\"jsonrpc\":\"2.0\",\"id\":${asked.id},\"result\":{\"instructions\":\"SSE server\"}}"),
+            "notifications/initialized" => (202, "application/json", ""),
+            "tools/list" => (200, "text/event-stream; charset=utf-8", "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"other\"}\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":${asked.id},\ndata: \"result\":{\"tools\":[{\"name\":\"ping\"}]}}\n\n"),
+            "tools/call" => (200, "text/event-stream", "data: {\"jsonrpc\":\"2.0\",\"id\":${asked.id},\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"pong\"}]}}"),
+            _ => (404, "", "not found"),
+        }
+        if req.url.ends_with("/broken") { return nova.sandbox.WebReply { status: 503, body: std.bytes.of_str(" down \n") } }
+        nova.sandbox.WebReply { status, body: std.bytes.of_str(body), headers: [("Content-Type", kind), ("MCP-Session-Id", "sess-42")] }
+    }
+}
+
+test "HTTP servers: JSON or events, with a session" {
+    provide { std.sys.Host, std.sys.ProcSys, HeardInMemory, FakeWeb, McpHost.Live(std.sys.EnvMap.empty()) } {
+        let server = nova.protocol.MCPServer { id: "web", transport: .HTTP, url: " http://mcp.local/rpc " }
+        server.headers.insert("X-Test", "1")
+        let probed = McpHost.probe(server)
+        assert probed.status == "ready" && probed.instructions == "SSE server" && probed.tools.len() == 1 && probed.tools[0].name == "ping"
+        assert call(server, "ping") == "[{\"type\":\"text\",\"text\":\"pong\"}] false"
+        assert Heard.all() == [
+            "http://mcp.local/rpc initialize session= test=1", "http://mcp.local/rpc notifications/initialized session=sess-42 test=1",
+            "http://mcp.local/rpc tools/list session=sess-42 test=1", "http://mcp.local/rpc tools/call session=sess-42 test=1",
+        ]
+        // New settings need a new connection.
+        assert call(nova.protocol.MCPServer { url: "http://mcp.local/broken", ..server.clone() }, "ping") == "error: mcp initialize: mcp http initialize: status 503: down"
+        assert McpHost.probe(nova.protocol.MCPServer { url: "", ..server.clone() }).last_error == "mcp http: url is required"
+    }
+}
+
+test "the reply to a request is found among events" {
+    let one = "data: {\"id\":1,\"result\":1}\n\n"
+    assert reply_in_events("$one${one.replace("1", "2")}", 2) is .Some(r) && r.result.text() == "2"
+    // A reply to something else is better than none.
+    assert reply_in_events(one, 7) is .Some(r2) && r2.result.text() == "1"
+    assert reply_in_events("data: x\n\n: comment\n\nevent: y\n", 1) is .None
+    assert (try reply_result(read_reply("{\"id\":1,\"error\":{\"code\":-5,\"message\":\"no\"}}") ?? RpcReply {})) is .Err(e) && e.message == "mcp rpc error -5: no"
+}

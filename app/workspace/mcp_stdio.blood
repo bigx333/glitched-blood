@@ -1,0 +1,173 @@
+/// MCP servers that are programs: requests go to their stdin and replies come from their stdout, a
+/// line of JSON each.
+namespace nova.workspace
+
+priv const MAX_MCP_LINE: u64 = 8_388_608
+priv const MAX_MCP_STDERR: u64 = 16_384
+/// How long a server's process group has between `SIGTERM` and `SIGKILL`.
+priv const MCP_STOP_MS: u64 = 300
+/// How long after a server stopped reading its end is waited for, as that says more.
+priv const MCP_BROKEN_MS: u64 = 200
+priv const SIGTERM: i32 = 15
+
+/// A running server. Whoever holds it moves its input and output on with [[pump]], never waiting.
+priv linear struct McpChild {
+    conn: u64
+    child: std.sys.IoChild
+    next_id: i64 = 0
+    unsent: std.bytes.Bytes
+    /// Output after the last whole line.
+    got: std.bytes.Bytes
+    errors: std.bytes.Bytes
+    waiting: Set<i64> = Set.new()
+    replies: Map<i64, RpcReply> = Map.new()
+    /// Its output has ended.
+    eof: bool = false
+    /// When writing to it failed, or 0.
+    broken_ns: u64 = 0
+    /// Why there will be no more replies.
+    ended: Option<str> = .None
+}
+
+/// The server's environment: the daemon's without its own tokens, then the server's settings.
+priv fn mcp_env(base: std.sys.EnvMap, own: Map<str, str>) -> Vec<str> {
+    let extra: Vec<str> = []
+    for k in own.keys() { if !k.is_empty() { extra.push("$k=${own.get_cloned_str(k) ?? ""}") } }
+    nova.lifecycle.child_env(base.clone().unset("NOVA_REMOTE_TOKEN").unset("NOVA_HUB_TOKEN"), extra)
+}
+
+priv fn start_mcp(conn: u64, env: std.sys.EnvMap, server: nova.protocol.MCPServer) -> McpChild needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if server.command.trim().is_empty() { fail other("mcp stdio: command is required") }
+    let quoted = nova.protocol.go_quoted(server.command)
+    let path = look_path(env, server.command) ?? fail other(
+        if server.command.contains("/") { "mcp stdio: start $quoted: fork/exec ${server.command}: no such file or directory" }
+        else { "mcp stdio: start $quoted: exec: $quoted: executable file not found in $$PATH" },
+    )
+    let cmd = std.sys.command(path)
+    cmd.args = server.args.clone()
+    if !server.cwd.trim().is_empty() { cmd.cwd = server.cwd.clone() }
+    cmd.env = .Some(mcp_env(env, server.env))
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = true
+    options.reset_sigpipe = true
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { e => fail other("mcp stdio: start $quoted: fork/exec $path: ${system_text(e.kind)}") }
+    McpChild { conn, child: move child, unsent: std.bytes.Bytes.new(), got: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new() }
+}
+
+/// Queues a request and returns its id.
+priv fn queue_request(mut c: McpChild, method: str, params: str) -> i64 fails { Error } {
+    if c.ended is .Some(why) { fail other(why.clone()) }
+    c.next_id += 1
+    c.waiting.insert(c.next_id)
+    c.unsent.push_str("${rpc_text(.Some(c.next_id), method, params)}\n")
+    c.next_id
+}
+
+/// Writes what the pipe takes and reads what's there.
+priv fn pump(mut c: McpChild, now: u64) needs { std.sys.Process } {
+    if c.ended is .Some(_) { return }
+    if c.unsent.len() > 0 && c.broken_ns == 0 {
+        match try c.child.write_some(c.unsent.view_of()) {
+            .Ok(n) => {
+                let left = c.unsent.view_of()[n..].to_vec()
+                c.unsent.clear()
+                c.unsent.push_bytes(left)
+            }
+            .Err(e) => if !(e.kind is .WouldBlock) { c.broken_ns = std.num.max<u64>(now, 1) },
+        }
+    }
+    read_errors(mut c)
+    while !c.eof {
+        match try c.child.read_stdout_within(mut c.got, 0) {
+            .Ok(n) => if n == 0 { c.eof = true },
+            .Err(e) => {
+                if e.kind is .TimedOut || e.kind is .WouldBlock { break }
+                // A cancelled caller interrupts the read, which doesn't concern the server.
+                if std.tasks.scope_cancelled() { return }
+                c.eof = true
+            }
+        }
+        take_lines(mut c)
+    }
+    if c.eof && (try c.child.try_wait()) is .Ok(.Some(exit)) {
+        read_errors(mut c)
+        let tail = lossy(c.errors.view_of()).trim()
+        c.ended = .Some(match exit {
+            .Code { code: 0 } => "EOF",
+            _ => if tail.is_empty() { "mcp stdio exited: ${exit_text(exit)}" } else { "mcp stdio exited (${exit_text(exit)}): $tail" },
+        })
+    }
+}
+
+priv fn exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit status $code",
+        .Signal { number } => match number { 1 => "signal: hangup", 2 => "signal: interrupt", 6 => "signal: abort trap", 9 => "signal: killed", 11 => "signal: segmentation fault", 15 => "signal: terminated", _ => "signal: signal $number" },
+        .Unknown => "exit status unknown",
+    }
+}
+
+/// Reads its stderr, keeping the first 16 KiB.
+priv fn read_errors(mut c: McpChild) {
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let n = c.child.read_stderr_within(mut chunk, 0) ?? 0
+        if n == 0 { return }
+        let room = MAX_MCP_STDERR - std.num.min<u64>(c.errors.len(), MAX_MCP_STDERR)
+        c.errors.push_bytes(chunk.view_of()[..std.num.min<u64>(room, chunk.len())])
+    }
+}
+
+/// Keeps the replies among the whole lines read so far.
+priv fn take_lines(mut c: McpChild) {
+    let from: u64 = 0
+    loop {
+        let all = c.got.view_of()
+        let end = std.bytes.find_byte(all, from, all.len(), '\n')
+        if end >= all.len() && !(c.eof && from < all.len()) { break }
+        let line = lossy(all[from..end]).trim()
+        from = std.num.min<u64>(end + 1, all.len())
+        if !line.starts_with("{") { continue }
+        let reply = read_reply(line) ?? continue
+        if reply.id.is_none() { continue }
+        let id = reply_id(reply) ?? continue
+        if c.waiting.remove(id) { c.replies.insert(id, reply) }
+    }
+    let left = c.got.view_of()[from..].to_vec()
+    c.got.clear()
+    c.got.push_bytes(left)
+    // As with Go's scanner, nothing after a line that is too long is read.
+    if c.got.len() >= MAX_MCP_LINE { c.eof = true }
+}
+
+/// The reply to request `id`, or `None` while there's none.
+priv fn take_reply(mut c: McpChild, id: i64, now: u64) -> Option<nova.protocol.RawJson> fails { Error } {
+    if c.replies.remove(id) is .Some(reply) { return .Some(reply_result(reply)?) }
+    if c.ended is .Some(why) { fail other(why.clone()) }
+    if c.broken_ns > 0 && now - std.num.min<u64>(c.broken_ns, now) > MCP_BROKEN_MS * NS_PER_MS { fail other("write |1: broken pipe") }
+    .None
+}
+
+priv fn forget_request(mut c: McpChild, id: i64) {
+    let _ = c.waiting.remove(id)
+    let _ = c.replies.remove(id)
+}
+
+/// Ends the server and everything it started: closes its input, then `SIGTERM`, then `SIGKILL`.
+priv fn stop_mcp(move c: McpChild) needs { std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    let McpChild { child, .. } = move c
+    child.close_stdin()
+    let group = child.pid().to_i32()
+    if group > 1 {
+        let _ = std.sys.ProcSys.kill(0 - group, SIGTERM)
+        let until = std.sys.Clock.now() + MCP_STOP_MS * NS_PER_MS
+        while std.sys.Clock.now() < until {
+            // Reaps it, so that it doesn't count as running.
+            let _ = try child.try_wait()
+            if std.sys.ProcSys.kill(0 - group, 0) != 0 { break }
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+    }
+    std.sys.IoChild.abort(move child)
+}
