@@ -5,6 +5,7 @@
 # Needs reference/nova-go, sqlite3 and python3. Works in a new directory under /tmp and stops only
 # what it started. Prints "ok" lines and exits 1 on the first problem.
 set -u
+export PYTHONDONTWRITEBYTECODE=1
 probe=$1
 here=$(cd "$(dirname "$0")" && pwd)
 nova=$here/../../../reference/nova-go
