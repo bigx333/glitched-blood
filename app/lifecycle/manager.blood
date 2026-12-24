@@ -1,0 +1,563 @@
+/// Finds, starts, asks and stops a detached daemon, for the desktop app and the CLI.
+///
+/// Requests go through `http.Client`; provide `http.ClientFetch(MANAGER_HTTP)` for it.
+namespace nova.lifecycle
+
+/// Plain HTTP to a daemon on this machine, without proxies, redirects or TLS.
+pub const MANAGER_HTTP: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+priv const NS_PER_MS: u64 = 1_000_000
+priv const SIGTERM: i32 = 15
+priv const LOCK_POLL_MS: u64 = 25
+/// The stderr file is emptied past this size.
+priv const STDERR_FILE_MAX: u64 = 1_048_576
+
+/// How a [[DaemonManager]] starts and stops the daemon.
+pub struct ManagerOptions {
+    pub paths: Paths
+    /// The program to start; empty means the running one.
+    pub binary_path: str = ""
+    /// Its arguments; `None` means `daemon --data-dir DIR --port PORT`.
+    pub args: Option<Vec<str>> = .None
+    /// Variables added to the inherited environment.
+    pub env: Vec<(str, str)> = []
+    pub http_timeout_ms: u64 = 2_000
+    /// The least time between two starts.
+    pub spawn_spacing_ms: u64 = 10_000
+    pub poll_interval_ms: u64 = 100
+    /// The whole budget of [[DaemonManager.ensure_running]], database migrations included.
+    pub ready_timeout_ms: u64 = 180_000
+    pub max_spawn_attempts: u64 = 3
+    pub initial_retry_backoff_ms: u64 = 500
+    pub max_retry_backoff_ms: u64 = 10_000
+    /// How long `SIGTERM` gets before `SIGKILL`.
+    pub stop_grace_ms: u64 = 5_000
+    /// Also trade the token for a one-time WebSocket ticket in [[DaemonManager.bootstrap]].
+    pub use_ws_ticket: bool = false
+    /// When set, an idle daemon of another build is restarted.
+    pub expected_build_id: str = ""
+}
+
+/// Supervises one data directory's daemon. The daemon outlives the manager: [[DaemonManager.close]]
+/// lets go of it, and only [[DaemonManager.stop]] ends it.
+pub struct DaemonManager {
+    pub options: ManagerOptions
+    priv last_spawn_ns: Option<u64>
+    priv last_pid: i64
+    priv child: Option<std.sys.IoChild>
+    priv stderr: Option<std.os.Fd>
+    priv stderr_at: u64
+    priv tail: RingBuffer
+}
+
+/// A healthy daemon: its answer to `/healthz` and its `daemon.json`.
+@derive(Eq)
+pub struct ProbeResult {
+    pub status: HealthStatus
+    pub info: DaemonInfo
+}
+
+pub fn DaemonManager.new(move options: ManagerOptions) -> DaemonManager {
+    DaemonManager {
+        options,
+        last_spawn_ns: .None,
+        last_pid: 0,
+        child: .None,
+        stderr: .None,
+        stderr_at: 0,
+        tail: RingBuffer.new(STDERR_TAIL_CAPACITY),
+    }
+}
+
+/// Lets go of the daemon without stopping it.
+pub fn DaemonManager.close(move m: DaemonManager) needs { std.sys.Process, std.sys.Fs } {
+    let DaemonManager { options: _, last_spawn_ns: _, last_pid: _, child, stderr, stderr_at: _, tail: _ } = move m
+    drop_child(move child)
+    drop_file(move stderr)
+}
+
+/// Up to the last 4000 bytes the most recently started daemon wrote to stderr.
+pub fn DaemonManager.stderr_tail(mut m: DaemonManager) -> str needs { std.sys.Fs } {
+    read_stderr(mut m)
+    m.tail.text()
+}
+
+/// Reads `daemon.json`, asks that daemon's `/healthz`, and checks that both name this data
+/// directory's host id. Fails when no such daemon is ready.
+pub fn DaemonManager.probe(m: DaemonManager) -> ProbeResult
+    needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let dir = m.options.paths.data_dir.clone()
+    let info = try { read_daemon_info(dir)? } catch { e => fail wrap("read daemon info in $dir", e) }
+    let url = info.daemon.http_url.trim()
+    if url.is_empty() { fail err(.Unhealthy, "daemon.json in $dir is missing httpUrl") }
+    let local = read_host_id(dir) ?? ""
+    let recorded = info.daemon.host_id.trim()
+    if !local.is_empty() && !recorded.is_empty() && recorded != local {
+        fail err(.Unhealthy, "daemon.json hostId \"$recorded\" does not match local hostId \"$local\" in $dir")
+    }
+
+    let resp = send(http.ClientRequest.get("${base_url(url)}/healthz").with_max_response_bytes(65_536), m.options.http_timeout_ms)?
+    if resp.status != 200 { fail err(.Unhealthy, "healthz returned HTTP ${resp.status}: ${body_start(resp)}") }
+    let status = try { std.json.decode<HealthStatus>(std.text.from_utf8_lossy(resp.bytes()))? } catch {
+        bad => fail err(.Unhealthy, "decode healthz response: ${bad.format()}"),
+    }
+
+    let reported = status.host_id.trim()
+    if !local.is_empty() && !reported.is_empty() && reported != local {
+        fail err(.Unhealthy, "daemon hostId mismatch: /healthz reported \"$reported\", expected local hostId \"$local\" for $dir")
+    }
+    if !recorded.is_empty() && !reported.is_empty() && reported != recorded {
+        fail err(.Unhealthy, "daemon hostId mismatch: /healthz reported \"$reported\", expected daemon.json hostId \"$recorded\" for $dir")
+    }
+    if !status.ready { fail err(.Unhealthy, "daemon reported ready=false") }
+    ProbeResult { status, info }
+}
+
+/// Returns a ready daemon's status, starting one if needed. A daemon that is already starting is
+/// waited for, and an idle one of another build is replaced.
+pub fn DaemonManager.ensure_running(mut m: DaemonManager) -> HealthStatus
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } fails { Error } {
+    let deadline = std.sys.Clock.now() + m.options.ready_timeout_ms * NS_PER_MS
+    let dir = m.options.paths.data_dir.clone()
+
+    if (try m.probe()) is .Ok(found) {
+        if !is_stale(m.options, found) { return found.status.clone() }
+        if (try stop_until(mut m, deadline)) is .Ok(_) {
+            wait_for_lock_release(dir, std.num.min<u64>(deadline, std.sys.Clock.now() + 3_000 * NS_PER_MS))
+        } else if (try m.probe()) is .Ok(kept) {
+            // A stale daemon that can't be stopped is still a daemon.
+            return kept.status.clone()
+        }
+    }
+
+    // Someone else's daemon may still be starting.
+    if is_held(dir) {
+        match try wait_while_held(m, deadline) {
+            .Ok(status) => return status.clone(),
+            .Err(e) => if is_over(e) { fail wrap("wait for existing daemon startup", e) },
+        }
+    }
+    ensure_data_dir(m.options.paths)?
+
+    let last = err(.Unhealthy, "daemon failed to become ready")
+    let backoff = m.options.initial_retry_backoff_ms
+    let attempts = std.num.max<u64>(m.options.max_spawn_attempts, 1)
+    for attempt in 1..=attempts {
+        if (try check_time(deadline)) is .Err(e) { fail startup_error(mut m, wrap("daemon startup timed out", e)) }
+        let since = m.last_spawn_ns
+        if since is .Some(at) {
+            let next = at + m.options.spawn_spacing_ms * NS_PER_MS
+            if (try pause_until(next, deadline)) is .Err(e) { fail startup_error(mut m, e) }
+        }
+
+        if (try m.probe()) is .Ok(found) && !is_stale(m.options, found) { return found.status.clone() }
+        if is_held(dir) {
+            match try wait_while_held(m, deadline) {
+                .Ok(status) => return status.clone(),
+                .Err(e) => if is_over(e) { fail startup_error(mut m, e) },
+            }
+        }
+
+        match try spawn_detached(mut m) {
+            .Err(e) => last = wrap("spawn attempt $attempt", e),
+            .Ok(pid) => match try poll_until_ready(mut m, deadline) {
+                .Ok(status) => return status.clone(),
+                .Err(e) => if e.kind is .Exited { code: 42 } {
+                    // Another daemon won the race for the lock.
+                    if (try wait_while_held(m, deadline)) is .Ok(status) { return status.clone() }
+                    last = err(e.kind, "daemon pid $pid exited with already-owned (42) and owner never became ready")
+                } else {
+                    last = wrap("attempt $attempt (pid $pid)", e)
+                },
+            },
+        }
+
+        if (try check_time(deadline)) is .Err(_) { break }
+        if attempt < attempts {
+            let until = std.sys.Clock.now() + backoff * NS_PER_MS
+            if (try pause_until(until, deadline)) is .Err(_) { break }
+            backoff = std.num.min<u64>(backoff * 2, m.options.max_retry_backoff_ms)
+        }
+    }
+    fail startup_error(mut m, last)
+}
+
+/// How to connect to the daemon, starting it first if `daemon.json` is missing.
+pub fn DaemonManager.bootstrap(mut m: DaemonManager) -> BootstrapConfig
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } fails { Error } {
+    let dir = m.options.paths.data_dir.clone()
+    let first = try read_daemon_info(dir)
+    if first is .Err(e) && e.kind is .NotFound {
+        if (try m.ensure_running()) is .Err(why) {
+            fail err(why.kind, "read daemon info: ${e.message} (ensure running failed: ${why.message})")
+        }
+        first = try read_daemon_info(dir)
+    }
+    let info = match move first {
+        .Ok(found) => found,
+        .Err(e) => fail wrap("read daemon info", e),
+    }
+    let token = try { read_token(m.options.paths.token_file)? } catch { e => fail wrap("read ipc token", e) }
+    let ticket: str = ""
+    if m.options.use_ws_ticket {
+        ticket = try { request_ws_ticket(m.options, info.daemon.http_url, token)? } catch { e => fail wrap("mint ws ticket", e) }
+    }
+    BootstrapConfig {
+        http_url: info.daemon.http_url.clone(),
+        ws_url: info.daemon.ws_url.clone(),
+        socket_path: info.daemon.socket_path.clone(),
+        token,
+        ticket,
+        scope: .Full,
+        protocol_version: info.daemon.protocol_version,
+        daemon: info.daemon,
+    }
+}
+
+/// Trades the IPC token for a short-lived WebSocket ticket.
+pub fn DaemonManager.mint_ws_ticket(m: DaemonManager) -> str
+    needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let info = try { read_daemon_info(m.options.paths.data_dir)? } catch { e => fail wrap("read daemon info", e) }
+    let token = try { read_token(m.options.paths.token_file)? } catch { e => fail wrap("read ipc token", e) }
+    request_ws_ticket(m.options, info.daemon.http_url, token)?
+}
+
+/// Stops the daemon: `POST /api/shutdown`, then `SIGTERM`, then `SIGKILL` after the grace period.
+/// No daemon is a success.
+pub fn DaemonManager.stop(mut m: DaemonManager)
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    stop_until(mut m, std.u64.MAX)?
+}
+
+/// The build id to compare a daemon's with: `configured` when the build was stamped, else a
+/// fingerprint of the running program's file. It reads the whole file, so ask once.
+pub fn executable_build_id(configured: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let given = configured.trim()
+    if !given.is_empty() && std.text.ascii_lower_str(given) != "local" { return given }
+    let print = try {
+        let exe = std.sys.Process.self_path()?
+        let fd = std.sys.Fs.open(std.sys.Fs.resolve(exe) ?? exe, .Read)?
+        defer std.sys.close_quiet(move fd)
+        let sum = std.crypto.Sha256.new()
+        let chunk = std.bytes.Bytes.with_capacity(65_536)
+        let at: u64 = 0
+        loop {
+            chunk.clear()
+            let n = std.sys.Fs.read_at(fd, at, 65_536, mut chunk)?
+            if n == 0 { break }
+            sum.update(chunk)
+            at += n
+        }
+        std.enc.hex_32(sum.finish())
+    }
+    match print {
+        .Ok(hex) => {
+            let short: str = hex[0..16]
+            "bin-$short"
+        },
+        .Err(_) => if given.is_empty() { "local" } else { given },
+    }
+}
+
+// Starting
+
+/// Starts the daemon in its own session, away from this process's terminal and signals. Its stderr
+/// goes to an unlinked private file rather than a pipe, so it neither blocks nor dies when this
+/// process stops reading or exits.
+priv fn spawn_detached(mut m: DaemonManager) -> i64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } fails { Error } {
+    let program = m.options.binary_path.clone()
+    if program.is_empty() {
+        program = try { std.sys.Process.self_path()? } catch {
+            std.sys.IoError { kind, .. } => fail wrap("resolve executable path", io_error("readlink", "self", kind)),
+        }
+    }
+    let paths = m.options.paths.clone()
+    let args: Vec<str> = m.options.args.clone() ?? ["daemon", "--data-dir", paths.data_dir.clone(), "--port", "${paths.port}"]
+
+    drop_child(std.mem.replace<Option<std.sys.IoChild>>(mut m.child, .None))
+    drop_file(std.mem.replace<Option<std.os.Fd>>(mut m.stderr, .None))
+    m.tail.reset()
+    m.stderr_at = 0
+    let (log, log_path) = open_temp(paths.data_dir, "novad-stderr", PRIVATE_FILE)?
+    std.sys.close_quiet(move log)
+    defer remove_quiet(log_path)
+
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    if !m.options.env.is_empty() { cmd.env = .Some(child_env(m.options.env)?) }
+    let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .File { path: log_path.clone(), append: true },
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    })
+    let child = match move started {
+        .Ok(c) => c,
+        .Err(e) => fail wrap("start $program", io_error("fork/exec", program, e.kind)),
+    }
+    let pid = child.pid().to_i64()
+    m.last_spawn_ns = .Some(std.sys.Clock.now())
+    m.last_pid = pid
+    let none = std.mem.replace<Option<std.sys.IoChild>>(mut m.child, .Some(move child))
+    drop_child(move none)
+    match move (try std.sys.Fs.open(log_path, .ReadWrite)) {
+        .Ok(fd) => drop_file(std.mem.replace<Option<std.os.Fd>>(mut m.stderr, .Some(move fd))),
+        .Err(_) => (),
+    }
+    pid
+}
+
+/// This process's environment with `extra` on top, as `KEY=VALUE`.
+priv fn child_env(extra: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } fails { Error } {
+    let out: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if !extra.any({ e => e.0 == key }) { out.push("$key=$value") }
+    }
+    for (key, value) in extra { out.push("$key=$value") }
+    out
+}
+
+priv fn drop_child(move child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move child {
+        .None => (),
+        .Some(c) => match move (std.sys.IoChild.detach(move c)) {
+            .Ok(_) => (),
+            .Err(e) => {
+                let std.sys.IoDetachError { child: back, error: _ } = move e
+                std.sys.IoChild.abort(move back)
+            },
+        },
+    }
+}
+
+priv fn drop_file(move file: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move file {
+        .None => (),
+        .Some(fd) => std.sys.close_quiet(move fd),
+    }
+}
+
+/// Moves what the daemon has written to stderr since last time into the tail.
+priv fn read_stderr(mut m: DaemonManager) needs { std.sys.Fs } {
+    let chunk = std.bytes.Bytes.new()
+    let from = m.stderr_at
+    let now = from
+    if m.stderr is .Some(fd) {
+        let size = std.sys.Fs.size(fd) ?? 0
+        let start = std.num.max<u64>(from, std.u64.saturating_sub(size, STDERR_TAIL_CAPACITY))
+        now = start + (std.sys.Fs.read_at(fd, start, STDERR_TAIL_CAPACITY, mut chunk) ?? 0)
+        if now > STDERR_FILE_MAX && (try std.sys.Fs.truncate(fd, 0)) is .Ok(_) { now = 0 }
+    }
+    m.stderr_at = now
+    m.tail.write(chunk)
+}
+
+/// Waits for the started daemon to answer, or for its exit.
+priv fn poll_until_ready(mut m: DaemonManager, deadline: u64) -> HealthStatus
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    loop {
+        if (try m.probe()) is .Ok(found) { return found.status.clone() }
+        if exit_of(mut m) is .Some(exit) {
+            match exit {
+                .Code { code: 0 } => fail err(.Exited { code: 0 }, "daemon exited unexpectedly with status 0"),
+                .Code { code } => fail err(.Exited { code: code.to_i64() }, "daemon exited early (code $code): exit status $code"),
+                .Signal { number } => fail err(.Exited { code: -1 }, "daemon exited early (code -1): signal $number"),
+                .Unknown => fail err(.Exited { code: -1 }, "daemon exited early (code -1)"),
+            }
+        }
+        check_time(deadline)?
+        pause(m.options.poll_interval_ms)?
+    }
+}
+
+/// How the daemon this manager started has exited, reaping it; `None` while it runs.
+priv fn exit_of(mut m: DaemonManager) -> Option<std.sys.Exit> needs { std.sys.Process } {
+    match move (std.mem.replace<Option<std.sys.IoChild>>(mut m.child, .None)) {
+        .None => .None,
+        .Some(c) => {
+            let exit = c.try_wait() ?? .Some(.Unknown)
+            drop_child(std.mem.replace<Option<std.sys.IoChild>>(mut m.child, .Some(move c)))
+            exit
+        },
+    }
+}
+
+/// Waits for whoever holds the lock to become ready. Fails `Unhealthy` once the lock is free.
+priv fn wait_while_held(m: DaemonManager, deadline: u64) -> HealthStatus
+    needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Error } {
+    loop {
+        if (try m.probe()) is .Ok(found) { return found.status.clone() }
+        if (try lock_state(m.options.paths.data_dir)) is .Ok(state) && !state.held {
+            fail err(.Unhealthy, "daemon lock released before healthz became ready")
+        }
+        check_time(deadline)?
+        pause(m.options.poll_interval_ms)?
+    }
+}
+
+priv fn is_held(dir: str) -> bool needs { std.sys.Fs } {
+    match try lock_state(dir) {
+        .Ok(state) => state.held,
+        .Err(_) => false,
+    }
+}
+
+priv fn wait_for_lock_release(dir: str, until: u64) needs { std.sys.Fs, std.sys.Clock } {
+    while is_held(dir) && std.sys.Clock.now() < until {
+        if (try pause(LOCK_POLL_MS)) is .Err(_) { return }
+    }
+}
+
+/// Whether `found` is an idle daemon of another build than expected.
+priv fn is_stale(options: ManagerOptions, found: ProbeResult) -> bool {
+    let expected = options.expected_build_id.trim()
+    if expected.is_empty() || found.status.active_runs > 0 { return false }
+    let running = found.status.build_id.trim()
+    if running.is_empty() { running = found.info.daemon.build_id.trim() }
+    running != expected
+}
+
+priv fn startup_error(mut m: DaemonManager, e: Error) -> Error needs { std.sys.Fs } {
+    let tail = m.stderr_tail().trim()
+    if tail.is_empty() { return e.clone() }
+    err(e.kind, "${e.message} (stderr tail: $tail)")
+}
+
+// Stopping
+
+priv fn stop_until(mut m: DaemonManager, deadline: u64)
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    let pid = target_pid(m)
+    request_shutdown(m)
+    if pid <= 1 || pid == std.sys.Process.pid().to_i64() { return }
+
+    if !signal(pid, SIGTERM, "SIGTERM")? { return }
+    if wait_for_exit(mut m, pid, m.options.stop_grace_ms, deadline) { return }
+    if !signal(pid, std.sys.SIGKILL, "SIGKILL")? { return }
+    if wait_for_exit(mut m, pid, 2_000, deadline) { return }
+    check_time(deadline)?
+    fail err(.TimedOut, "daemon pid $pid did not exit after SIGKILL")
+}
+
+/// The daemon's process: the lock's holder, else the one in `daemon.json`, else the last started.
+priv fn target_pid(m: DaemonManager) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+    let dir = m.options.paths.data_dir.clone()
+    if (try lock_state(dir)) is .Ok(state) && state.held && state.pid > 1 { return state.pid }
+    if (try read_daemon_info(dir)) is .Ok(info) && info.daemon.pid > 1 { return info.daemon.pid }
+    m.last_pid
+}
+
+/// Asks the daemon to shut down. Whatever it answers, a signal follows.
+priv fn request_shutdown(m: DaemonManager) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let info = read_daemon_info(m.options.paths.data_dir) ?? return
+    let token = read_token(m.options.paths.token_file) ?? return
+    let url = "${base_url(info.daemon.http_url)}/api/shutdown"
+    let req = http.ClientRequest.post(url).with_bearer(token) ?? return
+    let _ = try send(req, std.num.min<u64>(500, m.options.http_timeout_ms))
+}
+
+/// Sends a signal; `false` when the process is already gone.
+priv fn signal(pid: i64, sig: i32, name: str) -> bool needs { std.sys.Process } fails { Error } {
+    try {
+        std.sys.Process.kill(pid.to_u64(), sig)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ESRCH { return false }
+            fail err(.Io, "send $name to daemon pid $pid: errno $code")
+        },
+    }
+}
+
+priv fn wait_for_exit(mut m: DaemonManager, pid: i64, limit_ms: u64, deadline: u64) -> bool
+    needs { std.sys.Clock, std.sys.Process } {
+    let until = std.num.min<u64>(deadline, std.sys.Clock.now() + limit_ms * NS_PER_MS)
+    loop {
+        if !is_alive(mut m, pid) { return true }
+        if std.sys.Clock.now() > until { return false }
+        if (try pause(LOCK_POLL_MS)) is .Err(_) { return !is_alive(mut m, pid) }
+    }
+}
+
+priv fn is_alive(mut m: DaemonManager, pid: i64) -> bool needs { std.sys.Process } {
+    if pid <= 1 { return false }
+    // An exited child still answers signals until it's reaped.
+    if pid == m.last_pid && exit_of(mut m) is .Some(_) { return false }
+    match try std.sys.Process.kill(pid.to_u64(), 0) {
+        .Ok(_) => true,
+        .Err(e) => e.code != std.os.ESRCH,
+    }
+}
+
+// Requests
+
+priv fn base_url(url: str) -> str { std.text.trim_matches(url.trim(), "/") }
+
+/// The first 512 bytes of a reply, for an error message.
+priv fn body_start(resp: http.ClientResponse) -> str {
+    let body = resp.bytes()
+    std.text.from_utf8_lossy(body[0..std.num.min<u64>(body.len(), 512)]).trim()
+}
+
+priv fn send(move req: http.ClientRequest, timeout_ms: u64) -> http.ClientResponse needs { http.Client } fails { Error } {
+    let timed = req.with_timeout(http.ClientTimeout {
+        connect_ms: timeout_ms,
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    })
+    try { http.Client.execute(timed)? } catch { e => fail err(.Unreachable, e.describe()) }
+}
+
+priv fn request_ws_ticket(options: ManagerOptions, http_url: str, token: str) -> str needs { http.Client } fails { Error } {
+    let url = "${base_url(http_url)}/api/ws-ticket"
+    let req = try { http.ClientRequest.post(url).with_bearer(token)?.with_max_response_bytes(16_384) } catch {
+        _ => fail err(.Invalid, "the ipc token can't be sent in a header"),
+    }
+    let resp = send(req, options.http_timeout_ms)?
+    if resp.status != 200 { fail err(.Unhealthy, "ws-ticket returned HTTP ${resp.status}: ${body_start(resp)}") }
+    let reply = try { std.json.decode<TicketReply>(std.text.from_utf8_lossy(resp.bytes()))? } catch {
+        bad => fail err(.Unhealthy, "decode ws-ticket response: ${bad.format()}"),
+    }
+    if reply.ticket.trim().is_empty() { fail err(.Unhealthy, "ws-ticket response contained empty ticket") }
+    reply.ticket
+}
+
+@derive(std.Json)
+priv struct TicketReply { ticket: str = "" }
+
+// Time
+
+/// Whether `e` ends the whole wait rather than one attempt.
+priv fn is_over(e: Error) -> bool { e.kind is .TimedOut | .Cancelled }
+
+/// Fails once `deadline` has passed or the calling task was cancelled.
+priv fn check_time(deadline: u64) needs { std.sys.Clock } fails { Error } {
+    if std.tasks.scope_cancelled() { fail err(.Cancelled, "context canceled") }
+    if std.sys.Clock.now() >= deadline { fail err(.TimedOut, "context deadline exceeded") }
+}
+
+/// Sleeps, waking soon after a cancellation.
+priv fn pause(ms: u64) needs { std.sys.Clock } fails { Error } {
+    let left = ms
+    while left > 0 {
+        if std.tasks.scope_cancelled() { fail err(.Cancelled, "context canceled") }
+        let step = std.num.min<u64>(left, 50)
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        left -= step
+    }
+}
+
+/// Sleeps until `until`, failing at `deadline` if that comes first.
+priv fn pause_until(until: u64, deadline: u64) needs { std.sys.Clock } fails { Error } {
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { return }
+        check_time(deadline)?
+        let next = std.num.min<u64>(until, deadline)
+        pause(std.num.min<u64>((next - now) / NS_PER_MS + 1, 50))?
+    }
+}

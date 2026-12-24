@@ -1,0 +1,198 @@
+/// Ports the daemon manager tests of `internal/daemon/lifecycle/lifecycle_test.go`. Go starts its
+/// own test binary as the daemon; here a small Perl program plays it, with the same lock, files
+/// and endpoints.
+namespace nova.lifecycle
+
+priv const FAKE_DAEMON: str = r##"
+use strict; use warnings; use Fcntl qw(:flock :DEFAULT); use IO::Socket::INET;
+my $dir = ''; for my $i (0..$#ARGV) { $dir = $ARGV[$i + 1] if $ARGV[$i] eq '--data-dir'; }
+if ($ENV{NOVA_FAKE} eq 'crash') { print STDERR "fatal: mock-daemon-boom\n"; exit 2; }
+sysopen(my $lock, "$dir/daemon.lock", O_RDWR | O_CREAT, 0600) or die "lock: $!";
+flock($lock, LOCK_EX | LOCK_NB) or exit 42;
+truncate($lock, 0); syswrite($lock, "$$\n");
+sub put { my ($name, $text) = @_; open(my $f, '>', "$dir/$name.new") or die; print $f $text; close $f; rename "$dir/$name.new", "$dir/$name"; }
+put('ipc-token', "secret-token\n");
+my $srv = IO::Socket::INET->new(Listen => 16, LocalAddr => '127.0.0.1', LocalPort => 0) or die "listen: $!";
+my $port = $srv->sockport; my $build = $ENV{NOVA_FAKE_BUILD} // 'fake'; my $runs = $ENV{NOVA_FAKE_RUNS} // 0;
+$SIG{TERM} = sub { unlink "$dir/daemon.json"; exit 0; };
+$SIG{TERM} = 'IGNORE' if $ENV{NOVA_FAKE} eq 'stubborn';
+$SIG{ALRM} = sub { unlink "$dir/daemon.json"; exit 3; }; alarm 60;
+put('daemon.json', qq({"version":"0.1.0-fake","buildId":"$build","protocolVersion":1,"pid":$$,"dataDir":"$dir","httpUrl":"http://127.0.0.1:$port","wsUrl":"ws://127.0.0.1:$port/ws","startedAt":"2026-01-02T03:04:05Z","port":$port}));
+print STDERR "listening\n";
+while (1) {
+  my $c = $srv->accept or next;
+  my $line = <$c> // ''; my $auth = '';
+  while (my $h = <$c>) { last if $h =~ /^\r?\n$/; $auth = $1 if $h =~ /^authorization:\s*(.*?)\r?\n/i; }
+  my ($code, $body) = (404, 'no');
+  if ($line =~ m{^GET /healthz }) { ($code, $body) = (200, qq({"ready":true,"version":"0.1.0-fake","buildId":"$build","protocolVersion":1,"pid":$$,"uptimeSeconds":1,"activeRuns":$runs,"activeTerminals":0,"checkedAt":"2026-01-02T03:04:05Z"})); }
+  elsif ($line =~ m{^POST /api/ws-ticket }) { ($code, $body) = $auth eq 'Bearer secret-token' ? (200, qq({"ticket":"ticket-$$"})) : (401, 'unauthorized'); }
+  print $c "HTTP/1.1 $code X\r\nContent-Length: " . length($body) . "\r\nConnection: close\r\n\r\n$body"; close $c;
+}
+"##
+
+priv fn fake_options(root: str, mode: str, build: str, runs: str) -> ManagerOptions needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let paths = resolve_paths(PathConfig { mode: .Dev, home_dir: root.clone(), data_dir: "$root/data", ephemeral_port: true })?
+    ManagerOptions {
+        args: .Some(["-e", FAKE_DAEMON, "daemon", "--data-dir", paths.data_dir.clone()]),
+        paths,
+        binary_path: "/usr/bin/perl",
+        env: [("NOVA_FAKE", mode.clone()), ("NOVA_FAKE_BUILD", build.clone()), ("NOVA_FAKE_RUNS", runs.clone())],
+        spawn_spacing_ms: 10,
+        poll_interval_ms: 20,
+        ready_timeout_ms: 20_000,
+        max_spawn_attempts: 2,
+        initial_retry_backoff_ms: 20,
+        stop_grace_ms: 3_000,
+    }
+}
+
+/// Stops whatever still runs, then lets go.
+priv fn finish(move m: DaemonManager) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let _ = try m.stop()
+    DaemonManager.close(move m)
+}
+
+test "the manager starts a detached daemon, finds it again and stops it" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(MANAGER_HTTP) } {
+        let t = std.r#test.TempDir.with_prefix("nova-manager")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let options = fake_options(t.path(), "serve", "b1", "0")?
+        options.use_ws_ticket = true
+        let dir = options.paths.data_dir.clone()
+        let m = DaemonManager.new(options)
+        defer finish(move m)
+
+        // `bootstrap` starts it, as `daemon.json` isn't there yet.
+        let boot = m.bootstrap()?
+        let status = m.ensure_running()?
+        assert status.ready && status.pid > 1 && status.version == "0.1.0-fake"
+        assert boot.daemon.pid == status.pid && boot.token == "secret-token" && boot.scope == .Full
+        assert boot.ticket == "ticket-${status.pid}" && m.mint_ws_ticket()? == boot.ticket
+        assert boot.http_url.starts_with("http://127.0.0.1:") && boot.ws_url.ends_with("/ws")
+        assert lock_state(dir)? == LockState { held: true, pid: status.pid }
+        assert m.stderr_tail() == "listening\n"
+        for e in std.sys.Fs.list(dir)? { assert !e.name.contains("stderr") }
+
+        m.stop()?
+        assert lock_state(dir)? == LockState { held: false, pid: 0 }
+        assert (try m.probe()) is .Err(e) && e.kind is .NotFound
+        m.stop()?
+    }
+}
+
+test "a daemon that ignores SIGTERM is killed" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(MANAGER_HTTP) } {
+        let t = std.r#test.TempDir.with_prefix("nova-stubborn")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let options = fake_options(t.path(), "stubborn", "b1", "0")?
+        options.stop_grace_ms = 100
+        let dir = options.paths.data_dir.clone()
+        let m = DaemonManager.new(options)
+        defer finish(move m)
+        let _ = m.ensure_running()?
+        m.stop()?
+        assert !lock_state(dir)?.held
+    }
+}
+
+test "an idle daemon of another build is replaced, a busy one is kept" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(MANAGER_HTTP) } {
+        let t = std.r#test.TempDir.with_prefix("nova-stale")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let old_options = fake_options(t.path(), "serve", "old", "0")?
+        old_options.expected_build_id = "old"
+        let old = DaemonManager.new(old_options)
+        defer finish(move old)
+        let first = old.ensure_running()?
+        assert first.build_id == "old"
+
+        let new_options = fake_options(t.path(), "serve", "new", "1")?
+        new_options.expected_build_id = "new"
+        let new = DaemonManager.new(new_options)
+        defer finish(move new)
+        let second = new.ensure_running()?
+        assert second.build_id == "new" && second.pid != first.pid
+
+        // `new` reports an active run, so a third build leaves it alone.
+        let third_options = fake_options(t.path(), "serve", "third", "0")?
+        third_options.expected_build_id = "third"
+        let third = DaemonManager.new(third_options)
+        defer DaemonManager.close(move third)
+        let kept = third.ensure_running()?
+        assert kept.pid == second.pid && kept.build_id == "new"
+    }
+}
+
+test "a crashing daemon is retried, then explained by its stderr" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(MANAGER_HTTP) } {
+        let t = std.r#test.TempDir.with_prefix("nova-crash")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let m = DaemonManager.new(fake_options(t.path(), "crash", "b", "0")?)
+        defer DaemonManager.close(move m)
+        let got = try m.ensure_running()
+        assert got is .Err(e) && e.kind == ErrorKind.Exited { code: 2 }
+        assert got is .Err(e) && e.message.starts_with("attempt 2 (pid ") && e.message.ends_with("exit status 2 (stderr tail: fatal: mock-daemon-boom)")
+        assert m.stderr_tail() == "fatal: mock-daemon-boom\n"
+    }
+}
+
+test "a lock held by a daemon that never answers ends in a timeout" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(MANAGER_HTTP) } {
+        let t = std.r#test.TempDir.with_prefix("nova-held")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let options = fake_options(t.path(), "serve", "b", "0")?
+        options.ready_timeout_ms = 150
+        let lock = acquire_lock(options.paths.data_dir)?
+        defer InstanceLock.release(move lock)?
+        let m = DaemonManager.new(options)
+        defer DaemonManager.close(move m)
+        assert (try m.ensure_running()) is .Err(e) && e.kind is .TimedOut
+        // It is this process's own lock: stopping must not signal it.
+        m.stop()?
+    }
+}
+
+priv fn health_json(host_id: str, ready: bool) -> str {
+    std.json.encode(HealthStatus { ready, host_id: host_id.clone(), version: "x", protocol_version: 1, pid: 9 })
+}
+
+test "a probe refuses a daemon of another host" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("nova-probe")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let options = fake_options(t.path(), "serve", "b", "0")?
+        let dir = options.paths.data_dir.clone()
+        let m = DaemonManager.new(options)
+        defer DaemonManager.close(move m)
+        let foreign = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+        assert (try m.probe()) is .Err(e) && e.kind is .NotFound
+
+        let local = ensure_host_id(dir)?
+        http.ClientStubCtrl.on_get("/healthz", 200, health_json(foreign, true))
+        write_daemon_info(dir, DaemonInfo { daemon: DaemonDescriptor { host_id: foreign.clone() }, port: 4000 })?
+        assert (try m.probe()) is .Err(e) && e.message.starts_with("daemon.json hostId")
+        write_daemon_info(dir, DaemonInfo { daemon: DaemonDescriptor { host_id: local.clone() }, port: 4000 })?
+        assert (try m.probe()) is .Err(e) && e.message.starts_with("daemon hostId mismatch")
+    }
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("nova-probe-ok")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let options = fake_options(t.path(), "serve", "b", "0")?
+        let dir = options.paths.data_dir.clone()
+        let m = DaemonManager.new(options)
+        defer DaemonManager.close(move m)
+        let local = ensure_host_id(dir)?
+        http.ClientStubCtrl.on_get("/healthz", 200, health_json(local, true))
+        write_daemon_info(dir, DaemonInfo { daemon: DaemonDescriptor { host_id: local.clone() }, port: 4000 })?
+        let found = m.probe()?
+        assert found.status.host_id == local && found.info.daemon.http_url == "http://127.0.0.1:4000"
+    }
+}
+
+test "the build id is the stamp, or a fingerprint of the program" {
+    provide { std.sys.Host } {
+        assert executable_build_id(" v1 ") == "v1"
+        let id = executable_build_id("Local")
+        assert id.starts_with("bin-") && id.len() == 20 && id == executable_build_id("")
+    }
+}

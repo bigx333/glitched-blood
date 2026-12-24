@@ -1,0 +1,308 @@
+/// Ports `internal/daemon/lifecycle/lifecycle_test.go`, except the parts that need a daemon: those
+/// are in `manager_tests.blood`.
+namespace nova.lifecycle
+
+priv fn mode_of(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode & 0o777 }
+
+test "paths follow the mode, NOVA_DATA_DIR and the dev guard" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Env.Test } {
+        assert DEFAULT_PROD_PORT == 28480 && DEFAULT_DEV_PORT == 28481
+        let home = "/tmp/nova-no-such-home"
+        let prod = resolve_paths(PathConfig { home_dir: home.clone() })?
+        assert prod.port == DEFAULT_PROD_PORT
+        assert prod.data_dir == "/private/tmp/nova-no-such-home/.glitched-nova" || prod.data_dir == "/tmp/nova-no-such-home/.glitched-nova"
+        assert prod.lock_file == "${prod.data_dir}/daemon.lock"
+        assert prod.db_file == "${prod.data_dir}/nova.sqlite"
+
+        let dev = resolve_paths(PathConfig { mode: .Dev, home_dir: home.clone() })?
+        assert dev.port == DEFAULT_DEV_PORT
+        assert dev.data_dir.ends_with("/.glitched-nova-dev")
+        assert resolve_paths(PathConfig { ephemeral_port: true, home_dir: home.clone() })?.port == 0
+
+        std.sys.Env.Test.set(ENV_DATA_DIR, "~/custom-nova")
+        assert resolve_paths(PathConfig { mode: .Dev, home_dir: home.clone() })?.data_dir.ends_with("/nova-no-such-home/custom-nova")
+        std.sys.Env.Test.unset(ENV_DATA_DIR)
+
+        let same_dir = try resolve_paths(PathConfig { mode: .Dev, home_dir: home.clone(), data_dir: prod.data_dir.clone() })
+        assert same_dir is .Err(e) && e.kind is .DevProdConflict
+        let below = try resolve_paths(PathConfig { mode: .Dev, home_dir: home.clone(), data_dir: "${prod.data_dir}/sub" })
+        assert below is .Err(e) && e.kind is .DevProdConflict
+        let same_port = try resolve_paths(PathConfig { mode: .Dev, home_dir: home.clone(), port: DEFAULT_PROD_PORT })
+        assert same_port is .Err(e) && e.kind is .DevProdConflict
+
+        let allowed = resolve_paths(PathConfig { mode: .Dev, home_dir: home.clone(), data_dir: prod.data_dir.clone(), port: DEFAULT_PROD_PORT, allow_prod_in_dev: true })?
+        assert allowed.port == DEFAULT_PROD_PORT && allowed.data_dir == prod.data_dir
+        std.sys.Env.Test.set(ENV_ALLOW_PROD_IN_DEV, "Yes")
+        assert resolve_paths(PathConfig { mode: .Dev, home_dir: home.clone(), port: DEFAULT_PROD_PORT })?.port == DEFAULT_PROD_PORT
+
+        assert (try resolve_paths(PathConfig { home_dir: home.clone(), port: 70000 })) is .Err(_)
+        assert (try resolve_paths(PathConfig {})) is .Err(_)
+        assert is_dev_version("0.1.0-dev") && is_dev_version("") && is_dev_version("Local") && !is_dev_version("1.2.3")
+    }
+}
+
+test "a data directory resolves through links, also before it exists" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("nova-paths")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.sys.Fs.resolve(t.path())?
+        std.sys.Fs.create_dir_mode("$root/real", 0o755)?
+        std.sys.Fs.symlink("$root/real", "$root/link")?
+        std.sys.Fs.symlink("$root/nowhere", "$root/dangling")?
+        assert normalize_path("$root/link/a/../b/c")? == "$root/real/b/c"
+        assert normalize_path("$root/dangling")? == "$root/dangling"
+        assert normalize_path("$root/dangling/x")? == "$root/dangling/x"
+    }
+}
+
+/// Holds the lock while it checks what others see.
+priv fn check_held_lock(dir: str, me: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error, std.sys.IoError, std.Malformed } {
+    let first = acquire_lock_with_retry(dir, 3, 5)?
+    defer InstanceLock.release(move first)?
+    assert first.pid() == me
+    assert first.path() == "$dir/daemon.lock"
+    assert mode_of(dir)? == 0o700
+    assert mode_of("$dir/daemon.lock")? == 0o600
+    assert std.sys.Fs.read_text("$dir/daemon.lock")? == "$me\n"
+    assert lock_state(dir)? == LockState { held: true, pid: me }
+    match move (try acquire_lock_with_retry(dir, 3, 5)) {
+        .Ok(second) => {
+            InstanceLock.release(move second)?
+            assert false
+        },
+        .Err(e) => {
+            assert e.kind == ErrorKind.LockHeld { pid: me }
+            assert e.message == "daemon lock already held (pid $me)"
+        },
+    }
+}
+
+test "the lock keeps a second holder out and names the first" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("nova-lock")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.join("data")?
+        assert lock_state(dir)? == LockState { held: false, pid: 0 }
+        let me = std.sys.Process.pid().to_i64()
+
+        check_held_lock(dir, me)?
+        assert lock_state(dir)? == LockState { held: false, pid: 0 }
+
+        let again = acquire_lock(dir)?
+        InstanceLock.release(move again)?
+    }
+}
+
+test "a waiting process gets the lock once it is released" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("nova-lock-wait")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let first = acquire_lock_with_retry(dir, 1, 0)?
+        scope {
+            let waiter = fork { take_and_release(dir) }
+            std.sys.Clock.sleep(std.time.millis(35))
+            let released = try InstanceLock.release(move first)
+            assert std.tasks.Task.join_ok(move waiter)
+            assert released is .Ok(_)
+        }
+    }
+}
+
+priv fn take_and_release(dir: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match move (try acquire_lock_with_retry(dir, 100, 10)) {
+        .Ok(l) => (try InstanceLock.release(move l)) is .Ok(_),
+        .Err(_) => false,
+    }
+}
+
+test "tokens are private, atomic and checked by scope" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("nova-tokens")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        let pair = rotate_tokens(dir)?
+        assert pair.full.len() == 64 && pair.agent.len() == 64 && pair.full != pair.agent
+        assert mode_of("$dir/ipc-token")? == 0o600
+        assert mode_of("$dir/ipc-token-agent")? == 0o600
+        // No temporary file is left behind.
+        assert std.sys.Fs.list(dir)?.len() == 2
+        assert std.sys.Fs.read_text("$dir/ipc-token")? == "${pair.full}\n"
+        assert read_tokens(dir)? == pair
+        assert rotate_tokens(dir)? != pair
+
+        assert validate_bearer(pair.full, pair.full)
+        assert validate_bearer("Bearer ${pair.full}", pair.full)
+        assert validate_bearer("  bEARER   ${pair.full} ", pair.full)
+        assert !validate_bearer("Basic ${pair.full}", pair.full)
+        assert !validate_bearer("Bearer wrong", pair.full)
+        assert !validate_bearer("", pair.full)
+        assert !validate_bearer(pair.full, "")
+        assert !validate_bearer("Bearer ", pair.full)
+        assert !validate_bearer("Bearer ${pair.full}x", pair.full)
+        assert !validate_bearer("éééé", pair.full)
+        assert validate_token_scope("Bearer ${pair.full}", pair) == .Some(.Full)
+        assert validate_token_scope("Bearer ${pair.agent}", pair) == .Some(.Agent)
+        assert validate_token_scope("Bearer bogus", pair) == .None
+
+        assert (try write_token("$dir/ipc-token", "  \n")) is .Err(_)
+        std.sys.write_text("$dir/empty", " \n")?
+        assert (try read_token("$dir/empty")) is .Err(e) && e.kind is .Invalid
+        assert (try read_token("$dir/missing")) is .Err(e) && e.kind is .NotFound
+    }
+}
+
+test "an atomic write replaces a link, not its target, and fixes the mode" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("nova-atomic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        std.sys.write_text("$dir/victim", "keep")?
+        std.sys.Fs.symlink("$dir/victim", "$dir/token")?
+        write_file_atomic("$dir/token", "new", 0o600)?
+        assert std.sys.Fs.read_text("$dir/victim")? == "keep"
+        assert std.sys.Fs.read_text("$dir/token")? == "new"
+        assert mode_of("$dir/token")? == 0o600
+        write_file_atomic("$dir/a/b/open", "x", 0o666)?
+        // The umask doesn't narrow the mode asked for.
+        assert mode_of("$dir/a/b/open")? == 0o666
+        assert mode_of("$dir/a")? == 0o700
+        assert mode_of("$dir/a/b")? == 0o700
+        std.sys.Fs.create_dir_mode("$dir/taken", 0o755)?
+        assert (try write_file_atomic("$dir/taken", "x", 0o600)) is .Err(_)
+        for e in std.sys.Fs.list(dir)? { assert !e.name.contains(".tmp-") }
+    }
+}
+
+test "daemon.json round-trips and fills in its addresses" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("nova-info")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        write_daemon_info(dir, DaemonInfo {
+            daemon: DaemonDescriptor { version: "0.1.0-test", build_id: "a<b>&c", pid: 12345, started_at: "2026-01-02T03:04:05Z" },
+            port: 28481,
+        })?
+        assert mode_of("$dir/daemon.json")? == 0o600
+        let want = """
+            {
+              "version": "0.1.0-test",
+              "buildId": "a\\u003cb\\u003e\\u0026c",
+              "protocolVersion": 1,
+              "pid": 12345,
+              "dataDir": "$dir",
+              "httpUrl": "http://127.0.0.1:28481",
+              "wsUrl": "ws://127.0.0.1:28481/ws",
+              "startedAt": "2026-01-02T03:04:05Z",
+              "port": 28481
+            }
+
+            """
+        assert std.sys.Fs.read_text("$dir/daemon.json")? == want
+        let got = read_daemon_info(dir)?
+        assert got.daemon.pid == 12345 && got.port == 28481 && got.daemon.build_id == "a<b>&c"
+        assert got.daemon.data_dir == dir
+
+        std.sys.write_text("$dir/daemon.json", "{\"httpUrl\":\"http://[::1]:4321/x\",\"startedAt\":\"0001-01-01T00:00:00Z\",\"new\":1}")?
+        let filled = read_daemon_info(dir)?
+        assert filled.port == 4321 && filled.daemon.ws_url == "ws://127.0.0.1:4321/ws"
+        assert !filled.daemon.started_at.starts_with("0001")
+        std.sys.write_text("$dir/daemon.json", "{")?
+        assert (try read_daemon_info(dir)) is .Err(e) && e.kind is .Invalid
+
+        remove_daemon_info(dir)?
+        remove_daemon_info(dir)?
+        assert (try read_daemon_info(dir)) is .Err(e) && e.kind is .NotFound
+        assert (try write_daemon_info(" ", DaemonInfo { daemon: DaemonDescriptor {} })) is .Err(_)
+    }
+}
+
+test "the ring buffer keeps the last bytes" {
+    let r = RingBuffer.new(10)
+    r.write("012345")
+    r.write("6789")
+    assert r.text() == "0123456789"
+    r.write("ABCD")
+    assert r.text() == "456789ABCD"
+    r.write("abcdefghijklmnop")
+    assert r.text() == "ghijklmnop"
+    r.write("")
+    assert r.text() == "ghijklmnop"
+    r.reset()
+    assert r.text() == ""
+}
+
+test "processes that start together agree on one host id" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("nova-hostid")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.join("data")?
+        let ids = std.tasks.for_n_bounded<str>(12, 12, { _ => ensure_host_id(dir) ?? "failed" })
+        assert ids.len() == 12 && std.Uuid.parse(ids[0])?.version() == 4
+        for id in ids { assert id == ids[0] }
+        assert mode_of("$dir/host-id")? == 0o600
+        assert std.sys.Fs.read_text("$dir/host-id")? == "${ids[0]}\n"
+        assert ensure_host_id(dir)? == ids[0]
+        assert read_host_id(dir)? == ids[0]
+        assert std.sys.Fs.list(dir)?.len() == 1
+
+        std.sys.write_text("$dir/host-id", "garbage")?
+        assert (try read_host_id(dir)) is .Err(e) && e.kind is .Invalid
+        let repaired = ensure_host_id(dir)?
+        assert repaired != ids[0] && read_host_id(dir)? == repaired
+        assert mode_of("$dir/host-id")? == 0o600
+        std.sys.write_text("$dir/host-id", " {F47AC10B-58CC-4372-A567-0E02B2C3D479}\n")?
+        assert ensure_host_id(dir)? == "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+    }
+}
+
+test "remote tokens come from the file, then the environment" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Env.Test } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let t = std.r#test.TempDir.with_prefix("nova-remote")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("remote-token")?
+        let token = generate_token()?
+        write_remote_token(path, token)?
+        assert mode_of(path)? == 0o600
+        assert read_remote_token(path)? == token
+        let missing = try read_remote_token("")
+        assert missing is .Err(e) && e.kind is .NotFound
+        std.sys.Env.Test.set(ENV_REMOTE_TOKEN, " env-secret-token ")
+        assert read_remote_token("")? == "env-secret-token"
+        std.sys.Env.Test.set("CUSTOM_NOVA_TOK", "custom-env-token")
+        assert read_remote_token_with_env("", "CUSTOM_NOVA_TOK")? == "custom-env-token"
+        assert read_remote_token_with_env("", " ")? == "env-secret-token"
+        assert validate_remote_token(token, token) && validate_remote_token("Bearer $token", token)
+        assert !validate_remote_token("Bearer wrong", token) && !validate_remote_token("", token)
+    }
+}
+
+test "token hashes ignore surrounding space" {
+    assert hash_token("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert hash_token("  abc\n") == hash_token("abc")
+}
+
+test "pairing codes are readable and expire" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live } {
+        for _ in 0..50 {
+            let pc = generate_pairing_code(300_000)?
+            assert pc.code.len() == 14 && pc.code.starts_with("NOVA-") && pc.code.byte(9) == '-'
+            let rest: str = pc.code[5..].clone()
+            for bad in ["0", "O", "1", "I"] { assert !rest.contains(bad) }
+            assert pc.expires_at.ns - pc.created_at.ns == 300_000_000_000
+            assert normalize_pairing_code("  ${pc.code.lower()} ") == pc.code
+        }
+        let default = generate_pairing_code(0)?
+        assert default.expires_at.ns - default.created_at.ns == 600_000_000_000
+    }
+}
+
+test "only loopback addresses count as loopback" {
+    for a in ["127.0.0.1:28480", "127.9.9.9:1", "[::1]:28480", "localhost:28480", " LOCALHOST:1 ", "[::ffff:127.0.0.1]:1"] {
+        assert is_loopback_listen_addr(a)
+    }
+    for a in ["0.0.0.0:28480", "[::]:28480", "100.64.0.1:28480", ":28480", "127.0.0.1", "::1:80", "[::1]", "localhost.evil.com:80", "[::ffff:10.0.0.1]:1", ""] {
+        assert !is_loopback_listen_addr(a)
+    }
+}
