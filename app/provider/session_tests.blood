@@ -1,0 +1,251 @@
+namespace nova.provider
+
+/// Starts `sh -c script` as a session without a driver.
+priv fn shell_session(c: Core, script: str, grace_ms: u64, move events: std.sync.Sink<AgentEvent>) -> Session
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } fails { Error, std.os.Errno }
+{
+    defer std.sync.Sink.release(move events)
+    let pipes = launch(Command { program: "/bin/sh", args: ["-c", script.clone()], cwd: "/", env: ["PATH=/usr/bin:/bin"] })?
+    adopt(c, "shell", SessionRequest {}, events, Driver {}, .Some(pipes), grace_ms, 20)?
+}
+
+priv fn pid_of(c: Core, s: Session) -> i32 { (status_of(c, s) ?? SessionStatus {}).pid.to_i32() }
+
+/// Starts `n` shells that each start a child of their own, and ends them all at once.
+priv fn end_many(c: Core, n: u64) -> bool
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks } fails { Error, std.os.Errno }
+{
+    let inbox = std.sync.Channel.unbounded<AgentEvent>()
+    defer std.sync.Channel.release(move inbox)
+    let all: Vec<Session> = []
+    for i in 0..n {
+        // Every third ignores SIGTERM, and so does its child.
+        let script = if i % 3 == 0 { "trap '' TERM; sleep 60 & while :; do sleep 60; done" } else { "sleep 60 & cat" }
+        all.push(shell_session(c, script, 300, inbox.sink())?)
+    }
+    std.sys.Clock.sleep(std.time.millis(200))
+    let pids = [pid_of(c, s) for s in all]
+    let start = std.sys.Clock.now()
+    let _ = std.tasks.for_n_bounded<bool>(n, n, { i => { end_session(c, all[i], true); true } })
+    let took = elapsed_ms(start)
+    let ended: u64 = 0
+    let beats: u64 = 0
+    while ended < n {
+        match move inbox.recv_timeout(2_000_000_000) {
+            .Ok(e) => match e.event { .Ended => ended += 1, .Heartbeat(_) => beats += 1, _ => () },
+            .Err(_) => break,
+        }
+    }
+    let gone = true
+    for p in pids { if !group_is_gone(p) { gone = false } }
+    for s in all { release_session(c, s) }
+    ended == n && beats >= n && gone && took < 2_500
+}
+
+test "many sessions run and end at once, with everything they started" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        let core = core_new(mock_options([]))
+        scope {
+            let serving = fork { serve_shared(core) }
+            let ok: Option<bool> = core.with { c => try end_many(c, 48) }
+            assert ok is .Some(true)
+            assert core.with({ c => c.free.with { mut f => f.len() } }) == MAX_SESSIONS
+            core.with { c => stop_core(c) }
+            serving.join_ok()
+        }
+        core_release(move core)
+    }
+}
+
+priv fn serve_shared(core: std.sync.Shared<Core>)
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let r = core.with { c => try serve_core(c) }
+    assert r is .Ok(_)
+}
+
+priv fn start_two(c: Core, inbox: std.sync.Channel<AgentEvent>) -> Vec<i32> needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } fails { Error, std.os.Errno } {
+    let a = shell_session(c, "sleep 60 & cat", 300, inbox.sink())?
+    let b = shell_session(c, "trap '' TERM; sleep 60 & while :; do sleep 60; done", 300, inbox.sink())?
+    [pid_of(c, a), pid_of(c, b)]
+}
+
+test "cancelling the serving task leaves no process behind" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        let core = core_new(mock_options([]))
+        let inbox = std.sync.Channel.unbounded<AgentEvent>()
+        let pids: Vec<i32> = []
+        scope {
+            let serving = fork { serve_shared(core) }
+            let two: Option<Vec<i32>> = core.with { c => try start_two(c, inbox) }
+            pids = two ?? []
+            std.sys.Clock.sleep(std.time.millis(150))
+            std.tasks.Task.cancel(move serving)
+        }
+        assert pids.len() == 2 && group_is_gone(pids[0]) && group_is_gone(pids[1])
+        std.sync.Channel.release(move inbox)
+        core_release(move core)
+    }
+}
+
+// The mock, and with it the service
+
+test "a mock turn: reasoning, tools, a request, text, usage and a suggestion" {
+    let turn = MockTurn {
+        reasoning: ["hm"],
+        tools: [MockTool { item_id: "t1", tool_name: "Bash", output_chunks: ["one\n", "two"], exit_code: .Some(0) }, MockTool { item_id: "t2", tool_name: "Edit", error: "no" }],
+        requests: [MockRequest { id: "r1", title: "Run it?" }],
+        text: ["Hello ", "world"],
+        usage: .Some(nova.protocol.TokenUsage { input_tokens: 3, total_tokens: 3 }),
+        prompt_suggestion: "Go on",
+    }
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        provide { Providers.Live(mock_options([turn])) } {
+            scope {
+                let serving = fork { Providers.serve() ?? () }
+                defer std.tasks.Task.cancel(move serving)
+                let inbox = inbox_new()
+                defer inbox_drop(move inbox)
+                let req = SessionRequest { thread_id: "th", run_id: "run", model: "Default", cwd: "/w", prompt_suggestions: true }
+                let s = Providers.start_session("mock", req, inbox.events.sink())?
+                let started = wait_for(inbox, "session_started")
+                assert started[0].thread_id == "th" && started[0].run_id == "run"
+                assert started[0].event is .SessionStarted(x) && x.model == "" && x.cwd == "/w" && !x.resumed && x.provider_session_id.starts_with("mock_sess_")
+
+                Providers.send_turn(s, TurnInput { text: "go", run_id: "run-2", turn_id: "T", message_id: "M" })?
+                let asked = wait_for(inbox, "runtime_request")
+                assert kinds(asked) == [
+                    "turn_started", "reasoning_delta", "tool_call_update", "command_output_chunk", "command_output_chunk", "tool_call_update", "tool_call_update",
+                    "tool_call_update", "runtime_request",
+                ]
+                assert asked[4].event is .CommandOutputChunk(x) && x.offset == 4 && x.chunk == "two"
+                assert asked[5].event is .ToolCallUpdate(x) && x.phase == .Done && x.kind == .Command && x.output_preview == "one\ntwo"
+                assert asked[7].event is .ToolCallUpdate(x) && x.phase == .Failed && x.kind == .FileEdit
+                assert (try Providers.send_turn(s, TurnInput { text: "too soon" })) is .Err(e) && e.kind == .TurnInProgress
+                assert (try Providers.respond(s, "nope", .Null)) is .Err(e) && e.kind == .RequestNotFound && e.message == "runtime request not found: nope"
+                Providers.respond(s, "r1", object([("decision", text("allow"))]))?
+
+                let rest = wait_for(inbox, "prompt_suggestion")
+                assert kinds(rest) == ["text_delta", "text_delta", "usage_update", "turn_completed", "prompt_suggestion"]
+                assert rest[3].event is .TurnCompleted(x) && x.outcome == "settled" && x.turn_id == "T" && x.message_id == "M" && x.usage is .Some(_)
+                assert rest[4].run_id == "run-2"
+
+                // The next turn may start as soon as the last one is seen to end.
+                Providers.send_turn(s, TurnInput { text: "again" })?
+                let plain = wait_for(inbox, "turn_completed")
+                assert kinds(plain) == ["turn_started", "text_delta", "turn_completed"]
+                assert plain[1].event is .TextDelta(x) && x.delta == "mock reply: again"
+                let log = Providers.mock_log(s) ?? MockLog {}
+                assert log.turns.len() == 2 && log.resolutions.len() == 1 && log.resolutions[0].0 == "r1"
+                Providers.close(s)
+                assert kinds(wait_for(inbox, "ended")) == ["ended"]
+                assert (Providers.status(s) ?? SessionStatus {}).is_over
+                assert (try Providers.send_turn(s, TurnInput {})) is .Err(e) && e.kind == .SessionClosed && e.message == "provider session closed"
+                Providers.release(s)
+                assert Providers.status(s) is .None
+                assert (try Providers.start_session("nope", SessionRequest {}, inbox.events.sink())) is .Err(e) && e.message == "unknown provider: \"nope\""
+            }
+        }
+    }
+}
+
+test "steers: confirmed, thrown away, kept for later" {
+    let turns: Vec<MockTurn> = [
+        MockTurn { wait_until_stopped: true },
+        MockTurn { wait_until_stopped: true, drop_steers: true },
+        MockTurn { wait_until_stopped: true, ack_steers: false },
+        MockTurn { wait_until_stopped: true, crash_after_steer: true },
+    ]
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        provide { Providers.Live(mock_options(turns)) } {
+            scope {
+                let serving = fork { Providers.serve() ?? () }
+                defer std.tasks.Task.cancel(move serving)
+                let inbox = inbox_new()
+                defer inbox_drop(move inbox)
+                let s = Providers.start_session("mock", SessionRequest {}, inbox.events.sink())?
+                Providers.send_turn(s, TurnInput { text: "1" })?
+                // The entry that's there already keeps its text.
+                assert Providers.record_steer(s, "a", "the user's words", []).text == "the user's words"
+                Providers.steer(s, "a", "for the CLI", [])?
+                let seen = wait_for(inbox, "steered")
+                assert seen[seen.len() - 1].event is .Steered(x) && x.steer_id == "a" && x.text == "the user's words"
+                assert Providers.pending_steers(s).is_empty()
+                Providers.stop_turn(s)?
+                assert completed(wait_for(inbox, "turn_completed")).outcome == "interrupted"
+
+                Providers.send_turn(s, TurnInput { text: "2" })?
+                Providers.steer(s, "b", "drop me", [])?
+                let dropped = wait_for(inbox, "steer_dropped")
+                assert dropped[dropped.len() - 1].event is .SteerDropped(x) && x.steer.id == "b" && x.state == "cancelled"
+                Providers.interrupt(s)?
+                assert completed(wait_for(inbox, "turn_completed")).outcome == "interrupted"
+
+                // A stop before the turn begins would leave the steer for the next one.
+                Providers.send_turn(s, TurnInput { text: "3" })?
+                let _ = wait_for(inbox, "turn_started")
+                Providers.steer(s, "c", "keep me", [])?
+                Providers.stop_turn(s)?
+                assert completed(wait_for(inbox, "turn_completed")).outcome == "interrupted"
+                Providers.send_turn(s, TurnInput { text: "4" })?
+                Providers.steer(s, "d", "crash", [])?
+                assert completed(wait_for(inbox, "turn_completed")).outcome == "aborted"
+                let _ = wait_for(inbox, "ended")
+                assert [x.id.clone() for x in Providers.drain_steers(s)] == ["c", "d"]
+                assert Providers.drain_steers(s).is_empty()
+                assert (Providers.mock_log(s) ?? MockLog {}).stops == 3
+                Providers.release(s)
+            }
+        }
+    }
+}
+
+test "a stop that comes before the turn isn't lost, and a cancel aborts" {
+    let turns: Vec<MockTurn> = [MockTurn { text: ["never"] }, MockTurn { wait_until_stopped: true, stop_delay_ms: 60 }, MockTurn { wait_until_stopped: true }]
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        provide { Providers.Live(mock_options(turns)) } {
+            scope {
+                let serving = fork { Providers.serve() ?? () }
+                defer std.tasks.Task.cancel(move serving)
+                let inbox = inbox_new()
+                defer inbox_drop(move inbox)
+                let s = Providers.start_session("mock", SessionRequest { provider_session_id: "old" }, inbox.events.sink())?
+                assert wait_for(inbox, "session_started")[0].event is .SessionStarted(x) && x.resumed && x.provider_session_id == "old"
+                Providers.begin_turn(s, "T1")
+                Providers.stop_turn(s)?
+                Providers.send_turn(s, TurnInput { turn_id: "T1" })?
+                assert kinds(wait_for(inbox, "turn_completed")) == ["turn_started", "turn_completed"]
+
+                Providers.send_turn(s, TurnInput { turn_id: "T2" })?
+                let _ = wait_for(inbox, "turn_started")
+                let start = std.sys.Clock.now()
+                Providers.stop_turn(s)?
+                assert completed(wait_for(inbox, "turn_completed")).outcome == "interrupted" && elapsed_ms(start) >= 60
+
+                Providers.send_turn(s, TurnInput { turn_id: "T3" })?
+                let _ = wait_for(inbox, "turn_started")
+                assert !(Providers.status(s) ?? SessionStatus {}).stop_requested
+                Providers.cancel(s)
+                assert completed(wait_for(inbox, "turn_completed")).outcome == "aborted"
+                Providers.release(s)
+            }
+        }
+    }
+}
+
+test "the control keeps a stop for the same turn and forgets it for the next" {
+    let c = Control {}
+    control_begin(mut c, "T1")
+    c.stop_requested = true
+    control_begin(mut c, "T1")
+    assert control_started(mut c, "T1")
+    control_begin(mut c, "T2")
+    assert !c.stop_requested && !control_started(mut c, "") && c.active_turn_id == "T2"
+    let one = RoutedSteer { id: "1", text: "first" }
+    assert control_record(mut c, one) == one
+    assert control_record(mut c, RoutedSteer { id: "1", text: "other" }) == one
+    let _ = control_record(mut c, RoutedSteer { id: "2" })
+    assert control_ack(mut c, "3") is .None
+    assert control_ack(mut c, "") is .Some(x) && x == one
+    assert control_ack(mut c, "2") is .Some(_) && c.steers.is_empty()
+}

@@ -1,0 +1,463 @@
+/// The agent CLIs as a service. One task, [[Providers.serve]], owns every process: it reads their
+/// output, runs the timers and ends them. Callers work on a session under that session's own lock,
+/// and wait on channels for what takes time.
+///
+///     provide { provider.System, provider.Providers.Live(provider.Options { env, adapters }) } {
+///         scope {
+///             fork { provider.Providers.serve() }
+///             let inbox = std.sync.Channel.new<provider.AgentEvent>(256)
+///             let s = provider.Providers.start_session("claude", request, inbox.sink())?
+///             provider.Providers.send_turn(s, provider.TurnInput { text: "hi" })?
+///             ...
+///             provider.Providers.stop_serving()
+///         }
+///     }
+///
+/// `README.md` describes how a session runs.
+namespace nova.provider
+
+/// How long a process group has between SIGTERM and SIGKILL.
+pub const DEFAULT_KILL_GRACE_MS: u64 = 5_000
+pub const DEFAULT_HEARTBEAT_MS: u64 = 15_000
+/// For `--version` and the like.
+pub const DEFAULT_PROBE_MS: u64 = 5_000
+/// For asking a CLI which models it has.
+pub const DEFAULT_DISCOVERY_MS: u64 = 15_000
+/// Sessions at once, ended ones that weren't released included.
+pub const MAX_SESSIONS: u64 = 512
+
+pub struct Options {
+    pub env: HostEnv
+    pub adapters: Vec<AdapterConfig>
+}
+
+/// The C calls behind `Providers`.
+pub bundle System = { std.os.Libc, std.sys.ProcSys }
+
+/// The sessions of every CLI. Everything here may be called from any task.
+pub shareable service Providers {
+    /// Runs the sessions until [[Providers.stop_serving]] or until its scope is cancelled. Either way
+    /// every session is ended before this returns, and no process stays behind. Run it once, in a
+    /// task of its own.
+    fn serve() fails { std.sys.IoError };
+    /// Ends every session and [[Providers.serve]]. Nothing new starts after this.
+    fn stop_serving();
+
+    /// Starts or resumes a session, and returns once the CLI is ready for a turn. Its events go to
+    /// `events` from the first one on, and end with [[Event.Ended]]. When the calling task is
+    /// cancelled meanwhile, the CLI is ended again.
+    fn start_session(driver_id: str, req: SessionRequest, move events: std.sync.Sink<AgentEvent>) -> Session fails { Error };
+    /// Gives the CLI the user's next message. Turns run one at a time.
+    fn send_turn(s: Session, input: TurnInput) fails { Error };
+    /// Adds a message to the running turn. It's in the ledger until [[Event.Steered]] confirms it. An
+    /// entry `steer_id` already has keeps its text and attachments, and the CLI gets `text`.
+    fn steer(s: Session, steer_id: str, text: str, attachments: Vec<TurnAttachment>) fails { Error };
+    /// Stops the running turn and keeps the session. The turn then ends as "interrupted", also when
+    /// the CLI finishes it or dies first.
+    fn stop_turn(s: Session) fails { Error };
+    /// Sends the CLI an interrupt without recording that the turn was asked to stop.
+    fn interrupt(s: Session) fails { Error };
+    /// Answers a request the session reported. `resolution` is the user's decision as a JSON object:
+    /// `decision`, `answers`, `note`, `rulePattern`, `updatedInput`.
+    fn respond(s: Session, request_id: str, resolution: std.json.Value) fails { Error };
+    /// Turns the prediction of the user's next message on or off while the session runs. Drivers that
+    /// can't predict ignore it.
+    fn set_prompt_suggestions(s: Session, enabled: bool);
+
+    /// Ends the session: closes the CLI's input, sends its process group SIGTERM, and SIGKILL after
+    /// the grace period. Returns once it's over; in a cancelled task, at once.
+    fn close(s: Session);
+    /// Like [[Providers.close]], but a running turn ends as "aborted" instead of as a crash. This is
+    /// how the daemon ends a session it no longer wants.
+    fn cancel(s: Session);
+    /// Forgets a session, cancelling it first if needed. Events it hasn't delivered are dropped, so
+    /// release a session after [[Event.Ended]], and after [[Providers.drain_steers]].
+    fn release(s: Session);
+    /// Where a session stands; `None` once it was released.
+    fn status(s: Session) -> Option<SessionStatus>;
+
+    /// Announces a turn before [[Providers.send_turn]], so that a stop in between isn't lost.
+    fn begin_turn(s: Session, turn_id: str);
+    /// Records that `turn_id` runs, for a turn the CLI began by itself.
+    fn mark_turn_started(s: Session, turn_id: str);
+    fn end_turn(s: Session);
+
+    // The ledger of steers. It outlives the process, so that what a dead CLI never confirmed can be
+    // sent again.
+
+    /// Records a steer the CLI hasn't got yet, and returns the entry that `steer_id` now has.
+    fn record_steer(s: Session, steer_id: str, text: str, attachments: Vec<TurnAttachment>) -> RoutedSteer;
+    /// Removes a steer from the ledger; the oldest when `steer_id` is blank.
+    fn ack_steer(s: Session, steer_id: str) -> Option<RoutedSteer>;
+    /// The steers the CLI hasn't confirmed, oldest first.
+    fn pending_steers(s: Session) -> Vec<RoutedSteer>;
+    /// Empties the ledger and returns what was in it.
+    fn drain_steers(s: Session) -> Vec<RoutedSteer>;
+
+    // For tests with [[AdapterConfig.Mock]].
+
+    /// What a mock session was asked so far.
+    fn mock_log(s: Session) -> Option<MockLog>;
+    /// The logs of the mock sessions that weren't released, oldest slot first.
+    fn mock_sessions() -> Vec<MockLog>;
+    /// Has a mock session report a prediction out of turn.
+    fn mock_emit_suggestion(s: Session, run_id: str, text: str);
+}
+
+pub layer Providers.Live(move options: Options): Providers
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let core: std.sync.Shared<Core> = core_new(options)
+    defer core_release(move core)
+
+    fn serve() fails { std.sys.IoError } {
+        let r = core.with { c => try serve_core(c) }
+        if move r is .Err(e) { fail e }
+    }
+    fn stop_serving() { core.with { c => stop_core(c) } }
+    fn start_session(driver_id: str, req: SessionRequest, move events: std.sync.Sink<AgentEvent>) -> Session fails { Error } {
+        let r = core.with { c => try open_session(c, driver_id, req, events) }
+        std.sync.Sink.release(move events)
+        match move r { .Ok(s) => s, .Err(e) => fail e }
+    }
+    fn send_turn(s: Session, input: TurnInput) fails { Error } { done(core.with { c => try driver_send_turn(c, s, input) })? }
+    fn steer(s: Session, steer_id: str, text: str, attachments: Vec<TurnAttachment>) fails { Error } {
+        done(core.with { c => try driver_steer(c, s, steer_id, text, attachments) })?
+    }
+    fn stop_turn(s: Session) fails { Error } { done(core.with { c => try stop_turn_of(c, s) })? }
+    fn interrupt(s: Session) fails { Error } { done(core.with { c => try driver_interrupt(c, s) })? }
+    fn respond(s: Session, request_id: str, resolution: std.json.Value) fails { Error } {
+        done(core.with { c => try driver_respond(c, s, request_id, resolution) })?
+    }
+    fn set_prompt_suggestions(s: Session, enabled: bool) { core.with { c => driver_set_suggestions(c, s, enabled) } }
+    fn close(s: Session) { core.with { c => end_session(c, s, false) } }
+    fn cancel(s: Session) { core.with { c => end_session(c, s, true) } }
+    fn release(s: Session) { core.with { c => release_session(c, s) } }
+    fn status(s: Session) -> Option<SessionStatus> { core.with { c => status_of(c, s) } }
+    fn begin_turn(s: Session, turn_id: str) { core.with { c => begin_turn_of(c, s, turn_id) } }
+    fn mark_turn_started(s: Session, turn_id: str) { core.with { c => mark_started_of(c, s, turn_id) } }
+    fn end_turn(s: Session) { core.with { c => end_turn_of(c, s) } }
+    fn record_steer(s: Session, steer_id: str, text: str, attachments: Vec<TurnAttachment>) -> RoutedSteer {
+        core.with { c => record_steer_of(c, s, steer_id, text, attachments) }
+    }
+    fn ack_steer(s: Session, steer_id: str) -> Option<RoutedSteer> { core.with { c => ack_steer_of(c, s, steer_id) } }
+    fn pending_steers(s: Session) -> Vec<RoutedSteer> { core.with { c => pending_steers_of(c, s) } }
+    fn drain_steers(s: Session) -> Vec<RoutedSteer> { core.with { c => drain_steers_of(c, s) } }
+    fn mock_log(s: Session) -> Option<MockLog> { core.with { c => mock_log_of(c, s) } }
+    fn mock_sessions() -> Vec<MockLog> { core.with { c => mock_logs(c) } }
+    fn mock_emit_suggestion(s: Session, run_id: str, text: str) { core.with { c => mock_suggest(c, s, run_id, text) } }
+}
+
+priv fn done(r: Result<(), Error>) fails { Error } { if r is .Err(e) { fail e.clone() } }
+
+/// Where a session stands.
+@derive(Eq)
+pub struct SessionStatus {
+    /// The process is gone and the last event was reported.
+    pub is_over: bool = false
+    /// The CLI's own name for the session, to resume it with later.
+    pub provider_session_id: str = ""
+    /// The CLI's process ID, which is also its process group; 0 when it has none.
+    pub pid: i64 = 0
+    /// The turn that runs, or blank.
+    pub active_turn_id: str = ""
+    /// The current turn was asked to stop, or the session was cancelled.
+    pub stop_requested: bool = false
+    pub is_cancelled: bool = false
+}
+
+/// How far the end of a session is.
+@derive(Copy, Eq)
+priv enum Ending {
+    No
+    /// Someone wants it closed; the serving task does the rest.
+    Asked
+    /// SIGTERM is out, and SIGKILL follows at `kill_at`.
+    Terminating { kill_at: u64 }
+    /// SIGKILL is out. Output that's still open at `give_up_at` belongs to nobody we can end.
+    Killed { give_up_at: u64 }
+}
+
+/// Room for one session.
+priv linear struct Slot {
+    gen: u32 = 0
+    in_use: bool = false
+    link: Link
+    driver: Driver = Driver {}
+    ending: Ending = .No
+    grace_ms: u64 = DEFAULT_KILL_GRACE_MS
+    /// The process is gone and the driver has reported everything.
+    is_over: bool = false
+    released: bool = false
+    /// Callers that wait for the end.
+    waiters: Vec<std.sync.Sink<u8>>
+}
+
+/// A session the serving task doesn't know yet.
+@derive(Copy)
+priv struct Arrival {
+    session: Session
+    /// Nothing for the mock, which has no process.
+    pipes: Option<Pipes>
+    heartbeat_ms: u64
+}
+
+priv struct Core {
+    env: HostEnv
+    adapters: Vec<Adapter>
+    slots: Vec<std.sync.Mutex<Slot>>
+    free: std.sync.Mutex<Vec<u32>>
+    arrivals: std.sync.Mutex<Vec<Arrival>>
+    waker: std.sync.Mutex<Option<std.sys.Waker>>
+    /// Nothing new starts once this is set.
+    is_stopping: std.sync.Atomic<bool>
+}
+
+priv fn blank_link() -> Link {
+    Link {
+        session: Session {}, driver_id: "", req: SessionRequest {}, control: Control {}, closed: true, unsent: std.bytes.Bytes.new(),
+        sink: .None, pending: [], calls: Vec.new_linear<Call>(), stderr: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn core_new(options: Options) -> std.sync.Shared<Core> {
+    let slots: Vec<std.sync.Mutex<Slot>> = Vec.new_linear<std.sync.Mutex<Slot>>()
+    let free: Vec<u32> = []
+    for i in 0..MAX_SESSIONS {
+        slots.push_linear(std.sync.Mutex.new(Slot { link: blank_link(), waiters: Vec.new_linear<std.sync.Sink<u8>>() }))
+        free.push((MAX_SESSIONS - 1 - i).to_u32())
+    }
+    let adapters: Vec<Adapter> = Vec.new_linear<Adapter>()
+    for a in options.adapters { adapters.push_linear(adapter_new(a)) }
+    std.sync.Shared.new<Core>(Core {
+        env: options.env.clone(),
+        adapters: move adapters,
+        slots: move slots,
+        free: std.sync.Mutex.new<Vec<u32>>(free),
+        arrivals: std.sync.Mutex.new<Vec<Arrival>>([]),
+        waker: std.sync.Mutex.new<Option<std.sys.Waker>>(.None),
+        is_stopping: std.sync.Atomic.new<bool>(false),
+    })
+}
+
+priv fn core_release(move shared: std.sync.Shared<Core>) {
+    std.sync.Shared.release_with(move shared) { move c =>
+        let Core { env: _, adapters, slots, free, arrivals, waker, is_stopping: _ } = move c
+        adapters.drain_with { move a => adapter_drop(move a) }
+        slots.drain_with { move m => slot_drop(std.sync.Mutex.into_inner(move m)) }
+        let _ = std.sync.Mutex.into_inner(move free)
+        let _ = std.sync.Mutex.into_inner(move arrivals)
+        match move std.sync.Mutex.into_inner(move waker) { .Some(w) => std.sys.Waker.release(move w), .None => () }
+    }
+}
+
+priv fn slot_drop(move s: Slot) {
+    let Slot { gen: _, in_use: _, link, driver: _, ending: _, grace_ms: _, is_over: _, released: _, waiters } = move s
+    waiters.drain_with { move w => std.sync.Sink.release(move w) }
+    link_drop(move link)
+}
+
+priv fn link_drop(move l: Link) {
+    drop_calls(mut l)
+    drop_sink(mut l)
+    let Link {
+        session: _, driver_id: _, req: _, control: _, closed: _, stdin: _, unsent: _, unsent_at: _, sink, pending: _, calls, next_id: _, stderr: _,
+        wake_at: _, wants_end: _,
+    } = move l
+    match move sink { .Some(s) => std.sync.Sink.release(move s), .None => () }
+    calls.drain_with { move c => drop_call(move c) }
+}
+
+/// Has the serving task look at things now.
+priv fn ring(c: Core) { c.waker.with { mut w => if w is .Some(live) { live.wake() } } }
+
+// --- What the operations do ---
+
+priv fn stop_core(c: Core) {
+    c.is_stopping.store(true, .Release)
+    ring(c)
+}
+
+priv fn stop_turn_of(c: Core, s: Session) needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { Error } {
+    at(c, s).with { mut slot => if has(slot, s) { slot.link.control.stop_requested = true } }
+    driver_interrupt(c, s)?
+}
+
+priv fn release_session(c: Core, s: Session) {
+    end_session(c, s, true)
+    at(c, s).with { mut slot => if has(slot, s) { slot.released = true } }
+    recycle(c, s)
+}
+
+priv fn status_of(c: Core, s: Session) -> Option<SessionStatus> {
+    at(c, s).with { mut slot => if has(slot, s) { Option<SessionStatus>.Some(slot_status(slot)) } else { .None } }
+}
+
+priv fn slot_status(slot: Slot) -> SessionStatus {
+    let t = slot.link.control
+    SessionStatus {
+        is_over: slot.is_over, provider_session_id: driver_session_id(slot.driver), pid: t.pid.to_i64(), active_turn_id: t.active_turn_id.clone(),
+        stop_requested: t.stop_requested, is_cancelled: t.cancelled,
+    }
+}
+
+priv fn begin_turn_of(c: Core, s: Session, turn_id: str) {
+    at(c, s).with { mut slot => if has(slot, s) { control_begin(mut slot.link.control, turn_id) } }
+}
+
+priv fn mark_started_of(c: Core, s: Session, turn_id: str) {
+    at(c, s).with { mut slot => if has(slot, s) { let _ = control_started(mut slot.link.control, turn_id) } }
+}
+
+priv fn end_turn_of(c: Core, s: Session) { at(c, s).with { mut slot => if has(slot, s) { control_end(mut slot.link.control) } } }
+
+priv fn record_steer_of(c: Core, s: Session, steer_id: str, text: str, attachments: Vec<TurnAttachment>) -> RoutedSteer
+    needs { std.sys.Clock, std.sys.Random }
+{
+    let entry = new_steer(steer_id, text, attachments)
+    at(c, s).with { mut slot => if has(slot, s) { control_record(mut slot.link.control, entry) } else { entry.clone() } }
+}
+
+priv fn ack_steer_of(c: Core, s: Session, steer_id: str) -> Option<RoutedSteer> {
+    at(c, s).with { mut slot => if has(slot, s) { control_ack(mut slot.link.control, steer_id) } else { Option<RoutedSteer>.None } }
+}
+
+priv fn pending_steers_of(c: Core, s: Session) -> Vec<RoutedSteer> {
+    at(c, s).with { mut slot => if has(slot, s) { slot.link.control.steers.clone() } else { Vec.new<RoutedSteer>() } }
+}
+
+priv fn drain_steers_of(c: Core, s: Session) -> Vec<RoutedSteer> {
+    at(c, s).with { mut slot => if has(slot, s) { std.mem.take(mut slot.link.control.steers) } else { Vec.new<RoutedSteer>() } }
+}
+
+priv fn check_cancelled() fails { Error } { if std.tasks.scope_cancelled() { fail Error.of(.Cancelled) } }
+
+/// The slot a session has or had. Check [[has]] under its lock.
+priv fn at(c: Core, s: Session) -> view std.sync.Mutex<Slot> { c.slots[s.slot.to_u64()] }
+
+/// Whether the slot still belongs to `s`.
+priv fn has(slot: Slot, s: Session) -> bool { slot.in_use && slot.gen == s.gen }
+
+priv fn new_steer(id: str, text: str, attachments: Vec<TurnAttachment>) -> RoutedSteer needs { std.sys.Clock, std.sys.Random } {
+    RoutedSteer {
+        id: if trimmed(id).is_empty() { new_id("") } else { id.clone() },
+        text: text.clone(), attachments: attachments.clone(), queued_at: nova.protocol.Time.now(),
+    }
+}
+
+/// A new UUID after `prefix`.
+priv fn new_id(prefix: str) -> str needs { std.sys.Random } {
+    let id = try std.Uuid.v4()
+    // Without random numbers two sessions could mistake each other's requests.
+    assert id is .Ok(_)
+    match id { .Ok(u) => "$prefix${u.text()}", .Err(_) => prefix.clone() }
+}
+
+/// Takes a free slot for a session whose process, if any, already runs.
+priv fn adopt(c: Core, driver_id: str, req: SessionRequest, sink: std.sync.Sink<AgentEvent>, move driver: Driver, pipes: Option<Pipes>, grace_ms: u64, heartbeat_ms: u64) -> Session
+    needs { std.sys.Clock } fails { Error }
+{
+    let got = if c.is_stopping.load(.Acquire) { Option<u32>.None } else { c.free.with { mut f => (try f.pop()).ok() } }
+    let i = match got {
+        .Some(i) => i,
+        .None => {
+            fail if c.is_stopping.load(.Acquire) { Error.of(.SessionClosed) } else { Error.failed("too many provider sessions") }
+        },
+    }
+    let beat = if req.heartbeat_ms > 0 { req.heartbeat_ms } else if heartbeat_ms > 0 { heartbeat_ms } else { DEFAULT_HEARTBEAT_MS }
+    let now = std.sys.Clock.now()
+    let session = c.slots[i.to_u64()].with { mut slot =>
+        let s = Session { slot: i, gen: slot.gen }
+        let link = link_new(s, driver_id, req, sink.share())
+        if pipes is .Some(p) {
+            link.stdin = p.stdin
+            link.control.pid = p.pid
+        }
+        link.control.started_at = now
+        let old = std.mem.replace(mut slot.link, move link)
+        link_drop(move old)
+        slot.driver = move driver
+        slot.in_use = true
+        slot.is_over = false
+        slot.released = false
+        slot.ending = .No
+        slot.grace_ms = if grace_ms > 0 { grace_ms } else { DEFAULT_KILL_GRACE_MS }
+        s
+    }
+    c.arrivals.with { mut a => a.push(Arrival { session, pipes, heartbeat_ms: beat }) }
+    ring(c)
+    session
+}
+
+/// Asks the serving task to end the session, and waits until it's over.
+priv fn end_session(c: Core, s: Session, cancelled: bool) {
+    let over: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1)
+    ask_end(c, s, cancelled, over.sink())
+    let _ = try over.recv()
+    std.sync.Channel.release(move over)
+}
+
+/// Asks for the end. `waiter` closes once the session is over.
+priv fn ask_end(c: Core, s: Session, cancelled: bool, move waiter: std.sync.Sink<u8>) {
+    let held: Option<std.sync.Sink<u8>> = .Some(move waiter)
+    at(c, s).with { mut slot =>
+        if !has(slot, s) { return }
+        if cancelled {
+            slot.link.control.cancelled = true
+            slot.link.control.stop_requested = true
+        }
+        slot.link.closed = true
+        if slot.ending == .No { slot.ending = .Asked }
+        if !slot.is_over {
+            match move std.mem.replace<Option<std.sync.Sink<u8>>>(mut held, .None) { .Some(w) => slot.waiters.push(move w), .None => () }
+        }
+    }
+    match move held { .Some(w) => std.sync.Sink.release(move w), .None => () }
+    ring(c)
+}
+
+/// Frees the slot of a session that's over and released.
+priv fn recycle(c: Core, s: Session) {
+    let is_free = at(c, s).with { mut slot =>
+        if !(has(slot, s) && slot.is_over && slot.released) { false } else {
+            slot.in_use = false
+            slot.gen = if slot.gen == std.u32.MAX { 0 } else { slot.gen + 1 }
+            slot.driver = Driver {}
+            let old = std.mem.replace(mut slot.link, blank_link())
+            link_drop(move old)
+            true
+        }
+    }
+    if is_free { c.free.with { mut f => f.push(s.slot) } }
+}
+
+/// Sends a JSON-RPC request and waits for its result.
+priv fn call(c: Core, s: Session, method: str, params: Option<std.json.Value>) -> nova.protocol.RawJson
+    needs { std.os.Libc } fails { Error }
+{
+    let inbox: std.sync.Channel<Reply> = std.sync.Channel.new<Reply>(1)
+    let id: i64 = 0
+    let sent = at(c, s).with { mut slot =>
+        if !has(slot, s) { Result<(), Error>.Err(Error.of(.SessionClosed)) } else {
+            let r = try send_request(mut slot.link, method, params, .Caller(inbox.sink()), 0)
+            id = slot.link.next_id
+            r
+        }
+    }
+    if move sent is .Err(e) {
+        std.sync.Channel.release(move inbox)
+        fail e
+    }
+    ring(c)
+    let reply = (try inbox.recv()).ok()
+    std.sync.Channel.release(move inbox)
+    match move reply {
+        .Some(.Result(r)) => r,
+        .Some(.Failed(e)) => fail e,
+        .None => {
+            let why = gone()
+            at(c, s).with { mut slot => if has(slot, s) { forget(mut slot.link, "$id") } }
+            fail why
+        },
+    }
+}

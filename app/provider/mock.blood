@@ -1,0 +1,394 @@
+/// A provider without a CLI, for the tests of everything built on this package. Each turn plays the
+/// next script; without one it answers `mock reply: <text>`.
+namespace nova.provider
+
+pub const MOCK_DRIVER_ID: str = "mock"
+
+/// A tool call in a scripted turn.
+pub struct MockTool {
+    pub item_id: str = ""
+    pub tool_name: str = ""
+    /// From the tool's name when unset.
+    pub kind: Option<nova.protocol.TurnItemKind> = .None
+    pub title: str = ""
+    pub input_summary: str = ""
+    pub output_chunks: Vec<str> = []
+    pub touched_paths: Vec<str> = []
+    pub exit_code: Option<i64> = .None
+    pub error: str = ""
+}
+
+/// A question or approval in a scripted turn, which waits for [[Providers.respond]] or a stop.
+pub struct MockRequest {
+    pub id: str = ""
+    pub kind: nova.protocol.RuntimeRequestKind = .Permission
+    pub title: str = ""
+    pub description: str = ""
+    pub tool_name: str = ""
+    pub command: str = ""
+    pub target_path: str = ""
+    pub questions: Vec<nova.protocol.ClarifyQuestion> = []
+    pub env_fields: Vec<nova.protocol.EnvRequestField> = []
+}
+
+/// What a turn does, in this order: reasoning, tools, requests, text.
+pub struct MockTurn {
+    pub reasoning: Vec<str> = []
+    pub tools: Vec<MockTool> = []
+    pub requests: Vec<MockRequest> = []
+    pub text: Vec<str> = []
+    pub usage: Option<nova.protocol.TokenUsage> = .None
+    pub outcome: str = "settled"
+    pub error: str = ""
+    /// Predicted after a settled turn, when predictions are on.
+    pub prompt_suggestion: str = ""
+    /// Before each chunk and tool.
+    pub step_delay_ms: u64 = 0
+    /// Goes on until it's stopped or closed.
+    pub wait_until_stopped: bool = false
+    /// How long a stopped turn takes to end, like a real CLI winding down.
+    pub stop_delay_ms: u64 = 0
+    /// Confirm steers. Otherwise they stay in the ledger.
+    pub ack_steers: bool = true
+    /// Throw each steer away undelivered.
+    pub drop_steers: bool = false
+    /// End the session on a steer, without confirming it.
+    pub crash_after_steer: bool = false
+}
+
+pub struct MockConfig {
+    pub driver_id: str = MOCK_DRIVER_ID
+    pub name: str = "Mock Provider"
+    pub capabilities: nova.protocol.ProviderCapabilities = mock_capabilities()
+    pub models: Vec<nova.protocol.ModelInfo> = mock_models()
+    /// What a probe says, instead of a CLI that works.
+    pub probe: Option<nova.protocol.ProviderInfo> = .None
+    pub probe_error: str = ""
+    /// One per turn of a session.
+    pub turns: Vec<MockTurn> = []
+}
+
+pub fn mock_capabilities() -> nova.protocol.ProviderCapabilities {
+    nova.protocol.ProviderCapabilities {
+        streaming: true, reasoning: true, tool_use: true, images: true, steer_in_flight: true, steer_attachments: true, stop_turn_in_place: true,
+        resume_session: true, fork_session: true, rollback_turn: true, prewarm: true,
+        permission_modes: ["supervised", "auto_edit", "full_access", "plan"],
+        effort_levels: ["low", "medium", "high"],
+        native_plan_mode: true, prompt_suggestions: true,
+    }
+}
+
+pub fn mock_models() -> Vec<nova.protocol.ModelInfo> {
+    [nova.protocol.ModelInfo {
+        id: "mock-sonnet", provider_id: MOCK_DRIVER_ID, name: "Mock Sonnet", family: "mock", context_window: 200_000, max_output_tokens: 32_000,
+        supports_images: true, supports_effort: true, enabled: true, favorite: true,
+    }]
+}
+
+/// What a mock session was asked, for a test to look at.
+pub struct MockLog {
+    pub session: Session = Session {}
+    pub request: SessionRequest = SessionRequest {}
+    pub turns: Vec<TurnInput> = []
+    pub steers: Vec<RoutedSteer> = []
+    /// Request IDs with the answers they got.
+    pub resolutions: Vec<(str, std.json.Value)> = []
+    /// Interrupts, whether or not a turn ran.
+    pub stops: u64 = 0
+    pub suggestions_enabled: bool = false
+}
+
+/// Where a scripted turn is.
+@derive(Copy, Eq)
+priv enum Stage { Idle, Begin, Reasoning, Tools, Requests, Text, Waiting, Stopping }
+
+priv struct MockState {
+    provider_session_id: str
+    turns: Vec<MockTurn>
+    log: MockLog
+    count: u64 = 0
+    turn: MockTurn = MockTurn {}
+    stage: Stage = .Idle
+    /// The next chunk, tool or request of the stage.
+    at: u64 = 0
+    /// When the delay before it is over; `0` when it hasn't begun.
+    step_until: u64 = 0
+    is_stopped: bool = false
+    /// The request the turn waits on.
+    waiting_for: str = ""
+    steers: Vec<RoutedSteer> = []
+    run_id: str = ""
+    turn_id: str = ""
+    message_id: str = ""
+}
+
+priv fn mock_start(c: Core, m: MockConfig, req: SessionRequest, events: std.sync.Sink<AgentEvent>) -> Session
+    needs { std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let is_resumed = !req.provider_session_id.is_empty()
+    let sid = if is_resumed { req.provider_session_id.clone() } else { new_id("mock_sess_") }
+    let started = SessionStarted {
+        provider_id: m.driver_id.clone(), provider_session_id: sid.clone(), model: normalize_wire_model(req.model), cwd: req.cwd.clone(), resumed: is_resumed,
+    }
+    let log = MockLog { request: req.clone(), suggestions_enabled: req.prompt_suggestions }
+    let state = MockState { provider_session_id: sid, turns: m.turns.clone(), log }
+    let s = adopt(c, m.driver_id, req, events, Driver { mock: [state] }, .None, 0, 0)?
+    at(c, s).with { mut slot => emit(mut slot.link, .SessionStarted(started)) }
+    s
+}
+
+priv fn is_mock(slot: Slot, s: Session) -> bool { has(slot, s) && !slot.driver.mock.is_empty() }
+
+priv fn mock_send_turn(c: Core, s: Session, input: TurnInput) needs { std.sys.Clock } fails { Error } {
+    let refused = at(c, s).with { mut slot =>
+        if !is_mock(slot, s) || slot.link.closed { Option<Error>.Some(Error.of(.SessionClosed)) } else {
+            begin_mock_turn(mut slot.driver.mock[0], mut slot.link, input)
+        }
+    }
+    ring(c)
+    if move refused is .Some(e) { fail e }
+}
+
+priv fn begin_mock_turn(mut m: MockState, mut l: Link, input: TurnInput) -> Option<Error> needs { std.sys.Clock } {
+    if m.stage != .Idle { return .Some(Error.of(.TurnInProgress)) }
+    m.log.turns.push(input.clone())
+    m.turn = m.turns.get_cloned(m.count) ?? MockTurn { text: ["mock reply: ${input.text}"] }
+    m.count += 1
+    m.turn_id = if input.turn_id.is_empty() { "mock_turn_${m.count}" } else { input.turn_id.clone() }
+    m.message_id = if input.message_id.is_empty() { "mock_msg_${m.count}" } else { input.message_id.clone() }
+    let run = trimmed(input.run_id)
+    m.run_id = if run.is_empty() { l.req.run_id.clone() } else { run }
+    m.stage = .Begin
+    m.at = 0
+    m.step_until = 0
+    m.is_stopped = false
+    control_begin(mut l.control, m.turn_id)
+    wake(mut l, 0)
+    .None
+}
+
+priv fn mock_steer(c: Core, s: Session, steer_id: str, text: str, attachments: Vec<TurnAttachment>) needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let steer = new_steer(steer_id, text, attachments)
+    let ok = at(c, s).with { mut slot =>
+        if !is_mock(slot, s) || slot.link.closed { false } else {
+            let entry = control_record(mut slot.link.control, steer)
+            slot.driver.mock[0].log.steers.push(RoutedSteer { text: text.clone(), ..entry.clone() })
+            slot.driver.mock[0].steers.push(entry)
+            wake(mut slot.link, 0)
+            true
+        }
+    }
+    ring(c)
+    if !ok { fail Error.of(.SessionClosed) }
+}
+
+priv fn mock_interrupt(c: Core, s: Session) needs { std.sys.Clock } fails { Error } {
+    let ok = at(c, s).with { mut slot =>
+        if !is_mock(slot, s) { false } else {
+            slot.driver.mock[0].log.stops += 1
+            if slot.driver.mock[0].stage != .Idle && !slot.driver.mock[0].is_stopped {
+                slot.driver.mock[0].is_stopped = true
+                wake(mut slot.link, 0)
+            }
+            true
+        }
+    }
+    ring(c)
+    if !ok { fail Error.of(.SessionClosed) }
+}
+
+priv fn mock_respond(c: Core, s: Session, request_id: str, resolution: std.json.Value) needs { std.sys.Clock } fails { Error } {
+    let found = at(c, s).with { mut slot =>
+        if !is_mock(slot, s) || request_id.is_empty() || slot.driver.mock[0].waiting_for != request_id { false } else {
+            slot.driver.mock[0].waiting_for = ""
+            slot.driver.mock[0].log.resolutions.push((request_id.clone(), resolution.clone()))
+            wake(mut slot.link, 0)
+            true
+        }
+    }
+    ring(c)
+    if !found { fail Error.with(.RequestNotFound, request_id) }
+}
+
+priv fn mock_set_suggestions(c: Core, s: Session, enabled: bool) {
+    at(c, s).with { mut slot => if is_mock(slot, s) { slot.driver.mock[0].log.suggestions_enabled = enabled } }
+}
+
+priv fn mock_log_of(c: Core, s: Session) -> Option<MockLog> {
+    at(c, s).with { mut slot => if has(slot, s) { slot_log(slot) } else { Option<MockLog>.None } }
+}
+
+priv fn mock_logs(c: Core) -> Vec<MockLog> {
+    let out: Vec<MockLog> = []
+    for i in 0..c.slots.len() {
+        let one = c.slots[i].with { mut slot => slot_log(slot) }
+        if one is .Some(log) { out.push(log.clone()) }
+    }
+    out
+}
+
+priv fn slot_log(slot: Slot) -> Option<MockLog> {
+    if !slot.in_use || slot.driver.mock.is_empty() { return .None }
+    .Some(MockLog { session: slot.link.session, ..slot.driver.mock[0].log.clone() })
+}
+
+priv fn mock_suggest(c: Core, s: Session, run_id: str, text: str) needs { std.sys.Clock } {
+    at(c, s).with { mut slot => if has(slot, s) { suggest(mut slot.link, run_id, text) } }
+}
+
+priv fn suggest(mut l: Link, run_id: str, text: str) needs { std.sys.Clock } {
+    emit_from(mut l, run_id, nova.protocol.RawJson.none(), .PromptSuggestion(PromptSuggestion { run_id: run_id.clone(), text: text.clone() }))
+}
+
+/// Has the script go on in `ms`.
+priv fn wake(mut l: Link, ms: u64) needs { std.sys.Clock } { l.wake_at = std.sys.Clock.now() + ms * 1_000_000 }
+
+/// Plays the script until it has to wait.
+priv fn mock_advance(mut m: MockState, mut l: Link) needs { std.sys.Clock, std.sys.Random } {
+    while m.stage != .Idle {
+        if m.stage == .Begin {
+            emit(mut l, .TurnStarted(TurnStarted { turn_id: m.turn_id.clone(), message_id: m.message_id.clone() }))
+            if control_started(mut l.control, m.turn_id) {
+                end_mock_turn(mut m, mut l, "interrupted", "", false)
+                return
+            }
+            m.stage = .Reasoning
+            continue
+        }
+        if m.stage == .Stopping {
+            end_mock_turn(mut m, mut l, "interrupted", "", true)
+            return
+        }
+        while !m.steers.is_empty() {
+            let steer = (try m.steers.remove(0)).ok() ?? break
+            if m.turn.crash_after_steer {
+                l.closed = true
+                l.wants_end = true
+                return
+            }
+            settle_mock_steer(m, mut l, steer)
+        }
+        if m.is_stopped {
+            if m.stage == .Waiting && m.turn.stop_delay_ms > 0 {
+                m.stage = .Stopping
+                wake(mut l, m.turn.stop_delay_ms)
+            } else {
+                end_mock_turn(mut m, mut l, "interrupted", "", true)
+            }
+            return
+        }
+        if !mock_step(mut m, mut l) { return }
+    }
+}
+
+/// Plays one step. `false` when the script has to wait.
+priv fn mock_step(mut m: MockState, mut l: Link) -> bool needs { std.sys.Clock, std.sys.Random } {
+    let count = match m.stage {
+        .Reasoning => m.turn.reasoning.len(),
+        .Tools => m.turn.tools.len(),
+        .Requests => m.turn.requests.len(),
+        .Text => m.turn.text.len(),
+        _ => 0,
+    }
+    if m.stage == .Waiting {
+        if m.turn.wait_until_stopped { return false }
+        finish_mock_turn(mut m, mut l)
+        return true
+    }
+    if m.at >= count {
+        // A request that was asked is still open.
+        if !m.waiting_for.is_empty() { return false }
+        m.stage = match m.stage { .Reasoning => .Tools, .Tools => .Requests, .Requests => .Text, _ => .Waiting }
+        m.at = 0
+        return true
+    }
+    if m.stage == .Requests {
+        if !m.waiting_for.is_empty() { return false }
+        ask_mock(mut m, mut l)
+        return true
+    }
+    if m.turn.step_delay_ms > 0 {
+        // A steer or an answer may wake the script before the delay is over.
+        let now = std.sys.Clock.now()
+        if m.step_until == 0 { m.step_until = now + m.turn.step_delay_ms * 1_000_000 }
+        if now < m.step_until {
+            l.wake_at = m.step_until
+            return false
+        }
+    }
+    m.step_until = 0
+    let at = m.at
+    m.at += 1
+    match m.stage {
+        .Reasoning => emit(mut l, .ReasoningDelta(TextDelta { message_id: m.message_id.clone(), index: at.to_i64(), delta: m.turn.reasoning[at].clone() })),
+        .Text => emit(mut l, .TextDelta(TextDelta { message_id: m.message_id.clone(), index: at.to_i64(), delta: m.turn.text[at].clone() })),
+        _ => play_tool(mut l, m.turn.tools[at]),
+    }
+    true
+}
+
+priv fn play_tool(mut l: Link, t: MockTool) needs { std.sys.Clock, std.sys.Random } {
+    let id = if t.item_id.is_empty() { new_id("item_") } else { t.item_id.clone() }
+    let u = ToolCallUpdate {
+        item_id: id.clone(), tool_call_id: id.clone(), kind: t.kind.clone() ?? classify_tool_kind(t.tool_name), phase: .Running, tool_name: t.tool_name.clone(),
+        title: if t.title.is_empty() { t.tool_name.clone() } else { t.title.clone() }, input_summary: t.input_summary.clone(), touched_paths: t.touched_paths.clone(),
+    }
+    emit(mut l, .ToolCallUpdate(u.clone()))
+    let all: str = ""
+    for chunk in t.output_chunks {
+        emit(mut l, .CommandOutputChunk(CommandOutputChunk {
+            item_id: id.clone(), tool_call_id: id.clone(), stream: "stdout", chunk: chunk.clone(), offset: all.len().to_i64(),
+        }))
+        all.push(chunk)
+    }
+    u.phase = if !t.error.is_empty() || (t.exit_code ?? 0) != 0 { .Failed } else { .Done }
+    u.output_preview = truncate_preview(all, 500)
+    u.exit_code = t.exit_code
+    u.error = t.error.clone()
+    emit(mut l, .ToolCallUpdate(u))
+}
+
+priv fn ask_mock(mut m: MockState, mut l: Link) needs { std.sys.Clock, std.sys.Random } {
+    let r = m.turn.requests[m.at].clone()
+    m.at += 1
+    m.waiting_for = if r.id.is_empty() { new_id("mock_req_") } else { r.id.clone() }
+    emit(mut l, .RuntimeRequest(nova.protocol.RuntimeRequest {
+        id: m.waiting_for.clone(), thread_id: l.req.thread_id.clone(), run_id: l.req.run_id.clone(), kind: r.kind, status: .Pending, title: r.title,
+        description: r.description, tool_name: r.tool_name, command: r.command, target_path: r.target_path, questions: r.questions, env_fields: r.env_fields,
+        created_at: nova.protocol.Time.now(),
+    }))
+}
+
+priv fn settle_mock_steer(m: MockState, mut l: Link, steer: RoutedSteer) needs { std.sys.Clock } {
+    if m.turn.drop_steers {
+        if control_ack(mut l.control, steer.id) is .Some(dropped) { emit(mut l, .SteerDropped(SteerDropped { steer: dropped.clone(), state: "cancelled" })) }
+    } else if m.turn.ack_steers {
+        let _ = control_ack(mut l.control, steer.id)
+        emit(mut l, .Steered(Steered { steer_id: steer.id.clone(), text: steer.text.clone(), turn_id: m.turn_id.clone() }))
+    }
+}
+
+priv fn finish_mock_turn(mut m: MockState, mut l: Link) needs { std.sys.Clock } {
+    if m.turn.usage is .Some(u) { emit(mut l, .UsageUpdate(UsageUpdate { usage: u })) }
+    let outcome = if m.turn.outcome.is_empty() { "settled" } else { m.turn.outcome.clone() }
+    if !m.turn.error.is_empty() && outcome == "settled" { outcome = "error" }
+    let (why, guess, run) = (m.turn.error.clone(), m.turn.prompt_suggestion.clone(), m.run_id.clone())
+    end_mock_turn(mut m, mut l, outcome, why, true)
+    if outcome == "settled" && !guess.is_empty() && m.log.suggestions_enabled { suggest(mut l, run, guess) }
+}
+
+/// The turn is over before this is reported, so a reader may send the next one at once.
+priv fn end_mock_turn(mut m: MockState, mut l: Link, outcome: str, error: str, with_usage: bool) needs { std.sys.Clock } {
+    m.stage = .Idle
+    m.waiting_for = ""
+    m.step_until = 0
+    control_end(mut l.control)
+    emit(mut l, .TurnCompleted(TurnCompleted {
+        turn_id: m.turn_id.clone(), message_id: m.message_id.clone(), outcome: outcome.clone(), error: error.clone(),
+        usage: if with_usage { m.turn.usage } else { .None },
+    }))
+}
+
+priv fn mock_exit(mut m: MockState, mut l: Link) needs { std.sys.Clock } {
+    if m.stage != .Idle { end_mock_turn(mut m, mut l, "aborted", "", true) }
+}

@@ -1,0 +1,373 @@
+/// The task that owns every CLI's process and pipes. It never waits for any one of them. A slot
+/// stays its session's until [[recycle]], which only runs once the session has left `Host.conns`.
+namespace nova.provider
+
+/// A full event sink and a dying process are looked at again this often.
+priv const RETRY_NS: u64 = 5_000_000
+/// Input that didn't fit is tried again this often.
+priv const INPUT_RETRY_NS: u64 = 1_000_000
+/// How long output may stay open once everything in the group was killed.
+priv const GIVE_UP_NS: u64 = 2_000_000_000
+/// The most output read from one CLI before the others get a turn.
+priv const READ_TURN_BYTES: u64 = 1_048_576
+
+/// A session as the serving task sees it.
+priv struct Conn {
+    session: Session
+    pid: i32 = 0
+    stdout: i32 = -1
+    stderr: i32 = -1
+    /// Output that isn't handled yet, how much of it was, and how far the search for a line end came.
+    rx: std.bytes.Bytes
+    rx_at: u64 = 0
+    scan: u64 = 0
+    /// stdout has ended; only the exit is missing.
+    is_ended: bool = false
+    /// The events pile up, so the output waits.
+    is_paused: bool = false
+    watches_out: bool = false
+    watches_err: bool = false
+    /// stderr has ended.
+    is_err_ended: bool = false
+    heartbeat_ns: u64
+    heartbeat_at: u64
+    is_over: bool = false
+}
+
+/// What's left of a group whose leader is gone.
+@derive(Copy)
+priv struct Leftover { pid: i32, kill_at: u64 }
+
+priv struct Host {
+    poller: std.sys.Poller
+    conns: Vec<Conn>
+    leftovers: Vec<Leftover>
+}
+
+priv fn serve_core(c: Core)
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError }
+{
+    // A CLI that dies while it's written to must not end this program.
+    std.sys.Process.ignore_sigpipe()
+    let poller = std.sys.Poll.open()?
+    set_waker(c, .Some(poller.waker(std.sys.WAKE_TOKEN)?))
+    let h = Host { poller: move poller, conns: [], leftovers: [] }
+    let events: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() && !c.is_stopping.load(.Acquire) {
+        let wait = turn(c, mut h)
+        let _ = try std.sys.Poll.wait(mut h.poller, mut events, .Some(wait))
+        for e in events { read_event(c, mut h, e) }
+    }
+    c.is_stopping.store(true, .Release)
+    end_all(c, mut h)
+    set_waker(c, .None)
+    let _ = try std.sys.Poll.close(mut h.poller)
+}
+
+priv fn set_waker(c: Core, move next: Option<std.sys.Waker>) {
+    let old = c.waker.with { mut w => std.mem.replace(mut w, move next) }
+    match move old { .Some(w) => std.sys.Waker.release(move w), .None => () }
+}
+
+/// Ends every session. This works in a cancelled scope too, where the poller no longer waits.
+priv fn end_all(c: Core, mut h: Host) needs { std.os.Libc, std.sys.ProcSys, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    loop {
+        take_arrivals(c, mut h)
+        for conn in h.conns {
+            at(c, conn.session).with { mut slot =>
+                slot.link.control.cancelled = true
+                slot.link.control.stop_requested = true
+                slot.link.closed = true
+                if slot.ending == .No { slot.ending = .Asked }
+            }
+        }
+        let _ = turn(c, mut h)
+        for conn in mut h.conns {
+            conn.is_paused = false
+            read_output(c, mut conn)
+            read_errors(c, mut conn)
+        }
+        if h.conns.is_empty() && h.leftovers.is_empty() { break }
+        let none = std.os.poll_batch(-1, 0)
+        let _ = try std.os.Libc.poll(mut none, std.ffi.CNfds.from_u64(1), 5)
+    }
+}
+
+priv fn take_arrivals(c: Core, mut h: Host) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let arrived = c.arrivals.with { mut all => std.mem.take(mut all) }
+    for a in arrived {
+        let beat = a.heartbeat_ms * 1_000_000
+        let conn = Conn { session: a.session, rx: std.bytes.Bytes.new(), heartbeat_ns: beat, heartbeat_at: now + beat }
+        if a.pipes is .Some(p) {
+            conn.pid = p.pid
+            conn.stdout = p.stdout
+            conn.stderr = p.stderr
+        }
+        h.conns.push(conn)
+    }
+}
+
+/// Does what's due for every session, and returns how long nothing else will be.
+priv fn turn(c: Core, mut h: Host) -> u64 needs { std.os.Libc, std.sys.ProcSys, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    take_arrivals(c, mut h)
+    let now = std.sys.Clock.now()
+    let next = now + 60_000_000_000
+    let i: u64 = 0
+    while i < h.conns.len() {
+        // Lines that waited for room in the event queue.
+        if h.conns[i].is_paused { handle_lines(c, mut h.conns[i]) }
+        let at = step(c, mut h.conns[i], mut h.leftovers, now)
+        next = std.num.min<u64>(next, at)
+        watch(mut h.poller, mut h.conns[i])
+        if h.conns[i].is_over {
+            let gone = h.conns[i].session
+            let _ = try h.conns.swap_remove(i)
+            recycle(c, gone)
+        } else {
+            i += 1
+        }
+    }
+    next = std.num.min<u64>(next, end_leftovers(mut h, now))
+    if next > now { next - now } else { 0 }
+}
+
+/// Kills groups that outlived their leader's SIGTERM.
+priv fn end_leftovers(mut h: Host, now: u64) -> u64 needs { std.sys.ProcSys } {
+    if h.leftovers.is_empty() { return std.u64.MAX }
+    let kept: Vec<Leftover> = []
+    for l in h.leftovers {
+        if !signal_group(l.pid, 0) { continue }
+        if now >= l.kill_at { let _ = signal_group(l.pid, SIGKILL) }
+        kept.push(l)
+    }
+    h.leftovers = kept
+    if h.leftovers.is_empty() { std.u64.MAX } else { now + RETRY_NS }
+}
+
+/// One session's turn: input, events, timers, and its end. Returns when it needs the next.
+priv fn step(c: Core, mut conn: Conn, mut leftovers: Vec<Leftover>, now: u64) -> u64
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    at(c, conn.session).with { mut slot =>
+        let _ = flush_input(mut slot.link)
+        deliver(mut slot.link)
+        run_timers(c, mut slot, now)
+        if slot.link.wants_end && slot.ending == .No { slot.ending = .Asked }
+        advance_end(mut slot, conn.pid, now)
+        if slot.ending is .Killed { give_up_at } && now >= give_up_at && !conn.is_ended {
+            conn.is_ended = true
+            conn.is_paused = false
+        }
+        if conn.pid == 0 {
+            if slot.ending != .No { finish(c, mut slot, mut conn, .Unknown) }
+        } else if conn.is_ended && !conn.is_paused {
+            if reap(conn.pid) is .Some(how) {
+                slot.link.control.exited = true
+                if slot.ending is .Terminating { kill_at } { leftovers.push(Leftover { pid: conn.pid, kill_at }) }
+                if slot.ending is .Killed { .. } { leftovers.push(Leftover { pid: conn.pid, kill_at: now }) }
+                finish(c, mut slot, mut conn, how)
+            }
+        } else if now >= conn.heartbeat_at {
+            beat(mut slot.link, conn.pid, now)
+            conn.heartbeat_at = now + conn.heartbeat_ns
+        }
+        next_look(slot, conn, now)
+    }
+}
+
+/// Goes on with the end of a session someone asked for.
+priv fn advance_end(mut slot: Slot, pid: i32, now: u64) needs { std.os.Libc, std.sys.ProcSys } {
+    if slot.link.closed { close_input(mut slot.link) }
+    if pid == 0 { return }
+    match slot.ending {
+        .No => (),
+        .Asked => {
+            let _ = signal_group(pid, SIGTERM)
+            slot.ending = .Terminating { kill_at: now + slot.grace_ms * 1_000_000 }
+        },
+        .Terminating { kill_at } => if now >= kill_at {
+            let _ = signal_group(pid, SIGKILL)
+            slot.ending = .Killed { give_up_at: now + GIVE_UP_NS }
+        },
+        .Killed { .. } => (),
+    }
+}
+
+priv fn run_timers(c: Core, mut slot: Slot, now: u64) needs { std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let i: u64 = 0
+    while i < slot.link.calls.len() {
+        if slot.link.calls[i].deadline == 0 || now < slot.link.calls[i].deadline { i += 1; continue }
+        let id = slot.link.calls[i].id.clone()
+        if settle(mut slot.link, id, .Failed(Error.of(.TimedOut))) is .Driver(tag) {
+            on_reply(c, mut slot.driver, mut slot.link, tag, .Failed(Error.of(.TimedOut)))
+        }
+    }
+    if slot.link.wake_at > 0 && now >= slot.link.wake_at {
+        slot.link.wake_at = 0
+        on_timer(c, mut slot.driver, mut slot.link)
+    }
+}
+
+priv fn beat(mut l: Link, pid: i32, now: u64) needs { std.sys.Clock } {
+    emit(mut l, .Heartbeat(Heartbeat {
+        pid: pid.to_i64(), alive: true, active_turn_id: l.control.active_turn_id.clone(),
+        uptime_ms: ((now - l.control.started_at) / 1_000_000).to_i64(),
+    }))
+}
+
+/// Reports the end of a session and lets go of what it held.
+priv fn finish(c: Core, mut slot: Slot, mut conn: Conn, how: std.sys.Exit) needs { std.os.Libc, std.sys.Clock } {
+    if !slot.is_over {
+        // The last words, often the reason.
+        read_errors_into(mut slot.link, mut conn)
+        slot.link.closed = true
+        close_input(mut slot.link)
+        drop_calls(mut slot.link)
+        on_exit(c, mut slot.driver, mut slot.link, how)
+        emit(mut slot.link, .Ended)
+        slot.is_over = true
+        while slot.waiters.try_pop() is .Some(w) { std.sync.Sink.release(move w) }
+    }
+    conn.is_ended = true
+    if slot.released { slot.link.pending.clear() }
+    if slot.link.pending.is_empty() {
+        drop_sink(mut slot.link)
+        conn.is_over = true
+    }
+}
+
+priv fn next_look(slot: Slot, conn: Conn, now: u64) -> u64 {
+    let at = std.u64.MAX
+    let l = slot.link
+    if !l.pending.is_empty() || (conn.is_ended && !conn.is_over) { at = now + RETRY_NS }
+    if conn.pid != 0 && !conn.is_ended { at = std.num.min<u64>(at, conn.heartbeat_at) }
+    if !l.unsent.is_empty() { at = std.num.min<u64>(at, now + INPUT_RETRY_NS) }
+    if l.wake_at > 0 { at = std.num.min<u64>(at, l.wake_at) }
+    for i in 0..l.calls.len() { if l.calls[i].deadline > 0 { at = std.num.min<u64>(at, l.calls[i].deadline) } }
+    match slot.ending {
+        .No => (),
+        .Asked => at = now,
+        .Terminating { kill_at } => at = std.num.min<u64>(at, kill_at),
+        .Killed { give_up_at } => at = std.num.min<u64>(at, give_up_at),
+    }
+    if conn.is_over { now } else { at }
+}
+
+// --- Reading ---
+
+// A poller token is the session's slot, with the pipe in its low bits.
+priv const OUT: u64 = 0
+priv const ERR: u64 = 1
+
+priv fn token_of(s: Session, pipe: u64) -> std.sys.Token { std.sys.Token { raw: s.slot.to_u64() * 4 + pipe } }
+
+/// Keeps the poller in step with what the session waits for, and closes pipes that are done.
+priv fn watch(mut p: std.sys.Poller, mut conn: Conn) needs { std.os.Libc, std.sys.Poll } {
+    let wants_out = conn.stdout >= 0 && !conn.is_ended && !conn.is_paused
+    conn.watches_out = set_watch(mut p, conn.stdout, token_of(conn.session, OUT), .Readable, conn.watches_out, wants_out)
+    let wants_err = conn.stderr >= 0 && !conn.is_ended && !conn.is_err_ended
+    conn.watches_err = set_watch(mut p, conn.stderr, token_of(conn.session, ERR), .Readable, conn.watches_err, wants_err)
+    if conn.is_ended && conn.stdout >= 0 {
+        std.sys.close_raw(conn.stdout)
+        conn.stdout = -1
+    }
+    if conn.is_over && conn.stderr >= 0 {
+        std.sys.close_raw(conn.stderr)
+        conn.stderr = -1
+    }
+}
+
+priv fn set_watch(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, what: std.sys.InterestFlag, is_on: bool, wants: bool) -> bool needs { std.sys.Poll } {
+    if wants && !is_on { return (try std.sys.Poll.register(mut p, fd, token, std.sys.Interest.of(what))) is .Ok(_) }
+    if !wants && is_on { let _ = try std.sys.Poll.deregister(mut p, fd); return false }
+    is_on
+}
+
+priv fn read_event(c: Core, mut h: Host, e: std.sys.PollEvent) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    for i in 0..h.conns.len() {
+        if h.conns[i].session.slot.to_u64() != e.token.raw / 4 { continue }
+        match e.token.raw % 4 {
+            0 => read_output(c, mut h.conns[i]),
+            1 => read_errors(c, mut h.conns[i]),
+            _ => (),
+        }
+    }
+}
+
+/// Reads what the CLI has printed and handles the lines that are complete.
+priv fn read_output(c: Core, mut conn: Conn) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if conn.stdout < 0 || conn.is_ended || conn.is_paused { return }
+    let taken: u64 = 0
+    while taken < READ_TURN_BYTES {
+        match (try read_ready(conn.stdout, mut conn.rx)) {
+            .Ok(.None) => break,
+            .Ok(.Some(0)) => { conn.is_ended = true; break },
+            .Ok(.Some(n)) => taken += n,
+            .Err(e) => {
+                conn.is_ended = true
+                at(c, conn.session).with { mut slot =>
+                    emit(mut slot.link, .Error(ErrorEvent { code: "stdout_read_error", message: "read |0: ${errno_text(e.code)}", fatal: true }))
+                }
+                break
+            },
+        }
+    }
+    handle_lines(c, mut conn)
+}
+
+/// Gives complete lines to the driver, one lock each so callers get in between. At the end of the
+/// output, what's left counts as a line.
+priv fn handle_lines(c: Core, mut conn: Conn) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    conn.is_paused = false
+    loop {
+        let held = conn.rx.view_range(conn.scan, conn.rx.len())
+        let end: u64 = 0
+        if std.bytes.find_byte_opt(held, '\n') is .Some(at) {
+            end = conn.scan + at + 1
+        } else {
+            conn.scan = conn.rx.len()
+            if !conn.is_ended || conn.rx_at == conn.rx.len() { break }
+            end = conn.rx.len()
+        }
+        let line = trimmed(go_lossy(conn.rx.view_range(conn.rx_at, end)))
+        conn.rx_at = end
+        conn.scan = end
+        if line.is_empty() { continue }
+        let is_behind = at(c, conn.session).with { mut slot =>
+            on_line(c, mut slot.driver, mut slot.link, line)
+            // A session that ends says the rest whether or not anyone keeps up.
+            slot.ending == .No && slot.link.pending.len() >= MAX_PENDING_EVENTS
+        }
+        if is_behind { conn.is_paused = true; break }
+    }
+    if conn.rx_at > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(conn.rx.view_range(conn.rx_at, conn.rx.len()))
+        conn.scan -= conn.rx_at
+        conn.rx = rest
+        conn.rx_at = 0
+    }
+}
+
+priv fn read_errors(c: Core, mut conn: Conn) needs { std.os.Libc } {
+    at(c, conn.session).with { mut slot => read_errors_into(mut slot.link, mut conn) }
+}
+
+priv fn read_errors_into(mut l: Link, mut conn: Conn) needs { std.os.Libc } {
+    if conn.stderr < 0 { return }
+    let chunk = std.bytes.Bytes.new()
+    let taken: u64 = 0
+    let is_open = loop {
+        chunk.clear()
+        match (try read_ready(conn.stderr, mut chunk)) {
+            .Ok(.None) => break true,
+            .Ok(.Some(0)) => break false,
+            .Ok(.Some(n)) => { keep_stderr(mut l, chunk); taken += n; if taken >= READ_TURN_BYTES { break true } },
+            .Err(_) => break false,
+        }
+    }
+    // A closed pipe always reads, so stop looking.
+    if !is_open { conn.is_err_ended = true }
+}

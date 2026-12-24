@@ -1,0 +1,124 @@
+/// Starting a CLI in a process group of its own, with pipes this program can poll.
+namespace nova.provider
+
+priv const SIGTERM: i32 = 15
+priv const SIGKILL: i32 = 9
+
+priv struct Command {
+    program: str
+    args: Vec<str>
+    cwd: str
+    env: Vec<str>
+}
+
+/// The parent's ends, all non-blocking.
+@derive(Copy)
+priv struct Pipes {
+    pid: i32
+    stdin: i32
+    stdout: i32
+    stderr: i32
+}
+
+@derive(Copy)
+priv struct Pair { read: i32, write: i32 }
+
+/// Starts `cmd`. A failure is an errno.
+priv fn launch(cmd: Command) -> Pipes needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    let input = Pair { read: -1, write: -1 }
+    let output = input
+    let errors = input
+    errdefer { close_pair(input); close_pair(output); close_pair(errors) }
+    input = new_pipe()?
+    output = new_pipe()?
+    errors = new_pipe()?
+    std.os.fcntl_nonblocking(input.write, true)?
+    std.os.fcntl_nonblocking(output.read, true)?
+    std.os.fcntl_nonblocking(errors.read, true)?
+    let pid = start(cmd, input.read, output.write, errors.write)?
+    std.sys.close_raw(input.read)
+    std.sys.close_raw(output.write)
+    std.sys.close_raw(errors.write)
+    Pipes { pid, stdin: input.write, stdout: output.read, stderr: errors.read }
+}
+
+priv fn close_pair(p: Pair) needs { std.os.Libc } {
+    std.sys.close_raw(p.read)
+    std.sys.close_raw(p.write)
+}
+
+/// A pipe no other child inherits.
+priv fn new_pipe() -> Pair needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    let p = std.sys.PipePair { read: -1, write: -1 }
+    if std.os.linux() {
+        let _ = std.sys.ProcSys.pipe2(mut p, std.os.O_CLOEXEC)?
+    } else {
+        // The lock keeps other children from starting before the ends are marked.
+        let held = std.sys.WatchedSpawn.hold()
+        defer std.sys.WatchedSpawn.release(move held)
+        let _ = std.sys.ProcSys.pipe(mut p)?
+        std.sys.close_on_exec(p.read)?
+        std.sys.close_on_exec(p.write)?
+    }
+    Pair { read: p.read, write: p.write }
+}
+
+priv fn check(code: i32) fails { std.os.Errno } { if code != 0 { fail std.os.Errno { code } } }
+
+priv fn start(cmd: Command, stdin: i32, stdout: i32, stderr: i32) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let acts = std.sys.SpawnActions { words: [0; 12] }
+    check(std.sys.ProcSys.actions_init(mut acts))?
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut acts) }
+    check(std.sys.ProcSys.actions_dup(mut acts, stdin, 0))?
+    check(std.sys.ProcSys.actions_dup(mut acts, stdout, 1))?
+    check(std.sys.ProcSys.actions_dup(mut acts, stderr, 2))?
+    if !cmd.cwd.is_empty() { check(std.sys.actions_dir(mut acts, cmd.cwd))? }
+
+    let argv: Vec<str> = [cmd.program.clone()]
+    for a in cmd.args { argv.push(a.clone()) }
+    let held = std.sys.WatchedSpawn.hold()
+    defer std.sys.WatchedSpawn.release(move held)
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    check(std.sys.ProcSys.attrs_init(mut attrs))?
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    check(std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGDEF))?
+    check(std.sys.ProcSys.attrs_pgroup(mut attrs, 0))?
+    let defaults = std.sys.SigSet { words: [0; 16] }
+    defaults.words[0] = held.sigdef | (1u64 << (std.sys.SIGPIPE - 1).to_u64())
+    check(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults))?
+    let pid = std.sys.SpawnPid { value: 0 }
+    check(std.sys.ProcSys.spawn_attrs(mut pid, cmd.program, .Some(acts), .Some(attrs), argv, cmd.env)?)?
+    pid.value
+}
+
+/// Signals a process group. `false` when there's none left. Only for a group whose leader wasn't
+/// reaped, or that still had members when it was, so the number can't name another one.
+priv fn signal_group(pid: i32, sig: i32) -> bool needs { std.sys.ProcSys } {
+    pid > 1 && std.sys.ProcSys.kill(0 - pid, sig) == 0
+}
+
+/// How the process ended, reaping it; `None` while it runs.
+priv fn reap(pid: i32) -> Option<std.sys.Exit> needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    match (try std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)) {
+        .Ok(0) => .None,
+        .Ok(_) => .Some(std.sys.wait_exit(status.value)),
+        .Err(e) => if e.code == std.os.EINTR { .None } else { .Some(.Unknown) },
+    }
+}
+
+/// Reads once onto the end of `into`: how much came, `0` at the end, `None` when nothing is there
+/// yet.
+priv fn read_ready(fd: i32, mut into: std.bytes.Bytes) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
+    let start = into.len()
+    into.resize(start + READ_CHUNK, 0)
+    let got = try std.os.Libc.read(fd, mut into.slice_mut(start, start + READ_CHUNK))
+    let n: u64 = match got { .Ok(n) => n.to_u64(), .Err(_) => 0 }
+    into.truncate(start + n)
+    match got {
+        .Ok(_) => .Some(n),
+        .Err(e) => if e.code == std.os.EAGAIN || e.code == std.os.EINTR { .None } else { fail e },
+    }
+}
+
+priv const READ_CHUNK: u64 = 65_536

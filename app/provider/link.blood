@@ -1,0 +1,314 @@
+/// One session's wiring, the same for every driver: its events, its CLI's stdin, and the requests
+/// it waits on. A driver only runs while it holds the session's lock, so everything here changes
+/// one step at a time and events come out in the order they happened.
+namespace nova.provider
+
+/// Names a session. It's a plain value: copy it, keep it, send it to another task. Once the
+/// session is released, using it fails with `SessionClosed` or does nothing.
+@derive(Copy, Eq, std.Hash, Show)
+pub struct Session {
+    priv slot: u32 = 0
+    priv gen: u32 = 0
+}
+
+/// A session with this many undelivered events isn't read any further, so the CLI has to wait.
+priv const MAX_PENDING_EVENTS: u64 = 256
+priv const STDERR_TAIL_BYTES: u64 = 8192
+
+/// What a JSON-RPC request came to.
+priv enum Reply {
+    Result(nova.protocol.RawJson)
+    Failed(Error)
+}
+
+/// Who gets the reply to a request.
+priv linear enum Then {
+    /// A caller waiting in [[call]].
+    Caller(std.sync.Sink<Reply>)
+    /// Nobody.
+    Drop
+    /// The driver, by a number of its own.
+    Driver(u64)
+}
+
+priv linear struct Call {
+    id: str
+    then: Then
+    /// When a `Driver` request is given up, on the monotonic clock; `0` for never.
+    deadline: u64 = 0
+}
+
+priv linear struct Link {
+    session: Session
+    driver_id: str
+    req: SessionRequest
+    control: Control
+    /// No more input: the session was closed or its process ended.
+    closed: bool = false
+    /// The write end of the CLI's stdin, or -1.
+    stdin: i32 = -1
+    /// Input the pipe had no room for, from byte `unsent_at` on.
+    unsent: std.bytes.Bytes
+    unsent_at: u64 = 0
+    sink: Option<std.sync.Sink<AgentEvent>>
+    /// Events the sink had no room for.
+    pending: Vec<AgentEvent>
+    calls: Vec<Call>
+    next_id: i64 = 0
+    stderr: std.bytes.Bytes
+    /// When the driver wants [[on_timer]] next; `0` for never.
+    wake_at: u64 = 0
+    /// The driver wants the session ended.
+    wants_end: bool = false
+}
+
+priv fn link_new(session: Session, driver_id: str, req: SessionRequest, move sink: std.sync.Sink<AgentEvent>) -> Link {
+    Link {
+        session,
+        driver_id: driver_id.clone(),
+        req: req.clone(),
+        control: Control {},
+        unsent: std.bytes.Bytes.new(),
+        sink: .Some(move sink),
+        pending: [],
+        calls: Vec.new_linear<Call>(),
+        stderr: std.bytes.Bytes.new(),
+    }
+}
+
+// Events
+
+/// Reports `event` for the session's own run.
+priv fn emit(mut l: Link, move event: Event) needs { std.sys.Clock } { emit_from(mut l, "", nova.protocol.RawJson.none(), move event) }
+
+/// Reports `event` with the line it came from.
+priv fn emit_raw(mut l: Link, line: str, move event: Event) needs { std.sys.Clock } { emit_from(mut l, "", raw_of(line), move event) }
+
+/// Reports `event` for `run_id`, or for the session's own run when that's blank.
+priv fn emit_from(mut l: Link, run_id: str, move raw: nova.protocol.RawJson, move event: Event) needs { std.sys.Clock } {
+    let run = if run_id.is_empty() { l.req.run_id.clone() } else { run_id.clone() }
+    l.pending.push(AgentEvent {
+        session: l.session, timestamp: nova.protocol.Time.now(), thread_id: l.req.thread_id.clone(), run_id: run, raw, event,
+    })
+    deliver(mut l)
+}
+
+/// Hands over as many events as the sink takes.
+priv fn deliver(mut l: Link) {
+    let sent: u64 = 0
+    if l.sink is .Some(sink) {
+        while sent < l.pending.len() {
+            match move sink.try_send(l.pending[sent].clone()) {
+                .Ok(_) => sent += 1,
+                .Err(.Full { item: _ }) => break,
+                // Nobody listens any more.
+                .Err(.Closed { item: _ }) => sent = l.pending.len(),
+            }
+        }
+    } else {
+        sent = l.pending.len()
+    }
+    if sent > 0 { l.pending = l.pending.slice(sent, l.pending.len()) }
+}
+
+priv fn drop_sink(mut l: Link) {
+    match move std.mem.replace<Option<std.sync.Sink<AgentEvent>>>(mut l.sink, .None) {
+        .Some(s) => std.sync.Sink.release(move s),
+        .None => (),
+    }
+}
+
+// Input
+
+/// Writes `v` to the CLI as one line of JSON. What the pipe has no room for goes out later.
+priv fn write_value(mut l: Link, v: std.json.Value) needs { std.os.Libc } fails { Error } {
+    let line = std.bytes.Bytes.new()
+    nova.protocol.encode_into(v, mut line)
+    line.push_byte('\n')
+    write_bytes(mut l, line)?
+}
+
+priv fn write_bytes(mut l: Link, bytes: [u8]) needs { std.os.Libc } fails { Error } {
+    if l.closed || l.stdin < 0 { fail Error.of(.SessionClosed) }
+    let at: u64 = 0
+    if l.unsent.is_empty() {
+        match write_now(l.stdin, bytes) {
+            .Ok(n) => at = n,
+            .Err(code) => fail Error.failed("write |1: ${errno_text(code)}"),
+        }
+    }
+    if at < bytes.len() {
+        l.unsent.push_bytes(bytes[at..])
+    }
+}
+
+/// Sends what was held back. `false` once the pipe is broken.
+priv fn flush_input(mut l: Link) -> bool needs { std.os.Libc } {
+    if l.unsent.is_empty() { return true }
+    if l.stdin < 0 { l.unsent.clear(); l.unsent_at = 0; return false }
+    match write_now(l.stdin, l.unsent.view_range(l.unsent_at, l.unsent.len())) {
+        .Ok(n) => l.unsent_at += n,
+        .Err(_) => l.unsent_at = l.unsent.len(),
+    }
+    if l.unsent_at >= l.unsent.len() {
+        l.unsent = std.bytes.Bytes.new()
+        l.unsent_at = 0
+    }
+    true
+}
+
+/// Writes until everything is in or the pipe is full, and returns how much went in, or the errno.
+priv fn write_now(fd: i32, bytes: [u8]) -> Result<u64, i32> needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        match (try std.os.Libc.write(fd, bytes[at..])) {
+            .Ok(n) => at += n.to_u64(),
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                if e.code == std.os.EAGAIN { break }
+                return .Err(e.code)
+            },
+        }
+    }
+    .Ok(at)
+}
+
+priv fn close_input(mut l: Link) needs { std.os.Libc } {
+    if l.stdin >= 0 { std.sys.close_raw(l.stdin) }
+    l.stdin = -1
+    l.unsent.clear()
+    l.unsent_at = 0
+}
+
+// JSON-RPC
+
+/// Sends a JSON-RPC request under the next number.
+priv fn send_request(mut l: Link, method: str, params: Option<std.json.Value>, move then: Then, deadline: u64) needs { std.os.Libc } fails { Error } {
+    l.next_id += 1
+    let id = l.next_id
+    let frame: Vec<(str, std.json.Value)> = [("jsonrpc", text("2.0")), ("id", int(id)), ("method", text(method))]
+    if params is .Some(p) { frame.push(("params", p.clone())) }
+    expect(mut l, "$id", move then, deadline)
+    match (try write_value(mut l, object(move frame))) {
+        .Ok(_) => (),
+        .Err(e) => {
+            forget(mut l, "$id")
+            fail e
+        },
+    }
+}
+
+priv fn send_notice(mut l: Link, method: str, params: std.json.Value) needs { std.os.Libc } fails { Error } {
+    write_value(mut l, object([("jsonrpc", text("2.0")), ("method", text(method)), ("params", params.clone())]))?
+}
+
+/// Waits for the answer called `id`.
+priv fn expect(mut l: Link, id: str, move then: Then, deadline: u64) {
+    l.calls.push(Call { id: id.clone(), then: move then, deadline })
+}
+
+priv fn take_call(mut l: Link, id: str) -> Option<Call> {
+    for i in 0..l.calls.len() { if l.calls[i].id == id { return l.calls.try_remove(i) } }
+    .None
+}
+
+/// Stops waiting for `id`; its caller sees the session as closed.
+priv fn forget(mut l: Link, id: str) {
+    match move take_call(mut l, id) { .Some(c) => drop_call(move c), .None => () }
+}
+
+priv fn drop_call(move c: Call) {
+    let Call { id: _, then, deadline: _ } = move c
+    match move then { .Caller(s) => std.sync.Sink.release(move s), .Drop | .Driver(_) => () }
+}
+
+/// What to do about the answer called `id`.
+@derive(Copy)
+priv enum Settled {
+    /// Nobody waited for it.
+    Unknown
+    Done
+    /// The driver has to look at it.
+    Driver(u64)
+}
+
+/// Gives a reply to whoever waits for it.
+priv fn settle(mut l: Link, id: str, reply: Reply) -> Settled {
+    match move take_call(mut l, id) {
+        .None => .Unknown,
+        .Some(c) => {
+            let Call { id: _, then, deadline: _ } = move c
+            match move then {
+                .Caller(s) => { let _ = s.try_send(reply.clone()); std.sync.Sink.release(move s); .Done },
+                .Drop => .Done,
+                .Driver(tag) => .Driver(tag),
+            }
+        },
+    }
+}
+
+priv fn drop_calls(mut l: Link) {
+    while l.calls.try_pop() is .Some(c) { drop_call(move c) }
+}
+
+// stderr
+
+priv fn keep_stderr(mut l: Link, bytes: [u8]) {
+    l.stderr.push_bytes(bytes)
+    if l.stderr.len() > STDERR_TAIL_BYTES {
+        let kept = std.bytes.Bytes.with_capacity(STDERR_TAIL_BYTES)
+        kept.push_bytes(l.stderr.view_range(l.stderr.len() - STDERR_TAIL_BYTES, l.stderr.len()))
+        l.stderr = kept
+    }
+}
+
+/// The end of what the CLI wrote to stderr.
+priv fn stderr_text(l: Link) -> str { trimmed(go_lossy(l.stderr)) }
+
+/// Go's text for how a process ended; `None` when it went well.
+priv fn exit_text(how: std.sys.Exit) -> Option<str> {
+    match how {
+        .Code { code: 0 } => .None,
+        .Code { code } => .Some("exit status $code"),
+        .Signal { number } => .Some("signal: ${signal_name(number)}"),
+        .Unknown => .Some("exit status unknown"),
+    }
+}
+
+priv fn signal_name(number: u8) -> str {
+    match number {
+        1 => "hangup",
+        2 => "interrupt",
+        3 => "quit",
+        4 => "illegal instruction",
+        5 => "trace/BPT trap",
+        6 => "abort trap",
+        8 => "floating point exception",
+        9 => "killed",
+        10 => "bus error",
+        11 => "segmentation fault",
+        13 => "broken pipe",
+        14 => "alarm clock",
+        15 => "terminated",
+        _ => "signal $number",
+    }
+}
+
+/// Reports how the active turn ended when its process is gone, as every driver does.
+priv fn settle_turn(mut l: Link, turn_id: str, message_id: str, how: std.sys.Exit) needs { std.sys.Clock } {
+    if turn_id.is_empty() { return }
+    let done = TurnCompleted { turn_id: turn_id.clone(), message_id: message_id.clone(), outcome: "settled" }
+    if l.control.cancelled {
+        done.outcome = "aborted"
+    } else if l.control.stop_requested {
+        done.outcome = "interrupted"
+    } else if exit_text(how) is .Some(why) {
+        let tail = stderr_text(l)
+        let message = if tail.is_empty() { why } else { "$why: $tail" }
+        emit(mut l, .Error(ErrorEvent { code: "process_exited", message: message.clone(), fatal: true, stderr: tail }))
+        done.outcome = "error"
+        done.error = message
+    }
+    emit(mut l, .TurnCompleted(done))
+    control_end(mut l.control)
+}
