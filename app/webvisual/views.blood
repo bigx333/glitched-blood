@@ -1,0 +1,383 @@
+/// The pages of agents' visuals on screen, on the UI thread: those in messages, of which only the last
+/// few stay live, and those in side panes and full screen, which live until they are closed. It draws
+/// nothing: `View.view` goes where the page shows, and `View.poster` where a page that isn't live did.
+///
+/// The app runs `Views.next` until it has nothing, whenever `ui.webview.event_fd()` is readable, or
+/// `Views.next_due` passes, and does what each `Notice` says.
+namespace nova.webvisual
+
+/// Live pages in messages. The one used longest ago makes room for another.
+pub const MAX_LIVE: u64 = 6
+priv const MAX_HEIGHTS: u64 = 200
+priv const MAX_POSTERS: u64 = 32
+/// How long a page has been still before its picture is taken.
+priv const POSTER_DELAY_NS: u64 = 450_000_000
+/// How long a page's state has been still before it is saved.
+priv const SAVE_DELAY_NS: u64 = 200_000_000
+
+/// Something a page asked for, waiting for the user. `number` tells it from the next one.
+@derive(Eq, Show)
+pub struct Pending { pub number: u64, pub action: Action }
+
+pub struct View {
+    pub id: u64
+    pub visual_id: str
+    pub thread: str
+    pub version: i64
+    /// In a message, as tall as its content, rather than filling a pane or the window.
+    pub is_inline: bool
+    /// None while it isn't live: `poster` is what it last showed, and `Views.activate` brings it back.
+    pub view: Option<ui.webview.WebView> = .None
+    pub height: f32
+    /// Its page has told its height.
+    pub is_ready: bool = false
+    pub error: str = ""
+    /// What the user is asked to confirm.
+    pub pending: Option<Pending> = .None
+    priv token: str = ""
+    priv ui_state: str = ""
+    priv fallback: str = ""
+    /// When to take its picture, or 0.
+    priv poster_due: u64 = 0
+    /// The picture being taken, or 0, and of which version.
+    priv shot: u64 = 0
+    priv shot_version: i64 = 0
+}
+
+/// A page's source, for the app to load.
+@derive(Eq, Show)
+pub struct Fetch {
+    pub visual_id: str
+    pub version: i64
+    /// Where a copy may be on disk, or ""
+    pub fallback: str
+    priv request: u64
+    priv view: u64
+    priv token: str
+}
+
+@derive(Eq, Copy, Show)
+pub enum FetchError { NotFound, Failed }
+
+@derive(Eq, Show)
+pub enum Notice {
+    /// Load it off the UI thread and give it to `Views.fetched`.
+    Fetch(Fetch)
+    /// Keep the state the user left the visual in.
+    SaveState { visual_id: str, json: str }
+}
+
+/// What the user confirmed: do it.
+@derive(Eq, Show)
+pub struct Confirmed { pub thread: str, pub action: Action }
+
+priv struct Save { visual_id: str, json: str, due: u64 }
+
+pub struct Views {
+    /// Every page the app has shown, live or not.
+    pub all: Vec<View> = []
+    /// Goes up with every change.
+    pub rev: u64 = 0
+    priv theme: nova.visual.ThemeTokens
+    priv max_live: u64
+    /// The live pages in messages, the one used longest ago first.
+    priv live: Vec<u64> = []
+    priv last_id: u64 = 0
+    priv last_pending: u64 = 0
+    /// The oldest first, by visual and version.
+    priv heights: Vec<(str, f32)> = []
+    priv posters: Vec<(str, Vec<u8>)> = []
+    priv saves: Vec<Save> = []
+    priv notices: std.VecDeque<Notice> = std.VecDeque.new()
+}
+
+pub fn Views.new(theme: nova.visual.ThemeTokens, max_live: u64 = MAX_LIVE) -> Views { Views { theme: theme.clone(), max_live } }
+
+priv fn version_key(visual: str, version: i64) -> str { "$visual@v$version" }
+
+pub fn Views.index(v: Views, id: u64) -> Option<u64> { v.all.find_index({ x => x.id == id }) }
+
+/// The page of a visual in a message, live or not.
+pub fn Views.inline(v: Views, visual: str) -> Option<u64> {
+    let i = v.all.find_index({ x => x.is_inline && x.visual_id == visual }) ?? return .None
+    .Some(v.all[i].id)
+}
+
+/// The last picture of a visual's version, a PNG.
+pub fn Views.poster(v: Views, visual: str, version: i64) -> Option<Vec<u8>> {
+    let key = version_key(visual, version)
+    let i = v.posters.find_index({ p => p.0 == key }) ?? return .None
+    .Some(v.posters[i].1.clone())
+}
+
+/// The height a visual's version last told.
+pub fn Views.known_height(v: Views, visual: str, version: i64) -> Option<f32> {
+    let key = version_key(visual, version)
+    let i = v.heights.find_index({ h => h.0 == key }) ?? return .None
+    .Some(v.heights[i].1)
+}
+
+/// Puts `value` last under `key`, and lets the first go past `max`.
+priv fn remember<T>(mut all: Vec<(str, T)>, key: str, move value: T, max: u64) {
+    all.retain { x => x.0 != key }
+    all.push((key.clone(), move value))
+    while all.len() > max { let _ = all.try_remove(0) }
+}
+
+// ---- Opening and closing --------------------------------------------------------------------
+
+/// Shows a visual in a message, live: call it as one comes into view. A new version reloads the same
+/// page. `height` is the one it was published with, or 0; `ui_state` the state saved for it, as JSON.
+/// Returns the page's ID.
+pub fn Views.acquire(mut v: Views, visual: str, thread: str, version: i64, height: i64, ui_state: str) -> u64
+    needs { nova.webviews.Engine, std.sys.Clock, std.sys.Random }
+{
+    let now_version = std.num.max(version, 1)
+    let tall = v.known_height(visual, now_version) ?? (if height > 0 { clamp_height(height) } else { nova.visual.DEFAULT_HTML_HEIGHT }).to_f32()
+    let id = v.inline(visual) ?? add_view(mut v, visual, thread, now_version, true, tall)
+    let i = v.index(id) ?? return id
+    v.all[i].thread = thread.clone()
+    if !ui_state.is_empty() { v.all[i].ui_state = ui_state.clone() }
+    if v.all[i].view is .Some(view) {
+        v.live.retain { x => x != id }
+        v.live.push(id)
+        if v.all[i].version != now_version {
+            v.all[i].version = now_version
+            v.all[i].error = if nova.webviews.Engine.load(view, view_url(visual, now_version, v.all[i].token)) { "" } else { "the visual has no address" }
+            if v.known_height(visual, now_version) is .Some(h) { v.all[i].height = h }
+            v.all[i].poster_due = std.sys.Clock.now() + POSTER_DELAY_NS
+            v.rev += 1
+        }
+        return id
+    }
+    v.all[i].version = now_version
+    v.all[i].height = tall
+    while v.live.len() >= v.max_live { put_away(mut v, v.live[0]) }
+    if make_live(mut v, id) { v.live.push(id) }
+    id
+}
+
+/// Brings back a page that made room for others.
+pub fn Views.activate(mut v: Views, id: u64) needs { nova.webviews.Engine, std.sys.Clock, std.sys.Random } {
+    let i = v.index(id) ?? return
+    let x = v.all[i].clone()
+    if x.is_inline { let _ = v.acquire(x.visual_id, x.thread, x.version, x.height.to_i64(), "") }
+}
+
+/// Opens a visual apart from its message, in a side pane or over the window. It is live until `close`.
+pub fn Views.open(mut v: Views, visual: str, thread: str, version: i64, ui_state: str, fallback: str) -> u64
+    needs { nova.webviews.Engine, std.sys.Clock, std.sys.Random }
+{
+    let id = add_view(mut v, visual, thread, std.num.max(version, 1), false, nova.visual.DEFAULT_HTML_HEIGHT.to_f32())
+    if v.index(id) is .Some(i) {
+        v.all[i].ui_state = ui_state.clone()
+        if !fallback.is_empty() { v.all[i].fallback = fallback.clone() }
+    }
+    let _ = make_live(mut v, id)
+    id
+}
+
+/// Ends a page and forgets it.
+pub fn Views.close(mut v: Views, id: u64) needs { nova.webviews.Engine } {
+    put_away(mut v, id)
+    v.all.retain { x => x.id != id }
+}
+
+pub fn Views.close_all(mut v: Views) needs { nova.webviews.Engine } {
+    while !v.all.is_empty() { v.close(v.all[0].id) }
+    v.saves = []
+}
+
+/// Says where a copy of the visual may be on disk, before or after it is shown.
+pub fn Views.set_fallback(mut v: Views, id: u64, path: str) {
+    if v.index(id) is .Some(i) { v.all[i].fallback = path.clone() }
+}
+
+priv fn add_view(mut v: Views, visual: str, thread: str, version: i64, is_inline: bool, height: f32) -> u64 {
+    v.last_id += 1
+    v.all.push(View { id: v.last_id, visual_id: visual.clone(), thread: thread.clone(), version, is_inline, height })
+    v.rev += 1
+    v.last_id
+}
+
+/// Opens the page under a new token. Returns whether it could.
+priv fn make_live(mut v: Views, id: u64) -> bool needs { nova.webviews.Engine, std.sys.Clock, std.sys.Random } {
+    let i = v.index(id) ?? return false
+    let x = v.all[i].clone()
+    v.rev += 1
+    let token = secret(24) catch { std.os.Errno { code } => { v.all[i].error = "random: errno $code"; return false } }
+    // In a message it shows the message's own background, and the wheel over it scrolls the thread.
+    let options = ui.webview.Options { transparent: x.is_inline, scroll_container: x.is_inline, ..shut_in(view_url(x.visual_id, x.version, token)) }
+    match (try nova.webviews.Engine.open(.Visuals, options)) {
+        .Ok(view) => {
+            v.all[i].view = .Some(view)
+            v.all[i].token = token
+            v.all[i].error = ""
+            if x.is_inline { v.all[i].poster_due = std.sys.Clock.now() + POSTER_DELAY_NS }
+            true
+        },
+        .Err(_) => {
+            v.all[i].error = "this system shows no pages"
+            false
+        },
+    }
+}
+
+/// Ends the live page and its token; what it showed stays.
+priv fn put_away(mut v: Views, id: u64) needs { nova.webviews.Engine } {
+    v.live.retain { x => x != id }
+    let i = v.index(id) ?? return
+    if v.all[i].view is .Some(view) { nova.webviews.Engine.close(view) }
+    v.all[i].view = .None
+    v.all[i].token = ""
+    v.all[i].poster_due = 0
+    v.all[i].shot = 0
+    v.rev += 1
+}
+
+/// The app's colours changed: live pages take them on without loading again.
+pub fn Views.set_theme(mut v: Views, theme: nova.visual.ThemeTokens) needs { nova.webviews.Engine } {
+    if v.theme == theme { return }
+    v.theme = theme.clone()
+    let js = "window.__novaApplyTheme && window.__novaApplyTheme(${nova.visual.theme_json(theme)})"
+    for x in v.all { if x.view is .Some(view) { let _ = nova.webviews.Engine.eval(view, js) } }
+}
+
+// ---- What pages ask for ---------------------------------------------------------------------
+
+/// The user confirmed `number`. Returns what to do, unless the page has asked for something else since,
+/// which the user didn't see.
+pub fn Views.confirm(mut v: Views, id: u64, number: u64) -> Option<Confirmed> {
+    let i = v.index(id) ?? return .None
+    let p = v.all[i].pending ?? return .None
+    if p.number != number { return .None }
+    let action = p.action.clone()
+    v.dismiss(id)
+    .Some(Confirmed { thread: v.all[i].thread.clone(), action })
+}
+
+pub fn Views.dismiss(mut v: Views, id: u64) {
+    if v.index(id) is .Some(i) {
+        v.all[i].pending = .None
+        v.rev += 1
+    }
+}
+
+// ---- Work -----------------------------------------------------------------------------------
+
+/// When there is work next, on `std.sys.Clock`.
+pub fn Views.next_due(v: Views) -> Option<u64> {
+    let at = std.u64.MAX
+    for x in v.all { if x.poster_due != 0 { at = std.num.min(at, x.poster_due) } }
+    for s in v.saves { at = std.num.min(at, s.due) }
+    if at == std.u64.MAX { .None } else { .Some(at) }
+}
+
+/// Does what can be done now, and returns the next thing for the app to do.
+pub fn Views.next(mut v: Views) -> Option<Notice> needs { nova.webviews.Engine, std.sys.Clock } {
+    while nova.webviews.Engine.next(.Visuals) is .Some(e) { hear_view(mut v, e) }
+    let now = std.sys.Clock.now()
+    for i in 0..v.all.len() {
+        if v.all[i].poster_due == 0 || now < v.all[i].poster_due { continue }
+        v.all[i].poster_due = 0
+        if v.all[i].view is .Some(view) {
+            v.all[i].shot = nova.webviews.Engine.snapshot(view)
+            v.all[i].shot_version = v.all[i].version
+        }
+    }
+    let i: u64 = 0
+    while i < v.saves.len() {
+        if now < v.saves[i].due { i += 1; continue }
+        let s = v.saves.try_remove(i) ?? break
+        v.notices.push_back(.SaveState { visual_id: s.visual_id, json: s.json })
+    }
+    v.notices.pop_front()
+}
+
+/// The source the app loaded for `f`.
+pub fn Views.fetched(mut v: Views, f: Fetch, got: Result<str, FetchError>) needs { nova.webviews.Engine } {
+    let r = match v.index(f.view) {
+        // Its token went with it, or it has another.
+        .Some(i) if v.all[i].token == f.token => match got {
+            .Ok(html) => document(nova.visual.inject_html_bootstrap(html, nova.visual.BootstrapOptions {
+                visual_id: f.visual_id.clone(), version: f.version, bridge_url: bridge_url("v", f.visual_id), bridge_token: f.token.clone(),
+                inline: v.all[i].is_inline, theme: v.theme.clone(), initial_ui_state_json: v.all[i].ui_state.clone(),
+            }), false),
+            .Err(.NotFound) => not_found(),
+            .Err(.Failed) => refusal(502, "failed to load visual"),
+        },
+        _ => refusal(403, "forbidden"),
+    }
+    let _ = nova.webviews.Engine.respond(f.request, r.status, r.headers, r.body)
+}
+
+priv fn hear_view(mut v: Views, e: ui.webview.Event) needs { nova.webviews.Engine, std.sys.Clock } {
+    let view = nova.webviews.view_of(e)
+    let i = v.all.find_index({ x => x.view == .Some(view) }) ?? return
+    match e {
+        .Request { request, method, url, body, .. } => {
+            if serve_view(mut v, i, request, method, url, body) is .Some(r) { let _ = nova.webviews.Engine.respond(request, r.status, r.headers, r.body) }
+        },
+        .Snapshot { request, png, .. } if request == v.all[i].shot => {
+            v.all[i].shot = 0
+            if !png.is_empty() {
+                remember(mut v.posters, version_key(v.all[i].visual_id, v.all[i].shot_version), png.clone(), MAX_POSTERS)
+                v.rev += 1
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Answers a load of the page `i`; `.None` when the app has to load its source first.
+priv fn serve_view(mut v: Views, i: u64, request: u64, method: str, url: str, body: [u8]) -> Option<Reply> needs { std.sys.Clock } {
+    let at = read_address(url) ?? return .Some(not_found())
+    if at.host != "v" { return .Some(not_found()) }
+    let x = v.all[i].clone()
+    match at.leaf {
+        "index.html" => {
+            if method != "GET" { return .Some(refusal(405, "method not allowed")) }
+            if at.id != x.visual_id || !is_token(at.token, x.token) { return .Some(refusal(403, "forbidden")) }
+            let version = if at.version > 0 { at.version } else { x.version }
+            v.notices.push_back(.Fetch(Fetch { visual_id: x.visual_id, version, fallback: x.fallback, request, view: x.id, token: x.token }))
+            .None
+        },
+        "bridge" => {
+            if method != "POST" { return .Some(refusal(405, "method not allowed")) }
+            let m = match (try read_message(body)) { .Ok(m) => m.clone(), .Err(r) => return .Some(r.clone()) }
+            let is_own = at.id == x.visual_id && is_token(m.token, x.token) && (m.visual_id.is_empty() || m.visual_id == x.visual_id)
+            if !is_own { return .Some(refusal(403, "forbidden")) }
+            match (try check_message(m)) {
+                .Ok(told) => { act_on_message(mut v, i, if m.version > 0 { m.version } else { x.version }, told); .Some(heard()) },
+                .Err(r) => .Some(r.clone()),
+            }
+        },
+        _ => .Some(not_found()),
+    }
+}
+
+priv fn act_on_message(mut v: Views, i: u64, version: i64, told: Told) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    match told {
+        .Resize { height } => {
+            // Only the page in the message says how tall it is.
+            if !v.all[i].is_inline { return }
+            remember(mut v.heights, version_key(v.all[i].visual_id, version), height.to_f32(), MAX_HEIGHTS)
+            v.all[i].height = height.to_f32()
+            v.all[i].is_ready = true
+            v.all[i].poster_due = now + POSTER_DELAY_NS
+        },
+        .Ask(action) => {
+            v.last_pending += 1
+            v.all[i].pending = .Some(Pending { number: v.last_pending, action: action.clone() })
+        },
+        .SetState { json } => {
+            let visual = v.all[i].visual_id.clone()
+            for k in 0..v.all.len() { if v.all[k].visual_id == visual && v.all[k].is_inline { v.all[k].ui_state = json.clone() } }
+            v.saves.retain { s => s.visual_id != visual }
+            v.saves.push(Save { visual_id: visual, json: json.clone(), due: now + SAVE_DELAY_NS })
+        },
+        .Console => return,
+    }
+    v.rev += 1
+}
