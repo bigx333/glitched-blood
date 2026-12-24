@@ -25,7 +25,7 @@ Goal: the same product. Same UI, same wire protocol, same database, same CLI and
 
 ## Layout
 
-One package per directory, `Package { name: "nova.<name>" }`, namespace `nova.<name>`, dependencies as plain workspace `Dep`s.
+One package per directory, `Package { name: "nova.<name>" }`, namespace `nova.<name>`, dependencies as plain workspace `Dep`s. Any `Dep` that leads to a package with C code (`ui`, `ui.desktop`, `pty`, our own `ffi` packages) needs `allow_ffi: true`; leaving it out breaks that package for everyone.
 
 | Directory | Ports |
 |---|---|
