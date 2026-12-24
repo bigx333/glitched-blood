@@ -173,6 +173,17 @@ let prose = v.style(ui.Style { font: ui.Font { line_height: 20.15, letter_spacin
 
 To make a variant of a style, write `ui.Style { radius: 10.0, ..base }` or use a `with_*` helper such as `base.with_bg(c)`.
 
+## Shaders
+
+On macOS a node can be filled by a fragment shader of your own, written in Metal. Load it once into a slot you number, then draw it with its uniforms:
+
+```blood
+ui.load_shader(ui.ShaderId.new(1), SOURCE)?   // needs { ui.ShaderHost } fails { ui.ShaderError }
+v.shader("glow", .Fill, .Fill, ui.ShaderDraw { shader: ui.ShaderId.new(1), uniforms: move u })
+```
+
+[`shader.blood`](shader.blood) describes the source, passes that feed one another, instances and text filled by a shader. Colors are sRGB and blend in sRGB. [`examples/nova/shimmer.blood`](examples/nova/shimmer.blood) is a complete one.
+
 ## Clicks and keys
 
 `v.on_click(msg)` makes the preceding leaf or container clickable, by pointer and by keyboard. Call it either first inside a container or immediately after the container closes to make the whole container clickable. `v.key(key, mods, msg)` adds a shortcut.

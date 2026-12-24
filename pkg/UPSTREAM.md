@@ -21,6 +21,13 @@ Backported from upstream `origin/dev` (`7d6d509`), same fields, defaults and wir
 - Hooks from upstream: `ui/slab/slab.blood` (`Font`), `ui/slab/{field,rev}.blood`, `ui/gpu/{encode,paint_text,abi}.blood` (`run_style` in clip lane 1), `ui/host/text.blood`, `ui/text/measure_cache.blood`, `ui/inspect/tape.blood`, `ui/field/layout.blood`, `ui/view.blood` (`measure_bytes`), and their tests. `size_of<ui.Style>()` is now 432.
 - Hook, ours, `ui/mac/metal_mac.m`: the font, width, label and frame caches key on slot plus feature bits; text attributes come from `copy_text_attrs`; `shape_runs_to_glyphs` places lines at the run's pitch.
 
+### ui: app-supplied fragment shaders (macOS)
+
+- New: `ui/shader.blood`, `ui/shader_tests.blood`, `ui/mac/shader_mac.inc`, `ui/mac/shader_prelude.metal.inc`, `ui/mac/shader_entry.metal.inc`, `ui/nova_stubs.c` (the calls on Linux and Windows), `ui/examples/nova/`.
+- A shader draw is an `ImageInst` whose `image` has bit 30 set; its payload rides in the frame's text bytes and `uv` says where. No host ABI struct or `WindowHost` call changed.
+- Hook, `ui/mac/metal_mac.m`: `UiMetal.shaders`; the include before `draw_images` and a branch in its loop; `shader_encode_passes` in `encode_frame_passes`; `shader_capture` after the images are partitioned; the reset in `ui_metal_destroy`.
+- Hook, Blood: `ImageAt` gains `data_at`, `data_len` and `time`; `Decl.drifting` counts live shaders; `Shown.paint_ns` is set by `paint_live`; `emit_images_before` calls `shader_inst`; `append_extras` shifts `data_at`; the idle check in `step.blood` asks `drifting()` even without canvases; `package.blood` lists `nova_stubs.c`.
+
 ### Known upstream test failure here
 
 `ui.rounded_clip_tests.rounded_clip_abi_nested_hit_and_metal` reads `tools/ui-preview/build.sh`, which we don't vendor.

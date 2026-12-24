@@ -398,7 +398,10 @@ typedef struct {
 
 static atomic_uint_fast64_t g_trace_win_seq = 0;
 
+@class UiShaderLane;
+
 struct UiMetal {
+    UiShaderLane              *shaders; // App shaders (shader_mac.inc), made by the first frame with one.
     id<MTLDevice>              device;
     id<MTLCommandQueue>        queue;
     UiMetalPipelines           pipelines;
@@ -5432,6 +5435,8 @@ static id<MTLTexture> image_texture(UiMetal *m, uint32_t img, uint32_t *premul) 
     return (img >= 1 && img <= MAX_IMAGES) ? m->images[img - 1] : nil;
 }
 
+#include "shader_mac.inc"
+
 // Draws `count` image instances from `first` in `buf`, one draw per run of instances naming the
 // same image; an instance whose image is not uploaded, or whose external slot is unbound, draws nothing.
 static void draw_images(UiMetal *m, id<MTLRenderPipelineState> image_pso, id<MTLRenderCommandEncoder> enc, id<MTLBuffer> buf, const ImageInst *insts, uint32_t first, uint32_t count, id<MTLBuffer> clips_buf, const FrameUniforms *u) {
@@ -5446,6 +5451,12 @@ static void draw_images(UiMetal *m, id<MTLRenderPipelineState> image_pso, id<MTL
     uint32_t end = first + count;
     while (i < end) {
         uint32_t img = insts[i].image;
+        if (image_is_shader(img)) {
+            shader_draw(m, enc, &insts[i], clips_buf.contents, u);
+            [enc setRenderPipelineState:image_pso];
+            i++;
+            continue;
+        }
         uint32_t j = i + 1;
         while (j < end && insts[j].image == img) j++;
         uint32_t premul = 0u;
@@ -5645,6 +5656,7 @@ static bool encode_frame_passes(
     // Skip cross-view blur when the overlay renders into its own transparent layer above sibling NSViews.
     bool frost = !split_overlay && !skip_overlay && f->frost_n && !target_tex.framebufferOnly;
     if (!frame_pipelines(m, f, frost, &psos)) return false;
+    shader_encode_passes(m, cb, ri);
     if (m->pso_mu_init) {
         pthread_mutex_lock(&m->pso_mu);
         mats = m->materials;
@@ -6226,6 +6238,7 @@ uint64_t ui_metal_render_frame(
         ui_partition_images_banded(images, image_count, fb_cn, idst, slot->images.capacity,
                                    &base_i_count, &base_i_max_band, base_i_mask,
                                    &ov_i_count, &ov_i_max_band, ov_i_mask);
+        if (!shader_capture(m, ri, idst, base_i_count + ov_i_count, text_bytes, text_len)) return drop_frame(m);
 
         uint32_t base_t_count = 0u, base_t_max_band = 0u, ov_t_count = 0u, ov_t_max_band = 0u;
         uint32_t base_t_mask[UI_BAND_MASK_WORDS];
@@ -7052,6 +7065,7 @@ void ui_metal_destroy(UiMetal *m) {
         if (m->faces[i].features) CFRelease(m->faces[i].features);
         m->faces[i].features = NULL;
     }
+    m->shaders = nil;
     for (uint32_t i = 0; i < MAX_IMAGES; i++) m->images[i] = nil;
     clear_image_ring(m);
     // Drop every pointer before the bytes go away, so a late handler or a double destroy can

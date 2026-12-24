@@ -1,0 +1,247 @@
+/// Fragment shaders an app supplies, drawn as nodes (macOS). A shader is Metal source that defines
+/// its uniforms and one function, which returns a pixel's color, premultiplied and in sRGB as CSS
+/// colors are:
+///
+/// ```metal
+/// struct Uniforms { float4 base; float4 shine; };
+/// float4 shade(ShaderIn in, constant Uniforms &u, ShaderImages images) {
+///     float k = exp(-pow(in.pos.x / in.size.x - fract(in.time), 2.0) * 14.0);
+///     float4 c = mix(u.base, u.shine, k);
+///     return float4(c.rgb * c.a, c.a);
+/// }
+/// ```
+///
+/// `ShaderIn` has `pos` and `size` in points, `pixel`, `under` (the color below), `scale`, `time` in
+/// seconds, and `instance` with `at(i)` for `ShaderInstances`. `image_at`, `image_sample` and
+/// `image_size` read up to four images in their own pixels. See `mac/shader_prelude.metal.inc`.
+namespace ui
+
+/// Registers app shaders with the native host. `ui.load_shader` is the way in.
+pub extern service ShaderHost {
+    fn set(slot: u64, msl: [u8], mut err: [u8]) -> u64 = "blood_ui_shader_set"
+}
+
+/// A shader's slot, 1 through `MAX_SHADERS`, which the app numbers itself.
+@derive(Copy, Eq, Show)
+pub struct ShaderId { raw: u32 }
+
+pub const MAX_SHADERS: u32 = 64
+
+/// Slot `n`. A slot out of range or never loaded draws nothing.
+@budget(max_heap_allocs: 0)
+pub fn ShaderId.new(n: u32) -> ui.ShaderId { ui.ShaderId { raw: n } }
+
+/// Why a shader did not load: the compiler's first error, with its line in the app's source.
+@derive(Eq, Show)
+pub struct ShaderError { pub message: str }
+
+/// Compiles `msl` and puts it in `id` for every window, keeping what was there if it fails. Do it
+/// once, before the first frame.
+pub fn load_shader(id: ui.ShaderId, msl: str) needs { ui.ShaderHost } fails { ui.ShaderError } {
+    let err: [u8; 1024] = [0; 1024]
+    let got = ui.ShaderHost.set(id.raw.to_u64(), std.bytes.of_str(msl), mut err)
+    if got == 0 { return }
+    fail ui.ShaderError { message: std.text.from_utf8_lossy(err[0..got - 1]) }
+}
+
+/// A shader's uniforms, pushed in the order its `struct Uniforms` declares them. Each push adds
+/// the padding Metal puts before the field.
+pub struct Uniforms { priv bytes: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+pub fn Uniforms.new() -> ui.Uniforms { ui.Uniforms {} }
+
+priv fn pad_to(mut u: ui.Uniforms, align: u64) {
+    while u.bytes.len() % align != 0 { u.bytes.push_byte(0) }
+}
+
+/// A `float`.
+pub fn Uniforms.float(mut u: ui.Uniforms, x: f32) {
+    pad_to(mut u, 4)
+    u.bytes.push_u32_le(x.to_bits())
+}
+
+/// A `uint`.
+pub fn Uniforms.uint(mut u: ui.Uniforms, x: u32) {
+    pad_to(mut u, 4)
+    u.bytes.push_u32_le(x)
+}
+
+/// An `int`.
+pub fn Uniforms.int(mut u: ui.Uniforms, x: i32) { u.uint(x.to_u32()) }
+
+/// A `float2`.
+pub fn Uniforms.vec2(mut u: ui.Uniforms, x: f32, y: f32) {
+    pad_to(mut u, 8)
+    u.float(x)
+    u.float(y)
+}
+
+/// A `float3`, which takes the room of a `float4`.
+pub fn Uniforms.vec3(mut u: ui.Uniforms, x: f32, y: f32, z: f32) { u.vec4(x, y, z, 0.0) }
+
+/// A `float4`.
+pub fn Uniforms.vec4(mut u: ui.Uniforms, x: f32, y: f32, z: f32, w: f32) {
+    pad_to(mut u, 16)
+    u.float(x)
+    u.float(y)
+    u.float(z)
+    u.float(w)
+}
+
+/// A color as a `float4`: sRGB from 0 to 1, not premultiplied.
+pub fn Uniforms.color(mut u: ui.Uniforms, c: ui.Color) {
+    u.vec4(srgb_unit(c.r), srgb_unit(c.g), srgb_unit(c.b), c.a)
+}
+
+/// An array of `float`, `float2` (`lanes` 2) or `float4` (`lanes` 4), its numbers in order.
+pub fn Uniforms.floats(mut u: ui.Uniforms, xs: [f32], lanes: u64 = 1) {
+    pad_to(mut u, 4 * lanes)
+    for x in xs { u.float(x) }
+}
+
+/// An array of `int`.
+pub fn Uniforms.ints(mut u: ui.Uniforms, xs: [i32]) { for x in xs { u.int(x) } }
+
+@budget(max_heap_allocs: 0)
+priv fn srgb_unit(linear: f32) -> f32 {
+    let c = ui.clamp01(linear)
+    if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055 }
+}
+
+/// What an image slot of a shader reads: an uploaded image or external slot, or the texture an
+/// earlier pass of the same draw rendered.
+@derive(Copy, Eq)
+pub enum ShaderImage {
+    Image(ui.ImageId)
+    Pass(u64)
+}
+
+/// A pass rendered into a texture of `w` by `h` pixels before the draw: `in.pos` and `in.size` are
+/// its pixels, and the four numbers the shader returns are kept as they are, in 8 bits each.
+pub struct ShaderPass {
+    pub shader: ui.ShaderId
+    pub w: u32
+    pub h: u32
+    pub uniforms: ui.Uniforms = ui.Uniforms.new()
+    pub images: Vec<ui.ShaderImage> = []
+}
+
+/// Many small quads in one draw. Quad `i` is `rects[i]`, in the node's points; its shader reads
+/// `stride` floats of `data` as `in.at(0)` on.
+pub struct ShaderInstances {
+    pub rects: Vec<ui.Rect>
+    pub data: Vec<f32> = []
+    pub stride: u32 = 0
+}
+
+/// A line of text the shader fills instead of the node's rect, set as `View.text` sets it and cut
+/// with an ellipsis at the node's width. `in.pos` and `in.size` are then the text's own box.
+pub struct ShaderText {
+    pub text: str
+    pub font: ui.Font
+}
+
+/// One shader node. With no `time`, the draw follows the window's clock (seconds, starting over
+/// about every hour) and keeps frames coming; a given `time` draws one still frame, as for
+/// reduced motion or an app that ticks at its own rate.
+pub struct ShaderDraw {
+    pub shader: ui.ShaderId
+    pub uniforms: ui.Uniforms = ui.Uniforms.new()
+    pub images: Vec<ui.ShaderImage> = []
+    pub passes: Vec<ui.ShaderPass> = []
+    pub instances: Option<ui.ShaderInstances> = .None
+    pub text: Option<ui.ShaderText> = .None
+    pub time: Option<f32> = .None
+}
+
+/// A node that `draw` fills. It clips, fades, moves and stacks as an image does.
+pub fn View.shader<Msg>(mut v: ui.View<Msg>, key: str, w: ui.Sizing, h: ui.Sizing, draw: ui.ShaderDraw) {
+    v.shader_styled(key, w, h, draw, ui.StyleId.none())
+}
+
+/// Like `View.shader`, attaching `style` upfront.
+pub fn View.shader_styled<Msg>(mut v: ui.View<Msg>, key: str, w: ui.Sizing, h: ui.Sizing, draw: ui.ShaderDraw, style: ui.StyleId) {
+    let node = put_styled(mut v, key, ui.engine.Kind.Spacer, w, h, 0.0, Option<u32>.None, "", style)
+    if draw.instances is .Some(inst) && inst.rects.is_empty() { return }
+    let payload = ui.engine.shader_payload(draw)
+    let at = v.decl.bytes.len()
+    v.decl.bytes.append_copy(payload)
+    v.decl.images.push(ui.engine.ImageAt {
+        node
+        image: ui.ImageId { raw: ui.engine.IMAGE_SHADER }
+        data_at: at.to_u32()
+        data_len: payload.len().to_u32()
+        time: match draw.time { .Some(t) => ui.nonneg_f32(t), .None => -1.0 }
+    })
+}
+
+namespace ui.engine
+
+/// The bit an `ImageInst.image` sets when it is a shader draw (`UI_IMAGE_SHADER` in
+/// `mac/shader_mac.inc`). Hosts without shaders find no such image and draw nothing.
+pub const IMAGE_SHADER: u32 = 0x4000_0000
+
+priv const SHADER_MAGIC: u32 = 0x3144_4853
+
+/// Seconds the shader clock runs before it starts over, so its `f32` keeps sub-millisecond steps.
+priv const SHADER_CLOCK_NS: u64 = 4_096_000_000_000
+
+priv fn image_word(im: ui.ShaderImage) -> u32 {
+    match im {
+        .Pass(i) => 0x3000_0000u32 | (i.to_u32() & 0x0FFF_FFFFu32)
+        .Image(id) => if id.is_none() { 0u32 }
+            else if id.is_external() { 0x2000_0000u32 | (id.raw ^ ui.IMAGE_EXTERNAL) }
+            else { 0x1000_0000u32 | id.raw }
+    }
+}
+
+priv fn push_pass(mut b: std.bytes.Bytes, shader: ui.ShaderId, w: u32, h: u32, uniforms: u64, count: u32, stride: u32, images: [ui.ShaderImage]) {
+    for x in [shader.raw, w, h, uniforms.to_u32(), count, stride] { b.push_u32_le(x) }
+    for i in 0..4u64 { b.push_u32_le(if i < images.len() { image_word(images[i]) } else { 0u32 }) }
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+}
+
+/// `d` as `mac/shader_mac.inc` reads it.
+fn shader_payload(d: ui.ShaderDraw) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let count: u32 = 0
+    let stride: u32 = 0
+    if d.instances is .Some(inst) {
+        count = inst.rects.len().to_u32()
+        stride = inst.stride
+    }
+    let uniforms = d.uniforms.bytes.len()
+    let text_at = 32 + 48 * (d.passes.len() + 1) + uniforms + count.to_u64() * (4 + stride.to_u64()) * 4
+    for p in d.passes { text_at += p.uniforms.bytes.len() }
+    let (text_len, size, key, align) = match d.text {
+        .Some(t) => (t.text.len(), size_pt_to_milli(t.font.effective_pt()).to_u32(), t.font.measure_key(), match t.font.align { .Left => 0u32, .Center => 1u32, .Right => 2u32 })
+        .None => (0u64, 0u32, 0u32, 0u32)
+    }
+    for x in [SHADER_MAGIC, (d.passes.len() + 1).to_u32(), text_at.to_u32(), text_len.to_u32(), size, key, align, 0u32] { b.push_u32_le(x) }
+    for p in d.passes { push_pass(mut b, p.shader, p.w, p.h, p.uniforms.bytes.len(), 0, 0, p.images) }
+    push_pass(mut b, d.shader, 0, 0, uniforms, count, stride, d.images)
+    for p in d.passes { b.push_bytes(p.uniforms.bytes) }
+    b.push_bytes(d.uniforms.bytes)
+    if d.instances is .Some(inst) {
+        for i in 0..inst.rects.len() {
+            let r = inst.rects[i]
+            for x in [r.x, r.y, r.w, r.h] { b.push_u32_le(x.to_bits()) }
+            for k in 0..stride.to_u64() {
+                let at = i * stride.to_u64() + k
+                b.push_u32_le(if at < inst.data.len() { inst.data[at].to_bits() } else { 0u32 })
+            }
+        }
+    }
+    if d.text is .Some(t) { b.push_str(t.text) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// `inst`, carrying `im`'s payload and time in `uv` when it is a shader draw.
+@inline
+@budget(max_heap_allocs: 0)
+fn shader_inst(inst: ui.engine.ImageInst, im: ui.engine.ImageAt, now_ns: u64) -> ui.engine.ImageInst {
+    if im.data_len == 0 { return inst }
+    let time = if im.time < 0.0 { ((now_ns % SHADER_CLOCK_NS).to_f64() / 1.0e9).to_f32() } else { im.time }
+    ui.engine.ImageInst { uv: std.simd.f32x4.from_array([im.data_at.to_f32(), im.data_len.to_f32(), time, 0.0]), ..inst }
+}
