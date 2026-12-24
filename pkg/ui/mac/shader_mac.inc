@@ -184,7 +184,7 @@ static UiShaderText *shader_text(UiMetal *m, UiShaderLane *lane, const ImageInst
     }
     float ox = 0.0f, by = 0.0f;
     single_line_origin(&run, false, (uint8_t)(align & 3u), tw, asc, desc, 0.0f, &ox, &by);
-    float gx = floorf(ox * sc * 4.0f) / 4.0f, gy = roundf(by * sc);
+    float gx = floorf(ox * sc * 4.0f) / 4.0f, gy = snap_baseline(by * sc, m->font_smoothing);
     float pad = 2.0f;
     float x0 = floorf(gx) - pad, y0 = floorf(gy - asc * sc) - pad;
     uint32_t w = (uint32_t)fminf(8192.0f, ceilf((float)tw * sc) + 2.0f * pad + 2.0f);

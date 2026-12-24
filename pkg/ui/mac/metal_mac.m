@@ -2938,7 +2938,7 @@ static bool emit_glyph_inst(
 
     // At rest a glyph is the raster of its quarter-pixel bin on a whole pixel, and its
     // baseline is on a whole pixel: that rounding is what keeps resting text sharp.
-    float snap_y = roundf(gy_px);
+    float snap_y = snap_baseline(gy_px, m->font_smoothing);
     if (*out_count == out_glyphs->capacity && !grow_glyphs(m, out_glyphs)) return false;
     if ((e->texture & GLYPH_COLOR_BIT) != 0u) m->frame_saw_color_glyph = true;
     glyph_textures(out_glyphs)[*out_count] = e->texture;

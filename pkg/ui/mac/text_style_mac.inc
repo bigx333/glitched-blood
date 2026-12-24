@@ -63,6 +63,13 @@ static inline float text_line_inset(float pitch, float natural, float base) {
     return extra * (extra >= 0.0f ? ratio : 1.0f - ratio);
 }
 
+// The whole pixel a baseline rests on. AppKit's text, which UI_RENDER_FONT_SMOOTHING asks for, goes to
+// the one at or below it. Every glyph on macOS comes through here: runs, wrapped lines, fields and the
+// text shaders fill. Icons have no baseline and round their box instead.
+static inline float snap_baseline(float y_px, bool appkit) {
+    return appkit ? ceilf(y_px - 1e-3f) : roundf(y_px);
+}
+
 // Core Graphics' font smoothing emboldens glyphs more the lighter their color is, in four steps of its
 // relative luminance, so smoothed glyphs are cached for each.
 static inline uint8_t text_shade(uint8_t r, uint8_t g, uint8_t b) {

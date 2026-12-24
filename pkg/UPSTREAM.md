@@ -33,6 +33,8 @@ Backported from upstream `origin/dev` (`7d6d509`), same fields, defaults and wir
 - New: `ui/gpu/shadow.blood` (`Shadow`, `Shadows`), `ui/render_options.blood`, `ui/paint_options_tests.blood`, `ui/mac/paint_mac.inc`.
 - A shadow is a `QuadInst` of kind 32, or 33 when inset, with its geometry in `border` and its color in `second_ink`.
 - Hook, `ui/mac/shaders.metal.inc`: the shadow kinds behind `UI_NOVA_PAINT`; every fragment's output through `ui_out`, which is the identity unless `UI_SRGB_BLEND` is set. With both unset the source compiles to what upstream's does, so `shaders.metallib` is upstream's and only the source hash in `shaders_metallib.inc` was restamped (SHA-256 of `ui_types.metal.inc` followed by `shaders.metal.inc`). A window that needs either compiles the source at run time, once; Metal caches the result.
+- Shaders that lay one color over another themselves (border over fill, gradient and glass rims) take each through `ui_out` first and return `quad_mixed`, so they mix in the target's space too.
+- With font smoothing on, baselines rest on the pixel at or below them (`snap_baseline`), as in AppKit; upstream rounds to nearest.
 - Hook, `ui/mac/metal_mac.m`: `UiMetal.encoded`, `font_smoothing` and `glyph_shade`; `target_format` wherever a render target or its pipeline is made; `quad_pipeline`; the glyph cache key has the shade in bits 51 and 52; live shader reload is refused while blending in sRGB.
 - Hook, `ui/mac/{shell_mac.m,ui_abi.h}`: `blood_ui_set_render_options`.
 - Hook, Blood: `Style.shadows`; `quad_reach`, `surface_reach` and `emit_surface` in `ui/gpu/encode.blood`; `shadow_quad` in `ui/gpu/abi.blood`; the matching test in `ui/inspect/layout_lint.blood`.

@@ -56,6 +56,12 @@ static inline QuadFOut quad_over(float4 c) {
     return QuadFOut { ui_out(c), float4(0.0f, 0.0f, 0.0f, c.a) };
 }
 
+// For a shader that lays one color over another itself: it takes them through ui_out first, mixes
+// them in the target's own space, and returns the result as it is.
+static inline QuadFOut quad_mixed(float4 c) {
+    return QuadFOut { c, float4(0.0f, 0.0f, 0.0f, c.a) };
+}
+
 static inline float2 to_ndc_pt(float2 pt, float2 viewport_pt) {
     float2 vp = max(viewport_pt, float2(1.0f));
     return float2((pt.x / vp.x) * 2.0f - 1.0f, 1.0f - (pt.y / vp.y) * 2.0f);
@@ -227,6 +233,14 @@ static inline float3 ign_dither_srgb(float2 pixel_pos, float4 premul) {
     return max(premul.rgb + d * slope * premul.a, float3(0.0f));
 }
 
+#if UI_SRGB_BLEND
+static inline float3 mixed_dither(float2 pixel_pos, float4 premul) {
+    return max(premul.rgb + ign_dither(pixel_pos) * premul.a, float3(0.0f));
+}
+#else
+#define mixed_dither ign_dither_srgb
+#endif
+
 vertex QuadVOut quad_vs(
     uint vid [[vertex_id]],
     uint iid [[instance_id]],
@@ -382,7 +396,7 @@ fragment QuadFOut quad_fs(
         }
 
         float ny = clamp((pt.y - q.rect.y) / max(q.rect.w, 1.0f), 0.0f, 1.0f);
-        float4 out_col = float4(q.fill) * fill_cov;
+        float4 out_col = ui_out(float4(q.fill)) * fill_cov;
         if (wash > 0.0005f) {
             float sheen = exp(-ny * 5.2f) * wash * fill_cov;
             out_col.rgb += hi_tint * sheen;
@@ -403,7 +417,7 @@ fragment QuadFOut quad_fs(
             float rim_w = (q.kind == 3u)
                 ? (0.30f + 0.85f * top_light)
                 : (0.45f + 0.55f * top_light + 0.25f * bot_bounce + top_sheen * (0.35f * diag_tl + 0.22f * diag_br));
-            float4 bc = float4(q.second_ink) * (ring * rim_w);
+            float4 bc = ui_out(float4(q.second_ink)) * (ring * rim_w);
             // Optional chromatic prism dispersion packed in border.w when QUAD_FROST (bit 4) is unset.
             if ((q.flags & 16u) == 0u && float(q.border.w) > 0.0005f) {
                 float prism = float(q.border.w) * ring * (0.35f + 0.65f * (diag_tl + diag_br));
@@ -414,8 +428,8 @@ fragment QuadFOut quad_fs(
         }
         out_col *= clip_cov;
         if (out_col.a <= 0.0005f) discard_fragment();
-        out_col.rgb = ign_dither_srgb(in.pos.xy, out_col);
-        return quad_over(out_col);
+        out_col.rgb = mixed_dither(in.pos.xy, out_col);
+        return quad_mixed(out_col);
     }
 
     // Rounded 2-stop linear gradient (kind 5): fill -> second_ink, shadow.x > 0.5 vertical,
@@ -425,7 +439,7 @@ fragment QuadFOut quad_fs(
         float t = (float(q.shadow.x) > 0.5f)
             ? clamp((pt.y - q.rect.y) / max(q.rect.w, 1.0f), 0.0f, 1.0f)
             : clamp((pt.x - q.rect.x) / max(q.rect.z, 1.0f), 0.0f, 1.0f);
-        float4 grad = ui_in(mix(ui_out(float4(q.fill)), ui_out(float4(q.second_ink)), t));
+        float4 grad = mix(ui_out(float4(q.fill)), ui_out(float4(q.second_ink)), t);
         float bw = float(q.border.x);
         float rim_a = float(q.shadow.y);
         float ra = 0.0f;
@@ -437,8 +451,8 @@ fragment QuadFOut quad_fs(
         float4 out_col = float4(ra, ra, ra, ra) + grad * max(fill_cov - ra, 0.0f);
         out_col *= clip_cov;
         if (out_col.a <= 0.0005f) discard_fragment();
-        out_col.rgb = ign_dither_srgb(in.pos.xy, out_col);
-        return quad_over(out_col);
+        out_col.rgb = mixed_dither(in.pos.xy, out_col);
+        return quad_mixed(out_col);
     }
 
     // 1. Wallace analytical Gaussian box shadow (drawn outside/behind box).
@@ -461,18 +475,18 @@ fragment QuadFOut quad_fs(
         float inner_d = d + bw;
         float inner_cov = clamp(0.5f - inner_d / (2.0f * aa), 0.0f, 1.0f);
         float ring = clamp(fill_cov - inner_cov, 0.0f, 1.0f);
-        bc = float4(q.second_ink) * ring;
+        bc = ui_out(float4(q.second_ink)) * ring;
     }
-    float4 quad_col = bc + float4(q.fill) * max(fill_cov - bc.a, 0.0f);
+    float4 quad_col = bc + ui_out(float4(q.fill)) * max(fill_cov - bc.a, 0.0f);
     out_col = quad_col + out_col * (1.0f - clamp(quad_col.a, 0.0f, 1.0f));
 
     out_col *= clip_cov;
     if (out_col.a <= 0.0005f) discard_fragment();
     // A constant fill has no ramp to band; dither only where the shadow ramp is visible.
     if (has_shadow && quad_col.a < 1.0f) {
-        out_col.rgb = ign_dither_srgb(in.pos.xy, out_col);
+        out_col.rgb = mixed_dither(in.pos.xy, out_col);
     }
-    return quad_over(out_col);
+    return quad_mixed(out_col);
 }
 
 static inline float cross2(float2 a, float2 b) { return a.x * b.y - a.y * b.x; }
