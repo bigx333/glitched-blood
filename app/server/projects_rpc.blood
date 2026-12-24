@@ -1,0 +1,366 @@
+/// Projects: their records, the folders they come from, cloning, setup scripts and variables.
+namespace nova.server
+
+pub bundle Projects = {
+    Facts, nova.git.Git, nova.git.GitHub, nova.server.engine.Realtime, nova.store.Db, std.sys.Fs, std.sys.Process,
+}
+
+priv fn project_hint(op: nova.protocol.HintOp, id: str) needs { nova.server.engine.Realtime, nova.store.Db } {
+    hint(nova.protocol.TABLE_PROJECTS, op, id, .{ project_id: id.clone() })
+}
+
+/// The first text that isn't blank, as it is.
+priv fn or_text(a: str, b: str) -> str { if nova.protocol.trim_space(a).is_empty() { b.clone() } else { a.clone() } }
+
+/// Makes the folder and a repository in it, unless there's one.
+priv fn init_repository(root: str) needs { nova.git.Git, std.sys.Fs } fails { nova.rpc.Error } {
+    nova.lifecycle.make_dirs(root, 0o755) catch { e => fail fs_error("create project folder $root: ${e.message}") }
+    if exists(join_path(root, ".git")) { return }
+    if (try nova.git.Git.run(root, .Interactive, ["init", "-b", "main"])) is .Ok(_) { return }
+    let _ = nova.git.Git.run(root, .Interactive, ["init"]) catch { e => fail git_error(e) }
+}
+
+priv fn create_project(given: nova.protocol.ProjectCreateParams) -> nova.protocol.Project needs { Projects } fails { nova.store.Error, nova.rpc.Error } {
+    let p = given.clone()
+    if !nova.protocol.trim_space(p.root_path).is_empty() { p.root_path = expand_home(p.root_path, home_dir()) }
+    if p.init_git && !p.root_path.is_empty() { init_repository(p.root_path)? }
+    let known: Option<nova.protocol.CheckoutInfo> = if nova.protocol.trim_space(p.root_path).is_empty() { .None } else { (try nova.git.Git.checkout_identity(p.root_path)).ok() }
+    let is_checkout = known is .Some(_)
+    let info = known ?? .{}
+    if p.default_branch.is_empty() { p.default_branch = info.default_branch.clone() }
+    let proj = nova.store.create_project(p)?
+    let repo_url: str = nova.protocol.trim_space(p.repo_url).to_owned()
+    if is_checkout {
+        if !info.repo_identity.is_empty() {
+            nova.store.touch_project(proj.id, info.repo_identity) ?? ()
+            proj.repo_identity = info.repo_identity.clone()
+        }
+        if !info.remote_url.is_empty() || !info.repo_full_name.is_empty() || !repo_url.is_empty() {
+            let remote = or_text(info.remote_url, repo_url)
+            let full = info.repo_full_name.clone()
+            if full.is_empty() { full = nova.git.normalize_github_shorthand(remote) ?? "" }
+            let saved = try nova.store.upsert_project_repo(.{
+                project_id: proj.id.clone(),
+                name: proj.name.clone(),
+                repo_full_name: full,
+                local_path: proj.root_path.clone(),
+                remote_url: remote,
+                base_branch: or_text(info.default_branch, or_text(info.branch, proj.default_branch)),
+                mode: "worktree",
+            })
+            if saved is .Ok(r) { proj.repos.push(r.clone()) }
+        }
+    }
+    if !repo_url.is_empty() && proj.repo_identity.is_empty() {
+        nova.store.touch_project(proj.id, repo_url) ?? ()
+        proj.repo_identity = repo_url
+    }
+    project_hint(.Insert, proj.id)
+    proj
+}
+
+// --- Folders ---
+
+/// Where projects usually are, as far as those folders exist.
+priv fn quick_roots(home: str) -> Vec<str> needs { nova.store.Db, std.sys.Fs } {
+    let candidates: Vec<str> = []
+    if (try nova.store.get_preferences()) is .Ok(prefs) { candidates.push(expand_home(prefs.clone_folder, home)) }
+    if !home.is_empty() { for rel in ["Projects", "Code", "Developer", "dev", "src", "workspace", "repos"] { candidates.push(join_path(home, rel)) } }
+    candidates.push("/srv/repos")
+    let out: Vec<str> = []
+    for c in candidates { if !c.is_empty() && !out.contains(c) && is_dir(c) { out.push(c.clone()) } }
+    out
+}
+
+/// `path` as an absolute one.
+priv fn absolute(path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") { return std.path.normalize(path) }
+    join_path(std.sys.Fs.resolve(".") ?? "/", path)
+}
+
+priv fn browse_dirs(p: nova.protocol.ProjectBrowseDirsParams) -> nova.protocol.ProjectBrowseDirsResult needs { Facts, nova.store.Db, std.sys.Fs } fails { nova.rpc.Error } {
+    let home = home_dir()
+    let asked = expand_home(p.path, home)
+    let dir = absolute(if !asked.is_empty() { asked } else if !home.is_empty() { home.clone() } else { "/" })
+    let listed = std.sys.Fs.list_lossless(dir) catch {
+        e => {
+            if e.kind is .NotFound { fail nova.rpc.Error.new(nova.rpc.CODE_NOT_FOUND, "directory not found: $dir") }
+            fail fs_error("read directory $dir: open $dir: ${os_reason(e.kind)}")
+        },
+    }
+    let entries: Vec<nova.protocol.ProjectDirEntry> = []
+    for e in listed.entries {
+        if !p.show_hidden && e.name.starts_with(".") { continue }
+        let path = join_path(dir, e.name)
+        if e.kind is .Dir || (e.kind is .Symlink && is_dir(path)) {
+            entries.push(.{ name: e.name.clone(), is_git_repo: exists(join_path(path, ".git")), path })
+        }
+    }
+    entries.sort_by { a, b => match std.text.lower(a.name).cmp(std.text.lower(b.name)) { .Equal => a.name.cmp(b.name), o => o } }
+    let up = dir_name(dir)
+    nova.protocol.ProjectBrowseDirsResult {
+        parent_path: if up == dir { "" } else { up },
+        path: dir,
+        quick_roots: quick_roots(home),
+        home_path: home,
+        entries: nova.protocol.List.made(move entries),
+    }
+}
+
+priv fn inspect_dir(p: nova.protocol.ProjectInspectDirParams) -> nova.protocol.ProjectInspectDirResult needs { Facts, nova.git.Git, std.sys.Fs } fails { nova.rpc.Error } {
+    let asked = expand_home(p.path, home_dir())
+    if asked.is_empty() { fail invalid_request("path is required") }
+    let dir = absolute(asked)
+    let out = nova.protocol.ProjectInspectDirResult { suggested_name: base_name(dir), exists: exists(dir), is_dir: is_dir(dir), path: dir.clone() }
+    if !out.is_dir { return out }
+    if exists(join_path(dir, ".git")) {
+        out.is_git_repo = true
+        if (try nova.git.Git.checkout_identity(dir)) is .Ok(c) {
+            out.repo_full_name = c.repo_full_name.clone()
+            out.remote_url = c.remote_url.clone()
+            out.branch = c.branch.clone()
+            out.default_branch = c.default_branch.clone()
+        }
+    }
+    out.detected_stack = detect_stack(dir)
+    let setup = detect_setup(dir)
+    out.suggested_install_script = setup.install
+    out.suggested_run_script = setup.run
+    out.suggested_setup_note = setup.note
+    out
+}
+
+priv fn find_checkouts(p: nova.protocol.ProjectFindCheckoutsParams) -> Vec<nova.protocol.CheckoutInfo> needs { Facts, nova.git.Git, nova.store.Db, std.sys.Fs } fails { nova.rpc.Error } {
+    let home = home_dir()
+    let depth = p.max_depth
+    let roots: Vec<str> = []
+    if p.search_roots.is_empty() {
+        roots = quick_roots(home)
+        if depth <= 0 { depth = 3 }
+    } else {
+        for r in p.search_roots {
+            let path = expand_home(r, home)
+            if !path.is_empty() { roots.push(path) }
+        }
+    }
+    nova.git.Git.find_checkouts(roots, p.repo_filter, depth) catch { e => fail git_error(e) }
+}
+
+// --- Cloning ---
+
+/// Tells whoever waits for launch `id` how a step goes. Without an id nobody does.
+priv fn setup_progress(id: str, d: nova.protocol.SetupProgressDelta) needs { nova.server.engine.Realtime, std.sys.Clock } {
+    if id.is_empty() { return }
+    nova.server.engine.publish_delta(.{ kind: .SetupProgress, setup_progress: .Some(nova.protocol.SetupProgressDelta { launch_id: id.clone(), ..d.clone() }) })
+}
+
+/// The folder name a clone of `url` gets.
+priv fn repo_folder(url: str) -> str {
+    let s: str = std.text.trim_matches(url, "/")
+    let from: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == '/' || s.byte(i) == ':' { from = i + 1 } }
+    let name: str = s[from..].clone()
+    if name.ends_with(".git") { name = name[0..name.len() - 4].clone() }
+    if name.is_empty() || name == "." || name == ".." { "repo" } else { name }
+}
+
+priv fn clone_target(p: nova.protocol.ProjectCloneParams, url: str) -> str needs { Facts, nova.store.Db } {
+    let home = home_dir()
+    let target = expand_home(p.target_dir, home)
+    if !target.is_empty() { return target }
+    let prefs = nova.store.get_preferences() ?? nova.store.default_preferences()
+    let base = or_text(expand_home(p.base_dir, home), or_text(expand_home(prefs.clone_folder, home), join_path(Facts.config().data_dir, "clones")))
+    join_path(base, repo_folder(url))
+}
+
+priv fn clone_repository(p: nova.protocol.ProjectCloneParams) -> nova.protocol.ProjectCloneResult needs { Projects } fails { nova.rpc.Error } {
+    let url = nova.git.normalize_clone_url(p.remote_url)
+    if url.is_empty() { fail invalid_request("remoteUrl is required") }
+    let target = clone_target(p, url)
+    let parent = dir_name(target)
+    nova.lifecycle.make_dirs(parent, 0o755) catch { e => fail fs_error("create destination parent $parent: ${e.message}") }
+    if stat_of(target) is .Some(st) {
+        let taken = if st.kind is .Dir { match try std.sys.Fs.list(target) { .Ok(l) => !l.is_empty(), .Err(_) => false } } else { true }
+        if taken { fail nova.rpc.Error.new(nova.rpc.CODE_ALREADY_EXISTS, "destination folder $target already exists — choose another folder or link it directly") }
+    }
+    let args: Vec<str> = ["clone"]
+    if !p.branch.is_empty() { args.push("--branch"); args.push(p.branch.clone()) }
+    args.push(url.clone())
+    args.push(target.clone())
+    let id: str = nova.protocol.trim_space(p.launch_id).to_owned()
+    let shown = nova.protocol.SetupProgressDelta { step: "clone_repo", label: "Cloning repository" }
+    setup_progress(id, .{ detail: "Cloning ${nova.git.redact_url(url)}…", phase: "running", ..shown.clone() })
+    let _ = nova.git.Git.run("", .Interactive, args) catch {
+        e => {
+            let err = git_error(e)
+            err.message = nova.git.scrub_secrets(err.message, nova.git.url_secrets(url))
+            setup_progress(id, .{ phase: "error", error: err.message.clone(), ..shown.clone() })
+            fail err
+        },
+    }
+    let checkout = nova.git.Git.checkout_identity(target) ?? .{}
+    setup_progress(id, .{ detail: "Repository cloned", phase: "done", ..shown.clone() })
+    nova.protocol.ProjectCloneResult { path: target, checkout }
+}
+
+/// Clones, and registers the clone as a project if asked to.
+pub fn clone_project(p: nova.protocol.ProjectCloneParams) -> nova.protocol.ProjectCloneResult needs { Projects } fails { nova.store.Error, nova.rpc.Error } {
+    let res = clone_repository(p)?
+    let .Some(asked) = p.create_project else { return res }
+    let c = res.checkout.clone()
+    let create = asked.clone()
+    create.host_id = p.host_id.clone()
+    create.root_path = res.path.clone()
+    create.name = first_text([create.name, c.repo_full_name, base_name(res.path)])
+    create.repo_url = first_text([create.repo_url, c.remote_url, nova.git.redact_url(nova.git.normalize_clone_url(p.remote_url))])
+    create.default_branch = first_text([create.default_branch, c.default_branch, c.branch])
+    res.project = .Some(create_project(create) catch {
+        nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message: "register cloned project: $message", retryable, details },
+        e => {
+            let err = store_error(e)
+            err.message = "register cloned project: ${err.message}"
+            fail err
+        },
+    })
+    res
+}
+
+// --- Setup scripts ---
+
+/// Runs one script and adds what it printed to `log`. Gives why it failed, or "".
+priv fn run_script(name: str, script: str, dir: str, timeout_s: i64, mut log: std.bytes.Bytes) -> str needs { Facts, std.sys.Clock, std.sys.Process } {
+    if nova.protocol.trim_space(script).is_empty() { return "" }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", script.clone()]
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(["${kv.0}=${kv.1}" for kv in Facts.config().env if kv.0 != "NOVA_HUB_TOKEN"])
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .MergeStdout
+    if !name.is_empty() { log.push_str("=== $name ===\n") }
+    let child = match move (try std.sys.spawn_io(cmd, options)) {
+        .Ok(c) => c,
+        .Err(e) => return if dir.is_empty() || e.kind is .Invalid { "fork/exec /bin/sh: ${os_reason(e.kind)}" } else { "chdir $dir: ${os_reason(e.kind)}" },
+    }
+    let deadline = if timeout_s > 0 { std.sys.Clock.now() + timeout_s.to_u64() * 1_000_000_000 } else { std.u64.MAX }
+    let from = log.len()
+    let stopped = false
+    loop {
+        if std.tasks.scope_cancelled() || std.sys.Clock.now() >= deadline { stopped = true; break }
+        match try child.read_stdout_within(mut log, 100_000_000) {
+            .Ok(n) => if n == 0 { break },
+            .Err(e) => if !(e.kind is .TimedOut) { break },
+        }
+    }
+    if log.len() > from && log.view_of()[log.len() - 1] != '\n' { log.push_byte('\n') }
+    if stopped {
+        std.sys.IoChild.abort(move child)
+        return "signal: killed"
+    }
+    match try std.sys.IoChild.wait(move child) {
+        .Ok(.Code { code }) => if code == 0 { "" } else { "exit status $code" },
+        .Ok(.Signal { number }) => "signal: $number",
+        _ => "exit status unknown",
+    }
+}
+
+priv fn run_setup(p: nova.protocol.ProjectSetupRunParams) -> nova.protocol.ProjectSetup needs { Projects } fails { nova.store.Error } {
+    let setup = nova.store.get_project_setup(p.project_id)?
+    let cwd = p.worktree_path.clone()
+    if cwd.is_empty() { cwd = (nova.store.get_project(p.project_id) ?? .{}).root_path }
+    nova.store.update_project_setup_run_status(p.project_id, "running", "", .{}) ?? ()
+    let log = std.bytes.Bytes.new()
+    let problem = run_script("install", setup.install_script, cwd, 300, mut log)
+    for h in setup.hooks {
+        if !problem.is_empty() { break }
+        let dir = if h.cwd.is_empty() { cwd.clone() } else if h.cwd.starts_with("/") || cwd.is_empty() { h.cwd.clone() } else { join_path(cwd, h.cwd) }
+        problem = run_script(h.name, h.command, dir, h.timeout_seconds, mut log)
+    }
+    if !problem.is_empty() { log.push_str("error: $problem\n") }
+    nova.store.update_project_setup_run_status(p.project_id, if problem.is_empty() { "succeeded" } else { "failed" }, std.text.from_utf8_lossy(log), .{}) ?? ()
+    hint(nova.protocol.TABLE_PROJECT_SETUPS, .Update, p.project_id, .{ project_id: p.project_id.clone() })
+    nova.store.get_project_setup(p.project_id)?
+}
+
+// --- Calls ---
+
+priv fn project_call(method: str, params: str) -> str needs { Projects } fails { nova.store.Error, nova.rpc.Error } {
+    match method {
+        "project.list" => {
+            let p = nova.rpc.decode_params<nova.protocol.ProjectListParams>(params)?
+            let all_ = nova.store.list_projects(p.include_archived)?
+            for proj in mut all_ { if proj.host_id.is_empty() { proj.host_id = "local" } }
+            nova.protocol.encode(nova.protocol.ProjectListResult { projects: nova.protocol.List.made(move all_) })
+        },
+        "project.get" => nova.protocol.encode(nova.store.get_project(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?),
+        "project.create" => nova.protocol.encode(create_project(nova.rpc.decode_params<nova.protocol.ProjectCreateParams>(params)?)?),
+        "project.update" => {
+            let proj = nova.store.update_project(nova.rpc.decode_params<nova.protocol.ProjectUpdateParams>(params)?)?
+            project_hint(.Update, proj.id)
+            nova.protocol.encode(proj)
+        },
+        "project.delete" => {
+            let p = nova.rpc.decode_params<nova.protocol.IDParams>(params)?
+            nova.store.delete_project(p.id, false)?
+            project_hint(.Delete, p.id)
+            ok_result()
+        },
+        "project.restore" => {
+            let proj = nova.store.restore_project(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?
+            project_hint(.Update, proj.id)
+            nova.protocol.encode(proj)
+        },
+        "project.findCheckouts" => {
+            let found = find_checkouts(nova.rpc.decode_params<nova.protocol.ProjectFindCheckoutsParams>(params)?)?
+            nova.protocol.encode(nova.protocol.ProjectFindCheckoutsResult { checkouts: .{ items: found } })
+        },
+        "project.clone" => nova.protocol.encode(clone_project(nova.rpc.decode_params<nova.protocol.ProjectCloneParams>(params)?)?),
+        "project.searchGitHub" => {
+            let p = nova.rpc.decode_params<nova.protocol.ProjectSearchGitHubParams>(params)?
+            nova.protocol.encode(nova.git.GitHub.search_repos(p.query, p.limit) catch { e => fail git_error(e) })
+        },
+        "project.browseDirs" => nova.protocol.encode(browse_dirs(nova.rpc.decode_params<nova.protocol.ProjectBrowseDirsParams>(params)?)?),
+        "project.inspectDir" => nova.protocol.encode(inspect_dir(nova.rpc.decode_params<nova.protocol.ProjectInspectDirParams>(params)?)?),
+        "project.setupGet" => nova.protocol.encode(nova.store.get_project_setup(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?),
+        "project.setupUpdate" => {
+            let p = nova.rpc.decode_params<nova.protocol.ProjectSetupUpdateParams>(params)?
+            let setup = nova.store.upsert_project_setup(p)?
+            hint(nova.protocol.TABLE_PROJECT_SETUPS, .Update, p.project_id, .{ project_id: p.project_id.clone() })
+            nova.protocol.encode(setup)
+        },
+        "project.setupRun" => nova.protocol.encode(run_setup(nova.rpc.decode_params<nova.protocol.ProjectSetupRunParams>(params)?)?),
+        "project.envList" => {
+            let vars = nova.store.list_env_vars(nova.rpc.decode_params<nova.protocol.ProjectEnvListParams>(params)?)?
+            nova.protocol.encode(nova.protocol.ProjectEnvListResult { vars: nova.protocol.List.made(move vars) })
+        },
+        "project.envSet" => {
+            let p = nova.rpc.decode_params<nova.protocol.ProjectEnvSetParams>(params)?
+            let v = nova.store.set_env_var(p)?
+            hint(nova.protocol.TABLE_ENV_VARS, .Update, v.id, .{ project_id: p.scope_id.clone() })
+            nova.protocol.encode(v)
+        },
+        "project.envDelete" => {
+            let p = nova.rpc.decode_params<nova.protocol.ProjectEnvDeleteParams>(params)?
+            nova.store.delete_env_var(p)?
+            hint(nova.protocol.TABLE_ENV_VARS, .Delete, p.key, .{ project_id: p.scope_id.clone() })
+            ok_result()
+        },
+        _ => fail unknown_method(method),
+    }
+}
+
+/// `project.*`.
+pub layer ProjectRpc: nova.rpc.Methods needs { nova.rpc.Methods, Projects } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_calls(mut r, ["project.list", "project.get", "project.findCheckouts", "project.searchGitHub", "project.browseDirs", "project.inspectDir", "project.setupGet", "project.envList"], ["project.create", "project.update", "project.delete", "project.restore", "project.clone", "project.setupUpdate", "project.setupRun", "project.envSet", "project.envDelete"])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        if !ctx.method.starts_with("project.") { return nova.rpc.Methods.call(ctx, params)? }
+        try { project_call(ctx.method, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            e => fail store_error(e),
+        }
+    }
+    ..
+}
