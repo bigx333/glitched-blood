@@ -4,26 +4,27 @@ The design system every screen draws from: palettes, type, spacing, icons and co
 
 ## Build a screen
 
-Everything hangs off a `Look`: the palette plus the color behind what you draw next.
+Everything hangs off a `Look`: the palette and the frame's motion state.
 
 ```blood
 fn draw_card(t: nova.theme.Look, mut v: ui.View<Msg>, title: str) {
-    let c = t.within(t.p.card)   // the look for what sits on the card
     v.col("card", ui.Box { gap: 8.0, pad: nova.theme.edge_pad(12.0, 12.0), style: v.style(t.card_style()) }) { mut v =>
-        c.text(mut v, "title", title, .{ style: .Title, w: .Fill })
-        c.text(mut v, "body", "Two lines at most.", .{ w: .Fill, wrap: true })
-        c.button(mut v, "open", .{ variant: .Primary, icon: "plus", label: "Open" }, .Open)
+        t.text(mut v, "title", title, .{ style: .Title, w: .Fill })
+        t.text(mut v, "body", "Two lines at most.", .{ w: .Fill, wrap: true })
+        t.button(mut v, "open", .{ variant: .Primary, icon: "plus", label: "Open" }, .Open)
     }
 }
 ```
 
 - Make one `Look` per frame: `Look { now_ns: v.now_ns, reduce_motion: …, ..Look.new(palette_for(dark, overrides)) }`.
 - `.{ … }` fills in the options struct (`Text`, `Button`, `Chip`, `ListRow`, `Field`…), so you don't spell its name.
-- On each window, call `install_fonts(mut sh, "<repo>/app/theme/fonts")` before the first frame, or text falls back to the system font and app icons go missing.
-- Containers (`list_row`, `section_label_with`, `empty_state`) hand their body the right `Look`: `{ mut v, move t => … }`.
+- At startup, before the first window, call `nova.theme.setup()`: it turns on sRGB blending and font smoothing and compiles the shaders. On each window, call `install_fonts(mut sh, "<repo>/app/theme/fonts")` before the first frame, or text falls back to the system font and app icons go missing.
+- A color goes into a `ui.Style` as `t.p.card.to_ui()`. Translucent tokens blend as they do in the original.
 - See each control in `app/gallery/kitchen_sink.blood` and `extras.blood`.
 
-**`within` matters.** `pkg/ui` blends in linear light and the original in sRGB, so `t.fill(color)` flattens translucent tokens over `t.on`. With the wrong `on`, hovers and borders come out slightly off. This goes away when `pkg/ui` blends in sRGB.
+Surfaces come as styles (`panel_style`, `card_style`, `popover_style`, `modal_style`…) with their borders and shadows. Use them rather than building your own: a translucent border over its own fill still comes out too bright in `pkg/ui`, and they work around it in one place (`edge` in `surface.blood`).
+
+Effects: `shimmer`, `wave`, `contour` (the composer's notched, lit surface), `effort_glow`, `electric_border` and `background`. The references were drawn without a GPU, so `frozen: true` draws the flat fallbacks they show. `app/gallery/effects.blood` has the live ones.
 
 ## From MyGo to `ui.Box`
 
@@ -38,7 +39,7 @@ fn draw_card(t: nova.theme.Look, mut v: ui.View<Msg>, title: str) {
 | `Padding(v, h)` | `pad(v, h)`. `ui.Insets.xy` takes horizontal first |
 | `BorderWidth(1)` with padding | `edge_pad(v, h)`. A border takes room in MyGo and none here |
 | `Margin(16, 0, 0, 0)` | a `v.spacer`, or `pad` on a wrapper |
-| `Wrap(true)` | `t.wrap_row`, with widths from `button_width`, `chip_width`, `segmented_width` or `text_width` |
+| `Wrap(true)` | `v.wrap(key, box, -1.0)`; its children are `.Hug` or fixed |
 | `SingleLine(true)` | the default of `t.text`; `wrap: true` turns it off |
 | `Balance(true)` | `t.balanced` |
 | `Hover(TextColor(…))` | `hover:` on `t.text`, `t.icon` and `t.glyph`; it follows the control around it |
@@ -55,7 +56,7 @@ A new SF Symbol needs a line in `tools/symbols.txt` and a run of `tools/symbols.
 - `v.on_click` goes first inside a container, or right after it closes. After a child, it attaches to that child.
 - An icon-only control needs a `tooltip`: that is its accessible name. A container can't be given a name in `pkg/ui`, so group labels ("View", "Grouping") are missing.
 - A handler that answers a press with `.Send` takes the pointer, so the control no longer sees its click. `charged_button` shows how to send both.
-- Measured widths (`button_width`…) are exact only with the window's fonts, not with `ui.OutlineText` in tests.
+- Measured widths (`button_width`, `text_width`) are exact only with the window's fonts, not with `ui.OutlineText` in tests.
 - In a row, a hidden or empty child still costs a `gap`.
 - A trailing closure can't be called from two places in an `@inline` function; take a `fn(…) -> Msg` instead.
 
