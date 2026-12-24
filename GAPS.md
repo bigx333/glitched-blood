@@ -39,3 +39,6 @@
 | `app/provider` | Agent CLIs don't get environment variables that aren't UTF-8, session files whose name isn't UTF-8 aren't offered for import, and at most 512 sessions run at once | `std.sys.Env` and `std.sys.Fs.list` are text; sessions are slots in a fixed table, which is what lets one task serve them all | `internal/daemon/provider/adapter.go`, `importer.go` |
 | `app/browse` | `html_preview` gets no picture: `VisualPreviews` has only the layer that says the app isn't there | The original renders off screen in its visuals runtime, which isn't ported | `internal/ui/visuals/preview_host.go` |
 | `app/browse` | Pages show on macOS only; elsewhere a tab says it couldn't start | `ui.webview` has no engine on Linux and Windows | `internal/browse/sysweb/sysweb.go` |
+| `app/ui/pictures` | An SVG shown as a picture lacks its text, `<style>` rules, radial gradients, masks and filters, and doesn't follow light and dark | `pkg/svg` doesn't draw them | `internal/ui/visuals/image_view.go` (MyGo's `ui.ParseSVG`) |
+| `app/ui/visuals` | A visual that the hub can't send isn't read from this Mac's data folder instead | `Backend.download_visual` takes no path; only daemons older than its route need it | `cmd/nova/visuals.go` |
+| `app/ui/state` | A shortcut on the Insert key does nothing | `ui.KeyIn` has no such key | `internal/ui/state/shortcuts.go` |

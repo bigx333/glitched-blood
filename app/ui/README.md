@@ -68,6 +68,8 @@ Nothing changes in `window`. `thread/area.blood` is a complete small example wit
 - **Shared calls** (send, launch, rename, preferences) are `nova.ui.state.Job`s, ordered with `app.order(…)`.
 - **Hub switches.** A reply from the hub before is dropped. `cx.run_any_hub` delivers it anyway; use it only for what isn't about the hub.
 - **The Mac.** Add a function to `Desk` rather than calling an API from a view or `on`.
+- **Pictures.** In `sync`, `app.want_picture(source, side)` for each one in view; in a view, `app.picture(key)`. `app/gallery/picture_scenes.blood` shows one whole in a box, one that fills it, and the states without one. Look again when `app.rev([.Pictures])` changes. Never keep an `ImageId`: for `Media.put_picture` of rich text, do it in `lay_out`, each time `.Pictures` changed. A picture from somewhere else is decoded in your own job with `nova.ui.pictures.decode`, and kept with `app.put_picture(key, …)`.
+- **Files.** `Backend` downloads visuals, attachments and artifacts, and uploads attachments. `Desk` opens, reveals, reads and picks files, keeps a private copy for another app, and says what was pasted.
 - **Focus.** `cx.cmds.focus(id)`. `nova.ui.state.place(…)` and `app.pane_place(…)` give the ID an area's keys start from. A control not drawn yet gets the focus once it is.
 - **Shortcuts** go in `state/shortcuts.blood` and `shell/shortcuts.blood`. A dialog over the window turns off keys declared below it, so `window` declares these above everything.
 - **Clock.** `app.now` is the wall clock, for ages. `app.motion_ns` is the one frames are drawn on, the same as `t.now_ns`: stamp with it what a view animates from. Nothing else reads a clock.
