@@ -1,0 +1,326 @@
+/// Thread artifacts: snapshots of the screenshots, recordings and files a thread produced. The rows
+/// are in `thread_artifacts`; the contents are in `artifacts/<thread>/<sha256><ext>` of the data
+/// directory.
+namespace nova.store
+
+/// An artifact after a save.
+@derive(Eq, Show)
+pub struct SavedArtifact {
+    pub artifact: nova.protocol.ThreadArtifact,
+    /// What happened to its row; none when nothing changed.
+    pub change: Option<nova.protocol.HintOp> = .None,
+}
+
+priv const ARTIFACT_COLUMNS: str = """
+    id,thread_id,project_id,kind,file_name,content_type,size_bytes,duration_seconds,
+    	sha256,storage_path,source_path,pr_number,pr_url,public_url,status,error,created_at,updated_at
+    """
+
+/// Go's `url.PathEscape`.
+priv fn escape_path_segment(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let plain = std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c is '-' | '_' | '.' | '~' | '$' | '&' | '+' | '=' | ':' | '@'
+        if plain {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn artifact_from_row(r: sql.Record) -> nova.protocol.ThreadArtifact {
+    let thread_id = text_at(r, 1)
+    let digest = text_at(r, 8)
+    nova.protocol.ThreadArtifact {
+        id: text_at(r, 0),
+        api_url: "/api/artifacts/${escape_path_segment(thread_id)}/$digest",
+        thread_id,
+        project_id: text_at(r, 2),
+        kind: nova.protocol.ArtifactKind.from_text(text_at(r, 3)),
+        file_name: text_at(r, 4),
+        content_type: text_at(r, 5),
+        size_bytes: int_at(r, 6),
+        duration_seconds: float_at(r, 7),
+        sha256: digest,
+        source_path: text_at(r, 10),
+        pr_number: int_at(r, 11),
+        pr_url: text_at(r, 12),
+        public_url: text_at(r, 13),
+        status: nova.protocol.ArtifactStatus.from_text(text_at(r, 14)),
+        error: text_at(r, 15),
+        created_at: time_at(r, 16),
+        updated_at: time_at(r, 17),
+    }
+}
+
+priv fn find_artifact(cond: sql.Query) -> Option<nova.protocol.ThreadArtifact> needs { Db } fails { Error } {
+    let row = read_first(sql"SELECT ${sql.unsafe_raw(ARTIFACT_COLUMNS)} FROM thread_artifacts WHERE $cond")?
+    if row is .Some(r) { .Some(artifact_from_row(r)) } else { .None }
+}
+
+pub fn get_thread_artifact(id: str) -> nova.protocol.ThreadArtifact needs { Db } fails { Error } {
+    let .Some(a) = find_artifact(sql"id = $id")? else { fail .NotFound("") }
+    a
+}
+
+/// The artifacts that match every field of `p` that is set, the newest first. A pull request's
+/// number alone needs a project, and doesn't tell apart that project's repositories: its URL does.
+pub fn list_thread_artifacts(p: nova.protocol.ArtifactListParams) -> Vec<nova.protocol.ThreadArtifact> needs { Db } fails { Error } {
+    if p.pr_number < 0 || (p.thread_id.is_empty() && p.pr_url.is_empty() && (p.project_id.is_empty() || p.pr_number == 0)) {
+        fail .InvalidInput("threadId, prUrl, or projectId and prNumber required")
+    }
+    let kind = p.kind.text()
+    if !kind.is_empty() && p.kind is .Unknown(_) { fail .InvalidInput("") }
+    let conds: Vec<sql.Query> = [sql.unsafe_raw("1")]
+    if !p.thread_id.is_empty() { conds.push(sql"thread_id=${p.thread_id}") }
+    if !p.project_id.is_empty() { conds.push(sql"project_id=${p.project_id}") }
+    if p.pr_number > 0 { conds.push(sql"pr_number=${p.pr_number}") }
+    if !p.pr_url.is_empty() { conds.push(sql"pr_url=${p.pr_url}") }
+    if !kind.is_empty() { conds.push(sql"kind=$kind") }
+    let rows = read(sql"SELECT ${sql.unsafe_raw(ARTIFACT_COLUMNS)} FROM thread_artifacts${where_sql(conds)} ORDER BY created_at DESC,id")?
+    [artifact_from_row(r) for r in rows]
+}
+
+/// The name of an artifact's contents. It's made of checked metadata only, never of a path from a
+/// request or of `storage_path`, which another daemon may have written.
+priv fn artifact_blob_name(a: nova.protocol.ThreadArtifact) -> str { "${a.sha256}${extension(a.file_name)}" }
+
+/// Opens the directory of a thread's artifacts, none when it doesn't exist. Links are refused.
+priv fn open_artifact_blobs(thread_id: str) -> Option<std.os.DirFd> needs { Store, std.os.Libc } fails { Error } {
+    let base = Store.data_dir()
+    let root = try { std.os.DirFd.open_dir(base)? } catch { e => fail os_error("open $base", e) }
+    let all_: Result<std.os.DirFd, std.os.Errno> = try root.open_dir_at_nofollow("artifacts")
+    std.os.DirFd.close_quiet(move root)
+    let dir: Result<std.os.DirFd, std.os.Errno> = match move all_ {
+        .Ok(d) => {
+            let found: Result<std.os.DirFd, std.os.Errno> = try d.open_dir_at_nofollow(artifact_segment(thread_id))
+            std.os.DirFd.close_quiet(move d)
+            move found
+        },
+        .Err(e) => .Err(e),
+    }
+    match move dir {
+        .Ok(d) => .Some(move d),
+        .Err(e) => if e.code == std.os.ENOENT { .None } else { fail os_error("open artifacts", e) },
+    }
+}
+
+/// An artifact and its contents, opened for reading. The caller closes the file.
+pub fn open_thread_artifact(thread_id: str, digest: str) -> (nova.protocol.ThreadArtifact, std.os.Fd) needs { Store, Db, std.os.Libc } fails { Error } {
+    let .Some(a) = find_artifact(sql"thread_id=$thread_id AND sha256=$digest")? else { fail .NotFound("") }
+    let .Some(dir) = open_artifact_blobs(thread_id)? else { fail .NotFound("") }
+    let opened: Result<std.os.Fd, std.os.Errno> = try open_nofollow(dir, artifact_blob_name(a))
+    std.os.DirFd.close_quiet(move dir)
+    match move opened {
+        .Ok(fd) => {
+            let st: Option<std.sys.CStat> = (try fd.fstat()).ok()
+            let whole = if st is .Some(s) { std.sys.stat_meta(s).kind is .File && std.sys.stat_meta(s).len.to_i64() == a.size_bytes } else { false }
+            if !whole {
+                std.os.close_quiet(move fd)
+                fail Error.NotFound("")
+            }
+            (a, move fd)
+        },
+        .Err(_) => fail Error.NotFound(""),
+    }
+}
+
+/// What image validation says about `data`, when an artifact called `name` has to be an image.
+priv fn image_type_of(name: str, data: [u8]) -> Option<ImageType> {
+    let (kind, _) = artifact_type(name)
+    if !(kind is .Screenshot) { return .None }
+    let meta: Option<nova.visual.ImageMeta> = (try nova.visual.validate_image_bytes(data)).ok()
+    if meta is .Some(m) { .Some(ImageType { ext: m.ext.clone(), mime: m.mime_type.clone() }) } else { .None }
+}
+
+/// Saves a snapshot of a file in the thread's worktree, or of the contents in the request. Saving the
+/// same contents again only adds a public URL or a duration.
+pub fn save_thread_artifact(th: nova.protocol.Thread, p: nova.protocol.ArtifactSaveParams) -> SavedArtifact needs { Store, Db, std.os.Libc, std.sys.Fs } fails { Error } {
+    let source = explicit_artifact(th.worktree_path, Store.data_dir(), p)?
+    persist_artifact(th, source, false)?
+}
+
+/// Checks, stores and records an artifact. An `automatic` one stays deleted once someone deleted it.
+priv fn persist_artifact(th: nova.protocol.Thread, source: ArtifactSource, automatic: bool) -> SavedArtifact needs { Store, Db, std.os.Libc } fails { Error } {
+    let a = source.artifact.clone()
+    validate_artifact(mut a, source.data, image_type_of(a.file_name, source.data))?
+    a.thread_id = th.id.clone()
+    a.project_id = th.project_id.clone()
+    // The lock orders file changes without holding the database's writer while a recording is written.
+    with_artifact_lock(|| -> SavedArtifact {
+        let old = find_artifact(sql"thread_id=${th.id} AND sha256=${a.sha256}")?
+        if old is .Some(o) { update_artifact(o, a)? } else { insert_artifact(a, source.data, automatic)? }
+    })?
+}
+
+priv fn update_artifact(old: nova.protocol.ThreadArtifact, new: nova.protocol.ThreadArtifact) -> SavedArtifact needs { Db } fails { Error } {
+    if (new.public_url.is_empty() || new.public_url == old.public_url) && (new.duration_seconds == 0.0 || new.duration_seconds == old.duration_seconds) {
+        return SavedArtifact { artifact: old.clone() }
+    }
+    let a = old.clone()
+    if !new.public_url.is_empty() {
+        a.public_url = new.public_url.clone()
+        a.status = .Uploaded
+    }
+    if new.duration_seconds != 0.0 { a.duration_seconds = new.duration_seconds }
+    let _ = write(sql"UPDATE thread_artifacts SET public_url=${a.public_url},status=${a.status.text()},duration_seconds=${a.duration_seconds},updated_at=${now_ns()} WHERE id=${a.id}")?
+    SavedArtifact { artifact: get_thread_artifact(a.id)?, change: .Some(.Update) }
+}
+
+priv fn insert_artifact(new: nova.protocol.ThreadArtifact, data: [u8], automatic: bool) -> SavedArtifact needs { Store, Db, std.os.Libc } fails { Error } {
+    let a = new.clone()
+    if automatic && read_first(sql"SELECT 1 FROM dismissed_artifacts WHERE thread_id=${a.thread_id} AND sha256=${a.sha256}")? is .Some(_) {
+        return SavedArtifact { artifact: a }
+    }
+    let segment = artifact_segment(a.thread_id)
+    let name = artifact_blob_name(a)
+    if a.kind is .Recording && a.duration_seconds == 0.0 { a.duration_seconds = recording_duration(data, a.content_type) }
+    a.id = new_id("art_")?
+    a.status = if a.public_url.is_empty() { .Ready } else { .Uploaded }
+    let path = std.path.join(std.path.normalize(Store.data_dir()), "artifacts/$segment/$name")
+    let ns = now_ns()
+    let no_pr: i64 = 0
+    let empty: str = ""
+    let dir = open_artifact_dir(Store.data_dir(), ["artifacts", segment])?
+    let stored: Result<(), Error> = try {
+        write_artifact_atomic(dir, name, data)?
+        let row = [
+            sql"INSERT INTO thread_artifacts (${sql.unsafe_raw(ARTIFACT_COLUMNS)}) VALUES (${a.id},${a.thread_id},${a.project_id},${a.kind.text()},${a.file_name},${a.content_type},${a.size_bytes},${a.duration_seconds},${a.sha256},$path,${a.source_path},$no_pr,$empty,${a.public_url},${a.status.text()},$empty,$ns,$ns)",
+            sql"DELETE FROM dismissed_artifacts WHERE thread_id=${a.thread_id} AND sha256=${a.sha256}",
+        ]
+        let wrote = try write_all(row)
+        if wrote is .Err(e) {
+            let _ = (try dir.unlink_at(name, 0)).ok()
+            fail e
+        }
+    }
+    std.os.DirFd.close_quiet(move dir)
+    stored?
+    SavedArtifact { artifact: get_thread_artifact(a.id)?, change: .Some(.Insert) }
+}
+
+/// Imports the new screenshots and recordings from the thread's drop directory, and returns them. A
+/// file that can't be imported, such as a recording still being written, is reported in `skipped`.
+pub fn scan_thread_artifacts(th: nova.protocol.Thread) -> nova.protocol.ArtifactListResult needs { Store, Db, std.os.Libc } fails { Error } {
+    let dir = open_workspace_artifacts(th.worktree_path, th.id)?
+    let res: Result<nova.protocol.ArtifactListResult, Error> = try import_artifacts(th, dir)
+    std.os.DirFd.close_quiet(move dir)
+    res?
+}
+
+/// The entries of `path` in `dir`, or of `dir` itself for "", in reverse order of their names.
+priv fn list_artifact_dir(dir: std.os.DirFd, path: str) -> Vec<(str, std.sys.DirEntry)> needs { std.os.Libc } fails { Error } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        if path.is_empty() { dir.list_dir()? } else { list_dir_below(dir, path)? }
+    } catch { e => fail os_error("readdir $path", e) }
+    entries.sort_by { a, b => b.name.cmp(a.name) }
+    [(if path.is_empty() { e.name.clone() } else { "$path/${e.name}" }, e.clone()) for e in entries]
+}
+
+priv fn list_dir_below(dir: std.os.DirFd, path: str) -> Vec<std.sys.DirEntry> needs { std.os.Libc } fails { std.os.Errno } {
+    let sub = dir.open_dir_at_nofollow(path)?
+    let out: Result<Vec<std.sys.DirEntry>, std.os.Errno> = try sub.list_dir()
+    std.os.DirFd.close_quiet(move sub)
+    out?
+}
+
+priv fn import_artifacts(th: nova.protocol.Thread, dir: std.os.DirFd) -> nova.protocol.ArtifactListResult needs { Store, Db, std.os.Libc } fails { Error } {
+    let found: Vec<nova.protocol.ThreadArtifact> = []
+    let skipped: Vec<str> = []
+    // Depth first and by name, as Go walks a directory.
+    let left = list_artifact_dir(dir, "")?
+    while (try left.pop()).ok() is .Some((path, entry)) {
+        if entry.kind is .Dir {
+            left.append_move(move list_artifact_dir(dir, path)?)
+            continue
+        }
+        let (kind, limit) = artifact_type(path)
+        if kind is .File { continue }
+        let read_: Result<Vec<u8>, Error> = try read_artifact_file(dir, path, limit)
+        match move read_ {
+            .Ok(data) => {
+                let artifact = nova.protocol.ThreadArtifact { file_name: entry.name.clone(), source_path: "${artifact_directory(th.id)}/$path" }
+                match (try persist_artifact(th, ArtifactSource { artifact, data }, true)) {
+                    .Ok(s) => if s.change is .Some(_) { found.push(s.artifact.clone()) },
+                    .Err(.InvalidInput(t)) => skipped.push("$path: ${Error.InvalidInput(t.clone()).text()}"),
+                    .Err(e) => fail e.clone(),
+                }
+            },
+            .Err(e) => skipped.push("$path: ${e.text()}"),
+        }
+    }
+    nova.protocol.ArtifactListResult { artifacts: nova.protocol.List { items: found }, skipped }
+}
+
+/// Deletes an artifact and its contents. A scan won't import the same contents again; an explicit
+/// save will.
+pub fn delete_thread_artifact(id: str) -> nova.protocol.ThreadArtifact needs { Store, Db, std.os.Libc } fails { Error } {
+    with_artifact_lock(|| -> nova.protocol.ThreadArtifact {
+        let a = get_thread_artifact(id)?
+        let _ = write_all([
+            sql"INSERT OR IGNORE INTO dismissed_artifacts(thread_id,sha256) VALUES (${a.thread_id},${a.sha256})",
+            sql"DELETE FROM thread_artifacts WHERE id=$id",
+        ])?
+        // No other row has these contents: a thread's hashes are unique.
+        remove_artifact_blob(a)?
+        a
+    })?
+}
+
+priv fn remove_artifact_blob(a: nova.protocol.ThreadArtifact) needs { Store, std.os.Libc } fails { Error } {
+    match move open_artifact_blobs(a.thread_id)? {
+        .Some(dir) => {
+            let done: Result<(), std.os.Errno> = try dir.unlink_at(artifact_blob_name(a), 0)
+            std.os.DirFd.close_quiet(move dir)
+            if done is .Err(e) && e.code != std.os.ENOENT { fail os_error("remove artifact", e) }
+        },
+        .None => {},
+    }
+}
+
+/// Deletes the contents of all of a thread's artifacts. Their rows go with the thread's.
+pub fn delete_thread_artifact_blobs(thread_id: str) needs { Store, std.os.Libc } fails { Error } {
+    if thread_id.is_empty() { fail .InvalidInput("") }
+    with_artifact_lock(|| -> () { remove_artifact_blobs(thread_id)? })?
+}
+
+priv fn remove_artifact_blobs(thread_id: str) needs { Store, std.os.Libc } fails { Error } {
+    let base = Store.data_dir()
+    let root = try { std.os.DirFd.open_dir(base)? } catch { e => fail os_error("open $base", e) }
+    let opened: Result<std.os.DirFd, std.os.Errno> = try root.open_dir_at_nofollow("artifacts")
+    std.os.DirFd.close_quiet(move root)
+    match move opened {
+        .Ok(dir) => {
+            let done: Result<(), std.os.Errno> = try dir.remove_tree_at_bytes(artifact_segment(thread_id))
+            std.os.DirFd.close_quiet(move dir)
+            if done is .Err(e) && e.code != std.os.ENOENT { fail os_error("remove artifacts", e) }
+        },
+        .Err(e) => if e.code != std.os.ENOENT { fail os_error("open artifacts", e) },
+    }
+}
+
+/// Links a thread's artifacts, or the ones named, to a pull request, and returns those linked to it.
+/// Nothing changes when one of them doesn't exist.
+pub fn attach_thread_artifacts(p: nova.protocol.ArtifactAttachPRParams) -> Vec<nova.protocol.ThreadArtifact> needs { Store, Db } fails { Error } {
+    if p.thread_id.is_empty() || p.pr_number <= 0 { fail .InvalidInput("") }
+    with_artifact_lock(|| -> Vec<nova.protocol.ThreadArtifact> {
+        let want: Set<str> = Set.new()
+        for id in p.artifact_ids { let _ = want.insert(id.clone()) }
+        let updates: Vec<sql.Query> = []
+        let ns = now_ns()
+        for a in list_thread_artifacts(nova.protocol.ArtifactListParams { thread_id: p.thread_id.clone() })? {
+            if !want.remove(a.id) && !p.artifact_ids.is_empty() { continue }
+            let url = if p.pr_url.is_empty() && a.pr_number == p.pr_number { a.pr_url.clone() } else { p.pr_url.clone() }
+            if a.pr_number == p.pr_number && a.pr_url == url { continue }
+            updates.push(sql"UPDATE thread_artifacts SET pr_number=${p.pr_number},pr_url=$url,updated_at=$ns WHERE id=${a.id}")
+        }
+        if want.len() > 0 { fail Error.NotFound("") }
+        let _ = write_all(updates)?
+        list_thread_artifacts(nova.protocol.ArtifactListParams { thread_id: p.thread_id.clone(), pr_number: p.pr_number, pr_url: p.pr_url.clone() })?
+    })?
+}

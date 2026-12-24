@@ -1,0 +1,171 @@
+namespace nova.store
+
+/// PNGs of 4x4 and 5x5 pixels.
+const PNG_4: str = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAADElEQVR42mNgoBwAAABEAAHpHptRAAAAAElFTkSuQmCC"
+const PNG_5: str = "iVBORw0KGgoAAAANSUhEUgAAAAUAAAAFCAYAAACNbyblAAAADElEQVR42mNgoBMAAABpAAEvwz4LAAAAAElFTkSuQmCC"
+
+priv fn png_bytes(b64: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(b64, .Standard)? }
+
+/// A thread's row, and the thread with `work` as its worktree.
+priv fn artifact_thread(id: str, work: str) -> nova.protocol.Thread needs { Db } fails { Error } {
+    let _ = write(sql"INSERT INTO threads(id, title, worktree_path, created_at, updated_at) VALUES($id, 'T', $work, 1, 1)")?
+    nova.protocol.Thread { id: id.clone(), project_id: "p", worktree_path: work.clone() }
+}
+
+priv fn saved_path(th: nova.protocol.Thread, path: str) -> SavedArtifact needs { Store, Db, std.os.Libc, std.sys.Fs } fails { Error } {
+    save_thread_artifact(th, nova.protocol.ArtifactSaveParams { path: path.clone() })?
+}
+
+/// Runs git in `dir` and gives what it printed.
+priv fn git_in(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    cmd.args = args.clone()
+    cmd.cwd = dir.clone()
+    std.sys.Process.run(cmd)?.stdout
+}
+
+test "artifacts: git sees nothing in the drop directory" {
+    provide { std.os.Libc, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let work = tmp.path()
+        let _ = git_in(work, ["init", "-q"])?
+        let id = "thread/../nested id:42"
+        std.os.DirFd.close_quiet(move open_workspace_artifacts(work, id)?)
+        std.sys.Fs.write("$work/${artifact_directory(id)}/hello.png", png_bytes(PNG_4)?)?
+        assert git_in(work, ["status", "--porcelain", "--untracked-files=all"])? == ""
+        let _ = git_in(work, ["add", "-A"])?
+        assert git_in(work, ["ls-files"])? == ""
+        // The check means something: git does see a file next to it.
+        std.sys.write_text("$work/seen.txt", "x")?
+        assert git_in(work, ["status", "--porcelain", "--untracked-files=all"])? == "?? seen.txt\n"
+    }
+}
+
+test "artifacts: scans import each capture once and respect deletion" {
+    provide { nova.store.sqlite.LibSqlite, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data = tmp.join("data")?
+        let work = tmp.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        provide { nova.store.sqlite.Open(db_path(data), .{}), Store.Live(data) } {
+            let th = artifact_thread("t", work)?
+            let png = png_bytes(PNG_4)?
+            let drop = "$work/.nova/artifacts/t"
+            std.os.DirFd.close_quiet(move open_workspace_artifacts(work, "t")?)
+            for name in ["a.png", "b.PNG", "not-automatic.log"] { std.sys.Fs.write("$drop/$name", png)? }
+            all { scan_thread_artifacts(th)?, scan_thread_artifacts(th)?, scan_thread_artifacts(th)?, scan_thread_artifacts(th)? }
+            let list = list_thread_artifacts(nova.protocol.ArtifactListParams { thread_id: "t" })?
+            assert list.len() == 1
+            let a = list[0].clone()
+            let hash = std.enc.hex_32(std.crypto.sha256(png))
+            assert a.sha256 == hash && a.content_type == "image/png" && a.kind is .Screenshot && a.status is .Ready && a.project_id == "p"
+            assert a.api_url == "/api/artifacts/t/$hash"
+            let blob = "$data/artifacts/t/$hash.png"
+            assert std.sys.Fs.read(blob)? == png && std.sys.Fs.list("$data/artifacts/t")?.len() == 1
+            let .Some(row) = read_first(sql"SELECT storage_path FROM thread_artifacts")? else { fail Error.NotFound("") }
+            assert text_at(row, 0) == blob
+
+            let (opened, fd) = open_thread_artifact("t", hash)?
+            let size: u64 = match (try fd.fstat()) { .Ok(st) => std.sys.stat_meta(st).len, .Err(_) => 0 }
+            std.os.close_quiet(move fd)
+            assert opened == a && size == png.len()
+            assert is_missing("t", "nope")? && is_missing("other", hash)?
+
+            assert saved_path(th, a.source_path)? == SavedArtifact { artifact: a.clone() }
+            let up = save_thread_artifact(th, nova.protocol.ArtifactSaveParams { path: a.source_path.clone(), public_url: "https://cdn.example.com/a.png" })?
+            assert up.artifact.id == a.id && up.change is .Some(.Update) && up.artifact.status is .Uploaded
+            std.sys.Fs.write("$drop/a.png", png_bytes(PNG_5)?)?
+            let changed = scan_thread_artifacts(th)?
+            assert changed.artifacts.len() == 1 && changed.artifacts.items[0].id != a.id
+
+            assert delete_thread_artifact(a.id)?.id == a.id
+            assert !std.sys.Fs.exists(blob)? && (try delete_thread_artifact(a.id)).err() == .Some(.NotFound(""))
+            assert scan_thread_artifacts(th)?.artifacts.len() == 0 && std.sys.Fs.exists("$work/.nova/artifacts/t/b.PNG")?
+            assert saved_path(th, "$work/.nova/artifacts/t/b.PNG")?.change is .Some(.Insert)
+            assert read_int(sql"SELECT count(*) FROM dismissed_artifacts")? == 0
+            // A blob of the wrong size isn't served.
+            std.sys.write_text(blob, "x")?
+            assert is_missing("t", hash)?
+            delete_thread_artifact_blobs("t")?
+            delete_thread_artifact_blobs("t")?
+            assert !std.sys.Fs.exists("$data/artifacts/t")?
+        }
+    }
+}
+
+/// Whether [[open_thread_artifact]] finds nothing.
+priv fn is_missing(thread_id: str, digest: str) -> bool needs { Store, Db, std.os.Libc } fails { Error } {
+    match move (try open_thread_artifact(thread_id, digest)) {
+        .Ok(found) => {
+            let (_, fd) = move found
+            std.os.close_quiet(move fd)
+            false
+        },
+        .Err(.NotFound(_)) => true,
+        .Err(e) => fail e,
+    }
+}
+
+test "artifacts: a scan reports what it can't import and goes on" {
+    provide { nova.store.sqlite.LibSqlite, std.os.Libc, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let work = tmp.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.Fs.write(tmp.join("outside.png")?, png_bytes(PNG_4)?)?
+        provide { nova.store.sqlite.Open(":memory:", .{}), Store.Live(tmp.join("data")?) } {
+            std.sys.Fs.make_dir_all(tmp.join("data")?)?
+            let th = artifact_thread("t", work)?
+            let drop = "$work/.nova/artifacts/t"
+            std.sys.Fs.make_dir_all("$drop/sub/deep")?
+            std.sys.Fs.symlink(tmp.join("outside.png")?, "$drop/escape.png")?
+            std.sys.Fs.symlink(tmp.path(), "$drop/portal")?
+            std.sys.write_text("$drop/broken.png", "not a png")?
+            std.sys.write_text("$drop/empty.mp4", "")?
+            std.sys.Fs.write("$drop/sub/deep/a.png", png_bytes(PNG_4)?)?
+            std.sys.Fs.write("$drop/sub/test.webm", std.slice.to_vec(WEBM))?
+            std.sys.Fs.write("$drop/test.mov", movie("qt  "))?
+            let res = scan_thread_artifacts(th)?
+            assert res.skipped == [
+                "broken.png: store: invalid input: invalid .png image",
+                "empty.mp4: store: invalid input: expected a regular file of 1 to 52428800 bytes",
+                "escape.png: store: invalid input: expected a regular file of 1 to 5242880 bytes",
+            ]
+            assert [a.source_path.clone() for a in res.artifacts.items] == [".nova/artifacts/t/sub/deep/a.png", ".nova/artifacts/t/sub/test.webm", ".nova/artifacts/t/test.mov"]
+            assert [a.duration_seconds for a in res.artifacts.items] == [0.0, 1.25, 1.25]
+            // A duration from the client replaces the one from the header.
+            let slow = nova.protocol.ArtifactSaveParams { path: ".nova/artifacts/t/test.mov", duration_seconds: 2.5 }
+            assert save_thread_artifact(th, slow)?.artifact.duration_seconds == 2.5
+        }
+    }
+}
+
+test "artifacts: pull requests are linked by number and URL" {
+    provide { nova.store.sqlite.LibSqlite, std.os.Libc, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(":memory:", .{}), Store.Live(tmp.path()) } {
+            let th = artifact_thread("t", tmp.path())?
+            let one = save_thread_artifact(th, nova.protocol.ArtifactSaveParams { file_name: "one.txt", content_base64: "b25l" })?.artifact
+            let two = save_thread_artifact(th, nova.protocol.ArtifactSaveParams { file_name: "two.txt", content_base64: "dHdv" })?.artifact
+            let link = nova.protocol.ArtifactAttachPRParams { thread_id: "t", pr_number: 7, pr_url: "https://x/pr/7", artifact_ids: [one.id.clone(), "nope"] }
+            assert (try attach_thread_artifacts(link)).err() == .Some(.NotFound("")) && get_thread_artifact(one.id)?.pr_number == 0
+            link.artifact_ids = [one.id.clone()]
+            assert [a.id.clone() for a in attach_thread_artifacts(link)?] == [one.id.clone()]
+            // Without a URL, an artifact that has one keeps it.
+            let all_ = attach_thread_artifacts(nova.protocol.ArtifactAttachPRParams { thread_id: "t", pr_number: 7 })?
+            assert all_.len() == 2 && get_thread_artifact(one.id)?.pr_url == "https://x/pr/7" && get_thread_artifact(two.id)?.pr_url == ""
+            assert list_thread_artifacts(nova.protocol.ArtifactListParams { pr_url: "https://x/pr/7" })?.len() == 1
+            assert list_thread_artifacts(nova.protocol.ArtifactListParams { project_id: "p", pr_number: 7, kind: .File })?.len() == 2
+            assert list_thread_artifacts(nova.protocol.ArtifactListParams { thread_id: "t", kind: .Screenshot })?.is_empty()
+            for bad in [nova.protocol.ArtifactListParams { project_id: "p" }, nova.protocol.ArtifactListParams { pr_number: 7 }, nova.protocol.ArtifactListParams { thread_id: "t", pr_number: -1 }, nova.protocol.ArtifactListParams { thread_id: "t", kind: .Unknown("gif") }] {
+                assert (try list_thread_artifacts(bad)).err() is .Some(.InvalidInput(_))
+            }
+            assert (try attach_thread_artifacts(nova.protocol.ArtifactAttachPRParams { thread_id: "t" })).err() == .Some(.InvalidInput(""))
+            assert (try save_thread_artifact(th, nova.protocol.ArtifactSaveParams { file_name: "a.png", content_base64: "b25l" })).err() == .Some(.InvalidInput("invalid .png image"))
+            assert escape_path_segment("a/b;c d$&+=:@~é'") == "a%2Fb%3Bc%20d$&+=:@~%C3%A9%27"
+        }
+    }
+}
