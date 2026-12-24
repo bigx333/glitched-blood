@@ -5,11 +5,14 @@ package theme
 // app/parity/effects draws the port at.
 
 import (
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -26,6 +29,24 @@ func writePNG(t *testing.T, name string, img image.Image) {
 	defer f.Close()
 	if err := png.Encode(f, img); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestDumpSounds writes each cue's samples as 32-bit floats.
+func TestDumpSounds(t *testing.T) {
+	dir := os.Getenv("NOVA_EFFECTS")
+	if dir == "" {
+		t.Skip("set NOVA_EFFECTS=<dir>")
+	}
+	for name, snd := range NewSoundPlayer().sounds {
+		var b []byte
+		samples := reflect.ValueOf(snd).Elem().FieldByName("samples")
+		for i := range samples.Len() {
+			b = binary.LittleEndian.AppendUint32(b, math.Float32bits(float32(samples.Index(i).Float())))
+		}
+		if err := os.WriteFile(filepath.Join(dir, "sound-"+name+".f32"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

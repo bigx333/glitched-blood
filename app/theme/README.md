@@ -63,3 +63,7 @@ A new SF Symbol needs a line in `tools/symbols.txt` and a run of `tools/symbols.
 ## Check it
 
 `palette_tests.blood` holds every token of 20 themes as the original prints them. Pixels and positions are checked by `app/gallery` and `app/parity`.
+
+## Sounds
+
+`app/theme/sound` holds the completion and alert cues: `nova.theme.sound.Player {}.play("chime")`, inside `provide { nova.theme.sound.Speaker }`. It returns at once, and does nothing for `""` or an unknown name.

@@ -21,7 +21,7 @@ OURS is the gallery's output directory. OUT gets, per scene, one picture with th
 
 ## Shader effects
 
-The references were drawn without a GPU, so `nova.parity.effects` compares the live effects instead: the wind's field and glyphs, the aurora, dots, stars, wave, electricity, shimmer, effort ring, composer edge, usage rings and usage summaries, 165 pictures at fixed inputs and times, dark and light.
+The references were drawn without a GPU, so `nova.parity.effects` compares the live effects instead: the wind's field and glyphs, the aurora, dots, stars, wave, electricity, shimmer, effort ring, composer edge, usage rings and usage summaries, 165 pictures at fixed inputs and times, dark and light. It also compares every sample of the sounds.
 
 ```sh
 app/parity/original/effects.sh /tmp/nova-port/<area>/fx-go                       # the original's, 30 s

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Render the original's shader effects at fixed times, as a GPU window shows
-# them, for `nova.parity.effects` to compare the port with.
+# them, and its sounds' samples, for `nova.parity.effects` to compare the port with.
 #
 #   app/parity/original/effects.sh OUTDIR
 #
@@ -26,4 +26,4 @@ perl -0pi -e 's/(func \(p \*Painter\) Accelerated\(\) bool \{\n)/$1\treturn true
 grep -A1 'Painter) Accelerated' "$work/mygo/ui/canvas.go" | grep -q 'return true'
 cd "$work/app"
 go mod edit -replace "github.com/egoist/mygo=$work/mygo"
-NOVA_EFFECTS="$out" go test -vet=off -count=1 -run '^TestDump(Effects|Usage|Wind)$' ./internal/ui/theme/ ./internal/ui/usage/ ./internal/ui/wind/
+NOVA_EFFECTS="$out" go test -vet=off -count=1 -run '^TestDump(Effects|Sounds|Usage|Wind)$' ./internal/ui/theme/ ./internal/ui/usage/ ./internal/ui/wind/
