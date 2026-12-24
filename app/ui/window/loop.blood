@@ -1,0 +1,154 @@
+/// The window's loop. The UI thread draws and handles messages; jobs run on worker threads, and
+/// what they return comes back through the post as letters.
+namespace nova.ui.window
+
+/// How many jobs run at once. Most wait for the hub, some for minutes.
+priv const WORKERS: u64 = 24
+
+/// A message from another thread, with the hub it is about.
+pub struct Letter { pub msg: Msg, pub hub_epoch: u64, pub any_hub: bool }
+
+/// The one host function other threads may call: it borrows the window by its handle, and takes
+/// that window's lock (`pkg/ui/mac/shell_mac.m`). `ui.WindowHost` as a whole is for the UI thread.
+/// Only a program's `main` wires it, with `allow_ffi: true` on this package.
+pub shareable extern service Waker {
+    priv fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+/// An event kind no part of `ui` knows: it only ends the UI thread's wait.
+priv const WAKE_EVENT: u64 = 0x4e01
+
+/// Between the UI thread and the others; any thread may use it.
+pub shareable service Post {
+    /// Sends the window a message about hub `hub_epoch`; it is dropped if the window has moved on to
+    /// another. `any_hub` delivers it anyway.
+    fn send(move msg: Msg, hub_epoch: u64, any_hub: bool)
+    /// The next message for the window, if there is one.
+    fn letter() -> Option<Letter>
+    /// Gives a job to the workers.
+    fn order(move t: Ticket)
+    /// The next job, waiting for one; `.None` once the post has closed.
+    fn job() -> Option<Ticket>
+    /// The window to wake when a letter comes; 0 for none.
+    fn deliver_to(window: u64)
+    /// Ends the workers once they finish what they are doing.
+    fn close()
+}
+
+priv fn drop_tickets(move c: std.sync.Channel<Ticket>) { std.sync.Channel.release(move c) }
+priv fn drop_letters(move c: std.sync.Channel<Letter>) { std.sync.Channel.release(move c) }
+
+pub layer Post.Threads(): Post needs { Waker } {
+    let jobs: std.sync.Channel<Ticket> = std.sync.Channel.unbounded<Ticket>()
+    defer drop_tickets(move jobs)
+    let letters: std.sync.Channel<Letter> = std.sync.Channel.unbounded<Letter>()
+    defer drop_letters(move letters)
+    let to: Atomic<u64> = Atomic.new(0u64)
+
+    fn send(move msg: Msg, hub_epoch: u64, any_hub: bool) {
+        if letters.try_send(Letter { msg: move msg, hub_epoch, any_hub }) is .Err(_) { return }
+        let window = to.load(.Acquire)
+        if window != 0 { let _ = Waker.post_event(window, WAKE_EVENT, 0, 0, 0) }
+    }
+    fn letter() -> Option<Letter> { letters.try_recv().ok() }
+    fn order(move t: Ticket) { let _ = jobs.try_send(move t) }
+    fn job() -> Option<Ticket> { (try jobs.recv()).ok() }
+    fn deliver_to(window: u64) { to.store(window, .Release) }
+    fn close() { jobs.close() }
+}
+
+/// Runs jobs until the post closes. Each has a `Backend` that stays with the hub it was ordered
+/// under, even if the user switches while it runs.
+pub fn work() needs { Post, nova.ui.backend.Link, nova.ui.backend.Desk, nova.ui.backend.Hubs } {
+    loop {
+        let ticket = Post.job() ?? return
+        let Ticket { task, hub_epoch, any_hub } = move ticket
+        let msg = provide { nova.ui.backend.Backend.Pinned(hub_epoch) } { Task.run(move task) }
+        Post.send(move msg, hub_epoch, any_hub)
+    }
+}
+
+/// Hands waiting jobs to the workers.
+priv fn post_tasks(mut r: Root) needs { Post } {
+    for t in std.mem.replace(mut r.tasks, []) { Post.order(Ticket { task: t.task.clone(), hub_epoch: t.hub_epoch, any_hub: t.any_hub }) }
+}
+
+pub struct Options {
+    pub title: str = "Glitched Nova"
+    pub w: f32 = 1440.0
+    pub h: f32 = 900.0
+    /// Where `app/theme/fonts` is
+    pub fonts: str = "app/theme/fonts"
+}
+
+/// Opens the window and serves it until it closes. Returns 2 when it can't open.
+pub fn pump(mut r: Root, o: Options) -> u8 needs { ui.WindowHost, Post, std.sys.Clock } {
+    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer runner.close()
+    let fonts = ui.app.FontSet.new()
+    fonts.add(nova.theme.FACE_DISPLAY, std.path.join(o.fonts, "SpaceGrotesk-Medium.ttf"), 1)
+    fonts.add(nova.theme.FACE_ICONS, std.path.join(o.fonts, "NovaIcons.ttf"), 0)
+    fonts.add(nova.theme.FACE_MONO_MEDIUM, ".AppleSystemUIFontMonospaced", 1)
+    runner.set_fonts(move fonts)
+    r.tasks.push(Ticket { task: .Look, hub_epoch: r.app.hub_epoch, any_hub: true })
+    let opened = false
+    loop {
+        r.app.now = nova.protocol.Time.now()
+        post_tasks(mut r)
+        let now_ns = runner.now_ns()
+        let on = runner.next(
+            mut r,
+            { s, mut sh => window(s, o, now_ns, mut sh) },
+            { _id, s, mut v => s.draw(mut v) },
+            { mut s, move m, mut cmds =>
+                s.app.now = nova.protocol.Time.now()
+                s.update(move m, mut cmds)
+            },
+        )
+        if !on { break }
+        if !opened {
+            if !runner.is_open(ui.app.MAIN) { return 2 }
+            opened = true
+            Post.deliver_to(runner.window_handle(ui.app.MAIN))
+        }
+        while Post.letter() is .Some(letter) {
+            let Letter { msg, hub_epoch, any_hub } = letter
+            // An answer from the hub before says nothing about this one.
+            if !any_hub && hub_epoch != r.app.hub_epoch { continue }
+            let _ = runner.send(mut r, ui.app.MAIN, move msg) { mut s, move m, mut cmds =>
+                s.app.now = nova.protocol.Time.now()
+                s.update(move m, mut cmds)
+            }
+        }
+    }
+    Post.deliver_to(0)
+    0
+}
+
+/// The window as it should be now.
+priv fn window(r: Root, o: Options, now_ns: u64, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let min: Option<ui.app.Size> = .Some(ui.app.Size.new(900.0, 600.0))
+    sh.window_with(ui.app.MAIN, o.title, ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(o.w, o.h), min }
+        theme: if r.app.dark { .Dark } else { .Light }
+        motion: if r.look.reduce_motion { .Reduced } else { .Full }
+        capacity: 4096
+    })
+    sh.on_change { info => Msg.Focused(info.focused) }
+    if r.next_frame(now_ns) is .Some(at) { if at <= now_ns { sh.frame() } else { sh.at("frame", at, .Frame) } }
+}
+
+/// Runs the window with its workers until it closes. A program that also listens to the hub
+/// forks its listener next to `work`, in the same `Post`.
+pub fn run(move r: Root, o: Options) -> u8
+    needs { ui.WindowHost, Post, nova.ui.backend.Link, nova.ui.backend.Desk, nova.ui.backend.Hubs, std.tasks.Tasks, std.sys.Clock } {
+    let root = move r
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..WORKERS { workers.push_linear(fork { work() }) }
+        let code = pump(mut root, o)
+        Post.close()
+        for w in move workers { w.join_ok() }
+        code
+    }
+}
