@@ -1,0 +1,463 @@
+/// Moving a thread to another host: its title, settings, todos, conversation, and what is uncommitted
+/// in its work tree. The thread it came from is archived at most, and only once the new one exists.
+namespace nova.hosts
+
+/// The most that is transferred of a dirty work tree.
+priv const MAX_DIRTY_BYTES: u64 = 16_777_216
+/// The most the new thread is told of the old one's conversation.
+priv const MAX_TOLD_MESSAGES: u64 = 40
+priv const MAX_TOLD_BYTES: u64 = 32_768
+
+priv struct LooseFile { path: str, content: str }
+
+/// What is uncommitted in a work tree.
+priv struct Dirty {
+    repo_identity: str = "",
+    branch: str = "",
+    head_sha: str = "",
+    /// One patch for everything git tracks.
+    patch: Vec<u8> = [],
+    files: Vec<nova.protocol.DiffFile> = [],
+    /// The whole content of added text files.
+    added: Map<str, str> = Map.new(),
+    untracked: Vec<LooseFile> = [],
+    warnings: Vec<str> = [],
+}
+
+priv fn Dirty.is_empty(d: Dirty) -> bool { is_blank(d.patch) && d.files.is_empty() && d.untracked.is_empty() }
+
+priv fn is_blank(bytes: [u8]) -> bool { std.text.from_utf8_lossy(bytes).trim().len() == 0 }
+
+/// The thread to move, and the client of the host it is on: `None` for this one. [[Source.end]] it.
+priv linear struct Source { thread: nova.protocol.Thread, host_id: str, client: Option<nova.rpc.Client> }
+
+priv fn drop_client(move c: Option<nova.rpc.Client>) { if move c is .Some(x) { x.release() } }
+
+/// What moving needs: the hosts, and this daemon's threads and repositories.
+pub bundle Moving = { Hosts, nova.store.Db, nova.git.Git, nova.git.Worktrees, std.sys.Fs, std.sys.Process }
+
+/// Moves a thread between any two hosts, this daemon among them.
+///
+/// It fails only while nothing has changed, but for `force_stop`, which stops the turn of a thread on
+/// a peer first; stop one on this daemon before calling. What can't be transferred after that, such as
+/// a patch that doesn't apply, becomes a warning.
+pub fn move_thread(p: nova.protocol.ThreadMoveHostParams) -> nova.protocol.ThreadMoveHostResult needs { Moving } fails { Error } {
+    if p.thread_id.trim().len() == 0 { fail .Other("handoff: threadId is required") }
+    if p.target_host_id.trim().len() == 0 { fail .Other("handoff: targetHostId is required") }
+    let Source { thread, host_id, client } = find_source(p.thread_id.trim())?
+    let r = try move_from(thread, host_id, client, p)
+    drop_client(move client)
+    r?
+}
+
+priv fn find_source(id: str) -> Source needs { Hosts, nova.store.Db } fails { Error } {
+    match try nova.store.get_thread(id) {
+        .Ok(t) => {
+            // Its row here may only mirror one on a peer.
+            let c = Hosts.peer(t.host_id) catch { e => fail doing("handoff: connect source host ${t.host_id}", e) }
+            if c is .None { return Source { thread: t.clone(), host_id: LOCAL_HOST.clone(), client: move c } }
+            let theirs: Result<nova.protocol.Thread, nova.rpc.ClientError> = if c is .Some(x) { try nova.client.thread_get(x, id) } else { .Err(.Closed) }
+            match theirs {
+                .Ok(fresh) => return Source { thread: nova.protocol.Thread { host_id: t.host_id.clone(), ..fresh.clone() }, host_id: t.host_id.clone(), client: move c },
+                .Err(e) => {
+                    drop_client(move c)
+                    fail peer_error("handoff: fetch source thread from ${t.host_id}", e)
+                },
+            }
+        },
+        .Err(.NotFound(_)) => (),
+        .Err(e) => fail doing("handoff: read source thread", store_error(e)),
+    }
+    for h in Hosts.list(nova.protocol.HostListParams {}) ?? [] {
+        if h.is_local || !(h.status is .Online) { continue }
+        let c = Hosts.peer(h.id) ?? continue
+        let theirs: Option<nova.protocol.Thread> = if c is .Some(x) { (try nova.client.thread_get(x, id)).ok() } else { .None }
+        if theirs is .Some(t) { return Source { thread: nova.protocol.Thread { host_id: h.id.clone(), ..t.clone() }, host_id: h.id.clone(), client: move c } }
+        drop_client(move c)
+    }
+    fail .Other("handoff: source thread $id not found")
+}
+
+priv fn move_from(t: nova.protocol.Thread, host_id: str, source: Option<nova.rpc.Client>, p: nova.protocol.ThreadMoveHostParams) -> nova.protocol.ThreadMoveHostResult
+    needs { Moving } fails { Error } {
+    if t.status is .Working || t.status is .Waiting {
+        if !p.force_stop { fail .Other("handoff: source thread ${t.id} is currently ${t.status.text()} (set forceStop=true to stop before moving)") }
+        if source is .Some(c) {
+            let _ = nova.client.thread_stop(c, nova.protocol.ThreadStopParams { thread_id: t.id.clone() }) catch { e => fail peer_error("handoff: stop active source thread", e) }
+        }
+    }
+    let to = p.target_host_id.trim()
+    let target = Hosts.peer(to) catch { e => fail doing("handoff: connect target host $to", e) }
+    let r = try move_between(t, host_id, source, if target is .None { LOCAL_HOST.clone() } else { to }, target, p)
+    drop_client(move target)
+    r?
+}
+
+/// What the new thread is made of, beyond the old one.
+priv struct Plan {
+    params: nova.protocol.ThreadCreateParams,
+    dirty: Option<Dirty>,
+    messages: Vec<nova.protocol.Message>,
+    from: nova.protocol.Thread,
+    from_host: str,
+    /// The caller wanted what is uncommitted, too.
+    asked: bool,
+}
+
+priv struct Arrived { thread: nova.protocol.Thread, worktree: str, patched: bool }
+
+priv fn move_between(
+    t: nova.protocol.Thread, host_id: str, source: Option<nova.rpc.Client>, target_id: str, target: Option<nova.rpc.Client>, p: nova.protocol.ThreadMoveHostParams,
+) -> nova.protocol.ThreadMoveHostResult needs { Moving } fails { Error } {
+    let messages = messages_of(source, t.id)?
+    let warnings: Vec<str> = []
+    let identity = if t.project_id.len() == 0 { "" } else {
+        match source {
+            .Some(c) => match try nova.client.project_get(c, t.project_id) { .Ok(x) => x.repo_identity.trim(), .Err(_) => "" },
+            .None => match try nova.store.get_project(t.project_id) { .Ok(x) => x.repo_identity.trim(), .Err(_) => "" },
+        }
+    }
+    let branch = t.branch.trim()
+    let dirty: Option<Dirty> = .None
+    if t.worktree_path.trim().len() > 0 {
+        if p.include_dirty_patch {
+            let d = match source { .Some(c) => dirty_at_peer(c, t.worktree_path), .None => dirty_here(t.worktree_path) }
+            identity = first_of([d.repo_identity.clone(), identity.clone()])
+            branch = first_of([d.branch.clone(), branch.clone()])
+            warnings = d.warnings.clone()
+            dirty = .Some(d)
+        } else if source is .None && (try nova.git.Git.checkout_identity(t.worktree_path)) is .Ok(at) {
+            identity = first_of([identity.clone(), at.repo_identity.clone()])
+            branch = first_of([branch.clone(), at.branch.clone()])
+        }
+    }
+    let project = p.target_project_id.trim()
+    if project.len() == 0 && identity.len() > 0 { project = project_like(target, identity) }
+    let mode = p.worktree_mode.trim()
+    if mode.len() == 0 {
+        mode = if p.target_path.trim().len() > 0 { "existing_worktree" } else if project.len() > 0 { "checkout" } else { "scratch" }
+        if mode == "scratch" && identity.len() > 0 {
+            warnings.push("no project matching repoIdentity $identity on target host $target_id; created scratch workspace")
+        }
+    }
+    let plan = Plan {
+        params: nova.protocol.ThreadCreateParams {
+            kind: t.kind.clone(), project_id: project, title: t.title.clone(), provider_id: first_of([p.provider_id.clone(), t.provider_id.clone()]),
+            model_id: first_of([p.model_id.clone(), t.model_id.clone()]), effort: t.effort.clone(), permission_mode: t.permission_mode.clone(), worktree_mode: mode,
+            worktree_path: p.target_path.trim(), base_branch: branch,
+        },
+        dirty, messages, from: t.clone(), from_host: host_id.clone(), asked: p.include_dirty_patch,
+    }
+    let made = match target { .Some(c) => arrive_at_peer(c, target_id, plan, mut warnings)?, .None => arrive_here(plan, mut warnings)? }
+    if p.archive_source {
+        match source {
+            .Some(c) => if (try nova.client.thread_archive(c, nova.protocol.ThreadToggleParams { id: t.id.clone(), value: true })) is .Err(e) { warnings.push("failed to archive remote source thread: $e") },
+            .None => if (try nova.store.set_thread_archived(t.id, true)) is .Err(e) { warnings.push("failed to archive local source thread: ${e.text()}") },
+        }
+    }
+    let now = nova.protocol.Thread { host_id: target_id.clone(), moved_from_host_id: host_id.clone(), moved_from_thread_id: t.id.clone(), ..made.thread.clone() }
+    nova.protocol.ThreadMoveHostResult {
+        source_thread_id: t.id.clone(), source_host_id: host_id.clone(), target_thread: now, target_host_id: target_id.clone(), target_worktree_path: made.worktree.clone(),
+        patch_applied: made.patched, warnings,
+    }
+}
+
+priv fn messages_of(source: Option<nova.rpc.Client>, id: str) -> Vec<nova.protocol.Message> needs { nova.store.Db } fails { Error } {
+    let p = nova.protocol.MessageListParams { thread_id: id.clone(), limit: 500 }
+    match source {
+        .Some(c) => match try nova.client.message_list(c, p) { .Ok(r) => r.messages.items.clone(), .Err(e) => fail peer_error("handoff: load source messages", e) },
+        .None => match try nova.store.list_messages(p) { .Ok(r) => r.messages.items.clone(), .Err(e) => fail doing("handoff: load source messages", store_error(e)) },
+    }
+}
+
+/// The id of the target's project for the same repository, or `""`.
+priv fn project_like(target: Option<nova.rpc.Client>, identity: str) -> str needs { nova.store.Db } {
+    let all: Vec<nova.protocol.Project> = match target {
+        .Some(c) => match try nova.client.project_list(c, nova.protocol.ProjectListParams {}) { .Ok(r) => r.projects.items.clone(), .Err(_) => [] },
+        .None => nova.store.list_projects_by_host(nova.protocol.ProjectListParams { host_id: LOCAL_HOST.clone() }) ?? [],
+    }
+    for x in all { if x.repo_identity.trim() == identity { return x.id.clone() } }
+    ""
+}
+
+// Arriving
+
+priv fn arrive_here(plan: Plan, mut warnings: Vec<str>) -> Arrived needs { Moving } fails { Error } {
+    let params = nova.protocol.ThreadCreateParams { host_id: LOCAL_HOST.clone(), ..plan.params.clone() }
+    if params.worktree_path.len() == 0 { params = with_worktree(params, mut warnings) }
+    let made = nova.store.create_thread(params) catch { e => fail doing("handoff: create local target thread", store_error(e)) }
+    if !plan.from.todos.is_empty() {
+        match try nova.store.update_thread_todos(made.id, plan.from.todos) {
+            .Ok(_) => made.todos = plan.from.todos.clone(),
+            .Err(e) => warnings.push("failed to copy todos: ${e.text()}"),
+        }
+    }
+    let patched = false
+    if plan.dirty is .Some(d) && !d.is_empty() && made.worktree_path.len() > 0 { patched = apply_here(made.worktree_path, d, mut warnings) }
+    let first = nova.protocol.Message { thread_id: made.id.clone(), role: .System, status: "complete", text: story_of(plan, patched, warnings) }
+    if (try nova.store.create_message(first)) is .Err(e) { warnings.push("failed to record handoff preamble message: ${e.text()}") }
+    for m in plan.messages {
+        let copy = nova.protocol.Message {
+            thread_id: made.id.clone(), role: m.role.clone(), status: first_of([m.status.clone(), "complete"]), text: m.text.clone(), reasoning: m.reasoning.clone(),
+            parts: m.parts.clone(), model_id: m.model_id.clone(),
+        }
+        if (try nova.store.create_message(copy)) is .Err(e) { warnings.push("failed to copy message ${m.id}: ${e.text()}") }
+    }
+    Arrived { worktree: made.worktree_path.clone(), thread: made, patched }
+}
+
+/// `p` with the directory the thread works in: a new worktree, the project's checkout, or a scratch one.
+priv fn with_worktree(p: nova.protocol.ThreadCreateParams, mut warnings: Vec<str>) -> nova.protocol.ThreadCreateParams needs { Moving } {
+    let out = p.clone()
+    if p.project_id.len() == 0 {
+        if (try nova.git.Worktrees.ensure_scratch("")) is .Ok(dir) { out.worktree_path = dir.clone() }
+        return out
+    }
+    let project = nova.store.get_project(p.project_id) ?? return out
+    if p.worktree_mode == "worktree" {
+        let base = first_of([p.base_branch.clone(), project.default_branch.clone()])
+        match try nova.git.Worktrees.ensure(nova.git.EnsureWorktreeParams { repo_path: project.root_path.clone(), project_id: project.id.clone(), name: p.title.clone(), base_branch: base }) {
+            .Ok(w) => {
+                out.worktree_path = w.path.clone()
+                out.base_branch = w.branch.clone()
+                return out
+            },
+            .Err(e) => warnings.push("failed to create local worktree ($e); falling back to project checkout"),
+        }
+        out.worktree_mode = "checkout"
+    }
+    out.worktree_path = project.root_path.clone()
+    out
+}
+
+priv fn arrive_at_peer(c: nova.rpc.Client, host_id: str, plan: Plan, mut warnings: Vec<str>) -> Arrived fails { Error } {
+    let made = nova.client.thread_create(c, plan.params) catch { e => fail peer_error("handoff: create remote target thread on $host_id", e) }
+    let worktree = made.worktree_path.clone()
+    if !plan.from.todos.is_empty() {
+        match try nova.client.thread_update(c, nova.protocol.ThreadUpdateParams { id: made.id.clone(), todos: .Some(plan.from.todos.clone()) }) {
+            .Ok(t) => made = t.clone(),
+            .Err(e) => warnings.push("failed to transfer todos to $host_id: $e"),
+        }
+    }
+    let patched = false
+    if plan.dirty is .Some(d) && !d.is_empty() && worktree.len() > 0 { patched = apply_at_peer(c, worktree, d, mut warnings) }
+    let p = plan.params
+    let first = nova.protocol.MessageSendParams {
+        thread_id: made.id.clone(), text: story_of(plan, patched, warnings), provider_id: p.provider_id.clone(), model_id: p.model_id.clone(), effort: p.effort.clone(),
+        permission_mode: p.permission_mode.clone(),
+    }
+    if (try nova.client.message_send(c, first)) is .Err(e) { warnings.push("handoff context message send warning: $e") }
+    if (try nova.client.thread_get(c, made.id)) is .Ok(t) { made = t.clone() }
+    Arrived { thread: made, worktree, patched }
+}
+
+// The dirty work tree
+
+/// Collects untracked files and says why it leaves some out.
+priv fn add_untracked(mut d: Dirty, path: str, content: str, used: u64) -> bool {
+    if used + content.len() > MAX_DIRTY_BYTES { return false }
+    d.untracked.push(LooseFile { path: path.clone(), content: content.clone() })
+    true
+}
+
+priv fn dirty_at_peer(c: nova.rpc.Client, dir: str) -> Dirty {
+    let d = Dirty {}
+    let status = try nova.client.git_status(c, nova.protocol.GitStatusParams { worktree_path: dir.clone() })
+    if status is .Ok(s) {
+        d.branch = s.branch.clone()
+        d.head_sha = s.head_sha.clone()
+    }
+    if (try nova.client.git_diff(c, nova.protocol.GitDiffParams { worktree_path: dir.clone(), scope: .Uncommitted })) is .Ok(diff) {
+        for f in diff.files.items {
+            if f.patch.len() > 0 {
+                d.patch.push_bytes(std.bytes.of_str(f.patch))
+                if !f.patch.ends_with("\n") { d.patch.push('\n') }
+            }
+            if f.status == "added" && !f.binary {
+                if (try read_at_peer(c, dir, f.path)) is .Ok(x) && x.kind == "text" { d.added.insert(f.path.clone(), x.content.clone()) }
+            }
+            d.files.push(f.clone())
+        }
+    }
+    let used: u64 = 0
+    if status is .Ok(s) {
+        for path in s.untracked {
+            match try read_at_peer(c, dir, path) {
+                .Err(e) => d.warnings.push("could not read untracked file $path: $e"),
+                .Ok(x) => if x.kind != "text" { d.warnings.push("skipped binary untracked file $path") }
+                    else if add_untracked(mut d, path, x.content, used) { used += x.content.len() }
+                    else { d.warnings.push("skipped untracked file $path: dirty transfer size cap (${MAX_DIRTY_BYTES} bytes) exceeded") },
+            }
+        }
+    }
+    d
+}
+
+priv fn read_at_peer(c: nova.rpc.Client, dir: str, path: str) -> nova.protocol.FileContent fails { nova.rpc.ClientError } {
+    nova.client.fs_read(c, nova.protocol.FSReadParams { root_path: dir.clone(), rel_path: path.clone() })?
+}
+
+/// A file as text, or `None` if it isn't UTF-8.
+priv fn text_of_bytes(data: Vec<u8>) -> Option<str> { (try std.bytes.Bytes.from_vec(data.clone()).to_str()).ok() }
+
+priv fn dirty_here(dir: str) -> Dirty needs { nova.git.Git, std.sys.Fs } {
+    let d = Dirty {}
+    match try nova.git.Git.checkout_identity(dir) {
+        .Ok(at) => {
+            d.repo_identity = at.repo_identity.clone()
+            d.branch = at.branch.clone()
+            d.head_sha = at.head_sha.clone()
+        },
+        .Err(e) => {
+            d.warnings.push("source worktree is not a git repo: $e")
+            return d
+        },
+    }
+    let status = nova.git.Git.status(dir) catch {
+        e => {
+            d.warnings.push("git status failed on source worktree: $e")
+            return d
+        },
+    }
+    d.branch = first_of([d.branch.clone(), status.branch.clone()])
+    d.head_sha = first_of([d.head_sha.clone(), status.head_sha.clone()])
+    if (try nova.git.Git.diff_uncommitted(dir, "")) is .Ok(diff) { d.files = diff.files.items.clone() }
+    let args = nova.git.deterministic_diff(["--unified=3", if d.head_sha.len() > 0 { d.head_sha.clone() } else { "--cached" }])
+    if (try nova.git.Git.run(dir, .Interactive, args)) is .Ok(patch) {
+        if patch.len() <= MAX_DIRTY_BYTES { d.patch = patch.clone() } else {
+            d.warnings.push("dirty patch (${patch.len()} bytes) exceeds ${MAX_DIRTY_BYTES} byte transfer cap; skipped raw patch")
+        }
+    }
+    let used = d.patch.len()
+    for f in d.files.clone() {
+        if f.status != "added" || f.binary { continue }
+        let text = text_of_bytes(std.sys.Fs.read(std.path.join(dir, f.path)) ?? continue) ?? continue
+        if used + text.len() <= MAX_DIRTY_BYTES {
+            used += text.len()
+            d.added.insert(f.path.clone(), text)
+        }
+    }
+    for path in status.untracked {
+        let at = std.path.join(dir, path)
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(at)) ?? continue
+        if st.kind is .Dir { continue }
+        if used + st.len > MAX_DIRTY_BYTES {
+            d.warnings.push("skipped untracked file $path: transfer size cap exceeded")
+            continue
+        }
+        match try std.sys.Fs.read(at) {
+            .Err(e) => d.warnings.push("failed reading untracked file $path: ${e.kind.message()}"),
+            .Ok(data) => match text_of_bytes(data) {
+                .None => d.warnings.push("skipped binary untracked file $path"),
+                .Some(text) => if add_untracked(mut d, path, text, used) { used += text.len() },
+            },
+        }
+    }
+    d
+}
+
+/// Applies `d` to the repository in `dir`. `true` if there was something and all of it went in.
+priv fn apply_here(dir: str, d: Dirty, mut warnings: Vec<str>) -> bool needs { nova.git.Git, std.sys.Fs } {
+    let before = warnings.len()
+    let any = false
+    if !is_blank(d.patch) {
+        let merged = try git_apply(dir, d.patch, ["apply", "--3way", "--whitespace=nowarn"])
+        let done = if merged is .Ok(_) { merged } else { try git_apply(dir, d.patch, ["apply", "--whitespace=nowarn"]) }
+        if done is .Err(e) { warnings.push("dirty patch did not apply cleanly locally: $e") } else { any = true }
+    }
+    for f in d.untracked {
+        let clean = std.path.normalize(f.path)
+        if clean.starts_with("/") || clean.starts_with("..") {
+            warnings.push("skipped unsafe untracked path ${nova.protocol.go_quoted(f.path)}")
+            continue
+        }
+        let to = std.path.join(dir, clean)
+        if (try nova.lifecycle.make_dirs(std.path.parent(to) ?? dir.clone(), 0o755)) is .Err(e) {
+            warnings.push("mkdir for untracked file ${f.path} failed: ${e.message}")
+        } else if (try std.sys.Fs.write(to, std.bytes.of_str(f.content))) is .Err(e) {
+            warnings.push("write untracked file ${f.path} failed: ${e.kind.message()}")
+        } else { any = true }
+    }
+    any && warnings.len() == before
+}
+
+priv fn git_apply(dir: str, patch: Vec<u8>, args: [str]) needs { nova.git.Git } fails { nova.git.Error } {
+    let _ = nova.git.Git.exec(nova.git.Command { args: args.to_vec(), dir: dir.clone(), stdin: .Some(patch.clone()) })?
+}
+
+priv fn write_at_peer(c: nova.rpc.Client, dir: str, path: str, content: str, expected: str) -> str {
+    let p = nova.protocol.FSWriteParams { root_path: dir.clone(), rel_path: path.clone(), content: content.clone(), expected_sha: expected.clone() }
+    match try nova.client.fs_write(c, p) { .Ok(_) => "", .Err(e) => "$e" }
+}
+
+/// [[apply_here]] on a peer, which has no way to apply a patch: each file is read, changed and written.
+priv fn apply_at_peer(c: nova.rpc.Client, dir: str, d: Dirty, mut warnings: Vec<str>) -> bool {
+    let before = warnings.len()
+    let any = false
+    for f in d.files {
+        let problem = apply_file(c, dir, f, d)
+        if problem.len() == 0 { any = true } else { warnings.push(problem) }
+    }
+    for f in d.untracked {
+        let bad = write_at_peer(c, dir, f.path, f.content, "")
+        if bad.len() == 0 { any = true } else { warnings.push("remote write untracked file ${f.path} failed: $bad") }
+    }
+    any && warnings.len() == before
+}
+
+/// Brings one changed file to a peer. Gives what went wrong, or `""`.
+priv fn apply_file(c: nova.rpc.Client, dir: str, f: nova.protocol.DiffFile, d: Dirty) -> str {
+    let path = f.path
+    if f.binary { return "skipped binary diff for $path" }
+    let gone = nova.protocol.FSPathParams { root_path: dir.clone(), rel_path: path.clone() }
+    match f.status {
+        "deleted" => return match try nova.client.fs_delete(c, gone) { .Ok(_) => "", .Err(e) => "remote delete $path failed: $e" },
+        "added" => {
+            let bad = write_at_peer(c, dir, path, d.added.lookup(path) ?? added_content(f.patch), "")
+            return if bad.len() == 0 { "" } else { "remote write added file $path failed: $bad" }
+        },
+        _ => (),
+    }
+    let renamed = f.status == "renamed"
+    let from = if renamed { first_of([f.old_path.clone(), path.clone()]) } else { path.clone() }
+    let old = read_at_peer(c, dir, from) catch { e => return if renamed { "remote read renamed source $from failed: $e" } else { "remote read $path for patch failed: $e" } }
+    let next = apply_hunks(old.content, f.patch) catch { e => return "remote patch conflict on ${if renamed { "renamed file " } else { "" }}$path: ${e.text()}" }
+    // A file someone changed since it was read isn't overwritten.
+    let bad = write_at_peer(c, dir, path, next, if renamed { "" } else { old.sha256.clone() })
+    if bad.len() > 0 { return "remote write ${if renamed { "renamed target" } else { "patched" }} $path failed: $bad" }
+    if renamed && f.old_path.len() > 0 && f.old_path != path {
+        let _ = try nova.client.fs_delete(c, nova.protocol.FSPathParams { rel_path: f.old_path.clone(), ..gone })
+    }
+    ""
+}
+
+/// What the new thread is told about where it comes from.
+priv fn story_of(plan: Plan, patched: bool, warnings: Vec<str>) -> str {
+    let t = plan.from
+    let out = "## Thread Handoff Context\n- **Source Host:** `${first_of([plan.from_host.clone(), LOCAL_HOST.clone()])}`\n- **Source Thread:** `${t.id}` (${t.title})\n"
+    if plan.params.base_branch.len() > 0 { out.push("- **Branch:** `${plan.params.base_branch}`\n") }
+    out.push("- **Dirty Patch:** ")
+    out.push(if !plan.asked { "not requested" } else if patched { "applied cleanly" }
+        else if !warnings.is_empty() { "partial or skipped with warnings (${std.text.join(warnings, "; ")})" } else { "working tree was clean" })
+    out.push("\n")
+    if !t.todos.is_empty() {
+        out.push("\n### Transferred Todos\n")
+        for x in t.todos { out.push("- [${x.status}] ${x.title}\n") }
+    }
+    if !plan.messages.is_empty() {
+        let skipped = std.u64.saturating_sub(plan.messages.len(), MAX_TOLD_MESSAGES)
+        out.push("\n### Prior Conversation Summary\n")
+        if skipped > 0 { out.push("_($skipped earlier messages omitted)_\n\n") }
+        for m in plan.messages.slice(skipped, plan.messages.len()) {
+            let text: str = nova.protocol.trim_space(m.text).to_owned()
+            if text.len() == 0 { continue }
+            let entry = "**${m.role.text()}:** $text\n\n"
+            if out.len() + entry.len() > MAX_TOLD_BYTES {
+                out.push("_(conversation truncated to handoff context limit)_\n")
+                break
+            }
+            out.push(entry)
+        }
+    }
+    out.trim()
+}

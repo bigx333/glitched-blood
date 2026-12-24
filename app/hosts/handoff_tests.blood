@@ -1,0 +1,225 @@
+/// Moving threads, on this host and to and from a peer that serves a directory.
+namespace nova.hosts
+
+priv fn git_env(dir: str) -> nova.git.HostEnv {
+    let env = test_env(dir)
+    env.vars.push(("GIT_CONFIG_GLOBAL", "/dev/null"))
+    env.vars.push(("GIT_CONFIG_NOSYSTEM", "1"))
+    env
+}
+
+priv fn bad(message: str) -> nova.rpc.Error { nova.rpc.Error.new(nova.rpc.CODE_FS_ERROR, message) }
+
+priv fn params_of<T: nova.protocol.Wire>(json: str) -> T fails { nova.rpc.Error } { nova.protocol.decode<T>(json) catch { e => fail bad("$e") } }
+
+priv fn sha_of(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text))) }
+
+priv fn read_for(p: nova.protocol.FSReadParams) -> nova.protocol.FileContent needs { std.sys.Fs } fails { nova.rpc.Error } {
+    let data = std.sys.Fs.read("${p.root_path}/${p.rel_path}") catch { e => fail bad("read ${p.rel_path}: ${e.kind.message()}") }
+    match text_of_bytes(data) {
+        .Some(text) => nova.protocol.FileContent { path: p.rel_path.clone(), kind: "text", content: text.clone(), sha256: sha_of(text) },
+        .None => nova.protocol.FileContent { path: p.rel_path.clone(), kind: "binary" },
+    }
+}
+
+/// The peer's threads and files, below `dir`. It works in `$dir/peer`, on the repository there.
+priv layer PeerThreads(dir: str): nova.rpc.Methods needs { nova.rpc.Methods, Notes, nova.git.Git, std.sys.Fs } {
+    fn register(mut r: nova.rpc.Registry) {
+        for m in ["thread.get", "thread.create", "thread.update", "thread.archive", "thread.stop", "message.send", "message.list", "project.list", "project.get", "git.status", "git.diff", "fs.read", "fs.write", "fs.delete"] { r.unary(m) }
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        let peer = "$dir/peer"
+        let thread = nova.protocol.Thread {
+            id: "thr_peer", title: "From afar", status: if Notes.get("peer-works") == 1 { .Working } else { .Idle }, project_id: "p9", worktree_path: peer.clone(), provider_id: "mock",
+            todos: [nova.protocol.TodoItem { id: "1", title: "Later", status: "pending" }],
+        }
+        match ctx.method {
+            "thread.get" => {
+                if params_of<nova.protocol.IDParams>(params)?.id != "thr_peer" { fail nova.rpc.Error.new(nova.rpc.CODE_NOT_FOUND, "no thread") }
+                nova.protocol.encode(thread)
+            },
+            "thread.create" | "thread.update" | "thread.archive" => {
+                Notes.add("${ctx.method} $params")
+                nova.protocol.encode(thread)
+            },
+            "thread.stop" => {
+                Notes.add("thread.stop")
+                r#"{"ok":true}"#
+            },
+            "message.send" => {
+                Notes.add("told ${params_of<nova.protocol.MessageSendParams>(params)?.text}")
+                "{}"
+            },
+            "message.list" => r#"{"messages":[{"id":"m1","role":"user","text":"Hello"},{"id":"m2","role":"assistant","text":" "}],"hasMore":false,"highSeq":0}"#,
+            "project.get" | "project.list" => {
+                let project = nova.protocol.Project { id: "p9", name: "Widget", root_path: peer.clone() }
+                for l in Notes.list() { if l.starts_with("identity ") { project.repo_identity = l["identity ".len()..].clone() } }
+                if ctx.method == "project.get" { nova.protocol.encode(project) } else { nova.protocol.encode(nova.protocol.ProjectListResult { projects: .{ items: [project] } }) }
+            },
+            "git.status" => nova.protocol.encode(nova.git.Git.status(peer) catch { e => fail bad("$e") }),
+            "git.diff" => nova.protocol.encode(nova.git.Git.diff_uncommitted(peer, "") catch { e => fail bad("$e") }),
+            "fs.read" => nova.protocol.encode(read_for(params_of<nova.protocol.FSReadParams>(params)?)?),
+            "fs.write" => {
+                let p = params_of<nova.protocol.FSWriteParams>(params)?
+                if p.expected_sha.len() > 0 && read_for(.{ root_path: p.root_path.clone(), rel_path: p.rel_path.clone() })?.sha256 != p.expected_sha { fail bad("changed") }
+                std.sys.Fs.write("${p.root_path}/${p.rel_path}", std.bytes.of_str(p.content)) catch { e => fail bad(e.kind.message()) }
+                "{}"
+            },
+            "fs.delete" => {
+                let p = params_of<nova.protocol.FSPathParams>(params)?
+                std.sys.Fs.remove("${p.root_path}/${p.rel_path}") catch { e => fail bad(e.kind.message()) }
+                "{}"
+            },
+            _ => nova.rpc.Methods.call(ctx, params)?,
+        }
+    }
+    fn open(ctx: nova.rpc.Ctx, params: str) -> nova.rpc.Opened fails { nova.rpc.Error } { nova.rpc.Methods.open(ctx, params)? }
+    fn ready(s: nova.rpc.Stream) { nova.rpc.Methods.ready(s) }
+    fn closed(s: nova.rpc.Stream) { nova.rpc.Methods.closed(s) }
+}
+
+priv fn git(dir: str, args: [str]) needs { nova.git.Git } fails { Error } {
+    let _ = nova.git.Git.text(dir, .Interactive, args) catch { e => fail Error.Other("$e") }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { Error } { std.sys.Fs.write(path, std.bytes.of_str(text)) catch { e => fail Error.Other("write $path: ${e.kind.message()}") } }
+
+priv fn is_archived(id: str) -> bool needs { nova.store.Db } { (nova.store.get_thread(id) ?? .{}).archived }
+
+priv fn text_at(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "(none)" }
+
+/// Two clones of one repository below the tests' directory, `mine` and `peer`, and the thread that
+/// works in `mine`.
+priv fn two_clones() -> (str, nova.protocol.Thread) needs { Around } fails { Error } {
+    let dir = nova.store.Store.data_dir()
+    let mine = "$dir/mine"
+    std.sys.Fs.make_dir_all(mine) catch { _ => fail Error.Other("mkdir") }
+    git(mine, ["init", "-b", "main"])?
+    git(mine, ["config", "user.name", "Nova Test"])?
+    git(mine, ["config", "user.email", "test@nova.local"])?
+    put("$mine/README.md", "# Shared\n\nInitial line.\n")?
+    put("$mine/old.txt", "old\n")?
+    put("$mine/name.txt", "one\ntwo\nthree\nfour\n")?
+    git(mine, ["add", "."])?
+    git(mine, ["commit", "-m", "first"])?
+    git(dir, ["clone", mine.clone(), "$dir/peer"])?
+    for at in [mine.clone(), "$dir/peer"] { git(at, ["remote", if at == mine { "add" } else { "set-url" }, "origin", "git@github.com:acme/widget.git"])? }
+    let identity = (nova.git.Git.checkout_identity(mine) catch { e => fail Error.Other("$e") }).repo_identity
+    Notes.add("identity $identity")
+    let project = nova.store.create_project(.{ name: "Widget", root_path: mine.clone() }) catch { e => fail store_error(e) }
+    nova.store.touch_project(project.id, identity) catch { e => fail store_error(e) }
+    let t = nova.store.create_thread(.{ project_id: project.id, title: "Handoff", worktree_mode: "checkout", worktree_path: mine, base_branch: "main", provider_id: "mock" }) catch { e => fail store_error(e) }
+    nova.store.update_thread_todos(t.id, [nova.protocol.TodoItem { id: "1", title: "Ship it", status: "in_progress" }]) catch { e => fail store_error(e) }
+    for i in 0..42u64 { let _ = nova.store.create_message(.{ thread_id: t.id.clone(), role: .User, status: "complete", text: "message $i" }) catch { e => fail store_error(e) } }
+    (dir, t)
+}
+
+/// Every kind of change git can tell of.
+priv fn make_dirty(at: str) needs { nova.git.Git, std.sys.Fs } fails { Error } {
+    put("$at/README.md", "# Shared\n\nInitial line.\nAn edit\n")?
+    put("$at/added.txt", "added\n")?
+    git(at, ["add", "added.txt"])?
+    git(at, ["rm", "-q", "old.txt"])?
+    git(at, ["mv", "name.txt", "renamed.txt"])?
+    put("$at/loose.txt", "loose\n")?
+}
+
+priv fn tree_of(at: str) -> str needs { std.sys.Fs } {
+    std.text.join([text_at("$at/$f") for f in ["README.md", "added.txt", "old.txt", "name.txt", "renamed.txt", "loose.txt"]], "|")
+}
+
+priv const DIRTY_TREE: str = "# Shared\n\nInitial line.\nAn edit\n|added\n|(none)|(none)|one\ntwo\nthree\nfour\n|loose\n"
+
+priv fn told(dir: str, story: Story) -> str
+    needs { nova.store.sqlite.LibSqlite, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc, Notes } {
+    with_hosts(dir, story) ?? "setup failed"
+}
+
+test "a thread moves to another checkout here with all that is uncommitted" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, NotesInMemory } {
+        let dir = std.test.TempDir.with_prefix("move")?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert told(dir.path(), .MoveHere) == ""
+    }
+}
+
+priv fn move_here() needs { Around } fails { Error } {
+    let (dir, t) = two_clones()?
+    make_dirty("$dir/mine")?
+    std.sys.Fs.write("$dir/mine/blob.bin", b"\xff\xfe\x00") catch { _ => fail Error.Other("write") }
+    expect(text_of(try move_thread(.{ target_host_id: "x" })) == "handoff: threadId is required" && text_of(try move_thread(.{ thread_id: "x" })) == "handoff: targetHostId is required", "ids")
+    expect(text_of(try move_thread(.{ thread_id: "nope", target_host_id: "local" })) == "handoff: source thread nope not found", "no such thread")
+    expect(text_of(try move_thread(.{ thread_id: t.id.clone(), target_host_id: "nope" })) == "handoff: connect target host nope: hosts: host not found: nope", "no such host")
+    nova.store.update_thread_runtime_state(t.id, .Working, "", false) catch { e => fail store_error(e) }
+    let busy = try move_thread(.{ thread_id: t.id.clone(), target_host_id: "local" })
+    expect(text_of(busy) == "handoff: source thread ${t.id} is currently working (set forceStop=true to stop before moving)", "busy: ${text_of(busy)}")
+    nova.store.update_thread_runtime_state(t.id, .Idle, "", false) catch { e => fail store_error(e) }
+
+    let r = move_thread(.{ thread_id: t.id.clone(), target_host_id: "hub-1", target_path: "$dir/peer", include_dirty_patch: true, archive_source: true })?
+    // The one file that can't go is the only trouble.
+    expect(r.warnings == ["skipped binary untracked file blob.bin"] && r.patch_applied && r.target_host_id == "local" && r.source_host_id == "local", "moved: $r")
+    expect(r.target_worktree_path == "$dir/peer" && r.target_thread.worktree_mode == "existing_worktree" && r.target_thread.moved_from_thread_id == t.id, "where")
+    expect(tree_of("$dir/peer") == DIRTY_TREE, "files: ${tree_of("$dir/peer")}")
+    expect(is_archived(t.id), "the old one is archived")
+    let new = nova.store.get_thread(r.target_thread.id) catch { e => fail store_error(e) }
+    expect(new.title == "Handoff" && new.todos.len() == 1 && new.project_id == t.project_id && new.provider_id == "mock", "the new one")
+    let all = (nova.store.list_messages(.{ thread_id: new.id.clone(), limit: 500 }) catch { e => fail store_error(e) }).messages.items
+    expect(all.len() == 43 && all[0].role is .System && all[42].text == "message 41", "its messages: ${all.len()}")
+    let said = all[0].text
+    let head = "## Thread Handoff Context\n- **Source Host:** `local`\n- **Source Thread:** `${t.id}` (Handoff)\n- **Branch:** `main`\n- **Dirty Patch:** applied cleanly\n\n### Transferred Todos\n- [in_progress] Ship it\n\n### Prior Conversation Summary\n_(2 earlier messages omitted)_\n\n**user:** message 2\n\n"
+    expect(said.starts_with(head) && said.ends_with("**user:** message 41"), "what it was told: $said")
+
+    // Without a path or a project like it, there is a new directory; with a mode, a new worktree.
+    let own = move_thread(.{ thread_id: t.id.clone(), target_host_id: "local", worktree_mode: "worktree" })?
+    expect(own.warnings.is_empty() && own.target_worktree_path != "$dir/mine" && text_at("${own.target_worktree_path}/old.txt") == "old\n", "a worktree: $own")
+}
+
+test "a thread moves to a peer, which gets each file or a warning" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, NotesInMemory } {
+        let dir = std.test.TempDir.with_prefix("move")?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert told(dir.path(), .MoveThere) == ""
+    }
+}
+
+priv fn move_there(addr: str) needs { Around } fails { Error } {
+    let (dir, t) = two_clones()?
+    make_dirty("$dir/mine")?
+    let _ = Hosts.add(direct(addr))?
+    let r = move_thread(.{ thread_id: t.id.clone(), target_host_id: PEER_ID.clone(), include_dirty_patch: true })?
+    expect(r.warnings.is_empty() && r.patch_applied && r.target_thread.id == "thr_peer" && r.target_thread.host_id == PEER_ID, "moved: $r")
+    expect(tree_of("$dir/peer") == DIRTY_TREE, "files: ${tree_of("$dir/peer")}")
+    expect(Notes.list().filter({ l => l.starts_with("thread.create") && l.contains("\"projectId\":\"p9\",\"title\":\"Handoff\",\"providerId\":\"mock\"") }).len() == 1, "the peer's project for this repository")
+    expect(Notes.count("thread.update") == 1 && Notes.count("told ## Thread Handoff Context\n- **Source Host:** `local`") == 1, "todos and context")
+    expect(!is_archived(t.id), "the old one stays, as asked")
+    // The same again meets files that have changed.
+    put("$dir/peer/README.md", "completely different\n")?
+    let again = move_thread(.{ thread_id: t.id.clone(), target_host_id: PEER_ID.clone(), include_dirty_patch: true, archive_source: true })?
+    expect(!again.patch_applied && again.target_thread.id == "thr_peer", "a conflict doesn't stop it: $again")
+    expect(again.warnings.contains("remote patch conflict on README.md: hunk at line 1 does not match target file"), "but is told")
+    expect(text_at("$dir/peer/README.md") == "completely different\n" && is_archived(t.id), "nothing is overwritten")
+}
+
+test "a thread moves here from the peer that has it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, NotesInMemory } {
+        let dir = std.test.TempDir.with_prefix("move")?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert told(dir.path(), .MoveBack) == ""
+    }
+}
+
+priv fn move_back(addr: str) needs { Around } fails { Error } {
+    let (dir, t) = two_clones()?
+    make_dirty("$dir/peer")?
+    let _ = Hosts.add(direct(addr))?
+    let _ = Hosts.connect(PEER_ID)?
+    Notes.set("peer-works", 1)
+    let p = nova.protocol.ThreadMoveHostParams { thread_id: "thr_peer", target_host_id: "local", include_dirty_patch: true, archive_source: true }
+    expect(text_of(try move_thread(p)).contains("is currently working"), "busy")
+    let r = move_thread(nova.protocol.ThreadMoveHostParams { force_stop: true, ..p.clone() })?
+    expect(Notes.count("thread.stop") == 1 && Notes.count("thread.archive {\"id\":\"thr_peer\",\"value\":true}") == 1, "stopped, then archived")
+    // It arrives in the project for the same repository.
+    expect(r.source_host_id == PEER_ID && r.target_thread.project_id == t.project_id && r.target_worktree_path == "$dir/mine" && r.patch_applied && r.warnings.is_empty(), "moved: $r")
+    expect(tree_of("$dir/mine") == DIRTY_TREE, "files: ${tree_of("$dir/mine")}")
+}
