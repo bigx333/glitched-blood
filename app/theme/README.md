@@ -22,7 +22,7 @@ fn draw_card(t: nova.theme.Look, mut v: ui.View<Msg>, title: str) {
 - A color goes into a `ui.Style` as `t.p.card.to_ui()`. Translucent tokens blend as they do in the original.
 - See each control in `app/gallery/kitchen_sink.blood` and `extras.blood`.
 
-Surfaces come as styles (`panel_style`, `card_style`, `popover_style`, `modal_style`…), with their borders and shadows.
+Surfaces come as styles (`panel_style`, `card_style`, `popover_style`, `modal_style`…), with their borders and shadows. One that appears over the screen gets `t.enter(.Pop, t.popover_style())`, the original's `Enter(EnterPop)`.
 
 Effects: `shimmer`, `wave`, `contour` (the composer's notched, lit surface), `effort_glow`, `electric_border` and `background`. The references were drawn without a GPU, so `frozen: true` draws the flat fallbacks they show. `app/gallery/effects.blood` has the live ones.
 
