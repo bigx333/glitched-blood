@@ -150,6 +150,8 @@ With `col_rev` and `row_rev`, change `rev` whenever anything inside changes, inc
 
 Most of these have a `*_styled` form that takes a style.
 
+To know the size a node got, ask for it: `v.on_size(s.chat, { size => .ChatSized(size) })` right after the node sends a message whenever its size isn't the `s.chat` you keep. The app handles it, and the frame is built again, before anything shows. Loops that step a `Scene` by hand call `scene.settle_sizes(mut app, mut window, kind)` (or `settle_sizes_with`) after each step and present the kind it returns.
+
 ## Style
 
 Pass a `ui.Style` through `v.style(...)` to get a `ui.StyleId` for this frame. `hover_bg` and `pressed_bg` change the fill while the pointer is over or pressing the node. `overlay: true` draws a node above the rest of the window, and an overlay container blocks clicks and focus behind it unless you also set `blocks_input: false`.

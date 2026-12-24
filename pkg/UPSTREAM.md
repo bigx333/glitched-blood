@@ -87,6 +87,11 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - Hook: `RenderOptions.snap_edges`; `snap_quads`, `snap_images` and the clips in `encode_frame` of `ui/mac/metal_mac.m`, after each is copied; `loose_flag` wherever quads and images get their flags.
 - Hook: `Drift.Bob` in `ui/canvas.blood`.
 
+### ui: telling the app the size a node was laid out at
+
+- New: `ui/size.blood` (`View.on_size`, `Scene.settle_sizes`, `SizeDriver`), `ui/size_tests.blood`, `ui/app/size_tests.blood`.
+- Hook: `SizeDriver` between the step and the present in `ui/window/run.blood` and `ui/app/runner.blood`, each with a `Sizing` stage; `InputDriver.begin_size` in `ui/step.blood`, an input probe under a key of its own; `Mark.known` in `ui/view.blood` and `ui/slab/memo.blood`.
+
 ### ui.app: other packages may depend on it
 
 - Hook: `ffi: Ffi {}` in `ui/app/package.blood`, without which its tests are refused as soon as a package depends on it (a dependent then needs `allow_ffi: true`), and `main` in `ui/app/guide_tests.blood` needs `ui.WindowHost` instead of providing it.
