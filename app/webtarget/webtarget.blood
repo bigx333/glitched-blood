@@ -1,0 +1,280 @@
+/// A snapshot lists what a page shows as lines of roles and names, and gives each element an agent
+/// can act on a ref such as `s12e3`. A ref finds its element while that snapshot is the page's
+/// latest: a new snapshot, a navigation or a route change drops them all, so a ref never finds
+/// another element than the one it named.
+namespace nova.webtarget
+
+// What a page's answer may hold besides the snapshot's budgets. The script clips to these too.
+priv const MAX_TITLE: u64 = 300
+priv const MAX_URL: u64 = 2048
+priv const MAX_ROLE: u64 = 80
+priv const MAX_NAME: u64 = 120
+/// The line that says where a snapshot was cut, past its characters.
+priv const MAX_MARKER: u64 = 200
+
+/// The most an agent may type in one action, in characters.
+pub const MAX_TYPED: u64 = 10_000
+
+/// The script of one run of the app, and the number of its last snapshot.
+pub struct Webtarget {
+    priv keys: ScriptKeys
+    priv epochs: std.sync.Atomic<u64>
+}
+
+/// Snapshots are numbered from a random start, so a ref from an earlier run finds nothing in a page
+/// that outlived it.
+pub fn Webtarget.new() -> Webtarget needs { std.sys.Random } fails { nova.lifecycle.Error, std.os.Errno } {
+    let r = std.sys.Random.bytes(4)?
+    let start = std.bytes.load_u32_le(r, 0).to_u64() & 0xf_ffff
+    Webtarget { keys: ScriptKeys.new("__nova_")?, epochs: std.sync.Atomic.new(start) }
+}
+
+/// The script to run at the start of every document.
+pub fn Webtarget.preload_script(w: Webtarget) -> str { install_script(w.keys, SNAPSHOT_JS) }
+
+@derive(Copy, Eq)
+pub struct Options {
+    /// Also list the page's structure around the elements to act on.
+    pub is_full: bool = false
+    /// Limits; `0` means 2000 refs and 50 000 characters.
+    pub max_refs: u64 = 0
+    pub max_chars: u64 = 0
+}
+
+/// What a page showed.
+@derive(nova.protocol.Wire, Eq, Show)
+pub struct Snapshot {
+    pub epoch: i64 = 0
+    pub url: str = ""
+    pub title: str = ""
+    pub refs: i64 = 0
+    pub truncated: bool = false
+    /// A line for each element, indented under its container: `- link "Docs" [ref=s12e3]`.
+    pub text: str = ""
+    /// What each ref named, in order.
+    pub elements: Vec<Named> = []
+}
+
+@derive(nova.protocol.Wire, Eq, Show)
+pub struct Named {
+    pub r#ref: str = ""
+    pub role: str = ""
+    pub name: str = ""
+}
+
+/// Where an element shows in the viewport, in CSS pixels.
+@derive(nova.protocol.Wire, Eq, Show, Copy)
+pub struct Box {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
+/// What a ref finds.
+@derive(nova.protocol.Wire, Eq, Show)
+pub struct Element {
+    pub role: str = ""
+    pub name: str = ""
+    pub r#box: Box = Box {}
+}
+
+priv fn err(message: str) -> Error { Error { message: "webtarget: $message" } }
+
+/// Fails unless `e`, what `ref` finds now, is still what this snapshot named.
+pub fn Snapshot.verify(s: Snapshot, ref: str, e: Element) fails { Error } {
+    let n = s.named(ref)?
+    if n.role != e.role || n.name != e.name {
+        fail err("$ref was ${n.role} ${std.json.encode(n.name)}, now ${e.role} ${std.json.encode(e.name)}; take a new snapshot")
+    }
+}
+
+priv fn Snapshot.named(s: Snapshot, ref: str) -> Named fails { Error } {
+    let at = s.elements.find_index({ n => n.ref == ref }) ?? fail err("$ref is not a ref of snapshot s${s.epoch}")
+    s.elements[at].clone()
+}
+
+/// Takes a snapshot, which replaces the page's earlier refs.
+pub fn Webtarget.take(w: Webtarget, options: Options) -> Snapshot needs { Page } fails { Error } {
+    let max_refs = if options.max_refs == 0 { 2000 } else { options.max_refs }
+    let max_chars = if options.max_chars == 0 { 50_000 } else { options.max_chars }
+    let epoch = (w.epochs.fetch_add(1, .Relaxed) + 1).to_i64()
+    let args = Args.new("snapshot")
+    args.int("epoch", epoch)
+    args.flag("interactive", !options.is_full)
+    args.int("maxRefs", max_refs.to_i64())
+    args.int("maxChars", max_chars.to_i64())
+    args.int("maxTitle", MAX_TITLE.to_i64())
+    args.int("maxURL", MAX_URL.to_i64())
+    let s = ask<Snapshot>(w, args)?
+    if odd_snapshot(s, epoch, max_refs, max_chars) is .Some(why) { fail err("the page's snapshot is not the script's: $why") }
+    s
+}
+
+/// Why the script wouldn't have taken `s` as it was asked to: another number, refs that aren't that
+/// number's in order, or more than the budgets.
+priv fn odd_snapshot(s: Snapshot, epoch: i64, max_refs: u64, max_chars: u64) -> Option<str> {
+    let count = s.elements.len()
+    if s.epoch != epoch { return .Some("it is s${s.epoch}, asked for as s$epoch") }
+    if count > max_refs { return .Some("it has $count refs, past the $max_refs asked for") }
+    if s.refs != count.to_i64() { return .Some("it counts ${s.refs} refs and lists $count") }
+    let text = char_count(s.text)
+    if text > max_chars.saturating_add(MAX_MARKER) { return .Some("its text is $text characters, past the $max_chars asked for") }
+    let title = char_count(s.title)
+    if title > MAX_TITLE { return .Some("its title is $title characters, past $MAX_TITLE") }
+    let url = char_count(s.url)
+    if url > MAX_URL { return .Some("its URL is $url characters, past $MAX_URL") }
+    for i in 0..count {
+        let n = s.elements[i].clone()
+        let want = "s${epoch}e${i + 1}"
+        if n.ref != want { return .Some("its ref ${i + 1} is ${std.json.encode(n.ref)}, not $want") }
+        if odd_size(n.role, n.name) is .Some(why) { return .Some("${n.ref} $why") }
+    }
+    .None
+}
+
+priv fn odd_size(role: str, name: str) -> Option<str> {
+    let r = char_count(role)
+    if r > MAX_ROLE { return .Some("has a role of $r characters, past $MAX_ROLE") }
+    let n = char_count(name)
+    if n > MAX_NAME { return .Some("has a name of $n characters, past $MAX_NAME") }
+    .None
+}
+
+/// What `ref` finds in the page now, and where.
+pub fn Webtarget.describe(w: Webtarget, ref: str) -> Element needs { Page } fails { Error } {
+    let _ = parse_ref(ref)?
+    let args = Args.new("describe")
+    args.text("ref", ref)
+    let e = ask<Element>(w, args)?
+    if odd_size(e.role, e.name) is .Some(why) { fail err("the page's answer for $ref is not the script's: it $why") }
+    e
+}
+
+/// Clicks the element `ref` of `s`, the page's latest snapshot.
+pub fn Webtarget.click(w: Webtarget, s: Snapshot, ref: str) needs { Page } fails { Error } {
+    let args = Args.new("act")
+    args.text("action", "click")
+    act(w, s, ref, mut args)?
+}
+
+/// Replaces the text of a text box or editor, and with `submit` presses Enter.
+pub fn Webtarget.type_text(w: Webtarget, s: Snapshot, ref: str, text: str, submit: bool) needs { Page } fails { Error } {
+    let n = char_count(text)
+    if n > MAX_TYPED { fail err("$n characters is more than $MAX_TYPED to type at once") }
+    let args = Args.new("act")
+    args.text("action", "type")
+    args.text("text", text)
+    args.flag("submit", submit)
+    act(w, s, ref, mut args)?
+}
+
+/// How to find an option of a dropdown.
+@derive(Eq)
+pub enum Choice {
+    Value { value: str }
+    Label { label: str }
+}
+
+/// Chooses an option of a `<select>`.
+pub fn Webtarget.select(w: Webtarget, s: Snapshot, ref: str, choice: Choice) needs { Page } fails { Error } {
+    let args = Args.new("act")
+    args.text("action", "select")
+    match choice {
+        .Value { value } => {
+            args.flag("hasValue", true)
+            args.text("value", value)
+        },
+        .Label { label } => {
+            args.flag("hasLabel", true)
+            args.text("label", label)
+        },
+    }
+    act(w, s, ref, mut args)?
+}
+
+/// Does what `args` ask of an element, once the script has checked that it's still what `s` named,
+/// that it shows and that it's enabled.
+priv fn act(w: Webtarget, s: Snapshot, ref: str, mut args: Args) needs { Page } fails { Error } {
+    put_element(s, ref, mut args)?
+    if !ask<Done>(w, args)?.done { fail err("the page's answer for $ref is not the script's") }
+}
+
+priv fn put_element(s: Snapshot, ref: str, mut args: Args) fails { Error } {
+    let n = s.named(ref)?
+    args.text("ref", ref)
+    args.text("role", n.role)
+    args.text("name", n.name)
+}
+
+/// Scrolls the page, or the element `ref` of `snapshot`, by `amount` pixels (`0` for the script's
+/// own distance) or to an edge. With a ref and no direction, scrolls the element into view.
+pub fn Webtarget.scroll(w: Webtarget, direction: str, amount: i64, ref: str, snapshot: Option<Snapshot>) needs { Page } fails { Error } {
+    if direction.is_empty() && ref.is_empty() { fail err("scroll needs a direction or ref") }
+    let directions: Vec<str> = ["up", "down", "left", "right", "top", "bottom"]
+    if !direction.is_empty() && !directions.contains(direction) {
+        fail err("scroll direction must be up, down, left, right, top or bottom, not ${std.json.encode(direction)}")
+    }
+    let args = Args.new("scroll")
+    args.text("direction", direction)
+    args.int("amount", amount)
+    if !ref.is_empty() {
+        match snapshot {
+            .Some(s) => put_element(s, ref, mut args)?,
+            .None => fail err("$ref needs a snapshot"),
+        }
+    }
+    if !ask<Done>(w, args)?.done { fail err("the page's scroll answer is not the script's") }
+}
+
+/// What to wait for in a page; empty text isn't checked.
+@derive(Eq)
+pub struct WaitCondition {
+    pub text: str = ""
+    pub selector: str = ""
+    /// Part of the address.
+    pub url: str = ""
+    /// Wait for it to be gone instead.
+    pub gone: bool = false
+}
+
+/// Whether the condition holds in the page now.
+pub fn Webtarget.check_condition(w: Webtarget, c: WaitCondition) -> bool needs { Page } fails { Error } {
+    if c.text.is_empty() && c.selector.is_empty() && c.url.is_empty() { fail err("wait_for needs text, selector or url") }
+    let args = Args.new("wait_check")
+    args.text("text", c.text)
+    args.text("selector", c.selector)
+    args.text("url", c.url)
+    args.flag("gone", c.gone)
+    ask<Matched>(w, args)?.matched
+}
+
+@derive(nova.protocol.Wire)
+priv struct Done { done: bool = false }
+
+@derive(nova.protocol.Wire)
+priv struct Matched { matched: bool = false }
+
+/// A ref's snapshot number and element number.
+pub fn parse_ref(ref: str) -> (u64, u64) fails { Error } {
+    let quoted = std.json.encode(ref)
+    let not_a_ref = err("$quoted is not a ref: refs look like s12e3")
+    let e = ref.find("e") ?? fail not_a_ref
+    if !ref.starts_with("s") { fail not_a_ref }
+    let first: str = ref[1..e].clone()
+    let second: str = ref[e + 1..].clone()
+    if !is_digits(first) || !is_digits(second) { fail not_a_ref }
+    let epoch = std.num.parse_u64(first) ?? fail err("$quoted is not a ref: its snapshot's number is too large")
+    let n = std.num.parse_i64(second) ?? fail err("$quoted is not a ref: its element's number is too large")
+    (epoch, n.to_u64())
+}
+
+priv fn is_digits(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    !s.is_empty()
+}
+
+priv fn ask<T: nova.protocol.Wire>(w: Webtarget, args: Args) -> T needs { Page } fails { Error } {
+    let answer = Page.eval(script(w.keys, args, SNAPSHOT_JS))?
+    try { nova.protocol.decode<T>(answer)? } catch { bad => fail Error { message: bad.format() } }
+}

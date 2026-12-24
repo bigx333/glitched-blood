@@ -1,0 +1,184 @@
+/// Ports `internal/webtarget/webtarget_test.go`.
+namespace nova.webtarget
+
+/// A page that notes its scripts and gives a fixed answer. In `answer`, `EPOCH` stands for the
+/// number of the snapshot asked for, and `EPOCH+` and `EPOCH-` for its neighbours.
+priv layer Page.Fake(answer: str): Page, PageLog {
+    let scripts: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn eval(code: str) -> str fails { Error } {
+        scripts.with { mut s => s.push(code.clone()) }
+        let epoch = args_of(code).epoch
+        answer.replace("EPOCH+", "${epoch + 1}").replace("EPOCH-", "${epoch - 1}").replace("EPOCH", "$epoch")
+    }
+    fn count() -> u64 { scripts.with { mut s => s.len() } }
+    fn last() -> str { scripts.with { mut s => s[s.len() - 1].clone() } }
+}
+
+priv shareable service PageLog {
+    fn count() -> u64;
+    fn last() -> str;
+}
+
+@derive(nova.protocol.Wire)
+priv struct EpochArg { epoch: i64 = 0 }
+
+/// The JSON of a script's arguments.
+priv fn args_text(code: str) -> str {
+    let head = std.text.split_once(code, ";\nconst secret") ?? std.text.Pair { before: "", after: "" }
+    head.before.replace("const args = ", "")
+}
+
+priv fn args_of(code: str) -> EpochArg { nova.protocol.decode<EpochArg>(args_text(code)) ?? EpochArg {} }
+
+priv const GOOD: str = r#"{"epoch":EPOCH,"url":"https://go.dev/","title":"Go","refs":1,"text":"- link \"Docs\" [ref=sEPOCHe1]","elements":[{"ref":"sEPOCHe1","role":"link","name":"Docs"}]}"#
+
+priv fn some_snapshot() -> Snapshot {
+    Snapshot { epoch: 9, elements: [Named { r#ref: "s9e1", role: "link", name: "Docs" }, Named { r#ref: "s9e2", role: "textbox", name: "Search" }] }
+}
+
+test "the embedded script is the original's file" {
+    provide { std.sys.Host } { assert SNAPSHOT_JS == std.sys.Fs.read_text("app/webtarget/snapshot.js")? }
+}
+
+test "refs parse strictly" {
+    assert parse_ref("s41e7")? == (41, 7)
+    for bad in ["e7", "s41", "s41e", "ref=s41e7", "S41E7", "", "s1e2e3", "s+1e2", "s99999999999999999999999e1", "s1e99999999999999999999999"] {
+        assert (try parse_ref(bad)) is .Err(_)
+    }
+}
+
+test "snapshots are numbered and say what they ask for" {
+    provide { std.sys.Random.Live, Page.Fake(GOOD) } {
+        let w = Webtarget.new()?
+        let s = w.take(Options {})?
+        assert s.title == "Go" && s.refs == 1 && s.text.contains("[ref=s${s.epoch}e1]")
+        let first = args_text(PageLog.last())
+        assert first == "{\"op\":\"snapshot\",\"epoch\":${s.epoch},\"interactive\":true,\"maxRefs\":2000,\"maxChars\":50000,\"maxTitle\":300,\"maxURL\":2048,\"key\":\"${w.keys.key}\",\"__proto__\":null}"
+        let next = w.take(Options { is_full: true, max_refs: 5 })?
+        assert next.epoch == s.epoch + 1
+        assert PageLog.last().contains("\"interactive\":false,\"maxRefs\":5")
+    }
+}
+
+priv fn refusal(answer: str) -> str needs { std.sys.Random } fails { nova.lifecycle.Error, std.os.Errno } {
+    let w = Webtarget.new()?
+    provide { Page.Fake(answer) } {
+        match try w.take(Options { max_refs: 5, max_chars: 1000 }) {
+            .Ok(_) => "",
+            .Err(e) => "$e",
+        }
+    }
+}
+
+test "a snapshot the script wouldn't take is refused" {
+    provide { std.sys.Random.Live } {
+        assert refusal(GOOD)? == ""
+        let long = std.text.repeat("x", 2100)
+        let six: str = ""
+        for i in 1..=6u64 { six.push("{\"ref\":\"sEPOCHe$i\",\"role\":\"link\"}${if i < 6 { "," } else { "" }}") }
+        let odd: Vec<str> = [
+            GOOD.replace("\"epoch\":EPOCH", "\"epoch\":EPOCH-"),
+            GOOD.replace("\"ref\":\"sEPOCHe1\"", "\"ref\":\"sEPOCH+e1\""),
+            GOOD.replace("\"ref\":\"sEPOCHe1\"", "\"ref\":\"sEPOCHe2\""),
+            GOOD.replace("\"ref\":\"sEPOCHe1\"", "\"ref\":\"button\""),
+            GOOD.replace("\"refs\":1", "\"refs\":7"),
+            "{\"epoch\":EPOCH,\"refs\":6,\"elements\":[$six]}",
+            GOOD.replace("- link", long[0..1201]),
+            GOOD.replace("\"Go\"", "\"${long[0..301]}\""),
+            GOOD.replace("go.dev/", long[0..2041]),
+            GOOD.replace("\"name\":\"Docs\"", "\"name\":\"${long[0..121]}\""),
+            GOOD.replace("\"role\":\"link\"", "\"role\":\"${long[0..81]}\""),
+        ]
+        for answer in odd { assert refusal(answer)?.starts_with("webtarget: the page's snapshot is not the script's: ") }
+        // Characters count, not bytes.
+        assert refusal("{\"epoch\":EPOCH,\"text\":\"${std.text.repeat("é", 1200)}\",\"title\":\"${std.text.repeat("é", 300)}\",\"url\":\"${long[0..2048]}\"}")? == ""
+        assert refusal("null")? != "" && refusal("[1]")? != ""
+    }
+}
+
+test "verify and describe catch what changed" {
+    let s = some_snapshot()
+    s.verify("s9e1", Element { role: "link", name: "Docs" })?
+    assert (try s.verify("s9e1", Element { role: "link", name: "Delete" })) is .Err(e) && e.message == "webtarget: s9e1 was link \"Docs\", now link \"Delete\"; take a new snapshot"
+    assert (try s.verify("s9e3", Element { role: "link", name: "Docs" })) is .Err(e) && e.message == "webtarget: s9e3 is not a ref of snapshot s9"
+    provide { std.sys.Random.Live } {
+        let w = Webtarget.new()?
+        provide { Page.Fake(r#"{"role":"button","name":"Save","box":{"x":1,"y":2.5,"width":3,"height":4}}"#) } {
+            assert w.describe("s4e1")? == Element { role: "button", name: "Save", r#box: Box { x: 1.0, y: 2.5, width: 3.0, height: 4.0 } }
+            assert (try w.describe("button")) is .Err(_) && PageLog.count() == 1
+        }
+        provide { Page.Fake("{\"name\":\"${std.text.repeat("x", 121)}\"}") } { assert (try w.describe("s4e1")) is .Err(_) }
+    }
+}
+
+test "actions name the element as the snapshot did" {
+    provide { std.sys.Random.Live, Page.Fake(r#"{"done":true}"#) } {
+        let w = Webtarget.new()?
+        let s = some_snapshot()
+        w.click(s, "s9e1")?
+        assert args_text(PageLog.last()).starts_with(r#"{"op":"act","action":"click","ref":"s9e1","role":"link","name":"Docs","#)
+        w.type_text(s, "s9e2", "a</script>&", true)?
+        assert args_text(PageLog.last()).starts_with(r#"{"op":"act","action":"type","text":"a\u003c/script\u003e\u0026","submit":true,"ref":"s9e2","role":"textbox""#)
+        w.select(s, "s9e1", .Value(""))?
+        assert PageLog.last().contains(r#""action":"select","hasValue":true,"value":"","#)
+        w.select(s, "s9e1", .Label("Large"))?
+        assert PageLog.last().contains(r#""hasLabel":true,"label":"Large","#)
+        w.scroll("", 0, "s9e2", .Some(s.clone()))?
+        assert PageLog.last().contains(r#"{"op":"scroll","direction":"","amount":0,"ref":"s9e2","role":"textbox","#)
+        w.scroll("down", 250, "", .None)?
+        assert PageLog.last().contains(r#""direction":"down","amount":250,"#)
+        assert PageLog.count() == 6
+
+        assert (try w.click(s, "s8e1")) is .Err(_) && (try w.click(s, "s9e3")) is .Err(_)
+        assert (try w.type_text(s, "s9e2", std.text.repeat("é", MAX_TYPED + 1), false)) is .Err(_)
+        assert (try w.scroll("", 0, "", .None)) is .Err(_) && (try w.scroll("diagonal", 0, "", .None)) is .Err(_)
+        assert (try w.scroll("", 0, "s9e2", .None)) is .Err(_) && (try w.check_condition(WaitCondition {})) is .Err(_)
+        assert PageLog.count() == 6
+    }
+    provide { std.sys.Random.Live, Page.Fake("{}") } {
+        let w = Webtarget.new()?
+        assert (try w.click(some_snapshot(), "s9e1")) is .Err(e) && e.message == "webtarget: the page's answer for s9e1 is not the script's"
+        assert !w.check_condition(WaitCondition { text: "x" })?
+    }
+    provide { std.sys.Random.Live, Page.Fake(r#"{"matched":true}"#) } {
+        let w = Webtarget.new()?
+        assert w.check_condition(WaitCondition { text: "Loaded", selector: "#app", url: "/done", gone: true })?
+        assert PageLog.last().contains(r##"{"op":"wait_check","text":"Loaded","selector":"#app","url":"/done","gone":true,"##)
+    }
+}
+
+test "the secret is in the script but not in its arguments" {
+    provide { std.sys.Random.Live } {
+        let w = Webtarget.new()?
+        assert w.keys.key.starts_with("__nova_") && w.keys.secret.len() == 26
+        let pre = w.preload_script()
+        assert pre.starts_with("(function(){\nconst args = {\"op\":\"install\",") && pre.ends_with("\n})();")
+        assert pre.contains("const secret = \"${w.keys.secret}\";\n") && !args_text(script(w.keys, Args.new("x"), "")).contains(w.keys.secret)
+        assert Webtarget.new()?.keys.secret != w.keys.secret
+    }
+}
+
+test "a getter on Object.prototype never sees the arguments" {
+    provide { std.sys.Host } {
+        let node = std.sys.which("node", .AllowScripts) ?? return
+        let w = Webtarget.new()?
+        let args = Args.new("scroll")
+        args.text("direction", "down")
+        let program = """
+            globalThis.window = globalThis;
+            const seen = [];
+            for (const k of ["ref", "hasLabel"]) Object.defineProperty(Object.prototype, k, {get() { seen.push(this.secret); }, configurable: true});
+            window[${std.json.encode(w.keys.key)}] = (s, a) => { a.ref; a.hasLabel; return true; };
+            const AsyncFunction = (async () => {}).constructor;
+            new AsyncFunction(${std.json.encode(script(w.keys, args, SNAPSHOT_JS))})().finally(() => {
+                delete Object.prototype.ref;
+                delete Object.prototype.hasLabel;
+                console.log(JSON.stringify(seen));
+            });
+            """
+        let cmd = std.sys.command(node)
+        cmd.args = ["-e", program]
+        let out = std.sys.Process.run_status(cmd)?
+        assert out.stdout.trim() == "[]"
+    }
+}
