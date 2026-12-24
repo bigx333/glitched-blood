@@ -155,10 +155,54 @@ static id<MTLRenderPipelineState> shader_program(UiMetal *m, uint32_t slot, bool
     return pso.device == m->device ? pso : nil;
 }
 
-// The text as coverage on the target's pixel grid, placed as shape_runs_to_glyphs places one line:
-// quarter-pixel starts and whole-pixel baselines.
+// One glyph of a line, in pixels from the line's origin: its raster at `phase` goes at (x, y).
+typedef struct { int32_t x, y; uint32_t phase; } UiShaderGlyph;
+
+// Places every glyph of `line` as emit_glyph_inst does, starting `frac` into its first pixel. Its
+// baseline is on one.
+static NSMutableData *shader_place_glyphs(CTLineRef line, float frac, float sc, bool appkit, bool snap) {
+    NSMutableData *out = [NSMutableData data];
+    CFArrayRef runs = CTLineGetGlyphRuns(line);
+    for (CFIndex r = 0; r < CFArrayGetCount(runs); r++) {
+        CTRunRef run = CFArrayGetValueAtIndex(runs, r);
+        CTFontRef rf = CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName);
+        double em = appkit && rf ? CTFontGetSize(rf) * (double)sc : 0.0;
+        CFIndex n = CTRunGetGlyphCount(run);
+        CGPoint *at = n > 0 ? malloc((size_t)n * sizeof(*at)) : NULL;
+        if (!at) continue;
+        CTRunGetPositions(run, CFRangeMake(0, 0), at);
+        for (CFIndex i = 0; i < n; i++) {
+            float x = frac + (float)at[i].x * sc, whole = floorf(x);
+            UiShaderGlyph g = { (int32_t)whole, (int32_t)-snap_baseline(-(float)at[i].y * sc, snap), glyph_phase(x - whole, em) };
+            [out appendBytes:&g length:sizeof(g)];
+        }
+        free(at);
+    }
+    return out;
+}
+
+static void shader_draw_glyphs(CGContextRef ctx, CTLineRef line, NSData *placed, float sc) {
+    const UiShaderGlyph *g = placed.bytes;
+    CFArrayRef runs = CTLineGetGlyphRuns(line);
+    for (CFIndex r = 0; r < CFArrayGetCount(runs); r++) {
+        CTRunRef run = CFArrayGetValueAtIndex(runs, r);
+        CTFontRef rf = CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName);
+        CFIndex n = CTRunGetGlyphCount(run);
+        CGGlyph *ids = n > 0 ? malloc((size_t)n * sizeof(*ids)) : NULL;
+        if (!ids) continue;
+        CTRunGetGlyphs(run, CFRangeMake(0, 0), ids);
+        for (CFIndex i = 0; i < n; i++, g++) {
+            CGPoint pos = { ((double)g->x + (double)glyph_phase_offset((uint8_t)g->phase)) / sc, (double)g->y / sc };
+            if (rf) CTFontDrawGlyphs(rf, &ids[i], &pos, 1, ctx);
+        }
+        free(ids);
+    }
+}
+
+// The text as coverage on the target's pixel grid, placed as shape_runs_to_glyphs places one line.
+// `style` is the alignment (2 bits), then from bit 8 the sRGB color whose smoothing it takes.
 static UiShaderText *shader_text(UiMetal *m, UiShaderLane *lane, const ImageInst *in, const uint8_t *text, uint32_t len,
-                                 uint16_t size_milli, uint32_t key, uint32_t align, UiShaderRec *rec) {
+                                 uint16_t size_milli, uint32_t key, uint32_t style, UiShaderRec *rec) {
     CTFontRef font = copy_font(m, size_milli, key);
     if (!font) return nil;
     float sc = m->scale;
@@ -183,8 +227,11 @@ static UiShaderText *shader_text(UiMetal *m, UiShaderLane *lane, const ImageInst
         if (cut) { CFRelease(line); line = cut; }
     }
     float ox = 0.0f, by = 0.0f;
-    single_line_origin(&run, false, (uint8_t)(align & 3u), tw, asc, desc, 0.0f, &ox, &by);
-    float gx = floorf(ox * sc * 4.0f) / 4.0f, gy = snap_baseline(by * sc, m->font_smoothing);
+    single_line_origin(&run, false, (uint8_t)(style & 3u), tw, asc, desc, 0.0f, &ox, &by);
+    uint8_t shade = !m->font_smoothing ? 0u : face_is_flat(key) ? UI_SHADE_FLAT
+        : text_shade((uint8_t)(style >> 8), (uint8_t)(style >> 16), (uint8_t)(style >> 24));
+    float gx = floorf(ox * sc), gy = snap_baseline(by * sc, m->font_smoothing);
+    NSMutableData *placed = shader_place_glyphs(line, ox * sc - gx, sc, m->font_smoothing && shade != UI_SHADE_FLAT, m->font_smoothing);
     float pad = 2.0f;
     float x0 = floorf(gx) - pad, y0 = floorf(gy - asc * sc) - pad;
     uint32_t w = (uint32_t)fminf(8192.0f, ceilf((float)tw * sc) + 2.0f * pad + 2.0f);
@@ -194,8 +241,9 @@ static UiShaderText *shader_text(UiMetal *m, UiShaderLane *lane, const ImageInst
     memcpy(rec->mask, (float[4]){ x0, y0, (float)w, (float)h }, sizeof(rec->mask));
 
     NSMutableData *id_ = [NSMutableData dataWithBytes:text length:len];
-    struct { CFHashCode font; uint64_t faces; uint32_t w, h, key, size; float x, y; } dims = { CFHash(font), m->width_gen, w, h, key, size_milli, at_x, at_y };
+    struct { CFHashCode font; uint64_t faces; uint32_t w, h, key, size, shade, pad; float x, y; } dims = { CFHash(font), m->width_gen, w, h, key, size_milli, shade, 0u, at_x, at_y };
     [id_ appendBytes:&dims length:sizeof(dims)];
+    [id_ appendData:placed];
     UiShaderText *hit = lane->texts[id_];
     if (!hit) {
         size_t bpr = (w + 15u) & ~15u;
@@ -209,18 +257,15 @@ static UiShaderText *shader_text(UiMetal *m, UiShaderLane *lane, const ImageInst
         id<MTLTexture> tex = ctx ? [m->device newTextureWithDescriptor:td] : nil;
         if (tex) {
             CGContextSetAllowsFontSmoothing(ctx, m->font_smoothing);
-            CGContextSetShouldSmoothFonts(ctx, m->font_smoothing);
+            CGContextSetShouldSmoothFonts(ctx, m->font_smoothing && shade != UI_SHADE_FLAT);
             CGContextSetShouldAntialias(ctx, true);
             CGContextSetAllowsFontSubpixelPositioning(ctx, true);
             CGContextSetShouldSubpixelPositionFonts(ctx, true);
-            CGContextSetAllowsFontSubpixelQuantization(ctx, false);
-            // As white text, whatever the shader then colors it.
-            if (m->font_smoothing) smooth_glyph_fill(ctx, 3u);
+            if (m->font_smoothing) smooth_glyph_fill(ctx, shade);
             else CGContextSetGrayFillColor(ctx, 1.0, 1.0);
             CGContextTranslateCTM(ctx, at_x, (CGFloat)h - at_y);
             CGContextScaleCTM(ctx, sc, sc);
-            CGContextSetTextPosition(ctx, 0.0, 0.0);
-            CTLineDraw(line, ctx);
+            shader_draw_glyphs(ctx, line, placed, sc);
             CGContextFlush(ctx);
             [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:px bytesPerRow:bpr];
             hit = [UiShaderText new];

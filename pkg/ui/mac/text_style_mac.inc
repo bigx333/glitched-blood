@@ -74,11 +74,46 @@ static inline float snap_baseline(float y_px, bool appkit) {
     return appkit ? ceilf(y_px - 1e-3f) : roundf(y_px);
 }
 
+// Where in a pixel a glyph's raster starts: position `phase & 7` of n, where bits 4..6 hold n ^ 4, so
+// upstream's four positions are the plain numbers 0 to 3.
+#define UI_PHASE_BITS(phase) ((uint64_t)((phase) & 3u) | ((uint64_t)((phase) & 0x74u) << 51))
+
+static inline float glyph_phase_offset(uint8_t phase) {
+    return (float)(phase & 7u) / (float)(((phase >> 4) & 7u) ^ 4u);
+}
+
+// The phase for a pen `frac` of a pixel in. Core Graphics gives AppKit's text fewer positions the larger
+// it is: five at most, one from 34 pixels an em. `em_px` is 0 for text drawn upstream's way.
+static inline uint8_t glyph_phase(float frac, double em_px) {
+    int n = em_px > 0.0 ? (int)fmin(5.0, fmax(1.0, ceil(100.0 / (3.0 * em_px) - 1e-9))) : 4;
+    int q = (int)((double)frac * n);
+    return (uint8_t)((q < n ? q : n - 1) | ((n ^ 4) << 4));
+}
+
 // Core Graphics' font smoothing emboldens glyphs more the lighter their color is, in four steps of its
 // relative luminance, so smoothed glyphs are cached for each.
 static inline uint8_t text_shade(uint8_t r, uint8_t g, uint8_t b) {
     float y = 0.2126f * srgb_to_lin(r) + 0.7152f * srgb_to_lin(g) + 0.0722f * srgb_to_lin(b);
     return (uint8_t)fminf(y * 4.0f + 0.5f, 3.0f);
+}
+
+// The shade of a face whose smoothing is off (`blood_ui_set_face_smoothing`).
+#define UI_SHADE_FLAT 4u
+
+static _Atomic uint64_t g_flat_faces[4];
+
+static inline bool face_is_flat(uint32_t face) {
+    face &= 0xFFu;
+    return ((atomic_load_explicit(&g_flat_faces[face >> 6], memory_order_relaxed) >> (face & 63u)) & 1u) != 0u;
+}
+
+// Turns smoothing on or off for one face slot in every window, from its next frame.
+uint64_t blood_ui_set_face_smoothing(uint64_t face, uint64_t on) {
+    if (face > 255u) return 0u;
+    uint64_t bit = 1uLL << (face & 63u);
+    if (on) atomic_fetch_and(&g_flat_faces[face >> 6], ~bit);
+    else atomic_fetch_or(&g_flat_faces[face >> 6], bit);
+    return 1u;
 }
 
 // Fills with the gray a shade stands for. The context keeps alpha alone; the gray only sets how much

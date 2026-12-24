@@ -2691,10 +2691,11 @@ static const AtlasEntry *atlas_lookup_or_raster(
 ) {
     if (!is_color && !m->atlas_tex) return NULL;
     if (font_id == 0u) return glyph_fallback(m);
-    // Exact collision-free 51-bit key: color (1) | monotonic font_id (32) | CGGlyph (16) | subpixel bin (2).
+    // Exact collision-free key: color (1) | monotonic font_id (32) | CGGlyph (16) | subpixel bin (2),
+    // then the shade (2, and 1 for flat) and what UI_PHASE_BITS adds.
     uint8_t shade = is_color ? 0u : m->glyph_shade;
-    uint64_t key = (is_color ? COLOR_GLYPH_KEY_BIT : 0uLL) | ((uint64_t)shade << 51) |
-                   ((uint64_t)font_id << 18) | ((uint64_t)glyph << 2) | (uint64_t)(subbin & 3u);
+    uint64_t key = (is_color ? COLOR_GLYPH_KEY_BIT : 0uLL) | ((uint64_t)(shade & 3u) << 51) | ((uint64_t)(shade >> 2) << 58) |
+                   ((uint64_t)font_id << 18) | ((uint64_t)glyph << 2) | UI_PHASE_BITS(subbin);
     uint64_t h = key;
     h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9uLL;
     h = (h ^ (h >> 27)) * 0x94d049bb133111ebuLL;
@@ -2722,7 +2723,7 @@ miss:;
     }
     CGRect bb = CTFontGetBoundingRectsForGlyphs(font, kCTFontOrientationHorizontal, &glyph, NULL, 1);
     float sc = m->scale;
-    float sub_off = (float)(subbin & 3u) * 0.25f;
+    float sub_off = glyph_phase_offset(subbin);
     // Color bitmap strikes (sbix) can anti-alias 1 px beyond their typographic bounding box;
     // outer exact-zero rows/cols are trimmed after rasterization so extra pad wastes no atlas space.
     // Smoothing spreads a glyph up to a pixel further.
@@ -2805,7 +2806,7 @@ miss:;
         CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
     } else {
         CGContextSetAllowsFontSmoothing(ctx, m->font_smoothing);
-        CGContextSetShouldSmoothFonts(ctx, m->font_smoothing);
+        CGContextSetShouldSmoothFonts(ctx, m->font_smoothing && shade != UI_SHADE_FLAT);
         CGContextSetShouldSubpixelPositionFonts(ctx, true);
         CGContextSetAllowsFontSubpixelPositioning(ctx, true);
         if (m->font_smoothing) smooth_glyph_fill(ctx, shade);
@@ -2928,8 +2929,9 @@ static bool emit_glyph_inst(
 ) {
     if (!isfinite(gx_px) || !isfinite(gy_px)) return true;
     float floor_x = floorf(gx_px);
-    uint8_t subbin = (uint8_t)floorf((gx_px - floor_x) * 4.0f) & 3u;
-    if (single_bin) {
+    bool appkit = m->font_smoothing && m->glyph_shade != UI_SHADE_FLAT;
+    uint8_t subbin = glyph_phase(gx_px - floor_x, appkit ? CTFontGetSize(rf) * (double)m->scale : 0.0);
+    if (single_bin && !appkit) {
         subbin = 0;
         floor_x = roundf(gx_px); // Integer placement matches the unshifted raster.
     }
@@ -2950,7 +2952,7 @@ static bool emit_glyph_inst(
         // pixels (glyph_fs / color_glyph_fs), plus the share of the rest's rounding it has let go of
         // (TextRun.loose). Holding all of it, the run arrives exactly on its rest as the
         // shift reaches zero; letting all of it go, it is exactly at rect plus shift.
-        gi->pos[0] += shift_px[0] + loose * (gx_px - floor_x - 0.25f * (float)subbin);
+        gi->pos[0] += shift_px[0] + loose * (gx_px - floor_x - glyph_phase_offset(subbin));
         gi->pos[1] += shift_px[1] + loose * (gy_px - snap_y);
     }
     gi->size[0] = (_Float16)e->w;
@@ -3695,7 +3697,8 @@ static bool shape_runs_to_glyphs(
         };
 
         float pitch = run_pitch_pt(tr);
-        m->glyph_shade = m->font_smoothing ? text_shade(tr->rgba[0], tr->rgba[1], tr->rgba[2]) : 0u;
+        m->glyph_shade = !m->font_smoothing ? 0u : face_is_flat(tr->face) ? UI_SHADE_FLAT
+            : text_shade(tr->rgba[0], tr->rgba[1], tr->rgba[2]);
         if (!cur_font || tr->size_milli != cur_size || key != cur_face) {
             if (cur_font) CFRelease(cur_font);
             cur_font = copy_font_with_meta(m, tr->size_milli, key, &cur_system_mono, &cur_has_features);

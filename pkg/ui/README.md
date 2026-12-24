@@ -192,6 +192,8 @@ let raised = ui.Style { bg: .Some(accent), radius: 8.0, shadows: ui.Shadows.of([
 ui.set_render_options(ui.RenderOptions { srgb_blend: true, font_smoothing: true })   // needs { ui.RenderHost }
 ```
 
+Smoothing thickens shapes, so leave a font of icons out of it: `ui.set_face_smoothing(ICONS, false)`.
+
 ## Shaders
 
 On macOS a node can be filled by a fragment shader of your own, written in Metal. Load it once into a slot you number, then draw it with its uniforms:
