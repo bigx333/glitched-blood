@@ -1,0 +1,125 @@
+namespace nova.store
+
+test "projects: create, update, repos, setup, archive and restore" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let made = create_project(.{ name: " Glitched Nova ", code: "nova", description: "Local daemon", root_path: "/Users/dev/nova", default_branch: "main" })?
+        assert made.code == "NOVA" && made.name == "Glitched Nova"
+        assert get_project(made.id)? == made
+        let dup = (try create_project(.{ name: "Dup", root_path: "/Users/dev/nova" })).err()
+        assert dup is .Some(.AlreadyExists(_))
+        let named = update_project(.{ id: made.id.clone(), name: .Some(" Nova Core "), code: .Some("core") })?
+        assert named.name == "Nova Core" && named.code == "CORE" && named.description == "Local daemon" && named.updated_at >= made.updated_at
+
+        let repo = upsert_project_repo(.{ project_id: made.id.clone(), name: "glitched-nova", repo_full_name: "org/glitched-nova", local_path: "/Users/dev/nova", base_branch: "main" })?
+        assert repo.mode == "worktree"
+        let first = upsert_project_setup(.{ project_id: made.id.clone(), install_script: "go mod download", hooks: [nova.protocol.ProjectSetupHook { name: "deps", command: "go test ./..." }] })?
+        assert first.version == 1 && first.hooks.len() == 1 && first.last_status == "idle"
+        let second = upsert_project_setup(.{ project_id: made.id.clone(), install_script: "go mod tidy" })?
+        assert second.version == 2 && second.hooks.is_empty()
+        update_project_setup_run_status(made.id, "succeeded", "all ok", .{})?
+        let full = get_project(made.id)?
+        assert full.repos == [repo.clone()]
+        let setup = full.setup ?? nova.protocol.ProjectSetup {}
+        assert setup.last_status == "succeeded" && setup.last_log == "all ok" && setup.last_run_at == .Some(setup.updated_at)
+        assert list_projects(false)? == [full]
+
+        delete_project(made.id, false)?
+        assert list_projects(false)?.is_empty() && list_projects(true)?.len() == 1
+        assert restore_project(made.id)?.archived_at == .None
+        assert list_projects(false)?.len() == 1
+        delete_project_repo(repo.id)?
+        delete_project(made.id, true)?
+        assert read_int(sql"SELECT count(*) FROM project_setups")? == 0
+
+        assert (try get_project(made.id)).err() == .Some(.NotFound(""))
+        assert (try update_project(.{ id: made.id.clone() })).err() == .Some(.NotFound(""))
+        assert (try update_project(.{})).err() == .Some(.InvalidInput("project id is required"))
+        assert (try delete_project(made.id, false)).err() == .Some(.NotFound(""))
+        assert (try restore_project(made.id)).err() == .Some(.NotFound(""))
+        assert (try delete_project_repo(repo.id)).err() == .Some(.NotFound(""))
+        assert (try get_project_setup(made.id)).err() == .Some(.NotFound(""))
+        assert (try update_project_setup_run_status(made.id, "", "", .{})).err() == .Some(.NotFound(""))
+        assert (try upsert_project_repo(.{ project_id: made.id.clone() })).err() is .Some(.InvalidInput(_))
+        assert (try upsert_project_repo(.{ project_id: made.id.clone(), local_path: "/x" })).err() is .Some(.NotFound(_))
+    }
+}
+
+test "projects: a cloud project has a Git URL and no path" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let api = create_project(.{ name: "cloud-api", repo_url: "https://github.com/org/cloud-api.git" })?
+        assert api.root_path == "" && api.repo_identity == "https://github.com/org/cloud-api.git"
+        // A second project without a path is fine too.
+        let web = create_project(.{ name: "cloud-web", repo_url: "git@github.com:org/cloud-web.git" })?
+        assert get_project(api.id)? == api && get_project(web.id)? == web
+        assert (try get_project_by_root_path(" ")).err() == .Some(.NotFound(""))
+        assert (try create_project(.{ name: "empty" })).err() == .Some(.InvalidInput("project name and rootPath or repoUrl are required"))
+        let local = create_project(.{ name: "local-a", root_path: "/tmp/dup-root" })?
+        assert get_project_by_root_path("/tmp/dup-root")? == local
+        assert (try create_project(.{ name: "local-b", root_path: "/tmp/dup-root" })).err() is .Some(.AlreadyExists(_))
+    }
+}
+
+test "projects: touching one changes that row only" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let a = create_project(.{ name: "a", root_path: "/a", repo_url: "git:a" })?
+        let b = create_project(.{ name: "b", root_path: "/b", repo_url: "git:b" })?
+        let _ = write(sql"UPDATE projects SET last_touched_at = 5, updated_at = 6")?
+        touch_project(a.id, "")?
+        let a1 = get_project(a.id)?
+        assert a1.repo_identity == "git:a" && a1.last_touched_at == .Some(a1.updated_at) && a1.updated_at >= a.updated_at
+        touch_project(a.id, "git:new")?
+        let a2 = get_project(a.id)?
+        assert a2.repo_identity == "git:new" && a2.updated_at >= a1.updated_at && a2.created_at == a.created_at
+        let b1 = get_project(b.id)?
+        assert b1.repo_identity == "git:b" && time_ns(b1.last_touched_at ?? .{}) == 5 && time_ns(b1.updated_at) == 6
+        // The last used comes first.
+        assert list_projects(false)?[0].id == a.id
+        assert (try touch_project("gone", "")).err() == .Some(.NotFound(""))
+        assert (try touch_project("gone", "x")).err() == .Some(.NotFound(""))
+    }
+}
+
+test "projects: environment variables merge by scope and hide secrets" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let _ = set_env_var(.{ scope: .Global, key: "API_KEY", value: "global-secret", secret: true })?
+        let first = set_env_var(.{ scope: .Project, scope_id: "p", key: " API_KEY ", value: "old" })?
+        let again = set_env_var(.{ scope: .Project, scope_id: "p", key: "API_KEY", value: "proj-secret", secret: true })?
+        assert again.id == first.id && again.created_at == first.created_at && again.value == "proj-secret"
+        let _ = set_env_var(.{ scope: .Thread, scope_id: "thr_1", key: "MODE", value: "fast" })?
+        assert list_env_vars(.{ scope: .Project, scope_id: "p" })?[0].value == ""
+        assert list_env_vars(.{ scope: .Project, scope_id: "p", reveal: true })? == [again]
+        let all_ = resolve_env_vars("p", "thr_1")?
+        assert all_.len() == 2 && all_.lookup("API_KEY") == .Some("proj-secret") && all_.lookup("MODE") == .Some("fast")
+        assert resolve_env_vars("", "")?.lookup("API_KEY") == .Some("global-secret")
+        delete_env_var(.{ scope: .Project, scope_id: "p", key: "API_KEY" })?
+        assert (try delete_env_var(.{ scope: .Project, scope_id: "p", key: "API_KEY" })).err() == .Some(.NotFound(""))
+        assert (try set_env_var(.{ key: "K" })).err() == .Some(.InvalidInput("env scope and key are required"))
+        assert (try set_env_var(.{ scope: .Global, key: " " })).err() == .Some(.InvalidInput("env scope and key are required"))
+    }
+}
+
+test "projects: worktrees keep their id by path and filter by host" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let proj = create_project(.{ name: "p", root_path: "/p" })?
+        let wt = upsert_worktree(.{ project_id: proj.id.clone(), name: "feat-store", path: "/tmp/wt/feat-store", repo_path: "/p", branch: "nova/feat-store", base_branch: "main" })?
+        let same = upsert_worktree(.{ name: "renamed", path: "/tmp/wt/feat-store", repo_path: "/p", dirty: true, disk_bytes: 7, host_id: " local " })?
+        assert same.id == wt.id && same.created_at == wt.created_at && same.project_id == "" && same.dirty && same.disk_bytes == 7 && same.host_id == "local"
+        let far = upsert_worktree(.{ project_id: proj.id.clone(), name: "far", path: "/far", repo_path: "/p", host_id: "host_1" })?
+        assert list_worktrees(.{ host_id: "local" })? == [same.clone()] && list_worktrees(.{ host_id: "host_1" })? == [far.clone()]
+        assert list_worktrees(.{ project_id: proj.id.clone() })? == [far.clone()]
+        assert archive_worktree(far.id)?.archived_at is .Some(_)
+        assert list_worktrees(.{ project_id: proj.id.clone() })?.is_empty() && list_worktrees(.{ include_archived: true })?.len() == 2
+        assert restore_worktree(far.id)?.archived_at == .None
+        delete_worktree(far.id)?
+        assert (try get_worktree(far.id)).err() == .Some(.NotFound(""))
+        assert (try get_worktree_by_path("/far")).err() == .Some(.NotFound(""))
+        assert (try archive_worktree(far.id)).err() == .Some(.NotFound(""))
+        assert (try restore_worktree(far.id)).err() == .Some(.NotFound(""))
+        assert (try delete_worktree(far.id)).err() == .Some(.NotFound(""))
+        assert (try upsert_worktree(.{ path: "/x" })).err() == .Some(.InvalidInput("worktree path and repoPath are required"))
+
+        let there = create_project(.{ name: "there", root_path: "/t", host_id: "host_1" })?
+        assert list_projects_by_host(.{ host_id: "host_1" })? == [there]
+        assert list_projects_by_host(.{ host_id: "local" })?.len() == 1
+    }
+}

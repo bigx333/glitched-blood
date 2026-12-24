@@ -1,0 +1,409 @@
+/// Projects with their repositories and setup scripts, environment variables, and worktrees.
+namespace nova.store
+
+/// `WHERE a AND b`, or nothing without conditions.
+priv fn work_where(conditions: [sql.Query]) -> sql.Query {
+    if conditions.len == 0 { return sql"" }
+    sql"WHERE ${sql.join_queries(conditions, " AND ")}"
+}
+
+/// The condition for rows of a host. Rows of this machine have the host "" or "local".
+priv fn work_host_condition(host_id: str) -> Option<sql.Query> {
+    let host: str = nova.protocol.trim_space(host_id).to_owned()
+    if host.is_empty() { return .None }
+    if host == "local" { return .Some(sql"(host_id = '' OR host_id = 'local')") }
+    .Some(sql"host_id = $host")
+}
+
+// --- Projects ---
+
+priv fn project_query(tail: sql.Query) -> sql.Query {
+    sql"SELECT id, name, code, description, root_path, repo_identity, default_branch,
+			icon, color, logo_path, archived_at, last_touched_at, created_at, updated_at, host_id
+			FROM projects $tail"
+}
+
+/// Reads a row of [[project_query]]. The global search leaves out the last column.
+priv fn project_from_row(r: sql.Record) -> nova.protocol.Project {
+    nova.protocol.Project {
+        id: text_at(r, 0),
+        name: text_at(r, 1),
+        code: text_at(r, 2),
+        description: text_at(r, 3),
+        root_path: text_at(r, 4),
+        repo_identity: text_at(r, 5),
+        default_branch: text_at(r, 6),
+        icon: text_at(r, 7),
+        color: text_at(r, 8),
+        logo_path: text_at(r, 9),
+        archived_at: opt_time_at(r, 10),
+        last_touched_at: opt_time_at(r, 11),
+        created_at: time_at(r, 12),
+        updated_at: time_at(r, 13),
+        host_id: if r.len() > 14 { text_at(r, 14) } else { "" },
+    }
+}
+
+/// Adds a project at a local path, or one that only has a Git URL.
+pub fn create_project(p: nova.protocol.ProjectCreateParams) -> nova.protocol.Project needs { Db } fails { Error } {
+    let name: str = nova.protocol.trim_space(p.name).to_owned()
+    let root_path: str = nova.protocol.trim_space(p.root_path).to_owned()
+    let repo_url: str = nova.protocol.trim_space(p.repo_url).to_owned()
+    if name.is_empty() || (root_path.is_empty() && repo_url.is_empty()) {
+        fail .InvalidInput("project name and rootPath or repoUrl are required")
+    }
+    let at = now()
+    let ns = time_ns(at)
+    let proj = nova.protocol.Project {
+        id: new_id("proj_")?,
+        host_id: nova.protocol.trim_space(p.host_id).to_owned(),
+        name,
+        code: std.text.upper(nova.protocol.trim_space(p.code)),
+        description: p.description.clone(),
+        root_path,
+        repo_identity: repo_url,
+        default_branch: p.default_branch.clone(),
+        icon: p.icon.clone(),
+        color: p.color.clone(),
+        last_touched_at: .Some(at),
+        created_at: at,
+        updated_at: at,
+    }
+    let _ = write(sql"INSERT INTO projects
+			      (id, name, code, description, root_path, repo_identity, default_branch, icon, color, logo_path, archived_at, last_touched_at, created_at, updated_at, host_id)
+			      VALUES (${proj.id}, ${proj.name}, ${proj.code}, ${proj.description}, ${proj.root_path}, ${proj.repo_identity}, ${proj.default_branch}, ${proj.icon}, ${proj.color}, '', NULL, $ns, $ns, $ns, ${proj.host_id})")?
+    proj
+}
+
+/// A project with its repositories and setup.
+pub fn get_project(id: str) -> nova.protocol.Project needs { Db } fails { Error } {
+    let row = read_first(project_query(sql"WHERE id = $id"))?
+    let .Some(r) = row else { fail .NotFound("") }
+    let proj = project_from_row(r)
+    proj.repos = list_project_repos(proj.id)?
+    proj.setup = project_setup(proj.id)?
+    proj
+}
+
+/// The project at exactly `root_path`.
+pub fn get_project_by_root_path(root_path: str) -> nova.protocol.Project needs { Db } fails { Error } {
+    if nova.protocol.trim_space(root_path).is_empty() { fail .NotFound("") }
+    let row = read_first(sql"SELECT id FROM projects WHERE root_path = $root_path")?
+    let .Some(r) = row else { fail .NotFound("") }
+    get_project(text_at(r, 0))?
+}
+
+/// The projects of every host, the last used first.
+pub fn list_projects(include_archived: bool) -> Vec<nova.protocol.Project> needs { Db } fails { Error } {
+    list_projects_by_host(nova.protocol.ProjectListParams { include_archived })?
+}
+
+/// Projects, the last used first, of one host unless `host_id` is empty.
+pub fn list_projects_by_host(p: nova.protocol.ProjectListParams) -> Vec<nova.protocol.Project> needs { Db } fails { Error } {
+    let conditions: Vec<sql.Query> = []
+    if !p.include_archived { conditions.push(sql"archived_at IS NULL") }
+    if work_host_condition(p.host_id) is .Some(q) { conditions.push(q.clone()) }
+    let out: Vec<nova.protocol.Project> = []
+    for r in read(project_query(sql"${work_where(conditions)} ORDER BY COALESCE(last_touched_at, updated_at) DESC, name ASC"))? {
+        let proj = project_from_row(r)
+        // A project whose details can't be read is still listed, as in the original.
+        proj.repos = (try list_project_repos(proj.id)).ok() ?? []
+        proj.setup = (try project_setup(proj.id)).ok() ?? .None
+        out.push(proj)
+    }
+    out
+}
+
+/// Changes the fields that are given.
+pub fn update_project(p: nova.protocol.ProjectUpdateParams) -> nova.protocol.Project needs { Db } fails { Error } {
+    if p.id.is_empty() { fail .InvalidInput("project id is required") }
+    let ns = now_ns()
+    with_write(|w: Writer| -> () {
+        let row = w.read_first(project_query(sql"WHERE id = ${p.id}"))?
+        let .Some(r) = row else { fail Error.NotFound("") }
+        let old = project_from_row(r)
+        let name: str = if p.name is .Some(v) { nova.protocol.trim_space(v).to_owned() } else { old.name.clone() }
+        let code: str = if p.code is .Some(v) { std.text.upper(nova.protocol.trim_space(v)) } else { old.code.clone() }
+        let _ = w.write(sql"UPDATE projects
+				      SET name = $name, code = $code, description = ${p.description ?? old.description}, default_branch = ${p.default_branch ?? old.default_branch}, icon = ${p.icon ?? old.icon}, color = ${p.color ?? old.color}, logo_path = ${p.logo_path ?? old.logo_path}, updated_at = $ns
+				      WHERE id = ${p.id}")?
+    })?
+    get_project(p.id)?
+}
+
+/// Archives a project, or removes it for good when `hard`.
+pub fn delete_project(id: str, hard: bool) needs { Db } fails { Error } {
+    let ns = now_ns()
+    let done = if hard {
+        write(sql"DELETE FROM projects WHERE id = $id")?
+    } else {
+        write(sql"UPDATE projects SET archived_at = $ns, updated_at = $ns WHERE id = $id")?
+    }
+    if done.rows == 0 { fail .NotFound("") }
+}
+
+/// Brings an archived project back.
+pub fn restore_project(id: str) -> nova.protocol.Project needs { Db } fails { Error } {
+    if write(sql"UPDATE projects SET archived_at = NULL, updated_at = ${now_ns()} WHERE id = $id")?.rows == 0 { fail .NotFound("") }
+    get_project(id)?
+}
+
+/// Marks a project as used now, and stores its repository's identity unless that's empty.
+pub fn touch_project(id: str, repo_identity: str) needs { Db } fails { Error } {
+    let ns = now_ns()
+    let done = if repo_identity.is_empty() {
+        write(sql"UPDATE projects SET last_touched_at = $ns, updated_at = $ns WHERE id = $id")?
+    } else {
+        write(sql"UPDATE projects SET repo_identity = $repo_identity, last_touched_at = $ns, updated_at = $ns WHERE id = $id")?
+    }
+    if done.rows == 0 { fail .NotFound("") }
+}
+
+// --- Repositories ---
+
+/// Adds a repository to a project, or replaces the one with its id.
+pub fn upsert_project_repo(repo: nova.protocol.ProjectRepo) -> nova.protocol.ProjectRepo needs { Db } fails { Error } {
+    if repo.project_id.is_empty() || repo.local_path.is_empty() { fail .InvalidInput("projectId and localPath are required") }
+    let out = repo.clone()
+    if out.id.is_empty() { out.id = new_id("repo_")? }
+    if out.mode.is_empty() { out.mode = "worktree" }
+    let _ = write(sql"INSERT INTO project_repos (id, project_id, name, repo_full_name, local_path, remote_url, base_branch, mode, position)
+			      VALUES (${out.id}, ${out.project_id}, ${out.name}, ${out.repo_full_name}, ${out.local_path}, ${out.remote_url}, ${out.base_branch}, ${out.mode}, ${out.position})
+			      ON CONFLICT(id) DO UPDATE SET
+			        name = excluded.name,
+			        repo_full_name = excluded.repo_full_name,
+			        local_path = excluded.local_path,
+			        remote_url = excluded.remote_url,
+			        base_branch = excluded.base_branch,
+			        mode = excluded.mode,
+			        position = excluded.position")?
+    out
+}
+
+/// A project's repositories by position.
+pub fn list_project_repos(project_id: str) -> Vec<nova.protocol.ProjectRepo> needs { Db } fails { Error } {
+    let out: Vec<nova.protocol.ProjectRepo> = []
+    for r in read(sql"SELECT id, project_id, name, repo_full_name, local_path, remote_url, base_branch, mode, position
+		FROM project_repos WHERE project_id = $project_id ORDER BY position ASC, name ASC")? {
+        out.push(nova.protocol.ProjectRepo {
+            id: text_at(r, 0),
+            project_id: text_at(r, 1),
+            name: text_at(r, 2),
+            repo_full_name: text_at(r, 3),
+            local_path: text_at(r, 4),
+            remote_url: text_at(r, 5),
+            base_branch: text_at(r, 6),
+            mode: text_at(r, 7),
+            position: int_at(r, 8),
+        })
+    }
+    out
+}
+
+pub fn delete_project_repo(id: str) needs { Db } fails { Error } {
+    if write(sql"DELETE FROM project_repos WHERE id = $id")?.rows == 0 { fail .NotFound("") }
+}
+
+// --- Setup ---
+
+priv fn project_setup(project_id: str) -> Option<nova.protocol.ProjectSetup> needs { Db } fails { Error } {
+    let row = read_first(sql"SELECT project_id, version, hooks_json, install_script, run_script, last_status, last_log, last_run_at, updated_at
+		FROM project_setups WHERE project_id = $project_id")?
+    let .Some(r) = row else { return .None }
+    .Some(nova.protocol.ProjectSetup {
+        project_id: text_at(r, 0),
+        version: int_at(r, 1),
+        hooks: json_at<Vec<nova.protocol.ProjectSetupHook>>(r, 2) ?? [],
+        install_script: text_at(r, 3),
+        run_script: text_at(r, 4),
+        last_status: text_at(r, 5),
+        last_log: text_at(r, 6),
+        last_run_at: opt_time_at(r, 7),
+        updated_at: time_at(r, 8),
+    })
+}
+
+/// A project's setup. Fails with `NotFound` when it has none.
+pub fn get_project_setup(project_id: str) -> nova.protocol.ProjectSetup needs { Db } fails { Error } {
+    let .Some(setup) = project_setup(project_id)? else { fail .NotFound("") }
+    setup.clone()
+}
+
+/// Replaces a project's hooks and scripts and counts up the version.
+pub fn upsert_project_setup(p: nova.protocol.ProjectSetupUpdateParams) -> nova.protocol.ProjectSetup needs { Db } fails { Error } {
+    if p.project_id.is_empty() { fail .InvalidInput("projectId is required") }
+    let hooks = nova.protocol.encode(p.hooks)
+    let _ = write(sql"INSERT INTO project_setups (project_id, version, hooks_json, install_script, run_script, last_status, last_log, last_run_at, updated_at)
+			      VALUES (${p.project_id}, 1, $hooks, ${p.install_script}, ${p.run_script}, 'idle', '', NULL, ${now_ns()})
+			      ON CONFLICT(project_id) DO UPDATE SET
+			        version = project_setups.version + 1,
+			        hooks_json = excluded.hooks_json,
+			        install_script = excluded.install_script,
+			        run_script = excluded.run_script,
+			        updated_at = excluded.updated_at")?
+    get_project_setup(p.project_id)?
+}
+
+/// Records how a run of the setup went. `run_at` is now when it's the zero time.
+pub fn update_project_setup_run_status(project_id: str, status: str, log: str, run_at: nova.protocol.Time) needs { Db } fails { Error } {
+    let at = now()
+    let ran = if run_at.is_zero() { at } else { run_at }
+    if write(sql"UPDATE project_setups SET last_status = $status, last_log = $log, last_run_at = ${time_ns(ran)}, updated_at = ${time_ns(at)} WHERE project_id = $project_id")?.rows == 0 { fail .NotFound("") }
+}
+
+// --- Environment variables ---
+
+priv fn env_var_from_row(r: sql.Record) -> nova.protocol.EnvVar {
+    nova.protocol.EnvVar {
+        id: text_at(r, 0),
+        scope: nova.protocol.EnvVarScope.from_text(text_at(r, 1)),
+        scope_id: text_at(r, 2),
+        key: text_at(r, 3),
+        value: text_at(r, 4),
+        secret: bool_at(r, 5),
+        created_at: time_at(r, 6),
+        updated_at: time_at(r, 7),
+    }
+}
+
+/// The variables of one scope by key. Secret values are blank unless `reveal`.
+pub fn list_env_vars(p: nova.protocol.ProjectEnvListParams) -> Vec<nova.protocol.EnvVar> needs { Db } fails { Error } {
+    let out: Vec<nova.protocol.EnvVar> = []
+    for r in read(sql"SELECT id, scope, scope_id, key, value, secret, created_at, updated_at
+		FROM env_vars WHERE scope = ${p.scope.text()} AND scope_id = ${p.scope_id} ORDER BY key ASC")? {
+        let v = env_var_from_row(r)
+        if v.secret && !p.reveal { v.value = "" }
+        out.push(v)
+    }
+    out
+}
+
+/// Sets a variable in its scope. The result has the value even when it's secret.
+pub fn set_env_var(p: nova.protocol.ProjectEnvSetParams) -> nova.protocol.EnvVar needs { Db } fails { Error } {
+    let key: str = nova.protocol.trim_space(p.key).to_owned()
+    let scope: str = p.scope.text()
+    if scope.is_empty() || key.is_empty() { fail .InvalidInput("env scope and key are required") }
+    let ns = now_ns()
+    let _ = write(sql"INSERT INTO env_vars (id, scope, scope_id, key, value, secret, created_at, updated_at)
+			      VALUES (${new_id("env_")?}, $scope, ${p.scope_id}, $key, ${p.value}, ${p.secret}, $ns, $ns)
+			      ON CONFLICT(scope, scope_id, key) DO UPDATE SET
+			        value = excluded.value,
+			        secret = excluded.secret,
+			        updated_at = excluded.updated_at")?
+    let row = read_first(sql"SELECT id, scope, scope_id, key, value, secret, created_at, updated_at
+		FROM env_vars WHERE scope = $scope AND scope_id = ${p.scope_id} AND key = $key")?
+    let .Some(r) = row else { fail .NotFound("") }
+    env_var_from_row(r)
+}
+
+pub fn delete_env_var(p: nova.protocol.ProjectEnvDeleteParams) needs { Db } fails { Error } {
+    if write(sql"DELETE FROM env_vars WHERE scope = ${p.scope.text()} AND scope_id = ${p.scope_id} AND key = ${p.key}")?.rows == 0 { fail .NotFound("") }
+}
+
+priv fn add_env_scope(mut merged: Map<str, str>, scope: nova.protocol.EnvVarScope, scope_id: str) needs { Db } fails { Error } {
+    for v in list_env_vars(nova.protocol.ProjectEnvListParams { scope: scope.clone(), scope_id: scope_id.clone(), reveal: true })? {
+        merged.insert(v.key.clone(), v.value.clone())
+    }
+}
+
+/// The variables a thread runs with, secrets included: the thread's win over its project's, and
+/// those over the global ones. An empty id skips its scope.
+pub fn resolve_env_vars(project_id: str, thread_id: str) -> Map<str, str> needs { Db } fails { Error } {
+    let merged: Map<str, str> = Map.new()
+    add_env_scope(mut merged, .Global, "")?
+    if !project_id.is_empty() { add_env_scope(mut merged, .Project, project_id)? }
+    if !thread_id.is_empty() { add_env_scope(mut merged, .Thread, thread_id)? }
+    merged
+}
+
+// --- Worktrees ---
+
+priv fn worktree_query(tail: sql.Query) -> sql.Query {
+    sql"SELECT id, project_id, thread_id, name, path, repo_path, branch, base_branch, head_sha, dirty, disk_bytes, archived_at, created_at, updated_at, host_id
+		FROM worktrees $tail"
+}
+
+priv fn worktree_from_row(r: sql.Record) -> nova.protocol.Worktree {
+    nova.protocol.Worktree {
+        id: text_at(r, 0),
+        project_id: text_at(r, 1),
+        thread_id: text_at(r, 2),
+        name: text_at(r, 3),
+        path: text_at(r, 4),
+        repo_path: text_at(r, 5),
+        branch: text_at(r, 6),
+        base_branch: text_at(r, 7),
+        head_sha: text_at(r, 8),
+        dirty: bool_at(r, 9),
+        disk_bytes: int_at(r, 10),
+        archived_at: opt_time_at(r, 11),
+        created_at: time_at(r, 12),
+        updated_at: time_at(r, 13),
+        host_id: text_at(r, 14),
+    }
+}
+
+/// Records a worktree, or replaces the record of the one at its path, which keeps its id.
+pub fn upsert_worktree(wt: nova.protocol.Worktree) -> nova.protocol.Worktree needs { Db } fails { Error } {
+    if wt.path.is_empty() || wt.repo_path.is_empty() { fail .InvalidInput("worktree path and repoPath are required") }
+    let ns = now_ns()
+    let id = if wt.id.is_empty() { new_id("wt_")? } else { wt.id.clone() }
+    let created = if wt.created_at.is_zero() { ns } else { time_ns(wt.created_at) }
+    let host: str = nova.protocol.trim_space(wt.host_id).to_owned()
+    let _ = write(sql"INSERT INTO worktrees
+			      (id, project_id, thread_id, name, path, repo_path, branch, base_branch, head_sha, dirty, disk_bytes, archived_at, created_at, updated_at, host_id)
+			      VALUES ($id, ${null_text(wt.project_id)}, ${wt.thread_id}, ${wt.name}, ${wt.path}, ${wt.repo_path}, ${wt.branch}, ${wt.base_branch}, ${wt.head_sha}, ${wt.dirty}, ${wt.disk_bytes}, ${null_time(wt.archived_at)}, $created, $ns, $host)
+			      ON CONFLICT(path) DO UPDATE SET
+			        project_id = excluded.project_id,
+			        thread_id = excluded.thread_id,
+			        name = excluded.name,
+			        repo_path = excluded.repo_path,
+			        branch = excluded.branch,
+			        base_branch = excluded.base_branch,
+			        head_sha = excluded.head_sha,
+			        dirty = excluded.dirty,
+			        disk_bytes = excluded.disk_bytes,
+			        archived_at = excluded.archived_at,
+			        updated_at = excluded.updated_at,
+			        host_id = excluded.host_id")?
+    get_worktree_by_path(wt.path)?
+}
+
+pub fn get_worktree(id: str) -> nova.protocol.Worktree needs { Db } fails { Error } {
+    let row = read_first(worktree_query(sql"WHERE id = $id"))?
+    let .Some(r) = row else { fail .NotFound("") }
+    worktree_from_row(r)
+}
+
+pub fn get_worktree_by_path(path: str) -> nova.protocol.Worktree needs { Db } fails { Error } {
+    let row = read_first(worktree_query(sql"WHERE path = $path"))?
+    let .Some(r) = row else { fail .NotFound("") }
+    worktree_from_row(r)
+}
+
+/// Worktrees, the last changed first. An empty host or project matches all.
+pub fn list_worktrees(p: nova.protocol.WorktreeListParams) -> Vec<nova.protocol.Worktree> needs { Db } fails { Error } {
+    let conditions: Vec<sql.Query> = []
+    if work_host_condition(p.host_id) is .Some(q) { conditions.push(q.clone()) }
+    if !p.project_id.is_empty() { conditions.push(sql"project_id = ${p.project_id}") }
+    if !p.include_archived { conditions.push(sql"archived_at IS NULL") }
+    let out: Vec<nova.protocol.Worktree> = []
+    for r in read(worktree_query(sql"${work_where(conditions)} ORDER BY updated_at DESC"))? { out.push(worktree_from_row(r)) }
+    out
+}
+
+pub fn archive_worktree(id: str) -> nova.protocol.Worktree needs { Db } fails { Error } {
+    let ns = now_ns()
+    if write(sql"UPDATE worktrees SET archived_at = $ns, updated_at = $ns WHERE id = $id")?.rows == 0 { fail .NotFound("") }
+    get_worktree(id)?
+}
+
+pub fn restore_worktree(id: str) -> nova.protocol.Worktree needs { Db } fails { Error } {
+    if write(sql"UPDATE worktrees SET archived_at = NULL, updated_at = ${now_ns()} WHERE id = $id")?.rows == 0 { fail .NotFound("") }
+    get_worktree(id)?
+}
+
+/// Forgets a worktree. Its files stay.
+pub fn delete_worktree(id: str) needs { Db } fails { Error } {
+    if write(sql"DELETE FROM worktrees WHERE id = $id")?.rows == 0 { fail .NotFound("") }
+}
