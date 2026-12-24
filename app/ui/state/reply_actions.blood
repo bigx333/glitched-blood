@@ -1,0 +1,153 @@
+/// Buttons an agent puts under its reply to start a thread or subagent.
+namespace nova.ui.state
+
+/// The message that shows an action: the one it names, else the last reply of its run.
+priv fn action_host(messages: [nova.protocol.Message], a: nova.protocol.ReplyAction) -> Option<u64> {
+    if a.message_id != "" { for i in 0..messages.len() { if messages[i].id == a.message_id { return .Some(i) } } }
+    if a.run_id == "" { return .None }
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        if messages[i].role == .Assistant && messages[i].run_id == a.run_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Merges one snapshot of an action. A stale one never takes back a started action.
+pub fn AppState.apply_reply_action(mut app: AppState, a: nova.protocol.ReplyAction) {
+    if a.thread_id == "" || a.id == "" { return }
+    let merged = nova.protocol.merge_reply_actions(app.reply_actions.of(a.thread_id), [a.clone()])
+    app.reply_actions.put(a.thread_id, move merged)
+    app.messages.edit(a.thread_id) { mut list =>
+        if action_host(list, a) is .Some(i) { list[i].actions = nova.protocol.merge_reply_actions(list[i].actions, [a.clone()]) }
+    }
+    app.touch(.Messages)
+}
+
+/// The IDs of the actions the texts place inline, as `[Label](action:<id>)`.
+priv fn inline_actions(messages: [nova.protocol.Message]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for m in messages { for id in nova.protocol.extract_reply_action_link_ids(m.text) { let _ = out.insert(id.clone()) } }
+    out
+}
+
+/// The actions in the row under a message: those it hosts and doesn't already show inline.
+pub fn AppState.message_actions(app: AppState, thread_id: str, message_id: str) -> Vec<nova.protocol.ReplyAction> {
+    let messages = app.messages.of(thread_id)
+    let out: Vec<nova.protocol.ReplyAction> = []
+    for a in app.reply_actions.of(thread_id) { if action_host(messages, a) is .Some(i) && messages[i].id == message_id { out.push(a.clone()) } }
+    if out.is_empty() { return out }
+    for i in 0..messages.len() {
+        if messages[i].id == message_id {
+            let inline = inline_actions(messages[i..i + 1])
+            out.retain({ a => !inline.contains(a.id) })
+            break
+        }
+    }
+    out
+}
+
+/// The actions no loaded message shows, for the end of the timeline.
+pub fn AppState.loose_actions(app: AppState, thread_id: str) -> Vec<nova.protocol.ReplyAction> {
+    let messages = app.messages.of(thread_id)
+    let out = [a.clone() for a in app.reply_actions.of(thread_id) if action_host(messages, a) is .None]
+    if out.is_empty() { return out }
+    let inline = inline_actions(messages)
+    out.retain({ a => !inline.contains(a.id) })
+    out
+}
+
+pub fn AppState.reply_action(app: AppState, thread_id: str, action_id: str) -> Option<nova.protocol.ReplyAction> {
+    for a in app.reply_actions.of(thread_id) { if a.id == action_id { return .Some(a.clone()) } }
+    .None
+}
+
+/// Handles a press. A started action opens its thread; any other starts once, and the user stays
+/// where they are.
+pub fn AppState.press_reply_action(mut app: AppState, thread_id: str, action_id: str) {
+    if action_id == "" { return }
+    if app.reply_action(thread_id, action_id) is .Some(a) && a.state == .Started && a.started_thread_id != "" {
+        app.open_thread(a.started_thread_id)
+        return
+    }
+    if !app.pressing_actions.insert(action_id.clone()) { return }
+    app.touch(.Messages)
+    app.order(.PressAction { thread_id: thread_id.clone(), action_id: action_id.clone() })
+}
+
+priv fn action_pressed(mut app: AppState, thread_id: str, action_id: str, reply: Result<nova.protocol.ReplyActionPressResult, nova.ui.backend.CallError>) {
+    let _ = app.pressing_actions.remove(action_id)
+    app.touch(.Messages)
+    match reply {
+        .Err(e) => {
+            let label = match app.reply_action(thread_id, action_id) { .Some(a) => first_text([a.label.clone(), "action"]), .None => "action" }
+            let _ = app.toast(.Error, "Couldn't start $label", "$e")
+        },
+        .Ok(r) => {
+            if r.thread is .Some(t) { app.upsert_thread(t) }
+            let a = r.action.clone()
+            if a.thread_id == "" { a.thread_id = thread_id.clone() }
+            app.apply_reply_action(a)
+        },
+    }
+}
+
+/// The subagents directly under a thread, oldest first.
+pub fn AppState.subagents_of(app: AppState, thread_id: str) -> Vec<nova.protocol.Thread> {
+    if thread_id == "" { return [] }
+    let out = app.subagents.filter({ t => t.kind == .Subagent && t.parent_thread_id == thread_id && t.id != thread_id && !t.archived })
+    out.sort_by { a, b => match a.created_at.cmp(b.created_at) { .Equal => a.id.cmp(b.id), c => c } }
+    out
+}
+
+/// What an action's button shows. From `Running` on, it follows the thread it started.
+@derive(Copy, Eq, Show)
+pub enum ActionPhase { Ready, Pressing, Failed, Running, Waiting, Errored, Done }
+
+/// Whether a press opens the started thread.
+pub fn ActionPhase.started(p: ActionPhase) -> bool { p == .Running || p == .Waiting || p == .Errored || p == .Done }
+
+pub fn AppState.action_phase(app: AppState, a: nova.protocol.ReplyAction) -> ActionPhase {
+    if a.state == .Started && a.started_thread_id != "" {
+        let .Some(t) = app.find_thread(a.started_thread_id) else { return .Done }
+        return if t.status == .Error { .Errored } else if app.needs_you(t) { .Waiting } else if t.status == .Working || t.active_run_id != "" { .Running } else { .Done }
+    }
+    if app.pressing_actions.contains(a.id) { .Pressing } else if a.state == .Failed { .Failed } else { .Ready }
+}
+
+/// How an action's button looks: blue for a thread and violet for a subagent, then the color and
+/// sign of what became of it.
+pub fn action_pill(a: nova.protocol.ReplyAction, phase: ActionPhase) -> nova.theme.ActionPill {
+    let subagent = a.target == .Subagent
+    let tone: nova.theme.Tone = if subagent { .Accent } else { .Info }
+    let glyph: nova.theme.ActionGlyph = if subagent { .Subagent } else { .Play }
+    match phase {
+        .Ready => {},
+        .Pressing => { tone = .Neutral; glyph = .Spinner },
+        .Running => glyph = .Spinner,
+        .Done => { tone = .Success; glyph = .Check },
+        .Waiting => { tone = .Warning; glyph = .Dot },
+        .Failed | .Errored => { tone = .Danger; glyph = .Alert },
+    }
+    nova.theme.ActionPill { label: a.label.clone(), tooltip: action_tooltip(a, phase), tone, glyph, disabled: phase == .Pressing }
+}
+
+/// What pressing an action starts.
+pub fn action_target(a: nova.protocol.ReplyAction) -> str { if a.target == .Subagent { "Subagent" } else { "Thread" } }
+
+pub fn action_tooltip(a: nova.protocol.ReplyAction, phase: ActionPhase) -> str {
+    let target = std.text.lower(action_target(a))
+    match phase {
+        .Pressing => "Starting $target…",
+        .Failed => "${first_text([a.error.clone(), "Couldn't start"])} · Click to retry",
+        .Running => "Working · Click to open",
+        .Waiting => "Needs you · Click to open",
+        .Errored => "Failed · Click to open",
+        .Done => "Done · Click to open",
+        .Ready => {
+            let prompt = one_line(a.prompt)
+            if char_count(prompt) > 140 { prompt = "${first_chars(prompt, 139)}…" }
+            if prompt == "" { "Start as new $target" } else { "Start as new $target · $prompt" }
+        },
+    }
+}

@@ -1,0 +1,237 @@
+/// The hub's event stream, projected onto the state.
+namespace nova.ui.state
+
+/// Records that the event stream started again.
+pub fn AppState.note_stream_started(mut app: AppState) {
+    app.event_stream_seq += 1
+    app.touch(.Connection)
+}
+
+pub fn AppState.apply_event(mut app: AppState, ev: nova.protocol.RealtimeEvent) {
+    match ev.r#type {
+        .Hint => if ev.hint is .Some(h) { app.apply_hint(h) },
+        .Delta => if ev.delta is .Some(d) {
+            if d.seq > app.last_event_seq { app.last_event_seq = d.seq }
+            apply_delta(mut app, d)
+            app.touch(.Messages)
+            app.touch(.Threads)
+        },
+        _ => {},
+    }
+}
+
+/// Applies a change notice: what was deleted goes at once, and the areas hear the rest.
+pub fn AppState.apply_hint(mut app: AppState, h: nova.protocol.HintEvent) {
+    if h.seq > app.last_event_seq { app.last_event_seq = h.seq }
+    app.dirty_tables.insert(h.table.clone(), h.seq)
+    let id = trimmed(h.entity_id)
+    let deleted = h.op == .Delete
+    if h.table == nova.protocol.TABLE_PR_AUTOPILOT { if app.autopilots.contains_str(h.entity_id) { app.order(.Autopilot { thread_id: h.entity_id.clone(), call: .Get }) } }
+    else if h.table == nova.protocol.TABLE_THREADS { if deleted { app.remove_thread(first_text([id, h.scopes.thread_id.clone()])) } }
+    else if h.table == nova.protocol.TABLE_PROJECTS { if deleted { let _ = app.remove_project(id) } }
+    else if h.table == nova.protocol.TABLE_SANDBOXES { if deleted { app.remove_sandbox(id) } }
+    else if h.table == nova.protocol.TABLE_HOSTS { if deleted { app.remove_host(first_text([id, h.scopes.host_id.clone()])) } }
+    else if h.table == nova.protocol.TABLE_THREAD_ARTIFACTS {
+        app.artifacts_seq += 1
+        app.touch(.Artifacts)
+    } else if h.table == nova.protocol.TABLE_VISUAL_ARTIFACTS {
+        let thread_id = trimmed(h.scopes.thread_id)
+        if deleted { let _ = app.visuals.remove(id) }
+        else if thread_id != "" { app.order(.ThreadVisuals(thread_id)) }
+        else if id != "" { app.order(.Visual(id)) }
+    }
+    app.tell(.Hint(h.clone()))
+    app.touch(.Data)
+    app.touch(.Threads)
+}
+
+/// The typed payload, or the raw one when only that came.
+@inline
+priv fn payload<T: nova.protocol.Wire + std.Clone>(typed: Option<T>, raw: nova.protocol.RawJson) -> Option<T> {
+    if typed is .Some(x) { return .Some(x.clone()) }
+    if raw.is_none() { .None } else { (try raw.decode<T>()).ok() }
+}
+
+priv fn apply_delta(mut app: AppState, d: nova.protocol.DeltaEvent) {
+    let tid = d.thread_id.clone()
+    match d.kind {
+        .RunStart => run_started(mut app, d),
+        .RunEnd => run_ended(mut app, d),
+        .TurnStart => {
+            let _ = app.update_first(tid) { mut t => t.status = .Working }
+            if d.turn_start is .Some(ts) && ts.message_id != "" {
+                settle_other_replies(mut app, tid, d.run_id)
+                edit_reply(mut app, tid, d.run_id, ts.message_id, d.timestamp) { mut _m => }
+            }
+        },
+        .TurnEnd => {
+            if d.turn_end is .Some(te) && te.message_id != "" {
+                let now = app.now
+                edit_reply(mut app, tid, d.run_id, te.message_id, d.timestamp) { mut m =>
+                    m.status = if te.outcome == "aborted" || te.outcome == "error" { te.outcome.clone() } else { "complete" }
+                    if te.usage is .Some(u) { m.usage = .Some(u) }
+                    m.updated_at = now
+                }
+                let slot = app.settled.ensure(tid.clone(), Set.new())
+                app.settled.with_value_mut(slot) { mut ids => { let _ = ids.insert(te.message_id.clone()) } }
+            }
+            let _ = app.update_first(tid) { mut t => if t.status == .Working { t.status = .Idle } }
+        },
+        .TextDelta => if d.text is .Some(x) {
+            let now = app.now
+            edit_reply(mut app, tid, d.run_id, x.message_id, d.timestamp) { mut m =>
+                m.text.push(x.delta)
+                m.status = if x.done { "complete" } else { "streaming" }
+                m.updated_at = now
+            }
+        },
+        .ReasoningDelta => if d.reasoning is .Some(x) {
+            let now = app.now
+            edit_reply(mut app, tid, d.run_id, x.message_id, d.timestamp) { mut m =>
+                m.reasoning.push(x.delta)
+                m.updated_at = now
+            }
+        },
+        .ToolActivity => if d.tool_activity is .Some(x) { tool_activity(mut app, tid, d.run_id, x) },
+        .CommandOutput => if d.command_output is .Some(o) {
+            let slot = app.command_outputs.ensure(o.item_id.clone(), "")
+            app.command_outputs.with_value_mut(slot) { mut text => if o.replace { text = o.chunk.clone() } else { text.push(o.chunk) } }
+        },
+        .RuntimeRequest => if d.runtime_request is .Some(x) {
+            let id = if x.request.thread_id != "" { x.request.thread_id.clone() } else { tid }
+            let list = app.runtime_requests.take(id)
+            upsert(mut list, x.request, false) { r => r.id == x.request.id }
+            app.runtime_requests.put(id, move list)
+            app.note_requests_changed(id)
+            if x.request.status == .Pending { let _ = app.suggestions.remove(id) }
+            sync_attention(mut app, id)
+        },
+        .ReplyAction => if d.reply_action is .Some(x) {
+            let a = x.action.clone()
+            if a.thread_id == "" { a.thread_id = move tid }
+            app.apply_reply_action(a)
+        },
+        .TerminalData => if d.terminal_data is .Some(x) { app.tell(.TerminalData(x.clone())) },
+        .TerminalExit => if d.terminal_exit is .Some(x) { app.tell(.TerminalExit(x.clone())) },
+        .GitChange => if d.git_change is .Some(g) {
+            for t in mut app.threads {
+                if t.worktree_path != "" && t.worktree_path == g.worktree_path {
+                    if g.branch != "" { t.branch = g.branch.clone() }
+                    if g.diff_stat is .Some(s) { t.diff_stat = .Some(s) }
+                }
+            }
+            app.tell(.GitChanged(g.clone()))
+        },
+        .FSChange => if d.fs_change is .Some(x) { app.tell(.FilesChanged(x.clone())) },
+        .AutomationRun => if d.automation_run is .Some(x) {
+            let run = x.run.clone()
+            let runs = app.automation_runs.take(run.automation_id)
+            upsert(mut runs, run, true) { r => r.id == run.id }
+            app.automation_runs.put(run.automation_id, move runs)
+            for a in mut app.automations {
+                if a.id == run.automation_id {
+                    a.last_run_status = run.status.text()
+                    a.last_run_at = .Some(run.started_at)
+                }
+            }
+        },
+        .Notification => if d.notification is .Some(x) {
+            let n = x.notification.clone()
+            app.upsert_notification(n)
+            // An error already showed its toast.
+            if !n.read && n.kind != "error" { toast_notification(mut app, n) }
+            app.tell(.Notified(n))
+        },
+        .CLIUpdatesAvailable => if payload(d.cli_updates, d.payload) is .Some(r) { app.apply_cli_updates(r.updates.items) },
+        .Launch => if d.launch is .Some(l) { app.apply_launch(l) },
+        .ProviderRateLimits => if payload(d.rate_limits, d.payload) is .Some(rl) {
+            // Another hub's events arrive stamped with its host.
+            let host = trimmed(d.host_id)
+            app.upsert_rate_limits(if host != "" { nova.protocol.ProviderRateLimits { host_id: host, ..rl.clone() } } else { rl.clone() })
+        },
+        .PromptSuggestion => if payload(d.prompt_suggestion, d.payload) is .Some(s) { app.set_suggestion(first_text([s.thread_id.clone(), tid]), s) },
+        _ => {},
+    }
+}
+
+/// Changes the copy of a thread that `find_thread` finds.
+priv fn AppState.update_first(mut app: AppState, id: str, change: |mut nova.protocol.Thread| -> ()) {
+    if app.threads.find_index({ t => t.id == id }) is .Some(i) { change(mut app.threads[i]) }
+    else if app.captains.find_index({ t => t.id == id }) is .Some(i) { change(mut app.captains[i]) }
+    else if app.subagents.find_index({ t => t.id == id }) is .Some(i) { change(mut app.subagents[i]) }
+}
+
+priv fn run_started(mut app: AppState, d: nova.protocol.DeltaEvent) {
+    let _ = app.thread_errors.remove(d.thread_id)
+    let _ = app.suggestions.remove(d.thread_id)
+    settle_other_replies(mut app, d.thread_id, d.run_id)
+    let _ = app.update_listed(d.thread_id) { mut t =>
+        if t.subagent is .Some(s) { t.subagent = .Some(nova.protocol.SubagentSummary { status: .Working, prompt: "", ..s.clone() }) }
+        t.status = .Working
+        t.last_error = ""
+        if d.run_start is .Some(r) {
+            t.active_run_id = r.run_id.clone()
+            if r.model_id != "" { t.model_id = r.model_id.clone() }
+            if r.provider_id != "" { t.provider_id = r.provider_id.clone() }
+        }
+    }
+}
+
+priv fn run_ended(mut app: AppState, d: nova.protocol.DeltaEvent) {
+    let tid = d.thread_id.clone()
+    expire_thread(mut app.limits, tid)
+    let run_id = if d.run_end is .Some(e) && e.run_id != "" { e.run_id.clone() } else { d.run_id.clone() }
+    // A late end of an earlier run must not end the one now active.
+    if run_id != "" && app.find_thread(tid) is .Some(t) && t.active_run_id != "" && t.active_run_id != run_id { return }
+    let status: Option<nova.protocol.RunStatus> = match d.run_end { .Some(e) => .Some(e.status.clone()), .None => .None }
+    let failed = status == .Some(.Failed)
+    let error = if failed && d.run_end is .Some(e) { trimmed(e.error) } else { "" }
+    if error != "" { app.thread_errors.insert(tid.clone(), error.clone()) }
+    else if status == .Some(.Completed) { let _ = app.thread_errors.remove(tid) }
+    // A subagent whose own subagents still run is waiting for them.
+    let children_busy = app.subagents.find_index({ c => c.parent_thread_id == tid && !c.archived && c.subagent is .Some(s) && (s.status == .Working || s.status == .Waiting) }) is .Some(_)
+    let now = app.now
+    let _ = app.update_listed(tid) { mut t =>
+        if t.subagent is .Some(s) && status is .Some(st) {
+            let next: nova.protocol.SubagentStatus = if children_busy { .Waiting } else if st == .Completed { .Done } else if st == .Failed { .Failed } else { .Idle }
+            t.subagent = .Some(nova.protocol.SubagentSummary { status: next, ..s.clone() })
+        }
+        t.active_run_id = ""
+        t.status = if failed { .Error } else { .Idle }
+        if !failed { t.last_error = "" } else if error != "" { t.last_error = error.clone() }
+        t.updated_at = now
+    }
+    if status == .Some(.Completed) && app.preferences.completion_sound != "" { app.order(.PlaySound(app.preferences.completion_sound.clone())) }
+}
+
+priv fn set_text(mut to: str, from: str) { if from != "" { to = from.clone() } }
+
+priv fn tool_activity(mut app: AppState, thread_id: str, run_id: str, x: nova.protocol.ToolActivityDelta) {
+    let now = app.now
+    let items = app.turn_items.take(thread_id)
+    let i = match items.find_index({ t => t.id == x.item_id }) {
+        .Some(i) => i,
+        .None => {
+            items.push(nova.protocol.TurnItem {
+                id: x.item_id.clone()
+                thread_id: thread_id.clone()
+                run_id: run_id.clone()
+                ordinal: items.len().to_i64()
+                kind: x.kind.clone()
+                tool_call_id: x.tool_call_id.clone()
+                created_at: now
+            })
+            items.len() - 1
+        },
+    }
+    items[i].phase = x.phase.clone()
+    set_text(mut items[i].title, x.title)
+    set_text(mut items[i].tool_name, x.tool_name)
+    set_text(mut items[i].input_summary, x.input)
+    set_text(mut items[i].output_preview, x.preview)
+    set_text(mut items[i].error, x.error)
+    if x.duration_ms > 0 { items[i].duration_ms = x.duration_ms }
+    if x.touched_paths.len() > 0 { items[i].touched_paths = x.touched_paths.clone() }
+    items[i].updated_at = now
+    app.turn_items.put(thread_id, move items)
+}

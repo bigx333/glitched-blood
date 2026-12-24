@@ -1,0 +1,274 @@
+/// Launches: threads and Captains the hub is still setting up. The hub does the work and keeps
+/// the record; here each shows as a placeholder thread the user can already open.
+namespace nova.ui.state
+
+pub const LAUNCH_CALL_LIMIT: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+/// How long a launch is sent again while the hub can't be reached.
+priv const DELIVERY_NS: i64 = 180_000_000_000
+/// Newer than any record, so those of a launch dismissed here stay hidden.
+priv const DISMISSED: i64 = std.i64.MAX
+
+/// A launch, mirrored from the hub.
+@derive(Eq)
+pub struct PendingLaunch {
+    pub launch: nova.protocol.Launch
+    pub host_label: str = ""
+    /// What this window asked for, when it started the launch
+    pub request: Option<nova.protocol.LaunchStartParams> = .None
+    pub started_here: bool = false
+    /// When the request was first sent
+    pub sent_at: nova.protocol.Time = nova.protocol.Time {}
+    /// When the hub's record last arrived
+    pub confirmed_at: Option<nova.protocol.Time> = .None
+}
+
+pub fn PendingLaunch.failed(p: PendingLaunch) -> bool { p.launch.status == .Failed }
+
+pub struct Launches {
+    pub pending: Map<str, PendingLaunch> = Map.new()
+    /// The newest record seen of each launch
+    priv revs: Map<str, i64> = Map.new()
+    /// The thread each finished launch made
+    priv made: Map<str, str> = Map.new()
+    /// Whether the hub's launches have been read
+    pub listed: bool = false
+}
+
+/// Whether an ID is a placeholder's.
+pub fn is_pending_id(id: str) -> bool { id.starts_with("pending-") }
+
+pub fn AppState.pending_launch(app: AppState, id: str) -> Option<view PendingLaunch> from { app } { app.launches.pending.get_view_str(id) }
+
+/// Asks the hub to set up a thread or Captain and opens its placeholder at once. Returns the
+/// placeholder's ID; `launched_thread` gives the thread once there is one.
+pub fn AppState.start_launch(mut app: AppState, move params: nova.protocol.LaunchStartParams) -> str {
+    app.last_id += 1
+    let id = "pending-${app.now.unix_nanos()}-${app.last_id}"
+    params.id = id.clone()
+    let launch = nova.protocol.new_launch(params, app.now)
+    show_launch(mut app, PendingLaunch { launch: move launch, request: .Some(params.clone()), started_here: true, sent_at: app.now })
+    app.open_thread(id)
+    app.order(.StartLaunch { params: move params })
+    id
+}
+
+/// Puts a launch and its placeholder thread, with its prompt, in the lists.
+priv fn show_launch(mut app: AppState, move p: PendingLaunch) {
+    let l = p.launch.clone()
+    p.host_label = app.host_name(l.host_id)
+    let failed = p.failed()
+    app.launches.pending.insert(l.id.clone(), move p)
+    if failed { app.thread_errors.insert(l.id.clone(), l.error.clone()) } else { let _ = app.thread_errors.remove(l.id) }
+    app.upsert_thread(nova.protocol.Thread {
+        id: l.id.clone()
+        kind: l.kind.clone()
+        title: l.title.clone()
+        status: if failed { .Error } else { .Working }
+        last_error: if failed { l.error.clone() } else { "" }
+        host_id: l.host_id.clone()
+        project_id: l.project_id.clone()
+        worktree_mode: l.worktree_mode.clone()
+        branch: l.branch.clone()
+        provider_id: l.provider_id.clone()
+        model_id: l.model_id.clone()
+        created_at: l.started_at
+        updated_at: l.started_at
+    })
+    let prompt = trimmed(l.prompt)
+    if prompt != "" && app.messages.of(l.id).len() == 0 {
+        app.messages.put(l.id, [nova.protocol.Message {
+            id: "msg-init-${l.id}"
+            thread_id: l.id.clone()
+            role: .User
+            status: "complete"
+            text: prompt
+            active_version: 1
+            version_count: 1
+            created_at: l.started_at
+            updated_at: l.started_at
+        }])
+    }
+    app.touch(.Messages)
+}
+
+/// The hub answered a start, or couldn't be reached. It starts an ID only once, so sending the
+/// same one again is safe.
+priv fn launch_started(mut app: AppState, params: nova.protocol.LaunchStartParams, reply: Result<nova.protocol.Launch, nova.ui.backend.CallError>) {
+    let .Some(p) = app.launches.pending.get_cloned_str(params.id) else { return }
+    if !(p.request is .Some(_)) { return }
+    match reply {
+        .Ok(l) => app.apply_launch(l),
+        .Err(e) => {
+            if e is .Lost { .. } && app.now.sub(p.sent_at) < DELIVERY_NS {
+                app.order(.StartLaunch { params: params.clone(), wait_ms: 1000 })
+                return
+            }
+            // The event stream can bring the record before the reply is lost.
+            if p.confirmed_at is .None {
+                fail_launch(mut app, params.id, launch_delivery_error(e))
+                toast_launch_failure(mut app, params.id)
+            }
+        },
+    }
+}
+
+priv fn launch_delivery_error(e: nova.ui.backend.CallError) -> str {
+    match e {
+        .Rpc { code, message, .. } => if code == "not_found" && message.contains(nova.protocol.METHOD_LAUNCH_START) {
+            "This hub runs an older novad that cannot launch threads for this app. Update novad on the hub."
+        } else { message.clone() },
+        _ => "Could not reach the hub: $e",
+    }
+}
+
+/// Marks a launch this window couldn't deliver as failed, keeping its placeholder open.
+priv fn fail_launch(mut app: AppState, id: str, message: str) {
+    let .Some(p) = app.launches.pending.get_cloned_str(id) else { return }
+    p.launch.fail_with(message, app.now)
+    show_launch(mut app, move p)
+}
+
+/// Has the hub run a failed launch again.
+pub fn AppState.retry_launch(mut app: AppState, id: str) {
+    let .Some(p) = app.launches.pending.get_cloned_str(id) else { return }
+    if !p.failed() { return }
+    if p.confirmed_at is .None && p.request is .Some(params) {
+        let params = params.clone()
+        show_launch(mut app, PendingLaunch { launch: nova.protocol.new_launch(params, app.now), sent_at: app.now, ..move p })
+        app.order(.StartLaunch { params: move params })
+        return
+    }
+    app.order(.RetryLaunch(id.clone()))
+}
+
+priv fn launch_retried(mut app: AppState, id: str, reply: Result<nova.protocol.Launch, nova.ui.backend.CallError>) {
+    match reply {
+        .Err(e) => { let _ = app.toast(.Error, "Retry failed", "$e") },
+        .Ok(l) => {
+            if app.launches.pending.index_of_str_opt(id) is .Some(i) { app.launches.pending.with_value_mut(i) { mut p => p.started_here = true } }
+            app.apply_launch(l)
+        },
+    }
+}
+
+/// Removes a launch and its placeholder, and has the hub stop and forget it.
+pub fn AppState.dismiss_launch(mut app: AppState, id: str) {
+    if id == "" { return }
+    app.launches.revs.insert(id.clone(), DISMISSED)
+    app.remove_thread(id)
+    app.order(.DismissLaunch(id.clone()))
+}
+
+/// Mirrors a record of the hub's, whoever started the launch. A late one is dropped.
+pub fn AppState.apply_launch(mut app: AppState, l: nova.protocol.Launch) {
+    if l.id == "" || l.rev <= (app.launches.revs.get_cloned_str(l.id) ?? 0) { return }
+    app.launches.revs.insert(l.id.clone(), l.rev)
+    let known = app.launches.pending.get_cloned_str(l.id)
+    match l.status {
+        .Dismissed => { if known is .Some(_) { app.remove_thread(l.id) } },
+        .Done => {
+            let .Some(made) = l.thread else { return }
+            app.launches.made.insert(l.id.clone(), made.id.clone())
+            // The cached thread is newer than the record, which has it as it was made.
+            let th = match app.find_thread(made.id) { .Some(cur) => cur.to_owned(), .None => made.clone() }
+            if known is .Some(p) {
+                finish_launch(mut app, l.id, th)
+                if p.started_here && p.launch.kind == .Captain { let _ = app.toast(.Success, "Captain created", th.title) }
+            }
+            app.touch(.Threads)
+            app.touch(.Nav)
+        },
+        _ => {
+            let was_failed = known is .Some(p) && p.failed()
+            let started_here = known is .Some(p) && p.started_here
+            let request: Option<nova.protocol.LaunchStartParams> = match known { .Some(p) => p.request.clone(), .None => .None }
+            let sent_at = match known { .Some(p) => p.sent_at, .None => nova.protocol.Time {} }
+            show_launch(mut app, PendingLaunch { launch: l.clone(), request: move request, started_here, sent_at, confirmed_at: .Some(app.now) })
+            if l.status == .Failed && !was_failed && started_here { toast_launch_failure(mut app, l.id) }
+        },
+    }
+}
+
+/// Mirrors the hub's list of launches, asked for at `asked`.
+pub fn AppState.apply_launches(mut app: AppState, launches: [nova.protocol.Launch], asked: nova.protocol.Time) {
+    let seen: Set<str> = Set.new()
+    for l in launches {
+        let _ = seen.insert(l.id.clone())
+        // The hub missed the dismissal.
+        if app.launches.revs.get_cloned_str(l.id) == .Some(DISMISSED) { app.order(.DismissLaunch(l.id.clone())) }
+        app.apply_launch(l)
+    }
+    for id in app.launches.pending.keys() {
+        // Dismissed elsewhere while this window was away.
+        if !seen.contains(id) && app.launches.pending.get_view_str(id) is .Some(p) && p.confirmed_at is .Some(at) && at < asked { app.remove_thread(id) }
+    }
+    app.launches.listed = true
+    app.touch(.Threads)
+    app.touch(.Data)
+}
+
+/// The thread behind a placeholder's ID: the thread once launched, the placeholder itself while
+/// it is setting up, and `""` when the launch is gone. Any other ID is returned as it is.
+pub fn AppState.launched_thread(app: AppState, id: str) -> str {
+    if !is_pending_id(id) { return id.clone() }
+    if app.launches.made.get_view_str(id) is .Some(made) { return made.to_owned() }
+    if app.launches.pending.contains_str(id) || !app.launches.listed { id.clone() } else { "" }
+}
+
+priv fn toast_launch_failure(mut app: AppState, id: str) {
+    let .Some(p) = app.launches.pending.get_cloned_str(id) else { return }
+    let _ = app.toast(.Error, if p.launch.kind == .Captain { "Could not launch Captain" } else { "Could not start thread" }, p.launch.error)
+}
+
+/// Puts back the placeholders a fresh thread list from the hub replaced.
+pub fn AppState.restore_placeholders(mut app: AppState) {
+    for p in app.launches.pending.values() { if !app.has_thread(p.launch.id) { show_launch(mut app, p.clone()) } }
+}
+
+/// The step a launch is at, or the one it failed at.
+pub fn AppState.launch_step(app: AppState, id: str) -> str {
+    let .Some(p) = app.pending_launch(id) else { return "" }
+    let steps = p.launch.steps.view_of()
+    let want: nova.protocol.LaunchStepStatus = if p.failed() { .Error } else { .Running }
+    // The hub's finer steps follow the one they belong to, so the last match says the most.
+    let i = steps.len()
+    while i > 0 {
+        i -= 1
+        if steps[i].status == want && trimmed(steps[i].label) != "" { return steps[i].label.clone() }
+    }
+    if p.failed() { return "Setup failed" }
+    for s in steps { if s.status == .Pending && trimmed(s.label) != "" { return s.label.clone() } }
+    "Setting up…"
+}
+
+/// Turns a placeholder into its thread everywhere it shows, without closing anything.
+priv fn finish_launch(mut app: AppState, pending: str, th: nova.protocol.Thread) {
+    let id = th.id.clone()
+    let _ = app.launches.pending.remove(pending)
+    let _ = app.thread_errors.remove(pending)
+    app.threads.retain({ t => t.id != pending })
+    app.captains.retain({ t => t.id != pending })
+    app.upsert_thread(th)
+    let seeded = app.messages.take(pending)
+    if app.messages.of(id).len() == 0 && seeded.len() > 0 {
+        let moved = [nova.protocol.Message { thread_id: id.clone(), ..m.clone() } for m in seeded]
+        app.messages.put(id, move moved)
+    }
+    app.turn_items.forget(pending)
+    app.runtime_requests.forget(pending)
+    app.queued.forget(pending)
+    if app.layouts.remove(pending) is .Some(l) && !app.layouts.contains_str(id) { app.layouts.insert(id.clone(), l.clone()) }
+    let title = if th.title != "" { th.title.clone() } else { app.route_title(Route.to(.Thread, id)) }
+    for tab in mut app.tabs { follow_launch(mut tab, pending, id, title) }
+    for tab in mut app.closed_tabs { follow_launch(mut tab, pending, id, title) }
+    if app.last_thread_id == pending { app.last_thread_id = move id }
+    app.touch_all()
+}
+
+priv fn follow_launch(mut tab: Tab, pending: str, id: str, title: str) {
+    if shows_thread(tab.route, pending) {
+        tab.route.id = id.clone()
+        tab.title = title.clone()
+    }
+    for r in mut tab.history { if shows_thread(r, pending) { r.id = id.clone() } }
+}

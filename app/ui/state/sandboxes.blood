@@ -1,0 +1,106 @@
+/// Sandboxes that sleep, and waking them.
+namespace nova.ui.state
+
+/// How long waking a Boat machine may take: archiving in progress can run two minutes before the
+/// machine even starts.
+pub const BOAT_WAKE_LIMIT: std.time.Duration = std.time.Duration { ns: 360_000_000_000 }
+
+priv fn run_sandbox(move sb: nova.protocol.SandboxInstance, start: bool) -> Done needs { nova.ui.backend.Backend } {
+    let params = nova.protocol.SandboxActionParams { provider_id: sb.provider_id.clone(), sandbox_id: sb.id.clone(), host_id: sb.host_id.clone() }
+    let boat = sb.provider_id == .Boat
+    let limit = if !start { std.time.seconds(15) } else if boat { BOAT_WAKE_LIMIT } else { SANDBOX_LIMIT }
+    let asked = sb.host_id.clone()
+    try {
+        if start {
+            let updated: nova.protocol.SandboxInstance = nova.ui.backend.call(nova.protocol.METHOD_SANDBOX_START, params, limit)?
+            if updated.id != "" { sb = move updated } else { sb.state = "running" }
+        } else {
+            nova.ui.backend.run(nova.protocol.METHOD_SANDBOX_STOP, params, limit)?
+            sb.state = "stopped"
+        }
+    } catch { e => return .Sandbox { sandbox: move sb, start, host: .None, error: .Some(e) } }
+    // Boat says it stopped before it has archived the machine, so ask the host how it is.
+    let host: Option<nova.protocol.Host> = .None
+    if boat && asked != "" {
+        let r: Result<nova.protocol.Host, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_HOST_GET, nova.protocol.HostGetParams { id: asked.clone() }, limit)
+        if r is .Ok(h) && h.id == asked && h.sandbox is .Some(m) {
+            if m.sandbox_state != "" { sb.state = m.sandbox_state.clone() }
+            host = .Some(h.clone())
+        }
+    }
+    .Sandbox { sandbox: move sb, start, host: move host, error: .None }
+}
+
+/// Starts or stops a sandbox.
+pub fn AppState.switch_sandbox(mut app: AppState, sb: nova.protocol.SandboxInstance, start: bool) { app.order(.Sandbox { sandbox: sb.clone(), start }) }
+
+priv fn sandbox_done(mut app: AppState, sb: nova.protocol.SandboxInstance, start: bool, host: Option<nova.protocol.Host>, error: Option<nova.ui.backend.CallError>) {
+    if error is .Some(e) {
+        let _ = app.toast(.Error, if start { "Couldn't start sandbox" } else { "Couldn't stop sandbox" }, "$e")
+        return
+    }
+    app.upsert_sandbox(sb)
+    if host is .Some(h) { app.upsert_host(h); return }
+    if sb.host_id != "" && app.host_index(sb.host_id) is .Some(i) {
+        app.hosts[i].status = if start { .Online } else { .Stopped }
+        if app.hosts[i].sandbox is .Some(m) { app.hosts[i].sandbox = .Some(nova.protocol.HostSandboxMeta { sandbox_state: sb.state.clone(), ..m.clone() }) }
+        app.touch(.Data)
+    }
+}
+
+/// A Boat machine, from its own state and the connection to it. No connection alone doesn't mean
+/// the machine sleeps.
+@derive(Eq, Show)
+pub struct BoatStatus {
+    pub label: str
+    pub detail: str
+    pub tone: nova.theme.Tone
+    pub can_wake: bool = false
+    pub can_connect: bool = false
+    /// Whether loading anything from it must wait
+    pub defer_reads: bool = true
+}
+
+/// The status of a host, or `.None` when it isn't a Boat machine.
+pub fn AppState.boat_status(app: AppState, host_id: str) -> Option<BoatStatus> {
+    if !app.is_remote_host(host_id) || is_cloud_host(host_id) { return .None }
+    let host = app.host(host_id)
+    let meta: Option<nova.protocol.HostSandboxMeta> = match host { .Some(h) => h.sandbox.clone(), .None => .None }
+    let boat = meta is .Some(m) && m.provider_id == .Boat
+    if boat && meta is .Some(m) && m.sandbox_state != "" { return .Some(boat_status_of(m.sandbox_state, host)) }
+    for sb in app.sandboxes { if sb.provider_id == .Boat && (sb.host_id == host_id || sb.id == host_id) { return .Some(boat_status_of(sb.state, host)) } }
+    if boat { .Some(boat_status_of("", host)) } else { .None }
+}
+
+pub fn AppState.boat_sandbox_status(app: AppState, sb: nova.protocol.SandboxInstance) -> Option<BoatStatus> {
+    if sb.provider_id != .Boat { return .None }
+    .Some(boat_status_of(sb.state, if sb.host_id != "" { app.host(sb.host_id) } else { .None }))
+}
+
+pub fn AppState.thread_boat_status(app: AppState, thread_id: str) -> Option<BoatStatus> { app.boat_status(app.thread_host_id(thread_id)) }
+
+/// How long a message to a thread may take: its machine may have to wake first.
+pub fn AppState.message_limit(app: AppState, thread_id: str, usual: std.time.Duration) -> std.time.Duration {
+    if app.thread_boat_status(thread_id) is .Some(_) { BOAT_WAKE_LIMIT } else { usual }
+}
+
+priv fn boat_status_of(state: str, h: Option<view nova.protocol.Host>) -> BoatStatus {
+    let conn: nova.protocol.HostStatus = match h { .Some(h) => h.status.clone(), .None => .Unknown("") }
+    let error = match h { .Some(h) => h.last_error.clone(), .None => "" }
+    let vm = std.text.lower(trimmed(state))
+    let sleeping = vm == "stopped" || vm == "stopping" || conn == .Stopped
+    if vm == "deleted" { return BoatStatus { label: "Deleted", detail: "This machine was deleted on Boat.", tone: .Danger } }
+    if conn == .Error && (sleeping || vm == "starting") {
+        return BoatStatus { label: "Wake failed", detail: if error != "" { error } else { "Boat could not wake this machine. Choose Wake to try again." }, tone: .Danger, can_wake: true }
+    }
+    if vm == "error" { return BoatStatus { label: "Error", detail: error, tone: .Danger } }
+    if conn == .Error { return BoatStatus { label: "Connection failed", detail: error, tone: .Danger, can_connect: true } }
+    if (conn == .Connecting && sleeping) || vm == "starting" { return BoatStatus { label: "Waking", detail: "Waiting for the Boat machine and Nova to be ready.", tone: .Warning } }
+    if vm == "stopping" { return BoatStatus { label: "Going to sleep", detail: "Sending a message will wake this machine after it finishes archiving.", tone: .Warning } }
+    if sleeping { return BoatStatus { label: "Sleeping", detail: "Send a message to wake this machine, or choose Wake to load the conversation first.", tone: .Neutral, can_wake: true } }
+    if conn == .Connecting || conn == .Provisioning { return BoatStatus { label: "Connecting", detail: "Connecting to Nova on Boat.", tone: .Warning } }
+    if conn == .Offline && vm == "running" { return BoatStatus { label: "Awake", detail: "The machine is awake. Send a message or choose Connect to reconnect Nova.", tone: .Warning, can_connect: true } }
+    if conn == .Offline { return BoatStatus { label: "Disconnected", detail: "Nova is offline. Sending a message checks Boat and reconnects.", tone: .Warning, can_connect: true } }
+    if conn == .Online || vm == "running" { return BoatStatus { label: "Awake", detail: "The Boat machine is running.", tone: .Success, defer_reads: false } }
+    BoatStatus { label: "Unknown", detail: "Waiting for machine status from Boat.", tone: .Neutral, defer_reads: false }
+}

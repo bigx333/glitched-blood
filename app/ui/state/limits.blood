@@ -1,0 +1,184 @@
+/// Subscription usage per provider account, and usage per thread.
+namespace nova.ui.state
+
+priv const SECOND: i64 = 1_000_000_000
+/// How often a window in front asks the hub to refresh usage.
+pub const LIMITS_POLL_NS: i64 = 60_000_000_000
+/// How long polls wait after a failed fetch.
+pub const LIMITS_RETRY_NS: i64 = 10_000_000_000
+/// How long a thread's usage is reused.
+pub const THREAD_USAGE_NS: i64 = 30_000_000_000
+/// Where usage bars turn amber and red.
+pub const LIMIT_WARN: f64 = 80.0
+pub const LIMIT_CRITICAL: f64 = 95.0
+
+pub struct Limits {
+    /// By `limits_key`
+    pub accounts: Map<str, nova.protocol.ProviderRateLimits> = Map.new()
+    pub loading: bool = false
+    /// When the hub last answered, and last failed to
+    pub fetched_at: Option<nova.protocol.Time> = .None
+    priv failed_at: Option<nova.protocol.Time> = .None
+    priv threads: Map<str, nova.protocol.UsageThreadResult> = Map.new()
+    priv thread_loading: Set<str> = Set.new()
+    priv thread_at: Map<str, nova.protocol.Time> = Map.new()
+}
+
+priv fn limits_host(host_id: str) -> str { first_text([host_id.clone(), "local"]) }
+pub fn limits_key(host_id: str, provider_id: str) -> str { "${limits_host(host_id)}|${trimmed(provider_id)}" }
+
+pub fn AppState.upsert_rate_limits(mut app: AppState, rl: nova.protocol.ProviderRateLimits) {
+    if trimmed(rl.provider_id) == "" { return }
+    app.limits.accounts.insert(limits_key(rl.host_id, rl.provider_id), nova.protocol.ProviderRateLimits { host_id: limits_host(rl.host_id), ..rl.clone() })
+    app.touch(.Data)
+}
+
+pub fn Limits.of(l: Limits, host_id: str, provider_id: str) -> Option<view nova.protocol.ProviderRateLimits> from { l } { l.accounts.get_view_str(limits_key(host_id, provider_id)) }
+
+/// The accounts of a host, by provider.
+pub fn Limits.of_host(l: Limits, host_id: str) -> Vec<nova.protocol.ProviderRateLimits> {
+    let host = limits_host(host_id)
+    let out = [rl.clone() for rl in l.accounts.values_view() if limits_host(rl.host_id) == host]
+    out.sort_by { a, b => a.provider_id.cmp(b.provider_id) }
+    out
+}
+
+priv fn can_fetch(app: AppState) -> bool { !app.limits.loading && app.connection == .Connected }
+
+/// Fetches usage if it never was, or if it's old and the window is `active`; `force` always
+/// does. After a failure, only `force` skips the wait.
+pub fn AppState.poll_rate_limits(mut app: AppState, active: bool, force: bool) {
+    if !can_fetch(app) { return }
+    let now = app.now
+    let never = app.limits.fetched_at is .None
+    let due = never || (active && app.limits.fetched_at is .Some(at) && now.sub(at) >= LIMITS_POLL_NS)
+    let waiting = app.limits.failed_at is .Some(at) && now.sub(at) < LIMITS_RETRY_NS
+    if !force && (!due || waiting) { return }
+    // The first fetch reads what the hub has; later ones ask it to refresh.
+    fetch_limits(mut app, !never || force)
+}
+
+/// Reads usage from the hub's store, as after every connect: what changed while away is there.
+pub fn AppState.reload_rate_limits(mut app: AppState) { if can_fetch(app) { fetch_limits(mut app, false) } }
+
+/// While no fetch has succeeded: how long until a poll may try again.
+pub fn AppState.rate_limits_retry_in(app: AppState) -> Option<i64> {
+    if !can_fetch(app) || app.limits.fetched_at is .Some(_) { return .None }
+    match app.limits.failed_at { .Some(at) => .Some(std.num.max(LIMITS_RETRY_NS - app.now.sub(at), SECOND)), .None => .None }
+}
+
+priv fn fetch_limits(mut app: AppState, refresh: bool) {
+    app.limits.loading = true
+    app.order(.RateLimits { refresh })
+    app.touch(.Data)
+}
+
+priv fn rate_limits_answered(mut app: AppState, reply: Result<nova.protocol.ProviderRateLimitsResult, nova.ui.backend.CallError>) {
+    app.limits.loading = false
+    app.limits.failed_at = .None
+    match reply {
+        .Ok(r) => {
+            app.limits.fetched_at = .Some(app.now)
+            for rl in r.providers.items { app.upsert_rate_limits(rl) }
+        },
+        // Without a client, or when the hub can't do it, there's nothing to retry until a reconnect.
+        .Err(e) => if !(e is .Unavailable) && !e.is_permanent() { app.limits.failed_at = .Some(app.now) },
+    }
+    app.touch(.Data)
+}
+
+pub fn Limits.thread(l: Limits, thread_id: str) -> Option<view nova.protocol.UsageThreadResult> from { l } { l.threads.get_view_str(thread_id) }
+pub fn Limits.thread_is_loading(l: Limits, thread_id: str) -> bool { l.thread_loading.contains(thread_id) }
+
+/// Loads a thread's usage unless it was loaded just now.
+pub fn AppState.fetch_thread_usage(mut app: AppState, thread_id: str) {
+    let id = trimmed(thread_id)
+    if id == "" || app.limits.thread_loading.contains(id) { return }
+    if app.limits.thread_at.get_cloned_str(id) is .Some(at) && app.now.sub(at) < THREAD_USAGE_NS { return }
+    let _ = app.limits.thread_loading.insert(id.clone())
+    app.order(.ThreadUsage(id))
+    app.touch(.Data)
+}
+
+priv fn thread_usage_answered(mut app: AppState, thread_id: str, reply: Result<nova.protocol.UsageThreadResult, nova.ui.backend.CallError>) {
+    // Forgotten meanwhile: the thread is gone.
+    if !app.limits.thread_loading.remove(thread_id) { return }
+    app.limits.thread_at.insert(thread_id.clone(), app.now)
+    if reply is .Ok(u) { app.limits.threads.insert(thread_id.clone(), u.clone()) }
+    app.touch(.Data)
+}
+
+/// Makes a thread's usage load again: a run of it ended.
+priv fn expire_thread(mut l: Limits, thread_id: str) { let _ = l.thread_at.remove(thread_id) }
+
+priv fn forget_thread(mut l: Limits, thread_id: str) {
+    let _ = l.threads.remove(thread_id)
+    let _ = l.thread_loading.remove(thread_id)
+    let _ = l.thread_at.remove(thread_id)
+}
+
+/// How long until usage on screen changes by itself: the next minute of a countdown, the next
+/// poll, or a window's reset.
+pub fn AppState.rate_limits_redraw_in(app: AppState, shown: [nova.protocol.ProviderRateLimits]) -> i64 {
+    let d = 60 * SECOND
+    if app.limits.fetched_at is .Some(at) {
+        let wait = LIMITS_POLL_NS - app.now.sub(at)
+        if wait > 0 && wait < d { d = wait }
+    }
+    if next_limit_change(app.now, shown) is .Some(wait) && wait < d { d = wait }
+    std.num.max(d, SECOND)
+}
+
+/// How long until a window resets, or a rejection without a reset lapses.
+pub fn next_limit_change(now: nova.protocol.Time, shown: [nova.protocol.ProviderRateLimits]) -> Option<i64> {
+    let next: Option<i64> = .None
+    for rl in shown {
+        for w in rl.windows {
+            let wait: i64 = if w.resets_at is .Some(at) { at.sub(now) }
+                else if w.rejected() && rl.updated_at is .Some(at) { nova.protocol.RATE_LIMIT_REJECTED_NO_RESET_TTL - now.sub(at) }
+                else { 0 }
+            if wait > 0 && (next is .None || (next is .Some(n) && wait < n)) { next = .Some(wait) }
+        }
+    }
+    next
+}
+
+/// 0 for normal usage, 1 from `LIMIT_WARN`, 2 from `LIMIT_CRITICAL`.
+pub fn limit_level(pct: f64) -> u64 { if pct >= LIMIT_CRITICAL { 2 } else if pct >= LIMIT_WARN { 1 } else { 0 } }
+
+/// A window's usage while it's known and current: not stale, and not past its reset.
+pub fn window_percent(rl: nova.protocol.ProviderRateLimits, w: nova.protocol.RateLimitWindow, now: nova.protocol.Time) -> Option<f64> {
+    if rl.stale || (w.resets_at is .Some(at) && at <= now) { .None } else { w.used_percent }
+}
+
+/// The session and weekly windows of the whole account.
+pub fn account_windows(rl: nova.protocol.ProviderRateLimits) -> Vec<nova.protocol.RateLimitWindow> {
+    rl.windows.filter({ w => w.scope == "" && (w.kind == .Session || w.kind == .Weekly) })
+}
+
+pub fn percent_text(pct: f64) -> str { "${(pct + 0.5).to_i64()}%" }
+
+/// "2 hr 13 min", "3 days 4 hr" or "45 min".
+pub fn duration_text(ns: i64) -> str {
+    let minute = 60 * SECOND
+    if ns < minute { return "<1 min" }
+    let mins = (ns + minute / 2) / minute
+    let days = mins / 1440
+    let hours = mins / 60 % 24
+    let m = mins % 60
+    let days_text = if days == 1 { "1 day" } else { "$days days" }
+    if days > 0 { return if hours > 0 { "$days_text $hours hr" } else { days_text } }
+    if hours > 0 { return if m > 0 { "$hours hr $m min" } else { "$hours hr" } }
+    "$m min"
+}
+
+pub fn resets_text(at: Option<nova.protocol.Time>, now: nova.protocol.Time) -> str {
+    match at { .None => "", .Some(t) => if t <= now { "Reset — refreshing" } else { "Resets in ${duration_text(t.sub(now))}" } }
+}
+
+pub fn last_seen_text(at: Option<nova.protocol.Time>, now: nova.protocol.Time) -> str {
+    let .Some(t) = at else { return "never" }
+    if t.is_zero() { return "never" }
+    let d = now.sub(t)
+    if d < 60 * SECOND { "just now" } else { "${duration_text(d)} ago" }
+}

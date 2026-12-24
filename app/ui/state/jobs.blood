@@ -1,0 +1,149 @@
+/// Work off the UI thread. Handling a message never waits: it orders a job, the loop runs the job
+/// on another thread, and what the job returns comes back as a message.
+namespace nova.ui.state
+
+/// What an area's `on` gets besides the state: effects on the window, and jobs of the area's own.
+pub struct Cx<Msg: Discard, Job> {
+    pub cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+    pub jobs: Vec<Job> = []
+}
+
+/// Orders a job. Its result arrives as a message, unless the hub changes first.
+pub fn Cx.run<Msg, Job>(mut cx: Cx<Msg, Job>, move job: Job) { cx.jobs.push(move job) }
+
+/// A call the shared state needs made.
+@derive(Eq)
+pub enum Job {
+    StartLaunch { params: nova.protocol.LaunchStartParams, wait_ms: i64 = 0 },
+    RetryLaunch(str),
+    DismissLaunch(str),
+    Rename { thread_id: str, title: str },
+    PressAction { thread_id: str, action_id: str },
+    RateLimits { refresh: bool },
+    ThreadUsage(str),
+    Autopilot { thread_id: str, call: AutopilotCall },
+    SavePreferences(nova.protocol.AppPreferences),
+    ThreadVisuals(str),
+    Visual(str),
+    Sandbox { sandbox: nova.protocol.SandboxInstance, start: bool },
+    PlaySound(str),
+}
+
+@derive(Eq)
+pub enum AutopilotCall { Get, Set(nova.protocol.PRAutopilotSetParams), Recheck }
+
+/// What came of a `Job`.
+@derive(Eq)
+pub enum Done {
+    /// Nothing to apply.
+    Nothing,
+    LaunchStarted { params: nova.protocol.LaunchStartParams, reply: Result<nova.protocol.Launch, nova.ui.backend.CallError> },
+    LaunchRetried { id: str, reply: Result<nova.protocol.Launch, nova.ui.backend.CallError> },
+    Renamed { thread_id: str, title: str, error: Option<nova.ui.backend.CallError> },
+    ActionPressed { thread_id: str, action_id: str, reply: Result<nova.protocol.ReplyActionPressResult, nova.ui.backend.CallError> },
+    RateLimits(Result<nova.protocol.ProviderRateLimitsResult, nova.ui.backend.CallError>),
+    ThreadUsage { thread_id: str, reply: Result<nova.protocol.UsageThreadResult, nova.ui.backend.CallError> },
+    Autopilot { thread_id: str, read: bool, reply: Result<nova.protocol.PRAutopilot, nova.ui.backend.CallError> },
+    PreferencesSaved,
+    Visuals(Vec<nova.protocol.VisualArtifact>),
+    Sandbox { sandbox: nova.protocol.SandboxInstance, start: bool, host: Option<nova.protocol.Host>, error: Option<nova.ui.backend.CallError> },
+}
+
+/// A job and the hub it was meant for.
+@derive(Eq)
+pub struct Order { pub job: Job, pub hub_epoch: u64 }
+
+/// Orders a job of the shared state.
+pub fn AppState.order(mut app: AppState, move job: Job) {
+    let hub_epoch = app.hub_epoch
+    app.orders.push(Order { job: move job, hub_epoch })
+}
+
+priv fn failure(r: Result<(), nova.ui.backend.CallError>) -> Option<nova.ui.backend.CallError> {
+    match r { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+}
+
+/// Makes the call. Runs off the UI thread.
+pub fn Job.run(move job: Job) -> Done needs { nova.ui.backend.Backend, nova.ui.backend.Desk } {
+    match move job {
+        .StartLaunch { params, wait_ms } => {
+            if wait_ms > 0 { nova.ui.backend.Desk.sleep(std.time.millis(wait_ms)) }
+            let reply: Result<nova.protocol.Launch, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_LAUNCH_START, params, LAUNCH_CALL_LIMIT)
+            .LaunchStarted { params, reply }
+        },
+        .RetryLaunch(id) => {
+            let reply: Result<nova.protocol.Launch, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_LAUNCH_RETRY, nova.protocol.IDParams { id: id.clone() }, LAUNCH_CALL_LIMIT)
+            .LaunchRetried { id, reply }
+        },
+        .DismissLaunch(id) => {
+            // The hub is told once more when a list still has the launch.
+            let _ = try nova.ui.backend.run(nova.protocol.METHOD_LAUNCH_DISMISS, nova.protocol.IDParams { id: id.clone() }, LAUNCH_CALL_LIMIT)
+            .Nothing
+        },
+        .Rename { thread_id, title } => {
+            let params = nova.protocol.ThreadUpdateParams { id: thread_id.clone(), title: .Some(title.clone()), title_custom: .Some(true) }
+            let error = failure(try nova.ui.backend.run(nova.protocol.METHOD_THREAD_UPDATE, params, std.time.seconds(20)))
+            .Renamed { thread_id, title, error }
+        },
+        .PressAction { thread_id, action_id } => {
+            let params = nova.protocol.ReplyActionPressParams { thread_id: thread_id.clone(), action_id: action_id.clone() }
+            let reply: Result<nova.protocol.ReplyActionPressResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_REPLY_ACTION_PRESS, params, std.time.seconds(30))
+            .ActionPressed { thread_id, action_id, reply }
+        },
+        .RateLimits { refresh } => {
+            let reply: Result<nova.protocol.ProviderRateLimitsResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_PROVIDER_RATE_LIMITS, nova.protocol.ProviderRateLimitsParams { refresh }, std.time.seconds(20))
+            .RateLimits(reply)
+        },
+        .ThreadUsage(id) => {
+            let reply: Result<nova.protocol.UsageThreadResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_USAGE_THREAD, nova.protocol.IDParams { id: id.clone() }, std.time.seconds(20))
+            .ThreadUsage { thread_id: id, reply }
+        },
+        .Autopilot { thread_id, call } => {
+            let limit = std.time.seconds(15)
+            let params = nova.protocol.PRAutopilotParams { thread_id: thread_id.clone() }
+            let reply: Result<nova.protocol.PRAutopilot, nova.ui.backend.CallError> = try {
+                .Ok(match call {
+                    .Get => nova.ui.backend.call(nova.protocol.METHOD_PR_AUTOPILOT_GET, params, limit)?,
+                    .Set(p) => nova.ui.backend.call(nova.protocol.METHOD_PR_AUTOPILOT_SET, p, limit)?,
+                    .Recheck => nova.ui.backend.call(nova.protocol.METHOD_PR_AUTOPILOT_TRIGGER, params, limit)?,
+                })
+            } catch { e => .Err(e) }
+            .Autopilot { thread_id, read: call is .Get, reply }
+        },
+        .SavePreferences(prefs) => {
+            // A failed save is not reported, as in the original: the next one sends everything again.
+            let _ = try nova.ui.backend.run(nova.protocol.METHOD_SETTINGS_UPDATE, prefs, std.time.seconds(15))
+            .PreferencesSaved
+        },
+        .ThreadVisuals(thread_id) => {
+            let r: nova.protocol.VisualListResult = nova.ui.backend.call(nova.protocol.METHOD_VISUAL_LIST, nova.protocol.VisualListParams { thread_id }, std.time.seconds(10)) catch { _ => return .Nothing }
+            .Visuals(r.visuals.items.clone())
+        },
+        .Visual(id) => {
+            let r: nova.protocol.VisualGetResult = nova.ui.backend.call(nova.protocol.METHOD_VISUAL_GET, nova.protocol.VisualGetParams { id }, std.time.seconds(10)) catch { _ => return .Nothing }
+            .Visuals([r.artifact.clone()])
+        },
+        .Sandbox { sandbox, start } => run_sandbox(move sandbox, start),
+        .PlaySound(name) => {
+            nova.ui.backend.Desk.play_sound(name)
+            .Nothing
+        },
+    }
+}
+
+/// Applies what a job returned. The loop has already dropped the replies of another hub.
+pub fn AppState.apply(mut app: AppState, move done: Done) {
+    match move done {
+        .Nothing => {},
+        .LaunchStarted { params, reply } => launch_started(mut app, params, reply),
+        .LaunchRetried { id, reply } => launch_retried(mut app, id, reply),
+        .Renamed { thread_id, title, error } => renamed(mut app, thread_id, title, error),
+        .ActionPressed { thread_id, action_id, reply } => action_pressed(mut app, thread_id, action_id, reply),
+        .RateLimits(reply) => rate_limits_answered(mut app, reply),
+        .ThreadUsage { thread_id, reply } => thread_usage_answered(mut app, thread_id, reply),
+        .Autopilot { thread_id, read, reply } => autopilot_answered(mut app, thread_id, read, reply),
+        .PreferencesSaved => preferences_saved(mut app),
+        .Visuals(list) => app.apply_visuals(list),
+        .Sandbox { sandbox, start, host, error } => sandbox_done(mut app, sandbox, start, host, error),
+    }
+}

@@ -1,0 +1,170 @@
+/// A thread's messages. Lists from the hub race with the live stream, and neither may undo what
+/// the other already brought.
+namespace nova.ui.state
+
+/// Dismisses a suggestion that came without a run.
+priv const ANY_RUN: str = "__any__"
+
+pub fn AppState.thread_messages(app: AppState, thread_id: str) -> [nova.protocol.Message] from { app } { app.messages.of(thread_id) }
+pub fn AppState.thread_items(app: AppState, thread_id: str) -> [nova.protocol.TurnItem] from { app } { app.turn_items.of(thread_id) }
+
+/// Oldest first, as the hub lists them. Equal times keep their order.
+priv fn sort_messages(mut list: Vec<nova.protocol.Message>) { list.sort_by { a, b => a.created_at.cmp(b.created_at) } }
+
+/// Merges a message list from the hub into a thread.
+pub fn AppState.apply_message_list(mut app: AppState, thread_id: str, res: nova.protocol.MessageListResult) {
+    if thread_id == "" { return }
+    let existing = app.messages.take(thread_id)
+    let turn_over = !(app.find_thread(thread_id) is .Some(t) && t.status == .Working)
+    let settled = app.settled.get_cloned_str(thread_id) ?? Set.new()
+    let merged = res.messages.items.clone()
+    let at: Map<str, u64> = Map.new()
+    let oldest = nova.protocol.Time {}
+    for i in 0..merged.len() {
+        at.insert(merged[i].id.clone(), i)
+        if i == 0 || merged[i].created_at < oldest { oldest = merged[i].created_at }
+    }
+    for cur in existing {
+        let found = at.get_cloned_str(cur.id)
+        if cur.status == "streaming" {
+            match found {
+                // The stream is ahead of the list.
+                .Some(i) => if merged[i].status == "streaming" {
+                    if cur.text.len() > merged[i].text.len() { merged[i].text = cur.text.clone() }
+                    if cur.reasoning.len() > merged[i].reasoning.len() { merged[i].reasoning = cur.reasoning.clone() }
+                },
+                .None => merged.push(cur.clone()),
+            }
+            continue
+        }
+        // A list taken mid-stream must not send a settled message back to streaming. Mid-turn, a
+        // block done here still streams on the hub while tools run, so equal text defers to it.
+        if cur.role == .Assistant && cur.status != "" && found is .Some(i) && merged[i].status == "streaming" && cur.text.starts_with(merged[i].text)
+            && (turn_over || settled.contains(cur.id) || cur.text.len() > merged[i].text.len()) {
+            let model = merged[i].model_id.clone()
+            merged[i] = cur.clone()
+            if merged[i].model_id == "" { merged[i].model_id = move model }
+            continue
+        }
+        // Older pages already loaded stay when the list is only the latest page.
+        if res.has_more && res.messages.len() > 0 && cur.created_at < oldest && found is .None { merged.push(cur.clone()) }
+    }
+    sort_messages(mut merged)
+    let actions = merge_actions(app, thread_id, existing, res)
+    for m in mut merged { m.actions = [] }
+    for a in actions { if action_host(merged, a) is .Some(i) { merged[i].actions.push(a.clone()) } }
+    if actions.is_empty() { app.reply_actions.forget(thread_id) } else { app.reply_actions.put(thread_id, move actions) }
+    app.messages.put(thread_id, move merged)
+
+    let items = res.turn_items.clone()
+    for cur in app.turn_items.of(thread_id) {
+        if (cur.phase == .Running || cur.phase == .Forming) && items.find_index({ x => x.id == cur.id }) is .None { items.push(cur.clone()) }
+    }
+    app.turn_items.put(thread_id, move items)
+    app.reconcile_requests(thread_id, res.requests, true)
+    app.queued.put(thread_id, res.queue.clone())
+    app.touch(.Messages)
+    app.touch(.Threads)
+}
+
+/// The list's reply actions, each at least as far along as it was here. Those the list dropped go.
+priv fn merge_actions(app: AppState, thread_id: str, existing: [nova.protocol.Message], res: nova.protocol.MessageListResult) -> Vec<nova.protocol.ReplyAction> {
+    let incoming = res.reply_actions.clone()
+    for m in res.messages.items { for a in m.actions { incoming.push(a.clone()) } }
+    let known: Map<str, nova.protocol.ReplyAction> = Map.new()
+    for a in app.reply_actions.of(thread_id) { known.insert(a.id.clone(), a.clone()) }
+    for m in existing {
+        for a in m.actions {
+            let newer = match known.get_view_str(a.id) { .Some(k) => nova.protocol.reply_action_supersedes(a, k), .None => true }
+            if newer { known.insert(a.id.clone(), a.clone()) }
+        }
+    }
+    let before: Vec<nova.protocol.ReplyAction> = []
+    for a in incoming { if known.get_view_str(a.id) is .Some(k) { before.push(k.to_owned()) } }
+    nova.protocol.merge_reply_actions(before, incoming)
+}
+
+/// Adds an older page of messages.
+pub fn AppState.merge_older_messages(mut app: AppState, thread_id: str, older: [nova.protocol.Message]) {
+    if thread_id == "" || older.len() == 0 { return }
+    let existing = app.messages.take(thread_id)
+    let have: Set<str> = Set.new()
+    for m in existing { let _ = have.insert(m.id.clone()) }
+    let merged = [m.clone() for m in older if !have.contains(m.id)]
+    merged.append_move(move existing)
+    sort_messages(mut merged)
+    app.messages.put(thread_id, move merged)
+    app.touch(.Messages)
+}
+
+/// Changes the assistant message an event is about, making it if it's new. An event without a
+/// message ID continues the run's streaming reply: a message per chunk would split it up.
+/// `at` is the hub's time, so that live messages sort on the same clock as listed ones.
+priv fn edit_reply(mut app: AppState, thread_id: str, run_id: str, message_id: str, at: nova.protocol.Time, change: |mut nova.protocol.Message| -> ()) {
+    let i = reply_index(mut app, thread_id, run_id, message_id, at)
+    app.messages.edit(thread_id) { mut list => change(mut list[i]) }
+}
+
+priv fn reply_index(mut app: AppState, thread_id: str, run_id: str, message_id: str, at: nova.protocol.Time) -> u64 {
+    let id = message_id.clone()
+    let list = app.messages.of(thread_id)
+    if id == "" {
+        let i = list.len()
+        while i > 0 {
+            i -= 1
+            if list[i].role == .Assistant && list[i].status == "streaming" && list[i].run_id == run_id { return i }
+        }
+        id = app.next_id("msg")
+    } else {
+        for i in 0..list.len() { if list[i].id == id { return i } }
+    }
+    let when = if at.is_zero() { app.now } else { at }
+    let messages = app.messages.take(thread_id)
+    messages.push(nova.protocol.Message { id: id.clone(), thread_id: thread_id.clone(), run_id: run_id.clone(), role: .Assistant, status: "streaming", created_at: when, updated_at: when })
+    sort_messages(mut messages)
+    let i = messages.find_index({ m => m.id == id }) ?? 0
+    app.messages.put(thread_id, move messages)
+    i
+}
+
+/// Settles the replies other runs left streaming, as a run or turn starts.
+priv fn settle_other_replies(mut app: AppState, thread_id: str, run_id: str) {
+    app.messages.edit(thread_id) { mut list =>
+        for m in mut list { if m.role == .Assistant && m.status == "streaming" && m.run_id != run_id { m.status = "complete" } }
+    }
+}
+
+// Suggestions for the next prompt.
+
+/// Stores a suggestion; one without text clears it.
+pub fn AppState.set_suggestion(mut app: AppState, thread_id: str, s: nova.protocol.PromptSuggestionDelta) {
+    if trimmed(thread_id) == "" { return }
+    if trimmed(s.text) == "" { let _ = app.suggestions.remove(thread_id) }
+    else { app.suggestions.insert(thread_id.clone(), nova.protocol.PromptSuggestionDelta { thread_id: thread_id.clone(), ..s.clone() }) }
+    app.touch(.Messages)
+}
+
+priv fn suggestion_key(s: nova.protocol.PromptSuggestionDelta) -> str { if s.run_id != "" { s.run_id.clone() } else { ANY_RUN } }
+
+pub fn AppState.dismiss_suggestion(mut app: AppState, thread_id: str) {
+    let .Some(s) = app.suggestions.get_cloned_str(thread_id) else { return }
+    app.dismissed_suggestions.insert(thread_id.clone(), suggestion_key(s))
+    app.touch(.Messages)
+}
+
+/// The suggestion to show: the thread is idle, nothing waits for the user, and they haven't
+/// dismissed it.
+pub fn AppState.suggestion(app: AppState, thread_id: str) -> Option<view nova.protocol.PromptSuggestionDelta> from { app } {
+    if !app.preferences.prompt_suggestions_enabled() { return .None }
+    let .Some(s) = app.suggestions.get_view_str(thread_id) else { return .None }
+    let .Some(t) = app.find_thread(thread_id) else { return .None }
+    if t.archived || t.active_run_id != "" || t.status == .Working || app.has_pending_request(thread_id) { return .None }
+    if app.dismissed_suggestions.get_cloned_str(thread_id) == .Some(suggestion_key(s)) { return .None }
+    .Some(s)
+}
+
+/// Keeps a failed message with its thread, whatever the user has gone on to type.
+pub fn AppState.save_unsent(mut app: AppState, thread_id: str, text: str, attachments: [nova.protocol.Attachment]) {
+    app.unsent.add(thread_id, nova.protocol.QueuedMessage { thread_id: thread_id.clone(), text: text.clone(), attachments: [a.clone() for a in attachments] })
+    app.touch(.Messages)
+}

@@ -1,0 +1,159 @@
+/// Questions and permission requests that wait for the user. They arrive as live events, in
+/// message lists and in full snapshots, in any order; the newest knowledge wins.
+namespace nova.ui.state
+
+/// Orders changes to requests against the snapshots fetched meanwhile.
+pub struct RequestLedger {
+    /// Numbers every change to a request here
+    priv changes: u64 = 0
+    /// The last change of each thread's requests
+    priv changed_at: Map<str, u64> = Map.new()
+    /// Numbers the snapshot fetches; `applied` is the newest one used
+    priv fetches: u64 = 0
+    priv applied: u64 = 0
+}
+
+/// Taken before fetching a snapshot, and handed back with it.
+@derive(Copy, Eq, Show)
+pub struct SnapshotTicket { priv change: u64, priv fetch: u64 }
+
+/// Call it before asking the hub for the pending requests.
+pub fn AppState.begin_request_snapshot(mut app: AppState) -> SnapshotTicket {
+    app.requests.fetches += 1
+    SnapshotTicket { change: app.requests.changes, fetch: app.requests.fetches }
+}
+
+/// Records a change made here, such as an answer, so that an older snapshot leaves it be.
+pub fn AppState.note_requests_changed(mut app: AppState, thread_id: str) {
+    app.requests.changes += 1
+    app.requests.changed_at.insert(thread_id.clone(), app.requests.changes)
+}
+
+priv fn changed_since(app: AppState, thread_id: str, change: u64) -> bool { (app.requests.changed_at.get_cloned_str(thread_id) ?? 0) > change }
+
+/// How long an answer given here outlives a list that still has the request pending.
+priv const ANSWER_HOLDS_NS: i64 = 5_000_000_000
+
+pub fn AppState.pending_requests(app: AppState, thread_id: str) -> Vec<nova.protocol.RuntimeRequest> {
+    [r.clone() for r in app.runtime_requests.of(thread_id) if r.status == .Pending]
+}
+
+pub fn AppState.has_pending_request(app: AppState, thread_id: str) -> bool { first_pending(app, thread_id) is .Some(_) }
+
+priv fn first_pending(app: AppState, thread_id: str) -> Option<view nova.protocol.RuntimeRequest> from { app } {
+    let list = app.runtime_requests.of(thread_id)
+    for i in 0..list.len() { if list[i].status == .Pending { return .Some(list[i]) } }
+    .None
+}
+
+/// What a thread's first pending request asks, or `""`.
+pub fn AppState.request_title(app: AppState, thread_id: str) -> str {
+    let .Some(r) = first_pending(app, thread_id) else { return "" }
+    let prompt = if r.questions.len() > 0 { r.questions[0].prompt.clone() } else { "" }
+    let tool = if trimmed(r.tool_name) != "" { "Allow ${trimmed(r.tool_name)}" } else { "" }
+    first_text([r.title.clone(), prompt, r.description.clone(), r.command.clone(), tool])
+}
+
+/// Why a thread needs the user, for a row's second line.
+pub fn AppState.attention_label(app: AppState, th: nova.protocol.Thread) -> str {
+    first_text([app.request_title(th.id), th.attention_reason.clone(), "Needs you"])
+}
+
+/// The same, with the request's description.
+pub fn AppState.attention_tooltip(app: AppState, th: nova.protocol.Thread) -> str {
+    let title = app.request_title(th.id)
+    if title != "" && first_pending(app, th.id) is .Some(r) {
+        let more = trimmed(r.description)
+        return if more != "" && std.text.lower(more) != std.text.lower(title) { "$title\n$more" } else { title }
+    }
+    first_text([th.attention_reason.clone(), "Needs you"])
+}
+
+/// Whether a thread waits for the user.
+pub fn AppState.needs_you(app: AppState, th: nova.protocol.Thread) -> bool { th.needs_attention || th.status == .Waiting || app.has_pending_request(th.id) }
+
+/// Merges a thread's requests from a message list. `keep_missing` keeps pending ones the list
+/// doesn't have: they may be newer than it.
+pub fn AppState.reconcile_requests(mut app: AppState, thread_id: str, incoming: [nova.protocol.RuntimeRequest], keep_missing: bool) {
+    if thread_id == "" { return }
+    merge_requests(mut app, thread_id, incoming, keep_missing)
+    app.note_requests_changed(thread_id)
+}
+
+priv fn merge_requests(mut app: AppState, thread_id: str, incoming: [nova.protocol.RuntimeRequest], keep_missing: bool) {
+    let now = app.now
+    let existing = app.runtime_requests.take(thread_id)
+    let merged: Vec<nova.protocol.RuntimeRequest> = []
+    for r in incoming {
+        let answered: Option<u64> = if r.status == .Pending {
+            existing.find_index({ x => x.id == r.id && x.status != .Pending && x.resolved_at is .Some(at) && now.sub(at) < ANSWER_HOLDS_NS })
+        } else { .None }
+        merged.push(match answered { .Some(i) => existing[i].clone(), .None => r.clone() })
+    }
+    if keep_missing {
+        for x in existing {
+            let known = false
+            for r in incoming { if r.id == x.id { known = true } }
+            if x.status == .Pending && !known { merged.push(x.clone()) }
+        }
+    }
+    app.runtime_requests.put(thread_id, move merged)
+    sync_attention(mut app, thread_id)
+    app.touch(.Messages)
+    app.touch(.Threads)
+}
+
+/// Gives every copy of a thread the status its requests imply.
+priv fn sync_attention(mut app: AppState, thread_id: str) {
+    let pending = app.has_pending_request(thread_id)
+    let title = app.request_title(thread_id)
+    let _ = app.update_thread(thread_id) { mut t =>
+        t.needs_attention = pending
+        if pending {
+            t.status = .Waiting
+            if title != "" { t.attention_reason = title.clone() }
+        } else {
+            t.attention_reason = ""
+            if t.status == .Waiting { t.status = if t.active_run_id != "" { .Working } else { .Idle } }
+        }
+    }
+}
+
+/// After a fresh thread list: puts back the placeholders, and the attention of threads whose
+/// requests are newer than the list.
+pub fn AppState.sync_threads(mut app: AppState) {
+    app.restore_placeholders()
+    for id in app.runtime_requests.ids() { if app.has_pending_request(id) { sync_attention(mut app, id) } }
+    app.touch(.Threads)
+}
+
+/// Replaces the pending requests with the hub's full list. A thread the list no longer has drops
+/// its requests, unless they changed after the fetch or its host couldn't be asked. A snapshot
+/// fetched before one already applied is dropped.
+pub fn AppState.apply_request_snapshot(mut app: AppState, pending: [nova.protocol.RuntimeRequest], failed_hosts: [str], ticket: SnapshotTicket) {
+    if ticket.fetch <= app.requests.applied { return }
+    app.requests.applied = ticket.fetch
+    let by_thread: Map<str, Vec<nova.protocol.RuntimeRequest>> = Map.new()
+    for r in pending { by_thread.push_entry(r.thread_id.clone(), r.clone()) }
+    for id in app.runtime_requests.ids() {
+        if !by_thread.contains_str(id) && app.has_pending_request(id) && !host_unreachable(app, app.thread_host_id(id), failed_hosts) { by_thread.insert(id.clone(), []) }
+    }
+    for (id, list) in by_thread.into_entries() {
+        if !changed_since(app, id, ticket.change) { merge_requests(mut app, id, list, false) }
+    }
+    app.sync_threads()
+}
+
+/// The host of any copy of a thread, or `""`.
+pub fn AppState.thread_host_id(app: AppState, id: str) -> str {
+    if app.find_thread(id) is .Some(t) { return t.host_id.clone() }
+    for roster in app.captain_rosters.each() { for t in roster { if t.id == id { return t.host_id.clone() } } }
+    ""
+}
+
+/// Whether a host failed to answer, or is a machine that isn't online.
+priv fn host_unreachable(app: AppState, host_id: str, failed: [str]) -> bool {
+    if host_id == "" { return false }
+    for f in failed { if f == host_id { return true } }
+    app.is_remote_host(host_id) && app.host(host_id) is .Some(h) && h.status != .Online
+}
