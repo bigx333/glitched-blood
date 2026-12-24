@@ -1,0 +1,680 @@
+/// Markdown as parts a view draws in order without knowing Markdown. Parts are a tree in a flat list:
+/// a part's children come right after it, up to its `next`. As text streams in, only the parts it
+/// changes are made again.
+namespace nova.richtext
+
+/// What a list item starts with.
+@derive(Copy, Eq, Show)
+pub enum Marker {
+    /// A bullet: `•`, `◦` and then `▪` as lists nest, for `depth` 0, 1 and 2.
+    Bullet { depth: u64 }
+    /// A number and the `.` or `)` after it.
+    Number { number: u64, after: u8 }
+    /// A check box. `line` is the item's in the source, from 1.
+    Task { checked: bool, line: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PartKind {
+    /// Shows `text`.
+    Paragraph
+    Heading { level: u64 }
+    /// A thematic break.
+    Rule
+    /// Shows `code`: a code block.
+    Code
+    /// Shows `code` as text in the code font: an HTML block, or display math as its TeX.
+    Html
+    Math
+    /// The metadata a document starts with, in `code`.
+    FrontMatter
+    /// A paragraph of images alone, in `images`.
+    Images
+    /// Hold parts, beside a bar.
+    Quote
+    Alert(Alert)
+    /// Holds items. Its markers' room fits `last`, the number of its last item.
+    List { ordered: bool, last: u64 }
+    Item(Marker)
+    /// Holds rows of cells. It is `open` while it is being written: its columns only grow then.
+    Table { columns: u64, open: bool }
+    /// Row 0 is the header.
+    Row { index: u64 }
+    /// Shows `text`.
+    Cell { column: u64, align: Align }
+    /// Holds the footnotes, below a rule, at the end.
+    Footnotes
+    Footnote { number: u64 }
+}
+
+pub struct Image {
+    pub dest: str
+    pub alt: str
+    pub title: str
+    /// Its address is still being written.
+    pub pending: bool
+}
+
+pub struct Part {
+    /// Stays the same while the part is the same block of the same document.
+    pub id: u64
+    /// Changes when anything the part shows does, its children included: a view may keep what it made
+    /// of a part while its id and revision stay.
+    pub revision: u64
+    pub kind: PartKind
+    /// The index after the part and its children.
+    pub next: u64
+    /// The room above it, in points.
+    pub gap: f32
+    /// The opacity of a part fading in as a whole. Text fades by its runs.
+    pub alpha: f32
+    pub text: Text = Text {}
+    pub code: Code = Code {}
+    pub images: Vec<Image> = []
+    /// Its bytes in the source.
+    pub start: u64
+    pub end: u64
+    priv block: u64
+    priv base: BaseStyle
+    /// What the document's block was as the part was made.
+    priv seen: BlockLook
+}
+
+/// What a block's part depends on beyond what is inside it.
+@derive(Copy, Eq)
+priv struct BlockLook {
+    revision: u64 = 0
+    end: u64 = 0
+    tight: bool = false
+    alert: Alert = .None
+    open: bool = false
+}
+
+pub struct Options {
+    pub extensions: Extensions = Extensions {}
+    pub look: Look = Look {}
+    pub reveal: Reveal = Reveal {}
+}
+
+/// A Markdown view's state: the document, what of it shows, and the parts showing it.
+pub struct Markdown {
+    priv options: Options
+    priv doc: Document
+    /// All the text, of which the document holds what shows.
+    priv source: str
+    priv streaming: bool
+    /// The text's length as it last updated, and whether it changed since other than by growing.
+    priv had: u64
+    priv edited: bool
+    priv reveal: RevealState
+    priv parts: Vec<Part>
+    /// How many parts come before the footnotes.
+    priv body: u64
+    priv revision: u64
+    /// Where text may still be fading, from the last update.
+    priv faded_from: u64
+    /// Counts the documents shown, whose parts are not another's.
+    priv generation: u64
+    priv resolver_revision: u64
+    priv revealed: bool
+    priv lines: LineCount
+}
+
+pub fn Markdown.new(move options: Options) -> Markdown {
+    let doc = Document.new(options.extensions)
+    Markdown {
+        options, doc, source: "", streaming: false, had: 0, edited: false, reveal: reveal_new(), parts: [], body: 0,
+        revision: 0, faded_from: NIL, generation: 0, resolver_revision: 0, revealed: true, lines: LineCount {},
+    }
+}
+
+/// The parts in order; parts 0 to `len` at the top level are reached by each one's `next`.
+pub fn Markdown.parts(m: Markdown) -> [Part] { m.parts }
+
+/// The Markdown of the whole text, that not yet shown included.
+pub fn Markdown.source(m: Markdown) -> view str from { m } { m.source }
+
+pub fn Markdown.document(m: Markdown) -> view Document from { m } { m.doc }
+
+/// Whether all of the text shows, done fading in: a chat shows a reply's time and actions then.
+pub fn Markdown.is_revealed(m: Markdown) -> bool { m.revealed }
+
+/// Changes the sizes parts are laid out in.
+pub fn Markdown.set_look(mut m: Markdown, move look: Look) {
+    m.options.look = move look
+    m.parts.clear()
+    m.doc.changed = 0
+}
+
+/// Sets whether the text is still being written.
+pub fn Markdown.set_streaming(mut m: Markdown, on: bool) { m.streaming = on }
+
+/// Adds text at the end.
+pub fn Markdown.append(mut m: Markdown, text: str) { m.source.push(text) }
+
+/// Makes `text` the text. One that goes on from the text so far is text appended.
+pub fn Markdown.set(mut m: Markdown, text: str) {
+    let old: [u8] = m.source
+    let new: [u8] = text
+    let same = common_prefix(old, new)
+    if same == old.len {
+        if new.len > old.len { m.source.push(text[same..]) }
+        return
+    }
+    if same < m.reveal.shown {
+        m.edited = true
+        // A text with nothing in common at its start is another document.
+        if same == 0 { m.generation += 1 }
+    }
+    m.source = text.clone()
+}
+
+/// When and how an update happens.
+@derive(Copy)
+pub struct Update {
+    /// A steady clock, in nanoseconds.
+    pub now: u64
+    /// The desktop asks for less motion: text comes in without fading.
+    pub reduce_motion: bool = false
+    /// Changes when the resolver may answer otherwise than before.
+    pub resolver_revision: u64 = 0
+}
+
+/// Brings the parts up to date with the text and the clock, and reports whether it needs another
+/// frame: text is still coming in or fading.
+pub fn Markdown.update<R: Resolver>(mut m: Markdown, mut h: Highlighter, r: R, u: Update) -> bool {
+    if m.reveal.last == 0 { m.reveal.last = u.now }
+    let reveal = m.options.reveal
+    let more = step_reveal(mut m.reveal, u.now, m.source, m.had, m.edited, m.streaming, reveal)
+    let shown = m.reveal.shown
+    if m.edited {
+        let text = m.source[..shown].clone()
+        m.doc.set(text)
+    }
+    m.edited = false
+    m.had = m.source.len()
+    m.doc.set_streaming(m.streaming || more)
+    let from = m.doc.src.len()
+    if shown > from { m.doc.append(m.source[from..shown]) }
+    let fade = fade_at(mut m.reveal, u.now, u.reduce_motion, reveal)
+    let resolve = u.resolver_revision != m.resolver_revision
+    m.resolver_revision = u.resolver_revision
+    sync_parts(mut m, mut h, r, move fade, resolve)
+    let fading = m.reveal.marks.len() > 0
+    m.revealed = shown == m.source.len() && !fading
+    // Idle: the next text to reveal starts a step of its own, not one as long as the wait.
+    if !more && !fading { m.reveal.last = 0 }
+    more || fading
+}
+
+/// Updates finished text at once, for text that does not stream.
+pub fn Markdown.show<R: Resolver>(mut m: Markdown, mut h: Highlighter, r: R, text: str) {
+    m.set(text)
+    let _ = m.update(mut h, r, Update { now: 1, resolver_revision: m.resolver_revision })
+}
+
+/// The first block that shows otherwise than its part does.
+priv fn first_stale(mut m: Markdown, fade: Fade, resolve: bool) -> u64 {
+    let c = std.num.min<u64>(m.doc.take_changed(), m.doc.len())
+    if resolve { return std.num.min<u64>(c, 1) }
+    // What was last in the document may have closed, or its list turned loose.
+    let i = m.body
+    if i > 0 {
+        i -= 1
+        loop {
+            let b = m.parts[i].block
+            if b >= c || block_look(m.doc.tree.blocks[b]) != m.parts[i].seen { c = std.num.min<u64>(c, b) }
+            let up = part_around(m, i)
+            if up == NIL { break }
+            i = up
+        }
+    }
+    // Text still fading, or done since.
+    let from = std.num.min<u64>(m.faded_from, if fade.steps.len() > 0 { fade.steps[0].at } else { NIL })
+    while from != NIL && c > 1 && m.doc.tree.blocks[c - 1].end >= from { c -= 1 }
+    c
+}
+
+/// What a container's part depends on; a leaf is checked by its revision.
+priv fn block_look(b: Block) -> BlockLook {
+    if b.kind is .Paragraph | .Heading | .TableCell { return BlockLook { revision: b.revision, end: b.end } }
+    if b.kind is .Table | .CodeBlock { return BlockLook { open: b.open } }
+    BlockLook { tight: b.tight, alert: b.alert }
+}
+
+/// The part holding part `i`, or `NIL`.
+priv fn part_around(m: Markdown, i: u64) -> u64 {
+    let up = m.doc.tree.blocks[m.parts[i].block].parent
+    if up == 0 || up == NIL { NIL } else { part_of(m.parts.view_of()[..m.body], up) }
+}
+
+/// The part of block `b`, which has one.
+priv fn part_of(parts: [Part], b: u64) -> u64 { std.slice.partition_point(parts, { p => p.block < b }) }
+
+priv fn sync_parts<R: Resolver>(mut m: Markdown, mut h: Highlighter, r: R, move fade: Fade, resolve: bool) {
+    let c = first_stale(mut m, fade, resolve)
+    m.faded_from = if fade.steps.len() > 0 { fade.steps[0].at } else { NIL }
+    let count = m.doc.len()
+    if c >= count && (m.body == 0 || m.parts[m.body - 1].block < count) { return }
+    m.revision += 1
+    // A block inside a footnote is not of the body.
+    let from = c
+    let up = if c < count { m.doc.tree.blocks[c].parent } else { NIL }
+    while up != NIL && up != 0 {
+        if m.doc.tree.blocks[up].kind == .FootnoteDefinition { from = up }
+        up = m.doc.tree.blocks[up].parent
+    }
+    if from == 0 { from = 1 }
+    let kept = part_of(m.parts.view_of()[..m.body], from)
+    let old: Vec<Part> = []
+    while m.parts.len() > kept { if m.parts.try_pop() is .Some(p) { old.push(move p) } }
+    old.reverse()
+    let pool = pool_new(move old)
+    let sync = Sync { fade, pool }
+    let i = from
+    while i < count { i = add_block(mut m, mut h, mut sync, r, i, 0) }
+    m.body = m.parts.len()
+    close_parts(mut m, kept, m.body)
+    // The parts holding the first one made again hold what changed.
+    let p = if kept > 0 { kept - 1 } else { NIL }
+    while p != NIL {
+        let end = m.doc.tree.blocks[m.parts[p].block].next
+        let next = part_of(m.parts.view_of()[..m.body], end)
+        if next != m.parts[p].next || next > kept {
+            m.parts[p].next = next
+            m.parts[p].revision = m.revision
+        }
+        m.parts[p].end = m.doc.tree.blocks[m.parts[p].block].end
+        refresh_container(mut m, p)
+        p = part_around(m, p)
+    }
+    add_footnotes(mut m, mut h, mut sync, r)
+}
+
+/// Sets what a container says of its children: a list's last number, a table's being open.
+priv fn refresh_container(mut m: Markdown, p: u64) {
+    let b = m.parts[p].block
+    let seen = block_look(m.doc.tree.blocks[b])
+    m.parts[p].seen = seen
+    match m.parts[p].kind {
+        .List { ordered, .. } => if ordered { m.parts[p].kind = .List { ordered, last: last_number(m, b, 0, m.body) } },
+        .Table { columns, .. } => m.parts[p].kind = .Table { columns, open: seen.open },
+        _ => (),
+    }
+}
+
+/// Sets where the parts `[from, to)`, in document order, end, and what lists say of their items.
+priv fn close_parts(mut m: Markdown, from: u64, to: u64) {
+    let i = to
+    while i > from {
+        i -= 1
+        let end = m.doc.tree.blocks[m.parts[i].block].next
+        // Those after it know their ends already.
+        let j = i + 1
+        while j < to && m.parts[j].block < end { j = m.parts[j].next }
+        m.parts[i].next = j
+        if m.parts[i].kind is .List { ordered, .. } && ordered {
+            m.parts[i].kind = .List { ordered, last: last_number(m, m.parts[i].block, from, to) }
+        }
+    }
+}
+
+/// The number of a list's last item, whose part is among `[from, to)`.
+priv fn last_number(m: Markdown, list: u64, from: u64, to: u64) -> u64 {
+    let last = m.doc.tree.blocks[list].state.last_child
+    if last == NIL { return 0 }
+    number_at(m, last, from + part_of(m.parts.view_of()[from..to], last))
+}
+
+/// The number of item `item`, whose part is at `p`.
+priv fn number_at(m: Markdown, item: u64, p: u64) -> u64 {
+    if p < m.parts.len() && m.parts[p].block == item && m.parts[p].kind is .Item(marker) && marker is .Number { number, .. } {
+        return number
+    }
+    // A task shows no number: count the items before it.
+    let count: u64 = 0
+    let k = m.doc.tree.blocks[item].state.prev
+    while k != NIL {
+        count += 1
+        k = m.doc.tree.blocks[k].state.prev
+    }
+    m.doc.tree.blocks[m.doc.tree.blocks[item].parent].number + count
+}
+
+/// Parts taken down, to reuse where the block is the same.
+priv struct PartPool {
+    parts: Vec<Option<Part>>
+    /// By id, once there are many.
+    ids: Map<u64, u64>
+}
+
+priv struct Sync {
+    fade: Fade
+    pool: PartPool
+}
+
+priv fn pool_new(move old: Vec<Part>) -> PartPool {
+    let ids: Map<u64, u64> = Map.new()
+    let parts: Vec<Option<Part>> = []
+    for p in move old {
+        ids.insert(p.id, parts.len())
+        parts.push(.Some(move p))
+    }
+    PartPool { parts, ids }
+}
+
+priv fn take_part(mut pool: PartPool, id: u64) -> Option<Part> {
+    let .Some(i) = pool.ids.lookup(id) else { return .None }
+    std.mem.replace(mut pool.parts[i], Option<Part>.None)
+}
+
+/// Whether block `i` shows where it is: footnotes show at the end, an alert's marker not at all.
+priv fn shows(d: Document, i: u64) -> bool {
+    match d.tree.blocks[i].kind {
+        .Root | .FootnoteDefinition => false,
+        .Paragraph => d.line_count(i) > 0,
+        _ => true,
+    }
+}
+
+/// The block before `i` with its parent that shows, or `NIL`.
+priv fn shown_before(d: Document, i: u64) -> u64 {
+    let k = d.tree.blocks[i].state.prev
+    while k != NIL && !shows(d, k) { k = d.tree.blocks[k].state.prev }
+    k
+}
+
+/// Adds the part of block `i` to those from `first_part` on, which hold its parent's, and returns the
+/// next block to add: its first child, or what follows a footnote.
+priv fn add_block<R: Resolver>(mut m: Markdown, mut h: Highlighter, mut sync: Sync, r: R, i: u64, first_part: u64) -> u64 {
+    if m.doc.tree.blocks[i].kind == .FootnoteDefinition { return m.doc.tree.blocks[i].next }
+    if !shows(m.doc, i) { return i + 1 }
+    let parent = m.doc.tree.blocks[i].parent
+    let base = BaseStyle {}
+    if parent != 0 {
+        let p = first_part + part_of(m.parts.view_of()[first_part..], parent)
+        if p < m.parts.len() && m.parts[p].block == parent { base = m.parts[p].base }
+    }
+    push_part(mut m, mut h, mut sync, r, i, base, gap_above(m.doc, m.options.look, i))
+    i + 1
+}
+
+/// The room above block `i`, in points.
+priv fn gap_above(d: Document, look: Look, i: u64) -> f32 {
+    let kind = d.tree.blocks[i].kind
+    if kind is .TableRow | .TableCell { return 0.0 }
+    let before = shown_before(d, i)
+    if before == NIL { return 0.0 }
+    let parent = d.tree.blocks[i].parent
+    let tight = if kind == .Item { d.tree.blocks[parent].tight }
+        else { d.tree.blocks[parent].kind == .Item && d.tree.blocks[d.tree.blocks[parent].parent].tight }
+    let gap = if tight { look.item_spacing } else { look.block_spacing }
+    if d.tree.blocks[before].kind == .Heading { gap = look.headings[d.tree.blocks[before].level - 1].bottom }
+    if kind == .Heading { gap = std.num.max<f32>(gap, look.headings[d.tree.blocks[i].level - 1].top) }
+    look.em(gap)
+}
+
+/// What a block's part is told apart by: where it starts and what it is.
+priv fn part_id(m: Markdown, i: u64, kind: PartKind) -> u64 {
+    let b = m.doc.tree.blocks[i]
+    let flavor: u64 = match kind {
+        .Heading { level } => level,
+        .Alert(a) => 8 + alert_index(a),
+        .List { ordered, .. } => if ordered { 1 } else { 2 },
+        .Row { index } => if index == 0 { 1 } else { 2 },
+        .Images => 1,
+        _ => 0,
+    }
+    let x = mix(mix(m.generation, b.start), kind_index(b.kind) * 32 + flavor)
+    if b.kind == .CodeBlock { mix(x, hash_word(b.info)) } else { x }
+}
+
+@overflow(wrap)
+priv fn mix(a: u64, b: u64) -> u64 {
+    let x = (a ^ b) * 0x9e37_79b9_7f4a_7c15 + 0x632b_e59b_d9b4_e019
+    x ^ (x >> 29)
+}
+
+priv fn alert_index(a: Alert) -> u64 {
+    match a { .None => 0, .Note => 1, .Tip => 2, .Important => 3, .Warning => 4, .Caution => 5 }
+}
+
+priv fn kind_index(k: Kind) -> u64 {
+    match k {
+        .Root => 0, .Paragraph => 1, .Heading => 2, .ThematicBreak => 3, .CodeBlock => 4, .HtmlBlock => 5, .Quote => 6,
+        .List => 7, .Item => 8, .Table => 9, .TableRow => 10, .TableCell => 11, .FootnoteDefinition => 12, .MathBlock => 13,
+        .FrontMatter => 14,
+    }
+}
+
+priv fn kind_of(mut m: Markdown, i: u64) -> PartKind {
+    let parent = m.doc.tree.blocks[i].parent
+    match m.doc.tree.blocks[i].kind {
+        .Paragraph => {
+            parse_inlines(mut m.doc, i)
+            if images_only(m.doc.parsed_inlines(i)) { .Images } else { .Paragraph }
+        },
+        .Heading => .Heading { level: m.doc.tree.blocks[i].level },
+        .ThematicBreak => .Rule,
+        .CodeBlock => .Code,
+        .HtmlBlock => .Html,
+        .MathBlock => .Math,
+        .FrontMatter => .FrontMatter,
+        .Quote => if m.doc.tree.blocks[i].alert == .None { .Quote } else { .Alert(m.doc.tree.blocks[i].alert) },
+        .List => .List { ordered: m.doc.tree.blocks[i].ordered, last: 0 },
+        .Table => .Table { columns: m.doc.tree.blocks[i].align.len(), open: m.doc.tree.blocks[i].open },
+        .Item => .Item(marker_of(mut m, i)),
+        .TableRow => .Row { index: (i - parent - 1) / (1 + m.doc.tree.blocks[parent].align.len()) },
+        .TableCell => {
+            let column = i - parent - 1
+            .Cell { column, align: m.doc.tree.blocks[m.doc.tree.blocks[parent].parent].align[column] }
+        },
+        _ => .Paragraph,
+    }
+}
+
+priv fn marker_of(mut m: Markdown, i: u64) -> Marker {
+    let task = m.doc.tree.blocks[i].task
+    if task != .None {
+        let start = m.doc.tree.blocks[i].start
+        return .Task { checked: task == .Checked, line: line_of(mut m.lines, m.doc, start) }
+    }
+    let d = m.doc
+    let list = d.tree.blocks[i].parent
+    if d.tree.blocks[i].ordered {
+        // One more than the item before, whose part tells its number.
+        let before = d.tree.blocks[i].state.prev
+        let number = d.tree.blocks[list].number
+        if before != NIL { number = number_before(m, before) + 1 }
+        return .Number { number, after: d.tree.blocks[list].marker }
+    }
+    let depth: u64 = 0
+    let up = d.tree.blocks[list].parent
+    while up != NIL && depth < 2 {
+        if d.tree.blocks[up].kind == .List { depth += 1 }
+        up = d.tree.blocks[up].parent
+    }
+    .Bullet { depth }
+}
+
+/// The number of the item before one being added.
+priv fn number_before(m: Markdown, item: u64) -> u64 {
+    let k = m.parts.len()
+    // Its part is the last one that is no child of it.
+    while k > 0 && m.parts[k - 1].block > item { k -= 1 }
+    number_at(m, item, if k > 0 { k - 1 } else { 0 })
+}
+
+/// The last line asked for, to count on from.
+@derive(Copy)
+priv struct LineCount {
+    at: u64 = 0
+    line: u64 = 1
+    edits: u64 = 0
+}
+
+/// The line byte `at` is on, from 1. Lines end with `\n`, `\r\n` or `\r`.
+priv fn line_of(mut c: LineCount, d: Document, at: u64) -> u64 {
+    let b: [u8] = d.src
+    if c.edits != d.edits || at < c.at { c = LineCount { edits: d.edits } }
+    for i in c.at..at { if b[i] == '\n' || (b[i] == '\r' && !(i + 1 < b.len && b[i + 1] == '\n')) { c.line += 1 } }
+    c.at = at
+    c.line
+}
+
+/// Whether the inlines are images, and the spaces between them, alone.
+priv fn images_only(inlines: [Inline]) -> bool {
+    let any = false
+    let k: u64 = 0
+    while k < inlines.len {
+        match inlines[k].kind {
+            .Image => any = true,
+            .SoftBreak | .LineBreak => (),
+            .Text => if trim_white(inlines[k].text).len > 0 { return false },
+            _ => return false,
+        }
+        k = inlines[k].next
+    }
+    any
+}
+
+/// Adds the part of block `i`, taking what it can of the one it was.
+priv fn push_part<R: Resolver>(
+    mut m: Markdown, mut h: Highlighter, mut sync: Sync, r: R, i: u64, around: BaseStyle, gap: f32,
+) {
+    let kind = kind_of(mut m, i)
+    let look = m.options.look
+    let base = around
+    match kind {
+        .Heading { level } => {
+            let l = look.headings[level - 1]
+            base = BaseStyle { ink: if level == 6 { .Muted } else { .Heading }, weight: l.weight, size: look.em(l.size) }
+        },
+        .Quote => base.ink = .Quote,
+        .Row { index } => if index == 0 { base = BaseStyle { ink: .Muted, weight: look.header_weight, size: look.header_size } },
+        _ => (),
+    }
+    let id = part_id(m, i, kind)
+    let start = m.doc.tree.blocks[i].start
+    let end = m.doc.tree.blocks[i].end
+    let is_text = kind is .Paragraph | .Heading { .. } | .Cell { .. }
+    let whole = !is_text && !(kind is .List { .. } | .Item(_) | .Quote | .Alert(_) | .Row { .. })
+    let alpha = if whole { fade_alpha(sync.fade, start) } else { 1.0 }
+    let was = take_part(mut sync.pool, id)
+    if is_text { parse_inlines(mut m.doc, i) }
+    let seen = block_look(m.doc.tree.blocks[i])
+    let part = Part { id, revision: m.revision, kind, next: 0, gap, alpha, start, end, block: i, base, seen }
+    let line = if kind is .Code | .Html | .Math | .FrontMatter { line_of(mut m.lines, m.doc, start) } else { 0 }
+    let same = false
+    if move was is .Some(old) {
+        same = old.kind == kind && old.gap == gap && old.alpha == alpha && old.base == base
+        let revision = old.revision
+        let old_seen = old.seen
+        let Part { text, code, .. } = move old
+        if is_text {
+            let settled = !text.fading && fade_alpha(sync.fade, if end > start { end - 1 } else { start }) >= 1.0
+            if same && old_seen == seen && settled && !m.doc.tree.blocks[i].healed && same_answers(text, m.doc.parsed_inlines(i), r) {
+                part.text = move text
+                part.revision = revision
+            } else { part.text = build_text(m.doc, i, look, base, sync.fade, r) }
+        } else if kind is .Code | .Html | .Math | .FrontMatter {
+            part.code = move code
+            let changed = sync_code(mut part.code, mut h, m.doc, i, line)
+            if same && !changed { part.revision = revision }
+        } else if same && kind is .Rule { part.revision = revision }
+    } else if is_text { part.text = build_text(m.doc, i, look, base, sync.fade, r) }
+    else if kind is .Code | .Html | .Math | .FrontMatter { let _ = sync_code(mut part.code, mut h, m.doc, i, line) }
+    if kind is .Images { part.images = images_of(m.doc.parsed_inlines(i)) }
+    m.parts.push(move part)
+}
+
+priv fn images_of(inlines: [Inline]) -> Vec<Image> {
+    let out: Vec<Image> = []
+    let k: u64 = 0
+    while k < inlines.len {
+        let n = inlines[k]
+        if n.kind == .Image {
+            out.push(Image { dest: n.dest.clone(), alt: plain_text(inlines[k + 1..n.next]), title: n.title.clone(), pending: n.pending })
+        }
+        k = n.next
+    }
+    out
+}
+
+/// Adds the footnotes at the end, in the order of their definitions: a label defined again shows its
+/// first.
+priv fn add_footnotes<R: Resolver>(mut m: Markdown, mut h: Highlighter, mut sync: Sync, r: R) {
+    let notes: Vec<u64> = []
+    for key in m.doc.tree.note_keys { if m.doc.tree.notes.lookup(key) is .Some(i) { notes.push(i) } }
+    if notes.len() == 0 { return }
+    let top = m.parts.len()
+    let look = m.options.look
+    let base = BaseStyle { ink: .Muted, size: look.em(look.footnote_size) }
+    let end = m.doc.src.len()
+    m.parts.push(Part {
+        id: mix(m.generation, 1), revision: m.revision, kind: .Footnotes, next: 0, gap: look.em(look.footnotes_top), alpha: 1.0,
+        start: end, end, block: NIL, base, seen: BlockLook {},
+    })
+    for n in 0..notes.len() {
+        let i = notes[n]
+        let at = m.parts.len()
+        let start = m.doc.tree.blocks[i].start
+        m.parts.push(Part {
+            id: mix(mix(m.generation, start), kind_index(.FootnoteDefinition) * 32), revision: m.revision,
+            kind: .Footnote { number: n + 1 }, next: 0, gap: look.em(look.footnote_spacing), alpha: 1.0, start,
+            end: m.doc.tree.blocks[i].end, block: i, base, seen: BlockLook {},
+        })
+        let stop = m.doc.tree.blocks[i].next
+        let k = i + 1
+        while k < stop { k = add_block(mut m, mut h, mut sync, r, k, at) }
+        close_parts(mut m, at, m.parts.len())
+    }
+    m.parts[top].next = m.parts.len()
+}
+
+/// The part showing the footnote of `label`.
+pub fn Markdown.footnote(m: Markdown, label: str) -> Option<u64> {
+    let .Some(block) = m.doc.footnote(label) else { return .None }
+    for i in m.body..m.parts.len() { if m.parts[i].block == block { return .Some(i) } }
+    .None
+}
+
+/// The part of the heading whose anchor, as GitHub makes it, is `name`, with or without its `#`:
+/// headings of the same slug after the first take `-1`, `-2` and on.
+pub fn Markdown.anchor(m: Markdown, name: str) -> Option<u64> {
+    let want = std.text.lower(if name.starts_with("#") { name[1..].clone() } else { name.clone() })
+    let seen: Map<str, u64> = Map.new()
+    for i in 0..m.body {
+        if !(m.parts[i].kind is .Heading { .. }) { continue }
+        let slug = slug_of(plain_text(m.doc.parsed_inlines(m.parts[i].block)))
+        let anchor = slug.clone()
+        while seen.contains(anchor) {
+            let n = (seen.lookup(slug) ?? 0) + 1
+            seen.insert(slug.clone(), n)
+            anchor = "$slug-$n"
+        }
+        if anchor == want { return .Some(i) }
+        seen.insert(anchor, 0)
+    }
+    .None
+}
+
+/// The anchor of a heading, as GitHub makes it: in lower case, spaces as hyphens, without
+/// punctuation.
+pub fn slug_of(heading: str) -> str {
+    let out = ""
+    for c in std.text.lower(owned(trim_white(heading))).chars() {
+        if c == ' ' { out.push("-") }
+        else if c == '-' || is_word_scalar(c) { out.push_scalar(c) }
+    }
+    out
+}
+
+/// Whether a link is safe to open in the browser: http, https or mailto, without control characters
+/// or backslashes.
+pub fn safe_to_open(url: str) -> bool {
+    let b: [u8] = url
+    for c in b { if c < ' ' || c == 127 || c == '\\' { return false } }
+    let scheme = b[..std.bytes.find_byte(b, 0, b.len, ':')]
+    scheme.len < b.len && (same_fold(scheme, b"http") || same_fold(scheme, b"https") || same_fold(scheme, b"mailto"))
+}
