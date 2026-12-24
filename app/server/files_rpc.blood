@@ -1,0 +1,129 @@
+/// Files of a workspace, search and listening ports.
+namespace nova.server
+
+pub bundle FileTools = {
+    Facts, nova.ptyhost.Terminals, nova.store.Db, nova.workspace.MimeTypes, nova.workspace.Search, nova.workspace.System, nova.workspace.Watches,
+    std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random,
+}
+
+priv fn workspace_error(e: nova.workspace.Error) -> nova.rpc.Error {
+    let code: str = match e.kind {
+        .NotFound | .MemoryNotFound | .VolumeNotFound => nova.rpc.CODE_NOT_FOUND,
+        .PathEscape => nova.rpc.CODE_FS_ERROR,
+        .Forbidden => nova.rpc.CODE_FORBIDDEN,
+        .Conflict => nova.rpc.CODE_CONFLICT,
+        .TimedOut => nova.rpc.CODE_TIMEOUT,
+        .Cancelled => nova.rpc.CODE_CANCELED,
+        .NotRegularFile | .VersionNotFound | .EntryNotFound | .InvalidDrivePath | .InvalidPattern | .Other => nova.rpc.CODE_INTERNAL,
+    }
+    nova.rpc.Error { retryable: e.kind is .TimedOut, ..nova.rpc.Error.new(code, e.message) }
+}
+
+/// The daemon's environment for programs it starts.
+priv fn tool_env() -> std.sys.EnvMap needs { Facts } { std.sys.EnvMap.from(Facts.config().env) ?? std.sys.EnvMap.empty() }
+
+priv fn files_changed(root: str, paths: Vec<str>) needs { nova.workspace.Search, nova.workspace.Watches } {
+    nova.workspace.Watches.notify(root, paths)
+    nova.workspace.Search.invalidate(root)
+}
+
+priv fn file_call(method: str, params: str) -> str needs { FileTools } fails { nova.workspace.Error, nova.rpc.Error } {
+    let files = nova.workspace.Files.new(Facts.config().data_dir)
+    match method {
+        "fs.list" => {
+            let p = nova.rpc.decode_params<nova.protocol.FSListParams>(params)?
+            nova.protocol.encode(nova.protocol.FSListResult { entries: nova.protocol.List.made(files.list(p.root_path, p.rel_path, p.depth)?) })
+        },
+        "fs.read" => {
+            let p = nova.rpc.decode_params<nova.protocol.FSReadParams>(params)?
+            nova.protocol.encode(files.read(p.root_path, p.rel_path, p.max_bytes)?)
+        },
+        "fs.write" => {
+            let p = nova.rpc.decode_params<nova.protocol.FSWriteParams>(params)?
+            let done = files.write(p.root_path, p.rel_path, p.content, p.expected_sha)?
+            files_changed(p.root_path, [p.rel_path.clone()])
+            nova.protocol.encode(done)
+        },
+        "fs.delete" => {
+            let p = nova.rpc.decode_params<nova.protocol.FSPathParams>(params)?
+            files.delete(p.root_path, p.rel_path)?
+            files_changed(p.root_path, [p.rel_path.clone()])
+            ok_result()
+        },
+        "fs.mkdir" => {
+            let p = nova.rpc.decode_params<nova.protocol.FSPathParams>(params)?
+            files.make_dir(p.root_path, p.rel_path)?
+            nova.workspace.Watches.notify(p.root_path, [p.rel_path.clone()])
+            ok_result()
+        },
+        "fs.rename" => {
+            let p = nova.rpc.decode_params<nova.protocol.FSRenameParams>(params)?
+            files.rename(p.root_path, p.from_path, p.to_path)?
+            files_changed(p.root_path, [p.from_path.clone(), p.to_path.clone()])
+            ok_result()
+        },
+        "fs.stat" => {
+            let p = nova.rpc.decode_params<nova.protocol.FSPathParams>(params)?
+            nova.protocol.encode(files.stat(p.root_path, p.rel_path)?)
+        },
+        "search.files" => nova.protocol.encode(nova.workspace.Search.files(nova.rpc.decode_params<nova.protocol.SearchFilesParams>(params)?)?),
+        "search.content" => nova.protocol.encode(nova.workspace.Search.content(nova.rpc.decode_params<nova.protocol.SearchContentParams>(params)?)?),
+        "ports.list" => {
+            let p = nova.rpc.decode_params<nova.protocol.PortsListParams>(params)?
+            let dir = p.worktree_path.clone()
+            if dir.is_empty() && !p.thread_id.is_empty() {
+                if (try nova.store.get_thread(p.thread_id)) is .Ok(th) { dir = th.worktree_path.clone() }
+            }
+            let ports = nova.workspace.list_ports(tool_env(), dir, nova.ptyhost.Terminals.active_pids(p.thread_id) ?? [])?
+            for l in mut ports { if l.host_id.is_empty() { l.host_id = "local" } }
+            nova.protocol.encode(nova.protocol.PortsListResult { ports: nova.protocol.List.made(move ports) })
+        },
+        "ports.probe" => nova.protocol.encode(nova.workspace.probe_port(nova.rpc.decode_params<nova.protocol.PortsProbeParams>(params)?.port)?),
+        _ => fail unknown_method(method),
+    }
+}
+
+/// `fs.*`, `search.files`, `search.content` and `ports.*`.
+pub layer FileRpc: nova.rpc.Methods needs { nova.rpc.Methods, FileTools } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_calls(mut r, ["fs.list", "fs.read", "fs.stat", "ports.probe"], ["fs.write", "fs.delete", "fs.mkdir", "fs.rename"])
+        register_slow(mut r, ["search.files", "search.content", "ports.list"], [])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        let m = ctx.method
+        if !m.starts_with("fs.") && !m.starts_with("ports.") && m != "search.files" && m != "search.content" { return nova.rpc.Methods.call(ctx, params)? }
+        try { file_call(m, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            e => fail workspace_error(e),
+        }
+    }
+    ..
+}
+
+/// `subscribe.fs` and `subscribe.git`.
+pub layer WatchRpc: nova.rpc.Methods needs { nova.rpc.Methods, Viewers } {
+    fn register(mut r: nova.rpc.Registry) {
+        r.stream("subscribe.fs")
+        r.stream("subscribe.git")
+        nova.rpc.Methods.register(mut r)
+    }
+    fn open(ctx: nova.rpc.Ctx, params: str) -> nova.rpc.Opened fails { nova.rpc.Error } {
+        match ctx.method {
+            "subscribe.fs" => {
+                let root = nova.rpc.decode_params<nova.protocol.SubscribeFSParams>(params)?.root_path
+                if trimmed(root).is_empty() { fail invalid_request("rootPath is required") }
+                Viewers.show(ctx.stream, .Files(root))?
+                .Live
+            },
+            "subscribe.git" => {
+                let dir = nova.rpc.decode_params<nova.protocol.SubscribeGitParams>(params)?.worktree_path
+                if trimmed(dir).is_empty() { fail invalid_request("worktreePath is required") }
+                Viewers.show(ctx.stream, .Checkout(dir))?
+                .Live
+            },
+            _ => nova.rpc.Methods.open(ctx, params)?,
+        }
+    }
+    ..
+}
