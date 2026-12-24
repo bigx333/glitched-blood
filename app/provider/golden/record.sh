@@ -17,6 +17,6 @@ for d in "${@:-claude}"; do
     continue
   fi
   python3 "$here/scenarios.py" "$d" > "$home/$d.json"
-  $clean GOLDEN="$home/$d.json" "$home/record" -test.run '^TestGoldenRecord$' -test.parallel 12
+  $clean GOLDEN="$home/$d.json" "$home/record" -test.run '^TestGoldenRecord$' -test.parallel 12 -test.timeout 25s
   mv "$home/$d.json" "$here/$d.json"
 done

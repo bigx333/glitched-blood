@@ -1,0 +1,491 @@
+/// What `codex app-server` says.
+namespace nova.provider
+
+priv const CODEX_USAGE: u64 = 1
+priv const CODEX_SAMPLE: u64 = 2
+/// How long a prediction may take.
+priv const SAMPLE_NS: u64 = 8_000_000_000
+
+priv fn codex_line(c: Core, mut m: CodexState, mut l: Link, line: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let x = nova.protocol.decode<RpcLine>(line) ?? return
+    if x.method.is_empty() {
+        if rpc_has_id(x) && rpc_number(x) is .Some(id) { codex_reply(c, mut m, mut l, id, rpc_reply(x, "codex")) }
+    } else if rpc_has_id(x) {
+        codex_asks(mut m, mut l, x, line)
+    } else {
+        codex_notice(c, mut m, mut l, x.method, x.params.text(), line)
+    }
+}
+
+/// An answer. What it changes is changed here, before the next line; then its caller goes on.
+priv fn codex_reply(c: Core, mut m: CodexState, mut l: Link, id: str, reply: Reply) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if m.starting is .Some(t) && t.id == id {
+        let call = t.clone()
+        m.starting = .None
+        if reply is .Result(r) { codex_turn_begun(mut m, mut l, call, r.text()) }
+    }
+    if m.steering.find_index({ s => s.id == id }) is .Some(i) {
+        let sent = m.steering[i].clone()
+        m.steering = [s.clone() for s in m.steering if s.id != id]
+        if reply is .Result(_) {
+            let _ = control_ack(mut l.control, sent.steer.id)
+            emit(mut l, .Steered(Steered { steer_id: sent.steer.id.clone(), text: sent.steer.text.clone(), turn_id: sent.turn_id }))
+        }
+    }
+    match settle(mut l, id, reply) {
+        .Driver(CODEX_USAGE) => if usage_of(.Codex, reply) is .Some(u) { see_limits(c, u) },
+        .Driver(_) => codex_sampled(mut m, mut l, reply),
+        _ => (),
+    }
+}
+
+/// Codex has taken the turn, under a name of its own.
+priv fn codex_turn_begun(mut m: CodexState, mut l: Link, t: TurnCall, raw: str) needs { std.os.Libc, std.sys.Clock } {
+    let v = parse_object(raw)
+    let turn_id = first_non_empty([str_at(sub(v, "turn"), "id"), str_at(v, "turnId"), t.turn_id.clone()])
+    // A quick turn may be over before this answer comes.
+    if m.turn_id.is_empty() { return }
+    m.turn_id = turn_id.clone()
+    if m.told_turn != turn_id {
+        m.told_turn = turn_id.clone()
+        emit(mut l, .TurnStarted(TurnStarted { turn_id: turn_id.clone(), message_id: t.message_id.clone() }))
+    }
+    if control_started(mut l.control, turn_id) { codex_interrupt_now(m, mut l) }
+}
+
+priv fn codex_notice(c: Core, mut m: CodexState, mut l: Link, method: str, params: str, line: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let v = parse_object(params)
+    match method {
+        "turn/started" => {
+            let turn_id = first_non_empty([str_at(sub(v, "turn"), "id"), str_at(v, "turnId"), m.turn_id.clone()])
+            m.turn_id = turn_id.clone()
+            if m.told_turn != turn_id {
+                m.told_turn = turn_id.clone()
+                emit_raw(mut l, line, .TurnStarted(TurnStarted { turn_id: turn_id.clone(), message_id: m.message_id.clone() }))
+            }
+            if control_started(mut l.control, turn_id) { codex_interrupt_now(m, mut l) }
+        },
+        "item/started" => codex_item_started(mut m, mut l, params, line),
+        "item/completed" => codex_item_completed(mut m, mut l, params, line),
+        "item/agentMessage/delta" => {
+            let (id, delta) = (str_at(v, "itemId"), str_at(v, "delta"))
+            if delta.is_empty() { return }
+            if !id.is_empty() { let _ = m.streamed.insert(id) }
+            emit_raw(mut l, line, .TextDelta(TextDelta { message_id: m.message_id.clone(), delta }))
+        },
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+            let delta = str_at(v, "delta")
+            if !delta.is_empty() { emit_raw(mut l, line, .ReasoningDelta(TextDelta { message_id: m.message_id.clone(), delta })) }
+        },
+        "item/commandExecution/outputDelta" => {
+            let (id, chunk) = (str_at(v, "itemId"), str_at(v, "delta"))
+            if chunk.is_empty() { return }
+            let offset = m.offsets.lookup(id) ?? 0
+            m.offsets.insert(id.clone(), offset + chunk.len().to_i64())
+            emit_raw(mut l, line, .CommandOutputChunk(CommandOutputChunk {
+                item_id: id.clone(), tool_call_id: id, stream: first_non_empty([str_at(v, "stream"), "combined"]), chunk, offset,
+            }))
+        },
+        "item/fileChange/outputDelta" => {
+            let delta = str_at(v, "delta")
+            if delta.is_empty() { return }
+            let u = tool_update(str_at(v, "itemId"), "fileChange", .FileEdit, .Running)
+            u.title = "File changes"
+            u.output_preview = truncate_preview(delta, 500)
+            emit_raw(mut l, line, .ToolCallUpdate(u))
+        },
+        "thread/tokenUsage/updated" | "turn/usage" => codex_usage(mut m, mut l, params, line),
+        "account/rateLimits/updated" => if parse_codex_limits_updated(params) is .Some(u) { see_limits(c, u) },
+        "turn/completed" => codex_turn_completed(c, mut m, mut l, v, line),
+        "error" => {
+            let message = first_non_empty([str_at(v, "message"), str_at(sub(v, "error"), "message"), params.clone()])
+            emit_raw(mut l, line, .Error(ErrorEvent { code: str_at(v, "code"), message, retryable: v.get_view("retryable") is .Some(.Bool(true)) }))
+        },
+        _ => (),
+    }
+}
+
+// Items
+
+@derive(nova.protocol.Wire)
+priv struct CodexChange { path: str = "", kind: str = "" }
+
+@derive(nova.protocol.Wire)
+priv struct CodexItemWire {
+    id: str = ""
+    r#type: str = ""
+    status: str = ""
+    text: str = ""
+    command: std.json.Value = .Null
+    aggregated_output: str = ""
+    exit_code: Option<i64> = .None
+    duration_ms: i64 = 0
+    server: str = ""
+    tool: str = ""
+    query: str = ""
+    error: str = ""
+    changes: Vec<CodexChange> = []
+}
+
+@derive(nova.protocol.Wire)
+priv struct CodexItemFrame { item: CodexItemWire = CodexItemWire {} }
+
+/// A command as one text; Codex may send its words as a list.
+priv fn codex_command(v: std.json.Value) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        .List { .. } => {
+            let words: Vec<str> = []
+            for w in items_of(v) { if w is .Str(s) { words.push(s.clone()) } }
+            std.text.join(words, " ")
+        },
+        _ => "",
+    }
+}
+
+priv fn describe_codex_item(x: CodexItemWire) -> CodexItem needs { std.sys.Clock } {
+    let out = CodexItem { id: x.id.clone(), kind: .ToolCall, name: x.r#type.clone(), title: "", summary: "", touched_paths: [], started_at: std.sys.Clock.now() }
+    match x.r#type {
+        "commandExecution" => {
+            out.kind = .Command
+            out.title = "Run command"
+            out.summary = truncate_preview(codex_command(x.command), 200)
+        },
+        "fileChange" => {
+            out.kind = .FileEdit
+            out.title = "Edit files"
+            out.touched_paths = [f.path.clone() for f in x.changes if !f.path.is_empty()]
+            out.summary = truncate_preview(std.text.join(out.touched_paths, ", "), 200)
+        },
+        "mcpToolCall" => {
+            out.kind = .MCPTool
+            out.name = if x.server.is_empty() { x.tool.clone() } else { "mcp__${x.server}__${x.tool}" }
+            out.title = out.name.clone()
+            out.summary = out.name.clone()
+        },
+        "webSearch" => {
+            out.kind = .WebSearch
+            out.title = "Web search"
+            out.summary = truncate_preview(x.query, 200)
+        },
+        _ => {
+            out.kind = classify_tool_kind(x.r#type)
+            out.title = x.r#type.clone()
+        },
+    }
+    out
+}
+
+/// Text that comes in deltas or as an item of its own, not a tool.
+priv fn is_said(kind: str) -> bool { kind == "agentMessage" || kind == "userMessage" || kind == "reasoning" }
+
+priv fn item_update(x: CodexItem, phase: nova.protocol.TurnItemPhase) -> ToolCallUpdate {
+    ToolCallUpdate {
+        title: x.title.clone(), input_summary: x.summary.clone(), touched_paths: x.touched_paths.clone(), ..tool_update(x.id, x.name, x.kind, phase)
+    }
+}
+
+priv fn codex_item_started(mut m: CodexState, mut l: Link, params: str, line: str) needs { std.sys.Clock } {
+    let x = (nova.protocol.decode<CodexItemFrame>(params) ?? return).item
+    if x.id.is_empty() || is_said(x.r#type) { return }
+    let item = describe_codex_item(x)
+    m.items.insert(x.id.clone(), item.clone())
+    emit_raw(mut l, line, .ToolCallUpdate(item_update(item, .Running)))
+}
+
+priv fn codex_item_completed(mut m: CodexState, mut l: Link, params: str, line: str) needs { std.sys.Clock } {
+    let x = (nova.protocol.decode<CodexItemFrame>(params) ?? return).item
+    if x.id.is_empty() { return }
+    if is_said(x.r#type) {
+        if x.r#type == "agentMessage" && !x.text.is_empty() && !m.streamed.contains(x.id) {
+            emit_raw(mut l, line, .TextDelta(TextDelta { message_id: m.message_id.clone(), delta: x.text.clone(), done: true }))
+        }
+        return
+    }
+    let item = describe_codex_item(x)
+    let took = x.duration_ms
+    if m.items.remove(x.id) is .Some(old) {
+        if took == 0 { took = ((item.started_at - old.started_at) / 1_000_000).to_i64() }
+        if item.summary.is_empty() { item.summary = old.summary.clone() }
+        if item.touched_paths.is_empty() { item.touched_paths = old.touched_paths.clone() }
+    }
+    let u = item_update(item, .Done)
+    u.error = x.error.clone()
+    u.exit_code = x.exit_code
+    u.duration_ms = took
+    u.output_preview = truncate_preview(x.aggregated_output, 500)
+    if same_fold(x.status, "failed") || same_fold(x.status, "declined") || (x.exit_code ?? 0) != 0 {
+        u.phase = .Failed
+        if u.error.is_empty() && x.exit_code is .Some(code) { u.error = "exit code $code" }
+    }
+    if item.kind is .Command && !x.aggregated_output.is_empty() && (m.offsets.lookup(x.id) ?? 0) == 0 {
+        emit(mut l, .CommandOutputChunk(CommandOutputChunk {
+            item_id: x.id.clone(), tool_call_id: x.id.clone(), stream: "combined", chunk: x.aggregated_output.clone(), finished: true, exit_code: x.exit_code,
+        }))
+    }
+    emit_raw(mut l, line, .ToolCallUpdate(u))
+}
+
+// Usage
+
+@derive(Copy, nova.protocol.Wire)
+priv struct CodexTokens {
+    input_tokens: i64 = 0
+    cached_input_tokens: i64 = 0
+    cache_write_input_tokens: i64 = 0
+    output_tokens: i64 = 0
+    reasoning_output_tokens: i64 = 0
+    total_tokens: i64 = 0
+}
+
+@derive(nova.protocol.Wire)
+priv struct CodexThreadTokens {
+    total: Option<CodexTokens> = .None
+    last: Option<CodexTokens> = .None
+    model_context_window: i64 = 0
+}
+
+@derive(nova.protocol.Wire)
+priv struct CodexUsageFrame {
+    turn_id: str = ""
+    token_usage: CodexThreadTokens = CodexThreadTokens {}
+    @nova.protocol.Wire(embed: true) flat: CodexTokens = CodexTokens {}
+}
+
+priv fn tokens_of(x: CodexTokens) -> nova.protocol.TokenUsage {
+    nova.protocol.TokenUsage {
+        input_tokens: x.input_tokens, output_tokens: x.output_tokens, cache_read_tokens: x.cached_input_tokens, cache_write_tokens: x.cache_write_input_tokens,
+        reasoning_tokens: x.reasoning_output_tokens, total_tokens: if x.total_tokens == 0 { x.input_tokens + x.output_tokens } else { x.total_tokens },
+    }
+}
+
+/// `a` with `times` of `b` added.
+priv fn add_tokens(a: nova.protocol.TokenUsage, b: nova.protocol.TokenUsage, times: i64) -> nova.protocol.TokenUsage {
+    nova.protocol.TokenUsage {
+        input_tokens: a.input_tokens + times * b.input_tokens, output_tokens: a.output_tokens + times * b.output_tokens,
+        cache_read_tokens: a.cache_read_tokens + times * b.cache_read_tokens, cache_write_tokens: a.cache_write_tokens + times * b.cache_write_tokens,
+        reasoning_tokens: a.reasoning_tokens + times * b.reasoning_tokens, total_tokens: a.total_tokens + times * b.total_tokens,
+    }
+}
+
+/// What an update adds. The thread's total less the one before is exact. After a resume or a reset
+/// there's none to compare with, and the newest response has to do.
+priv fn tokens_added(before: Option<nova.protocol.TokenUsage>, total: nova.protocol.TokenUsage, last: nova.protocol.TokenUsage) -> nova.protocol.TokenUsage {
+    let p = before ?? return if last.total_tokens == 0 && total.total_tokens > 0 { total } else { last }
+    let d = add_tokens(total, p, -1)
+    let is_reset = d.input_tokens < 0 || d.output_tokens < 0 || d.cache_read_tokens < 0 || d.cache_write_tokens < 0 || d.reasoning_tokens < 0 || d.total_tokens < 0
+    if is_reset { last } else { d }
+}
+
+/// Reports what the running turn has used so far. An update outside of it only moves the total to
+/// compare with; reported, it would count the turn before again.
+priv fn codex_usage(mut m: CodexState, mut l: Link, params: str, line: str) needs { std.sys.Clock } {
+    let p = nova.protocol.decode<CodexUsageFrame>(params) ?? return
+    let t = p.token_usage
+    let used = tokens_of(p.flat)
+    let context = used
+    if t.total is .None && t.last is .None {
+        // The old form is about one turn already.
+        if m.turn_id.is_empty() { return }
+    } else {
+        let last = match t.last { .Some(x) => tokens_of(x), .None => nova.protocol.TokenUsage {} }
+        let had_total = m.thread_usage is .Some(_)
+        let added = last
+        if t.total is .Some(x) {
+            let total = tokens_of(x)
+            added = tokens_added(m.thread_usage, total, last)
+            m.thread_usage = .Some(total)
+        }
+        if m.turn_id.is_empty() || (!p.turn_id.is_empty() && p.turn_id != m.turn_id) { return }
+        if m.turn_id != m.usage_turn {
+            m.usage_turn = m.turn_id.clone()
+            m.run_usage = nova.protocol.TokenUsage {}
+        }
+        m.run_usage = add_tokens(m.run_usage, added, 1)
+        used = m.run_usage
+        context = if t.last is .Some(_) { last } else if had_total { added } else { nova.protocol.TokenUsage {} }
+    }
+    let u = UsageUpdate { usage: used }
+    if t.model_context_window > 0 && context.total_tokens > 0 {
+        u.context_usage = .Some(nova.protocol.ContextUsage {
+            used_tokens: context.total_tokens, limit_tokens: t.model_context_window,
+            percent_used: context.total_tokens.to_f64() / t.model_context_window.to_f64() * 100.0,
+        })
+    }
+    emit_raw(mut l, line, .UsageUpdate(u))
+}
+
+// The end of a turn, and of the process
+
+priv fn codex_turn_completed(c: Core, mut m: CodexState, mut l: Link, v: std.json.Value, line: str) needs { std.os.Libc, std.sys.Clock } {
+    let turn = sub(v, "turn")
+    let turn_id = first_non_empty([str_at(turn, "id"), str_at(v, "turnId"), m.turn_id.clone()])
+    let run_id = m.run_id.clone()
+    let status = first_non_empty([str_at(turn, "status"), str_at(v, "status")])
+    m.run_id = ""
+    m.turn_id = ""
+    close_items(mut m.items, mut l, if status == "failed" || status == "interrupted" { .Failed } else { .Done }, "")
+    let done = TurnCompleted { turn_id: turn_id.clone(), message_id: m.message_id.clone(), outcome: "settled", stop_reason: status.clone() }
+    match lower(status) {
+        "interrupted" | "cancelled" | "canceled" => done.outcome = "interrupted",
+        "failed" | "error" => {
+            done.outcome = "error"
+            done.error = str_at(sub(turn, "error"), "message")
+        },
+        _ => if l.control.stop_requested { done.outcome = "interrupted" },
+    }
+    let is_settled = done.outcome == "settled"
+    emit_raw(mut l, line, .TurnCompleted(done))
+    control_end(mut l.control)
+    if may_probe_limits(c, l.adapter) {
+        let _ = try send_request(mut l, "account/rateLimits/read", .None, .Driver(CODEX_USAGE), std.sys.Clock.now() + LIMIT_PROBE_NS)
+    }
+    if is_settled && m.suggestions_on && !m.provider_session_id.is_empty() && !turn_id.is_empty() { codex_ask_sample(mut m, mut l, turn_id, run_id) }
+}
+
+/// Asks Codex for the user's next message.
+priv fn codex_ask_sample(mut m: CodexState, mut l: Link, turn_id: str, run_id: str) needs { std.os.Libc, std.sys.Clock } {
+    if l.closed { return }
+    codex_drop_sample(mut m, mut l)
+    let prompt = if l.req.is_captain { PROMPT_SUGGESTION_CAPTAIN_PROMPT } else { PROMPT_SUGGESTION_USER_PROMPT }
+    let params = object([("threadId", text(m.provider_session_id)), ("expectedTurnId", text(turn_id)), ("prompt", text(prompt)), ("effort", text("low"))])
+    if (try send_request(mut l, "thread/sample", .Some(params), .Driver(CODEX_SAMPLE), std.sys.Clock.now() + SAMPLE_NS)) is .Err(_) { return }
+    m.sample = "${l.next_id}"
+    m.sample_turns = m.turns
+    m.sample_run = run_id.clone()
+}
+
+priv fn codex_sampled(mut m: CodexState, mut l: Link, reply: Reply) needs { std.sys.Clock } {
+    m.sample = ""
+    let raw = match reply { .Result(r) => r.text(), .Failed(_) => return }
+    let guess = sanitize_prompt_suggestion((nova.protocol.decode<TextPart>(raw) ?? return).text)
+    if guess.is_empty() || !m.suggestions_on || l.closed || !m.turn_id.is_empty() || m.turns != m.sample_turns { return }
+    suggest(mut l, m.sample_run, guess)
+}
+
+priv fn close_items(mut items: std.OrderedMap<str, CodexItem>, mut l: Link, phase: nova.protocol.TurnItemPhase, error: str) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for i in 0..items.len() {
+        let x = items.value_at(i) ?? break
+        let u = tool_update(x.id, x.name, x.kind, phase)
+        u.title = x.title.clone()
+        u.duration_ms = ((now - x.started_at) / 1_000_000).to_i64()
+        u.error = error.clone()
+        emit(mut l, .ToolCallUpdate(u))
+    }
+    items = std.OrderedMap.new()
+}
+
+priv fn codex_exit(mut m: CodexState, mut l: Link, how: std.sys.Exit) needs { std.sys.Clock } {
+    close_items(mut m.items, mut l, .Failed, "session exited before item completed")
+    for i in 0..m.requests.len() {
+        let r = m.requests.value_at(i) ?? break
+        emit(mut l, .RuntimeRequest(nova.protocol.RuntimeRequest { status: .Canceled, ..r.request.clone() }))
+    }
+    m.requests = std.OrderedMap.new()
+    let turn_id = m.turn_id.clone()
+    m.turn_id = ""
+    settle_turn(mut l, turn_id, m.message_id, how)
+}
+
+// Requests
+
+priv fn codex_asks(mut m: CodexState, mut l: Link, x: RpcLine, line: str) needs { std.os.Libc, std.sys.Clock } {
+    let v = parse_object(x.params.text())
+    let r = nova.protocol.RuntimeRequest {
+        id: "codex_req_${without_quotes_around(x.id.text())}", thread_id: l.req.thread_id.clone(), run_id: l.req.run_id.clone(),
+        tool_call_id: first_non_empty([str_at(v, "itemId"), str_at(v, "callId")]), kind: .Permission, status: .Pending,
+        description: first_non_empty([trimmed(str_at(v, "reason")), trimmed(str_at(v, "description"))]), command: codex_command(member(v, "command") ?? .Null),
+        target_path: codex_target(v), created_at: nova.protocol.Time.now(),
+    }
+    match x.method {
+        "item/commandExecution/requestApproval" | "execCommandApproval" => {
+            r.tool_name = "commandExecution"
+            r.title = "Allow command execution"
+        },
+        "item/fileChange/requestApproval" | "applyPatchApproval" => {
+            r.tool_name = "fileChange"
+            r.title = "Allow file changes"
+        },
+        "item/permissions/requestApproval" => {
+            r.tool_name = "permissions"
+            r.title = "Allow additional permissions"
+            let asks = codex_permissions(sub(v, "permissions"))
+            if !asks.is_empty() {
+                let summary = "Requested: ${std.text.join(asks, "; ")}"
+                r.description = if r.description.is_empty() { summary } else { "$summary — ${r.description}" }
+            }
+        },
+        "item/tool/requestUserInput" => {
+            r.kind = .Clarify
+            r.tool_name = "requestUserInput"
+            r.title = "Input requested"
+            r.questions = parse_questions(list_at(v, "questions"))
+        },
+        "mcpServer/elicitation/request" => {
+            let server = trimmed(str_at(v, "serverName"))
+            r.tool_name = if server.is_empty() { "mcpElicitation" } else { "mcp:$server" }
+            r.title = if server.is_empty() { "MCP server input requested" } else { "$server requests input" }
+            let parts = [first_non_empty([r.description.clone(), trimmed(str_at(v, "message"))]), str_at(v, "url")]
+            r.description = std.text.join([p.clone() for p in parts if !p.is_empty()], "\n")
+            r.questions = codex_schema_questions(sub(sub(v, "requestedSchema"), "properties"))
+            if !r.questions.is_empty() { r.kind = .Clarify }
+        },
+        _ => {
+            refuse_rpc(mut l, x.id, x.method)
+            return
+        },
+    }
+    m.requests.insert(r.id.clone(), CodexRequest { id: x.id.clone(), method: x.method.clone(), params: v, request: r.clone() })
+    emit_raw(mut l, line, .RuntimeRequest(r))
+}
+
+priv fn without_quotes_around(s: str) -> str {
+    let out = s.clone()
+    while out.starts_with("\"") { out = out[1..].clone() }
+    while out.ends_with("\"") { out = out[..out.len() - 1].clone() }
+    out
+}
+
+/// The files a request is about.
+priv fn codex_target(v: std.json.Value) -> str {
+    let one = first_non_empty([str_at(v, "filePath"), str_at(v, "grantRoot")])
+    if !one.is_empty() { return one }
+    let paths = strs_at(v, "paths")
+    if !paths.is_empty() && !paths[0].is_empty() { return paths[0].clone() }
+    let changed = [str_at(x, "path") for x in list_at(v, "changes") if !str_at(x, "path").is_empty()]
+    if !changed.is_empty() { return std.text.join(changed, ", ") }
+    std.text.join([x.0.clone() for x in nova.protocol.value_members(sub(v, "fileChanges"))], ", ")
+}
+
+/// What more a command wants to be allowed, in words.
+priv fn codex_permissions(p: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if sub(p, "network").get_view("enabled") is .Some(.Bool(true)) { out.push("network access") }
+    let files = sub(p, "fileSystem")
+    let (write, read) = (strs_at(files, "write"), strs_at(files, "read"))
+    if !write.is_empty() { out.push("write access to ${std.text.join(write, ", ")}") }
+    if !read.is_empty() { out.push("read access to ${std.text.join(read, ", ")}") }
+    for e in list_at(files, "entries") {
+        let access = str_at(e, "access")
+        let path = sub(e, "path")
+        let target = first_non_empty([str_at(path, "path"), str_at(path, "pattern")])
+        if !access.is_empty() && access != "deny" && !target.is_empty() { out.push("$access access to $target") }
+    }
+    out
+}
+
+/// An MCP server's form as questions, one per field.
+priv fn codex_schema_questions(properties: std.json.Value) -> Vec<nova.protocol.ClarifyQuestion> {
+    let out: Vec<nova.protocol.ClarifyQuestion> = []
+    for f in nova.protocol.value_members(properties) {
+        let prompt = first_non_empty([trimmed(str_at(f.1, "title")), f.0.clone()])
+        let about = trimmed(str_at(f.1, "description"))
+        if !about.is_empty() { prompt.push(" — $about") }
+        let choices = strs_at(f.1, "enum")
+        let options: Vec<nova.protocol.ClarifyOption> = []
+        for i in 0..choices.len() { options.push(nova.protocol.ClarifyOption { id: "opt_${i + 1}", label: choices[i].clone() }) }
+        out.push(nova.protocol.ClarifyQuestion { id: f.0.clone(), prompt, allow_other: choices.is_empty(), options })
+    }
+    out
+}

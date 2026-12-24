@@ -78,7 +78,7 @@ Every 15 seconds (`heartbeat_ms`) while the process lives. A silent CLI is never
 
 ### Ending a process
 
-stdin closes, the group gets SIGTERM, and SIGKILL after the grace period (5 s, ACP 2 s). A group member that outlives the leader is killed at the same deadline, also after the session is over. If output is still open 2 seconds after SIGKILL, held by something outside the group, the session ends without it. `serve` returns only when all of this is done. When a CLI exits by itself, what it left running stays, as in the original.
+stdin closes, the group gets SIGTERM, and SIGKILL after the grace period (5 s). A group member that outlives the leader is killed at the same deadline, also after the session is over. If output is still open 2 seconds after SIGKILL, held by something outside the group, the session ends without it. `serve` returns only when all of this is done. When a CLI exits by itself, what it left running stays, as in the original.
 
 ## Writing a driver
 

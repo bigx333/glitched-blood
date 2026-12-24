@@ -1,0 +1,358 @@
+/// Whether Codex is there and signed in, and its models: from the CLI, or else from the files it
+/// keeps. No model is made up here.
+namespace nova.provider
+
+pub struct CodexConfig {
+    /// The CLI's path; found as `codex` when blank.
+    pub binary_path: str = ""
+    /// Before all other arguments.
+    pub extra_args: Vec<str> = []
+    /// Limits each question to the CLI; `0` for the usual limits.
+    pub probe_timeout_ms: u64 = 0
+    pub heartbeat_ms: u64 = 0
+    /// Set over the daemon's environment.
+    pub env: Map<str, str> = Map.new()
+}
+
+pub fn codex_capabilities() -> nova.protocol.ProviderCapabilities {
+    nova.protocol.ProviderCapabilities {
+        streaming: true, reasoning: true, tool_use: true, images: true, steer_in_flight: true, steer_attachments: true, stop_turn_in_place: true,
+        resume_session: true, prewarm: true,
+        permission_modes: ["supervised", "auto_edit", "full_access", "plan"],
+        effort_levels: ["minimal", "low", "medium", "high", "xhigh", "max"],
+        prompt_suggestions: true,
+    }
+}
+
+priv struct CodexCatalog {
+    models: Vec<nova.protocol.ModelInfo> = []
+    default_model: str = ""
+}
+
+@derive(nova.protocol.Wire)
+priv struct CodexTier { id: str = "" }
+
+@derive(nova.protocol.Wire)
+priv struct CodexModel {
+    id: str = ""
+    model: str = ""
+    display_name: str = ""
+    context_window: i64 = 0
+    hidden: bool = false
+    is_default: bool = false
+    input_modalities: Vec<str> = []
+    supported_reasoning_efforts: Option<Vec<std.json.Value>> = .None
+    service_tiers: Option<Vec<CodexTier>> = .None
+    additional_speed_tiers: Option<Vec<str>> = .None
+    speeds: Option<Vec<str>> = .None
+}
+
+@derive(nova.protocol.Wire)
+priv struct CodexModelPage {
+    data: Vec<CodexModel> = []
+    models: Vec<CodexModel> = []
+    next_cursor: str = ""
+}
+
+priv fn codex_family(id: str) -> str {
+    let l = folded(id)
+    if l.contains("codex") { return "codex" }
+    if l.starts_with("gpt-") { return "gpt-${l.split("-")[1]}" }
+    if l.starts_with("o") { "o-series" } else { "codex" }
+}
+
+/// A model known by its ID only.
+priv fn bare_codex_model(id: str, window: i64) -> nova.protocol.ModelInfo {
+    nova.protocol.ModelInfo {
+        id: id.clone(), provider_id: CODEX_DRIVER_ID, name: id.clone(), family: codex_family(id), context_window: window, supports_images: true,
+        supports_effort: true, speeds: [.Fast], enabled: true,
+    }
+}
+
+priv fn codex_model(m: CodexModel) -> nova.protocol.ModelInfo {
+    let id = first_non_empty([trimmed(m.model), trimmed(m.id)])
+    let tiers: Vec<str> = []
+    for t in m.service_tiers ?? [] { tiers.push(t.id.clone()) }
+    for t in m.additional_speed_tiers ?? [] { tiers.push(t.clone()) }
+    for t in m.speeds ?? [] { tiers.push(t.clone()) }
+    let speeds: Vec<nova.protocol.ModelSpeed> = []
+    for t in tiers {
+        let speed: nova.protocol.ModelSpeed = match folded(t) { "fast" | "priority" => .Fast, "ultrafast" | "superfast" => .Ultrafast, _ => continue }
+        if !speeds.contains(speed) { speeds.push(speed) }
+    }
+    // An older CLI says nothing about speeds; they all have the fast one.
+    if m.service_tiers is .None && m.additional_speed_tiers is .None && m.speeds is .None { speeds = [.Fast] }
+    nova.protocol.ModelInfo {
+        name: first_non_empty([trimmed(m.display_name), id.clone()]),
+        supports_images: m.input_modalities.is_empty() || m.input_modalities.contains("image"),
+        supports_effort: match m.supported_reasoning_efforts { .Some(all) => !all.is_empty(), .None => true },
+        speeds, tags: if m.is_default { ["default"] } else { [] },
+        ..bare_codex_model(id, m.context_window)
+    }
+}
+
+/// A page of `model/list`: its models, the default if it's among them, and the next page.
+priv fn parse_codex_page(raw: str) -> (CodexCatalog, str) fails { Error } {
+    let page = nova.protocol.decode<CodexModelPage>(raw) ?? fail Error.failed("codex model/list: not what was expected")
+    let out = CodexCatalog {}
+    for m in if page.data.is_empty() { page.models.clone() } else { page.data.clone() } {
+        if m.hidden { continue }
+        let info = codex_model(m)
+        if info.id.is_empty() { continue }
+        if m.is_default && out.default_model.is_empty() { out.default_model = info.id.clone() }
+        out.models.push(info)
+    }
+    (out, trimmed(page.next_cursor))
+}
+
+@derive(nova.protocol.Wire)
+priv struct CachedCodexModel {
+    slug: str = ""
+    @nova.protocol.Wire(name: "display_name") display_name: str = ""
+    visibility: str = ""
+    @nova.protocol.Wire(name: "context_window") context_window: i64 = 0
+    @nova.protocol.Wire(name: "input_modalities") input_modalities: Vec<str> = []
+    @nova.protocol.Wire(name: "supported_reasoning_levels") levels: Option<Vec<std.json.Value>> = .None
+}
+
+@derive(nova.protocol.Wire)
+priv struct CodexCache { models: Vec<CachedCodexModel> = [] }
+
+/// The models in Codex's own cache, and the window of each, hidden ones included.
+priv fn read_codex_cache(dir: str) -> (Vec<nova.protocol.ModelInfo>, Map<str, i64>) needs { std.sys.Fs } {
+    let models: Vec<nova.protocol.ModelInfo> = []
+    let windows: Map<str, i64> = Map.new()
+    if dir.is_empty() { return (models, windows) }
+    let raw = std.sys.Fs.read_text(std.path.join(dir, "models_cache.json")) ?? return (models, windows)
+    for m in (nova.protocol.decode<CodexCache>(raw) ?? CodexCache {}).models {
+        let id = trimmed(m.slug)
+        if id.is_empty() { continue }
+        if m.context_window > 0 { windows.insert(id.clone(), m.context_window) }
+        if same_fold(trimmed(m.visibility), "hide") || models.any({ x => x.id == id }) { continue }
+        models.push(nova.protocol.ModelInfo {
+            name: first_non_empty([trimmed(m.display_name), id.clone()]),
+            supports_images: m.input_modalities.is_empty() || m.input_modalities.contains("image"),
+            supports_effort: match m.levels { .Some(all) => !all.is_empty(), .None => true },
+            ..bare_codex_model(id, m.context_window)
+        })
+    }
+    (models, windows)
+}
+
+/// The `model` at the top of Codex's `config.toml`. Nothing else of the file is read.
+priv fn codex_config_model(dir: str) -> str needs { std.sys.Fs } {
+    if dir.is_empty() { return "" }
+    let raw = std.sys.Fs.read_text(std.path.join(dir, "config.toml")) ?? return ""
+    for line in raw.split("\n") {
+        let l = trimmed(line)
+        // The first table ends the top.
+        if l.starts_with("[") { break }
+        if l.is_empty() || l.starts_with("#") { continue }
+        let parts = (try std.text.split_once(l, "=")).ok() ?? continue
+        if trimmed(parts.before) != "model" { continue }
+        let value = trimmed(parts.after)
+        for quote in ["\"", "'"] {
+            if value.len() >= 2 && value.starts_with(quote) && (try value.find_from(quote, 1)) is .Ok(end) { return normalize_wire_model(value[1..end].clone()) }
+        }
+        if (try value.find("#")) is .Ok(at) { value = trimmed(value[..at].clone()) }
+        return normalize_wire_model(value)
+    }
+    ""
+}
+
+priv fn codex_home(h: HostEnv, m: CodexConfig) -> str {
+    let home = trimmed(h.lookup("HOME", [m.env.clone()]))
+    let dir = trimmed(h.lookup("CODEX_HOME", [m.env.clone()]))
+    if !dir.is_empty() { return from_home(dir, home) }
+    if home.is_empty() { "" } else { std.path.join(home, ".codex") }
+}
+
+/// The CLI's models and default. Without an answer, what its files say.
+priv fn discover_codex(c: Core, i: u64, m: CodexConfig, bin: str) -> CodexCatalog
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let dir = codex_home(c.env, m)
+    let (cached, windows) = read_codex_cache(dir)
+    let configured = codex_config_model(dir)
+    let live = ask_codex(c, i, m, bin, false) ?? CodexCatalog {}
+    if !live.models.is_empty() {
+        for x in mut live.models { if x.context_window == 0 { x.context_window = windows.lookup(x.id) ?? 0 } }
+        if live.default_model.is_empty() { live.default_model = configured }
+        mark_default(mut live.models, live.default_model)
+        return live
+    }
+    let models: Vec<nova.protocol.ModelInfo> = []
+    if !configured.is_empty() && !cached.any({ x => x.id == configured }) { models.push(bare_codex_model(configured, windows.lookup(configured) ?? 0)) }
+    for x in cached { models.push(x.clone()) }
+    mark_default(mut models, configured)
+    CodexCatalog { models, default_model: configured }
+}
+
+priv fn codex_hello() -> std.json.Value {
+    object([
+        ("clientInfo", object([("name", text("nova")), ("title", text("Nova")), ("version", text("0.1.0"))])),
+        ("capabilities", object([("experimentalApi", flag(true))])),
+    ])
+}
+
+/// Starts the CLI and asks for its models, and then for the subscription's usage: `wait_usage`
+/// waits for that, otherwise it comes in the background.
+priv fn ask_codex(c: Core, i: u64, m: CodexConfig, bin: str, wait_usage: bool) -> CodexCatalog
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let args = m.extra_args.clone()
+    args.push("app-server")
+    let limit = if m.probe_timeout_ms > 0 { m.probe_timeout_ms } else { DEFAULT_DISCOVERY_MS }
+    let deadline = std.sys.Clock.now() + limit * 1_000_000
+    let s = start_question(c, i, .Codex, Command { program: bin.clone(), args, cwd: "", env: command_env(c.env, [m.env.clone()]) }, "codex discovery app-server")?
+    let found = match (try list_codex_models(c, s, deadline)) {
+        .Ok(x) => x.clone(),
+        .Err(e) => {
+            release_session(c, s)
+            // The CLI ended without an answer.
+            fail if e.kind == .SessionClosed { Error.failed("EOF") } else { e.clone() }
+        },
+    }
+    if wait_usage {
+        let usage = try call_until(c, s, "account/rateLimits/read", .None, std.sys.Clock.now() + USAGE_GRACE_NS)
+        see_limits(c, match usage { .Ok(r) => parse_codex_limits_read(r.text()), .Err(_) => codex_usage_failed() })
+        release_session(c, s)
+    } else {
+        ask_codex_usage_and_leave(c, s)
+    }
+    found
+}
+
+priv fn ask_codex_usage_and_leave(c: Core, s: Session) needs { std.os.Libc, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + USAGE_GRACE_NS
+    at(c, s).with { mut slot =>
+        if has(slot, s) {
+            slot.released = true
+            slot.driver.question[0].waits_for_usage = true
+            if (try send_request(mut slot.link, "account/rateLimits/read", .None, .Driver(ANSWER_USAGE), deadline)) is .Err(_) { slot.link.wants_end = true }
+        }
+    }
+    ring(c)
+}
+
+priv fn list_codex_models(c: Core, s: Session, deadline: u64) -> CodexCatalog needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let _ = call_until(c, s, "initialize", .Some(codex_hello()), deadline)?
+    notify(c, s, "initialized", object([]))?
+    let out = CodexCatalog {}
+    let seen: Set<str> = Set.new()
+    let cursor: str = ""
+    loop {
+        let params: Vec<(str, std.json.Value)> = [("limit", int(50)), ("includeHidden", flag(false))]
+        if !cursor.is_empty() { params.push(("cursor", text(cursor))) }
+        let (page, next) = parse_codex_page(call_until(c, s, "model/list", .Some(object(params)), deadline)?.text())?
+        for m in page.models { if !out.models.any({ x => x.id == m.id }) { out.models.push(m.clone()) } }
+        if out.default_model.is_empty() { out.default_model = page.default_model.clone() }
+        if next.is_empty() || !seen.insert(next.clone()) { break }
+        cursor = next
+    }
+    mark_default(mut out.models, out.default_model)
+    out
+}
+
+priv fn probe_codex(c: Core, i: u64, m: CodexConfig) -> nova.protocol.ProviderInfo
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let info = nova.protocol.ProviderInfo { id: CODEX_DRIVER_ID, name: "Codex", capabilities: codex_capabilities(), checked_at: .Some(nova.protocol.Time.now()) }
+    let bin = match (try resolve_binary(c.env, m.binary_path, "codex")) {
+        .Ok(b) => b.clone(),
+        .Err(e) => {
+            set_models(c, i, [], "")
+            info.error = e.message.clone()
+            return info
+        },
+    }
+    info.binary_path = bin.clone()
+    info.available = true
+    let limit = if m.probe_timeout_ms > 0 { m.probe_timeout_ms } else { DEFAULT_PROBE_MS }
+    let version = run_briefly(c, bin, m.extra_args, ["--version"], m.env, limit)
+    if version.error is .Some(why) { info.error = "codex --version failed: $why" } else { info.version = first_line(version.output) }
+    let auth = run_briefly(c, bin, m.extra_args, ["login", "status"], m.env, limit)
+    read_codex_auth(auth.output, mut info)
+    if auth.error is .Some(why) && !info.authenticated && info.error.is_empty() { info.error = first_non_empty([trimmed(auth.output), why.clone()]) }
+    let found = if info.authenticated { discover_codex(c, i, m, bin) } else { CodexCatalog {} }
+    set_models(c, i, found.models, found.default_model)
+    info.models = found.models.clone()
+    info.default_model = found.default_model.clone()
+    info
+}
+
+/// What `login status` says about the account, as text or JSON.
+priv fn read_codex_auth(raw: str, mut info: nova.protocol.ProviderInfo) {
+    let said = trimmed(raw)
+    let v = if said.starts_with("{") { parse_object(said) } else { std.json.Value.Null }
+    if v.is_object() {
+        for key in ["loggedIn", "authenticated", "logged_in"] {
+            if v.get_view(key) is .Some(.Bool(b)) { info.authenticated = b; break }
+        }
+        info.account_label = first_text(v, ["email", "account", "user"])
+        info.plan_label = first_text(v, ["plan", "planType", "authMode"])
+        return
+    }
+    let l = lower(said)
+    if l.contains("not logged in") || l.contains("unauthenticated") || !l.contains("logged in") { return }
+    info.authenticated = true
+    if l.contains("chatgpt") { info.plan_label = "ChatGPT" } else if l.contains("api key") { info.plan_label = "API key" }
+    for word in fields(said) {
+        let w = without_marks(word)
+        if w.contains("@") && w.contains(".") { info.account_label = w; break }
+    }
+    if info.account_label.is_empty() { info.account_label = first_line(said) }
+}
+
+/// A word without the brackets, quotes and stops around it.
+priv fn without_marks(word: str) -> str {
+    let marks: str = "(),.;:\"'<>"
+    let b: [u8] = word
+    let (from, to) = (0u64, b.len())
+    while from < to && is_one_of(b[from], marks) { from += 1 }
+    while to > from && is_one_of(b[to - 1], marks) { to -= 1 }
+    word[from..to].clone()
+}
+
+priv fn is_one_of(c: u8, all: str) -> bool {
+    let b: [u8] = all
+    for x in b { if x == c { return true } }
+    false
+}
+
+/// Remembers a model that a session runs and the list lacks.
+priv fn see_codex_model(c: Core, i: u64, model: str) {
+    let id = normalize_wire_model(model)
+    if id.is_empty() { return }
+    c.adapters[i].shared.with { mut a =>
+        if !a.models.any({ m => m.id == id }) {
+            a.models.push(bare_codex_model(id, 0))
+            if a.default_model.is_empty() { a.default_model = id.clone() }
+        }
+    }
+}
+
+/// The models known, or `None` if nobody has asked yet.
+priv fn known_models(c: Core, i: u64) -> Option<Vec<nova.protocol.ModelInfo>> {
+    c.adapters[i].shared.with { mut a => if a.is_loaded { Option<Vec<nova.protocol.ModelInfo>>.Some(a.models.clone()) } else { Option<Vec<nova.protocol.ModelInfo>>.None } }
+}
+
+priv fn codex_models(c: Core, i: u64, m: CodexConfig) -> Vec<nova.protocol.ModelInfo>
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    if known_models(c, i) is .Some(all) { return all.clone() }
+    let found = match (try resolve_binary(c.env, m.binary_path, "codex")) { .Ok(bin) => discover_codex(c, i, m, bin), .Err(_) => CodexCatalog {} }
+    set_models(c, i, found.models, found.default_model)
+    found.models.clone()
+}
+
+/// A kept or probed list, replaced by the adapter's own once it has one.
+priv fn freshen_models(c: Core, i: u64, info: nova.protocol.ProviderInfo) -> nova.protocol.ProviderInfo {
+    let out = info.clone()
+    let (models, default_model) = c.adapters[i].shared.with { mut a => (a.models.clone(), a.default_model.clone()) }
+    if !models.is_empty() {
+        out.models = models
+        if !default_model.is_empty() { out.default_model = default_model }
+    }
+    out
+}

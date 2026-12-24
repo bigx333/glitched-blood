@@ -202,6 +202,117 @@ def claude_scenarios():
     yield sc("usage refused", claude({}, usage="error"), [["ask_limits", True], ["limits"]])
     yield sc("usage through a session", claude({"go": [result()]}), [["start"], ["wait", "session_started"], ["ask_limits", False], ["limits"], ["settle"], ["cancel"], ["end"]])
 
+# --- Codex ---
+
+def ok(result): return '{"id":@ID@,"result":%s}' % J(result)
+def bad(code, message): return '{"id":@ID@,"error":{"code":%d,"message":%s}}' % (code, J(message))
+def note(method, **params): return {"method": method, "params": params}
+def req(rid, method, **params): return {"id": rid, "method": method, "params": params}
+CMODELS = {"data": [
+    {"id": "gpt-5.5-codex", "displayName": "GPT-5.5 Codex", "isDefault": True, "inputModalities": ["text", "image"], "supportedReasoningEfforts": [{"reasoningEffort": "low"}], "serviceTiers": [{"id": "priority"}, {"id": "superfast"}, {"id": "Fast"}]},
+    {"id": "x", "model": "gpt-5.5", "displayName": " ", "inputModalities": ["text"], "supportedReasoningEfforts": [], "additionalSpeedTiers": []}, {"id": "secret", "hidden": True}, {"displayName": "none"}, {"id": "o4-mini", "contextWindow": 1234, "speeds": ["fast"]}], "nextCursor": "p2"}
+CMODELS2 = {"models": [{"id": "gpt-5.5"}, {"id": "gpt"}, {"id": "gpt-4.1-nano", "isDefault": True}], "nextCursor": "p2"}
+CLIMITS = {"rateLimits": {"limitId": "codex", "planType": "plus", "primary": {"usedPercent": 64, "windowDurationMins": 300, "resetsAt": 4102444800}, "secondary": {"usedPercent": 12, "windowDurationMins": 10080}}}
+
+def codex(turns, start=None, resume=None, skills=ok({}), limits=ok(CLIMITS), interrupt=ok({}), steer=ok({"turnId": "T1"}), hello=ok({"userAgent": "x"}), sample=ok({"text": "Next: \"run it\""}), pages=None, quirks=""):
+    """An app-server that answers requests, and plays turns[prompt] for each turn/start."""
+    pages = pages or {"\"cursor\":\"p2\"": ok(CMODELS2), "model/list": ok(CMODELS)}
+    s = HEAD + r'''
+case "$*" in
+*--version) echo "codex-cli 0.99.0"; exit 0;;
+*"login status") [ -n "$AUTH" ] || AUTH="Logged in using ChatGPT (dev@nova.local)"; say "$AUTH" >&2; exit "${AUTH_EXIT:-0}";;
+esac
+# The pause lets the original's caller see an answer before the lines that follow it.
+reply() { say "$(printf '%s' "$1" | sed "s/@ID@/$id/g")"; sleep 0.05; }
+common() {
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\),"jsonrpc".*/\1/p')
+  case "$line" in
+''' + quirks
+    for key, r in [("initialize\"", hello), ("skills/extraRoots/set", skills), ("thread/start", start or ok({"thread": {"id": "th-1", "model": "gpt-5.5-codex", "cwd": "/w"}})), ("thread/resume", resume or ok({"threadId": "th-old", "model": "gpt-5.5"})),
+                   *pages.items(), ("account/rateLimits/read", limits), ("turn/interrupt", interrupt), ("turn/steer", steer), ("thread/sample", sample)]:
+        if r is not None: s += "  *'" + key + "'*) " + ("reply " + q(r) if r.startswith("{") else r) + ";;\n"
+    s += "  *) return 1;;\n  esac\n}\nuntil_line() { while :; do hear; case \"$line\" in *\"$1\"*) common; return 0;; esac; common; done; }\nwhile :; do\nhear\ncommon && continue\ncase \"$line\" in\n"
+    for prompt, body in turns.items():
+        s += "*'\"text\":\"" + (prompt[:-1] if prompt.endswith("*") else prompt + "\"") + "'*)\n" + "\n".join(("reply " + q(b)) if isinstance(b, str) and b.startswith('{"id":@ID@') else b if isinstance(b, str) else say(b) for b in body) + "\n;;\n"
+    return s + "esac\ndone\n"
+
+T1 = ok({"turn": {"id": "T1"}})
+def done(status="completed", tid="T1", **more): return note("turn/completed", threadId="th-1", turn={"id": tid, "status": status, **more})
+def tok(total, last, tid="T1", window=200000): return note("thread/tokenUsage/updated", threadId="th-1", turnId=tid, tokenUsage={k: v for k, v in {"total": total, "last": last, "modelContextWindow": window}.items() if v is not None})
+def tk(i, o=0, c=0, r=0, t=None): return {"inputTokens": i, "cachedInputTokens": c, "outputTokens": o, "reasoningOutputTokens": r, "totalTokens": i + o if t is None else t}
+CREQ = {"threadId": "thr", "runId": "run", "model": "gpt-5.5-codex", "cwd": "@HOME@/ws"}
+WS = {"ws/f": ""}
+CWORK = [T1, note("turn/started", turn={"id": "T1"}), note("item/agentMessage/delta", itemId="m1", delta="working...")]
+
+def codex_scenarios():
+    def cs(name, script, steps, request=CREQ, files=None, config=None): return sc(name, script, steps, request, {**WS, **(files or {})}, config, "codex")
+    yield cs("a turn", codex({"go": [*CWORK, note("item/reasoning/summaryTextDelta", itemId="r", delta="hm"), note("item/reasoning/textDelta", itemId="r", delta=""),
+        note("item/started", item={"id": "c1", "type": "commandExecution", "command": ["ls", "-la", 5], "status": "inProgress"}), note("item/commandExecution/outputDelta", itemId="c1", delta="é1\n"), note("item/commandExecution/outputDelta", itemId="c1", delta="two", stream="stderr"),
+        note("item/completed", item={"id": "c1", "type": "commandExecution", "command": "ls -la", "status": "completed", "aggregatedOutput": "é1\ntwo", "exitCode": 0, "durationMs": 12}),
+        note("item/started", item={"id": "f1", "type": "fileChange", "changes": [{"path": "a.go", "kind": "add"}, {"path": ""}, {"path": "b & c.go"}]}), note("item/fileChange/outputDelta", itemId="f1", delta="patched"),
+        note("item/completed", item={"id": "f1", "type": "fileChange", "status": "declined"}), note("item/completed", item={"id": "c2", "type": "commandExecution", "command": "false", "status": "failed", "aggregatedOutput": "nope", "exitCode": 2}),
+        note("item/started", item={"id": "x1", "type": "mcpToolCall", "server": "linear", "tool": "get", "error": None}), note("item/started", item={"id": "x2", "type": "mcpToolCall", "error": {"message": "typed wrong"}}), note("item/started", item={"id": "w1", "type": "webSearch", "query": "go"}),
+        note("item/completed", item={"id": "o1", "type": "todoList"}), note("item/completed", item={"id": "m1", "type": "agentMessage", "text": "working..."}), note("item/completed", item={"id": "m2", "type": "agentMessage", "text": "All done"}),
+        note("item/completed", item={"id": "u", "type": "userMessage", "text": "go"}), note("error", message="careful", code="warn", retryable=True), note("error", error={"message": "inner"}), note("error", odd=1), note("nobody/knows", x=1), done()]}), [
+        ["start"], ["wait", "session_started"], ["session"], ["send", {"text": "go", "turnId": "mine", "messageId": "M1", "runId": "r2", "effort": "high", "speed": "fast", "model": "gpt-5.5"}], ["wait", "turn_completed"], ["settle"], ["limits"], ["models"], ["close"], ["end"],
+        ["send", {"text": "late"}], ["steer", "s", "late"], ["stop"], ["respond", "x", {}]], files={"home/f": ""})
+    yield cs("usage", codex({"one": [T1, tok(tk(1000, 100, 50), tk(1000, 100, 50)), tok(tk(1500, 150, 60, 5), tk(500, 50, 10, 5)), tok(tk(1500, 150, 60, 5), None), tok(None, tk(7, 1)), done(), tok(tk(1600, 160, 60, 5), tk(100, 10))],
+        "two": [ok({"turnId": "T2"}), tok(tk(1700, 170, 60, 5), tk(1, 1), "T1"), tok(tk(2000, 200, 60, 5), tk(300, 30), "T2"), tok(tk(5, 5), tk(5, 5), "T2"), tok(tk(1, 1), None, "T2"), tok(tk(2, 2, t=0), tk(1, 1, t=0), "T2", 0), note("turn/usage", inputTokens=4, outputTokens=2), done(tid="T2")],
+        "three": [ok({}), note("turn/usage", inputTokens=4, outputTokens=2, totalTokens=9, turnId="other"), note("turn/usage", inputTokens="4"), note("turn/completed", turnId="", status="weird")]}), [
+        ["start"], ["send", {"text": "one"}], ["wait", "turn_completed"], ["settle"], ["send", {"text": "two"}], ["wait", "turn_completed"], ["send", {"text": "three", "turnId": "mine"}], ["wait", "turn_completed"], ["settle"], ["cancel"], ["end"]])
+    asks = [("c", "item/commandExecution/requestApproval", {"itemId": "i1", "command": "rm <x>", "reason": " why ", "cwd": "/w"}), ("f", "item/fileChange/requestApproval", {"itemId": "i2", "changes": [{"path": "a"}, {"path": "b"}]}),
+        ("p", "item/permissions/requestApproval", {"itemId": "i3", "reason": "need", "permissions": {"network": {"enabled": True}, "fileSystem": {"read": ["/r"], "write": ["/a", "/b"], "entries": [{"access": "read", "path": {"path": "/e"}}, {"access": "deny", "path": {"path": "/no"}}, {"access": "write", "path": {"pattern": "*.x"}}]}}}),
+        ("u", "item/tool/requestUserInput", {"itemId": "i4", "questions": [{"id": "q1", "header": "H", "question": "Which?", "isOther": True, "options": [{"label": "A", "description": "d"}, {"label": "B"}]}, {"question": "Why?"}]}),
+        ("e", "execCommandApproval", {"callId": "i5", "command": ["ls", "-l"], "filePath": "/f"}), ("a", "applyPatchApproval", {"callId": "i6", "fileChanges": {"z.go": {}, "a.go": {}}, "grantRoot": ""}),
+        ("m", "mcpServer/elicitation/request", {"serverName": " linear ", "message": "Pick", "url": "http://x", "requestedSchema": {"properties": {"team": {"title": "Team", "description": "Your team", "enum": ["Core", "Web"]}, "name": {"type": "string"}}}}), ("n", "mcpServer/elicitation/request", {"mode": "url", "url": "http://y"})]
+    decisions = [{"decision": "allow"}, {"decision": "Always"}, {"decision": "cancel"}, {"decision": "later", "note": "no <b>"}, {"decision": "submit"}]
+    answers = {"q1": ["opt_2", "own"], "q_2": "text", "team": ["opt_2"], "name": ["Nel"]}
+    for d in decisions:
+        body = [T1]
+        steps = [["start"], ["send", {"text": "go"}]]
+        for i, (k, method, params) in enumerate(asks):
+            rid = i + 100 if i % 2 else "req-" + k
+            body += [req(rid, method, **params), "until_line '\"id\":" + J(rid) + "'"]
+            steps += [["wait", "runtime_request"], ["respond", "codex_req_" + str(rid), {**d, "answers": answers}]]
+        yield cs("requests answered with " + d["decision"], codex({"go": [*body, req("odd", "item/unknown/request", x=1), "until_line odd", done()]}), [*steps, ["wait", "turn_completed"], ["settle"], ["respond", "codex_req_100", {}], ["cancel"], ["end"]])
+    yield cs("steers", codex({"go": [*CWORK, "until_line turn/steer", "until_line turn/steer", done()]}, quirks="  *turn/steer*refuse*) reply " + q(bad(-32600, "turn is over")) + ";;\n"), [
+        ["start"], ["steer", "s0", "no turn yet"], ["wait", "steered"], ["send", {"text": "go"}], ["wait", "text_delta"], ["steer", "s1", "look", [{"path": "@HOME@/a.png", "mimeType": "image/png"}, {"path": "@HOME@/n.txt", "filename": "n.txt", "mimeType": "text/plain"}, {"filename": "ghost"}]], ["steer", "s2", "refuse"], ["wait", "turn_completed"], ["drain"], ["settle"], ["cancel"], ["end"]])
+    yield cs("a stop", codex({"go": [*CWORK, note("item/started", item={"id": "c1", "type": "commandExecution", "command": "sleep 9"}), "until_line turn/interrupt", done("interrupted")], "next": [ok({"turn": {"id": "T2"}}), done(tid="T2")]}), [
+        ["start"], ["send", {"text": "go"}], ["wait", "tool_call_update"], ["stop"], ["wait", "turn_completed"], ["send", {"text": "next"}], ["wait", "turn_completed"], ["settle"], ["interrupt"], ["settle"], ["cancel"], ["end"]])
+    yield cs("a stop that is refused", codex({"go": [*CWORK, "until_line turn/interrupt", done()]}, interrupt=bad(-32000, "nothing to stop")), [["start"], ["send", {"text": "go"}], ["wait", "text_delta"], ["stop"], ["wait", "turn_completed"], ["settle"], ["cancel"], ["end"]])
+    yield cs("a turn that is refused", codex({"go": [bad(-32001, "no <credit>")], "then": [T1, done("failed", error={"message": "out of credit"})]}), [["start"], ["send", {"text": "go"}], ["send", {"text": "then"}], ["wait", "turn_completed"], ["settle"], ["cancel"], ["end"]])
+    yield cs("a turn that's over before its answer", codex({"go": [note("turn/started", turn={"id": "T1"}), note("item/completed", item={"id": "m", "type": "agentMessage", "text": "quick"}), done(), T1]}), [["start"], ["send", {"text": "go"}], ["wait", "turn_completed"], ["settle"], ["cancel"], ["end"]])
+    yield cs("predictions", codex({"warm": [T1, done()], "go": [ok({"turn": {"id": "T2"}}), done(tid="T2")], "off": [ok({"turn": {"id": "T3"}}), done(tid="T3")]}), [["start"], ["send", {"text": "warm"}], ["wait", "turn_completed"], ["settle"], ["suggest", True], ["send", {"text": "go", "runId": "r7"}], ["wait", "prompt_suggestion"],
+        ["suggest", False], ["send", {"text": "off"}], ["wait", "turn_completed"], ["settle"], ["cancel"], ["end"]], request={**CREQ, "isCaptain": True})
+    yield cs("a crash", codex({"go": [*CWORK, note("item/started", item={"id": "c1", "type": "commandExecution", "command": "sleep 9"}), req(5, "execCommandApproval", command="x"), "until_line turn/steer", "echo '  boom ' >&2; exit 2"]}, steer=None), [["start"], ["send", {"text": "go"}], ["wait", "runtime_request"], ["settle"], ["steer", "lost", "keep me"], ["end"], ["drain"]])
+    yield cs("cancelled", codex({"go": CWORK}), [["start"], ["send", {"text": "go"}], ["wait", "text_delta"], ["cancel"], ["end"]])
+    yield cs("attachments", codex({"look*": [T1, done()], "": [T1, done()]}, quirks="  *'\"input\":[{\"path\"'*) reply " + q(T1) + "; " + say(done()) + ";;\n"), [["start"], ["send", {"text": "look", "attachments": [{"path": "@HOME@/a.annotation.json", "mimeType": "application/vnd.glitched-nova.annotation+json"}, {"path": "@HOME@/shot.png", "mimeType": "image/png"}, {"path": "@HOME@/x", "filename": "x"}]}], ["wait", "turn_completed"],
+        ["send", {"text": ""}], ["wait", "turn_completed"], ["send", {"text": "", "attachments": [{"path": "@HOME@/shot.png", "mimeType": "image/png"}]}], ["settle"], ["cancel"], ["end"]], files={"a.annotation.json": ANN})
+    quiet = [["start"], ["wait", "session_started"], ["settle"], ["cancel"], ["end"]]
+    yield cs("starting: everything", codex({}), quiet, request={**CREQ, "permissionMode": "full_access", "systemPrompt": " be brief ", "codexMcpArgs": ["-c", "mcp_servers.x.url=\"http://y\""], "extraArgs": ["--y"], "skills": {"root": "/skills", "list": [{"name": "a", "path": "/x", "description": "d"}]}, "env": {"A": "b"}}, config={"extraArgs": ["--first"]})
+    yield cs("starting: skills refused", codex({}, skills=bad(-32601, "unknown method")), quiet, request={**CREQ, "permissionMode": "plan", "systemPrompt": "be brief", "skills": {"root": "/skills", "list": [{"name": "a", "path": "/x", "description": "d"}]}})
+    yield cs("starting: nothing", codex({}, start=ok({})), quiet, request={})
+    yield cs("resuming", codex({}), quiet, request={**CREQ, "providerSessionId": " th-old ", "permissionMode": "auto_edit", "systemPrompt": "not repeated"})
+    yield cs("resuming: skills refused", codex({}, skills=bad(1, "no"), resume=ok({"thread": {}})), quiet, request={"providerSessionId": "th-old", "model": "auto", "skills": {"root": "/skills", "list": [{"name": "a", "path": "/x"}]}})
+    yield cs("resuming: gone", codex({}, resume=bad(-32600, "no rollout found")), [["start"]], request={"providerSessionId": "th-old"})
+    yield cs("starting: refused", codex({}, start=bad(-32603, "bad config")), [["start"]])
+    yield cs("starting: no hello", codex({}, hello=bad(1, "go away")), [["start"]])
+    yield cs("starting: an exit", codex({}, start="exit 4"), [["start"]])
+    yield cs("starting: without tools", codex({}), [["start"]], request={"disableTools": True})
+    yield cs("no CLI", codex({}), [["start"], ["probe"], ["models"]], config={"binary": "@HOME@/missing"})
+    toml = "# model = \"no\"\n\nmodel_provider = \"x\"\nmodel = 'gpt-6 # high' # c\n[profiles.x]\nmodel = \"other\"\n"
+    cache = J({"models": [{"slug": "gpt-5.5", "display_name": "GPT-5.5", "context_window": 272000, "supported_reasoning_levels": []}, {"slug": "o4-mini", "context_window": 9}, {"slug": "hid", "visibility": "HIDE", "context_window": 5}, {"slug": "gpt-5.5"}, {"slug": "txt", "input_modalities": ["text"]}, {}]})
+    yield cs("probe", codex({}), [["probe"], ["settle"], ["limits"], ["models"]], files={".codex/models_cache.json": cache, ".codex/config.toml": toml})
+    one = {"model/list": ok({"data": [{"id": "gpt-5.5"}, {"id": "hid"}]})}
+    yield cs("probe: the default from the config", codex({}, pages=one, limits=bad(1, "no")), [["probe"], ["settle"], ["limits"]], files={"c/config.toml": "model=hid\n", "c/models_cache.json": cache}, config={"env": {"CODEX_HOME": "~/c"}})
+    yield cs("probe: only files", codex({}, hello="exit 1"), [["probe"], ["limits"]], files={".codex/models_cache.json": cache, ".codex/config.toml": toml})
+    yield cs("probe: a list that's broken", codex({}, pages={"model/list": ok({"data": "x"})}), [["probe"]], files={".codex/config.toml": "model = \"gpt-5.5\"\n", ".codex/models_cache.json": cache})
+    for name, said in {"signed out": "Not logged in", "an API key": "Logged in using an API key - sk-***", "JSON": '{"authenticated":true,"user":" me ","authMode":"chatgpt"}', "JSON that's broken": '{"x" logged in', "nothing": " "}.items():
+        yield cs("probe: " + name, codex({}, pages=one), [["probe"], ["settle"]], config={"env": {"AUTH": said, "AUTH_EXIT": "0" if name != "signed out" else "1"}})
+    yield cs("usage without a session", codex({}), [["ask_limits", False], ["limits"], ["ask_limits", True], ["limits"]])
+    yield cs("usage through a session", codex({}, limits=ok({"rateLimits": None, "rateLimitsByLimitId": {"codex": {"primary": {"usedPercent": 5}}}})), [["start"], ["ask_limits", False], ["limits"], ["cancel"], ["end"]])
+    yield cs("usage refused by a session", codex({}, limits=bad(-32601, "unknown")), [["start"], ["ask_limits", False], ["limits"], ["cancel"], ["end"]])
+
 # --- Random lines ---
 
 import os, random
@@ -253,8 +364,45 @@ def claude_fuzz():
         yield sc("random lines %d" % n, body, [["start"], ["wait", "session_started"], ["send", {"text": "go", "turnId": "T", "messageId": "M"}], ["end"], ["limits"], ["models"]],
                  request=maybe({**REQ, "promptSuggestions": True, "permissionMode": "supervised"}), files={".claude/settings.json": J(pick([{}, {"autoCompactWindow": "300k"}, {"env": {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "60"}}]))})
 
+def codex_fuzz():
+    r = random.Random(int(os.environ.get("SEED", "1")))
+    pick = r.choice
+    odd = [None, 5, "x", [], {}, True]
+    def maybe(d, p=.85): return {k: v for k, v in d.items() if r.random() < p}
+    def spoil(d, p=.05):
+        if r.random() < p and d: d[pick(list(d))] = pick(odd)
+        return d
+    ids = ["i1", "i2", "i3", ""]
+    turns = ["T1", "T1", "T1", "T2", ""]
+    def item(): return spoil(maybe({"id": pick(ids), "type": pick(["commandExecution", "commandExecution", "fileChange", "mcpToolCall", "webSearch", "agentMessage", "reasoning", "userMessage", "Bash", ""]), "status": pick(["completed", "FAILED", "declined", "inProgress"]), "text": pick(["", "said"]),
+        "command": pick(["ls <x>", ["a", 5, "b"], None, 7]), "aggregatedOutput": pick(["", "out " * 200, "é"]), "exitCode": pick([None, 0, 1, -1]), "durationMs": pick([0, 3]), "server": pick(["", "s"]), "tool": "t", "query": "q " * 150, "error": pick(["", "bad"]), "changes": pick([[], [{"path": "a"}, {"kind": "x"}, {"path": "b"}]])}))
+    def tk2(): return pick([None, spoil(maybe({"inputTokens": pick([0, 100, 5000]), "cachedInputTokens": pick([0, 50]), "cacheWriteInputTokens": pick([0, 2]), "outputTokens": pick([0, 10, 900]), "reasoningOutputTokens": pick([0, 4]), "totalTokens": pick([0, 110, 9000])}))])
+    def question(): return pick([5, spoil(maybe({"id": pick(["q", ""]), "question": "Q?", "header": "h", "isOther": pick([True, False]), "options": pick([None, ["a", {"label": "b"}, {"value": "c", "id": " z "}, 5]])}))])
+    def line():
+        k = r.random()
+        if k < .18: d = note(pick(["item/started", "item/completed"]), item=item())
+        elif k < .3: d = note("item/completed", item=item())
+        elif k < .5: d = note(pick(["item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/commandExecution/outputDelta", "item/fileChange/outputDelta"]), **spoil(maybe({"itemId": pick(ids), "delta": pick(["", "d é", "x" * 600]), "stream": pick(["", "stderr"])})))
+        elif k < .64: d = note("thread/tokenUsage/updated", **spoil(maybe({"turnId": pick(turns), "tokenUsage": maybe({"total": tk2(), "last": tk2(), "modelContextWindow": pick([0, 200000])})})))
+        elif k < .67: d = note("turn/usage", **(tk2() or {}))
+        elif k < .72: d = note("turn/started", **spoil(maybe({"turn": pick([{"id": pick(turns)}, None, 5]), "turnId": pick(turns)})))
+        elif k < .77: d = note("turn/completed", **spoil(maybe({"turn": pick([maybe({"id": pick(turns), "status": pick(["completed", "failed", "interrupted", "Canceled", "error", ""]), "error": pick([None, {"message": "why"}, "text"])}), 5]), "turnId": pick(turns), "status": pick(["", "failed"])})))
+        elif k < .81: d = note("error", **spoil(maybe({"message": pick(["", "m"]), "code": pick(["", "c", 5]), "retryable": pick([True, "yes"]), "error": pick([{"message": "in"}, "text", None])})))
+        elif k < .83: d = {"id": pick([900, "x", None]), "result": {}}
+        elif k < .85: d = note("account/rateLimits/updated", rateLimits=pick([None, {"primary": {"usedPercent": pick([5, 50])}}, {"limitId": "z", "primary": {"usedPercent": 1}}]))
+        else:
+            d = req(pick([1, 2, "r", "\"q\"", 7.5]), pick(["item/commandExecution/requestApproval", "execCommandApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval", "item/tool/requestUserInput", "mcpServer/elicitation/request", "strange"]), **spoil(maybe({
+                "itemId": pick(ids), "callId": "call", "command": pick(["x", ["y", "z"], 5]), "reason": pick(["", " r "]), "description": "D", "message": "M", "serverName": pick(["", " srv "]), "url": pick(["", "http://u"]), "filePath": pick(["", "/f"]), "grantRoot": pick(["", "/g"]),
+                "paths": pick([[], ["/p", "/q"]]), "changes": pick([[], [{"path": "c1"}, {}, {"path": "c2"}]]), "fileChanges": pick([None, {"b": 1, "a": 2}]), "questions": pick([None, [question(), question()]]),
+                "permissions": pick([None, {"network": pick([None, {"enabled": pick([True, False, None])}]), "fileSystem": pick([None, maybe({"read": ["/r"], "write": ["/w", "/v"], "entries": [{"access": pick(["", "deny", "read"]), "path": pick([{"path": "/e"}, {"pattern": "*"}, {}])}]})])}]),
+                "requestedSchema": pick([None, {"properties": {"b": {"title": pick(["", "T"]), "description": pick(["", " d "]), "enum": pick([None, ["1", "2"]])}, "a": {}}}])}, .45), .08))
+        return J(d)
+    for n in range(int(os.environ.get("COUNT", "24"))):
+        body = "cat <<'EOF_LINES'\n" + "\n".join(line() for _ in range(int(os.environ.get("LINES_EACH", "70")))) + "\nEOF_LINES\nexit " + pick(["0", "3"])
+        yield sc("random lines %d" % n, codex({"go": [T1, body]}), [["start"], ["send", {"text": "go", "turnId": "T", "messageId": "M"}], ["end"], ["limits"]], maybe(CREQ), WS, None, "codex")
+
 if __name__ == "__main__":
-    which = {"claude": claude_scenarios, "claude_fuzz": claude_fuzz}
+    which = {"claude": claude_scenarios, "claude_fuzz": claude_fuzz, "codex": codex_scenarios, "codex_fuzz": codex_fuzz}
     print("[")
     print(",\n".join(J(s) for s in which[sys.argv[1]]()))
     print("]")

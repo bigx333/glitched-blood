@@ -1,0 +1,343 @@
+/// `codex app-server` over JSON-RPC: starting a session, and what callers ask of it. What it says
+/// is read in `codex_lines.blood`.
+namespace nova.provider
+
+/// A command, edit or other item that isn't complete.
+priv struct CodexItem {
+    id: str
+    kind: nova.protocol.TurnItemKind
+    name: str
+    title: str
+    summary: str
+    touched_paths: Vec<str>
+    started_at: u64
+}
+
+/// A request Codex waits on.
+priv struct CodexRequest {
+    id: nova.protocol.RawJson
+    method: str
+    params: std.json.Value
+    request: nova.protocol.RuntimeRequest
+}
+
+/// A steer whose `turn/steer` isn't answered.
+priv struct SteerCall { id: str, steer: RoutedSteer, turn_id: str }
+
+/// The `turn/start` that isn't answered.
+priv struct TurnCall { id: str, turn_id: str, message_id: str }
+
+priv struct CodexState {
+    provider_session_id: str = ""
+    run_id: str = ""
+    turn_id: str = ""
+    message_id: str = ""
+    /// The turn whose start was reported.
+    told_turn: str = ""
+    /// Turns sent so far, to tell whether an answer is still about the last one.
+    turns: u64 = 0
+    starting: Option<TurnCall> = .None
+    steering: Vec<SteerCall> = []
+    /// Codex counts the whole thread; a run's usage is the sum of what each response added.
+    thread_usage: Option<nova.protocol.TokenUsage> = .None
+    usage_turn: str = ""
+    run_usage: nova.protocol.TokenUsage = nova.protocol.TokenUsage {}
+    /// The open request for a prediction, the turn it follows and its run.
+    sample: str = ""
+    sample_turns: u64 = 0
+    sample_run: str = ""
+    requests: std.OrderedMap<str, CodexRequest> = std.OrderedMap.new()
+    items: std.OrderedMap<str, CodexItem> = std.OrderedMap.new()
+    /// Messages whose text came in parts.
+    streamed: Set<str> = Set.new()
+    /// How many bytes of each command's output were reported.
+    offsets: Map<str, i64> = Map.new()
+    suggestions_on: bool = false
+}
+
+/// The approval policy and the sandbox.
+priv fn codex_policy(mode: nova.protocol.PermissionMode) -> (str, str) {
+    match mode {
+        .FullAccess => ("never", "danger-full-access"),
+        .AutoEdit => ("on-request", "workspace-write"),
+        .Plan => ("on-request", "read-only"),
+        _ => ("untrusted", "workspace-write"),
+    }
+}
+
+priv fn codex_start(c: Core, i: u64, m: CodexConfig, req: SessionRequest, events: std.sync.Sink<AgentEvent>) -> Session
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    if req.disable_tools { fail Error.with(.Unsupported, "codex provider cannot enforce a tool-free read-only review boundary") }
+    let bin = resolve_binary(c.env, m.binary_path, "codex")?
+    let args = m.extra_args.clone()
+    for a in req.codex_mcp_args { args.push(a.clone()) }
+    args.push("app-server")
+    for a in req.extra_args { args.push(a.clone()) }
+    let pipes = start_cli(Command { program: bin, args, cwd: req.cwd.clone(), env: command_env(c.env, [m.env.clone(), req.env.clone()]) }, "codex app-server")?
+    let state = CodexState { provider_session_id: req.provider_session_id.clone(), suggestions_on: req.prompt_suggestions }
+    let s = match (try adopt(c, CODEX_DRIVER_ID, i, req, events, Driver { codex: [state] }, .Some(pipes), 0, m.heartbeat_ms)) {
+        .Ok(x) => x,
+        .Err(e) => { abandon(pipes); fail e.clone() },
+    }
+    if (try codex_handshake(c, s, i, req)) is .Err(e) {
+        release_session(c, s)
+        fail e.clone()
+    }
+    s
+}
+
+/// Introduces Nova, offers the skills, and starts or resumes the thread.
+priv fn codex_handshake(c: Core, s: Session, i: u64, req: SessionRequest) needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let hello = try call(c, s, "initialize", .Some(codex_hello()))
+    if move hello is .Err(e) { fail e.wrap("codex initialize") }
+    if (try notify(c, s, "initialized", object([]))) is .Err(e) { fail e.wrap("codex initialized notification") }
+
+    let system = trimmed(req.system_prompt)
+    let is_refused = false
+    let root = trimmed(req.skills.root)
+    if !root.is_empty() {
+        let set = try call(c, s, "skills/extraRoots/set", .Some(object([("extraRoots", texts([std.path.join(root, "skills")]))])))
+        if move set is .Err(e) {
+            // An older CLI doesn't know skills, so it's told about them in its instructions.
+            if !(e.kind is .Rpc { .. }) { fail e.wrap("codex skills/extraRoots/set") }
+            is_refused = true
+            let skills = format_prompt_skill_list(req.skills)
+            if !skills.is_empty() { system = trimmed("$system\n\n$skills") }
+        }
+    }
+
+    let (approval, sandbox) = codex_policy(req.permission_mode)
+    let model = normalize_wire_model(req.model)
+    let old = trimmed(req.provider_session_id)
+    let params: Vec<(str, std.json.Value)> = [("approvalPolicy", text(approval)), ("sandbox", text(sandbox))]
+    if !req.cwd.is_empty() { params.push(("cwd", text(req.cwd))) }
+    if !model.is_empty() { params.push(("model", text(model))) }
+    // A resumed thread has its instructions, but not the skills.
+    if !system.is_empty() && (old.is_empty() || is_refused) { params.push(("developerInstructions", text(system))) }
+    let method: str = "thread/start"
+    if !old.is_empty() {
+        method = "thread/resume"
+        params.push(("threadId", text(old)))
+    }
+    let opened = try call(c, s, method, .Some(object(params)))
+    let raw = match move opened { .Ok(r) => r, .Err(e) => fail e.wrap("codex $method") }
+
+    let v = parse_object(raw.text())
+    let thread = sub(v, "thread")
+    let id = first_non_empty([str_at(thread, "id"), str_at(v, "threadId"), req.provider_session_id.clone()])
+    let runs = first_non_empty([str_at(thread, "model"), str_at(v, "model"), model])
+    let cwd = first_non_empty([str_at(thread, "cwd"), str_at(v, "cwd"), req.cwd.clone()])
+    see_codex_model(c, i, runs)
+    at(c, s).with { mut slot =>
+        if has(slot, s) {
+            slot.driver.codex[0].provider_session_id = id.clone()
+            emit_from(mut slot.link, "", raw, .SessionStarted(SessionStarted {
+                provider_id: CODEX_DRIVER_ID, provider_session_id: id, model: runs, cwd, resumed: !old.is_empty(),
+            }))
+        }
+    }
+    ring(c)
+}
+
+priv fn is_codex(slot: Slot, s: Session) -> bool { has(slot, s) && !slot.driver.codex.is_empty() }
+
+/// The text and the attachments as Codex takes them: images by path, other files named in text.
+priv fn codex_input(body: str, attachments: Vec<TurnAttachment>) -> std.json.Value needs { std.sys.Fs } {
+    let (said, files) = inline_annotations(body, attachments)
+    let out: Vec<std.json.Value> = []
+    if !said.is_empty() || files.is_empty() { out.push(text_block(said)) }
+    for a in files {
+        if a.path.is_empty() { continue }
+        if a.mime_type.starts_with("image/") {
+            out.push(object([("type", text("localImage")), ("path", text(a.path))]))
+        } else {
+            out.push(text_block("[Attachment: ${a.filename} (${a.path})]"))
+        }
+    }
+    list(out)
+}
+
+/// Starts a turn. The answer is handled with the line it comes in ([[codex_turn_begun]]), so that
+/// what follows it finds the turn running.
+priv fn codex_send_turn(c: Core, s: Session, input: TurnInput) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let turn_id = if input.turn_id.is_empty() { new_id("turn_") } else { input.turn_id.clone() }
+    let message_id = if input.message_id.is_empty() { new_id("msg_") } else { input.message_id.clone() }
+    let content = codex_input(input.text, input.attachments)
+    let inbox: std.sync.Channel<Reply> = std.sync.Channel.new<Reply>(1)
+    let sent = at(c, s).with { mut slot =>
+        if !is_codex(slot, s) || slot.link.closed { Result<(), Error>.Err(Error.of(.SessionClosed)) } else {
+            codex_begin(mut slot.driver.codex[0], mut slot.link, trimmed(input.run_id), turn_id, message_id)
+            let params: Vec<(str, std.json.Value)> = [("threadId", text(slot.driver.codex[0].provider_session_id)), ("input", content)]
+            params.push(("serviceTier", match input.speed { .Fast => text("fast"), .Ultrafast => text("ultrafast"), _ => .Null }))
+            let model = normalize_wire_model(input.model)
+            if !model.is_empty() { params.push(("model", text(model))) }
+            if !input.effort.text().is_empty() { params.push(("effort", text(input.effort.text()))) }
+            let r = try send_request(mut slot.link, "turn/start", .Some(object(params)), .Caller(inbox.sink()), 0)
+            slot.driver.codex[0].starting = .Some(TurnCall { id: "${slot.link.next_id}", turn_id: turn_id.clone(), message_id: message_id.clone() })
+            r
+        }
+    }
+    let is_refused = sent is .Err(e) && e.kind == .SessionClosed
+    let result = try await_reply(c, move inbox, sent)
+    if move result is .Err(e) {
+        if is_refused { fail e }
+        at(c, s).with { mut slot =>
+            if is_codex(slot, s) {
+                slot.driver.codex[0].starting = .None
+                slot.driver.codex[0].turn_id = ""
+                control_end(mut slot.link.control)
+            }
+        }
+        fail e.wrap("codex turn/start")
+    }
+}
+
+priv fn codex_begin(mut m: CodexState, mut l: Link, run_id: str, turn_id: str, message_id: str) {
+    codex_drop_sample(mut m, mut l)
+    m.turns += 1
+    m.run_id = if run_id.is_empty() { l.req.run_id.clone() } else { run_id.clone() }
+    m.turn_id = turn_id.clone()
+    m.message_id = message_id.clone()
+    m.usage_turn = ""
+    m.run_usage = nova.protocol.TokenUsage {}
+    m.told_turn = ""
+    control_begin(mut l.control, turn_id)
+}
+
+/// Gives up on a prediction.
+priv fn codex_drop_sample(mut m: CodexState, mut l: Link) {
+    if m.sample.is_empty() { return }
+    forget(mut l, m.sample)
+    m.sample = ""
+}
+
+priv fn codex_steer(c: Core, s: Session, steer_id: str, body: str, attachments: Vec<TurnAttachment>)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    // In the ledger first: a CLI that dies now must not lose it.
+    let entry = record_steer_of(c, s, steer_id, body, attachments)
+    let content = codex_input(body, entry.attachments)
+    let inbox: std.sync.Channel<Reply> = std.sync.Channel.new<Reply>(1)
+    let sent = at(c, s).with { mut slot =>
+        if !is_codex(slot, s) { Result<(), Error>.Err(Error.of(.SessionClosed)) } else {
+            let turn_id = slot.driver.codex[0].turn_id.clone()
+            let params: Vec<(str, std.json.Value)> = [("threadId", text(slot.driver.codex[0].provider_session_id)), ("input", content)]
+            if !turn_id.is_empty() { params.push(("expectedTurnId", text(turn_id))) }
+            let r = try send_request(mut slot.link, "turn/steer", .Some(object(params)), .Caller(inbox.sink()), 0)
+            if r is .Ok(_) { slot.driver.codex[0].steering.push(SteerCall { id: "${slot.link.next_id}", steer: entry.clone(), turn_id }) }
+            r
+        }
+    }
+    let result = try await_reply(c, move inbox, sent)
+    if move result is .Err(e) { fail e.wrap("codex turn/steer") }
+}
+
+priv fn codex_interrupt_params(m: CodexState) -> std.json.Value {
+    let params: Vec<(str, std.json.Value)> = [("threadId", text(m.provider_session_id))]
+    if !m.turn_id.is_empty() { params.push(("turnId", text(m.turn_id))) }
+    object(params)
+}
+
+priv fn codex_interrupt(c: Core, s: Session) needs { std.os.Libc } fails { Error } {
+    let params = at(c, s).with { mut slot => if is_codex(slot, s) { codex_interrupt_params(slot.driver.codex[0]) } else { std.json.Value.Null } }
+    let r = try call(c, s, "turn/interrupt", .Some(params))
+    if move r is .Err(e) { fail e.wrap("codex turn/interrupt") }
+}
+
+/// Interrupts without waiting for the answer.
+priv fn codex_interrupt_now(m: CodexState, mut l: Link) needs { std.os.Libc } {
+    let _ = try send_request(mut l, "turn/interrupt", .Some(codex_interrupt_params(m)), .Drop, 0)
+}
+
+priv fn codex_set_suggestions(c: Core, s: Session, enabled: bool) {
+    at(c, s).with { mut slot =>
+        if is_codex(slot, s) {
+            slot.driver.codex[0].suggestions_on = enabled
+            if !enabled { codex_drop_sample(mut slot.driver.codex[0], mut slot.link) }
+        }
+    }
+}
+
+// Answers
+
+priv fn codex_respond(c: Core, s: Session, id: str, resolution: std.json.Value) needs { std.os.Libc } fails { Error } {
+    let sent = at(c, s).with { mut slot =>
+        if !is_codex(slot, s) { Result<(), Error>.Err(Error.of(.SessionClosed)) } else {
+            match slot.driver.codex[0].requests.remove(id) {
+                .None => Result<(), Error>.Err(Error.with(.RequestNotFound, id)),
+                .Some(asked) => {
+                    let r = try write_rpc_answer(mut slot.link, asked.id, "result", codex_answer(asked, resolution))
+                    match r { .Ok(_) => Result<(), Error>.Ok(()), .Err(e) => Result<(), Error>.Err(e.wrap("codex respond request")) }
+                },
+            }
+        }
+    }
+    ring(c)
+    if move sent is .Err(e) { fail e }
+}
+
+/// What the user decided, in common terms.
+@derive(Copy, Eq)
+priv enum Decision { Allow, Always, Cancel, Deny }
+
+priv fn decision_of(word: str) -> Decision {
+    match word {
+        "allow" | "accept" | "approve" => .Allow,
+        "always" | "acceptforsession" | "accept_for_session" => .Always,
+        "cancel" => .Cancel,
+        _ => .Deny,
+    }
+}
+
+priv fn codex_answer(asked: CodexRequest, resolution: std.json.Value) -> std.json.Value {
+    let word = folded(member_string(resolution, "decision"))
+    let decision = decision_of(word)
+    let answers = answer_lists(member(resolution, "answers") ?? .Null)
+    match asked.method {
+        "item/tool/requestUserInput" => object([("answers", if is_deny(word) { object([]) } else { codex_answers(asked.request.questions, answers) })]),
+        "item/permissions/requestApproval" => {
+            let granted = if decision == .Allow || decision == .Always { sub(asked.params, "permissions") } else { std.json.Value.Null }
+            object([("permissions", if granted.is_null() { object([]) } else { granted }), ("scope", text(if decision == .Always { "session" } else { "turn" }))])
+        },
+        // The first version's words.
+        "execCommandApproval" | "applyPatchApproval" => {
+            let note = first_non_empty([trimmed(member_string(resolution, "note")), "Denied by user"])
+            object([("decision", match decision {
+                .Allow => text("approved"),
+                .Always => text("approved_for_session"),
+                .Cancel => text("abort"),
+                .Deny => object([("denied", object([("rejection", text(note))]))]),
+            })])
+        },
+        "mcpServer/elicitation/request" => {
+            if decision == .Cancel { return object([("action", text("cancel"))]) }
+            if is_deny(word) { return object([("action", text("decline"))]) }
+            let content: Vec<(str, std.json.Value)> = []
+            for q in asked.request.questions {
+                let labels = option_labels(q.options, answers_by_id(answers, q.id))
+                if !labels.is_empty() { content.push((q.id.clone(), text(labels[0]))) }
+            }
+            object([("action", text("accept")), ("content", object(content))])
+        },
+        _ => object([("decision", text(match decision { .Allow => "accept", .Always => "acceptForSession", .Cancel => "cancel", .Deny => "decline" }))]),
+    }
+}
+
+priv fn codex_answers(questions: Vec<nova.protocol.ClarifyQuestion>, answers: Vec<(str, Vec<str>)>) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    if questions.is_empty() {
+        for a in answers { out.push((a.0.clone(), object([("answers", texts(a.1))]))) }
+    }
+    for q in questions { out.push((q.id.clone(), object([("answers", texts(option_labels(q.options, answers_by_id(answers, q.id))))]))) }
+    object(out)
+}
+
+/// Asks a running session for the subscription's usage and waits for it.
+priv fn codex_ask_usage(c: Core, s: Session) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let asked = try call_until(c, s, "account/rateLimits/read", .None, std.sys.Clock.now() + LIMIT_PROBE_NS)
+    match move asked {
+        .Ok(r) => see_limits(c, parse_codex_limits_read(r.text())),
+        .Err(e) => if e.kind is .Rpc { .. } { see_limits(c, codex_usage_failed()) } else { fail e },
+    }
+}
