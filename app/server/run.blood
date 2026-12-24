@@ -62,6 +62,7 @@ priv fn serve_rpc() -> Option<str> needs { Serving } {
 /// Listens, writes `daemon.json`, says where it listens, and serves until told to stop.
 priv fn serve(c: DaemonConfig) needs { Serving } fails { StartError } {
     let _ = nova.orchestrator.recover() catch { e => fail StartError.Failed("recover: ${e.text()}") }
+    if (try nova.store.get_preferences()) is .Ok(prefs) { nova.git.Worktrees.set_use_rift(prefs.use_rift_worktrees) }
     Launches.load()
     nova.accountpool.Pool.start() catch { e => fail StartError.Failed("start account pool: ${e.text()}") }
     let l = listen_as_asked(c)?
@@ -79,10 +80,14 @@ priv fn serve(c: DaemonConfig) needs { Serving } fails { StartError } {
         let pool = fork { nova.accountpool.Pool.run() }
         let watches = fork { nova.workspace.Watches.run() }
         // Two, so that one slow job doesn't hold up the next.
+        let clock = fork { Jobs.keep_time() }
+        let limits = fork { publish_rate_limits() }
         let jobs = fork { run_jobs() }
         let more_jobs = fork { run_jobs() }
         let launches = fork { run_launches() }
         let server = fork { serve_rpc() }
+        Jobs.add(.LookAtProviders)
+        Jobs.add_later("cli updates", CLI_CHECK_AFTER_NS, .CheckCliUpdates)
         Facts.set_ready(true)
         let _ = try std.sys.Stdio.write_out("novad ${c.version} listening on ${http_url()} (hostId=${Facts.host_id()}, dataDir=${c.data_dir}, pid=${std.sys.Process.pid()})\n")
         stop_on_signal(signals)
@@ -92,12 +97,14 @@ priv fn serve(c: DaemonConfig) needs { Serving } fails { StartError } {
         providers.join_ok()
         nova.accountpool.Pool.stop()
         pool.join_ok()
+        clock.join_ok()
         jobs.join_ok()
         more_jobs.join_ok()
         events.join_ok()
         terminals.join_ok()
         viewers.join_ok()
         launches.join_ok()
+        limits.cancel()
         watches.cancel()
         journal.cancel()
         served
@@ -109,8 +116,7 @@ priv fn serve(c: DaemonConfig) needs { Serving } fails { StartError } {
 priv fn provider_options(c: DaemonConfig) -> nova.provider.Options needs { std.sys.Process, std.sys.Fs } {
     nova.provider.Options {
         env: nova.provider.HostEnv.new(c.env),
-        // Antigravity joins when its adapter lands.
-        adapters: [.Claude(nova.provider.ClaudeConfig {}), .Codex(nova.provider.CodexConfig {})],
+        adapters: [.Claude(nova.provider.ClaudeConfig {}), .Codex(nova.provider.CodexConfig {}), .Acp(nova.provider.AcpConfig {})],
         cache_path: std.path.join(c.data_dir, "provider-models-cache.json"),
         rate_limits_path: std.path.join(c.data_dir, "provider-rate-limits.json"),
     }
@@ -129,7 +135,7 @@ priv fn with_handlers(c: DaemonConfig, host_id: str, tokens: nova.lifecycle.Toke
     } fails { StartError } {
     let env = nova.git.HostEnv { vars: c.env.clone() }
     provide {
-        nova.rpc.Server.Live(nova.rpc.ServerConfig {}), nova.server.engine.Realtime.Live, Facts.Live(c, host_id, tokens), Launches.Live, Jobs.Live, Locks.Live, ViewedFiles.Live,
+        nova.rpc.Server.Live(nova.rpc.ServerConfig {}), nova.server.engine.Realtime.Live, Facts.Live(c, host_id, tokens), Launches.Live, Jobs.Live, Locks.Live, ViewedFiles.Live, CliState.Live,
         nova.git.Git.Live(nova.git.Options { env: env.clone() }),
         nova.git.download.Http, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}),
         nova.git.GitHub.Live(nova.git.GitHubOptions { env: env.clone() }),
@@ -142,7 +148,7 @@ priv fn with_handlers(c: DaemonConfig, host_id: str, tokens: nova.lifecycle.Toke
 
 /// What [[with_handlers]] has ready.
 priv bundle Foundation = {
-    Facts, Jobs, Launches, Locks, ViewedFiles, http.HostLookup, nova.git.Download, nova.git.Git, nova.git.GitHub, nova.git.Worktrees, nova.provider.Providers,
+    CliState, Facts, Jobs, Launches, Locks, ViewedFiles, http.HostLookup, nova.git.Download, nova.git.Git, nova.git.GitHub, nova.git.Worktrees, nova.provider.Providers,
     nova.rpc.Server, nova.secrets.Vault, nova.server.engine.Realtime, nova.store.Db, nova.store.Store, nova.store.RunJournal,
     nova.workspace.DriveFiles, nova.workspace.Memory, nova.workspace.MimeTypes, nova.ptyhost.System, nova.workspace.System,
     std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks,
@@ -156,11 +162,12 @@ priv fn own_path() -> str needs { std.sys.Process } { std.sys.Process.self_path(
 
 /// Requests to servers the user chose, which may be on this machine, unlike those to GitHub.
 priv fn with_web(c: DaemonConfig) needs { Foundation } fails { StartError } {
-    provide { http.ClientFetch(nova.sandbox.WEB_HTTP), nova.sandbox.Web.Live, nova.workspace.McpHost.Live(env_map(c)) } { with_pool(c)? }
+    provide { http.ClientFetch(nova.sandbox.WEB_HTTP), nova.sandbox.Web.Live, nova.workspace.McpHost.Live(env_map(c)),
+        nova.cliupdate.Lookup.Http, nova.cliupdate.Checker.Live(std.path.join(c.data_dir, "cli-updates.json"), 0), std.Log.Null } { with_pool(c)? }
 }
 
 /// The account pool, the orchestrator over it, and the handlers over both.
-priv fn with_pool(c: DaemonConfig) needs { Foundation, nova.sandbox.Web, nova.workspace.McpHost } fails { StartError } {
+priv fn with_pool(c: DaemonConfig) needs { Foundation, nova.cliupdate.Checker, nova.sandbox.Web, nova.workspace.McpHost } fails { StartError } {
     provide {
         // The pool ends every request on its client when it stops, so it has one of its own.
         http.Client.Reactor(nova.accountpool.pool_http_config()), nova.accountpool.PoolTime.Wall, DaemonPoolHost,
@@ -171,7 +178,7 @@ priv fn with_pool(c: DaemonConfig) needs { Foundation, nova.sandbox.Web, nova.wo
         nova.workspace.Search.Live(nova.workspace.SearchOptions { data_dir: c.data_dir.clone(), env: env_map(c) }),
         DaemonAuth, DaemonHttp,
         nova.rpc.Methods.None, DaemonRpc, PairingRpc, EventsRpc, FolderRpc, TagRpc, IssueRpc, ProjectRpc, WorktreeRpc, GitRpc, TerminalRpc, ThreadRpc, MessageRpc, RequestRpc, CaptainRpc, ReplyActionRpc, LaunchRpc,
-        SettingsRpc, UsageRpc, AutomationRpc, McpRpc, SearchRpc, PoolRpc, FileRpc, WatchRpc, DriveRpc, MemoryRpc, ArtifactRpc, PullRpc, VisualRpc,
+        SettingsRpc, UsageRpc, AutomationRpc, McpRpc, SearchRpc, PoolRpc, ProviderRpc, FileRpc, WatchRpc, DriveRpc, MemoryRpc, ArtifactRpc, PullRpc, VisualRpc,
         nova.rpc.Routes.None, AttachmentRoutes, ArtifactRoutes, VisualRoutes, nova.accountpool.PoolRoutes, RelayRoute,
     } {
         serve(c)?

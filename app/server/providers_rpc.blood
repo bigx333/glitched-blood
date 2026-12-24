@@ -1,0 +1,357 @@
+/// The agent CLIs: whether they are there, their models, how much of a subscription is used, their
+/// updates, and going on by itself after a usage limit.
+namespace nova.server
+
+/// What the daemon remembers about the CLIs until it ends.
+pub shareable service CliState {
+    /// Keeps what [[import.scan]] found, for a later import by id.
+    fn remember(found: Vec<nova.protocol.ImportCandidate>)
+    fn candidate(id: str) -> Option<nova.protocol.ImportCandidate>
+    /// `false` while the provider's CLI is being updated already.
+    fn begin_update(provider_id: str) -> bool
+    fn end_update(provider_id: str)
+}
+
+priv struct CliNotes { found: Map<str, nova.protocol.ImportCandidate>, updating: Set<str> }
+
+priv fn cli_notes() -> std.sync.Mutex<CliNotes> { std.sync.Mutex.new<CliNotes>(CliNotes { found: Map.new(), updating: Set.new() }) }
+
+pub layer CliState.Live: CliState {
+    let notes: std.sync.Mutex<CliNotes> = cli_notes()
+    fn remember(found: Vec<nova.protocol.ImportCandidate>) { notes.with { mut n => for c in found { n.found.insert(c.id.clone(), c.clone()) } } }
+    fn candidate(id: str) -> Option<nova.protocol.ImportCandidate> { notes.with { mut n => n.found.lookup_str(id) } }
+    fn begin_update(provider_id: str) -> bool { notes.with { mut n => n.updating.insert(provider_id.clone()) } }
+    fn end_update(provider_id: str) { notes.with { mut n => { let _ = n.updating.remove(provider_id) } } }
+}
+
+pub bundle ProviderTools = {
+    CliState, Facts, PoolTools, nova.cliupdate.Checker, nova.provider.Providers, nova.server.engine.Engine, nova.server.engine.Realtime, nova.store.Db,
+    std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks,
+}
+
+priv fn provider_error(e: nova.provider.Error) -> nova.rpc.Error {
+    let code: str = match e.kind {
+        .Unsupported => nova.rpc.CODE_UNSUPPORTED,
+        .NotAvailable => nova.rpc.CODE_UNAVAILABLE,
+        .Cancelled => nova.rpc.CODE_CANCELED,
+        .TimedOut => nova.rpc.CODE_TIMEOUT,
+        _ => nova.rpc.CODE_INTERNAL,
+    }
+    nova.rpc.Error { retryable: e.kind is .TimedOut, ..nova.rpc.Error.new(code, e.message) }
+}
+
+priv fn local_models(models: Vec<nova.protocol.ModelInfo>) -> Vec<nova.protocol.ModelInfo> { [.{ host_id: "local", ..m.clone() } for m in models] }
+
+/// Providers as clients see them: of this machine, and signed in when the pool answers for them.
+priv fn shown_providers(all_: Vec<nova.protocol.ProviderInfo>) -> Vec<nova.protocol.ProviderInfo> needs { PoolTools } {
+    let out: Vec<nova.protocol.ProviderInfo> = []
+    for given in all_ {
+        let p = nova.protocol.ProviderInfo { host_id: "local", ..given.clone() }
+        p.models = local_models(p.models)
+        let pooled = nova.protocol.PoolProvider.from_text(p.id)
+        if pooled.valid() && nova.accountpool.Pool.can_serve(pooled) {
+            p.authenticated = true
+            if p.account_label.is_empty() { p.account_label = "Account Pool" }
+        }
+        out.push(p)
+    }
+    out
+}
+
+priv fn provider_list(all_: Vec<nova.protocol.ProviderInfo>) -> str needs { PoolTools } {
+    nova.protocol.encode(nova.protocol.ProviderListResult { providers: nova.protocol.List.made(shown_providers(all_)) })
+}
+
+priv fn providers_hint(id: str) needs { nova.server.engine.Realtime, nova.store.Db } { hint(nova.protocol.TABLE_PROVIDERS, .Update, id, .{}) }
+
+priv fn capability_summaries(refresh: bool) -> Vec<nova.protocol.ProviderCapabilitySummary> needs { ProviderTools } fails { nova.provider.Error } {
+    let infos = if refresh { nova.provider.Providers.refresh()? } else { nova.provider.Providers.providers()? }
+    let out: Vec<nova.protocol.ProviderCapabilitySummary> = []
+    for i in infos {
+        let models = i.models.clone()
+        if refresh || models.is_empty() {
+            let fetched = nova.provider.Providers.models(i.id) ?? []
+            if !fetched.is_empty() { models = fetched }
+        }
+        out.push(.{
+            id: i.id.clone(), name: i.name.clone(), available: i.available, authenticated: i.authenticated, default_model: i.default_model.clone(),
+            models: local_models(models), capabilities: nova.provider.Providers.capabilities(i.id) ?? i.capabilities.clone(),
+        })
+    }
+    if refresh { providers_hint("providers") }
+    out
+}
+
+priv fn provider_call(method: str, params: str) -> str needs { ProviderTools } fails { nova.provider.Error, nova.rpc.Error } {
+    match method {
+        "provider.list" => provider_list(nova.provider.Providers.providers()?),
+        "provider.probe" => {
+            let id = trimmed(nova.rpc.decode_params<nova.protocol.ProviderProbeParams>(params)?.provider_id)
+            if id.is_empty() {
+                let all_ = nova.provider.Providers.refresh()?
+                providers_hint("providers")
+                return provider_list(all_)
+            }
+            let probe = nova.provider.Providers.probe(id)?
+            if probe.error is .Some(e) { fail e.clone() }
+            providers_hint(probe.info.id)
+            provider_list([probe.info])
+        },
+        "provider.models" => {
+            let models = nova.provider.Providers.models(nova.rpc.decode_params<nova.protocol.ProviderModelsParams>(params)?.provider_id)?
+            nova.protocol.encode(nova.protocol.ProviderModelsResult { models: nova.protocol.List.made(local_models(models)) })
+        },
+        "provider.capabilities" => {
+            let refresh = nova.rpc.decode_params<nova.protocol.ProviderCapabilitiesParams>(params)?.refresh
+            nova.protocol.encode(nova.protocol.ProviderCapabilitiesResult { providers: nova.protocol.List.made(capability_summaries(refresh)?) })
+        },
+        "provider.setModelFlags" => {
+            let p = nova.rpc.decode_params<nova.protocol.ProviderSetModelFlagsParams>(params)?
+            nova.provider.Providers.set_model_flags(p.provider_id, p.model_id, p.enabled, p.favorite)?
+            providers_hint(p.provider_id)
+            let shown = nova.protocol.ModelInfo { id: p.model_id.clone(), provider_id: p.provider_id.clone() }
+            for m in nova.provider.Providers.models(p.provider_id)? { if m.id == p.model_id { shown = m.clone(); break } }
+            nova.protocol.encode(shown)
+        },
+        "provider.prewarm" => {
+            let id = nova.rpc.decode_params<nova.protocol.ProviderPrewarmParams>(params)?.provider_id
+            // Fails for a provider that isn't there; what the probe finds doesn't matter.
+            let _ = nova.provider.Providers.capabilities(id)?
+            let _ = (try nova.provider.Providers.probe(id)).ok()
+            ok_result()
+        },
+        "provider.rateLimits" => {
+            let p = nova.rpc.decode_params<nova.protocol.ProviderRateLimitsParams>(params)?
+            let id = trimmed(p.provider_id)
+            if p.refresh { nova.provider.Providers.refresh_rate_limits(id, true) }
+            let limits = [nova.protocol.ProviderRateLimits { host_id: "local", ..l.clone() } for l in nova.provider.Providers.rate_limits(id)]
+            nova.protocol.encode(nova.protocol.ProviderRateLimitsResult { providers: nova.protocol.List.made(limits) })
+        },
+        "provider.checkUpdates" => {
+            let p = nova.rpc.decode_params<nova.protocol.ProviderCheckUpdatesParams>(params)?
+            nova.protocol.encode(nova.protocol.ProviderCheckUpdatesResult { updates: nova.protocol.List.made(cli_updates(p.force)) })
+        },
+        "provider.updateCLI" => nova.protocol.encode(update_cli(nova.rpc.decode_params<nova.protocol.ProviderUpdateCLIParams>(params)?)?),
+        _ => fail unknown_method(method),
+    }
+}
+
+// --- Updates of the CLIs ---
+
+/// Where a CLI keeps its things, if the user moved them: the variable and its value.
+priv fn cli_folder(provider_id: str) -> (str, str) needs { Facts } {
+    let name = match provider_id { "claude" => "CLAUDE_CONFIG_DIR", "codex" => "CODEX_HOME", _ => return ("", "") }
+    (name, trimmed(env_of(Facts.config().env, name)))
+}
+
+/// The version in what a CLI prints about itself, such as `2.1.323 (Claude Code)`.
+priv fn version_in(raw: str) -> str {
+    let text = trimmed(raw)
+    if nova.cliupdate.newer(text, text).known { return text }
+    for word in std.text.split_whitespace(text) {
+        let w = std.text.trim_matches(word, "(),[]")
+        if nova.cliupdate.newer(w, w).known { return w }
+    }
+    text
+}
+
+/// The program `name` on the daemon's `PATH`, or "".
+priv fn find_program(name: str) -> str needs { Facts, std.sys.Fs } {
+    for dir in env_of(Facts.config().env, "PATH").split(":") { if !dir.is_empty() && is_file("$dir/$name") { return "$dir/$name" } }
+    ""
+}
+
+/// A CLI as it's installed here. `path` is empty when it isn't.
+priv struct InstalledCli { info: nova.protocol.ProviderInfo, path: str, install: nova.cliupdate.Install }
+
+priv fn inspect_cli(provider_id: str, info: nova.protocol.ProviderInfo) -> InstalledCli needs { ProviderTools } {
+    let path = trimmed(info.binary_path)
+    if path.is_empty() && info.available { path = find_program(if provider_id == "antigravity" { "agy" } else { provider_id }) }
+    let install = nova.cliupdate.Install {}
+    if !path.is_empty() {
+        install = nova.cliupdate.detect(nova.cliupdate.Target {
+            provider: provider_id.clone(), path: path.clone(), home: home_dir(), folder: cli_folder(provider_id).1, os: nova.git.host_os(), arch: nova.git.host_arch(),
+        })
+    }
+    InstalledCli { info: info.clone(), path, install }
+}
+
+/// The CLI as a fresh probe finds it.
+priv fn probe_cli(provider_id: str) -> InstalledCli needs { ProviderTools } {
+    let info = match try nova.provider.Providers.probe(provider_id) { .Ok(p) => p.info.clone(), .Err(_) => nova.protocol.ProviderInfo {} }
+    inspect_cli(provider_id, info)
+}
+
+priv fn host_label() -> str needs { Facts } { first_text([Facts.config().hostname, "This Computer"]) }
+
+priv fn cli_status(provider_id: str, c: InstalledCli, force: bool) -> nova.protocol.CLIUpdateStatus needs { Facts, nova.cliupdate.Checker } {
+    let out = nova.protocol.CLIUpdateStatus { host_id: "local", host_name: host_label(), provider: provider_id.clone(), error: c.info.error.clone() }
+    if c.path.is_empty() { return out }
+    let st = nova.cliupdate.Checker.check(provider_id, version_in(c.info.version), c.install, force)
+    out.installed = st.installed
+    out.latest = st.latest
+    if st.checked is .Some(at) { out.checked = nova.protocol.Time.from_unix_nanos(at.ns) }
+    out.available = st.available
+    out.command = st.command
+    out.manual = st.manual
+    out
+}
+
+/// Whether newer versions of the installed CLIs are out. `force` looks at the CLIs and their sources anew.
+priv fn cli_updates(force: bool) -> Vec<nova.protocol.CLIUpdateStatus> needs { ProviderTools } {
+    let known = if force { [] } else { nova.provider.Providers.providers() ?? [] }
+    let out: Vec<nova.protocol.CLIUpdateStatus> = []
+    for id in nova.provider.Providers.drivers() {
+        if id != "claude" && id != "codex" && id != "antigravity" { continue }
+        let at = known.find_index({ p => p.id == id })
+        let c = if at is .Some(i) { inspect_cli(id, known[i]) } else { probe_cli(id) }
+        if !c.path.is_empty() { out.push(cli_status(id, c, force)) }
+    }
+    out
+}
+
+/// Waits until no run uses the provider, or the caller gives up.
+priv fn wait_idle(provider_id: str) needs { nova.server.engine.Engine, std.tasks.Tasks } fails { nova.rpc.Error } {
+    while nova.server.engine.Engine.active_runs_of(provider_id) > 0 {
+        std.tasks.sleep(std.time.millis(50)) catch { _ => fail nova.rpc.Error.new(nova.rpc.CODE_CANCELED, "context canceled") }
+    }
+}
+
+priv fn update_cli(p: nova.protocol.ProviderUpdateCLIParams) -> nova.protocol.ProviderUpdateCLIResult needs { ProviderTools } fails { nova.rpc.Error } {
+    let id = std.text.lower(trimmed(p.provider))
+    if id.is_empty() { fail invalid_request("provider is required") }
+    if !nova.provider.Providers.drivers().contains(id) { fail nova.rpc.Error.new(nova.rpc.CODE_NOT_FOUND, "unknown provider ${nova.protocol.go_quoted(id)}") }
+    while !CliState.begin_update(id) {
+        std.tasks.sleep(std.time.millis(100)) catch { _ => fail nova.rpc.Error.new(nova.rpc.CODE_CANCELED, "context canceled") }
+    }
+    defer CliState.end_update(id)
+    let name = nova.cliupdate.name(id)
+    if nova.server.engine.Engine.active_runs_of(id) > 0 {
+        if !p.when_idle {
+            return .{
+                status: cli_status(id, probe_cli(id), false), busy: true,
+                error: "$name has an active turn running on this host, so Glitched Nova won't update it right now. Retry with whenIdle to wait for the turn to finish.",
+            }
+        }
+        wait_idle(id)?
+    }
+    // Looked at right before it runs, so that the command fits what is there now.
+    let c = probe_cli(id)
+    if c.path.is_empty() {
+        let why = "$name is not installed on this host."
+        return .{ status: .{ host_id: "local", host_name: host_label(), provider: id.clone(), error: why.clone() }, error: why }
+    }
+    let st = cli_status(id, c, false)
+    if !c.install.manual.is_empty() { return .{ status: st, error: c.install.manual } }
+    if c.install.command.is_empty() { return .{ status: st, error: "Glitched Nova has no update command for $name." } }
+    if nova.cliupdate.newer(st.installed, st.latest).known && !st.available && !st.latest.is_empty() { return .{ status: st, output: "$name is already at ${st.installed}." } }
+
+    let (variable, folder) = cli_folder(id)
+    let ran = nova.cliupdate.run_update(c.install.command, if folder.is_empty() { [] } else { ["$variable=$folder"] }, tool_env())
+    let after = probe_cli(id)
+    let shown = cli_status(id, if after.path.is_empty() { InstalledCli { path: c.path.clone(), install: c.install.clone(), ..after } } else { after }, false)
+    hint(nova.protocol.TABLE_PROVIDERS, .Update, id, .{ host_id: "local" })
+    .{ status: shown, output: ran.output, error: if ran.error is .Some(e) { e.message.clone() } else { "" } }
+}
+
+/// Tells clients about new versions, if the user wants to know. Nothing is updated.
+priv fn announce_cli_updates() needs { ProviderTools } {
+    let prefs = nova.store.get_preferences() ?? return
+    if !prefs.check_cli_updates_enabled() { return }
+    let res = nova.protocol.ProviderCheckUpdatesResult { updates: nova.protocol.List.made(cli_updates(false)) }
+    if !res.updates.items.any({ u => u.available }) { return }
+    nova.server.engine.publish_delta(.{ kind: .CLIUpdatesAvailable, payload: nova.protocol.RawJson.of(res), cli_updates: .Some(res) })
+}
+
+/// Looks at the CLIs once after the start, since what is known of them is from the last run or nothing.
+priv fn look_at_providers() needs { ProviderTools } {
+    if !nova.provider.Providers.is_from_cache() {
+        if (try nova.provider.Providers.providers()) is .Ok(_) { providers_hint("providers") }
+        return
+    }
+    let before = nova.provider.Providers.providers() ?? []
+    if (try nova.provider.Providers.refresh()) is .Ok(after) { if nova.protocol.encode(before) != nova.protocol.encode(after) { providers_hint("all") } }
+}
+
+// --- Going on after a usage limit ---
+
+/// A reset further out than a week and a day isn't the end of a session's or week's window.
+priv const LIMIT_MAX_WAIT_NS: i64 = 8 * 24 * HOUR_NS
+/// The report that explains a failed run may arrive just after it.
+priv const LIMIT_SETTLE_NS: u64 = 3_000_000_000
+/// Clocks differ, so the first request waits a little longer than told.
+priv const LIMIT_GRACE_NS: i64 = 90_000_000_000
+priv const LIMIT_PROMPT: str = "Continue where you left off. (Resumed automatically after the usage limit reset.)"
+
+/// Whether `thread_id` still waits where run `run_id` failed, and the user wants it to go on by itself.
+priv fn waits_on_run(thread_id: str, run_id: str) -> Option<(nova.protocol.Thread, nova.protocol.Run)> needs { nova.store.Db } {
+    let prefs = nova.store.get_preferences() ?? return .None
+    if !prefs.auto_resume_after_limit_enabled() { return .None }
+    let th = nova.store.get_thread(thread_id) ?? return .None
+    if th.archived || !th.active_run_id.is_empty() { return .None }
+    let runs = nova.store.list_runs(thread_id) ?? return .None
+    if runs.is_empty() { return .None }
+    let last = runs[runs.len() - 1].clone()
+    if last.id != run_id || !(last.status is .Failed) { return .None }
+    .Some((th, last))
+}
+
+/// When the limit that stopped the run resets. Nothing for a run that failed for another reason.
+priv fn limit_resets_at(thread_id: str, run_id: str) -> Option<nova.protocol.Time> needs { nova.provider.Providers, nova.store.Db, std.sys.Clock } {
+    let .Some((th, run)) = waits_on_run(thread_id, run_id) else { return .None }
+    let provider_id = first_text([trimmed(run.provider_id), trimmed(th.provider_id)])
+    let refused = if nova.provider.Providers.last_rejected_at(provider_id) is .Some(at) { !at.before(run.started_at) } else { false }
+    if !refused && !nova.protocol.is_usage_limit_error(run.error) { return .None }
+    let .Some(limits) = nova.provider.Providers.reported_rate_limits(provider_id) else { return .None }
+    let now = nova.protocol.Time.now()
+    let .Some(window) = limits.rejected_window(now, first_text([trimmed(run.model_id), trimmed(th.model_id)])) else { return .None }
+    let .Some(at) = window.resets_at else { return .None }
+    if at.sub(now) > LIMIT_MAX_WAIT_NS { .None } else { .Some(at) }
+}
+
+/// Plans the thread's next message for when the limit is over.
+priv fn plan_limit_resume(thread_id: str, run_id: str) needs { Jobs, nova.provider.Providers, nova.store.Db, std.sys.Clock } {
+    let .Some(at) = limit_resets_at(thread_id, run_id) else { return }
+    let wait = std.num.max<i64>(at.sub(nova.protocol.Time.now()) + LIMIT_GRACE_NS, 0)
+    Jobs.add_later("limit $thread_id", wait.to_u64(), .ResumeAfterLimit { thread_id: thread_id.clone(), run_id: run_id.clone() })
+}
+
+/// Goes on with the thread, unless something changed while it waited.
+priv fn resume_after_limit(thread_id: str, run_id: str) needs { Jobs, nova.provider.Providers, nova.server.engine.Engine, nova.store.Db, std.sys.Clock } {
+    if limit_resets_at(thread_id, run_id) is .Some(_) { plan_limit_resume(thread_id, run_id); return }
+    if waits_on_run(thread_id, run_id) is .None { return }
+    // If it can't be sent the thread stays failed, as the user last saw it.
+    let _ = (try nova.server.engine.Engine.send_message("", .{ thread_id: thread_id.clone(), text: LIMIT_PROMPT })).ok()
+}
+
+/// Sends clients a provider's usage whenever it changes, until cancelled.
+pub fn publish_rate_limits() needs { nova.provider.Providers, nova.server.engine.Realtime, std.sys.Clock } {
+    let inbox: std.sync.Channel<nova.protocol.ProviderRateLimits> = std.sync.Channel.new<nova.protocol.ProviderRateLimits>(64)
+    nova.provider.Providers.watch_rate_limits(inbox.sink())
+    while (try inbox.recv()) is .Ok(l) {
+        let shown = nova.protocol.ProviderRateLimits { host_id: "local", ..l.clone() }
+        if shown.plan_label.is_empty() {
+            let known = nova.provider.Providers.rate_limits(shown.provider_id)
+            if known.len() == 1 { shown.plan_label = known[0].plan_label.clone() }
+        }
+        nova.server.engine.publish_delta(.{ kind: .ProviderRateLimits, rate_limits: .Some(shown) })
+    }
+    std.sync.Channel.release(move inbox)
+}
+
+/// `provider.*`.
+pub layer ProviderRpc: nova.rpc.Methods needs { nova.rpc.Methods, ProviderTools } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_slow(mut r, ["provider.list", "provider.models", "provider.capabilities", "provider.rateLimits", "provider.checkUpdates"],
+            ["provider.probe", "provider.setModelFlags", "provider.prewarm", "provider.updateCLI"])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        if !ctx.method.starts_with("provider.") { return nova.rpc.Methods.call(ctx, params)? }
+        try { provider_call(ctx.method, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            e => fail provider_error(e),
+        }
+    }
+    ..
+}

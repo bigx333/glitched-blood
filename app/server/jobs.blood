@@ -10,7 +10,19 @@ pub enum Job {
     RunEnded { thread_id: str, run_id: str, status: nova.protocol.RunStatus, error: str },
     /// Something about the account pool changed.
     PoolChanged,
+    /// A run failed a moment ago, perhaps because of a usage limit.
+    PlanLimitResume { thread_id: str, run_id: str },
+    /// The limit that stopped the run should be over.
+    ResumeAfterLimit { thread_id: str, run_id: str },
+    LookAtProviders,
+    CheckCliUpdates,
 }
+
+priv const CLI_CHECK_AFTER_NS: u64 = 20_000_000_000
+priv const CLI_CHECK_EVERY_NS: u64 = 21_600_000_000_000
+
+/// A job for later.
+priv struct Planned { key: str, due: u64, job: Job }
 
 /// The thread of a captain whose first run hasn't ended yet, and its title.
 priv struct Newborn { title: str }
@@ -18,6 +30,11 @@ priv struct Newborn { title: str }
 pub shareable service Jobs {
     /// Queues a job. It is dropped once the daemon shuts down.
     fn add(j: Job)
+    /// Queues a job in `wait_ns`, instead of the one with this key that still waits. Those that wait
+    /// when the daemon ends are gone.
+    fn add_later(key: str, wait_ns: u64, j: Job)
+    /// Queues what is due, until [[Jobs.stop]]. Fork it once.
+    fn keep_time()
     fn next() -> Option<Job>
     fn stop()
     fn watch_captain(id: str, title: str)
@@ -32,15 +49,53 @@ priv fn drop_jobs(move q: std.sync.Channel<Job>) { std.sync.Channel.release(move
 
 priv fn serving_unknown() -> std.sync.Mutex<Option<nova.protocol.PoolAvailability>> { std.sync.Mutex.new<Option<nova.protocol.PoolAvailability>>(.None) }
 
-pub layer Jobs.Live: Jobs {
+priv fn no_plans() -> std.sync.Mutex<Vec<Planned>> { std.sync.Mutex.new<Vec<Planned>>([]) }
+
+/// Queues what is due and gives how long until the next, at most an hour.
+priv fn queue_due(mut plans: Vec<Planned>, queue: std.sync.Channel<Job>, now: u64) -> u64 {
+    let wait: u64 = 3_600_000_000_000
+    let later: Vec<Planned> = []
+    for p in plans {
+        if p.due <= now { let _ = queue.try_send(p.job.clone()) } else {
+            wait = std.num.min<u64>(wait, p.due - now)
+            later.push(p.clone())
+        }
+    }
+    plans = later
+    wait
+}
+
+priv fn drop_job_bell(move bell: std.sync.Channel<u8>) { std.sync.Channel.release(move bell) }
+
+pub layer Jobs.Live: Jobs needs { std.sys.Clock } {
     let queue: std.sync.Channel<Job> = std.sync.Channel.unbounded<Job>()
     defer drop_jobs(move queue)
+    let plans: std.sync.Mutex<Vec<Planned>> = no_plans()
+    // Rung when a plan is due earlier than `keep_time` expects.
+    let bell: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1)
+    defer drop_job_bell(move bell)
     let watched: std.sync.Mutex<Map<str, Newborn>> = newborns()
     let serving: std.sync.Mutex<Option<nova.protocol.PoolAvailability>> = serving_unknown()
 
     fn add(j: Job) { let _ = queue.try_send(j.clone()) }
+    fn add_later(key: str, wait_ns: u64, j: Job) {
+        plans.with { mut all_ =>
+            all_.retain({ p => p.key != key })
+            all_.push(Planned { key: key.clone(), due: std.u64.saturating_add(std.sys.Clock.now(), wait_ns), job: j.clone() })
+        }
+        let _ = bell.try_send(0)
+    }
+    fn keep_time() {
+        while !bell.is_closed() {
+            let wait = plans.with { mut all_ => queue_due(mut all_, queue, std.sys.Clock.now()) }
+            let _ = bell.recv_timeout(wait)
+        }
+    }
     fn next() -> Option<Job> { (try queue.recv()).ok() }
-    fn stop() { queue.close() }
+    fn stop() {
+        queue.close()
+        bell.close()
+    }
     fn watch_captain(id: str, title: str) { watched.with { mut w => w.insert(id.clone(), Newborn { title: title.clone() }) } }
     fn unwatch_captain(id: str) -> Option<str> { watched.with { mut w => match w.remove(id) { .Some(n) => .Some(n.title), .None => .None } } }
     fn pool_serves(now: nova.protocol.PoolAvailability) -> bool {
@@ -64,7 +119,7 @@ pub layer DaemonHooks: nova.server.engine.Hooks needs { Jobs, PullWork, PoolTool
     }
 }
 
-pub bundle JobTools = { Jobs, PoolTools, nova.server.engine.Engine, nova.server.engine.Realtime, nova.store.Db, nova.store.Store, std.sys.Fs, std.os.Libc }
+pub bundle JobTools = { Jobs, ProviderTools, nova.server.engine.Engine, nova.server.engine.Realtime, nova.store.Db, nova.store.Store, std.sys.Fs, std.os.Libc }
 
 /// Does jobs until [[Jobs.stop]]. Several may run at once.
 pub fn run_jobs() needs { JobTools } {
@@ -72,8 +127,18 @@ pub fn run_jobs() needs { JobTools } {
         match j {
             .Wake { thread_id, text } => wake_thread(thread_id, text),
             .StartCaptain { captain, prompt } => start_captain(captain, prompt),
-            .RunEnded { thread_id, status, error, .. } => run_ended(thread_id, status, error),
+            .RunEnded { thread_id, run_id, status, error } => {
+                if status is .Failed { Jobs.add_later("limit $thread_id", LIMIT_SETTLE_NS, .PlanLimitResume { thread_id: thread_id.clone(), run_id: run_id.clone() }) }
+                run_ended(thread_id, status, error)
+            },
             .PoolChanged => pool_changed(),
+            .PlanLimitResume { thread_id, run_id } => plan_limit_resume(thread_id, run_id),
+            .ResumeAfterLimit { thread_id, run_id } => resume_after_limit(thread_id, run_id),
+            .LookAtProviders => look_at_providers(),
+            .CheckCliUpdates => {
+                Jobs.add_later("cli updates", CLI_CHECK_EVERY_NS, .CheckCliUpdates)
+                announce_cli_updates()
+            },
         }
     }
 }
