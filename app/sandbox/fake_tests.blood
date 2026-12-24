@@ -1,0 +1,196 @@
+/// Shared by this package's tests: a local HTTP server that a test's `Fake` answers for, on TCP or a
+/// Unix socket, and a place for it to take notes.
+namespace nova.sandbox
+
+priv struct Req {
+    /// `GET /path`, without the query.
+    line: str
+    query: Vec<(str, str)> = []
+    /// Names in lower case.
+    headers: Vec<(str, str)> = []
+    body: Vec<u8> = []
+}
+
+priv struct Res {
+    status: u64 = 200
+    body: str = "{}"
+    raw: Vec<u8> = []
+    headers: Vec<(str, str)> = []
+}
+
+priv fn Req_header(r: Req, name: str) -> str { query_value(r.headers, name) }
+priv fn body_text(r: Req) -> str { std.text.from_utf8_lossy(r.body) }
+
+/// The member `key` of a JSON body: text as it is, anything else as JSON, `""` when missing.
+priv fn member(json: str, key: str) -> str {
+    let doc = std.json.decode_value_bytes(json, std.json.MAX_DEPTH) ?? return "not json"
+    for part in key.split(".") { doc = doc.get(part) ?? return "" }
+    match doc { .Str(text) => text.clone(), _ => nova.protocol.encode(doc) }
+}
+
+priv fn reply(status: u64, body: str) -> Res { Res { status, body: body.clone() } }
+
+/// Answers a test server's requests.
+priv shareable service Fake { fn answer(req: Req) -> Res from {}; }
+
+/// What a fake remembers.
+priv shareable service Memo {
+    fn note(line: str);
+    fn notes() -> Vec<str> from {};
+    fn set(key: str, value: str);
+    fn get(key: str) -> str from {};
+    /// Counts up from 1.
+    fn bump(key: str) -> u64;
+}
+
+priv struct Remembered { lines: Vec<str> = [], values: Map<str, str> = Map.new() }
+
+priv layer MemoryMemo: Memo {
+    let all: std.sync.Mutex<Remembered> = std.sync.Mutex.new<Remembered>(Remembered {})
+    fn note(line: str) { std.sync.Mutex.with(all) { mut m => m.lines.push(line.clone()) } }
+    fn notes() -> Vec<str> { std.sync.Mutex.with(all) { mut m => m.lines.clone() } }
+    fn set(key: str, value: str) { std.sync.Mutex.with(all) { mut m => m.values.insert(key.clone(), value.clone()) } }
+    fn get(key: str) -> str { std.sync.Mutex.with(all) { mut m => m.values.get_cloned_str(key) ?? "" } }
+    fn bump(key: str) -> u64 {
+        std.sync.Mutex.with(all) { mut m =>
+            let n = (std.num.parse_u64(m.values.get_cloned_str(key) ?? "0") ?? 0) + 1
+            m.values.insert(key.clone(), "$n")
+            n
+        }
+    }
+}
+
+priv fn times(key: str) -> u64 needs { Memo } { std.num.parse_u64(Memo.get(key)) ?? 0 }
+
+priv fn noted(start: str) -> u64 needs { Memo } {
+    let n: u64 = 0
+    for line in Memo.notes() { if line.starts_with(start) { n += 1 } }
+    n
+}
+
+/// Notes each step as `progress step|label|detail|phase`.
+priv layer NotedProgress: Progress needs { Memo } {
+    fn report(step: str, label: str, detail: str, phase: str) { Memo.note("progress $step|$label|$detail|$phase") }
+}
+
+priv layer NotedEvents: OAuthEvents needs { Memo } { fn changed() { let _ = Memo.bump("changes") } }
+
+/// A listening server. Run [[serve]] on it in a task.
+priv struct Server { raw: i32, url: str }
+
+priv fn tcp_server() -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = http.listen(0)?
+    let port = std.sys.Net.local_port(fd) ?? 0
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    Server { raw: std.os.into_raw(move fd), url: "http://127.0.0.1:$port" }
+}
+
+priv fn unix_server(path: str) -> Server needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.listen(path, 16)?
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    Server { raw: std.os.into_raw(move fd), url: path.clone() }
+}
+
+priv fn close_server(s: Server) needs { std.sys.Net } { let _ = try std.sys.Net.close(std.os.from_raw(s.raw)) }
+
+/// Answers requests, several at a time, until the task is cancelled.
+priv fn serve(raw: i32) needs { Fake, std.sys.Net, std.sys.Clock, std.tasks.Tasks } { std.tasks.for_n_unordered(6, 6, { _ => serve_fake(raw) }) }
+
+priv fn serve_fake(raw: i32) needs { Fake, std.sys.Net, std.sys.Clock } {
+    let listener = std.os.from_raw(raw)
+    while !std.tasks.scope_cancelled() {
+        match move (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(conn) => {
+                let _ = try answer_fake(conn)
+                let _ = try std.sys.Net.close(move conn)
+            },
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(1)),
+        }
+    }
+    let _ = std.os.into_raw(move listener)
+}
+
+priv fn answer_fake(conn: std.os.Fd) needs { Fake, std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(conn, false)?
+    let rx = std.bytes.Bytes.new()
+    let head_end: u64 = 0
+    while head_end == 0 {
+        if std.sys.Net.recv_upto(conn, mut rx, 65_536)? == 0 { return }
+        head_end = std.text.from_utf8_lossy(rx).find("\r\n\r\n") ?? 0
+    }
+    let head = std.text.from_utf8_lossy(rx.view_of()[..head_end]).split("\r\n")
+    let first = head[0].split(" ")
+    let (path, query) = cut(first[1], "?")
+    let req = Req { line: "${first[0]} ${std.text.from_utf8_lossy(std.enc.percent_decode_bytes(path) ?? [])}", query: parse_query(query) }
+    for i in 1..head.len() {
+        let (name, value) = cut(head[i], ":")
+        req.headers.push((std.text.ascii_lower_str(name), value.trim()))
+    }
+    let size = std.num.parse_u64(Req_header(req, "content-length")) ?? 0
+    while rx.len() < head_end + 4 + size { if std.sys.Net.recv_upto(conn, mut rx, 1_048_576)? == 0 { return } }
+    req.body = rx.view_of()[head_end + 4..].to_vec()
+    let res = Fake.answer(req)
+    let body: Vec<u8> = if res.raw.is_empty() { std.bytes.of_str(res.body) } else { res.raw.clone() }
+    let out = std.bytes.Bytes.new()
+    let empty = res.status == 204 || res.status == 304
+    out.push_str("HTTP/1.1 ${res.status} X\r\nConnection: close\r\n")
+    if !empty { out.push_str("Content-Length: ${body.len()}\r\n") }
+    for (name, value) in res.headers { out.push_str("$name: $value\r\n") }
+    out.push_str("\r\n")
+    if !empty { out.push_bytes(body) }
+    std.sys.Net.send(conn, out)?
+}
+
+/// Settings for a test whose home folder is `home` and whose boat.dev is at `url`: short waits, no
+/// downloads, nothing prepared or mounted.
+priv fn test_options(home: str, url: str) -> Options {
+    Options {
+        env: test_env([("HOME", home.clone()), ("TMPDIR", "$home/tmp"), ("PATH", "/usr/bin:/bin")]),
+        boat_url: url.clone(),
+        docker_socket: url.clone(),
+        base_env: false,
+        host_auth: false,
+        sqlite: SqliteSource { shared_dirs: [], download: false },
+        timing: Timing {
+            snapshot_poll_ms: 10, builder_wait_ms: 4_000, snapshot_ready_ms: 4_000, lifecycle_poll_ms: 10, archiving_wait_ms: 4_000,
+            fork_snapshot_ms: 4_000, stream_ready_ms: 4_000, health_poll_ms: 10, health_wait_ms: 5_000, claim_poll_ms: 15,
+        },
+    }
+}
+
+priv fn test_env(pairs: Vec<(str, str)>) -> std.sys.EnvMap { std.sys.EnvMap.from(pairs) ?? std.sys.EnvMap.empty() }
+
+priv fn with_env(o: Options, key: str, value: str) -> Options {
+    let out = o.clone()
+    out.env = out.env.clone().set(key, value) ?? o.env.clone()
+    out
+}
+
+priv fn signed_in(token: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    out.insert(CRED_AUTH_METHOD.clone(), "oauth")
+    out.insert(CRED_ACCESS_TOKEN.clone(), token.clone())
+    out
+}
+
+priv fn write(path: str, text: str, mode: u32) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    nova.lifecycle.write_file_atomic(path, std.bytes.of_str(text), mode) catch { nova.lifecycle.Error { message, .. } => fail other(message) }
+}
+
+priv fn mode_of(path: str) -> u64 needs { std.sys.Fs } { match stat_of(path) { .Some(st) => (st.mode & 0o777).to_u64(), .None => 0 } }
+
+/// Files of a gzipped tar as `name mode content`.
+priv fn unpack(packed: [u8]) -> Vec<str> {
+    let tar = std.compress.gzip.decompress(packed, 16_777_216) ?? []
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at + 512 <= tar.len() && tar[at] != 0 {
+        let head: [u8] = tar.view_of()[at..at + 512]
+        let field: str = std.text.from_utf8_lossy(head).replace("\0", " ")
+        let size: u64 = 0
+        for c in head[124..135] { size = size * 8 + (c - '0').to_u64() }
+        out.push("${field[..100].trim()} ${field[100..107].trim()} ${std.text.from_utf8_lossy(tar.view_of()[at + 512..at + 512 + size])}")
+        at += 512 + (size + 511) / 512 * 512
+    }
+    out
+}

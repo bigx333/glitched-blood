@@ -1,0 +1,301 @@
+/// Ports the bootstrap tests of `sandbox_test.go`, against a fake boat.dev instead of mock adapters.
+namespace nova.sandbox
+
+priv const BOX: str = "/sandboxes/bx_boot1"
+
+/// A VM whose daemon answers on the same server. `Memo` keys: `installed`, `no upload`, `sick`,
+/// `hang`, `refuse launch`.
+priv layer BootBox: Fake needs { Memo, std.sys.Clock } {
+    fn answer(req: Req) -> Res {
+        if req.line == "GET /healthz" || req.line == "GET /base/healthz" {
+            // A token in the address would be answered with a redirect.
+            if !query_value(req.query, "_token").is_empty() { return Res { status: 302, headers: [("Location", "/healthz")] } }
+            if Req_header(req, "cookie") != "_port_auth=qtok" { return reply(403, "") }
+            let n = Memo.bump("health")
+            if Memo.get("hang") == "yes" && n > 3 { while !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(5)) } }
+            if Memo.get("sick") == "yes" || n == 1 { return reply(503, "") }
+            return reply(200, r#"{"ready":true,"version":"0.1.0-test"}"#)
+        }
+        let body = body_text(req)
+        if req.line == "POST $BOX/host" { return reply(200, r#"{"url":"http://HOST/base?_token=qtok&_generation=1"}"#.replace("HOST", Req_header(req, "host"))) }
+        if req.line == "PUT $BOX/files" {
+            if Memo.get("no upload") == "yes" { return reply(500, "no") }
+            let _ = Memo.bump("uploads")
+            Memo.set("path", member(body, "path"))
+            Memo.set("archive", member(body, "content"))
+            return reply(200, "{}")
+        }
+        if req.line != "POST $BOX/commands" { return reply(404, "{}") }
+        let cmd = member(body, "command")
+        Memo.note(cmd)
+        if cmd == "uname -m" { return reply(200, r#"{"exitCode":0,"stdout":"aarch64\n"}"#) }
+        if cmd.starts_with("tail -n 20") { return reply(200, r#"{"exitCode":0,"stdout":"fatal: bind: address already in use\n"}"#) }
+        if cmd.starts_with("[ -x") { return reply(200, r#"{"exitCode":CODE}"#.replace("CODE", if Memo.get("installed") == "yes" { "0" } else { "1" })) }
+        if cmd.starts_with("printf '%s' ") { Memo.set("coded", "${Memo.get("coded")}${cmd.split("'")[3]}") }
+        if cmd.contains("nohup") && Memo.get("refuse launch") == "yes" {
+            return reply(500, r#"{"message":"exec gho_must_not_leak: connection reset"}"#)
+        }
+        reply(200, r#"{"exitCode":0}"#)
+    }
+}
+
+priv fn boot(dir: str, arch: str) -> Bootstrap {
+    Bootstrap { inst: nova.protocol.SandboxInstance { id: "bx_boot1", provider_id: .Boat, arch: arch.clone() }, novad: "$dir/novad-linux-$arch", token: " remote_tok_abc " }
+}
+
+priv fn commands(part: str) -> u64 needs { Memo } {
+    let n: u64 = 0
+    for line in Memo.notes() { if !line.starts_with("progress") && line.contains(part) { n += 1 } }
+    n
+}
+
+test "bootstrap: installs, starts and waits for novad" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(WEB_HTTP), Web.Live, MemoryMemo, BootBox, NotedProgress,
+        Secrets.File("", std.sys.EnvMap.empty()), NotedEvents, BoatAuth.Live,
+    } {
+        let t = std.r#test.TempDir.with_prefix("nova-boot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let server = tcp_server()?
+        defer close_server(server)
+        scope {
+            let serving = fork { serve(server.raw) }
+            defer std.tasks.Task.cancel(move serving)
+            provide { Sandboxes.Live(test_options(dir, server.url)) } {
+                let bundle = some_bundle(dir)?
+                let creds = signed_in("boat_test")
+                let ep = bootstrap_novad(creds, boot(dir, "amd64"))?
+                assert ep.http_url == "${server.url}/base" && times("health") == 2
+                assert ep.ws_url == "${server.url.replace("http:", "ws:")}/base/ws"
+                assert Memo.get("path") == "/tmp/novad-bootstrap.tar.gz"
+                assert unpack(std.enc.base64_decode_vec(Memo.get("archive"), .Standard)?) == [
+                    "novad 0000755 NOVAD-BIN", "libSqlitecore.so 0000755 SQLITE-SO", ".novad-version 0000644 ${bundle.fingerprint}",
+                ]
+                let want: str = "export NOVA_REMOTE_TOKEN='remote_tok_abc'; ${launch_command("remote_tok_abc", "127.0.0.1:27480")}"
+                assert Memo.notes().contains(want) && commands("uname") == 0
+                // Only the launch has the token.
+                assert commands("remote_tok_abc") == 1
+                assert [l.clone() for l in Memo.notes() if l.starts_with("progress")] == [
+                    "progress bootstrap_novad|Setting up sandbox daemon|Checking novad installation…|running",
+                    "progress bootstrap_novad|Setting up sandbox daemon|Uploading novad + SQLite runtime…|running",
+                    "progress bootstrap_novad|Setting up sandbox daemon|Starting novad daemon…|running",
+                    "progress bootstrap_novad|Setting up sandbox daemon|novad started|done",
+                    "progress wait_healthz|Waiting for daemon readiness|Polling /healthz…|running",
+                    "progress wait_healthz|Waiting for daemon readiness|Daemon ready|done",
+                ]
+
+                // Nothing is uploaded where the files are already, and an odd architecture is asked for.
+                write("$dir/novad-linux-linux", "NOVAD-ARM64", 0o755)?
+                Memo.set("installed", "yes")
+                let _ = bootstrap_novad(creds, boot(dir, "linux"))?
+                assert times("uploads") == 1 && commands("uname -m") == 1 && commands("tar -xzf") == 1 && commands("nohup") == 2
+                assert noted("progress bootstrap_novad|Setting up sandbox daemon|Reusing pre-installed novad|running") == 1
+
+                // Without uploads, the archive goes through commands.
+                Memo.set("installed", "")
+                Memo.set("no upload", "yes")
+                let _ = bootstrap_novad(creds, boot(dir, "amd64"))?
+                assert Memo.get("coded") == Memo.get("archive")
+                let lines = Memo.notes()
+                assert lines.contains(UPLOAD_STEPS[0]) && lines.contains(UPLOAD_STEPS[2]) && commands("tar -xzf") == 2
+
+                assert (try bootstrap_novad(creds, Bootstrap { token: " ", ..boot(dir, "amd64") })) is .Err(e) && e.message == "remote token is required to bootstrap novad"
+            }
+        }
+    }
+}
+
+test "bootstrap: errors have the log's end and what went wrong, but no secrets" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(WEB_HTTP), Web.Live, MemoryMemo, BootBox, NotedProgress,
+        Secrets.File("", std.sys.EnvMap.empty()), NotedEvents, BoatAuth.Live,
+    } {
+        let t = std.r#test.TempDir.with_prefix("nova-boot-bad")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let server = tcp_server()?
+        defer close_server(server)
+        scope {
+            let serving = fork { serve(server.raw) }
+            defer std.tasks.Task.cancel(move serving)
+            let opts = test_options(dir, server.url)
+            opts.timing.health_wait_ms = 250
+            provide { Sandboxes.Live(opts) } {
+                let _ = some_bundle(dir)?
+                let creds = signed_in("boat_test")
+                Memo.set("sick", "yes")
+                let sick = try bootstrap_novad(creds, boot(dir, "amd64"))
+                assert sick is .Err(e) && e.kind is .TimedOut && e.message == "wait for novad /healthz: context deadline exceeded (last error: GET /healthz returned status 503; novad.log tail: fatal: bind: address already in use)"
+
+                // The answers before the server hung say more than the timeout.
+                Memo.set("health", "0")
+                Memo.set("hang", "yes")
+                let hung = try bootstrap_novad(creds, boot(dir, "amd64"))
+                assert hung is .Err(e) && e.message.contains("GET /healthz returned status 503")
+                let ep = EndpointInfo { transport: .HttpsProxy, http_url: server.url.clone() }
+                ep.query_params.insert("other", "qtok_must_not_leak")
+                ep.headers.insert("Cookie", "_port_auth=qtok")
+                let late = try probe_url(within(Limit {}, 40), ep)
+                assert late is .Err(e) && e.kind is .TimedOut && !e.message.contains("must_not_leak")
+
+                Memo.set("refuse launch", "yes")
+                let how = boot(dir, "amd64")
+                for (k, v) in [("GH_TOKEN", "gho_must_not_leak"), ("GIT_AUTHOR_NAME", "O'Brien"), ("bad-key", "x")] { how.env.insert(k.clone(), v.clone()) }
+                let refused = try bootstrap_novad(creds, how)
+                assert refused is .Err(e) && !e.message.contains("gho_") && e.message.contains("exec [REDACTED]: connection reset")
+                assert noted("progress") > 0
+                for line in Memo.notes() {
+                    if line.starts_with("progress") || !line.contains("nohup") { assert !line.contains("gho_must_not_leak") }
+                }
+                assert commands("export GH_TOKEN='gho_must_not_leak' GIT_AUTHOR_NAME='O'\\''Brien' NOVA_REMOTE_TOKEN='remote_tok_abc'; export PATH=") == 1
+            }
+        }
+    }
+}
+
+// Files
+
+priv layer Library: Fake needs { Memo } {
+    fn answer(req: Req) -> Res {
+        match req.line {
+            "GET /moved.so" => Res { status: 302, headers: [("Location", "/lib.so")] },
+            "GET /lib.so" => reply(200, if Memo.get("corrupt") == "yes" { "CORRUPTED" } else { "VALID-LIBRARY" }),
+            _ => reply(404, ""),
+        }
+    }
+}
+
+test "bootstrap: where the files come from" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(WEB_HTTP), Web.Live, MemoryMemo, Library } {
+        let t = std.r#test.TempDir.with_prefix("nova-files")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let server = tcp_server()?
+        defer close_server(server)
+        scope {
+            let serving = fork { serve(server.raw) }
+            defer std.tasks.Task.cancel(move serving)
+            let opts = test_options(dir, "")
+            opts.sqlite = SqliteSource {
+                download: true,
+                shared_dirs: [],
+                amd64: Release { url: "${server.url}/moved.so", sha256: std.enc.hex_32(std.crypto.sha256("VALID-LIBRARY")) },
+            }
+            write("$dir/cache/novad-linux-amd64", "CACHED", 0o755)?
+            write("$dir/env/novad", "ENV", 0o755)?
+            write("$dir/env/libSqlitecore.so", "SIBLING", 0o755)?
+            write("$dir/env/lib", "ENV-LIB", 0o755)?
+            provide { Sandboxes.Live(opts.clone()) } {
+                assert find_novad("x86_64", "/nonexistent", "$dir/cache")? == "$dir/cache/novad-linux-amd64"
+                // A file that isn't what it should be is never kept.
+                Memo.set("corrupt", "yes")
+                assert (try find_sqlite(Limit {}, "$dir/bad", "amd64", "")) is .Err(e) && e.message.contains("sha256 mismatch")
+                assert std.sys.Fs.list("$dir/bad")?.is_empty()
+                Memo.set("corrupt", "")
+                let got = find_sqlite(Limit {}, "$dir/good", "amd64", "")?
+                assert got == "$dir/good/libSqlitecore-linux-amd64.so" && std.sys.Fs.read_text(got)? == "VALID-LIBRARY" && mode_of(got) == 0o755
+                assert find_sqlite(Limit {}, "", "amd64", "")? == "$dir/.glitched-nova/bin/libSqlitecore-linux-amd64.so"
+                assert mode_of("$dir/.glitched-nova/bin") == 0o700
+                assert find_sqlite(Limit {}, "$dir/good", "arm64", "$dir/env/novad")? == "$dir/env/libSqlitecore.so"
+            }
+            let env_opts = with_env(with_env(opts, "NOVA_LINUX_NOVAD_BIN", "$dir/env/novad"), "NOVA_LINUX_SQLITECORE_LIB", "$dir/env/lib")
+            provide { Sandboxes.Live(env_opts) } {
+                assert find_novad("arm64", "/nonexistent", "$dir/cache")? == "$dir/env/novad"
+                assert find_sqlite(Limit {}, "$dir/good", "amd64", "")? == "$dir/env/lib"
+            }
+        }
+    }
+}
+
+test "bootstrap: builds novad from the Go sources with the go on PATH" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("nova-go")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        write("$dir/bin/go", "#!/bin/sh\n[ -e fail ] && { echo broken; exit 1; }\nprintf '%s %s %s %s %s' \"$$GOOS\" \"$$GOARCH\" \"$$CGO_ENABLED\" \"$$2\" \"$$5\" > \"$$4\"\n", 0o755)?
+        write("$dir/repo/go.mod", "module x", 0o644)?
+        write("$dir/repo/cmd/novad/main.go", "package main", 0o644)?
+        let opts = with_env(with_env(test_options(dir, ""), "PATH", "$dir/bin:/usr/bin:/bin"), "NOVA_REPO_DIR", "$dir/repo/cmd")
+        provide { Sandboxes.Live(opts) } {
+            let made = find_novad("aarch64", "", "$dir/out")?
+            assert made == "$dir/out/novad-linux-arm64" && std.sys.Fs.read_text(made)? == "linux arm64 0 -ldflags=-s -w ./cmd/novad"
+            write("$dir/repo/fail", "x", 0o644)?
+            assert (try find_novad("amd64", "", "$dir/out")) is .Err(e) && e.message.starts_with("cross-compile linux/amd64 novad: ") && e.message.ends_with(": broken")
+            assert [f.name.clone() for f in std.sys.Fs.list("$dir/out")?] == ["novad-linux-arm64"]
+        }
+    }
+}
+
+// Scripts
+
+priv fn sh(script: str, env: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } {
+    let r = nova.cliupdate.run_update(["/bin/sh", "-c", script.clone()], env, std.sys.EnvMap.empty())
+    match r.error { .Some(e) => "error: ${e.message} ${r.output}", .None => r.output }
+}
+
+test "scripts: sign-ins are copied, and nothing else" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("nova-sync")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let mount = "${t.path()}/mount"
+        let home = "${t.path()}/home"
+        for script in [TOOLCHAIN_SCRIPT, HOST_AUTH_SCRIPT] {
+            let checked = nova.cliupdate.run_update(["/bin/sh", "-n", "-c", script.clone()], [], std.sys.EnvMap.empty())
+            assert checked.error is .None && checked.output.is_empty()
+        }
+        for (path, text) in [
+            ("codex/auth.json", "codex-new"), ("codex/credentials.json", "host"), ("codex/config.toml", "x"), ("codex/history.jsonl", "x"),
+            ("claude/.credentials.json", "tok"), ("claude/settings.json", "{}"), ("claude/transcripts.jsonl", "x"), ("claude.json", "{not-json"), ("gemini/oauth_creds.json", "gem"),
+        ] { write("$mount/$path", text, 0o644)? }
+        write("$home/.codex/credentials.json", "container's own", 0o644)?
+        let script = "umask 077 && ${HOST_AUTH_SCRIPT.replace("/run/nova-host-auth", mount)}"
+        assert sh(script, ["HOME=$home", "PATH=/usr/bin:/bin"]) == ""
+        for (path, text) in [
+            (".codex/auth.json", "codex-new"), (".claude/.credentials.json", "tok"), (".claude/settings.json", "{}"), (".claude.json", "{not-json"), (".gemini/oauth_creds.json", "gem"),
+        ] { assert std.sys.Fs.read_text("$home/$path")? == text && mode_of("$home/$path") == 0o600 }
+        assert std.sys.Fs.read_text("$home/.codex/credentials.json")? == "container's own"
+        for path in [".codex/config.toml", ".codex/history.jsonl", ".claude/transcripts.jsonl", ".gemini/antigravity-cli"] { assert !std.sys.Fs.exists("$home/$path")? }
+
+        // With a key, Antigravity is told to use it, and the key isn't printed.
+        let agy = "$home/.gemini/antigravity-cli"
+        assert sh(script, ["HOME=$home", "PATH=/usr/bin:/bin", "GEMINI_API_KEY=AIza-secret"]) == ""
+        assert std.sys.Fs.read_text("$agy/settings.json")? == "{\"modelProvider\":\"gemini\"}\n" && mode_of("$agy/settings.json") == 0o600 && mode_of(agy) == 0o700
+    }
+}
+
+test "scripts: node filters the host's MCP servers and merges settings" {
+    provide { std.sys.Host } {
+        let node = ""
+        for dir in (std.sys.Env.var("PATH") ?? "").split(":") { if node.is_empty() && is_file("$dir/node") { node = dir.clone() } }
+        if node.is_empty() {
+            std.sys.Stdio.eprintln("skipped: node isn't on PATH")
+            return
+        }
+        let t = std.r#test.TempDir.with_prefix("nova-node")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let mount = "${t.path()}/mount"
+        let home = "${t.path()}/home"
+        write("$mount/claude.json", r#"{"oauthAccount":{"accountUuid":"acc-123"},"mcpServers":{"mac":{"command":"/Users/x/bin/a"},"npx":{"command":"npx"}},"projects":{"/w":{"mcpServers":{"mac":{"command":"/Users/x/b"},"env":{"command":"/usr/bin/env"}}}}}"#, 0o644)?
+        write("$home/.gemini/antigravity-cli/settings.json", r#"{"theme":"dark"}"#, 0o644)?
+        let script = "umask 077 && ${HOST_AUTH_SCRIPT.replace("/run/nova-host-auth", mount)}"
+        let env: Vec<str> = ["HOME=$home", "PATH=$node:/usr/bin:/bin", "GEMINI_API_KEY=k"]
+        assert sh(script, env) == ""
+        assert std.sys.Fs.read_text("$home/.claude.json")? == r#"{"oauthAccount":{"accountUuid":"acc-123"},"mcpServers":{"npx":{"command":"npx"}},"projects":{"/w":{"mcpServers":{"env":{"command":"/usr/bin/env"}}}}}"#
+        assert mode_of("$home/.claude.json") == 0o600
+        let settings = "$home/.gemini/antigravity-cli/settings.json"
+        assert std.sys.Fs.read_text(settings)? == "{\"theme\":\"dark\",\"modelProvider\":\"gemini\"}\n" && mode_of(settings) == 0o600
+        write(settings, "{bad", 0o644)?
+        assert sh(script, env) == "" && std.sys.Fs.read_text(settings)? == "{bad" && mode_of(settings) == 0o600
+    }
+}
+
+test "scripts: an exported environment survives the shell" {
+    provide { std.sys.Host } {
+        let params = nova.protocol.SandboxExecParams { command: "printf '%s|%s' \"$$A\" \"$$B_2\"" }
+        params.env.insert("B_2", "two\nlines $$HOME")
+        params.env.insert("A", "O'Brien")
+        params.env.insert("bad-key", "dropped")
+        assert sh(shell_command(params), []) == "O'Brien|two\nlines $$HOME"
+    }
+}

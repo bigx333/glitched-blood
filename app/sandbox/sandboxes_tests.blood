@@ -1,0 +1,98 @@
+/// Ports the registry tests of `sandbox_test.go`, and what `boat_features_test.go` asks of it.
+namespace nova.sandbox
+
+/// boat.dev and Docker on one server. `Memo` key `no snapshots` makes boat.dev refuse those.
+priv layer BothApis: Fake needs { Memo } {
+    fn answer(req: Req) -> Res {
+        let body = body_text(req)
+        match req.line {
+            "GET /me" => reply(200, r#"{"user":{"login":"novadev"}}"#),
+            "GET /saved-snapshots" => if Memo.get("no snapshots") == "yes" { reply(403, "{}") } else { reply(200, r#"{"snapshots":[{"name":"NAME","status":"ready"}]}"#.replace("NAME", Memo.get("snapshot"))) },
+            "POST /sandboxes" => {
+                Memo.note("boat from=${member(body, "from")}")
+                reply(202, r#"{"sandbox":{"id":"bx_reg12345","state":"ready"}}"#)
+            },
+            "GET /sandboxes" => reply(200, r#"{"sandboxes":[{"id":"bx_reg12345","state":"ready"}]}"#),
+            "GET /v1.47/info" => reply(200, r#"{"Architecture":"x86_64"}"#),
+            "GET /v1.47/containers/json" => reply(500, "{}"),
+            "POST /v1.47/containers/create" => {
+                Memo.note("docker image=${member(body, "Image")}")
+                reply(201, r#"{"Id":"ctr_reg_1"}"#)
+            },
+            "GET /v1.47/containers/ctr_reg_1/json" => reply(200, r#"{"Id":"ctr_reg_1","Config":{"Image":"x"},"State":{"Status":"running"}}"#),
+            "POST /v1.47/containers/ctr_reg_1/start" => reply(204, ""),
+            "GET /_ping" => reply(200, "OK"),
+            _ => if !Memo.get("image").is_empty() && req.line == "GET /v1.47/images/${Memo.get("image")}/json" { reply(200, r#"{"Architecture":"amd64"}"#) } else { reply(404, "{}") },
+        }
+    }
+}
+
+test "registry: credentials, providers and prepared disks" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(WEB_HTTP), Web.Live, MemoryMemo, BothApis, OAuthEvents.None, NotedProgress,
+    } {
+        let t = std.r#test.TempDir.with_prefix("nova-registry")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let server = tcp_server()?
+        defer close_server(server)
+        let opts = with_env(with_env(test_options(dir, server.url), "NOVA_LINUX_NOVAD_BIN", "$dir/novad-linux-amd64"), "NOVA_LINUX_SQLITECORE_LIB", "$dir/libSqlitecore-linux-amd64.so")
+        opts.base_env = true
+        scope {
+            let serving = fork { serve(server.raw) }
+            defer std.tasks.Task.cancel(move serving)
+            provide { Secrets.File("$dir/data", std.sys.EnvMap.empty()), Sandboxes.Live(opts), BoatAuth.Live } {
+                let bundle = some_bundle(dir)?
+                let all = Sandboxes.providers()
+                assert all.len() == 2 && all[0].id is .Boat && !all[0].credentials.configured
+                assert all[1].id is .Docker && all[1].available && all[1].credentials.source == "socket"
+                assert (try Sandboxes.list(.Boat)) is .Err(e) && e.kind is .MissingCredentials && e.message == "sandbox provider credentials not configured for boat"
+                assert (try Sandboxes.creds(.Unknown("unknown-cloud"))) is .Err(e) && e.kind is .ProviderNotFound && e.message == "sandbox provider not found: unknown-cloud"
+
+                // Settings change without touching the sign-in, and an API key isn't kept.
+                let creds = signed_in("boat_registry_oauth_5555")
+                creds.insert(CRED_REFRESH_TOKEN.clone(), "boat_registry_refresh_5555")
+                creds.insert(CRED_OAUTH_LOGIN.clone(), "reg-user")
+                creds.insert(CRED_OAUTH_EMAIL.clone(), "reg@boat.dev")
+                Secrets.set(.Boat, creds)?
+                let settings = nova.protocol.SandboxSetCredentialsParams { provider_id: .Boat, api_key: "boat_should_be_ignored" }
+                settings.extra.insert(CRED_ORG.clone(), "reg-org")
+                let set = Sandboxes.set_credentials(settings)?
+                assert set.configured && set.auth_method == "oauth" && set.masked_hint == "reg-user (reg@boat.dev)"
+                let stored = Secrets.get(.Boat)?
+                assert cred(stored, CRED_API_KEY) == "" && cred(stored, CRED_ORG) == "reg-org" && cred(stored, CRED_REFRESH_TOKEN) == "boat_registry_refresh_5555"
+                let tested = Sandboxes.test_credentials(nova.protocol.SandboxTestCredentialsParams { provider_id: .Boat })?
+                assert tested.error is .None && tested.status.valid == .Some(true)
+
+                // A provider that fails doesn't hide the others.
+                let boxes = Sandboxes.list(.Unknown(""))?
+                assert boxes.len() == 1 && boxes[0].id == "bx_reg12345" && (try Sandboxes.list(.Docker)) is .Err(_)
+                assert (try Sandboxes.fork(.Docker, "ctr_1", "x")) is .Err(e) && e.kind is .NotSupported && e.message == "sandbox operation not supported by provider: docker does not support fork"
+                Sandboxes.keep_alive(.Docker, "ctr_1", 60)?
+
+                Memo.set("snapshot", "nova-base-${bundle.fingerprint}")
+                Memo.set("image", "glitched-nova-sandbox:ubuntu-24.04-v3-amd64-${bundle.fingerprint}")
+                let _ = Sandboxes.create(nova.protocol.SandboxCreateParams { provider_id: .Docker })?
+                let _ = Sandboxes.create(nova.protocol.SandboxCreateParams { provider_id: .Docker, image: "debian:bookworm" })?
+                let _ = Sandboxes.create(nova.protocol.SandboxCreateParams { provider_id: .Boat })?
+                let _ = Sandboxes.create(nova.protocol.SandboxCreateParams { provider_id: .Boat, skip_bootstrap: true })?
+                Memo.set("no snapshots", "yes")
+                let _ = Sandboxes.create(nova.protocol.SandboxCreateParams { provider_id: .Boat })?
+                assert [l.clone() for l in Memo.notes() if !l.starts_with("progress")] == [
+                    "docker image=${Memo.get("image")}", "docker image=debian:bookworm", "boat from=${Memo.get("snapshot")}", "boat from=", "boat from=",
+                ]
+                assert noted("progress base_snapshot|Preparing cloud base snapshot|Falling back to fresh VM|done") == 1
+
+                // A token never goes to another host.
+                let moved = "https://origin-b.example/api/v1"
+                let refused = Sandboxes.test_credentials(nova.protocol.SandboxTestCredentialsParams { provider_id: .Boat, base_url: moved.clone() })?
+                assert refused.error is .Some(e) && e.message == "boat API origin changed (https://boat.dev -> https://origin-b.example); sign in again for the new origin"
+                let after = Sandboxes.set_credentials(nova.protocol.SandboxSetCredentialsParams { provider_id: .Boat, base_url: moved.clone() })?
+                assert !after.configured && after.base_url == moved
+                assert cred(Secrets.get(.Boat)?, CRED_BASE_URL) == moved && !has_sign_in(Secrets.get(.Boat)?)
+                Sandboxes.delete_credentials(.Boat)?
+                assert Secrets.get(.Boat)?.is_empty()
+            }
+        }
+    }
+}

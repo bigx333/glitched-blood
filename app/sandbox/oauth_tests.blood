@@ -1,0 +1,306 @@
+/// Ports the sign-in tests of `boat_features_test.go`.
+namespace nova.sandbox
+
+/// boat.dev's sign-in. `Memo` keys: `token refused`, `no service`, `bad page`, `polls` (an answer for
+/// each question), `hold profile`, `hold poll`, `revoke fails`.
+priv layer BoatSignIn: Fake needs { Memo, std.sys.Clock } {
+    fn answer(req: Req) -> Res {
+        let body = body_text(req)
+        let form = parse_query(body)
+        let host = "http://${Req_header(req, "host")}"
+        match req.line {
+            "POST /api/boat/agent/identity" => {
+                if member(body, "type") == "anonymous" { return reply(200, r#"{"claim_token":"clm_anon_2"}"#) }
+                if Memo.get("no service") == "yes" { return reply(400, r#"{"error":"service_auth_not_enabled"}"#) }
+                Memo.set("hint", member(body, "login_hint"))
+                let page = if Memo.get("bad page") == "yes" { "https://evil.example/claim" } else { "$host/api/boat/agent/identity/claim?claim_attempt_token=att_1" }
+                reply(200, r#"{"claim_token":"clm_svc_1","claim":{"user_code":"482910","verification_uri":"PAGE","expires_in":300,"interval":1}}"#.replace("PAGE", page))
+            },
+            "POST /api/boat/agent/identity/claim" => {
+                Memo.set("claimed", "${member(body, "claim_token")} ${member(body, "email")}")
+                reply(200, r#"{"user_code":"777888","verification_uri":"HOST/c","expires_in":300,"interval":1}"#.replace("HOST", host))
+            },
+            "POST /api/boat/oauth2/token" => token_reply(query_value(form, "grant_type"), form),
+            "GET /api/v1/me" => {
+                Memo.set("profile", "asked")
+                while Memo.get("hold profile") == "yes" && !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(2)) }
+                reply(200, r#"{"user":{"login":"capt-nova","email":"nova@example.com"}}"#)
+            },
+            "POST /api/boat/oauth2/revoke" => {
+                Memo.note("revoke $body")
+                reply(if Memo.get("revoke fails") == "yes" { 502 } else { 200 }, "{}")
+            },
+            _ => reply(404, "{}"),
+        }
+    }
+}
+
+priv fn token_reply(grant: str, form: Vec<(str, str)>) -> Res needs { Memo, std.sys.Clock } {
+    match grant {
+        "authorization_code" => {
+            let _ = Memo.bump("exchanges")
+            Memo.set("verifier", query_value(form, "code_verifier"))
+            if query_value(form, "code") != "auth-code-1" || query_value(form, "client_id") != "boat_client_123" { return reply(400, r#"{"error":"invalid_request"}"#) }
+            // Ends within the margin, so the next use renews it.
+            reply(200, r#"{"access_token":"boat_access_v1","refresh_token":"boat_refresh_v1","expires_in":120}"#)
+        },
+        "refresh_token" => {
+            let _ = Memo.bump("refreshes")
+            if Memo.get("token refused") == "yes" { return reply(400, r#"{"error":"invalid_grant","error_description":"refresh token revoked"}"#) }
+            std.sys.Clock.sleep(std.time.millis(25))
+            reply(200, r#"{"access_token":"boat_access_v2","refresh_token":"boat_refresh_v2","expires_in":7200}"#)
+        },
+        "urn:workos:agent-auth:grant-type:claim" => {
+            Memo.set("polling", "yes")
+            while Memo.get("hold poll") == "yes" && !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(2)) }
+            let answers = Memo.get("polls").split(" ")
+            let n = Memo.bump("poll")
+            match answers.get_cloned(n - 1) ?? "" {
+                "429" => reply(429, r#"{"error":"rate_limited"}"#),
+                "503" => reply(503, r#"{"error":"temporarily_unavailable"}"#),
+                "" => reply(200, r#"{"access_token":"boat_claim_v1","expires_in":3600,"scope":"box.me","identity_assertion":"eyJ_v1","assertion_expires":"2199-01-01T00:00:00Z"}"#),
+                code => reply(400, r#"{"error":"CODE"}"#.replace("CODE", code)),
+            }
+        },
+        "urn:ietf:params:oauth:grant-type:jwt-bearer" => {
+            let _ = Memo.bump("refreshes")
+            if Memo.get("token refused") == "yes" { return reply(400, r#"{"error":"invalid_grant"}"#) }
+            if query_value(form, "assertion") != "eyJ_v1" || !query_value(form, "resource").ends_with("/api/v1/") || !query_value(form, "client_id").is_empty() { return reply(400, r#"{"error":"invalid_request"}"#) }
+            reply(200, r#"{"access_token":"boat_claim_v2","expires_in":3600,"scope":"box.me","identity_assertion":"eyJ_v2","assertion_expires":2592000}"#)
+        },
+        _ => reply(400, "{}"),
+    }
+}
+
+/// Whether `ready` becomes true within three seconds.
+priv fn eventually(ready: () -> bool from { ready }) -> bool needs { std.sys.Clock } {
+    for _ in 0..600 {
+        if ready() { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+priv fn renewed(creds: Map<str, str>) -> str needs { Sandboxes, Secrets, BoatAuth, Web, std.sys.Clock } {
+    boat_bearer_token(fresh_creds(Limit {}, creds) catch { e => return "error: ${e.message}" })
+}
+
+priv fn expire(creds: Map<str, str>, seconds: i64) -> Map<str, str> needs { std.sys.Clock } {
+    let out = creds.clone()
+    out.insert(CRED_TOKEN_EXPIRES_AT.clone(), later(nova.protocol.Time.now(), seconds).text())
+    out
+}
+
+test "sign-in: in a browser, with one trade per code and one renewal at a time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(WEB_HTTP), Web.Live, MemoryMemo, BoatSignIn, NotedEvents } {
+        let t = std.r#test.TempDir.with_prefix("nova-oauth")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let server = tcp_server()?
+        defer close_server(server)
+        let api = "${server.url}/api/v1"
+        provide { Secrets.File(t.path().clone(), std.sys.EnvMap.empty()), Sandboxes.Live(test_options(t.path(), "")), BoatAuth.Live } {
+            scope {
+                let serving = fork { serve(server.raw) }
+                defer std.tasks.Task.cancel(move serving)
+                let running = fork { BoatAuth.run() }
+                defer std.tasks.Task.cancel(move running)
+
+                assert (try BoatAuth.start(SignIn { mode: "pkce" })) is .Err(e) && e.kind is .OAuthNotConfigured
+                // Any free port: the usual one may be in use.
+                let st = BoatAuth.start(SignIn { client_id: "boat_client_123", base_url: api.clone(), callback_port: .Some(0) })?
+                assert st.pending && st.mode == MODE_PKCE && st.redirect_uri.starts_with("http://127.0.0.1:") && st.redirect_uri.ends_with("/api/boat/callback")
+                let page = parse_go_url(st.auth_url) ?? GoUrl {}
+                let q = parse_query(page.query)
+                assert page.decoded_path == "/api/boat/oauth2/authorize" && query_value(q, "redirect_uri") == st.redirect_uri
+                assert query_value(q, "code_challenge_method") == "S256" && query_value(q, "client_id") == "boat_client_123" && query_value(q, "scope") == all_scopes()
+
+                let wrong = Web.send(WebRequest { url: "${st.redirect_uri}?code=auth-code-1&state=nope" })?
+                assert wrong.status == 400 && std.text.from_utf8_lossy(wrong.body).contains("Sign-in expired") && times("exchanges") == 0
+                let back = WebRequest { url: "${st.redirect_uri}?code=auth-code-1&state=${query_escape(query_value(q, "state"))}" }
+                let done = Web.send(back)?
+                assert done.status == 200 && std.text.from_utf8_lossy(done.body).contains("Signed in as nova@example.com.")
+                // A reload shows a page, or nothing is listening any more.
+                if (try Web.send(back)) is .Ok(again) { assert again.status == 200 && std.text.from_utf8_lossy(again.body).contains("Already connected") }
+                assert times("exchanges") == 1 && pkce_challenge(Memo.get("verifier")) == query_value(q, "code_challenge")
+
+                let status = Secrets.status(.Boat)
+                assert status.configured && status.account_login == "capt-nova" && status.account_email == "nova@example.com"
+                assert !nova.protocol.encode(status).contains("_v1") && !BoatAuth.status().pending && BoatAuth.status().connected
+                let stored = Secrets.get(.Boat)?
+                assert cred(stored, CRED_BASE_URL) == api && cred(stored, CRED_OAUTH_CLIENT_ID) == "boat_client_123" && times("changes") == 1
+
+                let tokens = std.tasks.for_n_bounded<str>(5, 5, { _ => renewed(stored) })
+                for token in tokens { assert token == "boat_access_v2" }
+                assert times("refreshes") == 1
+
+                Memo.set("token refused", "yes")
+                Secrets.set(.Boat, expire(Secrets.get(.Boat)?, -60))?
+                assert renewed(Secrets.get(.Boat)?) == "error: $OAUTH_REVOKED"
+                assert !Secrets.status(.Boat).configured && Secrets.status(.Boat).revoked && cred(Secrets.get(.Boat)?, CRED_REFRESH_TOKEN) == ""
+
+                let again = signed_in("boat_access_v2")
+                again.insert(CRED_REFRESH_TOKEN.clone(), "boat_refresh_v2")
+                again.insert(CRED_BASE_URL.clone(), api.clone())
+                Secrets.set(.Boat, again)?
+                BoatAuth.disconnect()?
+                assert Memo.notes() == ["revoke token=boat_refresh_v2"] && Secrets.status(.Boat).source == "none"
+
+                // Another flow ends the one before, and its listener.
+                let first = BoatAuth.start(SignIn { client_id: "c", base_url: api.clone(), callback_port: .Some(0) })?
+                let second = BoatAuth.start(SignIn { client_id: "c", base_url: api.clone(), redirect_uri: "http://127.0.0.1:1/api/boat/callback" })?
+                assert second.flow_id > first.flow_id
+                let closed = eventually({ => (try Web.send(WebRequest { url: first.redirect_uri.clone() })) is .Err(_) })
+                assert closed
+                // A client that listens itself hands over what it got.
+                assert (try BoatAuth.complete(Callback { state: "x", code: "y" })) is .Err(e) && e.message.contains("expired or did not match")
+                let state = query_value(parse_query((parse_go_url(second.auth_url) ?? GoUrl {}).query), "state")
+                assert (try BoatAuth.complete(Callback { state: state.clone(), error: "access_denied" })) is .Err(e) && e.message == "Boat sign-in was declined (access_denied)."
+                assert BoatAuth.status().last_error == "Boat sign-in was declined (access_denied)." && BoatAuth.status().flow_id == second.flow_id
+            }
+        }
+    }
+}
+
+test "sign-in: by code" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(WEB_HTTP), Web.Live, MemoryMemo, BoatSignIn, NotedEvents } {
+        let t = std.r#test.TempDir.with_prefix("nova-claim")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let server = tcp_server()?
+        defer close_server(server)
+        let how = SignIn { email: "claim@boat.test", base_url: "${server.url}/api/v1" }
+        provide { Secrets.File(t.path().clone(), std.sys.EnvMap.empty()), Sandboxes.Live(test_options(t.path(), "")), BoatAuth.Live } {
+            scope {
+                let serving = fork { serve(server.raw) }
+                defer std.tasks.Task.cancel(move serving)
+                let running = fork { BoatAuth.run() }
+                defer std.tasks.Task.cancel(move running)
+
+                assert (try BoatAuth.start(SignIn { base_url: how.base_url.clone() })) is .Err(e) && e.kind is .EmailRequired
+                Memo.set("bad page", "yes")
+                assert (try BoatAuth.start(how)) is .Err(e) && e.message.contains("did not match expected origin")
+                assert BoatAuth.status().last_error.contains("did not match")
+                Memo.set("bad page", "")
+
+                // Waits, slows down, and gets over a busy server.
+                Memo.set("polls", "authorization_pending slow_down 429 503")
+                let st = BoatAuth.start(how)?
+                assert st.pending && st.mode == MODE_CLAIM && st.user_code == "482910" && st.verification_uri.contains("att_1") && st.code_expires_at is .Some(_)
+                assert Memo.get("hint") == "claim@boat.test"
+                let connected = eventually({ => times("changes") == 1 })
+                let now = BoatAuth.status()
+                assert connected && now.connected && !now.pending && now.login == "capt-nova" && times("poll") == 5
+
+                let stored = expire(Secrets.get(.Boat)?, 120)
+                Secrets.set(.Boat, stored)?
+                let tokens = std.tasks.for_n_bounded<str>(4, 4, { _ => renewed(stored) })
+                for token in tokens { assert token == "boat_claim_v2" }
+                assert times("refreshes") == 1 && cred(Secrets.get(.Boat)?, CRED_IDENTITY_ASSERTION) == "eyJ_v2"
+
+                // Without boat.dev's word, the credentials stay.
+                Memo.set("revoke fails", "yes")
+                assert (try BoatAuth.disconnect()) is .Err(e) && e.message == "revoke boat session: boat revoke failed (502)"
+                assert Secrets.status(.Boat).configured
+                Memo.set("revoke fails", "")
+                BoatAuth.disconnect()?
+                assert noted("revoke token=boat_claim_v2&token_type_hint=access_token") == 2 && !Secrets.status(.Boat).configured
+                // Old credentials in someone's hands don't bring the sign-in back.
+                assert renewed(expire(stored, -60)) == "error: $MISSING_CREDENTIALS" && times("refreshes") == 1
+
+                // A refusal ends it.
+                Memo.set("poll", "0")
+                Memo.set("polls", "access_denied")
+                let refused = BoatAuth.start(how)?
+                let ended = eventually({ => !BoatAuth.status().pending })
+                assert ended && BoatAuth.status().last_error == "Boat rejected the request (access_denied)." && BoatAuth.status().flow_id == refused.flow_id
+
+                Memo.set("no service", "yes")
+                Memo.set("hold poll", "yes")
+                assert BoatAuth.start(SignIn { email: "fallback@boat.test", ..how.clone() })?.user_code == "777888"
+                assert Memo.get("claimed") == "clm_anon_2 fallback@boat.test"
+                BoatAuth.stop()
+                assert !BoatAuth.status().pending
+                Memo.set("hold poll", "")
+            }
+        }
+    }
+}
+
+test "sign-in: cancelling, running out of time and changing the address" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(WEB_HTTP), Web.Live, MemoryMemo, BoatSignIn, NotedEvents, Progress.None,
+    } {
+        let t = std.r#test.TempDir.with_prefix("nova-claim-end")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let server = tcp_server()?
+        defer close_server(server)
+        let api = "${server.url}/api/v1"
+        let how = SignIn { email: "reg@boat.test", base_url: api.clone() }
+        provide { Secrets.File(t.path().clone(), std.sys.EnvMap.empty()), Sandboxes.Live(test_options(t.path(), "")), BoatAuth.Live } {
+            scope {
+                let serving = fork { serve(server.raw) }
+                defer std.tasks.Task.cancel(move serving)
+                let running = fork { BoatAuth.run() }
+                defer std.tasks.Task.cancel(move running)
+
+                // Changing the API's address ends a sign-in to the old one.
+                Memo.set("hold poll", "yes")
+                let _ = BoatAuth.start(how)?
+                let _ = Sandboxes.set_credentials(nova.protocol.SandboxSetCredentialsParams { provider_id: .Boat, base_url: "https://other-origin.example/api/v1" })?
+                assert !BoatAuth.status().pending
+                Memo.set("hold poll", "")
+                Secrets.delete(.Boat)?
+
+                // Tokens that arrive after a cancel are dropped.
+                Memo.set("hold profile", "yes")
+                let _ = BoatAuth.start(how)?
+                let asked = eventually({ => Memo.get("profile") == "asked" })
+                BoatAuth.stop()
+                Memo.set("hold profile", "")
+                std.sys.Clock.sleep(std.time.millis(120))
+                assert asked && !Secrets.status(.Boat).configured && times("changes") == 0
+
+                // A new sign-in shows next to the old one's end.
+                let dead: Map<str, str> = Map.new()
+                dead.insert(CRED_AUTH_METHOD.clone(), "oauth")
+                dead.insert(CRED_OAUTH_REVOKED.clone(), "true")
+                dead.insert(CRED_BASE_URL.clone(), api.clone())
+                Secrets.set(.Boat, dead)?
+                Memo.set("hold poll", "yes")
+                let _ = BoatAuth.start(how)?
+                let boat = Sandboxes.providers()[0].credentials.clone()
+                assert boat.revoked && boat.oauth_pending && boat.oauth_error == ""
+
+                // Time runs out while a question is unanswered.
+                let (gen, old) = BoatAuth.reserve()
+                close_listener(old)
+                let short = Flow { gen, base_url: api.clone(), claim_token: "c", user_code: "u", email: "reg@boat.test", poll_ms: 5, expires_at: nova.protocol.Time {}, ends_ns: 0 }
+                set_end(mut short, 80)
+                Memo.set("changes", "0")
+                assert BoatAuth.publish(short, .None)
+                let told = eventually({ => times("changes") == 1 })
+                let late = Sandboxes.providers()[0].credentials.clone()
+                assert told && !late.oauth_pending && late.oauth_flow_id == gen && late.oauth_error == CLAIM_EXPIRED
+                Memo.set("hold poll", "")
+
+                // A code spent just in time still counts, however long the profile takes.
+                Memo.set("hold profile", "yes")
+                Memo.set("profile", "")
+                let (next, _) = BoatAuth.reserve()
+                let spent = Flow { gen: next, ..short.clone() }
+                set_end(mut spent, 150)
+                assert BoatAuth.publish(spent, .None)
+                let waiting = eventually({ => Memo.get("profile") == "asked" })
+                std.sys.Clock.sleep(std.time.millis(200))
+                Memo.set("hold profile", "")
+                let kept = eventually({ => BoatAuth.status().connected })
+                assert waiting && kept
+
+                // Asking for a code never turns into the other way.
+                let client: Map<str, str> = Map.new()
+                client.insert(CRED_OAUTH_CLIENT_ID.clone(), "boat_stored_client")
+                Secrets.set(.Boat, client)?
+                assert (try BoatAuth.start(SignIn { mode: "claim" })) is .Err(e) && e.kind is .EmailRequired
+            }
+        }
+    }
+}

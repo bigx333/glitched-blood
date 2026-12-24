@@ -1,0 +1,86 @@
+namespace nova.sandbox
+
+priv layer Redirects: Fake needs { Memo } {
+    fn answer(req: Req) -> Res {
+        Memo.note("${req.line} host=${cut(Req_header(req, "host"), ":").0} auth=${Req_header(req, "authorization")} org=${Req_header(req, "x-boat-org")} type=${Req_header(req, "content-type")} body=${body_text(req)}")
+        let port = cut(Req_header(req, "host"), ":").1
+        let to = match req.line {
+            "POST /found" => "/end",
+            "POST /same" | "GET /same" => "http://127.0.0.1:$port/end",
+            "GET /away" => "http://localhost:$port/end",
+            "GET /loop" => "/loop",
+            _ => return reply(200, "0123456789"),
+        }
+        Res { status: if req.line.ends_with("/same") { 307 } else { 302 }, headers: [("Location", to)] }
+    }
+}
+
+test "requests follow redirects as Go does, and replies are cut" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(WEB_HTTP), Web.Live, MemoryMemo, Redirects } {
+        let server = tcp_server()?
+        defer close_server(server)
+        scope {
+            let serving = fork { serve(server.raw) }
+            defer std.tasks.Task.cancel(move serving)
+            let url = server.url.clone()
+            let headers: Vec<(str, str)> = [("Authorization", "Bearer t"), ("X-Boat-Org", "o"), ("Content-Type", "a/b")]
+            assert Web.send(WebRequest { method: .Post, url: "$url/found", headers: headers.clone(), body: b"hi" })?.body.len() == 10
+            assert Memo.notes()[1] == "GET /end host=127.0.0.1 auth=Bearer t org=o type= body="
+            let _ = Web.send(WebRequest { method: .Post, url: "$url/same", headers: headers.clone(), body: b"hi" })?
+            assert Memo.notes()[3] == "POST /end host=127.0.0.1 auth=Bearer t org=o type=a/b body=hi"
+            // Another host gets the request, but no credentials.
+            let _ = Web.send(WebRequest { url: "$url/away", headers: headers.clone() })?
+            assert Memo.notes()[5].starts_with("GET /end host=localhost auth= org=o ")
+
+            assert (try Web.send(WebRequest { url: "$url/loop" })) is .Err(e) && e.message == "stopped after 10 redirects"
+            assert noted("GET /loop") == 10
+            assert std.text.from_utf8_lossy(Web.send(WebRequest { url: "$url/x", max_reply: 4 })?.body) == "0123"
+            assert (try Web.send(WebRequest { url: "$url/x", deadline_ns: 1 })) is .Err(e) && e.kind is .TimedOut
+        }
+    }
+}
+
+/// A daemon whose toolchain install never ends.
+priv layer DockerStuck: Fake needs { Memo, std.sys.Clock } {
+    fn answer(req: Req) -> Res {
+        Memo.note(req.line)
+        match req.line {
+            "POST /v1.47/containers/create" => reply(201, r#"{"Id":"builder_1"}"#),
+            "POST /v1.47/containers/builder_1/exec" => reply(201, r#"{"Id":"exec_1"}"#),
+            "POST /v1.47/exec/exec_1/start" => {
+                while !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(5)) }
+                Res {}
+            },
+            _ => if req.line.ends_with("/json") && !req.line.contains("ubuntu:24.04/") { reply(404, "{}") } else { reply(200, "{}") },
+        }
+    }
+}
+
+test "a cancelled build still removes its container, and a slow command is cut off" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(WEB_HTTP), Web.Live, MemoryMemo, DockerStuck, Progress.None } {
+        let t = std.r#test.TempDir.with_prefix("nova-cancel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let server = tcp_server()?
+        defer close_server(server)
+        scope {
+            let serving = fork { serve(server.raw) }
+            defer std.tasks.Task.cancel(move serving)
+            provide { Sandboxes.Live(test_options(t.path(), server.url)) } {
+                let bundle = some_bundle(t.path())?
+                let built: str = ""
+                scope {
+                    let build = fork { base_image(bundle) }
+                    let started = eventually({ => noted("POST /v1.47/exec/exec_1/start") == 1 })
+                    assert started
+                    std.tasks.scope_token().cancel()
+                    built = std.tasks.Task.join_ok(move build)
+                }
+                assert built.starts_with("error: prepare toolchain in base image builder: ") && built.ends_with("context canceled")
+                assert noted("DELETE /v1.47/containers/builder_1") == 1
+
+                let r = docker_exec(Limit {}, Map.new(), "builder_1", nova.protocol.SandboxExecParams { command: "sleep 9", timeout_seconds: 1 })?
+                assert r.timed_out && r.exit_code == 124 && r.command_id == "exec_1"
+            }
+        }
+    }
+}

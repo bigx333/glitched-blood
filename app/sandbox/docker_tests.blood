@@ -1,0 +1,315 @@
+/// Ports the Docker tests of `sandbox_test.go`. They talk to a fake daemon, never to a real one.
+namespace nova.sandbox
+
+/// Docker's output frame.
+priv fn frame(stream: u8, text: str) -> Vec<u8> {
+    let out: Vec<u8> = [stream, 0, 0, 0, 0, 0, 0, text.len().to_u8()]
+    out.push_bytes(text)
+    out
+}
+
+/// The daemon of `TestDockerAdapterUnixSocket`.
+priv layer DockerApi: Fake needs { Memo } {
+    fn answer(req: Req) -> Res {
+        let body = body_text(req)
+        match req.line {
+            "GET /_ping" => reply(200, "OK"),
+            "GET /v1.47/version" => reply(200, r#"{"Version":"27.4.0","ApiVersion":"1.47"}"#),
+            "POST /v1.47/containers/create" => {
+                Memo.set("create", body)
+                Memo.set("name", query_value(req.query, "name"))
+                reply(201, r#"{"Id":"ctr_abc123"}"#)
+            },
+            "POST /v1.47/containers/ctr_abc123/start" => {
+                Memo.set("state", "running")
+                reply(204, "")
+            },
+            "POST /v1.47/containers/ctr_abc123/stop" => {
+                Memo.set("state", "exited")
+                reply(if query_value(req.query, "t") == "5" { 204 } else { 500 }, "")
+            },
+            "GET /v1.47/containers/ctr_abc123/json" => reply(200, r#"{"Id":"ctr_abc123","Name":"/nova-local-box","Created":"2026-05-31T12:00:00Z","Platform":"amd64","State":{"Status":"STATE"},"Config":{"Image":"ubuntu:24.04","WorkingDir":"/workspace","Labels":{"glitched-nova.sandbox":"true","nova.name":"local-box"}},"NetworkSettings":{"Ports":{"27480/tcp":[{"HostIp":"0.0.0.0","HostPort":"49152"}],"22/tcp":null}}}"#.replace("STATE", Memo.get("state"))),
+            "GET /v1.47/containers/json" => {
+                Memo.set("filters", query_value(req.query, "filters"))
+                reply(200, r#"[{"Id":"ctr_abc123","Names":["/nova-local-box"],"Image":"ubuntu:24.04","Created":1780000000,"State":"running","Labels":{"nova.name":"local-box"},"Ports":[{"IP":"127.0.0.1","PrivatePort":27480,"PublicPort":49152,"Type":"tcp"}]}]"#)
+            },
+            "POST /v1.47/containers/ctr_abc123/exec" => {
+                Memo.set("exec", body)
+                reply(201, r#"{"Id":"exec_1"}"#)
+            },
+            "POST /v1.47/exec/exec_1/start" => {
+                Memo.set("exec start", body)
+                let raw = frame(1, "stdout-line\n")
+                raw.push_bytes(frame(2, "stderr-warn\n"))
+                Res { raw }
+            },
+            "GET /v1.47/exec/exec_1/json" => reply(200, r#"{"Running":false,"ExitCode":3}"#),
+            "PUT /v1.47/containers/ctr_abc123/archive" => {
+                Memo.set("archive", "${query_value(req.query, "path")} ${std.enc.hex_32(std.crypto.sha256(req.body))}")
+                reply(200, "")
+            },
+            "DELETE /v1.47/containers/ctr_abc123" => {
+                Memo.set("deleted", query_value(req.query, "force"))
+                reply(204, "")
+            },
+            _ => reply(404, r#"{"message":"page not found"}"#),
+        }
+    }
+}
+
+test "Docker: every operation, over a Unix socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(WEB_HTTP), Web.Live, MemoryMemo, DockerApi, Progress.None } {
+        // A socket's path has to be short.
+        let dir = "/tmp/nova-sandbox-${random_bytes(4)?[0]}-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let server = unix_server("$dir/d.sock")?
+        defer close_server(server)
+        scope {
+            let serving = fork { serve(server.raw) }
+            defer std.tasks.Task.cancel(move serving)
+            provide { Sandboxes.Live(test_options(dir, "unix://${server.url}")) } {
+                let no = Limit {}
+                let none: Map<str, str> = Map.new()
+                let id: str = "ctr_abc123"
+                let ok = docker_check(no, none)
+                assert ok.error is .None && ok.status.configured && ok.status.source == "socket" && ok.status.valid == .Some(true)
+                assert ok.status.masked_hint == "Docker 27.4.0 (${server.url})" && ok.status.base_url == server.url
+
+                let made = docker_create(no, none, nova.protocol.SandboxCreateParams { name: "local box", size: "small" })?
+                assert made.id == id && made.state == STATE_RUNNING && made.http_url == "http://127.0.0.1:49152" && made.name == "local-box"
+                assert Memo.get("name") == "local-box"
+                assert Memo.get("create") == r#"{"Image":"ubuntu:24.04","Cmd":["sleep","infinity"],"WorkingDir":"/workspace","Labels":{"glitched-nova.sandbox":"true","nova.name":"local box","nova.size":"small"},"ExposedPorts":{"27480/tcp":{}},"HostConfig":{"PortBindings":{"27480/tcp":[{"HostIp":"127.0.0.1","HostPort":"0"}]},"Memory":2147483648,"NanoCpus":2000000000}}"#
+                let all = docker_list(no, none)?
+                assert all.len() == 1 && all[0].ws_url == "ws://127.0.0.1:49152/ws" && Memo.get("filters") == r#"{"label":["glitched-nova.sandbox=true"]}"#
+
+                let params = nova.protocol.SandboxExecParams { command: " echo hi ", cwd: "/x" }
+                params.env.insert("A", "1")
+                params.env.insert("a-b", "2")
+                let ran = docker_exec(no, none, id, params)?
+                assert ran.exit_code == 3 && ran.stdout == "stdout-line\n" && ran.stderr == "stderr-warn\n" && ran.command_id == "exec_1"
+                assert Memo.get("exec") == r#"{"AttachStdout":true,"AttachStderr":true,"Tty":false,"WorkingDir":"/x","Env":["A=1"],"Cmd":["/bin/sh","-lc","echo hi"]}"#
+                assert Memo.get("exec start") == r#"{"Detach":false,"Tty":false}"#
+                let bg = docker_exec(no, none, id, nova.protocol.SandboxExecParams { argv: ["sleep", "1"], detached: true })?
+                assert bg.exit_code == 0 && bg.stdout.is_empty() && Memo.get("exec").contains(r#""Cmd":["sleep","1"]"#)
+
+                docker_upload(no, none, id, "/tmp/hello.txt", "tar-content")?
+                // The archive Go writes for this file.
+                assert Memo.get("archive") == "/tmp 55541322eb57a8bc0ecd0c799850064104c80d9eac2d8e148cd5814d6f307023"
+                let ep = docker_endpoint(no, none, id, NOVAD_PORT)?
+                assert ep.transport is .Direct && ep.http_url == "http://127.0.0.1:49152" && ep.ws_url == "ws://127.0.0.1:49152/ws"
+                assert (try docker_endpoint(no, none, id, 22)) is .Err(e) && e.message == "docker container ctr_abc123 has no published host port for 22/tcp"
+                assert docker_stop(no, none, id)?.state == STATE_STOPPED
+                assert docker_start(no, none, id)?.state == STATE_RUNNING
+                docker_delete(no, none, id)?
+                assert Memo.get("deleted") == "true"
+                docker_delete(no, none, "ctr_gone")?
+                assert (try docker_get(no, none, " ")) is .Err(_)
+            }
+        }
+    }
+}
+
+test "Docker: a daemon that isn't there" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(WEB_HTTP), Web.Live, Sandboxes.Live(test_options("/nonexistent", "/nonexistent/docker.sock")) } {
+        let found = docker_check(Limit {}, Map.new())
+        assert !found.status.configured && found.status.valid == .Some(false) && found.error is .Some(_)
+        assert found.status.error == "docker daemon unreachable (/nonexistent/docker.sock): dial unix /nonexistent/docker.sock: connect: no such file or directory"
+    }
+}
+
+/// Fails the first create as unknown image and the second as a taken name.
+priv layer DockerFussy: Fake needs { Memo } {
+    fn answer(req: Req) -> Res {
+        match req.line {
+            "POST /v1.47/containers/create" => {
+                Memo.note("create ${query_value(req.query, "name")}")
+                match Memo.bump("creates") {
+                    1 => reply(404, r#"{"message":"No such image"}"#),
+                    2 => reply(409, r#"{"message":"Conflict. The container name is already in use"}"#),
+                    _ => reply(201, r#"{"Id":"ctr_pulled_1"}"#),
+                }
+            },
+            "POST /v1.47/images/create" => {
+                Memo.note("pull ${query_value(req.query, "fromImage")} ${query_value(req.query, "tag")}")
+                reply(200, if query_value(req.query, "fromImage") == "private/missing" {
+                    "{\"status\":\"Pulling\"}\n{\"errorDetail\":{\"message\":\"pull access denied\"}}\n"
+                } else { "{\"status\":\"Pulling from library/ubuntu\"}\r\n{\"status\":\"Done\"}\r\n" })
+            },
+            "POST /v1.47/containers/ctr_pulled_1/start" => reply(304, ""),
+            "GET /v1.47/containers/ctr_pulled_1/json" => reply(200, r#"{"Id":"ctr_pulled_1","Name":"/my-box","Image":"sha256:abc","Platform":"linux","State":{"Status":"running"},"Config":{"Image":"ubuntu:24.04"}}"#),
+            "GET /v1.47/images/sha256:abc/json" => if Memo.get("image arch").is_empty() { reply(404, "{}") } else { reply(200, r#"{"Architecture":"arm64"}"#) },
+            "GET /v1.47/info" => if Memo.get("daemon arch").is_empty() { reply(404, "{}") } else { reply(200, r#"{"Architecture":"x86_64"}"#) },
+            _ => reply(404, "{}"),
+        }
+    }
+}
+
+test "Docker: pulls a missing image, retries a taken name, and finds the architecture" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(WEB_HTTP), Web.Live, MemoryMemo, DockerFussy, NotedProgress } {
+        let server = tcp_server()?
+        defer close_server(server)
+        scope {
+            let serving = fork { serve(server.raw) }
+            defer std.tasks.Task.cancel(move serving)
+            provide { Sandboxes.Live(test_options("/nonexistent", server.url)) } {
+                let none: Map<str, str> = Map.new()
+                Memo.set("image arch", "arm64")
+                Memo.set("daemon arch", "x86_64")
+                let made = docker_create(Limit {}, none, nova.protocol.SandboxCreateParams { name: "my-box" })?
+                assert made.id == "ctr_pulled_1" && made.arch == "arm64"
+                let lines = Memo.notes()
+                assert lines.contains("pull ubuntu 24.04") && noted("pull") == 1
+                assert noted("create my-box") == 3 && lines.contains("create my-box") && !lines.contains("create my-box-")
+                assert lines.any({ l => l.starts_with("create my-box-") && l.len() == 20 })
+                assert [l.clone() for l in lines if l.starts_with("progress")] == [
+                    "progress create_sandbox|Starting Docker container|Creating container…|running",
+                    "progress create_sandbox|Starting Docker container|Pulling ubuntu:24.04…|running",
+                    "progress create_sandbox|Starting Docker container|Starting container…|running",
+                    "progress create_sandbox|Starting Docker container|Container running|done",
+                ]
+
+                Memo.set("image arch", "")
+                assert docker_get(Limit {}, none, "ctr_pulled_1")?.arch == "amd64"
+                // Never `linux`, which is what Docker calls the platform.
+                Memo.set("daemon arch", "")
+                assert docker_get(Limit {}, none, "ctr_pulled_1")?.arch == ""
+
+                Memo.set("creates", "0")
+                let bad = try docker_create(Limit {}, none, nova.protocol.SandboxCreateParams { image: "private/missing:latest" })
+                assert bad is .Err(e) && e.message == "pull docker image private/missing:latest: docker pull private/missing:latest failed: pull access denied"
+            }
+        }
+    }
+}
+
+/// Remembers which images exist, and fails when a secret gets into a builder.
+priv layer DockerBuilds: Fake needs { Memo } {
+    fn answer(req: Req) -> Res {
+        let body = body_text(req)
+        for word in ["remote-token", "sk-ant-secret", "ANTHROPIC_API_KEY=", "\"Binds\"", "glitched-nova.sandbox\":", "\"Env\":[\""] { if body.contains(word) { Memo.note("leak $word") } }
+        if body.contains("apt-get") && body.contains("@openai/codex") { Memo.note("toolchain") }
+        if body.contains("tar -xzf") { Memo.note("install") }
+        let l = req.line.replace("/v1.47", "")
+        if l.starts_with("GET /images/") {
+            let image: str = l[12..l.len() - 5].clone()
+            return if Memo.get("image $image").is_empty() { reply(404, "{}") } else { reply(200, r#"{"Architecture":"arm64"}"#) }
+        }
+        match l {
+            "GET /info" => reply(200, r#"{"Architecture":"aarch64"}"#),
+            "POST /images/create" => {
+                Memo.note("pull")
+                Memo.set("image ${query_value(req.query, "fromImage")}:${query_value(req.query, "tag")}", "yes")
+                reply(200, "{\"status\":\"Pull complete\"}\n")
+            },
+            "POST /containers/create" => {
+                Memo.note("create $body")
+                reply(201, r#"{"Id":"builder_1"}"#)
+            },
+            "POST /containers/builder_1/exec" => reply(201, r#"{"Id":"exec_b1"}"#),
+            "GET /exec/exec_b1/json" => reply(200, r#"{"ExitCode":EXIT}"#.replace("EXIT", if Memo.get("broken").is_empty() { "0" } else { "7" })),
+            "PUT /containers/builder_1/archive" => {
+                Memo.note("upload")
+                reply(200, "")
+            },
+            "POST /commit" => {
+                Memo.note("commit ${query_value(req.query, "container")}")
+                Memo.set("image ${query_value(req.query, "repo")}:${query_value(req.query, "tag")}", "yes")
+                reply(201, r#"{"Id":"sha256:committed"}"#)
+            },
+            "DELETE /containers/builder_1" => {
+                Memo.note("delete")
+                reply(204, "")
+            },
+            _ => reply(200, ""),
+        }
+    }
+}
+
+priv fn base_image(b: Bundle) -> str needs { Sandboxes, Web, Progress, std.Log, std.sys.Clock, std.sys.Fs } {
+    docker_base_image(Limit {}, Map.new(), DEFAULT_DOCKER_IMAGE, b) catch { e => "error: ${e.message}" }
+}
+
+test "Docker: callers at the same time build one base image, without secrets" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(WEB_HTTP), Web.Live, MemoryMemo, DockerBuilds, NotedProgress } {
+        let t = std.r#test.TempDir.with_prefix("nova-docker-base")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let server = tcp_server()?
+        defer close_server(server)
+        scope {
+            let serving = fork { serve(server.raw) }
+            defer std.tasks.Task.cancel(move serving)
+            let opts = with_env(test_options(t.path(), server.url), "ANTHROPIC_API_KEY", "sk-ant-secret-must-not-bake")
+            opts.host_auth = true
+            provide { Sandboxes.Live(opts) } {
+                std.sys.Fs.make_dir_all("${t.path()}/.codex")?
+                let bundle = some_bundle(t.path())?
+                let want = "glitched-nova-sandbox:ubuntu-24.04-v3-arm64-${bundle.fingerprint}"
+
+                // A failing toolchain leaves no container behind.
+                Memo.set("broken", "yes")
+                assert base_image(bundle) == "error: prepare toolchain in base image builder: toolchain prep exited with status 7"
+                assert noted("delete") == 1 && noted("commit") == 0
+                Memo.set("broken", "")
+
+                let tags = std.tasks.for_n_bounded<str>(3, 3, { _ => base_image(bundle) })
+                assert tags == [want.clone(), want.clone(), want.clone()] && base_image(bundle) == want
+                assert noted("create ") == 2 && noted("delete") == 2 && noted("commit builder_1") == 1 && noted("upload") == 1 && noted("pull") == 1
+                assert noted("toolchain") == 2 && noted("install") == 1 && noted("leak") == 0
+                assert noted("progress base_image|Preparing Docker environment|Base image ready|done") == 1
+                assert noted("progress base_image|Preparing Docker environment|Reusing cached base image|done") == 3
+            }
+        }
+    }
+}
+
+test "Docker: containers get the host's keys and sign-ins" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("nova-docker-auth")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.path().clone()
+        std.sys.Fs.make_dir_all("$home/.codex")?
+        std.sys.Fs.make_dir_all("$home/.claude")?
+        write("$home/.claude.json", "{}", 0o600)?
+        // Not a folder, so it isn't mounted.
+        write("$home/.gemini", "x", 0o600)?
+        let opts = with_env(with_env(with_env(test_options(home, ""), "ANTHROPIC_API_KEY", "sk-ant-host"), "OPENAI_API_KEY", "sk-openai-host"), "GOOGLE_API_KEY", " ")
+        let params = nova.protocol.SandboxCreateParams {}
+        params.env.insert("OPENAI_API_KEY", "sk-openai-override")
+        params.env.insert("CUSTOM_VAR", "yes")
+        let agy = "$home/.glitched-nova/sandbox-auth/antigravity-linux"
+        provide { Sandboxes.Live(opts.clone()) } {
+            let c = new_container(params, "x")
+            assert c.env == ["CUSTOM_VAR=yes", "OPENAI_API_KEY=sk-openai-override", "ANTHROPIC_API_KEY=sk-ant-host"]
+            assert c.host_config.binds.is_empty() && !std.sys.Fs.exists(agy)?
+        }
+        opts.host_auth = true
+        provide { Sandboxes.Live(opts) } {
+            assert new_container(params, "x").host_config.binds == [
+                "$home/.codex:/run/nova-host-auth/codex:ro",
+                "$home/.claude:/run/nova-host-auth/claude:ro",
+                "$home/.claude.json:/run/nova-host-auth/claude.json:ro",
+                "$agy:/root/.gemini/antigravity-cli:rw",
+            ]
+            assert mode_of(agy) == 0o700
+        }
+    }
+}
+
+test "Docker: where the daemon is looked for" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("nova-docker-at")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.path().clone()
+        let opts = test_options(home, "")
+        let creds: Map<str, str> = Map.new()
+        write("$home/.docker/run/docker.sock", "x", 0o600)?
+        write("$home/.orbstack/run/docker.sock", "x", 0o600)?
+        provide { Sandboxes.Live(opts.clone()) } { assert docker_at(creds).socket == "$home/.orbstack/run/docker.sock" }
+        provide { Sandboxes.Live(with_env(opts, "DOCKER_HOST", "tcp://10.0.0.1:2375/")) } {
+            assert docker_at(creds).base == "http://10.0.0.1:2375" && docker_at(creds).label == "tcp://10.0.0.1:2375/"
+            creds.insert(CRED_SOCKET_PATH.clone(), "~/my.sock")
+            assert docker_at(creds).socket == "$home/my.sock" && docker_at(creds).base == "http://docker"
+        }
+    }
+}
