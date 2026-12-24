@@ -1,0 +1,189 @@
+/// Where a new or changed thread works: a project's checkout, a worktree of its own, a directory that
+/// exists already, or a scratch directory.
+namespace nova.server
+
+pub bundle WorkspaceTools = {
+    Facts, nova.git.Git, nova.git.Worktrees, nova.server.engine.Realtime, nova.store.Db, std.sys.Fs, std.sys.Process,
+}
+
+/// A thread's workspace. `made` is a worktree that still has to be stored.
+priv struct Workspace {
+    path: str = "",
+    mode: str = "",
+    branch: str = "",
+    made: Option<nova.protocol.Worktree> = .None,
+}
+
+priv fn trimmed(s: str) -> str { nova.protocol.trim_space(s).to_owned() }
+
+/// The branch checked out in `dir`, or "".
+priv fn current_branch(dir: str) -> str needs { nova.git.Git, std.sys.Fs } {
+    if trimmed(dir).is_empty() { return "" }
+    if (try nova.git.Git.status(dir)) is .Ok(st) { if !trimmed(st.branch).is_empty() { return trimmed(st.branch) } }
+    if (try nova.git.Git.branches(dir)) is .Ok(b) { return trimmed(b.current) }
+    ""
+}
+
+/// `path`, which must be a directory.
+priv fn existing_dir(path: str) -> str needs { std.sys.Fs } fails { nova.rpc.Error } {
+    let p = trimmed(path)
+    if p.is_empty() { fail invalid_request("worktreePath is required") }
+    if !is_dir(p) { fail invalid_request("worktree path does not exist or is not a directory: $p") }
+    std.path.normalize(p)
+}
+
+priv fn scratch_dir(id: str) -> str needs { nova.git.Worktrees, std.sys.Fs, std.sys.Random } fails { nova.rpc.Error } {
+    nova.git.Worktrees.ensure_scratch(id) catch { e => fail fs_error("failed to create scratch directory: $e") }
+}
+
+priv fn project_with_root(id: str) -> nova.protocol.Project needs { nova.store.Db } fails { nova.store.Error, nova.rpc.Error } {
+    let proj = nova.store.get_project(id)?
+    if trimmed(proj.root_path).is_empty() { fail invalid_request("project ${nova.protocol.go_quoted(proj.name)} has no rootPath configured") }
+    proj
+}
+
+/// Makes a worktree and reports it as a step of launch `launch_id`.
+priv fn worktree_step(launch_id: str, want: nova.git.EnsureWorktreeParams) -> nova.protocol.Worktree
+    needs { WorkspaceTools } fails { nova.rpc.Error } {
+    let shown = nova.protocol.SetupProgressDelta { step: "create_worktree", label: "Creating git worktree" }
+    setup_progress(launch_id, .{ detail: if want.base_branch.is_empty() { "Preparing worktree…" } else { "Branch ${want.base_branch}…" }, phase: "running", ..shown.clone() })
+    let wt = nova.git.Worktrees.ensure(want) catch {
+        e => {
+            setup_progress(launch_id, .{ phase: "error", error: "$e", ..shown.clone() })
+            fail nova.rpc.Error.new(nova.rpc.CODE_GIT_ERROR, "failed to create worktree: $e")
+        },
+    }
+    setup_progress(launch_id, .{ detail: "Worktree ready", phase: "done", ..shown.clone() })
+    wt
+}
+
+/// Where a new thread or captain works.
+priv struct WorkspaceRequest {
+    project_id: str = "",
+    mode: str = "",
+    path: str = "",
+    branch: str = "",
+    /// The name of a new worktree; the project's with `-captain` for a captain without a title.
+    title: str = "",
+    launch_id: str = "",
+    captain: bool = false,
+    agent: bool = false,
+}
+
+priv fn choose_workspace(p: WorkspaceRequest) -> Workspace needs { WorkspaceTools } fails { nova.store.Error, nova.rpc.Error } {
+    if p.mode == "existing_worktree" || (p.mode == "worktree" && !p.path.is_empty()) {
+        let path = existing_dir(p.path)?
+        if !p.project_id.is_empty() || p.captain { let _ = nova.store.get_project(p.project_id)? }
+        return Workspace { branch: first_text([current_branch(path), p.branch.clone()]), path, mode: p.mode.clone() }
+    }
+    if !p.path.is_empty() {
+        if !p.project_id.is_empty() || p.captain { let _ = nova.store.get_project(p.project_id)? }
+        return Workspace { path: p.path.clone(), mode: p.mode.clone(), branch: if p.branch.is_empty() { current_branch(p.path) } else { p.branch.clone() } }
+    }
+    if p.project_id.is_empty() {
+        if p.mode == "worktree" { fail invalid_request("projectId or worktreePath is required for worktree mode") }
+        if p.agent && !p.mode.is_empty() && p.mode != "scratch" { fail forbidden("agent cannot create projectless thread with worktreeMode ${nova.protocol.go_quoted(p.mode)}") }
+        if !p.mode.is_empty() && p.mode != "scratch" { return Workspace { mode: p.mode.clone(), branch: p.branch.clone() } }
+        return Workspace { path: scratch_dir("")?, mode: "scratch", branch: p.branch.clone() }
+    }
+    let proj = project_with_root(p.project_id)?
+    if p.mode == "worktree" {
+        let wt = worktree_step(p.launch_id, nova.git.EnsureWorktreeParams {
+            repo_path: proj.root_path.clone(),
+            project_id: proj.id.clone(),
+            name: if p.captain { first_text([p.title.clone(), "${proj.name}-captain"]) } else { p.title.clone() },
+            base_branch: first_text([p.branch.clone(), proj.default_branch.clone()]),
+        })?
+        return Workspace { path: wt.path.clone(), mode: "worktree", branch: wt.branch.clone(), made: .Some(wt) }
+    }
+    if p.mode == "scratch" { return Workspace { path: scratch_dir("")?, mode: "scratch", branch: p.branch.clone() } }
+    Workspace {
+        path: proj.root_path.clone(),
+        mode: if p.mode.is_empty() { "checkout" } else { p.mode.clone() },
+        branch: first_text([current_branch(proj.root_path), p.branch.clone(), proj.default_branch.clone()]),
+    }
+}
+
+/// Stores a worktree that was made for thread `th` and tells clients.
+priv fn keep_worktree(made: nova.protocol.Worktree, thread_id: str) -> nova.protocol.Worktree needs { nova.server.engine.Realtime, nova.store.Db } fails { nova.store.Error } {
+    let saved = nova.store.upsert_worktree(.{ thread_id: thread_id.clone(), ..made.clone() })?
+    worktree_hint(.Insert, saved.id, saved.project_id, thread_id)
+    saved
+}
+
+/// [[keep_worktree]] for a thread that was just created, which then works there.
+priv fn settle_in_worktree(mut th: nova.protocol.Thread, made: Option<nova.protocol.Worktree>) needs { nova.server.engine.Realtime, nova.store.Db } fails { nova.store.Error } {
+    let .Some(wt) = made else { return }
+    let saved = nova.store.upsert_worktree(.{ thread_id: th.id.clone(), ..wt.clone() })?
+    nova.store.update_thread_worktree(th.id, .{ worktree_path: saved.path.clone(), worktree_mode: "worktree", branch: saved.branch.clone() }) ?? ()
+    th.worktree_path = saved.path.clone()
+    th.worktree_mode = "worktree"
+    th.branch = saved.branch.clone()
+    worktree_hint(.Insert, saved.id, saved.project_id, th.id)
+}
+
+/// Works out the workspace fields of an update to `old`, changing `p`. Gives a worktree it made.
+priv fn change_workspace(mut p: nova.protocol.ThreadUpdateParams, old: nova.protocol.Thread, agent: bool) -> Option<nova.protocol.Worktree>
+    needs { WorkspaceTools } fails { nova.store.Error, nova.rpc.Error } {
+    let project_id = trimmed(p.project_id ?? old.project_id)
+    if p.project_id is .None { project_id = old.project_id.clone() } else { p.project_id = .Some(project_id.clone()) }
+    let other_project = project_id != old.project_id
+    let sets_mode = p.worktree_mode is .Some(_)
+    let mode = if sets_mode { trimmed(p.worktree_mode ?? "") } else { old.worktree_mode.clone() }
+    if sets_mode { p.worktree_mode = .Some(mode.clone()) }
+    let other_mode = mode != old.worktree_mode
+    let no_project = p.project_id is .Some(_) && project_id.is_empty()
+    if old.kind is .Captain && (no_project || (sets_mode && mode == "scratch")) { fail invalid_request("Captains must remain attached to a project") }
+
+    let path = trimmed(p.worktree_path ?? "")
+    if agent && !path.is_empty() && path != trimmed(old.worktree_path) {
+        path = agent_workspace(path, old.worktree_path)?
+        p.worktree_path = .Some(path.clone())
+    }
+    let base = trimmed(p.base_branch ?? "")
+    let branch = trimmed(p.branch ?? "")
+
+    if !path.is_empty() || mode == "existing_worktree" {
+        let dir = existing_dir(path)?
+        if !project_id.is_empty() { let _ = nova.store.get_project(project_id)? }
+        if !sets_mode && (old.worktree_mode.is_empty() || old.worktree_mode == "scratch") { p.worktree_mode = .Some("existing_worktree") }
+        if branch.is_empty() { p.branch = .Some(first_text([current_branch(dir), base])) }
+        p.worktree_path = .Some(dir)
+        return .None
+    }
+    if no_project || (mode == "scratch" && (other_mode || other_project || old.worktree_path.is_empty())) {
+        let keep = old.worktree_mode == "scratch" && !trimmed(old.worktree_path).is_empty() && !other_project
+        p.worktree_path = .Some(if keep { old.worktree_path.clone() } else { scratch_dir(old.id)? })
+        p.worktree_mode = .Some("scratch")
+        if p.branch is .None { p.branch = .Some("") }
+        return .None
+    }
+    if project_id.is_empty() {
+        if mode == "worktree" { fail invalid_request("projectId or worktreePath is required for worktree mode") }
+        return .None
+    }
+    if !(other_project || other_mode || p.base_branch is .Some(_) || (mode == "worktree" && old.worktree_path.is_empty())) { return .None }
+
+    let proj = project_with_root(project_id)?
+    if mode.is_empty() || (other_project && !sets_mode && mode == "scratch") {
+        mode = "checkout"
+        p.worktree_mode = .Some(mode.clone())
+    }
+    if mode == "worktree" {
+        let wt = nova.git.Worktrees.ensure(nova.git.EnsureWorktreeParams {
+            repo_path: proj.root_path.clone(),
+            project_id: proj.id.clone(),
+            thread_id: old.id.clone(),
+            name: first_text([trimmed(p.title ?? ""), old.title.clone()]),
+            branch,
+            base_branch: first_text([base, proj.default_branch.clone()]),
+        }) catch { e => fail nova.rpc.Error.new(nova.rpc.CODE_GIT_ERROR, "failed to create worktree: $e") }
+        p.worktree_path = .Some(wt.path.clone())
+        p.worktree_mode = .Some("worktree")
+        p.branch = .Some(wt.branch.clone())
+        return .Some(wt)
+    }
+    if p.branch is .None { p.branch = .Some(first_text([current_branch(proj.root_path), proj.default_branch.clone()])) }
+    p.worktree_path = .Some(proj.root_path.clone())
+    .None
+}

@@ -1,0 +1,164 @@
+/// Messages and the questions an agent asks the user.
+namespace nova.server
+
+pub bundle Conversation = { Jobs, nova.server.engine.Engine, nova.server.engine.Realtime, nova.store.Db }
+
+/// Holds an agent's message to the permissions of the thread it goes to.
+priv fn hold_message(p: nova.protocol.MessageSendParams) -> nova.protocol.MessageSendParams needs { nova.store.Db } fails { nova.store.Error, nova.rpc.Error } {
+    let th = nova.store.get_thread(p.thread_id)?
+    let out = p.clone()
+    if !trimmed(p.permission_mode.text()).is_empty() {
+        out.permission_mode = within_ceiling(th.permission_mode, p.permission_mode)?
+    } else if trimmed(th.permission_mode.text()).is_empty() {
+        out.permission_mode = .Supervised
+    }
+    out
+}
+
+priv fn message_call(ctx: nova.rpc.Ctx, params: str) -> str needs { Conversation } fails { nova.store.Error, nova.rpc.Error } {
+    match ctx.method {
+        "message.list" => {
+            let p = nova.rpc.decode_params<nova.protocol.MessageListParams>(params)?
+            let res = nova.store.list_messages(p)?
+            let steers = nova.server.engine.Engine.pending_steers(p.thread_id)
+            for m in mut res.messages.items { if steers.contains(m.id) { m.steer_pending = true } }
+            nova.protocol.encode(res)
+        },
+        "message.send" => {
+            let p = nova.rpc.decode_params<nova.protocol.MessageSendParams>(params)?
+            nova.protocol.encode(nova.server.engine.Engine.send_message(ctx.command_id, if ctx.scope is .Agent { hold_message(p)? } else { p })?)
+        },
+        "message.steer" => nova.protocol.encode(nova.server.engine.Engine.steer_message(ctx.command_id, nova.rpc.decode_params<nova.protocol.MessageSendParams>(params)?)?),
+        "message.edit" => nova.protocol.encode(nova.server.engine.Engine.edit_message(ctx.command_id, nova.rpc.decode_params<nova.protocol.MessageEditParams>(params)?)?),
+        "message.retry" => nova.protocol.encode(nova.server.engine.Engine.retry_message(ctx.command_id, nova.rpc.decode_params<nova.protocol.MessageRetryParams>(params)?)?),
+        "message.switchVersion" => {
+            let p = nova.rpc.decode_params<nova.protocol.MessageSwitchVersionParams>(params)?
+            let m = nova.store.switch_message_version(p)?
+            hint(nova.protocol.TABLE_MESSAGES, .Update, m.id, .{ thread_id: p.thread_id.clone() })
+            nova.protocol.encode(m)
+        },
+        "message.queueList" => nova.protocol.encode(nova.protocol.MessageQueueListResult { items: nova.protocol.List.made(nova.store.list_queued_messages(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?) }),
+        "message.queueCancel" => {
+            let p = nova.rpc.decode_params<nova.protocol.MessageQueueItemParams>(params)?
+            nova.server.engine.Engine.queue_cancel(ctx.command_id, p.thread_id, p.item_id)?
+            ok_result()
+        },
+        "message.queueSendNow" => {
+            let p = nova.rpc.decode_params<nova.protocol.MessageQueueItemParams>(params)?
+            nova.protocol.encode(nova.server.engine.Engine.queue_send_now(ctx.command_id, p.thread_id, p.item_id)?)
+        },
+        "message.interruptSteer" => {
+            let p = nova.rpc.decode_params<nova.protocol.MessageInterruptSteerParams>(params)?
+            nova.protocol.encode(nova.server.engine.Engine.interrupt_steer(p.thread_id, p.message_id)?)
+        },
+        _ => fail unknown_method(ctx.method),
+    }
+}
+
+/// `message.*`.
+pub layer MessageRpc: nova.rpc.Methods needs { nova.rpc.Methods, Conversation } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_calls(mut r, ["message.list", "message.queueList"], ["message.send", "message.steer", "message.edit", "message.retry", "message.switchVersion", "message.queueCancel", "message.queueSendNow", "message.interruptSteer"])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        if !ctx.method.starts_with("message.") { return nova.rpc.Methods.call(ctx, params)? }
+        try { message_call(ctx, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            e => fail store_error(e),
+        }
+    }
+    ..
+}
+
+// --- Questions ---
+
+/// The answers to one question as the user saw them.
+priv fn answer_labels(q: nova.protocol.ClarifyQuestion, given: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in given {
+        let v = trimmed(raw)
+        if v.is_empty() { continue }
+        let label = v.clone()
+        for o in q.options { if trimmed(o.id) == v && !trimmed(o.label).is_empty() { label = trimmed(o.label) } }
+        out.push(label)
+    }
+    out
+}
+
+/// What the agent is told about a decision the user made on a card.
+priv fn decision_text(r: nova.protocol.RuntimeRequest, res: nova.protocol.RuntimeRequestResolution) -> str {
+    let title = request_reason(r)
+    let lines: Vec<str> = [if title.is_empty() { "Decision:" } else { "Decision for ${nova.protocol.go_quoted(title)}:" }]
+    let answered = false
+    let known: Vec<str> = []
+    for q in r.questions {
+        known.push(q.id.clone())
+        let labels = answer_labels(q, (res.answers.lookup(q.id) ?? .{}).items)
+        if labels.is_empty() { continue }
+        answered = true
+        if r.questions.len() == 1 {
+            for l in labels { lines.push("- $l") }
+        } else {
+            let all_ = std.text.join(labels, ", ")
+            let prompt = trimmed(q.prompt)
+            lines.push(if prompt.is_empty() { "- $all_" } else { "- $prompt: $all_" })
+        }
+    }
+    let others = [k.clone() for k in res.answers.keys() if !known.contains(k)]
+    others.sort()
+    for k in others {
+        let values = [trimmed(v) for v in (res.answers.lookup(k) ?? .{}).items if !trimmed(v).is_empty()]
+        if values.is_empty() { continue }
+        answered = true
+        if r.questions.is_empty() && others.len() == 1 { for v in values { lines.push("- $v") } } else { lines.push("- $k: ${std.text.join(values, ", ")}") }
+    }
+    let note = trimmed(res.note)
+    if !note.is_empty() { lines.push(if answered { "- Note: $note" } else { "- $note" }) } else if !answered { lines.push("- Confirmed") }
+    std.text.join(lines, "\n")
+}
+
+priv fn is_dismissal(decision: str) -> bool { std.text.lower(trimmed(decision)) is "dismiss" | "cancel" | "deny" | "rejected" | "later" }
+
+priv fn resolve_request(ctx: nova.rpc.Ctx, p: nova.protocol.RequestResolveParams) -> nova.protocol.RuntimeRequest needs { Conversation } fails { nova.store.Error } {
+    let r = nova.server.engine.Engine.respond_request(ctx.command_id, p)?
+    let th = nova.store.get_thread(r.thread_id) ?? return r
+    let left = nova.store.list_runtime_requests(.{ thread_id: r.thread_id.clone(), status: .Pending }) ?? return r
+    let running = !th.active_run_id.is_empty() || nova.server.engine.Engine.has_active_run(th.id)
+    if left.is_empty() && th.needs_attention {
+        nova.store.update_thread_runtime_state(th.id, if running { .Working } else { .Idle }, th.active_run_id, false) ?? ()
+        thread_hint(.Update, th)
+    }
+    // A card outlives its turn, so an idle agent has to be told.
+    if r.kind is .Clarify && !is_dismissal(p.resolution.decision) && !running && !th.archived && th.archived_at is .None {
+        Jobs.add(.Wake { thread_id: th.id.clone(), text: decision_text(r, p.resolution) })
+    }
+    r
+}
+
+priv fn request_call(ctx: nova.rpc.Ctx, params: str) -> str needs { Conversation } fails { nova.store.Error, nova.rpc.Error } {
+    match ctx.method {
+        "request.list" => nova.protocol.encode(nova.protocol.RequestListResult { requests: nova.protocol.List.made(nova.store.list_runtime_requests(nova.rpc.decode_params<nova.protocol.RequestListParams>(params)?)?) }),
+        "request.get" => nova.protocol.encode(nova.store.get_runtime_request(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?),
+        "request.create" => nova.protocol.encode(nova.server.engine.Engine.create_request(nova.rpc.decode_params<nova.protocol.RequestCreateParams>(params)?)?),
+        "request.resolve" => nova.protocol.encode(resolve_request(ctx, nova.rpc.decode_params<nova.protocol.RequestResolveParams>(params)?)?),
+        "request.dismiss" => nova.protocol.encode(nova.server.engine.Engine.dismiss_request(ctx.command_id, nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?),
+        _ => fail unknown_method(ctx.method),
+    }
+}
+
+/// `request.*`.
+pub layer RequestRpc: nova.rpc.Methods needs { nova.rpc.Methods, Conversation } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_calls(mut r, ["request.list", "request.get"], ["request.create", "request.resolve", "request.dismiss"])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        if !ctx.method.starts_with("request.") { return nova.rpc.Methods.call(ctx, params)? }
+        try { request_call(ctx, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            e => fail store_error(e),
+        }
+    }
+    ..
+}

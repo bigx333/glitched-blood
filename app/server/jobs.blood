@@ -1,0 +1,123 @@
+/// Work that goes on after the call that asked for it was answered.
+namespace nova.server
+
+pub enum Job {
+    /// Tell an idle thread what the user decided.
+    Wake { thread_id: str, text: str },
+    /// Send a new captain its first message.
+    StartCaptain { captain: nova.protocol.Thread, prompt: str },
+    /// A run ended. See `nova.server.engine.Hooks`.
+    RunEnded { thread_id: str, run_id: str, status: nova.protocol.RunStatus, error: str },
+}
+
+/// The thread of a captain whose first run hasn't ended yet, and its title.
+priv struct Newborn { title: str }
+
+pub shareable service Jobs {
+    /// Queues a job. It is dropped once the daemon shuts down.
+    fn add(j: Job)
+    fn next() -> Option<Job>
+    fn stop()
+    fn watch_captain(id: str, title: str)
+    /// Stops watching a captain, and gives its title if it was watched.
+    fn unwatch_captain(id: str) -> Option<str>
+}
+
+priv fn newborns() -> std.sync.Mutex<Map<str, Newborn>> { std.sync.Mutex.new<Map<str, Newborn>>(Map.new()) }
+priv fn drop_jobs(move q: std.sync.Channel<Job>) { std.sync.Channel.release(move q) }
+
+pub layer Jobs.Live: Jobs {
+    let queue: std.sync.Channel<Job> = std.sync.Channel.unbounded<Job>()
+    defer drop_jobs(move queue)
+    let watched: std.sync.Mutex<Map<str, Newborn>> = newborns()
+
+    fn add(j: Job) { let _ = queue.try_send(j.clone()) }
+    fn next() -> Option<Job> { (try queue.recv()).ok() }
+    fn stop() { queue.close() }
+    fn watch_captain(id: str, title: str) { watched.with { mut w => w.insert(id.clone(), Newborn { title: title.clone() }) } }
+    fn unwatch_captain(id: str) -> Option<str> { watched.with { mut w => match w.remove(id) { .Some(n) => .Some(n.title), .None => .None } } }
+}
+
+/// What the orchestrator asks of the daemon, done by [[run_jobs]].
+pub layer DaemonHooks: nova.server.engine.Hooks needs { Jobs } {
+    fn run_ended(thread_id: str, run_id: str, status: nova.protocol.RunStatus, error: str) {
+        Jobs.add(.RunEnded { thread_id: thread_id.clone(), run_id: run_id.clone(), status: status.clone(), error: error.clone() })
+    }
+    // Until the account pool is ported nothing goes through it.
+    fn session_routing(_provider_id: str, _thread_id: str) -> nova.server.engine.SessionRouting { nova.server.engine.SessionRouting {} }
+}
+
+pub bundle JobTools = { Jobs, nova.server.engine.Engine, nova.server.engine.Realtime, nova.store.Db, nova.store.Store, std.sys.Fs, std.os.Libc }
+
+/// Does jobs until [[Jobs.stop]]. Several may run at once.
+pub fn run_jobs() needs { JobTools } {
+    while Jobs.next() is .Some(j) {
+        match j {
+            .Wake { thread_id, text } => wake_thread(thread_id, text),
+            .StartCaptain { captain, prompt } => start_captain(captain, prompt),
+            .RunEnded { thread_id, status, error, .. } => run_ended(thread_id, status, error),
+        }
+    }
+}
+
+priv fn wake_thread(thread_id: str, text: str) needs { nova.server.engine.Engine, nova.store.Db } {
+    let th = nova.store.get_thread(thread_id) ?? return
+    if th.archived || th.archived_at is .Some(_) || !th.active_run_id.is_empty() || nova.server.engine.Engine.has_active_run(thread_id) { return }
+    // The decision is stored. If it can't be sent now, the agent reads it with its next message.
+    if (try nova.server.engine.Engine.send_message("", .{ thread_id: thread_id.clone(), text: text.clone(), delivery: "auto" })) is .Err(_) { return }
+}
+
+priv fn start_captain(c: nova.protocol.Thread, prompt: str) needs { JobTools } {
+    Jobs.watch_captain(c.id, c.title)
+    let sent = try nova.server.engine.Engine.send_message("", .{
+        thread_id: c.id.clone(),
+        text: prompt.clone(),
+        provider_id: c.provider_id.clone(),
+        model_id: c.model_id.clone(),
+        effort: c.effort.clone(),
+        speed: c.speed.clone(),
+        permission_mode: c.permission_mode.clone(),
+    })
+    if sent is .Err(e) { if Jobs.unwatch_captain(c.id) is .Some(title) { drop_failed_captain(c.id, title, e.text()) } }
+}
+
+priv fn run_ended(thread_id: str, status: nova.protocol.RunStatus, error: str) needs { JobTools } {
+    let watched = Jobs.unwatch_captain(thread_id)
+    if watched is .Some(title) { if status is .Failed { drop_failed_captain(thread_id, title, error) } }
+    let th = nova.store.get_thread(thread_id) ?? return
+    // New files in the drop directory show up with the run's end, or with the next scan.
+    if (try nova.server.engine.Engine.scan_thread_artifacts(th)) is .Err(_) { return }
+}
+
+/// Whether a captain has been of any use: crew, a second run or message, or something in the queue.
+priv fn captain_is_used(th: nova.protocol.Thread) -> bool needs { nova.store.Db } fails { nova.store.Error } {
+    let crew = nova.store.list_threads(.{ captain_id: th.id.clone(), include_archived: true })?
+    if !crew.threads.items.is_empty() { return true }
+    let runs = nova.store.list_runs(th.id)?
+    if runs.len() > 1 || runs.any({ r => r.status == .Completed }) { return true }
+    let said: u64 = 0
+    for m in nova.store.list_messages(.{ thread_id: th.id.clone(), limit: 20 })?.messages.items { if m.role is .User { said += 1 } }
+    said > 1 || !nova.store.list_queued_messages(th.id)?.is_empty()
+}
+
+/// Removes a captain whose very first run failed, and tells the user why.
+priv fn drop_failed_captain(id: str, title: str, error: str) needs { JobTools } {
+    let th = nova.store.get_thread(id) ?? return
+    if !(th.kind is .Captain) || (captain_is_used(th) ?? true) { return }
+    let name = nova.protocol.trim_space(first_text([th.title.clone(), title.clone(), "Captain"])).to_owned()
+    let why = nova.protocol.trim_space(first_text([error.clone(), th.last_error.clone(), "Initial startup run failed."])).to_owned()
+    if (try nova.store.create_notification(.{ kind: "error", title: "Captain ${nova.protocol.go_quoted(name)} failed to start", body: why, thread_id: id.clone() })) is .Ok(n) {
+        nova.server.engine.publish_delta(.{
+            kind: .Notification,
+            thread_id: id.clone(),
+            timestamp: n.created_at,
+            notification: .Some(nova.protocol.NotificationDelta { notification: n.clone() }),
+        })
+        hint(nova.protocol.TABLE_NOTIFICATIONS, .Insert, n.id, .{ project_id: th.project_id.clone(), thread_id: id.clone() })
+    }
+    nova.server.engine.Engine.stop_thread("", .{ thread_id: id.clone(), teardown: true }) ?? ()
+    nova.server.engine.Engine.forget_thread(id)
+    if (try nova.store.delete_thread(id)) is .Err(_) { return }
+    nova.server.engine.Engine.thread_changed(id)
+    hint(nova.protocol.TABLE_THREADS, .Delete, id, .{ project_id: th.project_id.clone(), thread_id: id.clone() })
+}

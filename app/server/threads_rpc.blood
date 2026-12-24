@@ -1,0 +1,339 @@
+/// Threads: their records, workspaces and what the orchestrator does with them.
+namespace nova.server
+
+pub bundle Threads = {
+    Facts, Jobs, nova.git.Git, nova.git.Worktrees, nova.server.engine.Engine, nova.server.engine.Realtime, nova.store.Db, nova.store.RunJournal,
+    nova.store.Store, std.os.Libc, std.sys.Fs, std.sys.Process,
+}
+
+priv fn thread_hint(op: nova.protocol.HintOp, t: nova.protocol.Thread) needs { nova.server.engine.Realtime, nova.store.Db } {
+    hint(nova.protocol.TABLE_THREADS, op, t.id, .{ project_id: t.project_id.clone(), thread_id: t.id.clone() })
+}
+
+// --- What waits for the user ---
+
+/// Why a thread needs attention: its oldest open question.
+priv fn request_reason(r: nova.protocol.RuntimeRequest) -> str { trimmed(first_text([r.title.clone(), r.description.clone()])) }
+
+/// Fills in which threads have an open question, and which one.
+priv fn add_attention(mut threads: Vec<nova.protocol.Thread>) needs { nova.store.Db } {
+    if threads.is_empty() { return }
+    let open = nova.store.list_runtime_requests(.{ status: .Pending }) ?? return
+    let reasons: Map<str, str> = Map.new()
+    for r in open { if !reasons.contains(r.thread_id) { reasons.insert(r.thread_id.clone(), request_reason(r)) } }
+    for t in mut threads {
+        t.attention_reason = ""
+        if reasons.get_view(t.id) is .Some(why) {
+            t.needs_attention = true
+            t.attention_reason = why.to_owned()
+        }
+    }
+}
+
+// --- Creating ---
+
+/// Creates a subagent the way `subagent.draft` and `subagent.start` do. Without a prompt it stays a draft.
+priv fn create_managed_subagent(p: nova.protocol.ThreadCreateParams) -> nova.protocol.Thread needs { nova.server.engine.Engine } fails { nova.store.Error } {
+    let made = nova.server.engine.Engine.draft_subagent(.{
+        parent_thread_id: p.parent_thread_id.clone(),
+        title: first_text([p.title.clone(), "Subagent"]),
+        prompt: p.initial_prompt.clone(),
+        host_id: p.host_id.clone(),
+        project_id: p.project_id.clone(),
+        provider_id: p.provider_id.clone(),
+        model_id: p.model_id.clone(),
+        effort: p.effort.clone(),
+        permission_mode: p.permission_mode.clone(),
+    }, .None)?
+    if trimmed(p.initial_prompt).is_empty() { return made.thread }
+    let start = nova.protocol.SubagentStartParams {
+        parent_thread_id: p.parent_thread_id.clone(),
+        ref: made.thread.id.clone(),
+        placement: .Shared,
+        initial_attachments: .{ items: p.attachment_ids.clone() },
+    }
+    if p.worktree_mode == "worktree" && p.worktree_path.is_empty() {
+        start.placement = .Fresh
+        start.base_branch = p.base_branch.clone()
+    } else if !trimmed(p.worktree_path).is_empty() {
+        start.shared_worktree_path = p.worktree_path.clone()
+    }
+    nova.server.engine.Engine.start_subagent(start, .None)?.thread
+}
+
+/// Holds an agent's request to its parent's permissions. Gives the parent's workspace.
+priv fn hold_to_parent(mut p: nova.protocol.ThreadCreateParams) -> str needs { nova.store.Db } fails { nova.rpc.Error } {
+    let ceiling: nova.protocol.PermissionMode = .Supervised
+    let path: str = ""
+    let parent_id = trimmed(first_text([p.parent_thread_id.clone(), p.captain_id.clone()]))
+    if !parent_id.is_empty() {
+        let parent = nova.store.get_thread(parent_id) catch { _ => fail forbidden("parent thread ${nova.protocol.go_quoted(parent_id)} not found") }
+        path = parent.worktree_path.clone()
+        if !trimmed(parent.permission_mode.text()).is_empty() { ceiling = parent.permission_mode.clone() }
+    }
+    if trimmed(p.permission_mode.text()).is_empty() { p.permission_mode = ceiling.clone() }
+    p.permission_mode = within_ceiling(ceiling, p.permission_mode)?
+    path
+}
+
+priv fn create_thread(ctx: nova.rpc.Ctx, given: nova.protocol.ThreadCreateParams) -> nova.protocol.Thread needs { Threads } fails { nova.store.Error, nova.rpc.Error } {
+    let p = given.clone()
+    let agent = ctx.scope is .Agent
+    let parent_path = if agent { hold_to_parent(mut p)? } else { "" }
+    p.project_id = trimmed(p.project_id)
+    p.worktree_mode = trimmed(p.worktree_mode)
+    p.worktree_path = trimmed(p.worktree_path)
+    p.base_branch = trimmed(p.base_branch)
+    if p.kind is .Subagent && p.captain_id.is_empty() && !p.parent_thread_id.is_empty() {
+        let parent = try nova.store.get_thread(p.parent_thread_id)
+        if parent is .Ok(up) && up.captain_id.is_empty() {
+            if !p.worktree_path.is_empty() { p.worktree_path = if agent { agent_workspace(p.worktree_path, parent_path)? } else { existing_dir(p.worktree_path)? } }
+            return create_managed_subagent(p)?
+        }
+    }
+    if agent && !p.worktree_path.is_empty() { p.worktree_path = agent_workspace(p.worktree_path, parent_path)? }
+    let place = choose_workspace(WorkspaceRequest {
+        project_id: p.project_id.clone(),
+        mode: p.worktree_mode.clone(),
+        path: p.worktree_path.clone(),
+        branch: p.base_branch.clone(),
+        title: p.title.clone(),
+        launch_id: p.launch_id.clone(),
+        agent,
+    })?
+    p.worktree_path = place.path.clone()
+    p.worktree_mode = place.mode.clone()
+    p.base_branch = place.branch.clone()
+
+    let shown = nova.protocol.SetupProgressDelta { step: "create_thread", label: if p.kind is .Captain { "Starting Captain" } else { "Starting thread" } }
+    setup_progress(p.launch_id, .{ detail: "Creating thread…", phase: "running", ..shown.clone() })
+    let made = try {
+        let th = nova.store.create_thread(p)?
+        settle_in_worktree(mut th, place.made)?
+        th
+    }
+    let th = match move made {
+        .Ok(t) => t,
+        .Err(e) => {
+            setup_progress(p.launch_id, .{ phase: "error", error: e.text(), ..shown.clone() })
+            fail e
+        },
+    }
+    if !th.worktree_path.is_empty() { let _ = (try nova.server.engine.Engine.scan_thread_artifacts(th)).ok() }
+    if !p.captain_id.is_empty() && !(th.kind is .Captain) { nova.store.add_captain_crew(p.captain_id, th.id) ?? () }
+    hint(nova.protocol.TABLE_THREADS, .Insert, th.id, .{ project_id: th.project_id.clone(), thread_id: th.id.clone(), root_thread_id: th.parent_thread_id.clone() })
+    if !trimmed(p.initial_prompt).is_empty() {
+        // The thread exists either way. A prompt that can't be sent leaves it idle.
+        let _ = (try nova.server.engine.Engine.send_message(ctx.command_id, .{
+            thread_id: th.id.clone(),
+            text: p.initial_prompt.clone(),
+            attachment_ids: p.attachment_ids.clone(),
+            provider_id: th.provider_id.clone(),
+            model_id: th.model_id.clone(),
+            effort: th.effort.clone(),
+            permission_mode: th.permission_mode.clone(),
+        })).ok()
+        th = nova.store.get_thread(th.id) ?? th
+    }
+    setup_progress(p.launch_id, .{ detail: "Thread ready", phase: "done", ..shown.clone() })
+    th
+}
+
+priv fn create_side_thread(ctx: nova.rpc.Ctx, p: nova.protocol.ThreadCreateSideParams) -> nova.protocol.Thread needs { Threads } fails { nova.store.Error } {
+    let up = nova.store.get_thread(p.parent_thread_id)?
+    let side = nova.store.create_thread(.{
+        kind: .SideThread,
+        project_id: up.project_id.clone(),
+        parent_thread_id: up.id.clone(),
+        captain_id: up.captain_id.clone(),
+        title: p.title.clone(),
+        provider_id: up.provider_id.clone(),
+        model_id: up.model_id.clone(),
+        effort: up.effort.clone(),
+        permission_mode: up.permission_mode.clone(),
+        worktree_path: up.worktree_path.clone(),
+        worktree_mode: up.worktree_mode.clone(),
+    })?
+    hint(nova.protocol.TABLE_THREADS, .Insert, side.id, .{ project_id: side.project_id.clone(), thread_id: side.id.clone(), root_thread_id: up.id.clone() })
+    if !trimmed(p.initial_prompt).is_empty() { let _ = (try nova.server.engine.Engine.send_message(ctx.command_id, .{ thread_id: side.id.clone(), text: p.initial_prompt.clone() })).ok() }
+    side
+}
+
+// --- Changing ---
+
+priv fn update_thread(ctx: nova.rpc.Ctx, given: nova.protocol.ThreadUpdateParams) -> nova.protocol.Thread needs { Threads } fails { nova.store.Error, nova.rpc.Error } {
+    let p = given.clone()
+    let agent = ctx.scope is .Agent
+    let moves = p.project_id is .Some(_) || p.worktree_mode is .Some(_) || p.worktree_path is .Some(_) || p.branch is .Some(_) || p.base_branch is .Some(_)
+    let old = if moves || (agent && p.permission_mode is .Some(_)) { nova.store.get_thread(p.id)? } else { nova.protocol.Thread {} }
+    if moves && old.subagent is .Some(_) { fail forbidden("managed subagent placement is fixed") }
+    if agent {
+        if given.permission_mode is .Some(mode) {
+            if trimmed(mode.text()).is_empty() { fail forbidden("agent cannot clear thread permissionMode") }
+            p.permission_mode = .Some(within_ceiling(old.permission_mode, mode)?)
+        }
+    }
+    let made: Option<nova.protocol.Worktree> = if moves { change_workspace(mut p, old, agent)? } else { .None }
+    let th = nova.store.update_thread(p)?
+    if made is .Some(wt) { let _ = keep_worktree(wt, th.id)? }
+    if moves && old.worktree_path != th.worktree_path {
+        if !th.worktree_path.is_empty() { let _ = (try nova.server.engine.Engine.scan_thread_artifacts(th)).ok() }
+        // Its provider process still runs in the old place.
+        if old.active_run_id.is_empty() && !(old.status is .Working | .Waiting) { nova.server.engine.Engine.stop_thread("", .{ thread_id: th.id.clone(), teardown: true }) ?? () }
+    }
+    nova.server.engine.Engine.thread_changed(th.id)
+    thread_hint(.Update, th)
+    th
+}
+
+/// Archives or deletes the subagents below `parent`, then stops `parent` itself if it is one.
+priv fn clean_up_subagents(parent: nova.protocol.Thread, remove: bool) needs { Threads } fails { nova.store.Error } {
+    for t in nova.store.list_thread_children(parent.id)? {
+        if t.subagent is .None || t.parent_thread_id != parent.id || (!remove && t.archived) { continue }
+        if remove { remove_thread(t.id)? } else { let _ = archive_thread(t.id, true)? }
+    }
+    if parent.subagent is .None { return }
+    if !remove { nova.server.engine.Engine.stop_thread("", .{ thread_id: parent.id.clone(), teardown: true })? }
+    nova.server.engine.Engine.cleanup_subagent_worktree(parent, remove)?
+}
+
+priv fn archive_thread(id: str, archived: bool) -> nova.protocol.Thread needs { Threads } fails { nova.store.Error } {
+    if archived { clean_up_subagents(nova.store.get_thread(id)?, false)? }
+    let th = nova.store.set_thread_archived(id, archived)?
+    if archived {
+        if th.subagent is .Some(_) { nova.server.engine.Engine.release_subagent_ancestors(th.parent_thread_id, th.active_run_id) }
+        nova.server.engine.Engine.clear_prompt_suggestion(th.id)
+    }
+    nova.server.engine.Engine.thread_changed(th.id)
+    thread_hint(.Update, th)
+    th
+}
+
+/// Deletes a thread with everything that is kept for it.
+priv fn remove_thread(id: str) needs { Threads } fails { nova.store.Error } {
+    let _ = Jobs.unwatch_captain(id)
+    let th = nova.store.get_thread(id) ?? .{}
+    nova.server.engine.Engine.stop_thread("", .{ thread_id: id.clone(), teardown: true }) ?? ()
+    clean_up_subagents(th, true)?
+    nova.server.engine.Engine.clear_prompt_suggestion(id)
+    nova.server.engine.Engine.forget_thread(id)
+    nova.store.delete_thread(id)?
+    if th.subagent is .Some(_) { nova.server.engine.Engine.release_subagent_ancestors(th.parent_thread_id, th.active_run_id) }
+    remove_thread_visuals(id)
+    nova.store.delete_thread_artifact_blobs(id) ?? ()
+    nova.server.engine.Engine.thread_changed(id)
+    hint(nova.protocol.TABLE_THREADS, .Delete, id, .{ project_id: th.project_id.clone(), thread_id: id.clone() })
+}
+
+// --- Calls ---
+
+/// Threads of this machine. Without a host they come by last change, as lists of several hosts do.
+priv fn list_threads(p: nova.protocol.ThreadListParams) -> nova.protocol.ThreadListResult needs { nova.store.Db } fails { nova.store.Error } {
+    let res = nova.store.list_threads(p)?
+    let items = std.mem.replace<Vec<nova.protocol.Thread>>(mut res.threads.items, [])
+    for t in mut items { if t.host_id.is_empty() { t.host_id = "local" } }
+    add_attention(mut items)
+    if trimmed(p.host_id).is_empty() { items.sort_by { a, b => b.updated_at.cmp(a.updated_at) } }
+    nova.protocol.ThreadListResult { threads: nova.protocol.List.made(move items), total: res.total }
+}
+
+priv fn thread_call(ctx: nova.rpc.Ctx, params: str) -> str needs { Threads } fails { nova.store.Error, nova.rpc.Error } {
+    match ctx.method {
+        "thread.list" => nova.protocol.encode(list_threads(nova.rpc.decode_params<nova.protocol.ThreadListParams>(params)?)?),
+        "thread.get" => {
+            let one: Vec<nova.protocol.Thread> = [nova.store.get_thread(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?]
+            add_attention(mut one)
+            nova.protocol.encode(one[0])
+        },
+        "thread.create" => nova.protocol.encode(create_thread(ctx, nova.rpc.decode_params<nova.protocol.ThreadCreateParams>(params)?)?),
+        "thread.update" => nova.protocol.encode(update_thread(ctx, nova.rpc.decode_params<nova.protocol.ThreadUpdateParams>(params)?)?),
+        "thread.delete" => {
+            remove_thread(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?
+            ok_result()
+        },
+        "thread.archive" => {
+            let p = nova.rpc.decode_params<nova.protocol.ThreadToggleParams>(params)?
+            nova.protocol.encode(archive_thread(p.id, p.value)?)
+        },
+        "thread.pin" => {
+            let p = nova.rpc.decode_params<nova.protocol.ThreadToggleParams>(params)?
+            let th = nova.store.set_thread_pinned(p.id, p.value)?
+            thread_hint(.Update, th)
+            nova.protocol.encode(th)
+        },
+        "thread.settle" => {
+            let p = nova.rpc.decode_params<nova.protocol.ThreadToggleParams>(params)?
+            let th = nova.store.set_thread_settled(p.id, p.value)?
+            nova.server.engine.Engine.thread_changed(th.id)
+            thread_hint(.Update, th)
+            nova.protocol.encode(th)
+        },
+        "thread.markRead" => {
+            let p = nova.rpc.decode_params<nova.protocol.ThreadMarkReadParams>(params)?
+            let th = nova.store.mark_thread_read(p.id, p.unread)?
+            thread_hint(.Update, th)
+            nova.protocol.encode(th)
+        },
+        "thread.createSide" => nova.protocol.encode(create_side_thread(ctx, nova.rpc.decode_params<nova.protocol.ThreadCreateSideParams>(params)?)?),
+        "thread.children" => {
+            let children = nova.store.list_thread_children(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?
+            add_attention(mut children)
+            nova.protocol.encode(nova.protocol.ThreadChildrenResult { children: nova.protocol.List.made(move children) })
+        },
+        "thread.readToolOutput" => {
+            let p = nova.rpc.decode_params<nova.protocol.ThreadReadToolOutputParams>(params)?
+            nova.protocol.encode(nova.store.read_tool_output(p.thread_id, p.item_id, p.offset, p.limit)?)
+        },
+        "thread.fork" => nova.protocol.encode(nova.server.engine.Engine.fork_thread(ctx.command_id, nova.rpc.decode_params<nova.protocol.ThreadForkParams>(params)?)?),
+        "thread.stop" => {
+            nova.server.engine.Engine.stop_thread(ctx.command_id, nova.rpc.decode_params<nova.protocol.ThreadStopParams>(params)?)?
+            ok_result()
+        },
+        "thread.compact" => {
+            nova.server.engine.Engine.compact_thread(ctx.command_id, nova.rpc.decode_params<nova.protocol.ThreadCompactParams>(params)?)?
+            ok_result()
+        },
+        "thread.regenerateTitle" => nova.protocol.encode(nova.server.engine.Engine.regenerate_title(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?),
+        "thread.rollback" => {
+            nova.server.engine.Engine.rollback_thread(ctx.command_id, nova.rpc.decode_params<nova.protocol.ThreadRollbackParams>(params)?)?
+            ok_result()
+        },
+        "thread.contextPreview" => nova.protocol.encode(nova.server.engine.Engine.context_preview(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?),
+        "thread.notify" => {
+            let p = nova.rpc.decode_params<nova.protocol.ThreadNotifyParams>(params)?
+            if trimmed(p.thread_id).is_empty() { fail invalid_request("threadId is required") }
+            let sent = nova.server.engine.Engine.deliver_notification(.{
+                target_thread_id: p.thread_id,
+                from_thread_id: p.from_thread_id,
+                from_title: p.from_title,
+                state: p.state,
+                status: p.status,
+                summary: p.summary,
+                delivery: p.delivery,
+            })?
+            nova.protocol.encode(nova.protocol.ThreadNotifyResult { item: sent.item, result: sent.result })
+        },
+        "thread.promptSuggestion" => {
+            let p = nova.rpc.decode_params<nova.protocol.IDParams>(params)?
+            if trimmed(p.id).is_empty() { fail invalid_request("id is required") }
+            nova.protocol.encode(nova.protocol.ThreadPromptSuggestionResult { suggestion: nova.server.engine.Engine.prompt_suggestion(p.id) })
+        },
+        _ => fail unknown_method(ctx.method),
+    }
+}
+
+/// `thread.*` but `thread.moveHost`, which needs other hosts.
+pub layer ThreadRpc: nova.rpc.Methods needs { nova.rpc.Methods, Threads } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_calls(mut r, ["thread.list", "thread.get", "thread.children", "thread.readToolOutput", "thread.contextPreview", "thread.promptSuggestion"], ["thread.create", "thread.update", "thread.delete", "thread.archive", "thread.pin", "thread.settle", "thread.markRead", "thread.createSide", "thread.fork", "thread.stop", "thread.compact", "thread.regenerateTitle", "thread.rollback", "thread.notify"])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        if !ctx.method.starts_with("thread.") { return nova.rpc.Methods.call(ctx, params)? }
+        try { thread_call(ctx, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            e => fail store_error(e),
+        }
+    }
+    ..
+}

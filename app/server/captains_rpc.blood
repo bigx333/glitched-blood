@@ -1,0 +1,150 @@
+/// Captains: threads that lead a crew of others.
+namespace nova.server
+
+/// The captain's first Drive volume, made if it has none.
+priv fn captain_volume(c: nova.protocol.Thread) -> str needs { nova.server.engine.Realtime, nova.store.Db } fails { nova.store.Error } {
+    let vols = nova.store.list_drive_volumes(.{ scope: .Captain, scope_id: c.id.clone() })?
+    vols.sort_by { a, b => match a.created_at.cmp(b.created_at) { .Equal => a.id.cmp(b.id), o => o } }
+    if !vols.is_empty() { return vols[0].id.clone() }
+    let made = nova.store.create_drive_volume(.{ scope: .Captain, scope_id: c.id.clone(), name: "${first_text([trimmed(c.title), "Captain"])} Drive" })?
+    hint(nova.protocol.TABLE_DRIVE_VOLUMES, .Insert, made.id, .{ volume_id: made.id.clone() })
+    made.id
+}
+
+/// The first message of a new captain.
+priv fn captain_greeting(c: nova.protocol.Thread, project: str, volume_id: str) -> str {
+    let out: str = "You have been launched as a Nova Captain"
+    if !trimmed(project).is_empty() { out.push(" for project `${trimmed(project)}`") }
+    if !trimmed(c.branch).is_empty() { out.push(" on branch `${trimmed(c.branch)}`") }
+    out.push(".\n\nFollow your built-in Captain orchestration instructions:\n")
+    out.push("1. Briefly inspect the workspace and project layout (or note if running in a scratch workspace).\n")
+    let place: str = if volume_id.is_empty() { "" } else { " in Drive volume `$volume_id` via `drive_*`" }
+    out.push("2. Check your Captain Drive documents (`NOTES.md`, `AGENTS.md`, `CREW.md`)$place and initialize them if needed.\n")
+    out.push("3. Introduce yourself concisely and confirm you are ready to coordinate crew threads, issues, and tasks.")
+    out
+}
+
+priv fn create_captain(ctx: nova.rpc.Ctx, given: nova.protocol.CaptainCreateParams) -> nova.protocol.Thread needs { Threads } fails { nova.store.Error, nova.rpc.Error } {
+    let p = given.clone()
+    let agent = ctx.scope is .Agent
+    if agent { p.permission_mode = if trimmed(p.permission_mode.text()).is_empty() { .Supervised } else { within_ceiling(.Supervised, p.permission_mode)? } }
+    p.project_id = trimmed(p.project_id)
+    p.worktree_mode = trimmed(p.worktree_mode)
+    p.worktree_path = trimmed(p.worktree_path)
+    p.branch = trimmed(p.branch)
+    if p.project_id.is_empty() { fail invalid_request("a project is required to create a Captain") }
+    if p.worktree_mode == "scratch" { fail invalid_request("scratch workspace is not allowed for a Captain") }
+    if agent && !p.worktree_path.is_empty() { p.worktree_path = agent_workspace(p.worktree_path, "")? }
+    let place = choose_workspace(WorkspaceRequest {
+        project_id: p.project_id.clone(),
+        mode: p.worktree_mode.clone(),
+        path: p.worktree_path.clone(),
+        branch: p.branch.clone(),
+        title: p.title.clone(),
+        launch_id: p.launch_id.clone(),
+        captain: true,
+        agent,
+    })?
+    p.worktree_path = place.path.clone()
+    p.worktree_mode = place.mode.clone()
+    p.branch = place.branch.clone()
+
+    let shown = nova.protocol.SetupProgressDelta { step: "create_thread", label: "Starting Captain" }
+    setup_progress(p.launch_id, .{ detail: "Creating Captain…", phase: "running", ..shown.clone() })
+    let made = try {
+        let c = nova.store.create_captain(p)?
+        settle_in_worktree(mut c, place.made)?
+        c
+    }
+    let c = match move made {
+        .Ok(t) => t,
+        .Err(e) => {
+            setup_progress(p.launch_id, .{ phase: "error", error: e.text(), ..shown.clone() })
+            fail e
+        },
+    }
+    let volume = captain_volume(c) ?? ""
+    thread_hint(.Insert, c)
+    setup_progress(p.launch_id, .{ detail: "Captain ready", phase: "done", ..shown.clone() })
+    if p.auto_start {
+        let project = (nova.store.get_project(p.project_id) ?? .{}).name
+        Jobs.add(.StartCaptain { captain: c.clone(), prompt: captain_greeting(c, project, volume) })
+    }
+    c
+}
+
+/// A crew change, seen from the captain that has the thread afterwards.
+priv fn crew_hint(thread_id: str, captain_id: str) needs { nova.server.engine.Realtime, nova.store.Db } {
+    hint(nova.protocol.TABLE_THREADS, .Update, thread_id, .{ thread_id: thread_id.clone(), root_thread_id: captain_id.clone() })
+}
+
+priv fn captain_call(ctx: nova.rpc.Ctx, params: str) -> str needs { Threads } fails { nova.store.Error, nova.rpc.Error } {
+    match ctx.method {
+        "captain.list" => {
+            let all_ = nova.store.list_captains()?
+            for c in mut all_ { if c.host_id.is_empty() { c.host_id = "local" } }
+            add_attention(mut all_)
+            nova.protocol.encode(nova.protocol.CaptainListResult { captains: nova.protocol.List.made(move all_) })
+        },
+        "captain.create" => nova.protocol.encode(create_captain(ctx, nova.rpc.decode_params<nova.protocol.CaptainCreateParams>(params)?)?),
+        "captain.update" => {
+            let c = nova.store.update_captain(nova.rpc.decode_params<nova.protocol.CaptainUpdateParams>(params)?)?
+            thread_hint(.Update, c)
+            nova.protocol.encode(c)
+        },
+        "captain.promoteThread" => {
+            let p = nova.rpc.decode_params<nova.protocol.CaptainPromoteThreadParams>(params)?
+            if (try nova.store.get_thread(p.thread_id)) is .Ok(t) { if trimmed(t.project_id).is_empty() { fail invalid_request("a project is required to promote a thread to a Captain") } }
+            let c = nova.store.promote_thread_to_captain(p)?
+            let _ = (try captain_volume(c)).ok()
+            thread_hint(.Update, c)
+            nova.protocol.encode(c)
+        },
+        "captain.demote" => {
+            let c = nova.store.demote_captain(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?
+            thread_hint(.Update, c)
+            nova.protocol.encode(c)
+        },
+        "captain.crewList" => {
+            let crew = nova.store.list_captain_crew(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?
+            add_attention(mut crew)
+            let total = crew.len().to_i64()
+            nova.protocol.encode(nova.protocol.ThreadListResult { threads: nova.protocol.List.made(move crew), total })
+        },
+        "captain.crewAdd" => {
+            let p = nova.rpc.decode_params<nova.protocol.CaptainCrewParams>(params)?
+            nova.store.add_captain_crew(p.captain_id, p.thread_id)?
+            crew_hint(p.thread_id, p.captain_id)
+            ok_result()
+        },
+        "captain.crewRemove" => {
+            let p = nova.rpc.decode_params<nova.protocol.CaptainCrewParams>(params)?
+            nova.store.remove_captain_crew(p.captain_id, p.thread_id)?
+            crew_hint(p.thread_id, p.captain_id)
+            ok_result()
+        },
+        "captain.crewMove" => {
+            let p = nova.rpc.decode_params<nova.protocol.CaptainCrewMoveParams>(params)?
+            nova.store.move_captain_crew(p)?
+            crew_hint(p.thread_id, p.to_captain_id)
+            ok_result()
+        },
+        _ => fail unknown_method(ctx.method),
+    }
+}
+
+/// `captain.*`.
+pub layer CaptainRpc: nova.rpc.Methods needs { nova.rpc.Methods, Threads } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_calls(mut r, ["captain.list", "captain.crewList"], ["captain.create", "captain.update", "captain.promoteThread", "captain.demote", "captain.crewAdd", "captain.crewRemove", "captain.crewMove"])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        if !ctx.method.starts_with("captain.") { return nova.rpc.Methods.call(ctx, params)? }
+        try { captain_call(ctx, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            e => fail store_error(e),
+        }
+    }
+    ..
+}
