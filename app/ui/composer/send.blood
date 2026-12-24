@@ -1,0 +1,173 @@
+/// Sending a message: into the running turn, after it, or as the next one; and what undoes it when
+/// the hub refuses.
+namespace nova.ui.composer
+
+/// How a message reaches an agent that is at work.
+@derive(Copy, Eq, Show)
+pub enum Busy { Steer, Queue }
+
+/// Into the running turn when its provider can take that and the user hasn't chosen to queue. The
+/// hub steers into the provider that runs, whatever the picker says.
+pub fn busy_delivery(app: nova.ui.state.AppState, s: Setup) -> Busy {
+    if app.preferences.queue_while_busy() { return .Queue }
+    let thread = app.find_thread(s.thread_id)
+    if thread is .Some(t) && t.subagent is .Some(_) { return .Queue }
+    let id = ""
+    if thread is .Some(t) && (t.active_run_id != "" || t.status == .Working) { id = t.provider_id.clone() }
+    if id == "" { id = s.provider_id.clone() }
+    if id == "" && thread is .Some(t) { id = t.provider_id.clone() }
+    for p in providers_of(app, s) { if p.id == id { return if p.capabilities.steer_in_flight { .Steer } else { .Queue } } }
+    .Queue
+}
+
+/// A message on its way, and what to take back if it fails.
+@derive(Eq)
+pub struct Sending {
+    pub params: nova.protocol.MessageSendParams
+    pub limit_ns: i64
+    /// The message or queue item shown before the hub confirms it
+    pub shown_id: str = ""
+    pub queued_id: str = ""
+    pub steered: bool = false
+    /// The thread's status before
+    pub was: nova.protocol.ThreadStatus
+    /// Its machine may sleep: a message that fails goes back to the composer
+    pub boat: bool = false
+    pub attachments: Vec<nova.protocol.Attachment> = []
+}
+
+/// Shows a message at once, in the chat or the queue, and returns what to send.
+pub fn begin_send(mut app: nova.ui.state.AppState, s: Setup, text: str, files: [Attached], running: bool) -> Sending {
+    let thread_id = s.thread_id.clone()
+    let attachments = [nova.protocol.Attachment { id: f.id.clone(), thread_id: thread_id.clone(), filename: f.name.clone(), local_path: f.path.clone(), mime_type: f.mime_type.clone(), size: f.size, created_at: app.now } for f in files]
+    let was = match app.find_thread(thread_id) { .Some(t) => t.status.clone(), .None => nova.protocol.ThreadStatus.Idle }
+    let steered = running && busy_delivery(app, s) == .Steer
+    let queue = running && !steered
+    let captain = s.is_captain(app)
+    let out = Sending {
+        params: nova.protocol.MessageSendParams {
+            thread_id: thread_id.clone(), text: text.clone(), attachment_ids: [f.id.clone() for f in files], delivery: if queue { "queue" } else { "auto" }
+            provider_id: s.provider_id.clone(), model_id: s.model_id.clone(), effort: s.effort.clone(), speed: s.speed.clone(), permission_mode: if captain { .FullAccess } else { s.permission.clone() }
+        }
+        limit_ns: app.message_limit(thread_id, nova.ui.backend.default_limit()).ns, steered, was, boat: app.thread_boat_status(thread_id) is .Some(_), attachments: attachments.clone()
+    }
+    if queue {
+        out.queued_id = app.next_id("qm")
+        let position = app.queued.of(thread_id).len().to_i64()
+        app.queued.add(thread_id, nova.protocol.QueuedMessage { id: out.queued_id.clone(), thread_id: thread_id.clone(), text: text.clone(), attachments, mode: "queue", position, created_at: app.now })
+        app.touch(.Messages)
+        return out
+    }
+    out.shown_id = app.next_id("msg-user")
+    let now = app.now
+    app.messages.add(thread_id, nova.protocol.Message { id: out.shown_id.clone(), thread_id: thread_id.clone(), role: .User, status: "complete", text: text.clone(), attachments, active_version: 1, version_count: 1, created_at: now, updated_at: now })
+    app.touch(.Messages)
+    if !steered {
+        let _ = app.thread_errors.remove(thread_id)
+        app.set_thread_status(thread_id, .Working)
+    }
+    out
+}
+
+/// Takes a refused message back.
+pub fn send_failed(mut app: nova.ui.state.AppState, s: Sending, e: nova.ui.backend.CallError) {
+    // Without a daemon there is nobody to complain about, unless it's a machine that sleeps.
+    if !s.boat && e is .Unavailable { return }
+    let id = s.params.thread_id.clone()
+    if !s.steered {
+        if app.find_thread(id) is .Some(t) && t.status == .Working && t.active_run_id == "" { app.set_thread_status(id, s.was) }
+        app.thread_errors.insert(id.clone(), "$e")
+        app.touch(.Threads)
+    }
+    if s.shown_id != "" { app.messages.edit(id) { mut list => drop_message(mut list, s.shown_id) } }
+    if s.queued_id != "" { app.queued.edit(id) { mut list => drop_queued(mut list, s.queued_id) } }
+    app.touch(.Messages)
+    if s.boat { app.save_unsent(id, s.params.text, s.attachments) }
+    let _ = app.toast(.Error, "Failed to send message", "$e")
+}
+
+fn drop_queued(mut list: Vec<nova.protocol.QueuedMessage>, id: str) { list.retain({ m => m.id != id }) }
+priv fn drop_message(mut list: Vec<nova.protocol.Message>, id: str) { list.retain({ m => m.id != id }) }
+
+// The queue.
+
+/// The messages that wait for the turn's end, without the hub's own.
+pub fn queued_messages(app: nova.ui.state.AppState, thread_id: str) -> Vec<nova.protocol.QueuedMessage> {
+    [m.clone() for m in app.queued.of(thread_id) if std.text.lower(nova.ui.state.trimmed(m.mode)) != "notification"]
+}
+
+/// Takes an item from the queue into the chat, as sending it now will. Returns the item.
+pub fn begin_send_now(mut app: nova.ui.state.AppState, thread_id: str, item_id: str) -> Option<nova.protocol.QueuedMessage> {
+    let list = app.queued.of(thread_id)
+    let found: Option<nova.protocol.QueuedMessage> = .None
+    for m in list { if m.id == item_id { found = .Some(m.clone()) } }
+    let .Some(item) = found else { return .None }
+    app.queued.edit(thread_id) { mut list => drop_queued(mut list, item_id) }
+    let now = app.now
+    app.messages.add(thread_id, nova.protocol.Message { id: "msg-steer-$item_id", thread_id: thread_id.clone(), role: .User, status: "complete", text: item.text.clone(), created_at: now, updated_at: now })
+    app.touch(.Messages)
+    .Some(item)
+}
+
+/// Puts it back, if the hub still has it: it may have left the queue before it failed.
+pub fn send_now_failed(mut app: nova.ui.state.AppState, thread_id: str, item_id: str, left: [nova.protocol.QueuedMessage], e: nova.ui.backend.CallError) {
+    app.messages.edit(thread_id) { mut list => drop_message(mut list, "msg-steer-$item_id") }
+    for m in left {
+        if m.id != item_id { continue }
+        let known = false
+        for x in app.queued.of(thread_id) { if x.id == item_id { known = true } }
+        if !known { app.queued.add(thread_id, m.clone()) }
+    }
+    app.touch(.Messages)
+    let _ = app.toast(.Error, "Could not send queued message", "$e")
+}
+
+// The run.
+
+/// Shows the thread as stopped at once; the hub follows.
+pub fn show_stopped(mut app: nova.ui.state.AppState, thread_id: str) {
+    let _ = app.update_thread(thread_id) { mut t =>
+        t.status = .Idle
+        t.active_run_id = ""
+    }
+}
+
+/// Marks in the chat that earlier turns were summarized.
+pub fn show_compacted(mut app: nova.ui.state.AppState, thread_id: str) {
+    let id = app.next_id("msg-compact")
+    let now = app.now
+    app.messages.add(thread_id, nova.protocol.Message {
+        id, thread_id: thread_id.clone(), role: .System, status: "complete", text: "Earlier conversation turns were summarized to keep the active context window focused."
+        parts: [nova.protocol.ContentPart { r#type: "compact", text: "Context compacted" }], created_at: now, updated_at: now
+    })
+    app.touch(.Messages)
+    let _ = app.toast(.Info, "Context compacted", "Earlier turns summarized.")
+}
+
+/// The latest checkpoint of a list.
+pub fn latest_checkpoint(all: [nova.protocol.Checkpoint]) -> Option<str> {
+    if all.len == 0 { return .None }
+    let best = all.len - 1
+    for i in 0..all.len { if all[i].turn_index > all[best].turn_index { best = i } }
+    .Some(all[best].id.clone())
+}
+
+// What Enter does.
+
+@derive(Copy, Eq, Show)
+pub enum SubmitKey {
+    /// Not the composer's
+    Pass,
+    /// Taken, without an effect
+    Take,
+    Send,
+    /// Sends, and goes to the next thread that needs the user
+    SendAndNext,
+}
+
+/// What the key of "send and go on" does. While an input method composes, the key is its own; with
+/// nothing to send, or when it's also the key that allows what a permission card asks, it is left to
+/// others.
+pub fn next_key(composing: bool, has_content: bool, allows: bool) -> SubmitKey {
+    if composing { .Take } else if !has_content || allows { .Pass } else { .SendAndNext }
+}
