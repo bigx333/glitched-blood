@@ -30,18 +30,24 @@ priv fn build_tables() -> Tables needs { Methods, Routes } fails { DuplicateMeth
 priv fn worker_loop(c: Core, t: Tables, w: u64)
     needs { Methods, Routes, Auth, Daemon, Server, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
     while (try c.tokens.recv()) is .Ok(_) {
-        let job = c.queue.with { mut q => queue_next(mut q) }
-        if move job is .Some(j) {
-            let Job { work, lane, slow } = move j
+        loop {
+            let (job, more, grow) = c.queue.with { mut q =>
+                let job = queue_next(mut q)
+                (job, queue_ready(q, 1) > 0, queue_wanted(q) > 0)
+            }
+            if more { wake_worker(c) }
+            if grow { ring(c) }
+            let .Some(j) = move job else { break }
+            let what = running_of(j)
+            let Job { work, .. } = move j
             match move work {
                 .Call { ctx, params, method } => run_call(c, t.registry.methods[method], w, ctx, params),
+                .Door { req, route, stream } => run_door(c, t, w, route, move req, stream),
                 .Http { req, route, stream } => run_http(c, t, w, route, move req, stream),
                 .Ready(s) => Methods.ready(s),
                 .Closed(s) => Methods.closed(s),
             }
-            let (freed, grow) = c.queue.with { mut q => { let n = queue_done(mut q, lane, slow); (n, queue_wanted(q) > 0) } }
-            for _ in 0..freed { let _ = c.tokens.send(0) }
-            if grow { ring(c) }
+            c.queue.with { mut q => queue_done(mut q, what) }
         }
     }
 }
@@ -95,20 +101,33 @@ priv enum Start { Run, Refuse, Drop }
 
 /// Marks a call as running on `w`, unless it was cancelled or its client left meanwhile.
 priv fn start_call(c: Core, s: Stream, w: u64, detached: bool) -> Start {
-    c.peers[s.slot.to_u64()].with { mut p =>
+    let (start, tell) = c.peers[s.slot.to_u64()].with { mut p =>
         let start: Start = if detached { .Run } else { .Drop }
+        let full = has_too_many(p)
         if peer_has(p, s) {
             if p.calls.index_of_opt(s.serial) is .Some(i) {
+                let size: Option<u64> = .None
                 p.calls.with_value_mut(i) { mut call =>
                     start = if call.cancelled { .Refuse } else { .Run }
+                    if !call.is_http { size = .Some(call.size) }
                     call.phase = .Running
                     call.worker = w
                 }
+                if size is .Some(n) {
+                    p.pending -= 1
+                    p.pending_bytes -= n
+                }
             }
         }
-        start
+        // The reactor stopped reading for them.
+        (start, full && !has_too_many(p) && peer_list(mut p))
     }
+    if tell { touch(c, s.slot) }
+    start
 }
+
+/// Whether so many of the connection's calls wait for a worker that it isn't read.
+priv fn has_too_many(p: Peer) -> bool { p.pending >= MAX_PENDING || p.pending_bytes >= MAX_PENDING_BYTES }
 
 /// Removes a finished call and sends its answer.
 priv fn finish_call(c: Core, s: Stream, r: Response) {
@@ -116,7 +135,9 @@ priv fn finish_call(c: Core, s: Stream, r: Response) {
     let tell = c.peers[s.slot.to_u64()].with { mut p =>
         if !peer_has(p, s) { false } else {
             peer_forget(mut p, s)
-            peer_put(mut p, move bytes)
+            let tell = peer_put(mut p, move bytes)
+            hold_back(c, mut p, s.slot)
+            tell
         }
     }
     if tell { touch(c, s.slot) }
@@ -238,21 +259,28 @@ priv fn use_ticket(c: Core, ticket: str, now_ms: u64) -> Option<nova.protocol.Sc
     match found { .Some(t) => if now_ms > t.expires_ms { .None } else { .Some(t.scope.clone()) }, .None => .None }
 }
 
-priv fn run_http(c: Core, t: Tables, w: u64, route: u64, move req: HttpRequest, s: Stream)
-    needs { Routes, Auth, Daemon, Server, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+/// Checks who sends a request, answers it if it's a built-in one, and otherwise lines it up with those
+/// of its kind of client.
+priv fn run_door(c: Core, t: Tables, w: u64, route: u64, move req: HttpRequest, s: Stream)
+    needs { Auth, Daemon, Server, std.sys.Clock, std.sys.Random } {
     if !(start_call(c, s, w, false) is .Run) {
         end_exchange(c, s, .Close)
         return
     }
     let reply = Reply { stream: s, worker: w }
     let r = t.routes.routes[route]
-    if !(r.guard is .Public) {
-        let scope = authenticate(req)
-        if scope is .None || (r.guard is .Full && !(scope is .Some(.Full))) {
-            if scope is .None { reply.error(401, "unauthorized") } else { reply.error(403, "forbidden") }
-            end_exchange(c, s, .NextRequest)
-            return
-        }
+    let scope = authenticate(req)
+    // A body this large is still at the client, and only a route that checks for itself may ask for it.
+    let refused = if scope is .None { !(r.guard is .Public) || (!r.late_body && has_upload(c, s)) } else { false }
+    if refused || (r.guard is .Full && !(scope is .Some(.Full))) {
+        if scope is .None { reply.error(401, "unauthorized") } else { reply.error(403, "forbidden") }
+        end_exchange(c, s, .NextRequest)
+        return
+    }
+    if scope is .Some(x) && !sign_in(c, s, x) {
+        reply.error(503, "too many connections")
+        end_exchange(c, s, .Close)
+        return
     }
     let after: After = .NextRequest
     match route {
@@ -261,7 +289,7 @@ priv fn run_http(c: Core, t: Tables, w: u64, route: u64, move req: HttpRequest, 
             reply.json(if h.ready { 200 } else { 503 }, h.json)
         },
         ROUTE_PAIR => redeem(c, req, reply),
-        ROUTE_TICKET => mint_ticket(c, req, reply),
+        ROUTE_TICKET => mint_ticket(c, scope ?? .Agent, reply),
         ROUTE_SOCKET => { after = open_socket(c, req, reply) },
         ROUTE_SHUTDOWN => {
             reply.json(200, r#"{"ok":true}"#)
@@ -270,17 +298,107 @@ priv fn run_http(c: Core, t: Tables, w: u64, route: u64, move req: HttpRequest, 
             return
         },
         _ => {
-            let _ = stoppable(c, w, s, r.detached) { => { Routes.handle(req, reply); 0u64 } }
-            if exchange_of(c, s) is .Some(x) {
-                if !x.begun { reply.error(500, "internal error") }
-                if x.relay {
-                    let _ = put_bytes(c, s, http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, b"\x03\xe8", .None))
-                    after = .Close
-                }
+            c.peers[s.slot.to_u64()].with { mut p =>
+                if peer_has(p, s) && p.calls.index_of_opt(s.serial) is .Some(i) { p.calls.with_value_mut(i) { mut call => call.phase = .Queued } }
             }
+            let class: Class = match scope { .Some(.Full) => .Full, .Some(_) => .Agent, .None => .Open }
+            enqueue(c, Job { work: .Http { req, route, stream: s }, slow: r.slow, class, owner: owner_of(s.slot, s.gen) })
+            return
         },
     }
     end_exchange(c, s, after)
+}
+
+/// Runs a route's handler for a request that has passed the door.
+priv fn run_http(c: Core, t: Tables, w: u64, route: u64, move req: HttpRequest, s: Stream)
+    needs { Routes, Server, std.tasks.Tasks, std.sys.Clock } {
+    if !(start_call(c, s, w, false) is .Run) {
+        end_exchange(c, s, .Close)
+        return
+    }
+    let reply = Reply { stream: s, worker: w }
+    let r = t.routes.routes[route]
+    if !r.late_body && has_upload(c, s) {
+        match reply.body(req) {
+            .Some(body) => req.body = body,
+            .None => { end_exchange(c, s, .Close); return },
+        }
+    }
+    let after: After = .NextRequest
+    let _ = stoppable(c, w, s, r.detached) { => { Routes.handle(req, reply); 0u64 } }
+    if exchange_of(c, s) is .Some(x) {
+        if !x.begun { reply.error(500, "internal error") }
+        if x.relay {
+            let _ = put_bytes(c, s, http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, b"\x03\xe8", .None))
+            after = .Close
+        }
+    }
+    end_exchange(c, s, after)
+}
+
+/// The connection has shown a valid token, so it is no guest any more. `false` if there are too many
+/// agents already.
+priv fn sign_in(c: Core, s: Stream, scope: nova.protocol.Scope) -> bool {
+    let (ok, tell) = c.peers[s.slot.to_u64()].with { mut p =>
+        if !peer_has(p, s) || p.known { (true, false) } else {
+            let agent = !(scope is .Full)
+            if agent && c.agents.fetch_add(1, .AcqRel) >= c.config.max_agents {
+                let _ = c.agents.fetch_sub(1, .AcqRel)
+                (false, false)
+            } else {
+                p.agent = agent
+                p.known = true
+                (true, peer_list(mut p))
+            }
+        }
+    }
+    if tell { touch(c, s.slot) }
+    ok
+}
+
+/// Whether the request's body is still at the client.
+priv fn has_upload(c: Core, s: Stream) -> bool { c.peers[s.slot.to_u64()].with { mut p => peer_has(p, s) && !(p.upload is .None) } }
+
+/// Fetches the body from the client. The error is the status that says what is wrong with it, or `0`
+/// if the client is gone.
+priv fn take_upload(c: Core, s: Stream, w: u64) -> Result<Vec<u8>, u16> {
+    let body: Vec<u8> = []
+    let first = true
+    loop {
+        let (parts, state, tell) = c.peers[s.slot.to_u64()].with { mut p =>
+            if !peer_has(p, s) { (Vec<Vec<u8>>.new(), Upload.Bad(0), false) } else {
+                let tell = false
+                if first && p.upload is .Held {
+                    p.upload = .Wanted
+                    if p.expects { let _ = peer_put(mut p, std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))) }
+                    let _ = peer_list(mut p)
+                    tell = true
+                }
+                // The reactor stops reading while the inbox is full.
+                let was_full = p.inbox_bytes >= UPLOAD_AHEAD
+                let parts = std.mem.replace<Vec<Vec<u8>>>(mut p.inbox, [])
+                p.inbox_bytes = 0
+                if was_full && peer_list(mut p) { tell = true }
+                let state = p.upload
+                // From now on the handler has it.
+                if state is .Whole { p.upload = .None }
+                (parts, state, tell)
+            }
+        }
+        first = false
+        if tell { touch(c, s.slot) }
+        for part in parts { body.push_bytes(part) }
+        match state {
+            .Bad(status) => return .Err(status),
+            // All that has arrived was in the inbox by the time this said so.
+            .Whole | .None => return .Ok(body),
+            .Held | .Wanted => (),
+        }
+        if parts.is_empty() {
+            if std.tasks.scope_cancelled() { return .Err(0) }
+            let _ = c.workers[w].bell.recv_timeout(200_000_000)
+        }
+    }
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
@@ -322,8 +440,7 @@ priv fn redeem(c: Core, req: HttpRequest, reply: Reply) needs { Daemon, Server, 
     reply.error(status, message)
 }
 
-priv fn mint_ticket(c: Core, req: HttpRequest, reply: Reply) needs { Auth, Server, std.sys.Clock, std.sys.Random } {
-    let scope = authenticate(req) ?? return
+priv fn mint_ticket(c: Core, scope: nova.protocol.Scope, reply: Reply) needs { Server, std.sys.Clock, std.sys.Random } {
     let raw = std.sys.Random.bytes(32) ?? []
     if raw.len() != 32 {
         reply.error(500, "internal error")
@@ -351,6 +468,10 @@ priv fn open_socket(c: Core, req: HttpRequest, reply: Reply) -> After needs { Au
         reply.error(401, "unauthorized")
         return .NextRequest
     }
+    if !sign_in(c, reply.stream, scope) {
+        reply.error(503, "too many connections")
+        return .Close
+    }
     if accept_upgrade(req, reply, protocol) { After.Socket(scope) } else { .NextRequest }
 }
 
@@ -365,19 +486,32 @@ priv fn header_has(req: HttpRequest, name: str, token: str) -> bool {
     false
 }
 
+priv fn quoted_header(req: HttpRequest, name: str) -> str { nova.protocol.go_quoted(req.header(name)) }
+
 /// Answers a WebSocket handshake with `101`, or with the error that says what is wrong with it.
 priv fn accept_upgrade(req: HttpRequest, reply: Reply, protocol: str) -> bool needs { Server, std.sys.Clock } {
-    if !header_has(req, "connection", "upgrade") || !header_has(req, "upgrade", "websocket") {
-        reply.error_with(426, "WebSocket protocol violation: this endpoint only speaks WebSocket", [("Connection", "Upgrade"), ("Upgrade", "websocket")])
+    let how = [("Connection", "Upgrade"), ("Upgrade", "websocket")]
+    if !header_has(req, "connection", "upgrade") {
+        reply.error_with(426, "WebSocket protocol violation: Connection header ${quoted_header(req, "connection")} does not contain Upgrade", how)
+        return false
+    }
+    if !header_has(req, "upgrade", "websocket") {
+        reply.error_with(426, "WebSocket protocol violation: Upgrade header ${quoted_header(req, "upgrade")} does not contain websocket", how)
         return false
     }
     if req.header("sec-websocket-version") != "13" {
-        reply.error_with(400, "unsupported WebSocket protocol version (only 13 is supported)", [("Sec-WebSocket-Version", "13")])
+        reply.error_with(400, "unsupported WebSocket protocol version (only 13 is supported): ${quoted_header(req, "sec-websocket-version")}", [("Sec-WebSocket-Version", "13")])
         return false
     }
-    let accept = http.websocket_accept_key(req.header("sec-websocket-key"))
+    let keys = req.headers.filter({ h => h.0 == "sec-websocket-key" }).len()
+    let accept = if keys == 1 { http.websocket_accept_key(req.header("sec-websocket-key")) } else { "" }
     if accept.len() == 0 {
-        reply.error(400, "WebSocket protocol violation: invalid Sec-WebSocket-Key")
+        let why = match keys {
+            0 => "missing Sec-WebSocket-Key",
+            1 => "invalid Sec-WebSocket-Key ${quoted_header(req, "sec-websocket-key")}, must be a 16 byte base64 encoded string",
+            _ => "multiple Sec-WebSocket-Key headers",
+        }
+        reply.error(400, "WebSocket protocol violation: $why")
         return false
     }
     let headers: Vec<(str, str)> = [("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Accept", accept)]

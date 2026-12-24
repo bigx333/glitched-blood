@@ -1,0 +1,331 @@
+/// What clients can't do to the server and to each other: fill its memory, take all its connections or
+/// keep all its workers. And that slow, honest ones still get through.
+namespace nova.rpc
+
+/// Uploads. `/late` checks its callers itself, and `/held` takes a while before it wants the body.
+priv layer Uploads: Routes needs { Notes, Server, std.sys.Clock } {
+    fn register(mut t: RouteTable) {
+        t.add(Route { method: "POST", path: "/up", max_body: 50_000_000 })
+        t.add(Route { method: "POST", path: "/late", guard: .Public, late_body: true, max_body: 50_000_000 })
+        t.add(Route { method: "POST", path: "/held", late_body: true, max_body: 50_000_000 })
+        t.add(Route { method: "POST", path: "/open", guard: .Public, max_body: 50_000_000 })
+    }
+    fn handle(req: HttpRequest, reply: Reply) {
+        if req.path == "/late" && req.header("x-own") != "yes" { reply.error(401, "who are you"); return }
+        if req.path == "/held" {
+            Notes.add("held")
+            let _ = noted("go", 1)
+        }
+        let body = reply.body(req) ?? return
+        reply.send(200, [], "${req.path} got ${body.len()}")
+    }
+}
+
+/// Methods an agent may call: one that blocks and one with a large answer.
+priv layer Heavy: Methods needs { Methods, Notes, std.tasks.Tasks } {
+    fn register(mut r: Registry) {
+        r.add(Method { name: "t.block", scope: .Agent })
+        r.add(Method { name: "t.big", scope: .Agent })
+        Methods.register(mut r)
+    }
+    fn call(ctx: Ctx, params: str) -> str fails { Error } {
+        match ctx.method {
+            "t.block" => {
+                Notes.add("blocked")
+                let _ = try std.tasks.sleep(std.time.millis(5_000))
+                "1"
+            },
+            "t.big" => {
+                Notes.add("big")
+                "\"${"x".repeat(200_000)}\""
+            },
+            _ => Methods.call(ctx, params)?,
+        }
+    }
+    fn open(ctx: Ctx, params: str) -> Opened fails { Error } { Methods.open(ctx, params)? }
+    fn ready(s: Stream) { Methods.ready(s) }
+    fn closed(s: Stream) { Methods.closed(s) }
+}
+
+@derive(Copy)
+priv enum Attack { Bodies, Guests, Trickle, Agents, Pings, Answers }
+
+/// Runs one check beside a server with these limits, and gives what went wrong.
+priv fn attack(what: Attack, config: ServerConfig) -> str
+    needs { Notes, std.os.Libc, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { http.LiteralLookup, ClientEvents.None, TestAuth("full"), Server.Live(config), TestDaemon, Methods.None, TestMethods, Heavy, Uploads } {
+        let started = try {
+            with_client("full") { c, addr => let r = try run_attack(what, c, addr); if r is .Err(e) { expect(false, "$e") } }?
+            true
+        } catch { _ => false }
+        if !started { return "it didn't start" }
+    }
+    Notes.wrong()
+}
+
+priv fn run_attack(what: Attack, c: Client, addr: str)
+    needs { Notes, Server, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } fails { std.sys.IoError } {
+    match what {
+        .Bodies => send_bodies(addr)?,
+        .Guests => crowd(c, addr)?,
+        .Trickle => trickle(addr)?,
+        .Agents => keep_busy(c, addr)?,
+        .Pings => only_ping(addr)?,
+        .Answers => ask_unread(c, addr)?,
+    }
+}
+
+priv fn dial_raw(addr: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let at = split_host_port(addr) ?? ("", 0u16)
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(at.1), .None)?
+}
+
+/// Sends as much of `total` bytes of `block` as the server takes, until it takes none for 300 ms.
+priv fn pour(fd: std.os.Fd, data: [u8], total: u64) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let block = std.bytes.Bytes.from_vec(data.to_vec())
+    let last = std.bytes.Bytes.from_vec(data[0..total % data.len()].to_vec())
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let sent: u64 = 0
+    let idle: u64 = 0
+    while sent < total && idle < 60 {
+        let from = sent % block.len()
+        match if total - sent <= last.len() - std.num.min<u64>(from, last.len()) { try std.sys.Net.send_from(fd, last, from) } else { try std.sys.Net.send_from(fd, block, from) } {
+            .Ok(n) => { sent += n; idle = 0 },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { break }
+                idle += 1
+                std.sys.Clock.sleep(std.time.millis(5))
+            },
+        }
+    }
+    let _ = try std.sys.Net.set_nonblocking(fd, false)
+    sent
+}
+
+/// What the server sends until it closes, or has been quiet for `ms`.
+priv fn hear(fd: std.os.Fd, ms: u64) -> str needs { std.sys.Net, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let got = std.bytes.Bytes.new()
+    let idle: u64 = 0
+    while idle < ms {
+        match try std.sys.Net.recv_upto(fd, mut got, 1_000_000) {
+            .Ok(0) => break,
+            .Ok(_) => idle = 0,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { break }
+                idle += 5
+                std.sys.Clock.sleep(std.time.millis(5))
+            },
+        }
+    }
+    let _ = try std.sys.Net.set_nonblocking(fd, false)
+    std.text.from_utf8_lossy(got)
+}
+
+priv fn post(path: str, more: str) -> str { "POST $path HTTP/1.1\r\nHost: x\r\n$more\r\n" }
+
+/// Announces and sends 40 MB. Gives how much was taken and the answer.
+priv fn send_40mb(addr: str, path: str, header: str) -> (u64, str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = dial_raw(addr)?
+    let _ = try std.sys.Net.send(fd, post(path, "${header}Content-Length: 40000000\r\n"))
+    let taken = pour(fd, std.bytes.of_str("x".repeat(1_000_000)), 40_000_000)
+    let answer = hear(fd, 1_500)
+    std.sys.Net.close_quiet(move fd)
+    (taken, answer)
+}
+
+priv fn send_bodies(addr: str) needs { Notes, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    for (path, header) in [("/up", ""), ("/up", "Authorization: Bearer nope\r\n"), ("/late", ""), ("/open", "")] {
+        let (taken, answer) = send_40mb(addr, path, header)?
+        expect(taken < 10_000_000 && answer.starts_with("HTTP/1.1 401") && answer.contains("Connection: close"), "$path $header: $taken, ${answer[0..answer.floor_char_boundary(std.num.min<u64>(answer.len(), 60))]}")
+    }
+    for (path, header) in [("/up", "Authorization: Bearer full\r\n"), ("/late", "x-own: yes\r\n"), ("/open", "Authorization: Bearer agent\r\n")] {
+        let (taken, answer) = send_40mb(addr, path, header)?
+        expect(taken == 40_000_000 && answer.ends_with("$path got 40000000"), "$path $header: $taken, $answer")
+    }
+    // No faster than the handler takes it.
+    let fd = dial_raw(addr)?
+    let _ = try std.sys.Net.send(fd, post("/held", "Authorization: Bearer full\r\nContent-Length: 40000000\r\n"))
+    let early = pour(fd, std.bytes.of_str("x".repeat(1_000_000)), 40_000_000)
+    expect(early < 10_000_000 && noted("held", 1), "nobody asked yet: $early")
+    Notes.add("go")
+    let late = pour(fd, std.bytes.of_str("x".repeat(1_000_000)), 40_000_000 - early)
+    expect(hear(fd, 1_500).ends_with("got 40000000"), "all of it in the end: $early $late")
+    std.sys.Net.close_quiet(move fd)
+
+    // A client that asks first is only told to go on once it is known.
+    let asks_first = "Expect: 100-continue\r\nContent-Length: 100000\r\n"
+    let one = dial_raw(addr)?
+    let _ = try std.sys.Net.send(one, post("/up", asks_first))
+    expect(hear(one, 300).starts_with("HTTP/1.1 401"), "refused before it sends")
+    std.sys.Net.close_quiet(move one)
+    let two = dial_raw(addr)?
+    let _ = try std.sys.Net.send(two, post("/up", "Authorization: Bearer full\r\n$asks_first"))
+    expect(hear(two, 300) == "HTTP/1.1 100 Continue\r\n\r\n", "told to go on")
+    let _ = pour(two, std.bytes.of_str("x".repeat(100_000)), 100_000)
+    // Another request on the same connection.
+    let _ = try std.sys.Net.send(two, "${post("/up", "Authorization: Bearer full\r\nContent-Length: 3\r\n")}abc")
+    let both = hear(two, 500)
+    expect(both.contains("got 100000") && both.ends_with("got 3"), "then answered, and the next too: $both")
+    std.sys.Net.close_quiet(move two)
+
+    // Chunks say no length, so the limit counts what comes.
+    let three = dial_raw(addr)?
+    let _ = try std.sys.Net.send(three, post("/up", "Authorization: Bearer full\r\nTransfer-Encoding: chunked\r\n"))
+    let chunk = std.bytes.of_str("f4240\r\n${"x".repeat(1_000_000)}\r\n")
+    let _ = pour(three, chunk, chunk.len() * 60)
+    expect(hear(three, 500).starts_with("HTTP/1.1 413"), "too much")
+    std.sys.Net.close_quiet(move three)
+}
+
+test "a body stays at the client until its token is checked and its handler wants it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, NotesInMemory } { assert attack(.Bodies, ServerConfig {}) == "" }
+}
+
+/// A second client, which takes no part in the first one's troubles.
+priv fn is_served_now(addr: str) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = dial_raw(addr)?
+    let _ = try std.sys.Net.send(fd, "${post("/up", "Authorization: Bearer full\r\nContent-Length: 2\r\n")}hi")
+    let answer = hear(fd, 300)
+    std.sys.Net.close_quiet(move fd)
+    answer.ends_with("/up got 2")
+}
+
+priv fn crowd(c: Client, addr: str) needs { Notes, Server, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    // Signed in before the crowd comes, and then idle.
+    let friend = dial_raw(addr)?
+    let ask = "${post("/up", "Authorization: Bearer full\r\nContent-Length: 2\r\n")}hi"
+    let _ = try std.sys.Net.send(friend, ask)
+    expect(hear(friend, 200).ends_with("got 2"), "a friend")
+    let idle = Vec.new_linear<std.os.Fd>()
+    for _ in 0..40u64 {
+        match move (try dial_raw(addr)) {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.send(fd, "${post("/up", "Content-Length: 60000\r\n")}{")
+                idle.push_linear(move fd)
+            },
+            .Err(e) => expect(false, "$e"),
+        }
+    }
+    std.sys.Clock.sleep(std.time.millis(100))
+    expect(Server.connections() <= 2 + 4, "guests make room for guests: ${Server.connections()}")
+    for _ in 0..5u64 { expect(is_served_now(addr) ?? false, "someone new is served") }
+    let _ = try std.sys.Net.send(friend, ask)
+    expect(hear(friend, 200).ends_with("got 2"), "nobody who signed in had to go")
+    expect((c.call("t.echo", "1", 1_000) ?? "") == "1", "nor the socket")
+    Vec.drain_with<std.os.Fd>(move idle) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.close_quiet(move friend)
+}
+
+test "idle clients without a token can't keep others out" {
+    let config = ServerConfig { max_conns: 12, max_guests: 6, max_guests_each: 4 }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, NotesInMemory } { assert attack(.Guests, config) == "" }
+}
+
+/// Sends a body of 40 bytes, one every 25 ms, and gives how many the server took and its answer.
+priv fn send_slowly(fd: std.os.Fd, token: str) -> (u64, str) needs { std.sys.Net, std.sys.Clock } {
+    let _ = try std.sys.Net.send(fd, post("/up", "${token}Content-Length: 40\r\n"))
+    let sent: u64 = 0
+    while sent < 40 && (try std.sys.Net.send(fd, "x")) is .Ok(_) {
+        sent += 1
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    (sent, hear(fd, 300))
+}
+
+priv fn trickle(addr: str) needs { Notes, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let guest = dial_raw(addr)?
+    let (sent, answer) = send_slowly(guest, "")
+    expect(sent < 40 && answer == "", "a guest's time is up, byte by byte or not: $sent $answer")
+    std.sys.Net.close_quiet(move guest)
+    // Whoever has signed in may take its time, on the same connection and for a large body.
+    let friend = dial_raw(addr)?
+    let token = "Authorization: Bearer full\r\n"
+    let _ = try std.sys.Net.send(friend, "${post("/up", "${token}Content-Length: 2\r\n")}hi")
+    expect(hear(friend, 200).ends_with("got 2"), "signed in")
+    let (all, slow) = send_slowly(friend, token)
+    expect(all == 40 && slow.ends_with("got 40"), "a slow friend: $all $slow")
+    std.sys.Net.close_quiet(move friend)
+    let phone = dial_raw(addr)?
+    let _ = try std.sys.Net.send(phone, post("/up", "${token}Content-Length: 100000\r\n"))
+    for _ in 0..20u64 {
+        let _ = try std.sys.Net.send(phone, "x".repeat(5_000))
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    let heard = hear(phone, 300)
+    expect(heard.ends_with("got 100000"), "a slow upload: $heard")
+    std.sys.Net.close_quiet(move phone)
+}
+
+test "a trickle of bytes doesn't keep a guest's connection, but a slow upload goes on" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, NotesInMemory } { assert attack(.Trickle, ServerConfig { request_ms: 500, head_ms: 400 }) == "" }
+}
+
+/// A raw WebSocket.
+priv fn open_raw(addr: str, token: str) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = dial_raw(addr)?
+    let head = "GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: Bearer $token\r\n\r\n"
+    let _ = try std.sys.Net.send(fd, head)
+    let _ = hear(fd, 100)
+    fd
+}
+
+priv fn asked(id: u64, method: str) -> Vec<u8> { http.ws_encode_frame(true, http.WS_OPCODE_TEXT, "{\"id\":$id,\"method\":\"$method\"}", .Some([1, 2, 3, 4])).into_vec() }
+
+priv fn keep_busy(c: Client, addr: str) needs { Notes, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let first = open_raw(addr, "agent")?
+    defer std.sys.Net.close_quiet(move first)
+    let second = open_raw(addr, "agent")?
+    defer std.sys.Net.close_quiet(move second)
+    for i in 1..=60u64 {
+        let _ = try std.sys.Net.send(first, asked(i, "t.block"))
+        let _ = try std.sys.Net.send(second, asked(i, "t.block"))
+    }
+    expect(noted("blocked", 4), "both agents work")
+    for i in 0..20u64 { expect((c.call("t.echo", "$i", 1_000) ?? "") == "$i", "the user is served") }
+    expect(healthz(addr)?.contains("200 OK"), "and so is /healthz")
+    expect(Notes.count("blocked") == 8, "each agent has its share: ${Notes.count("blocked")}")
+}
+
+test "agents with many slow calls don't keep the user waiting" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, NotesInMemory } { assert attack(.Agents, ServerConfig { max_workers: 16, max_slow: 8 }) == "" }
+}
+
+/// How many answers to calls, and how many pongs, `heard` holds.
+priv fn count_of(heard: str, part: str) -> u64 { heard.split(part).len() - 1 }
+
+priv fn only_ping(addr: str) needs { Notes, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = open_raw(addr, "agent")?
+    let ping = http.ws_encode_frame(true, http.WS_OPCODE_PING, "p".repeat(100), .Some([0, 0, 0, 0])).into_vec()
+    let block = std.bytes.Bytes.new()
+    for _ in 0..10_000u64 { block.push_bytes(ping) }
+    let sent = pour(fd, block, block.len() * 40)
+    expect(sent < 20_000_000, "it stops reading: $sent of ${block.len() * 40}")
+    // It goes on once the pongs are read. What was cut off is completed first.
+    let _ = hear(fd, 300)
+    let cut = sent % ping.len()
+    if cut > 0 { let _ = try std.sys.Net.send(fd, ping[cut..]) }
+    let _ = try std.sys.Net.send(fd, asked(7, "daemon.health"))
+    expect(hear(fd, 500).contains("\"id\":7"), "and answers again")
+    std.sys.Net.close_quiet(move fd)
+}
+
+test "a client that pings and never reads is read no further" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, NotesInMemory } { assert attack(.Pings, ServerConfig { queue_limit: 1_000_000 }) == "" }
+}
+
+priv fn ask_unread(c: Client, addr: str) needs { Notes, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = open_raw(addr, "agent")?
+    for i in 1..=300u64 { let _ = try std.sys.Net.send(fd, asked(i, "t.big")) }
+    std.sys.Clock.sleep(std.time.millis(300))
+    // Five fill the queue, some were running, and the kernel holds a few.
+    let ran = Notes.count("big")
+    expect(ran < 80, "calls whose answers nobody reads don't run: $ran")
+    expect((c.call("t.echo", "1", 1_000) ?? "") == "1", "others are served")
+    expect(count_of(hear(fd, 1_000), "\"id\":") == 300, "once read, all are answered")
+    std.sys.Net.close_quiet(move fd)
+}
+
+test "calls wait while their client leaves its answers unread" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, NotesInMemory } { assert attack(.Answers, ServerConfig { queue_limit: 1_000_000 }) == "" }
+}

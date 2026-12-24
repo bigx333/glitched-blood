@@ -7,12 +7,20 @@ priv const WAKE: u64 = 18_446_744_073_709_551_615
 priv const LISTENER_TOKENS: u64 = 4_294_967_296
 /// The most one connection reads per turn, so that others get theirs.
 priv const READ_PER_TURN: u64 = 262_144
-/// A connection with this many frames held back stops being read.
+/// And before anyone has checked who sends it.
+priv const GUEST_READ: u64 = GUEST_BODY + 8_192
+/// A connection with this many frames held back, or this much in them, stops being read.
 priv const MAX_HELD: u64 = 1_024
 /// A relayed socket whose handler is this far behind stops being read.
 priv const MAX_INBOX_BYTES: u64 = 4_194_304
-/// How long an idle keep-alive connection, or a request body that makes no progress, may last.
+/// How long an idle keep-alive connection, or a signed-in client's request body that makes no progress,
+/// may last.
 priv const IDLE_MS: u64 = 120_000
+/// How long, and how much, a client may go on sending after an answer that came before the whole request.
+priv const LINGER_MS: u64 = 1_000
+priv const LINGER_BYTES: u64 = 1_048_576
+/// How long listeners rest when there are no file descriptors left.
+priv const REST_MS: u64 = 100
 priv const HEAD_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 65_536, max_headers: 256 }
 
 @derive(std.Eq, Copy)
@@ -23,6 +31,8 @@ priv enum Phase {
     Head,
     /// Reading a request body.
     Body,
+    /// A worker is answering, and gets the body as it takes it.
+    Upload,
     /// A worker is answering.
     Busy,
     /// An RPC socket.
@@ -31,13 +41,14 @@ priv enum Phase {
     Relay,
     /// Writing what is left, then closing.
     Flushing,
+    /// Everything is written; the client's last bytes are thrown away.
+    Lingering,
 }
 
 /// A request whose body is still arriving.
 priv struct Incoming {
     req: HttpRequest,
     route: u64,
-    slow: bool,
     detached: bool,
     max_body: u64,
     /// Body bytes still to come, unless it's chunked.
@@ -52,6 +63,18 @@ priv struct Conn {
     gen: u32 = 0,
     listener: u64 = 0,
     ip: str = "",
+    /// What stands for one client among the guests: [[network_of]] `ip`.
+    net: str = "",
+    /// Counts connections, so that the oldest can be told.
+    age: u64 = 0,
+    /// Copied from [[Peer]]. Others are guests.
+    known: bool = false,
+    /// When this request began to arrive, or `0`.
+    began: u64 = 0,
+    /// Close with [[Phase.Lingering]].
+    linger: bool = false,
+    /// Bytes thrown away since then.
+    thrown: u64 = 0,
     rx: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// How far the search for the end of the head has come.
     scan: u64 = 0,
@@ -69,6 +92,7 @@ priv struct Conn {
     /// Requests behind an opening barrier stream.
     held: Vec<Request> = [],
     held_at: u64 = 0,
+    held_bytes: u64 = 0,
     barrier: bool = false,
     /// Bytes came while a request was being answered: another one, so nothing more is read until then.
     /// Go's server does the same, and so doesn't notice if the client leaves after that.
@@ -91,6 +115,12 @@ priv struct Reactor {
     free: Vec<u64>,
     listeners: Vec<NewListener>,
     now: u64,
+    /// No slot from here up was ever used.
+    high: u64,
+    guests: u64,
+    ages: u64,
+    /// When the listeners are watched again, or `0`.
+    rest_until: u64,
 }
 
 pub enum ServeError {
@@ -122,8 +152,8 @@ priv fn run_server(c: Core, t: Tables)
     let spare = std.tasks.Tasks.carrier_limit()
     let cap = std.num.max<u64>(if spare > 32 { (spare - 32) / 2 } else { 2 }, 2)
     c.queue.with { mut q =>
-        q.max_workers = std.num.min<u64>(q.max_workers, cap)
-        q.max_slow = std.num.min<u64>(q.max_slow, std.num.max<u64>(q.max_workers / 2, 1))
+        let workers = std.num.min<u64>(c.config.max_workers, cap)
+        q.shares = shares_of(workers, std.num.min<u64>(c.config.max_slow, std.num.max<u64>(workers / 2, 1)))
     }
     let r = open_reactor(c)?
     let failure: Option<std.sys.IoError> = scope {
@@ -172,13 +202,13 @@ priv fn open_reactor(c: Core) -> Reactor needs { std.sys.Poll } fails { std.sys.
         conns.push(Conn {})
         free.push(n - 1 - i)
     }
-    Reactor { poller, fds, conns, free, listeners: Vec.new_linear<NewListener>(), now: 0 }
+    Reactor { poller, fds, conns, free, listeners: Vec.new_linear<NewListener>(), now: 0, high: 0, guests: 0, ages: 0, rest_until: 0 }
 }
 
 priv fn close_reactor(c: Core, move r: Reactor) needs { std.sys.Net, std.sys.Poll } {
     let old = c.waker.with { mut slot => std.mem.replace<Option<std.sys.Waker>>(mut slot, .None) }
     if move old is .Some(w) { w.release() }
-    let Reactor { poller, fds, conns: _, free: _, listeners, now: _ } = move r
+    let Reactor { poller, fds, listeners, .. } = move r
     let _ = try std.sys.Poll.close(mut poller)
     close_listeners(move listeners)
     Vec.drain_with<Option<std.os.Fd>>(move fds) { move fd =>
@@ -216,8 +246,9 @@ priv fn take_touched(c: Core) -> Vec<u64> {
 }
 
 priv fn next_timeout(r: Reactor) -> Option<u64> needs { std.sys.Clock } {
-    let first = std.u64.MAX
-    for conn in r.conns {
+    let first = if r.rest_until > 0 { r.rest_until } else { std.u64.MAX }
+    for i in 0..r.high {
+        let conn = r.conns[i]
         if !(conn.phase is .Free) && conn.deadline > 0 && conn.deadline < first { first = conn.deadline }
     }
     if first == std.u64.MAX { return .None }
@@ -226,10 +257,11 @@ priv fn next_timeout(r: Reactor) -> Option<u64> needs { std.sys.Clock } {
 }
 
 priv fn expire(c: Core, mut r: Reactor) needs { std.sys.Net, std.sys.Poll } {
-    for i in 0..r.conns.len() {
+    for i in 0..r.high {
         let conn = r.conns[i]
         if !(conn.phase is .Free) && conn.deadline > 0 && conn.deadline <= r.now { drop_conn(c, mut r, i) }
     }
+    if r.rest_until > 0 && r.now >= r.rest_until { rest_listeners(mut r, false) }
 }
 
 // Listeners and accepting
@@ -272,13 +304,72 @@ priv fn accept_all(c: Core, mut r: Reactor, id: u64) needs { std.sys.Net, std.sy
     for _ in 0..64u64 {
         match try std.sys.Net.accept_nonblocking(r.listeners[at].fd) {
             .Ok(fd) => admit(c, mut r, id, move fd),
-            .Err(_) => return,
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock { return }
+                if e.is_interrupted() || is_aborted(e) { continue }
+                // Most likely there are no file descriptors left. A guest's may do; otherwise the
+                // listeners rest, as they would be reported again at once.
+                if !send_guest_away(c, mut r, "") { rest_listeners(mut r, true); return }
+            },
         }
     }
 }
 
+/// Whether the client left before its connection was accepted.
+priv fn is_aborted(e: std.sys.IoError) -> bool { match e.kind { .Other { code } => code == std.os.ECONNABORTED, _ => false } }
+
+/// Stops watching the listeners for a moment, or watches them again.
+priv fn rest_listeners(mut r: Reactor, rest: bool) needs { std.sys.Poll } {
+    for i in 0..r.listeners.len_linear() {
+        let token = std.sys.Token { raw: LISTENER_TOKENS + r.listeners[i].id }
+        let _ = if rest { try std.sys.Poll.deregister_fd(mut r.poller, r.listeners[i].fd.borrow()) }
+            else { try std.sys.Poll.register_fd(mut r.poller, r.listeners[i].fd.borrow(), token, std.sys.Interest.of(.Readable)) }
+    }
+    r.rest_until = if rest { r.now + REST_MS } else { 0 }
+}
+
+/// Closes the guest that came first, of those from `net` or, with `""`, of those from the network with
+/// the most. Not one that is being answered. `false` if there is none.
+///
+/// Which guests are honest can't be told. But an honest one shows its token in its first request, so
+/// it's one of the youngest, and a network that sends many only drives out its own.
+priv fn send_guest_away(c: Core, mut r: Reactor, net: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let by_net: Map<str, (u64, u64)> = Map.new()
+    for i in 0..r.high {
+        let conn = r.conns[i]
+        if conn.phase is .Free || conn.known || (net.len() > 0 && conn.net != net) || is_served(c, i) { continue }
+        let (n, oldest) = by_net.lookup(conn.net) ?? (0, i)
+        by_net.insert(conn.net.clone(), (n + 1, if conn.age < r.conns[oldest].age { i } else { oldest }))
+    }
+    let most: Option<(u64, u64)> = .None
+    by_net.for_each { _, x => if most is .None || (most ?? (0, 0)).0 < x.0 { most = .Some(x) } }
+    let .Some(x) = most else { return false }
+    drop_conn(c, mut r, x.1)
+    true
+}
+
+/// Whether the connection has shown a token by now, or a worker is at it.
+priv fn is_served(c: Core, i: u64) -> bool { c.peers[i].with { mut p => p.known || p.calls.len() > 0 } }
+
+/// Makes room for a guest from `net`. `false` if there is none to make.
+priv fn has_room_for(c: Core, mut r: Reactor, net: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if r.guests >= c.config.max_guests_each {
+        let same: u64 = 0
+        for i in 0..r.high { if !(r.conns[i].phase is .Free) && !r.conns[i].known && r.conns[i].net == net { same += 1 } }
+        if same >= c.config.max_guests_each { return send_guest_away(c, mut r, net) }
+    }
+    if r.guests >= c.config.max_guests || r.free.is_empty() { return send_guest_away(c, mut r, "") }
+    true
+}
+
 /// Gives a new connection a slot.
 priv fn admit(c: Core, mut r: Reactor, listener: u64, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let ip = peer_ip(fd)
+    let net = network_of(ip)
+    if !has_room_for(c, mut r, net) {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
     let slot = (try r.free.pop()).ok() ?? {
         std.sys.Net.close_quiet(move fd)
         return
@@ -289,7 +380,6 @@ priv fn admit(c: Core, mut r: Reactor, listener: u64, move fd: std.os.Fd) needs 
         return
     }
     keep_alive(fd)
-    let ip = peer_ip(fd)
     let old = std.mem.replace<Option<std.os.Fd>>(mut r.fds[slot], .Some(move fd))
     if move old is .Some(f) { std.sys.Net.close_quiet(move f) }
     let gen = c.peers[slot].with { mut p =>
@@ -297,8 +387,19 @@ priv fn admit(c: Core, mut r: Reactor, listener: u64, move fd: std.os.Fd) needs 
         p = Peer { gen, open: true, calls: Map.new(), ids: Map.new() }
         gen
     }
-    r.conns[slot] = Conn { phase: .Head, gen, listener, ip, watching: 1, deadline: r.now + c.config.head_ms }
+    r.ages += 1
+    r.guests += 1
+    r.high = std.num.max<u64>(r.high, slot + 1)
+    r.conns[slot] = Conn { phase: .Head, gen, listener, ip, net, age: r.ages, watching: 1, began: r.now, deadline: r.now + c.config.head_ms }
     let _ = c.open_conns.fetch_add(1, .Relaxed)
+}
+
+/// An IPv4 address, or the first half of an IPv6 one: the rest is a client's to choose.
+priv fn network_of(ip: str) -> str {
+    match try std.sys.IpAddr.parse(ip) {
+        .Ok(.V6(six)) => std.enc.hex_str(six.octets()[0..8]),
+        _ => ip.clone(),
+    }
 }
 
 /// The client's address, or `""` if it can't be told.
@@ -311,7 +412,8 @@ priv fn peer_ip(fd: std.os.Fd) -> str needs { std.os.Libc } {
         .Ok(.V6 { ip, .. }) => {
             // An IPv4 client of a listener for both families.
             let text = ip.text()
-            if text.starts_with("::ffff:") && text.contains(".") { text["::ffff:".len()..].clone() } else { text }
+            if text.starts_with("::ffff:") && text.contains(".") { return text["::ffff:".len()..].clone() }
+            text
         },
         .Err(_) => "",
     }
@@ -339,6 +441,7 @@ priv fn drop_conn(c: Core, mut r: Reactor, i: u64) needs { std.sys.Net, std.sys.
         let _ = try std.sys.Poll.deregister_fd(mut r.poller, fd.borrow())
         std.sys.Net.close_quiet(move fd)
     }
+    if !r.conns[i].known { r.guests -= 1 }
     r.conns[i] = Conn {}
     r.free.push(i)
     let _ = c.open_conns.fetch_sub(1, .Relaxed)
@@ -350,6 +453,11 @@ priv fn end_peer(c: Core, i: u64) {
         p.open = false
         p.out.clear()
         p.inbox.clear()
+        p.upload = .None
+        let_go(c, mut p, i.to_u32())
+        if p.agent { let _ = c.agents.fetch_sub(1, .AcqRel) }
+        p.agent = false
+        p.known = false
         p.ids.clear()
         (p.gen, std.mem.replace<Map<u64, Call>>(mut p.calls, Map.new()))
     }
@@ -367,12 +475,16 @@ priv fn end_peer(c: Core, i: u64) {
 
 /// Reads what has arrived and hands it to the connection's protocol.
 priv fn read_conn(c: Core, t: Tables, mut r: Reactor, i: u64) needs { std.sys.Net, std.sys.Poll } {
-    let busy = r.conns[i].phase is .Busy
+    let phase = r.conns[i].phase
+    let busy = phase is .Busy
     if busy && r.conns[i].next_came { return }
+    // An upload that nobody asked for yet stays at the client.
+    if phase is .Upload && is_paused(c, r.conns[i], i) { return }
+    let most = if phase is .Socket || phase is .Relay || phase is .Upload { READ_PER_TURN } else { std.u64.saturating_sub(GUEST_READ, r.conns[i].rx.len()) }
     let got: u64 = 0
-    while got < READ_PER_TURN {
+    while got < most {
         let step = match r.fds[i] {
-            .Some(fd) => try std.sys.Net.recv_upto(fd, mut r.conns[i].rx, READ_PER_TURN - got),
+            .Some(fd) => try std.sys.Net.recv_upto(fd, mut r.conns[i].rx, most - got),
             .None => return,
         }
         match step {
@@ -389,6 +501,10 @@ priv fn read_conn(c: Core, t: Tables, mut r: Reactor, i: u64) needs { std.sys.Ne
         }
     }
     if busy && got > 0 { r.conns[i].next_came = true }
+    if phase is .Lingering {
+        r.conns[i].rx.clear()
+        r.conns[i].thrown += got
+    }
     parse(c, t, mut r, i)
     after_eof(c, mut r, i)
 }
@@ -427,8 +543,9 @@ priv fn parse(c: Core, t: Tables, mut r: Reactor, i: u64) {
         let more = match r.conns[i].phase {
             .Head => parse_head(c, t, mut r, i),
             .Body => parse_body(c, mut r, i),
+            .Upload => parse_upload(c, mut r, i),
             .Socket | .Relay => parse_frames(c, t, mut r, i),
-            .Free | .Busy | .Flushing => false,
+            .Free | .Busy | .Flushing | .Lingering => false,
         }
         if !more { break }
     }
@@ -444,6 +561,7 @@ priv fn refuse(c: Core, mut r: Reactor, i: u64, status: u16, message: str, extra
     if !head_only { out.push_str(body) }
     let _ = c.peers[i].with { mut p => peer_put(mut p, move out) }
     r.conns[i].phase = .Flushing
+    r.conns[i].linger = true
     r.conns[i].deadline = r.now + c.config.head_ms
     r.conns[i].rx.clear()
 }
@@ -452,7 +570,10 @@ priv fn parse_head(c: Core, t: Tables, mut r: Reactor, i: u64) -> bool {
     match http.next_head(r.conns[i].rx, mut r.conns[i].scan, HEAD_LIMITS) {
         .More => {
             // An idle connection may stay longer than a head that has started to arrive.
-            if r.conns[i].rx.len() > 0 && r.conns[i].deadline > r.now + c.config.head_ms { r.conns[i].deadline = r.now + c.config.head_ms }
+            if r.conns[i].rx.len() > 0 && r.conns[i].began == 0 {
+                r.conns[i].began = r.now
+                r.conns[i].deadline = r.now + c.config.head_ms
+            }
             false
         },
         .Refused { status, .. } => {
@@ -492,6 +613,7 @@ priv fn read_request(rx: std.bytes.Bytes, head: http.RequestHead, ip: str) -> Ht
 /// Routes a request whose head has arrived.
 priv fn start_request(c: Core, t: Tables, mut r: Reactor, i: u64, move req: HttpRequest, head: http.RequestHead) -> bool {
     let head_only = head.method is .Head
+    if r.conns[i].began == 0 { r.conns[i].began = r.now }
     match route_find(t.routes, req.method, req.path) {
         .Missing => { refuse(c, mut r, i, 404, "404 page not found", [], head_only); false },
         .WrongMethod { allow } => { refuse(c, mut r, i, 405, "Method Not Allowed", [("Allow", allow)], head_only); false },
@@ -505,12 +627,26 @@ priv fn start_request(c: Core, t: Tables, mut r: Reactor, i: u64, move req: Http
             req.route = to.path.clone()
             let x = Exchange { head_only, close: !head.keep_alive, old: head.minor == 0 }
             let chunks: Option<http.ChunkedDecoder> = if head.chunked { .Some(http.ChunkedDecoder.new()) } else { .None }
-            if head.expect_continue && (head.chunked || head.content_length > 0) {
-                let _ = c.peers[i].with { mut p => peer_put(mut p, std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))) }
+            let expects = head.expect_continue && (head.chunked || head.content_length > 0)
+            if to.max_body > GUEST_BODY && (head.chunked || head.content_length > GUEST_BODY) {
+                // First the token, then the body.
+                let s = track_request(c, mut r, i, x, to.detached)
+                c.peers[i].with { mut p =>
+                    p.upload = .Held
+                    p.expects = expects
+                }
+                r.conns[i].incoming = .Some(Incoming { req: HttpRequest { method: "", path: "" }, route, detached: to.detached, max_body: to.max_body, left: head.content_length, chunks, x })
+                r.conns[i].phase = .Upload
+                r.conns[i].left_over = true
+                r.conns[i].deadline = 0
+                enqueue(c, Job { work: .Door { req, route, stream: s }, class: .Door })
+                return false
             }
-            r.conns[i].incoming = .Some(Incoming { req, route, slow: to.slow, detached: to.detached, max_body: to.max_body, left: head.content_length, chunks, x })
+            if expects { let _ = c.peers[i].with { mut p => peer_put(mut p, std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))) } }
+            r.conns[i].incoming = .Some(Incoming { req, route, detached: to.detached, max_body: to.max_body, left: head.content_length, chunks, x })
             r.conns[i].phase = .Body
-            r.conns[i].deadline = r.now + IDLE_MS
+            // Fixed for a guest: one that sends a byte now and then mustn't stay for longer.
+            r.conns[i].deadline = if r.conns[i].known { r.now + IDLE_MS } else { r.conns[i].began + c.config.request_ms }
             true
         },
     }
@@ -544,19 +680,76 @@ priv fn parse_body(c: Core, mut r: Reactor, i: u64) -> bool {
         inc.req.body.push_bytes(r.conns[i].rx.view_range(0, take))
         r.conns[i].rx.consume(take)
         inc.left -= take
-        if take > 0 { r.conns[i].deadline = r.now + IDLE_MS }
+        if take > 0 && r.conns[i].known { r.conns[i].deadline = r.now + IDLE_MS }
         if inc.left > 0 {
             r.conns[i].incoming = .Some(move inc)
             return false
         }
     }
-    let Incoming { req, route, slow, detached, max_body: _, left: _, chunks: _, x } = move inc
-    let serial = c.serials.fetch_add(1, .Relaxed)
-    let s = c.peers[i].with { mut p => peer_track(mut p, i.to_u32(), serial, Call { id: 0, http: x, is_http: true, detached }) }
+    let Incoming { req, route, detached, max_body: _, left: _, chunks: _, x } = move inc
+    let s = track_request(c, mut r, i, x, detached)
     r.conns[i].phase = .Busy
     r.conns[i].next_came = false
     r.conns[i].deadline = 0
-    enqueue(c, Job { work: .Http { req, route, stream: s }, slow })
+    enqueue(c, Job { work: .Door { req, route, stream: s }, class: .Door })
+    false
+}
+
+priv fn track_request(c: Core, mut r: Reactor, i: u64, x: Exchange, detached: bool) -> Stream {
+    let serial = c.serials.fetch_add(1, .Relaxed)
+    r.conns[i].began = 0
+    c.peers[i].with { mut p => peer_track(mut p, i.to_u32(), serial, Call { id: 0, http: x, is_http: true, detached }) }
+}
+
+/// Hands the handler as much of its body as it has room for.
+priv fn parse_upload(c: Core, mut r: Reactor, i: u64) -> bool {
+    if is_paused(c, r.conns[i], i) {
+        r.conns[i].left_over = true
+        return false
+    }
+    r.conns[i].left_over = false
+    let inc = std.mem.replace<Option<Incoming>>(mut r.conns[i].incoming, .None) ?? return false
+    let state: Upload = .Wanted
+    let part = std.bytes.Bytes.new()
+    if inc.chunks is .Some(d) {
+        let decoder = d
+        let line_off: u64 = 0
+        let (used, problem): (u64, u16) = try {
+            (decoder.feed_bounded_line(r.conns[i].rx, mut part, inc.max_body, mut line_off)?, 0u16)
+        } catch {
+            http.BodyTooLarge { .. } => (0u64, 413u16),
+            http.BadReply { .. } => (0u64, 400u16),
+        }
+        r.conns[i].rx.consume(used)
+        // `max_body` is what may still come.
+        inc.max_body = std.u64.saturating_sub(inc.max_body, part.len())
+        inc.chunks = .Some(decoder)
+        if problem != 0 { state = .Bad(problem) } else if decoder.is_done() { state = .Whole }
+    } else {
+        let take = std.num.min<u64>(inc.left, r.conns[i].rx.len())
+        part.push_bytes(r.conns[i].rx.view_range(0, take))
+        r.conns[i].rx.consume(take)
+        inc.left -= take
+        if inc.left == 0 { state = .Whole }
+    }
+    if part.len() > 0 { r.conns[i].deadline = r.now + IDLE_MS }
+    let wake = c.peers[i].with { mut p =>
+        p.inbox_bytes += part.len()
+        if part.len() > 0 { p.inbox.push(part.into_vec()) }
+        p.upload = state
+        running_worker(p)
+    }
+    if wake is .Some(w) { let _ = c.workers[w].bell.try_send(0) }
+    if state is .Whole {
+        r.conns[i].phase = .Busy
+        r.conns[i].next_came = false
+        r.conns[i].deadline = 0
+    } else if state is .Bad(_) {
+        // Nothing more is read. The handler answers.
+        r.conns[i].deadline = 0
+    } else {
+        r.conns[i].incoming = .Some(move inc)
+    }
     false
 }
 
@@ -594,10 +787,18 @@ priv fn parse_frames(c: Core, t: Tables, mut r: Reactor, i: u64) -> bool {
     false
 }
 
-/// Whether the connection takes no more input for now.
+/// Whether the connection takes no more input for now: its handler or the workers are behind, or its
+/// client doesn't read what it gets.
 priv fn is_paused(c: Core, conn: Conn, i: u64) -> bool {
-    if conn.held.len() - conn.held_at >= MAX_HELD { return true }
-    conn.phase is .Relay && c.peers[i].with({ mut p => p.inbox_bytes >= MAX_INBOX_BYTES })
+    let limit = c.config.queue_limit
+    match conn.phase {
+        .Socket => conn.held.len() - conn.held_at >= MAX_HELD || conn.held_bytes >= MAX_PENDING_BYTES
+            || c.peers[i].with({ mut p => p.queued >= limit || has_too_many(p) }),
+        .Relay => c.peers[i].with { mut p => p.queued >= limit || p.inbox_bytes >= MAX_INBOX_BYTES },
+        .Upload => c.peers[i].with { mut p => !(p.upload is .Wanted) || p.inbox_bytes >= UPLOAD_AHEAD },
+        .Lingering => conn.thrown >= LINGER_BYTES,
+        _ => false,
+    }
 }
 
 /// Handles one frame. `false` once the connection is closing.
@@ -654,7 +855,10 @@ priv fn on_message(c: Core, t: Tables, mut r: Reactor, i: u64, data: [u8]) {
         if is_blank(line) { continue }
         match try Request.parse(line) {
             .Ok(req) => {
-                if r.conns[i].barrier { r.conns[i].held.push(move req) } else { on_request(c, t, mut r, i, move req) }
+                if r.conns[i].barrier {
+                    r.conns[i].held_bytes += req.params.len()
+                    r.conns[i].held.push(move req)
+                } else { on_request(c, t, mut r, i, move req) }
             },
             .Err(_) => {
                 let bytes = response_message(Response { id: 0, err: .Some(Error.new(CODE_INVALID_REQUEST, "malformed json frame")) })
@@ -697,13 +901,18 @@ priv fn on_request(c: Core, t: Tables, mut r: Reactor, i: u64, move req: Request
     }
     let m = t.registry.methods[ix]
     let serial = c.serials.fetch_add(1, .Relaxed)
-    let call = Call { id: req.id, detached: m.detached, barrier: m.barrier, window: m.window }
-    let s = c.peers[i].with { mut p => peer_track(mut p, i.to_u32(), serial, move call) }
+    let call = Call { id: req.id, detached: m.detached, barrier: m.barrier, window: m.window, size: req.params.len() }
+    let s = c.peers[i].with { mut p =>
+        p.pending += 1
+        p.pending_bytes += call.size
+        peer_track(mut p, i.to_u32(), serial, move call)
+    }
     if s.gen != gen { return }
     if m.barrier { r.conns[i].barrier = true }
     let lane = if m.lane.len() > 0 { lane_key(m.lane, req.params) } else { "" }
+    let full = scope.clone()
     let Request { id: _, method: name, params, command_id, cancel: _, ack: _ } = move req
-    enqueue(c, Job { work: .Call { ctx: Ctx { method: name, scope, command_id, stream: s }, params, method: ix }, lane, slow: m.slow })
+    enqueue(c, Job { work: .Call { ctx: Ctx { method: name, scope, command_id, stream: s }, params, method: ix }, lane, slow: m.slow, class: if full is .Full { .Full } else { .Agent }, owner: owner_of(s.slot, s.gen) })
 }
 
 /// The value of string param `field`, prefixed with its name so that two params can't share a lane.
@@ -772,19 +981,33 @@ priv fn ack_stream(c: Core, i: u64, id: u64, credits: u64) {
 /// the next request or closes, and sets what the poller watches.
 priv fn advance(c: Core, t: Tables, mut r: Reactor, i: u64) needs { std.sys.Net, std.sys.Poll } {
     loop {
+        if r.conns[i].phase is .Free { return }
         if !write_conn(c, mut r, i) { drop_conn(c, mut r, i); return }
         let idle = r.conns[i].tx_from == r.conns[i].tx.len()
         let step = c.peers[i].with { mut p => peer_step(mut p, idle) }
+        if step.known && !r.conns[i].known {
+            r.conns[i].known = true
+            r.guests -= 1
+        }
+        if step.linger { r.conns[i].linger = true }
         if step.barrier_done { release_held(c, t, mut r, i) }
         match step.after {
             .Nothing => {
-                if r.conns[i].phase is .Flushing && idle && is_finished(c, i) { drop_conn(c, mut r, i); return }
+                if r.conns[i].phase is .Flushing && idle && is_finished(c, i) {
+                    if !linger_on(c, mut r, i) { return }
+                    break
+                }
                 if r.conns[i].left_over && !is_paused(c, r.conns[i], i) {
-                    // Nothing may arrive any more to have these frames looked at.
+                    // Nothing may arrive any more to have these bytes looked at. Whoever stops at them again
+                    // says so again.
+                    r.conns[i].left_over = false
                     parse(c, t, mut r, i)
                 } else if !step.barrier_done && !step.more { break }
             },
-            .Close => { drop_conn(c, mut r, i); return },
+            .Close => {
+                if !linger_on(c, mut r, i) { return }
+                break
+            },
             .NextRequest => {
                 if c.stopping.load(.Acquire) { drop_conn(c, mut r, i); return }
                 r.conns[i].phase = .Head
@@ -804,13 +1027,12 @@ priv fn advance(c: Core, t: Tables, mut r: Reactor, i: u64) needs { std.sys.Net,
                 parse(c, t, mut r, i)
             },
         }
-        if r.conns[i].phase is .Free { return }
     }
     watch(c, mut r, i)
 }
 
 /// What the reactor takes off a connection's list with it.
-priv struct Step { after: After, barrier_done: bool, more: bool }
+priv struct Step { after: After, barrier_done: bool, more: bool, known: bool = false, linger: bool = false }
 
 /// Takes the connection off the reactor's list. `flushed` says that everything taken has been written.
 /// `more` is output that came since: it found the connection still listed, so nobody rang for it.
@@ -821,7 +1043,21 @@ priv fn peer_step(mut p: Peer, flushed: bool) -> Step {
         after: if flushed && !more { std.mem.replace<After>(mut p.after, .Nothing) } else { .Nothing },
         barrier_done: std.mem.replace<bool>(mut p.barrier_done, false),
         more,
+        known: p.known,
+        linger: p.linger,
     }
+}
+
+/// Closes the connection: at once, or for a client that may still be sending once it has stopped or had
+/// a moment to. `false` if it's closed.
+priv fn linger_on(c: Core, mut r: Reactor, i: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let shut = match r.fds[i] { .Some(fd) => r.conns[i].linger && !r.conns[i].eof && (try std.sys.Net.shutdown_write(fd)) is .Ok(_), .None => false }
+    if !shut { drop_conn(c, mut r, i); return false }
+    r.conns[i].phase = .Lingering
+    r.conns[i].incoming = .None
+    r.conns[i].rx.clear()
+    r.conns[i].deadline = r.now + LINGER_MS
+    true
 }
 
 /// Whether nothing is left to write and no worker is still answering. One look at both: a worker may
@@ -842,6 +1078,7 @@ priv fn release_held(c: Core, t: Tables, mut r: Reactor, i: u64) {
     if r.conns[i].held_at == r.conns[i].held.len() {
         r.conns[i].held.clear()
         r.conns[i].held_at = 0
+        r.conns[i].held_bytes = 0
     }
 }
 
@@ -891,6 +1128,7 @@ priv fn settle_output(c: Core, gen: u32, i: u64, wrote: u64) {
     let limit = c.config.queue_limit
     let ready: Vec<(Stream, bool, u64)> = c.peers[i].with { mut p =>
         p.queued = std.u64.saturating_sub(p.queued, wrote)
+        if p.queued <= limit / 2 { let_go(c, mut p, i.to_u32()) }
         let ready: Vec<(Stream, bool, u64)> = []
         let queued = p.queued
         if queued <= limit / 2 {
@@ -946,7 +1184,7 @@ priv fn shut_down(c: Core, t: Tables, mut r: Reactor) needs { std.sys.Net, std.s
     let until = r.now + c.config.drain_ms
     for i in 0..r.conns.len() {
         if r.conns[i].phase is .Socket || r.conns[i].phase is .Relay { close_socket(c, mut r, i, http.WS_CLOSE_GOING_AWAY, "server shutting down") }
-        if r.conns[i].phase is .Head || r.conns[i].phase is .Body { drop_conn(c, mut r, i) }
+        if r.conns[i].phase is .Head || r.conns[i].phase is .Body || r.conns[i].phase is .Upload || r.conns[i].phase is .Lingering { drop_conn(c, mut r, i) }
         if r.conns[i].phase is .Busy { r.conns[i].phase = .Flushing }
         // Nothing survives the server, so detached calls end too.
         cancel_all(c, i)

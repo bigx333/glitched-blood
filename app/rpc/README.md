@@ -43,7 +43,7 @@ pub layer GitRpc: nova.rpc.Methods needs { nova.rpc.Methods, nova.rpc.Server, Gi
 
 `closed` runs exactly once for each stream that returned `.Live`, whoever ended it. Return `.Done` instead if everything was sent already.
 
-`Method` also has `lane` (calls with the same value of that param run in order, as `terminal.write` needs), `detached` (finishes even if the client leaves), `slow` (may block for long, so it can't take the last workers), `window` (credits, for `terminal.attach`) and `barrier` (`subscribe.events`: later frames wait until the stream is open).
+`Method` also has `lane` (calls of one connection with the same value of that param run in order, as `terminal.write` needs), `detached` (finishes even if the client leaves), `slow` (may block for long, as anything that runs a program does, so it can't take the last workers), `window` (credits, for `terminal.attach`) and `barrier` (`subscribe.events`: later frames wait until the stream is open).
 
 When a client cancels or leaves, the handler's task scope is cancelled: sleeps, channel waits and polls end at once. A route's handler hears of it just when Go's `net/http` would tell it: also when the client only closes its sending side, and then the answer is still written, but not once another request has arrived behind this one. `Route.detached` keeps a handler going.
 
@@ -82,6 +82,15 @@ provide { http.DnsLookup, nova.rpc.Bootstrap.Static(endpoint), nova.rpc.ClientEv
 
 `Bootstrap` is asked before every connection, so a layer that reads `daemon.json` and `ipc-token` survives a daemon restart. `Bootstrap.Remote` probes a pinned hub before it shows the token. Calls fail at once while disconnected; streams have to be opened again after `ClientEvents.reconnected`.
 
+## Who gets how much
+
+Clients can't fill the server's memory or keep others out:
+
+- **Bodies.** Up to 64 KiB are read before the token is checked. A larger body stays at the client until then, and is read no more than 1 MiB ahead of its handler. A `Public` route that checks its callers itself sets `late_body` and calls `Reply.body` once it knows them; `Reply.vouch` says that a caller is known.
+- **Guests** are connections that haven't shown a valid token: 256 in all and 64 from one address (one /64 for IPv6). For a new one beyond that, the oldest idle guest goes, from the address with the most. A guest's whole request has 60 s, however steadily it arrives. Signed-in clients keep their connections and may take their time. 2,048 connections in all, 1,024 of them agents'.
+- **Workers.** Of 96, agents get at most 48 (24 of them for `slow` calls), agents and self-checking routes together 60, one agent 24 and any other client 64. The rest wait their turn, one from each connection. A few are kept for requests at the door, such as `/healthz`.
+- **Unread output.** A connection with 8 MiB of it isn't read, and none of its waiting calls start, until its client has read half. The same goes for one with 1,024 calls or 8 MiB of params waiting for a worker.
+
 ## Why one reactor
 
 Blood's task pool blocks real threads, 16 per core at most. A spike on 18 cores, with one blocked task per stream as in Go:
@@ -106,7 +115,8 @@ None were dropped. The latencies are under full load, client included.
 ## Differences from the Go server
 
 - A client that takes none of its pending output for 60 s is disconnected. Go waits forever.
-- At most 1,024 connections, 64 KiB and 256 lines per request head. Go: no limit, and 1 MiB.
+- The limits above, and 64 KiB and 256 lines per request head. Go has none on connections or calls, and 1 MiB for a head.
+- A signed-in client's body may pause for 120 s. Go waits forever.
 - A request body over its route's limit gets 413 before it is read. Go's handlers answered 400 after reading.
 - Payloads aren't rewritten. Go escapes `<`, `>` and `&` in them, which decodes to the same JSON.
 

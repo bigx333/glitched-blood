@@ -1,5 +1,6 @@
-/// The jobs waiting for a worker. Blocked tasks are a limited resource (16 per core, see README), so
-/// a bounded set of workers takes jobs from here instead of each request getting its own task.
+/// The jobs waiting for a worker, and whose turn it is. Blocked tasks are a limited resource (16 per
+/// core, see README), so a bounded set of workers takes jobs from here instead of each request getting
+/// its own task. Each kind of client gets a share of them, so that none can keep the others waiting.
 namespace nova.rpc
 
 /// First in, first out.
@@ -21,85 +22,240 @@ priv fn Fifo.len<T>(q: Fifo<T>) -> u64 { q.inbox.len() + q.outbox.len() }
 
 priv enum Work {
     Call { ctx: Ctx, params: str, method: u64 },
+    /// A request at the door: who sent it, and where it goes.
+    Door { req: HttpRequest, route: u64, stream: Stream },
     Http { req: HttpRequest, route: u64, stream: Stream },
     Ready(Stream),
     Closed(Stream),
 }
 
+/// Whom a job is for.
+@derive(Copy, Eq)
+priv enum Class {
+    /// The server itself. Such jobs are short.
+    System,
+    /// Anyone, with or without a token. Such jobs are short.
+    Door,
+    /// A client with the full token.
+    Full,
+    /// An agent.
+    Agent,
+    /// A route that checks its callers itself.
+    Open,
+}
+
+priv const CLASSES: u64 = 5
+
+priv fn class_index(c: Class) -> u64 { match c { .System => 0, .Door => 1, .Full => 2, .Agent => 3, .Open => 4 } }
+
 priv struct Job {
     work: Work,
-    /// Jobs with one lane run one at a time, in order. `""` is no lane.
+    /// Jobs of one owner with one lane run one at a time, in order. `""` is no lane.
     lane: str = "",
     slow: bool = false,
+    class: Class = .System,
+    /// The connection it came from.
+    owner: u64 = 0,
+}
+
+/// What of a job counts while it runs.
+priv struct Running { lane: str, slow: bool, class: Class, owner: u64 }
+
+priv fn running_of(j: Job) -> Running { Running { lane: j.lane.clone(), slow: j.slow, class: j.class, owner: j.owner } }
+
+/// How many jobs may run at once. Clients with the full token may use all workers, and what the others
+/// can't use is always theirs.
+@derive(Copy, Eq, Show)
+priv struct Shares {
+    workers: u64,
+    slow: u64,
+    door: u64,
+    /// Agents and open routes together, and of them the slow ones.
+    others: u64,
+    others_slow: u64,
+    /// Agents alone.
+    agents: u64,
+    agents_slow: u64,
+    /// One connection.
+    each: u64,
+    each_agent: u64,
+}
+
+priv fn part(n: u64, of: u64, all: u64) -> u64 { std.num.max<u64>(all * n / of, 1) }
+
+priv fn shares_of(workers: u64, slow: u64) -> Shares {
+    Shares {
+        workers, slow, door: part(1, 8, workers), others: part(5, 8, workers), others_slow: part(3, 4, slow), agents: part(1, 2, workers),
+        agents_slow: part(1, 2, slow), each: part(2, 3, workers), each_agent: part(1, 4, workers),
+    }
+}
+
+/// The waiting jobs of one class and speed. Connections take turns.
+priv struct Line {
+    turns: Fifo<u64> = Fifo<u64> {},
+    jobs: Map<u64, Fifo<Job>>,
 }
 
 priv struct JobQueue {
-    fast: Fifo<Job> = Fifo<Job> {},
-    slow: Fifo<Job> = Fifo<Job> {},
+    /// Two for each class: its fast jobs, then its slow ones.
+    lines: Vec<Line>,
     /// The lanes with a job queued or running, and the jobs behind it.
     lanes: Map<str, Vec<Job>>,
-    slow_running: u64 = 0,
-    max_slow: u64,
+    /// Running jobs by class, and of them the slow ones.
+    running: Vec<u64>,
+    running_slow: Vec<u64>,
+    /// Running jobs by connection.
+    owners: Map<u64, u64>,
+    /// Connections whose jobs wait until their client has read more.
+    held: Map<u64, bool>,
+    shares: Shares,
     busy: u64 = 0,
     workers: u64 = 0,
-    max_workers: u64,
+    /// Agents and open routes take turns.
+    flip: bool = false,
 }
 
 priv fn queue_new(max_workers: u64, max_slow: u64) -> JobQueue {
-    JobQueue { lanes: Map.new(), max_slow, max_workers }
+    let lines: Vec<Line> = []
+    let zeros: Vec<u64> = []
+    for _ in 0..CLASSES {
+        lines.push(Line { jobs: Map.new() })
+        lines.push(Line { jobs: Map.new() })
+        zeros.push(0)
+    }
+    JobQueue { lines, lanes: Map.new(), running: zeros.clone(), running_slow: zeros, owners: Map.new(), held: Map.new(), shares: shares_of(max_workers, max_slow) }
 }
 
-/// Queues `job`. `true` if a worker may take it now, `false` if it waits for its lane.
-priv fn queue_push(mut q: JobQueue, move job: Job) -> bool {
+/// Queues `job`, behind the others of its lane if there are any.
+priv fn queue_push(mut q: JobQueue, move job: Job) {
     if job.lane.len() > 0 {
+        // A lane belongs to a connection: another client's jobs may have to wait for reasons of its own.
+        job.lane = "${job.owner} ${job.lane}"
         if q.lanes.index_of_opt(job.lane) is .Some(i) {
             q.lanes.push_at(i, move job)
-            return false
+            return
         }
         q.lanes.insert(job.lane.clone(), [])
     }
-    if job.slow { q.slow.push(move job) } else { q.fast.push(move job) }
-    true
+    queue_line_up(mut q, move job)
+}
+
+priv fn queue_line_up(mut q: JobQueue, move job: Job) {
+    let at = class_index(job.class) * 2 + (if job.slow { 1 } else { 0 })
+    let owner = job.owner
+    if !q.lines[at].jobs.contains(owner) { q.lines[at].turns.push(owner) }
+    let f = q.lines[at].jobs.remove(owner) ?? Fifo<Job> {}
+    f.push(move job)
+    q.lines[at].jobs.insert(owner, move f)
+}
+
+priv fn left(max: u64, now: u64) -> u64 { std.u64.saturating_sub(max, now) }
+
+/// How many more jobs of this class and speed may start.
+priv fn queue_room(q: JobQueue, class: Class, slow: bool) -> u64 {
+    let s = q.shares
+    let (agents, open) = (class_index(Class.Agent), class_index(Class.Open))
+    let room = match class {
+        .System => return std.u64.MAX,
+        .Door => return left(s.door, q.running[class_index(Class.Door)]),
+        .Full => s.workers,
+        .Agent => std.num.min<u64>(left(s.agents, q.running[agents]), left(s.others, q.running[agents] + q.running[open])),
+        .Open => left(s.others, q.running[agents] + q.running[open]),
+    }
+    if !slow { return room }
+    let all: u64 = 0
+    for n in q.running_slow { all += n }
+    room = std.num.min<u64>(room, left(s.slow, all))
+    if class is .Full { return room }
+    room = std.num.min<u64>(room, left(s.others_slow, q.running_slow[agents] + q.running_slow[open]))
+    if class is .Agent { std.num.min<u64>(room, left(s.agents_slow, q.running_slow[agents])) } else { room }
+}
+
+/// How many more jobs of this connection may start.
+priv fn owner_room(q: JobQueue, class: Class, owner: u64) -> u64 {
+    if class is .System || class is .Door { return std.u64.MAX }
+    if q.held.contains(owner) { return 0 }
+    std.u64.saturating_sub(if class is .Agent { q.shares.each_agent } else { q.shares.each }, q.owners.lookup(owner) ?? 0)
+}
+
+/// The next job of a line whose connection may have one more.
+priv fn line_next(mut q: JobQueue, class: Class, slow: bool) -> Option<Job> {
+    let at = class_index(class) * 2 + (if slow { 1 } else { 0 })
+    if q.lines[at].jobs.is_empty() || queue_room(q, class, slow) == 0 { return .None }
+    for _ in 0..q.lines[at].turns.len() {
+        let owner = q.lines[at].turns.pop() ?? return .None
+        if owner_room(q, class, owner) == 0 {
+            q.lines[at].turns.push(owner)
+            continue
+        }
+        let job: Option<Job> = .None
+        let more = false
+        if q.lines[at].jobs.index_of_opt(owner) is .Some(i) {
+            q.lines[at].jobs.with_value_mut(i) { mut f =>
+                job = f.pop()
+                more = f.len() > 0
+            }
+        }
+        if more { q.lines[at].turns.push(owner) } else { let _ = q.lines[at].jobs.remove(owner) }
+        return job
+    }
+    .None
 }
 
 /// The next job a worker may run, counted as running until [[queue_done]].
 priv fn queue_next(mut q: JobQueue) -> Option<Job> {
-    let job = q.fast.pop()
-    if job is .None && q.slow_running < q.max_slow {
-        job = q.slow.pop()
-        if job is .Some(_) { q.slow_running += 1 }
-    }
-    if job is .Some(_) { q.busy += 1 }
-    job
-}
-
-/// Ends a job of `lane`, giving how many waiting jobs that lets run.
-priv fn queue_done(mut q: JobQueue, lane: str, slow: bool) -> u64 {
-    q.busy -= 1
-    let freed: u64 = 0
-    if slow {
-        q.slow_running -= 1
-        if q.slow.len() > 0 { freed += 1 }
-    }
-    if lane.len() > 0 {
-        let after: Option<Job> = .None
-        if q.lanes.index_of_opt(lane) is .Some(i) { q.lanes.with_value_mut(i) { mut line => after = (try line.remove(0)).ok() } }
-        match move after {
-            .Some(job) => {
-                if job.slow { q.slow.push(move job) } else { q.fast.push(move job) }
-                freed += 1
-            },
-            .None => { let _ = q.lanes.remove(lane) },
+    let (a, b): (Class, Class) = if q.flip { (.Open, .Agent) } else { (.Agent, .Open) }
+    let order: [(Class, bool); 8] = [(.System, false), (.Door, false), (.Full, false), (a, false), (b, false), (.Full, true), (a, true), (b, true)]
+    for (class, slow) in order {
+        let job = line_next(mut q, class, slow)
+        if job is .Some(j) {
+            q.flip = !q.flip
+            q.busy += 1
+            q.running[class_index(class)] += 1
+            if slow { q.running_slow[class_index(class)] += 1 }
+            q.owners.insert(j.owner, (q.owners.lookup(j.owner) ?? 0) + 1)
+            return job
         }
     }
-    freed
+    .None
 }
 
-/// How many workers to add so that every job that may run has one.
+/// Ends a job, which lets the next one of its lane line up.
+priv fn queue_done(mut q: JobQueue, r: Running) {
+    q.busy -= 1
+    q.running[class_index(r.class)] -= 1
+    if r.slow { q.running_slow[class_index(r.class)] -= 1 }
+    let still = left(q.owners.lookup(r.owner) ?? 0, 1)
+    if still > 0 { q.owners.insert(r.owner, still) } else { let _ = q.owners.remove(r.owner) }
+    if r.lane.len() == 0 { return }
+    let after: Option<Job> = .None
+    if q.lanes.index_of_opt(r.lane) is .Some(i) { q.lanes.with_value_mut(i) { mut line => after = (try line.remove(0)).ok() } }
+    match move after {
+        .Some(job) => queue_line_up(mut q, move job),
+        .None => { let _ = q.lanes.remove(r.lane) },
+    }
+}
+
+/// How many waiting jobs may start now, counting no further than `enough`.
+priv fn queue_ready(q: JobQueue, enough: u64) -> u64 {
+    let n: u64 = 0
+    for class in [Class.System, .Door, .Full, .Agent, .Open] {
+        for slow in [false, true] {
+            let line = q.lines[class_index(class) * 2 + (if slow { 1 } else { 0 })]
+            if line.jobs.is_empty() { continue }
+            let room = queue_room(q, class, slow)
+            let here: u64 = 0
+            line.jobs.for_each { owner, f => if here < room { here += std.num.min<u64>(f.len(), owner_room(q, class, owner)) } }
+            n += std.num.min<u64>(here, room)
+            if n >= enough { return enough }
+        }
+    }
+    n
+}
+
+/// How many workers to add so that every job that may start has one.
 priv fn queue_wanted(q: JobQueue) -> u64 {
-    let slow_room = q.max_slow - q.slow_running
-    let runnable = q.fast.len() + std.num.min<u64>(q.slow.len(), slow_room)
-    let idle = q.workers - q.busy
-    if runnable <= idle { return 0 }
-    std.num.min<u64>(runnable - idle, q.max_workers - q.workers)
+    let most = std.u64.saturating_sub(q.shares.workers, q.workers)
+    let idle = std.u64.saturating_sub(q.workers, q.busy)
+    std.num.min<u64>(std.u64.saturating_sub(queue_ready(q, idle + most), idle), most)
 }

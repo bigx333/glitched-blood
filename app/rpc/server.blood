@@ -9,24 +9,38 @@ pub const READ_LIMIT: u64 = 71_303_168
 pub const FRAGMENT_BYTES: u64 = 1_048_576
 /// Small frames are joined up to this size, so that one write carries many.
 priv const CHUNK_BYTES: u64 = 65_536
-priv const SECOND_MS: u64 = 1_000
+/// A connection with this many calls that wait for a worker, or this much in them, isn't read.
+priv const MAX_PENDING: u64 = 1_024
+priv const MAX_PENDING_BYTES: u64 = 8_388_608
+/// How much of a body is read ahead of its handler.
+priv const UPLOAD_AHEAD: u64 = 1_048_576
 
 @derive(std.Eq, std.Show, Copy)
 pub struct ServerConfig {
-    /// Connections beyond this are closed on arrival.
-    pub max_conns: u64 = 1_024,
+    /// Connections beyond this are closed on arrival, unless a guest can go instead.
+    pub max_conns: u64 = 2_048,
+    /// Of those, how many may be guests: clients that haven't shown a valid token. For a new one beyond
+    /// that, the one that has done nothing for longest goes.
+    pub max_guests: u64 = 256,
+    /// Guests from one address.
+    pub max_guests_each: u64 = 64,
+    /// Connections of agents.
+    pub max_agents: u64 = 1_024,
     /// Handlers running at once. Fewer if the host allows fewer threads.
     pub max_workers: u64 = 96,
     /// Of those, how many may be `slow` ones.
     pub max_slow: u64 = 48,
     /// The longest inbound WebSocket message.
     pub read_limit: u64 = READ_LIMIT,
-    /// A connection with this much unsent output takes no more stream items.
+    /// A connection with this much unsent output takes no more stream items, isn't read, and has none of
+    /// its waiting calls started.
     pub queue_limit: u64 = 8_388_608,
     /// A client that takes none of its pending output for this long is disconnected.
     pub stall_ms: u64 = 60_000,
     /// How long a request's head may take to arrive.
     pub head_ms: u64 = 10_000,
+    /// How long a guest's whole request may take, however steadily it arrives.
+    pub request_ms: u64 = 60_000,
     /// How long pending output may take to leave on shutdown.
     pub drain_ms: u64 = 2_000,
     /// How long a WebSocket ticket is valid.
@@ -109,6 +123,8 @@ priv struct Call {
     unacked_bytes: u64 = 0,
     /// It was told [[Sent.Full]].
     waiting: bool = false,
+    /// What its params take up while it waits for a worker.
+    size: u64 = 0,
     /// An HTTP exchange, whose handler waits for room itself.
     is_http: bool = false,
     http: Exchange = Exchange {},
@@ -117,6 +133,20 @@ priv struct Call {
 /// What the reactor does once an HTTP answer is flushed.
 @derive(std.Eq)
 priv enum After { Nothing, NextRequest, Close, Socket(nova.protocol.Scope), Relay }
+
+/// A request body that is read only once its handler wants it.
+@derive(Copy, std.Eq)
+priv enum Upload {
+    None,
+    /// It waits at the client.
+    Held,
+    /// It goes to the inbox as fast as the handler empties that.
+    Wanted,
+    /// All of it has arrived.
+    Whole,
+    /// It is larger than its route allows, or malformed: the status that says so.
+    Bad(u16),
+}
 
 /// One connection as workers and producers see it.
 priv struct Peer {
@@ -136,6 +166,21 @@ priv struct Peer {
     /// Messages of a relayed socket, for its handler.
     inbox: Vec<Vec<u8>> = [],
     inbox_bytes: u64 = 0,
+    upload: Upload = .None,
+    /// The answer came before the whole request, so the connection isn't closed at once: that would take
+    /// the answer from a client that is still sending.
+    linger: bool = false,
+    /// The client waits for `100 Continue` before it sends the body.
+    expects: bool = false,
+    /// Shown a valid token, so no longer a guest.
+    known: bool = false,
+    /// Counted in [[Core]].agents.
+    agent: bool = false,
+    /// Calls that wait for a worker, and what their params take up.
+    pending: u64 = 0,
+    pending_bytes: u64 = 0,
+    /// None of its calls start, because the client doesn't read.
+    held: bool = false,
 }
 
 /// One worker's mailbox.
@@ -164,7 +209,7 @@ priv struct Core {
     peers: Vec<std.sync.Mutex<Peer>>,
     workers: Vec<WorkerSlot>,
     queue: std.sync.Mutex<JobQueue>,
-    /// One token for each job that became runnable.
+    /// Has a worker look at the queue. One that finishes a job looks by itself.
     tokens: std.sync.Channel<u8>,
     serials: std.sync.Atomic<u64>,
     waker: std.sync.Mutex<Option<std.sys.Waker>>,
@@ -174,6 +219,7 @@ priv struct Core {
     leaving: std.sync.Mutex<Vec<u64>>,
     stopping: std.sync.Atomic<bool>,
     open_conns: std.sync.Atomic<u64>,
+    agents: std.sync.Atomic<u64>,
     tickets: std.sync.Mutex<Map<str, Ticket>>,
     pairing: std.sync.Mutex<Pairing>,
     redeeming: std.sync.Mutex<u8>,
@@ -191,7 +237,7 @@ priv fn core_new(config: ServerConfig) -> std.sync.Shared<Core> {
         peers,
         workers,
         queue: std.sync.Mutex.new(queue_new(config.max_workers, config.max_slow)),
-        tokens: std.sync.Channel.new<u8>(0),
+        tokens: std.sync.Channel.new<u8>(std.num.max<u64>(config.max_workers, 1)),
         serials: std.sync.Atomic.new<u64>(1),
         waker: std.sync.Mutex.new<Option<std.sys.Waker>>(.None),
         touched: std.sync.Mutex.new<Vec<u64>>([]),
@@ -199,6 +245,7 @@ priv fn core_new(config: ServerConfig) -> std.sync.Shared<Core> {
         leaving: std.sync.Mutex.new<Vec<u64>>([]),
         stopping: std.sync.Atomic.new<bool>(false),
         open_conns: std.sync.Atomic.new<u64>(0),
+        agents: std.sync.Atomic.new<u64>(0),
         tickets: std.sync.Mutex.new<Map<str, Ticket>>(Map.new()),
         pairing: std.sync.Mutex.new(Pairing { attempts: Map.new() }),
         redeeming: std.sync.Mutex.new<u8>(0),
@@ -213,7 +260,7 @@ priv fn close_listeners(move fresh: Vec<NewListener>) needs { std.sys.Net } {
 }
 
 priv fn core_end(move c: Core) needs { std.sys.Net } {
-    let Core { config: _, peers, workers, queue, tokens, serials: _, waker, touched, arriving, leaving, stopping: _, open_conns: _, tickets, pairing, redeeming } = move c
+    let Core { config: _, peers, workers, queue, tokens, serials: _, waker, touched, arriving, leaving, stopping: _, open_conns: _, agents: _, tickets, pairing, redeeming } = move c
     Vec.drain_with<std.sync.Mutex<Peer>>(move peers) { move m => let _ = std.sync.Mutex.into_inner(move m) }
     Vec.drain_with<WorkerSlot>(move workers) { move w =>
         let WorkerSlot { job, stop, bell } = move w
@@ -255,12 +302,34 @@ priv fn touch(c: Core, slot: u32) {
 
 /// Queues `job` for a worker.
 priv fn enqueue(c: Core, move job: Job) {
-    let (run, grow) = c.queue.with { mut q =>
-        let run = queue_push(mut q, move job)
-        (run, queue_wanted(q) > 0)
+    let (ready, grow) = c.queue.with { mut q =>
+        queue_push(mut q, move job)
+        (queue_ready(q, 1) > 0, queue_wanted(q) > 0)
     }
-    if run { let _ = c.tokens.send(0) }
+    if ready { wake_worker(c) }
     if grow { ring(c) }
+}
+
+/// Has a worker look at the queue. With as many wake-ups pending as there are workers, one more is moot.
+priv fn wake_worker(c: Core) { let _ = c.tokens.try_send(0) }
+
+/// Names a connection in the queue.
+priv fn owner_of(slot: u32, gen: u32) -> u64 { gen.to_u64() << 32 | slot.to_u64() }
+
+/// Lets none of the connection's calls start while its client leaves too much unread. The queue's lock
+/// is taken inside the peer's, here and in [[let_go]], and never the other way round.
+priv fn hold_back(c: Core, mut p: Peer, slot: u32) {
+    if p.held || !p.open || p.queued < c.config.queue_limit { return }
+    p.held = true
+    c.queue.with { mut q => q.held.insert(owner_of(slot, p.gen), true) }
+}
+
+/// Ends [[hold_back]].
+priv fn let_go(c: Core, mut p: Peer, slot: u32) {
+    if !p.held { return }
+    p.held = false
+    c.queue.with { mut q => let _ = q.held.remove(owner_of(slot, p.gen)) }
+    wake_worker(c)
 }
 
 /// Adds bytes for the socket. `true` if the reactor has to be told.
@@ -324,7 +393,11 @@ priv fn response_message(r: Response) -> std.bytes.Bytes {
 /// Sends bytes on a connection that is still the one `s` belongs to.
 priv fn put_bytes(c: Core, s: Stream, move bytes: std.bytes.Bytes) -> bool {
     let (ok, tell) = c.peers[s.slot.to_u64()].with { mut p =>
-        if peer_has(p, s) { (true, peer_put(mut p, move bytes)) } else { (false, false) }
+        if peer_has(p, s) {
+            let tell = peer_put(mut p, move bytes)
+            hold_back(c, mut p, s.slot)
+            (true, tell)
+        } else { (false, false) }
     }
     if tell { touch(c, s.slot) }
     ok
@@ -358,7 +431,11 @@ priv fn call_resumes(call: Call, queued: u64, limit: u64) -> bool {
 priv fn send_item(c: Core, s: Stream, item: str) -> Sent {
     let bytes = response_message(Response { id: s.id, item: if item.len() == 0 { "null" } else { item.clone() } })
     let limit = c.config.queue_limit
-    let (sent, tell) = c.peers[s.slot.to_u64()].with { mut p => offer(mut p, s, item.len(), limit, move bytes) }
+    let (sent, tell) = c.peers[s.slot.to_u64()].with { mut p =>
+        let r = offer(mut p, s, item.len(), limit, move bytes)
+        hold_back(c, mut p, s.slot)
+        r
+    }
     if tell { touch(c, s.slot) }
     sent
 }
