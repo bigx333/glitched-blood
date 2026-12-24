@@ -1,0 +1,95 @@
+/// The command as a program runs it: the local daemon, standard input and output, and signals.
+namespace nova.poolcli
+
+priv const CONNECT_MS: u64 = 10_000
+priv const READ_SLICE_NS: u64 = 200_000_000
+
+/// All the command may use, besides C calls.
+pub bundle Machine = {
+    http.HostLookup, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio,
+    std.sys.TlsRoots, std.tasks.Tasks,
+}
+
+/// The daemon through a client.
+priv layer Pool.Through(client: nova.rpc.Client): Pool {
+    let c: nova.rpc.Client = nova.rpc.Client.share(client)
+    defer nova.rpc.Client.release(move c)
+
+    fn call(method: str, params: str, timeout_ms: u64) -> str fails { nova.rpc.ClientError } { c.call(method, params, timeout_ms)? }
+}
+
+/// A terminal whose interrupt ends the program at once.
+priv layer Terminal.Plain: Terminal needs { std.os.Libc, std.sys.Clock } {
+    fn read_input() -> str fails { Error } { read_all(0)? }
+    fn pause(ms: u64) -> bool {
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        std.tasks.scope_cancelled()
+    }
+}
+
+/// A terminal whose interrupt is noticed in a pause, so that there's time to clean up.
+priv layer Terminal.Watched: Terminal needs { std.os.Libc, std.sys.Signals } fails { std.sys.IoError } {
+    let signals: std.sys.SignalWatcher = open_signals()?
+    defer close_signals(move signals)
+
+    fn read_input() -> str fails { Error } { read_all(0)? }
+    fn pause(ms: u64) -> bool { match try std.sys.Signals.wait(signals, .Some(ms * 1_000_000)) { .Ok(.Some(_)) => true, _ => std.tasks.scope_cancelled() } }
+}
+
+priv fn open_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } { std.sys.Signals.open([.Int, .Term])? }
+priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { std.sys.Signals.close(move w) ?? () }
+
+/// Everything `fd` holds, until its end or until the calling task is cancelled.
+priv fn read_all(fd: i32) -> str needs { std.os.Libc } fails { Error } {
+    let held = std.bytes.Bytes.new()
+    loop {
+        if std.tasks.scope_cancelled() { fail failed(CANCELED) }
+        match try std.sys.read_fd_within(fd, "", mut held, READ_SLICE_NS, false) {
+            .Ok(0) => return std.text.from_utf8_lossy(held),
+            .Ok(_) => (),
+            .Err(e) => if !(e.kind is .TimedOut) && !e.is_interrupted() { fail failed("read /dev/stdin: ${std.text.lower(e.kind.message())}") },
+        }
+    }
+}
+
+/// Runs `pool` with `args`; `bin` is the program's name in the help. The caller prints the error's
+/// message, its usage has been.
+pub fn run(bin: str, args: Vec<str>) needs { Machine } fails { Error } {
+    let plan = read_command(bin, args) catch {
+        e => {
+            let _ = try std.sys.Stdio.write_err_bytes(e.usage)
+            fail e
+        },
+    }
+    let text = match plan { .Show(help) => help.clone(), .Run(inv) => with_daemon(inv)? }
+    std.sys.Stdio.write_out(text) catch { e => fail failed("write /dev/stdout: ${std.text.lower(e.kind.message())}") }
+}
+
+/// Connects to the local daemon as its owner and runs the command there.
+priv fn with_daemon(inv: Invocation) -> str needs { Machine } fails { Error } {
+    let paths = nova.lifecycle.resolve_paths(nova.lifecycle.PathConfig { mode: if inv.dev { .Dev } else { .Prod }, data_dir: inv.data_dir.clone(), ephemeral_port: true }) catch { e => fail failed(e.message) }
+    let info = nova.lifecycle.read_daemon_info(paths.data_dir) catch { e => fail failed("read daemon info (${paths.data_dir}): $e (is novad running?)") }
+    let token = nova.lifecycle.read_token(paths.token_file) catch { e => fail failed("read daemon token (${paths.token_file}): $e") }
+    let endpoint = nova.rpc.Endpoint { http_url: info.daemon.http_url.clone(), ws_url: info.daemon.ws_url.clone(), token }
+    let c = nova.rpc.Client.new(nova.rpc.ClientConfig {})
+    let done: Result<str, Error> = provide { nova.rpc.Bootstrap.Static(endpoint), nova.rpc.ClientEvents.None } {
+        scope {
+            let running = fork { let _ = try c.run() }
+            let done = match try c.wait_connected(CONNECT_MS) {
+                .Ok(_) => provide { Pool.Through(c) } { run_there(inv) },
+                .Err(e) => Result<str, Error>.Err(failed("connect to novad (${paths.data_dir}): ${match e { .Dial(why) => why.clone(), _ => "$e" }}")),
+            }
+            c.close()
+            running.join_ok()
+            done
+        }
+    }
+    c.release()
+    match done { .Ok(text) => text.clone(), .Err(e) => fail e.clone() }
+}
+
+priv fn run_there(inv: Invocation) -> Result<str, Error> needs { Pool, Machine } {
+    if !(inv.action is .LoginPoll) { return provide { Terminal.Plain } { try execute(inv) } }
+    // A login given up is cancelled at the daemon first.
+    try { provide { Terminal.Watched } { try execute(inv) } } catch { std.sys.IoError { kind, .. } => Result<str, Error>.Err(failed("watch signals: ${kind.message()}")) }
+}

@@ -1,0 +1,196 @@
+/// Ports `internal/poolcli/poolcli_test.go`; `conformance/`'s `cli/nova-pool` covers the rest.
+namespace nova.poolcli
+
+priv shareable service CallLog {
+    /// The calls so far, each as `method params`.
+    fn calls() -> Vec<str>
+}
+
+priv fn no_calls() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new<Vec<str>>([]) }
+
+/// A daemon that notes its calls. `answers` are the JSON results by method, `Work` being an account.
+priv layer FakePool(answers: Vec<(str, str)>): Pool, CallLog {
+    let log: std.sync.Mutex<Vec<str>> = no_calls()
+
+    fn calls() -> Vec<str> { log.with { mut l => l.clone() } }
+    fn call(method: str, params: str, _timeout_ms: u64) -> str fails { nova.rpc.ClientError } {
+        let turn = log.with { mut l =>
+            l.push("$method $params")
+            l.filter({ c => c.starts_with("$method ") }).len()
+        }
+        let seen: u64 = 0
+        let last: str = ""
+        for (name, answer) in answers {
+            if name != method { continue }
+            seen += 1
+            last = answer.clone()
+            if seen == turn { break }
+        }
+        if last == "boom" { fail nova.rpc.ClientError.Answer("boom") }
+        if seen > 0 { return last }
+        match method {
+            "pool.config.get" | "pool.config.set" => nova.protocol.encode(nova.protocol.default_pool_config()),
+            "pool.account.list" | "pool.account.reorder" => "{\"accounts\":[$WORK]}",
+            "pool.account.add" => "{\"account\":$WORK}",
+            "pool.account.remove" => "{\"removed\":true}",
+            "pool.login.claudeStart" => "{\"sessionId\":\"cs1\",\"authorizeUrl\":\"https://claude.example/authorize\"}",
+            "pool.login.codexStart" => "{\"sessionId\":\"xs1\",\"verificationUri\":\"https://auth.example/device\",\"userCode\":\"ABCD-1234\",\"intervalMs\":5000}",
+            "pool.bypass.set" => params.clone(),
+            "pool.token.rotate" => "{\"hostId\":\"h\",\"hostName\":\"Laptop\"}",
+            "pool.routing.set" | "pool.login.codexCancel" => "{}",
+            _ => WORK,
+        }
+    }
+}
+
+priv const WORK: str = r#"{"id":"a1","label":"Work","provider":"claude","kind":"oauth","enabled":true,"priority":3,"status":"ready"}"#
+
+/// Someone who typed `input`, and who stops waiting at once or never.
+priv layer FakeTerminal(input: str, impatient: bool): Terminal {
+    fn read_input() -> str fails { Error } { if input == "^C" { fail failed(CANCELED) } else { input.clone() } }
+    fn pause(_ms: u64) -> bool { impatient }
+}
+
+/// What `nova pool LINE` prints, or its error after `error: `. Doesn't get to the daemon with a wrong line.
+priv fn pool(line: str) -> str needs { Pool, Terminal } {
+    let args: Vec<str> = if line.is_empty() { [] } else { line.split(" ") }
+    match try read_command("nova", args) {
+        .Ok(.Show(text)) => text.clone(),
+        .Ok(.Run(inv)) => match try execute(inv) { .Ok(text) => text.clone(), .Err(e) => "error: ${e.message}" },
+        .Err(e) => "error: ${e.message}",
+    }
+}
+
+test "flags stand anywhere, and help and wrong lines need no daemon" {
+    let plan = read_command("nova", ["account", "--data-dir", "/tmp/nova", "list", "--dev"])?
+    assert plan is .Run(inv) && inv.data_dir == "/tmp/nova" && inv.dev && !inv.json && inv.action is .AccountList
+    provide { FakePool([]), FakeTerminal("", false) } {
+        assert pool("account add --help").starts_with("Usage: nova pool account add --provider <claude|codex> (--login")
+        assert pool("--help").contains("  nova pool token rotate [host-id]\n\nGlobal flags:")
+        let wrong: Vec<(str, str)> = [
+            ("", "pool: missing command"),
+            ("nope x", "pool: unknown command \"nope x\""),
+            ("account remove", "usage: nova pool account remove <id> [--json]"),
+            ("account priority a1", "usage: nova pool account priority <id> <n> [--json]"),
+            ("account reorder claude", "usage: nova pool account reorder <claude|codex> <id>... [--json]"),
+            ("status extra", "usage: nova pool status [--json]"),
+            ("status --provider claude", "pool status [--json]: flag --provider is not supported"),
+            ("account list --bogus", "unknown flag --bogus"),
+            ("routing claude --session x", "pool routing <claude|codex> [--on | --off] [--json]: flag --session is not supported"),
+            ("status --data-dir", "flag --data-dir needs a value"),
+            ("status --json=maybe", "flag --json=maybe: strconv.ParseBool: parsing \"maybe\": invalid syntax"),
+        ]
+        for (line, want) in wrong { assert pool(line) == "error: $want" }
+        assert CallLog.calls().is_empty()
+    }
+}
+
+test "accounts are added by key or login" {
+    provide { FakePool([]), FakeTerminal("  sk-ant-secret\n", false) } {
+        assert pool("account add --provider claude --api-key sk-ant-1 --label Laptop --priority=-2") == "Added Work (a1).\n"
+        let shown = pool("account add --provider claude --api-key-stdin --json")
+        assert shown.starts_with("{\n  \"ok\": true,\n  \"account\": {\n    \"id\": \"a1\",") && shown.ends_with("}\n") && !shown.contains("sk-ant-secret")
+        assert pool("account add --provider claude --login").contains("https://claude.example/authorize\n\nSession ID: cs1\n\nAfter signing in, pipe the code shown on the final page into:\nprintf '%s\\n' \"$$CLAUDE_AUTH_CODE\" | nova pool account login-complete --session cs1 --code-stdin\n")
+        let codex = pool("account add --provider codex --login")
+        assert codex.contains("Enter this code: ABCD-1234\n") && codex.ends_with("nova pool account login-poll --session xs1\n")
+        assert CallLog.calls() == [
+            r#"pool.account.add {"provider":"claude","sourceKind":"api-key","apiKey":"sk-ant-1","label":"Laptop","priority":-2}"#,
+            r#"pool.account.add {"provider":"claude","sourceKind":"api-key","apiKey":"sk-ant-secret"}"#,
+            "pool.login.claudeStart ",
+            "pool.login.codexStart ",
+        ]
+        for rest in ["--login", "--provider gemini --login", "--provider claude --import", "--provider claude", "--provider claude --api-key k --login", "--provider codex --api-key k", "--provider claude --login --label x", "--provider claude --api-key k --priority high"] {
+            assert pool("account add $rest").starts_with("error: ")
+        }
+        assert CallLog.calls().len() == 4
+    }
+    provide { FakePool([]), FakeTerminal("^C", false) } { assert pool("account add --provider claude --api-key-stdin") == "error: context canceled" }
+    provide { FakePool([]), FakeTerminal(" \n", false) } { assert pool("account add --provider claude --api-key-stdin") == "error: API key from stdin is empty" }
+}
+
+test "a Claude login is completed with its code" {
+    provide { FakePool([]), FakeTerminal("code#state\n", false) } {
+        assert pool("account login-complete --session cs1 --code-stdin") == "Added Work (a1).\n"
+        assert CallLog.calls() == [r#"pool.login.claudeComplete {"sessionId":"cs1","pasted":"code#state"}"#]
+        assert pool("account login-complete --session cs1") == "error: pool account login-complete: pass exactly one of --code, --code-stdin"
+        assert pool("account login-complete --code x") == "error: --session is required"
+    }
+}
+
+test "a Codex login is waited for, and cancelled when given up" {
+    let pending: str = "{\"status\":\"pending\"}"
+    provide { FakePool([("pool.login.codexPoll", pending.clone()), ("pool.login.codexPoll", "{\"status\":\"complete\",\"account\":$WORK}")]), FakeTerminal("", false) } {
+        assert pool("account login-poll --session xs1") == "Added Work (a1).\n"
+        assert CallLog.calls().len() == 2
+    }
+    provide { FakePool([("pool.login.codexPoll", "{\"status\":\"error\",\"message\":\"expired\"}")]), FakeTerminal("", true) } {
+        assert pool("account login-poll --session xs1") == "error: codex login failed: expired"
+        assert CallLog.calls().len() == 1
+    }
+    provide { FakePool([("pool.login.codexPoll", pending)]), FakeTerminal("", true) } {
+        assert pool("account login-poll --session xs1") == "error: context canceled"
+        assert CallLog.calls() == ["pool.login.codexPoll {\"sessionId\":\"xs1\"}", "pool.login.codexCancel {\"sessionId\":\"xs1\"}"]
+    }
+}
+
+test "each command's call and answer" {
+    let cases: Vec<(str, str, str)> = [
+        ("account remove a1", r#"pool.account.remove {"id":"a1"}"#, "Removed a1."),
+        ("account rm a1", r#"pool.account.remove {"id":"a1"}"#, "Removed a1."),
+        ("account enable a1", r#"pool.account.enable {"id":"a1"}"#, "Enabled a1."),
+        ("account disable a1", r#"pool.account.disable {"id":"a1"}"#, "Disabled a1."),
+        ("account priority a1 -5", r#"pool.account.setPriority {"accountId":"a1","priority":-5}"#, "Set Work priority to 3."),
+        ("account refresh a1", r#"pool.account.refreshUsage {"id":"a1"}"#, "Refreshed usage for a1."),
+        ("account reorder claude b a", r#"pool.account.reorder {"provider":"claude","accountIds":["b","a"]}"#, "Updated claude account order."),
+        ("routing codex", r#"pool.routing.set {"provider":"codex","enabled":true}"#, "Enabled codex pool routing."),
+        ("routing claude --off", r#"pool.routing.set {"provider":"claude","enabled":false}"#, "Disabled claude pool routing."),
+        ("bypass t1", r#"pool.bypass.set {"threadId":"t1","bypassed":true}"#, "Enabled pool bypass for t1."),
+        ("bypass t1 --off", r#"pool.bypass.set {"threadId":"t1","bypassed":false}"#, "Disabled pool bypass for t1."),
+        ("token rotate", r#"pool.token.rotate {"hostId":"local"}"#, "Rotated the pool token for Laptop."),
+        ("token rotate h2", r#"pool.token.rotate {"hostId":"h2"}"#, "Rotated the pool token for Laptop."),
+        ("config set routingMode load-balance", r#"pool.config.set {"routingMode":"load-balance"}"#, "routingMode: sequential\nswitchThreshold: 0.98\nanthropicUpstreamBaseUrl: https://api.anthropic.com\ncodexUpstreamBaseUrl: https://chatgpt.com/backend-api/codex\nparentMode: proxy"),
+    ]
+    for (line, call, text) in cases {
+        provide { FakePool([]), FakeTerminal("", false) } {
+            assert pool(line) == "$text\n"
+            assert CallLog.calls() == [call.clone()]
+        }
+    }
+    provide { FakePool([("pool.account.remove", "{\"removed\":false}"), ("pool.status", "boom")]), FakeTerminal("", false) } {
+        assert pool("account remove zz") == "error: account zz does not exist"
+        assert pool("status") == "error: boom"
+        assert pool("account reorder openai a") == "error: provider must be claude or codex, got \"openai\""
+        assert pool("routing claude --on --off") == "error: pool routing: pass at most one of --on, --off"
+        assert pool("account reorder claude b --json") == "{\n  \"accountIds\": [\n    \"b\"\n  ],\n  \"ok\": true,\n  \"provider\": \"claude\"\n}\n"
+    }
+}
+
+test "settings are checked" {
+    assert config_update("switchThreshold", "0.9")?.switch_threshold == .Some(0.9)
+    assert config_update("parentMode", "isolate")?.parent_mode == .Some(.Isolate)
+    assert config_update("codexUpstreamBaseUrl", " https://c ")?.codex_upstream_base_url == .Some("https://c")
+    assert config_update("routingMode", "weekly-reset")?.routing_mode == .Some(.WeeklyReset)
+    for (key, value) in [("switchThreshold", "0"), ("switchThreshold", "1.5"), ("switchThreshold", "x"), ("switchThreshold", "nan"), ("routingMode", "random"), ("parentMode", "x"), ("nope", "1")] {
+        assert (try config_update(key, value)) is .Err(_)
+    }
+}
+
+test "accounts and status as text" {
+    assert accounts_text([]) == "No accounts configured.\n"
+    let a = nova.protocol.decode<nova.protocol.PoolAccountSummary>(r#"{"id":"x","label":"Codéx","provider":"codex","kind":"oauth","enabled":true,"priority":3,"status":"error","error":"token revoked","fiveHourUtilization":0.425,"fiveHourResetAt":1765000000000,"familyWeekly":{"opus":{"utilization":0.42,"source":"header"}},
+      "limitWindows":[{"slot":"primary","windowMinutes":300,"utilization":0.1},{"slot":"secondary","windowMinutes":10080},{"slot":"primary","windowMinutes":61},{"slot":"primary"}]}"#)?
+    // As Go's `tabwriter` has it.
+    assert accounts_text([a.clone()]) == "ID  LABEL  EMAIL  PROVIDER  KIND   ENABLED  PRIORITY  5H   5H RESET              7D  7D RESET  WINDOWS                                 OPUS            STATUS\nx   Codéx  -      codex     oauth  true     3         43%  2025-12-06T05:46:40Z  -   -         5h=10% -; 7d=- -; 61m=- -; primary=- -  42% - - header  error: token revoked\n"
+    let s = nova.protocol.PoolStatus { route: "local", accepting: true, enabled_account_count: 1, parent: .Some(nova.protocol.PoolParentStatus { base_url: "http://parent", mode: .Proxy }) }
+    s.routing.claude = true
+    s.config.routing_mode = .WeeklyReset
+    s.hosts.items.push(nova.protocol.PoolHubTokenSummary { host_id: "h1", minted_at: 1765000000000 })
+    assert status_text(s) == "Route: local\nAccepting: true\nRouting mode: weekly-reset\nRouting: claude=on codex=off\nEnabled accounts: 1\nIn flight: 0\nParent: http://parent (mode=proxy, serves claude=false codex=false)\n\nMachine tokens:\nh1\tminted 2025-12-06T05:46:40Z\tlast used never\n\nNo accounts configured.\n"
+}
+
+test "columns line up as Go's tabwriter does" {
+    assert aligned("a\tb\tc\nlong\tx\ty\n") == "a     b  c\nlong  x  y\n"
+    assert aligned("a\tb\nword\nccc\td\n") == "a  b\nword\nccc  d\n"
+    assert aligned("a\t\tz\nbb\tcc\tz\n") == "a       z\nbb  cc  z\n"
+    assert aligned("a\tb\tc\nlonger\tq\nx\ty\tz\tw\n") == "a       b  c\nlonger  q\nx       y  z  w\n"
+}
