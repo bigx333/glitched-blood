@@ -8,8 +8,10 @@ priv struct StageState {
     /// Places in the engine that wait for the test, once each.
     gates: Vec<str> = []
     reached: Vec<str> = []
-    /// Seams that fail, and how often still.
-    failing: Vec<(str, u64)> = []
+    /// Every seam as it was passed.
+    passed: Vec<str> = []
+    /// Seams that fail: after how many more times, and how often then.
+    failing: Vec<(str, u64, u64)> = []
     logs: Vec<str> = []
     settles: u64 = 0
 }
@@ -30,7 +32,10 @@ priv shareable service Stage {
     fn open(name: str)
     /// Called by the seam.
     fn pass(name: str)
-    fn make_fail(name: str, times: u64)
+    /// How often the engine came by.
+    fn passes(name: str) -> u64
+    /// Has the seam fail `times` times, after `skip` times.
+    fn make_fail(name: str, skip: u64, times: u64)
     fn must_fail(name: str) -> bool
 }
 
@@ -50,6 +55,7 @@ priv layer Stage.Live: Stage needs { std.sys.Clock } {
     fn open(name: str) { all.with { mut s => s.reached.retain({ x => x != name }) } }
     fn pass(name: str) {
         let waits = all.with { mut s =>
+            s.passed.push(name.clone())
             if !s.gates.contains(name) { return false }
             s.gates.retain({ x => x != name })
             s.reached.push(name.clone())
@@ -57,15 +63,21 @@ priv layer Stage.Live: Stage needs { std.sys.Clock } {
         }
         while waits && all.with({ mut s => s.reached.contains(name) }) { std.sys.Clock.sleep(std.time.millis(1)) }
     }
-    fn make_fail(name: str, times: u64) { all.with { mut s => s.failing.push((name.clone(), times)) } }
+    fn passes(name: str) -> u64 {
+        all.with { mut s =>
+            let n: u64 = 0
+            for x in s.passed { if x == name { n += 1 } }
+            n
+        }
+    }
+    fn make_fail(name: str, skip: u64, times: u64) { all.with { mut s => s.failing.push((name.clone(), skip, times)) } }
     fn must_fail(name: str) -> bool {
         all.with { mut s =>
             for i in 0..s.failing.len() {
-                let (n, left) = s.failing[i].clone()
-                if n == name && left > 0 {
-                    s.failing[i] = (n, left - 1)
-                    return true
-                }
+                let (n, skip, left) = s.failing[i].clone()
+                if n != name || left == 0 { continue }
+                s.failing[i] = if skip > 0 { (n, skip - 1, left) } else { (n, 0, left - 1) }
+                return skip == 0
             }
             false
         }
@@ -118,7 +130,13 @@ priv layer Published: nova.server.engine.Realtime needs { Stage } {
 priv struct Rig {
     turns: Vec<nova.provider.MockTurn> = []
     caps: nova.protocol.ProviderCapabilities = nova.provider.mock_capabilities()
+    /// A second provider with this id, which can do everything.
+    other: str = ""
     config: Config = Config { poll_ms: 20 }
+    /// Takes `git` and `gh` from `bin` in the case's data directory, which the case fills.
+    fake_tools: bool = false
+    /// Providers instead of the usual one, which `turns` and `caps` are for.
+    adapters: Vec<nova.provider.MockConfig> = []
 }
 
 /// Runs one case against a daemon of its own, in a temporary directory, with the mock provider. A
@@ -129,12 +147,15 @@ priv fn run_case(name: str) needs { nova.provider.System, nova.store.sqlite.LibS
     defer std.r#test.TempDir.close_quiet(move tmp)
     let dir = tmp.path()
     let git_env = nova.git.HostEnv.capture()
+    let git = if rig.fake_tools { std.path.join(dir, "bin/git") } else { "git" }
+    let gh = std.path.join(dir, "bin/gh")
+    let home = std.path.join(dir, "home")
     provide {
         nova.store.sqlite.Open(nova.store.db_path(dir), .{}), nova.store.Store.Live(dir), nova.store.RunJournal.Live(std.path.join(dir, "journals"), .{}),
         nova.provider.Providers.Live(mock_options(rig)), nova.secrets.Vault.Live(nova.secrets.under(dir)),
-        nova.git.Git.Live(nova.git.Options { env: git_env.clone() }), nova.git.Worktrees.Live(nova.git.WorktreeOptions { env: git_env.clone(), data_dir: dir.clone() }),
-        nova.git.GitHub.Live(nova.git.GitHubOptions { env: git_env.clone(), gh: "/nonexistent/gh" }), nova.workspace.MimeTypes.Builtin, nova.workspace.DriveFiles.Live(dir),
-        Stage.Live, Published, nova.server.engine.Hooks.Watched, Surroundings.Missing, Seams.Watched, Host.Live(rig.config), Engine.Live,
+        nova.git.Git.Live(nova.git.Options { env: git_env.clone(), git: git.clone() }), nova.git.Worktrees.Live(nova.git.WorktreeOptions { env: git_env.clone(), data_dir: dir.clone() }),
+        nova.git.GitHub.Live(nova.git.GitHubOptions { env: git_env.clone(), gh: gh.clone() }), nova.workspace.MimeTypes.Builtin, nova.workspace.DriveFiles.Live(dir),
+        Stage.Live, Published, nova.server.engine.Hooks.Watched, nova.workspace.Memory.Live(dir), Surroundings.Live(SurroundingsOptions { home: home.clone() }), Seams.Watched, Host.Live(rig.config), Engine.Live,
     } {
         let done = scope {
             let providers = fork { nova.provider.Providers.serve() ?? () }
@@ -144,6 +165,11 @@ priv fn run_case(name: str) needs { nova.provider.System, nova.store.sqlite.LibS
             engine.join_ok()
             providers.join_ok()
             done
+        }
+        if done is .Err(e) {
+            // A failed test only shows the kind of an error.
+            std.sys.Stdio.eprintln("case $name: ${e.text()}")
+            for line in Stage.logs() { std.sys.Stdio.eprintln(line) }
         }
         done?
         after_stop(name)?
@@ -157,10 +183,9 @@ priv fn with_engine(name: str) needs { Deps, Stage } fails { nova.store.Error } 
 }
 
 priv fn mock_options(rig: Rig) -> nova.provider.Options {
-    nova.provider.Options {
-        env: nova.provider.HostEnv.sealed([("PATH", "/nonexistent"), ("HOME", "/nonexistent")]),
-        adapters: [.Mock(nova.provider.MockConfig { turns: rig.turns.clone(), capabilities: rig.caps.clone() })],
-    }
+    let adapters: Vec<nova.provider.AdapterConfig> = [.Mock(nova.provider.MockConfig { turns: rig.turns.clone(), capabilities: rig.caps.clone() })]
+    if !rig.other.is_empty() { adapters.push(.Mock(nova.provider.MockConfig { driver_id: rig.other.clone() })) }
+    nova.provider.Options { env: nova.provider.HostEnv.sealed([("PATH", "/nonexistent"), ("HOME", "/nonexistent")]), adapters }
 }
 
 // --- What cases do ---
@@ -323,4 +348,36 @@ priv fn steers_sent() -> Vec<str> needs { nova.provider.Providers } {
     let out: Vec<str> = []
     for log in nova.provider.Providers.mock_sessions() { for t in log.steers { out.push(t.text.clone()) } }
     out
+}
+
+/// Every steer the provider was given, over all sessions.
+priv fn steer_log() -> Vec<nova.provider.RoutedSteer> needs { nova.provider.Providers } {
+    let out: Vec<nova.provider.RoutedSteer> = []
+    for log in nova.provider.Providers.mock_sessions() { for t in log.steers { out.push(t.clone()) } }
+    out
+}
+
+/// A picture in a file, uploaded to the thread.
+priv fn picture(thread_id: str) -> nova.protocol.Attachment needs { Deps } fails { nova.store.Error } {
+    let path = std.path.join(nova.store.Store.data_dir(), "shot.png")
+    std.sys.Fs.write(path, [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) catch { e => fail other("$e") }
+    nova.store.create_attachment(nova.protocol.Attachment { thread_id: thread_id.clone(), filename: "shot.png", mime_type: "image/png", local_path: path })?
+}
+
+priv fn count_user_messages(thread_id: str, text: str) -> u64 needs { Deps } {
+    let n: u64 = 0
+    for m in messages(thread_id) { if m.role == .User && m.text == text { n += 1 } }
+    n
+}
+
+priv fn queued_steers(thread_id: str) -> Vec<nova.protocol.QueuedMessage> needs { Deps } { [q.clone() for q in queued(thread_id) if q.mode == STEER_AGAIN] }
+
+priv fn is_queued(thread_id: str, id: str) -> bool needs { Deps } {
+    for q in queued(thread_id) { if q.id == id { return true } }
+    false
+}
+
+priv fn queued_text(thread_id: str, text: str) -> bool needs { Deps } {
+    for q in queued(thread_id) { if q.text == text { return true } }
+    false
 }
