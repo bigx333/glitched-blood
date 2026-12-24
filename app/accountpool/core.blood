@@ -1,0 +1,182 @@
+/// The pool's shared state and the [[Pool]] service in front of it. SQLite has the lasting copy of
+/// quotas, conversations and the active accounts; everything about requests in progress is here.
+namespace nova.accountpool
+
+/// How a pool runs. The defaults are the real providers; tests point it at servers of their own.
+pub struct PoolOptions {
+    pub claude_authorize_url: str = "https://claude.ai/oauth/authorize",
+    pub claude_token_url: str = "https://platform.claude.com/v1/oauth/token",
+    pub claude_usage_url: str = "https://api.anthropic.com/api/oauth/usage",
+    pub claude_profile_url: str = "https://api.anthropic.com/api/oauth/profile",
+    pub codex_auth_base_url: str = "https://auth.openai.com",
+    pub codex_usage_url: str = "https://chatgpt.com/backend-api/wham/usage",
+    /// The pool this daemon was started from. See [[read_parent_pool]].
+    pub parent: Option<ParentPool> = .None,
+    /// How long [[Pool.stop]] lets requests finish.
+    pub drain_ms: i64 = 60_000,
+    /// How many conversations keep their account.
+    pub max_affinity: u64 = 4096,
+    /// How long a request waits for a relay to come back.
+    pub relay_wait_ms: i64 = 30_000,
+}
+
+/// The time the pool goes by, in milliseconds since 1970. Tests set it.
+pub shareable service PoolTime default PoolTime.Wall {
+    fn now_ms() -> i64
+}
+
+pub layer PoolTime.Wall: PoolTime needs { std.sys.Clock } {
+    fn now_ms() -> i64 { std.time.wall_ns() / 1_000_000 }
+}
+
+/// What the pool asks of the daemon around it.
+pub shareable service PoolHost default PoolHost.None {
+    /// The names of the enrolled hosts by id. A host that isn't there loses its hub token; with
+    /// none at all, every token is kept.
+    fn host_names() -> Option<Map<str, str>>
+    /// Something a UI shows has changed.
+    fn changed()
+}
+
+pub layer PoolHost.None: PoolHost {
+    fn host_names() -> Option<Map<str, str>> { .None }
+    fn changed() {}
+}
+
+/// Sending requests to providers.
+pub bundle Net = { http.Client, std.tasks.Tasks }
+
+/// What the pool's functions need.
+pub bundle Deps = { nova.store.Db, std.sys.Fs, Net, PoolTime, PoolHost }
+
+/// A conversation's account.
+@derive(Eq)
+priv struct Binding {
+    /// Tells apart two bindings of one conversation.
+    serial: u64,
+    account_id: str,
+    last_used_at: i64,
+    /// Whether the account has answered in this conversation.
+    confirmed: bool,
+}
+
+/// The account a provider's new conversations go to.
+@derive(Eq)
+priv struct ActiveAccount {
+    serial: u64,
+    account_id: str,
+}
+
+/// A short wait on an account that asked for one. Requests that come meanwhile wait with it.
+@derive(Copy, Eq)
+priv struct Pacing {
+    serial: u64,
+    held_until: i64,
+    /// When it's over, by the monotonic clock.
+    done_ns: u64,
+}
+
+@derive(Copy)
+priv struct Outage { retry_at: i64 = 0, delay_ms: i64 = 0 }
+
+priv struct HubState {
+    accepting: bool = false,
+    serial: u64 = 0,
+    /// Requests in progress by account id, or [[PARENT_KEY]].
+    in_flight: Map<str, i64>,
+    affinity: std.OrderedMap<str, Binding>,
+    active_claude: Option<ActiveAccount> = .None,
+    active_codex: Option<ActiveAccount> = .None,
+    pacing: Map<str, Pacing>,
+    outage_claude: Outage = Outage {},
+    outage_codex: Outage = Outage {},
+    usage_running: Set<str>,
+    usage_checked_at: Map<str, i64>,
+    pick_seq: u64 = 0,
+    last_picked: Map<str, u64>,
+    refresh: RefreshState,
+}
+
+priv fn next_serial(mut h: HubState) -> u64 { h.serial += 1; h.serial }
+
+priv const PARENT_KEY: str = "parent"
+
+priv struct Core {
+    options: PoolOptions,
+    secrets: SecretStore,
+    hub: std.sync.Mutex<HubState>,
+    // Taken in this order. Each spans reads and writes of the database.
+    secret_lock: std.sync.Mutex<u8>,
+    quota_lock: std.sync.Mutex<u8>,
+    persist_lock: std.sync.Mutex<u8>,
+    /// Set once the pool stops.
+    stopped: std.sync.WaitFlag,
+    logins: std.sync.Mutex<LoginState>,
+    parent_seen: std.sync.Mutex<Availability>,
+    relay: RelayParent,
+}
+
+priv fn core_new(data_dir: str, options: PoolOptions) -> std.sync.Shared<Core> {
+    std.sync.Shared.new<Core>(Core {
+        options: options.clone(),
+        secrets: secret_store_new(data_dir),
+        hub: std.sync.Mutex.new(HubState {
+            in_flight: Map.new(),
+            affinity: std.OrderedMap.new<str, Binding>(),
+            pacing: Map.new(),
+            usage_running: Set.new(),
+            usage_checked_at: Map.new(),
+            last_picked: Map.new(),
+            refresh: refresh_state_new(),
+        }),
+        secret_lock: std.sync.Mutex.new<u8>(0),
+        quota_lock: std.sync.Mutex.new<u8>(0),
+        persist_lock: std.sync.Mutex.new<u8>(0),
+        stopped: std.sync.WaitFlag.new(),
+        logins: std.sync.Mutex.new(login_state_new()),
+        parent_seen: std.sync.Mutex.new(Availability {}),
+        relay: relay_parent_new(),
+    })
+}
+
+priv fn core_release(move s: std.sync.Shared<Core>) {
+    std.sync.Shared.release_with<Core>(move s) { move c =>
+        let Core { options: _, secrets, hub, secret_lock, quota_lock, persist_lock, stopped, logins, parent_seen, relay } = move c
+        secret_store_end(move secrets)
+        let _ = std.sync.Mutex.into_inner(move hub)
+        let _ = std.sync.Mutex.into_inner(move secret_lock)
+        let _ = std.sync.Mutex.into_inner(move quota_lock)
+        let _ = std.sync.Mutex.into_inner(move persist_lock)
+        std.sync.WaitFlag.close(move stopped)
+        let _ = std.sync.Mutex.into_inner(move logins)
+        let _ = std.sync.Mutex.into_inner(move parent_seen)
+        relay_parent_end(move relay)
+    }
+}
+
+/// The account pool. Its functions are the `Pool.*` companions.
+pub shareable service Pool {
+    fn with_core(body: (Core) -> ())
+}
+
+/// The pool of the daemon with this data directory. It accepts requests between [[Pool.start]] and
+/// [[Pool.stop]].
+pub layer Pool.Live(data_dir: str, options: PoolOptions): Pool {
+    let core: std.sync.Shared<Core> = core_new(data_dir, options)
+    defer core_release(move core)
+    fn with_core(body: (Core) -> ()) { core.with(body) }
+}
+
+/// Whether the calling request should go on: its client is there, and the pool runs.
+priv fn is_wanted(c: Core) -> bool { !c.stopped.is_set() && !std.tasks.scope_cancelled() }
+
+/// Waits `ms` milliseconds, less when the client leaves or the pool stops. Answers [[is_wanted]].
+priv fn pause(c: Core, ms: i64) -> bool {
+    if ms > 0 { let _ = c.stopped.wait_cancel(.Some(ms.to_u64() * 1_000_000)) }
+    is_wanted(c)
+}
+
+/// How often a request looks whether another one has finished what both need.
+priv const POLL_MS: i64 = 5
+
+priv fn invalid(message: str) -> nova.store.Error { .InvalidInput(message.clone()) }

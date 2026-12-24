@@ -1,0 +1,295 @@
+/// Signing in to a provider to add its account: Claude's authorization code that the user pastes, and
+/// ChatGPT's device code.
+namespace nova.accountpool
+
+priv const CLAUDE_SCOPES: str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
+priv const CLAUDE_REDIRECT_URI: str = "https://console.anthropic.com/oauth/code/callback"
+priv const LOGIN_TTL_MS: i64 = 600_000
+priv const LOGIN_TIMEOUT_MS: u64 = 30_000
+priv const START_AGAIN: str = "Login session was not found. Start again."
+priv const CODE_EXPIRED: str = "Code expired, start again."
+
+priv struct ClaudeSession {
+    id: str,
+    verifier: str,
+    state: str,
+    created_at: i64,
+}
+
+priv struct CodexSession {
+    device_auth_id: str,
+    user_code: str,
+    interval_ms: i64,
+    expires_at: i64,
+    next_poll_at: i64,
+    polling: bool = false,
+}
+
+priv struct LoginState {
+    /// One Claude login at a time: another one replaces it.
+    claude: Option<ClaudeSession> = .None,
+    codex: Map<str, CodexSession>,
+}
+
+priv fn login_state_new() -> LoginState { LoginState { codex: Map.new() } }
+
+/// Why a login failed, for the user.
+@derive(Eq, Show)
+priv struct LoginError { message: str }
+
+/// An account that signed in, without an id or priority yet.
+priv struct SignedIn {
+    account: nova.protocol.PoolAccount,
+    secret: AccountSecret,
+}
+
+/// Go's `url.QueryEscape`.
+priv fn query_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c is '-' | '_' | '.' | '~' {
+            out.push_byte(c)
+        } else if c == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn form(pairs: [(str, str)]) -> str { std.text.join(["${p.0}=${query_escape(p.1)}" for p in pairs], "&") }
+
+// --- Claude ---
+
+/// Starts a login, and answers its id and the page the user has to open.
+priv fn start_claude_login(c: Core) -> (str, str) needs { Deps } fails { nova.store.Error } {
+    let s = ClaudeSession { id: nova.store.new_id("")?, verifier: random_token()?, state: random_token()?, created_at: PoolTime.now_ms() }
+    let challenge = std.enc.base64_str(std.crypto.sha256(s.verifier), .UrlNoPad)
+    let query = form([
+        ("client_id", CLAUDE_CLIENT_ID),
+        ("code", "true"),
+        ("code_challenge", challenge),
+        ("code_challenge_method", "S256"),
+        ("redirect_uri", CLAUDE_REDIRECT_URI),
+        ("response_type", "code"),
+        ("scope", CLAUDE_SCOPES),
+        ("state", s.state.clone()),
+    ])
+    let id = s.id.clone()
+    c.logins.with { mut l => l.claude = .Some(s) }
+    (id, "${c.options.claude_authorize_url}?$query")
+}
+
+/// The code and state in what the user pasted: the whole callback address, `code#state`, or the code.
+priv fn parse_manual_code(pasted: str, expected: str) -> (str, str) fails { LoginError } {
+    let text: str = nova.protocol.trim_space(pasted).to_owned()
+    if text.is_empty() { fail LoginError { message: "Paste the authorization code." } }
+    let parts: Option<(str, str)> = .None
+    let scheme = text.find("://") ?? 0
+    if scheme > 0 && text.contains("?") {
+        let q = text.find("?") ?? 0
+        let end = text.find("#") ?? text.len()
+        let r = nova.rpc.HttpRequest { method: "GET", path: "", query: if end > q { text[q + 1..end].clone() } else { "" } }
+        if !r.query_param("code").is_empty() { parts = .Some((r.query_param("code"), r.query_param("state"))) }
+    }
+    if parts is .None && text.contains("#") {
+        let at = text.find("#") ?? 0
+        let code: str = nova.protocol.trim_space(text[..at].clone()).to_owned()
+        if code.is_empty() { fail LoginError { message: "Paste the authorization code." } }
+        parts = .Some((code, nova.protocol.trim_space(text[at + 1..].clone()).to_owned()))
+    }
+    let (code, state) = parts ?? (text, "")
+    if !state.is_empty() && state != expected { fail LoginError { message: "OAuth state mismatch. Start again." } }
+    (code, expected.clone())
+}
+
+/// Sends a login request; anything the provider answers is fine.
+priv fn login_call(o: Outgoing) -> Answer needs { http.Client } fails { CallError } { call(Outgoing { total_ms: LOGIN_TIMEOUT_MS, ..o.clone() }, MIB)? }
+
+/// Trades the pasted code for tokens and looks up whose they are. A login can be completed once.
+priv fn complete_claude_login(c: Core, session_id: str, pasted: str) -> SignedIn needs { Deps } fails { LoginError } {
+    let found: Option<ClaudeSession> = c.logins.with { mut l =>
+        let mine = if l.claude is .Some(s) { s.id == session_id } else { false }
+        if mine { std.mem.replace(mut l.claude, Option.None) } else { .None }
+    }
+    let .Some(s) = found else { fail LoginError { message: START_AGAIN } }
+    if PoolTime.now_ms() - s.created_at >= LOGIN_TTL_MS { fail LoginError { message: CODE_EXPIRED } }
+    let (code, state) = parse_manual_code(pasted, s.state)?
+    let body: Map<str, str> = Map.new()
+    body.insert("grant_type", "authorization_code")
+    body.insert("code", code)
+    body.insert("state", state)
+    body.insert("code_verifier", s.verifier.clone())
+    body.insert("redirect_uri", CLAUDE_REDIRECT_URI.clone())
+    body.insert("client_id", CLAUDE_CLIENT_ID.clone())
+    let sent = try login_call(Outgoing { url: c.options.claude_token_url.clone(), headers: json_headers(), body: std.bytes.of_str(nova.protocol.encode(body)) })
+    let answer = match move sent { .Ok(a) => a, .Err(e) => fail LoginError { message: "Claude token exchange failed: ${call_error_text(e)}. Start again." } }
+    if !answered_ok(answer) { fail LoginError { message: "Claude token exchange failed (HTTP ${answer.status}). Start again." } }
+    let t = nova.protocol.decode_bytes<TokenAnswer>(answer.body) ?? TokenAnswer {}
+    let lifetime = t.expires_in ?? 0.0
+    if t.access_token.is_empty() || t.refresh_token.is_empty() || lifetime <= 0.0 { fail LoginError { message: "Claude token exchange returned an invalid response. Start again." } }
+
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${t.access_token}"), ("Anthropic-Beta", CLAUDE_OAUTH_BETA)]
+    let asked = try login_call(Outgoing { method: "GET", url: c.options.claude_profile_url.clone(), headers })
+    let profile = match move asked { .Ok(a) => a, .Err(e) => fail LoginError { message: "Claude profile lookup failed: ${call_error_text(e)}. Start again." } }
+    if !answered_ok(profile) { fail LoginError { message: "Claude profile lookup failed (HTTP ${profile.status}). Start again." } }
+    let p = nova.protocol.decode_bytes<ClaudeProfile>(profile.body) ?? ClaudeProfile {}
+    let .Some(a) = p.account else { fail LoginError { message: "Claude profile lookup returned an invalid response. Start again." } }
+    let org = p.organization.clone() ?? ProfileOrganization {}
+    let uuid: str = nova.protocol.trim_space(a.uuid).to_owned()
+    SignedIn {
+        account: nova.protocol.PoolAccount {
+            provider: .Claude,
+            kind: .OAuth,
+            label: or_text(nova.protocol.trim_space(a.display_name).to_owned(), or_text(a.email, or_text(org.name, "Claude account"))),
+            email: a.email.clone(),
+            account_uuid: if is_uuid(uuid) { uuid } else { "" },
+            subscription_type: if a.has_claude_max { "max" } else if a.has_claude_pro { "pro" } else { or_text(a.subscription_type, org.organization_type) },
+            rate_limit_tier: or_text(a.rate_limit_tier, org.rate_limit_tier),
+        },
+        secret: AccountSecret { kind: .OAuth, access_token: t.access_token.clone(), refresh_token: t.refresh_token.clone(), expires_at: .Some(PoolTime.now_ms() + (lifetime * 1000.0).to_i64()) },
+    }
+}
+
+// --- Codex ---
+
+@derive(nova.protocol.Wire)
+priv struct DeviceCode {
+    @nova.protocol.Wire(name: "device_auth_id") device_auth_id: str = "",
+    @nova.protocol.Wire(name: "user_code") user_code: str = "",
+    /// Seconds, as a number or text.
+    interval: Option<nova.protocol.RawJson> = .None,
+    @nova.protocol.Wire(name: "expires_at") expires_at: str = "",
+    @nova.protocol.Wire(name: "expires_in") expires_in: f64 = 0.0,
+}
+
+@derive(nova.protocol.Wire)
+priv struct DeviceError { code: Option<str> = .None }
+
+@derive(nova.protocol.Wire)
+priv struct DeviceGrant {
+    error: Option<DeviceError> = .None,
+    @nova.protocol.Wire(name: "authorization_code") authorization_code: str = "",
+    @nova.protocol.Wire(name: "code_challenge") code_challenge: str = "",
+    @nova.protocol.Wire(name: "code_verifier") code_verifier: str = "",
+}
+
+priv fn codex_url(c: Core, path: str) -> str { "${trim_slashes(c.options.codex_auth_base_url)}$path" }
+
+/// Asks for a code that the user types on ChatGPT's site.
+priv fn start_codex_login(c: Core) -> nova.protocol.PoolCodexLoginStartResult needs { Deps } fails { nova.store.Error } {
+    let at = PoolTime.now_ms()
+    c.logins.with { mut l => l.codex.retain { _, s => at < s.expires_at } }
+    let sent = try login_call(Outgoing { url: codex_url(c, "/api/accounts/deviceauth/usercode"), headers: json_headers(), body: std.bytes.of_str("{\"client_id\":\"$CODEX_CLIENT_ID\"}") })
+    let answer = match move sent { .Ok(a) => a, .Err(e) => fail nova.store.Error.Other("Codex device login could not start: ${call_error_text(e)}. Try again.") }
+    if !answered_ok(answer) { fail .Other("Codex device login could not start (HTTP ${answer.status}). Try again.") }
+    let d = nova.protocol.decode_bytes<DeviceCode>(answer.body) ?? DeviceCode {}
+    let interval = raw_number(d.interval) ?? 0.0
+    if d.device_auth_id.is_empty() || d.user_code.is_empty() || interval <= 0.0 { fail .Other("Codex device login returned an invalid response.") }
+    let now = PoolTime.now_ms()
+    let expires = now + LOGIN_TTL_MS
+    if !d.expires_at.is_empty() {
+        let t = nova.protocol.Time.parse(d.expires_at) catch { std.Malformed { .. } => fail nova.store.Error.Other("Codex device login returned an invalid expiry.") }
+        expires = std.num.min(expires, t.unix_millis())
+    } else if d.expires_in > 0.0 {
+        expires = std.num.min(expires, now + (d.expires_in * 1000.0).to_i64())
+    }
+    let interval_ms = (interval * 1000.0).to_i64()
+    let id = nova.store.new_id("")?
+    c.logins.with { mut l =>
+        l.codex.insert(id.clone(), CodexSession { device_auth_id: d.device_auth_id.clone(), user_code: d.user_code.clone(), interval_ms, expires_at: expires, next_poll_at: now + interval_ms })
+    }
+    nova.protocol.PoolCodexLoginStartResult { session_id: id, verification_uri: codex_url(c, "/codex/device"), user_code: d.user_code.clone(), expires_at: expires, interval_ms }
+}
+
+/// Drops a login that's waiting. False when there's none.
+priv fn cancel_codex_login(c: Core, session_id: str) -> bool { c.logins.with { mut l => l.codex.remove(session_id) is .Some(_) } }
+
+priv fn has_codex_login(c: Core, session_id: str) -> bool { c.logins.with { mut l => l.codex.contains(session_id) } }
+
+/// Asks whether the user has approved the login: the account once they have, and none before.
+priv fn poll_codex_login(c: Core, session_id: str) -> Option<SignedIn> needs { Deps } fails { LoginError } {
+    let now = PoolTime.now_ms()
+    let turn: Result<Option<CodexSession>, LoginError> = c.logins.with { mut l =>
+        if l.codex.lookup(session_id) is .Some(s) {
+            if now >= s.expires_at {
+                let _ = l.codex.remove(session_id)
+                Result<Option<CodexSession>, LoginError>.Err(LoginError { message: CODE_EXPIRED })
+            } else if s.polling || now < s.next_poll_at { .Ok(.None) } else {
+                let next = s.clone()
+                next.polling = true
+                next.next_poll_at = now + s.interval_ms
+                l.codex.insert(session_id.clone(), next)
+                .Ok(.Some(s.clone()))
+            }
+        } else { .Err(LoginError { message: START_AGAIN }) }
+    }
+    let s = match turn {
+        .Ok(.Some(x)) => x.clone(),
+        .Ok(.None) => return .None,
+        .Err(e) => fail e.clone(),
+    }
+    defer { c.logins.with { mut l => if l.codex.remove(session_id) is .Some(x) { x.polling = false; l.codex.insert(session_id.clone(), x) } } }
+    let body = "{\"device_auth_id\":${nova.protocol.encode(s.device_auth_id)},\"user_code\":${nova.protocol.encode(s.user_code)}}"
+    let sent = try login_call(Outgoing { url: codex_url(c, "/api/accounts/deviceauth/token"), headers: json_headers(), body: std.bytes.of_str(body) })
+    if !has_codex_login(c, session_id) { fail LoginError { message: START_AGAIN } }
+    if PoolTime.now_ms() >= s.expires_at { fail end_codex_login(c, session_id, CODE_EXPIRED) }
+    let .Ok(answer) = move sent else { return .None }
+    let g = nova.protocol.decode_bytes<DeviceGrant>(answer.body) ?? DeviceGrant {}
+    let code: str = if g.error is .Some(e) { std.text.lower(e.code.clone() ?? "") } else { "" }
+    if code.contains("slow_down") {
+        let at = PoolTime.now_ms()
+        c.logins.with { mut l =>
+            if l.codex.remove(session_id) is .Some(x) {
+                x.interval_ms += 5000
+                x.next_poll_at = at + x.interval_ms
+                l.codex.insert(session_id.clone(), x)
+            }
+        }
+        return .None
+    }
+    if code.contains("expired") { fail end_codex_login(c, session_id, CODE_EXPIRED) }
+    if code.contains("denied") || code.contains("declined") { fail end_codex_login(c, session_id, "Codex authorization was declined. Start again.") }
+    if !answered_ok(answer) {
+        if answer.status == 403 || answer.status == 404 || answer.status >= 500 { return .None }
+        fail LoginError { message: "Codex authorization failed (HTTP ${answer.status}). Start again." }
+    }
+    if g.authorization_code.is_empty() || g.code_challenge.is_empty() || g.code_verifier.is_empty() { fail LoginError { message: "Codex authorization returned an invalid response. Start again." } }
+    let got = try exchange_codex_code(c, g.authorization_code, g.code_verifier)
+    // A login that was canceled meanwhile adds no account.
+    if !cancel_codex_login(c, session_id) { fail LoginError { message: START_AGAIN } }
+    match move got { .Ok(a) => .Some(a), .Err(e) => fail e }
+}
+
+priv fn end_codex_login(c: Core, session_id: str, message: str) -> LoginError {
+    let _ = cancel_codex_login(c, session_id)
+    LoginError { message: message.clone() }
+}
+
+priv fn exchange_codex_code(c: Core, code: str, verifier: str) -> SignedIn needs { Deps } fails { LoginError } {
+    let body = form([
+        ("client_id", CODEX_CLIENT_ID),
+        ("code", code.clone()),
+        ("code_verifier", verifier.clone()),
+        ("grant_type", "authorization_code"),
+        ("redirect_uri", codex_url(c, "/deviceauth/callback")),
+    ])
+    let headers: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")]
+    let sent = try login_call(Outgoing { url: codex_url(c, "/oauth/token"), headers, body: std.bytes.of_str(body) })
+    let .Ok(answer) = move sent else { fail LoginError { message: "Codex token exchange failed. Start again." } }
+    if !answered_ok(answer) { fail LoginError { message: "Codex token exchange failed (HTTP ${answer.status}). Start again." } }
+    let t = nova.protocol.decode_bytes<TokenAnswer>(answer.body) ?? TokenAnswer {}
+    if t.access_token.is_empty() || t.refresh_token.is_empty() || t.id_token.is_empty() { fail LoginError { message: "Codex token exchange returned an invalid response. Start again." } }
+    let .Some(claims) = unverified_claims(t.id_token) else { fail LoginError { message: "Codex token exchange returned an invalid ID token. Start again." } }
+    let account_id = or_text(nested_claim(claims, CHATGPT_AUTH_CLAIM, "chatgpt_account_id"), text_member(claims, "chatgpt_account_id"))
+    if account_id.is_empty() { fail LoginError { message: "Codex ID token does not include a ChatGPT account id. Start again." } }
+    let email = or_text(text_member(claims, "email"), nested_claim(claims, CHATGPT_PROFILE_CLAIM, "email"))
+    SignedIn {
+        account: nova.protocol.PoolAccount { provider: .Codex, kind: .OAuth, label: or_text(email, "Codex account"), email, codex_account_id: account_id },
+        secret: AccountSecret { kind: .OAuth, access_token: t.access_token.clone(), refresh_token: t.refresh_token.clone(), id_token: t.id_token.clone(), expires_at: codex_token_expiry(t.access_token) },
+    }
+}

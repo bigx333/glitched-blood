@@ -1,0 +1,265 @@
+/// Lending a pool to a daemon that can't reach this machine, such as one in a cloud sandbox. The
+/// pool's owner connects to that daemon and serves its pool backwards over the connection, as HTTP/2;
+/// the daemon treats it as its parent pool. Credentials stay with the owner.
+namespace nova.accountpool
+
+priv const RELAY_HOST: str = "nova-hub.relay"
+priv const RELAY_AVAILABILITY_MS: i64 = 2_000
+priv const RELAY_WORKERS: u64 = 64
+
+/// The pool at the far end of [[Pool.attach_relay]].
+priv struct RelayParent {
+    link: LinkCell,
+    seen: std.sync.Mutex<Availability>,
+}
+
+priv fn relay_parent_new() -> RelayParent { RelayParent { link: link_cell_new(), seen: std.sync.Mutex.new(Availability {}) } }
+
+priv fn relay_parent_end(move r: RelayParent) {
+    let RelayParent { link, seen } = move r
+    link_cell_end(move link)
+    let _ = std.sync.Mutex.into_inner(move seen)
+}
+
+priv fn relay_was_used(c: Core) -> bool { c.relay.link.state.with { mut s => s.used } }
+
+/// The live connection, waiting a while for the owner to come back when there is none.
+priv fn relay_connection(c: Core, wait_ms: i64) -> u64 needs { std.sys.Clock } fails { CallError } {
+    let until = std.sys.Clock.now() + wait_ms.to_u64() * 1_000_000
+    loop {
+        if c.relay.link.state.with({ mut s => s.closed }) { fail .Detached }
+        if link_current(c.relay.link) is .Some(g) { return g }
+        if std.tasks.scope_cancelled() { fail .Canceled }
+        if std.sys.Clock.now() >= until { fail .Detached }
+        let _ = pause(c, POLL_MS)
+    }
+}
+
+/// Sends a request over the relay and answers its connection and stream, once the head is there.
+priv fn relay_open(c: Core, req: PoolRequest, wait_ms: i64) -> (u64, u32) needs { std.sys.Clock } fails { CallError } {
+    let generation = relay_connection(c, wait_ms)?
+    let path = "$ROUTE_PREFIX${req.path}${if req.query.is_empty() { "" } else { "?${req.query}" }}"
+    let headers = parent_headers(req.headers, "")
+    let bodyless = req.method == "GET" || req.method == "HEAD"
+    if !bodyless { headers.push(("content-length", "${req.body.len()}")) }
+    let fields = h2_fields([(":method", req.method.clone()), (":scheme", "http"), (":authority", RELAY_HOST), (":path", path)], headers)
+    let opened: Option<u32> = c.relay.link.state.with { mut s =>
+        if s.generation != generation || !s.live { Option<u32>.None } else {
+            let id: Option<u32> = (try s.conn.open_stream(fields.clone(), bodyless, mut s.out)).ok()
+            if id is .Some(n) { s.streams.insert(n, LinkStream {}) }
+            id
+        }
+    }
+    let .Some(id) = opened else { fail .Failed("the relay takes no more requests") }
+    link_flush(c.relay.link)
+    if !bodyless && !link_send_body(c.relay.link, generation, id, req.body, true) {
+        // The answer may have come before the whole request was read.
+        if !link_has(c.relay.link, generation, id) || std.tasks.scope_cancelled() {
+            link_end_stream(c.relay.link, generation, id, true)
+            fail if std.tasks.scope_cancelled() { CallError.Canceled } else { CallError.Failed("the relay broke off") }
+        }
+    }
+    (generation, id)
+}
+
+/// The next piece of the answer, waiting for it. `until_ns` is the deadline, 0 for none.
+priv fn relay_next(c: Core, generation: u64, id: u32, head: bool, until_ns: u64) -> LinkRead needs { std.sys.Clock } {
+    loop {
+        let got = link_read(c.relay.link, generation, id, head)
+        if !(got is .Wait) { return got }
+        if std.tasks.scope_cancelled() || (until_ns > 0 && std.sys.Clock.now() >= until_ns) { return .Broken }
+        link_await(c.relay.link, id)
+    }
+}
+
+/// Passes a request to the relayed pool and its answer back.
+priv fn relay_request(c: Core, req: PoolRequest) needs { std.sys.Clock, Responder } fails { CallError } {
+    let (generation, id) = relay_open(c, req, c.options.relay_wait_ms)?
+    let .Head { status, headers } = relay_next(c, generation, id, true, 0) else {
+        link_end_stream(c.relay.link, generation, id, true)
+        fail if std.tasks.scope_cancelled() { CallError.Canceled } else { CallError.Failed("the relay broke off") }
+    }
+    let plain = headers.filter({ h => !h.0.starts_with(":") })
+    let open = Responder.begin(status, passed_headers(plain))
+    let whole = false
+    while open {
+        match relay_next(c, generation, id, false, 0) {
+            .Chunk(bytes) => { open = Responder.write(bytes) },
+            .End => {
+                whole = true
+                break
+            },
+            _ => {
+                if !std.tasks.scope_cancelled() { end_broken(plain, "unexpected EOF") }
+                break
+            },
+        }
+    }
+    link_end_stream(c.relay.link, generation, id, !whole)
+}
+
+/// A 2xx answer of the relayed pool to a GET.
+priv fn relay_get(c: Core, path: str, timeout_ms: i64) -> Option<Vec<u8>> needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + timeout_ms.to_u64() * 1_000_000
+    let .Ok((generation, id)) = (try relay_open(c, PoolRequest { method: "GET", path: path.clone() }, 0)) else { return .None }
+    let body = std.bytes.Bytes.new()
+    let ok = if relay_next(c, generation, id, true, until) is .Head { status, .. } { status >= 200 && status < 300 } else { false }
+    while ok {
+        match relay_next(c, generation, id, false, until) {
+            .Chunk(bytes) => body.push_bytes(bytes),
+            .End => break,
+            _ => { ok = false },
+        }
+    }
+    link_end_stream(c.relay.link, generation, id, !ok)
+    if ok { .Some(std.bytes.Bytes.into_vec(move body)) } else { .None }
+}
+
+/// What the relayed pool can serve. While the relay is down, that's what it said last: a sandbox has
+/// no login of its own to fall back to.
+priv fn relay_availability(c: Core) -> nova.protocol.PoolAvailability needs { Deps } {
+    if !relay_was_used(c) { return nova.protocol.PoolAvailability {} }
+    let live = link_current(c.relay.link) is .Some(_)
+    let now = PoolTime.now_ms()
+    c.relay.seen.with { mut a =>
+        if live && a.expires_at <= now {
+            if relay_get(c, "/availability", 2_000) is .Some(raw) {
+                let heard: Option<nova.protocol.PoolAvailability> = (try nova.protocol.decode_bytes<nova.protocol.PoolAvailability>(raw)).ok()
+                a.value = heard ?? a.value
+            }
+            a.expires_at = now + RELAY_AVAILABILITY_MS
+        }
+        a.value
+    }
+}
+
+/// Uses the pool at the other end of the pipe as this one's parent, until the connection is over or
+/// a newer one takes its place.
+priv fn run_attached(c: Core) needs { Deps, RelayPipe } fails { nova.store.Error } {
+    let .Some(generation) = link_open(c.relay.link, .Client, std.sys.Clock.now()) else {
+        RelayPipe.close()
+        fail .Other("account pool: the Nova app that owns the pool is not connected")
+    }
+    c.relay.seen.with { mut a => a.expires_at = 0 }
+    scope {
+        let writer = fork { link_write_loop(c.relay.link, generation) }
+        let first = fork {
+            let _ = relay_availability(c)
+            PoolHost.changed()
+        }
+        link_read_loop(c.relay.link, generation, |_id: u32| -> () {})
+        link_drop(c.relay.link, generation)
+        first.join_ok()
+        writer.join_ok()
+    }
+}
+
+// --- The owner's end ---
+
+/// Answers one relayed request.
+priv layer RelayResponder(l: view LinkCell, generation: u64, id: u32): Responder {
+    fn begin(status: u16, headers: [(str, str)]) -> bool { link_send_head(l, generation, id, h2_fields([(":status", "$status")], headers)) }
+    fn write(bytes: [u8]) -> bool { link_send_body(l, generation, id, bytes, false) }
+    fn abort() { link_end_stream(l, generation, id, true) }
+}
+
+/// Serves this pool to the daemon at the other end of the pipe, in the name of the host `host_id`,
+/// until the connection is over.
+priv fn run_served(c: Core, host_id: str) needs { Deps, RelayPipe } {
+    let l = link_cell_new()
+    defer link_cell_end(move l)
+    let generation = link_open(l, .Server, std.sys.Clock.now()) ?? 0
+    let work = std.sync.Channel.new<u32>(0)
+    defer work.release()
+    let idle: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(0)
+    let started = false
+    scope {
+        let writer = fork { link_write_loop(l, generation) }
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while RelayPipe.receive() is .Some(bytes) {
+            l.heard_ns.store(std.sys.Clock.now(), .Relaxed)
+            let .Some(fresh) = link_feed(l, generation, bytes) else { break }
+            for id in fresh {
+                if !started { started = true; RelayPipe.attached() }
+                let _ = work.try_send(id)
+                // `idle` is how many workers there are beyond the requests in progress.
+                if idle.fetch_sub(1, .AcqRel) <= 0 && workers.len() < RELAY_WORKERS {
+                    let _ = idle.fetch_add(1, .AcqRel)
+                    workers.push_linear(fork { relay_worker(c, l, generation, work, idle, host_id) })
+                }
+            }
+        }
+        link_drop(l, generation)
+        work.close()
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move workers) { move t => t.join_ok() }
+        writer.join_ok()
+    }
+}
+
+priv fn relay_worker(c: Core, l: LinkCell, generation: u64, work: std.sync.Channel<u32>, idle: std.sync.Atomic<i64>, host_id: str) needs { Deps } {
+    while (try work.recv()) is .Ok(id) {
+        serve_relayed(c, l, generation, id, host_id)
+        let _ = idle.fetch_add(1, .AcqRel)
+    }
+}
+
+/// Handles one relayed request, and stops when the other daemon gives it up.
+priv fn serve_relayed(c: Core, l: LinkCell, generation: u64, id: u32, host_id: str) needs { Deps } {
+    let done = std.sync.WaitFlag.new()
+    scope {
+        let me = std.tasks.scope_token()
+        let watch = fork {
+            while !done.wait_timeout(50_000_000) { if !link_has(l, generation, id) { me.cancel(); break } }
+        }
+        provide { RelayResponder(l, generation, id) } {
+            if relayed_request(l, generation, id) is .Some(req) {
+                match (try hub_token_for(c.secrets, host_id, PoolTime.now_ms())) {
+                    .Ok(token) => {
+                        req.headers.push((HUB_TOKEN_HEADER, token.clone()))
+                        serve_route(c, req)
+                    },
+                    .Err(_) => send_text(503, "account pool unavailable"),
+                }
+            } else {
+                Responder.abort()
+            }
+        }
+        done.notify_all()
+        watch.join_ok()
+    }
+    std.sync.WaitFlag.close(move done)
+    let _ = link_send_body(l, generation, id, [], true)
+    link_end_stream(l, generation, id, false)
+}
+
+/// The whole request, without any credentials the other daemon sent. None when it broke off.
+priv fn relayed_request(l: LinkCell, generation: u64, id: u32) -> Option<PoolRequest> {
+    let .Head { headers, .. } = link_read(l, generation, id, true) else { return .None }
+    let body = std.bytes.Bytes.new()
+    loop {
+        match link_read(l, generation, id, false) {
+            .Chunk(bytes) => {
+                if body.len() + bytes.len() > MAX_REQUEST_BYTES { return .None }
+                body.push_bytes(bytes)
+            },
+            .End => break,
+            .Wait => {
+                if std.tasks.scope_cancelled() { return .None }
+                link_await(l, id)
+            },
+            _ => return .None,
+        }
+    }
+    let target = header_value(headers, ":path") ?? ""
+    let at = target.find("?") ?? target.len()
+    let query: str = if at < target.len() { target[at + 1..].clone() } else { "" }
+    let path: str = target[..at].clone()
+    let kept = headers.filter({ h => !h.0.starts_with(":") && h.0 != "authorization" && h.0 != HUB_TOKEN_HEADER })
+    .Some(PoolRequest {
+        method: header_value(headers, ":method") ?? "",
+        path,
+        query,
+        headers: kept,
+        body: std.bytes.Bytes.into_vec(move body),
+    })
+}

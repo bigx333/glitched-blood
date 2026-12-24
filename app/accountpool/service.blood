@@ -1,0 +1,489 @@
+/// The pool's operations: what the `pool.*` methods do, how sessions are sent through the pool, and
+/// starting and stopping it.
+namespace nova.accountpool
+
+/// Below which the pool's HTTP routes are.
+pub const ROUTE_PREFIX: str = "/api/pool"
+/// The WebSocket route that a pool's owner connects to.
+pub const RELAY_PATH: str = "/api/pool/relay"
+priv const MAX_REQUEST_BYTES: u64 = 268_435_456
+priv const CODEX_POOL_PROVIDER: str = "nova-account-pool"
+
+// --- Running ---
+
+/// Loads the conversations and starts to accept requests. Fork [[Pool.run]] beside the server.
+pub fn Pool.start() needs { Pool, Deps } fails { nova.store.Error } {
+    let out: Result<(), nova.store.Error> = .Err(.Canceled)
+    Pool.with_core { c => out = try start_pool(c) }
+    out?
+}
+
+priv fn start_pool(c: Core) needs { Deps } fails { nova.store.Error } {
+    let bindings = nova.store.load_pool_affinity_bindings(PoolTime.now_ms() - AFFINITY_IDLE_MS, c.options.max_affinity.to_i64())?
+    let active = nova.store.load_pool_active_accounts()?
+    c.hub.with { mut h =>
+        for b in bindings { bind_conversation(mut h, b.key, Binding { serial: next_serial(mut h), account_id: b.account_id.clone(), last_used_at: b.last_used_at, confirmed: true }) }
+        if active.claude is .Some(id) { h.active_claude = .Some(ActiveAccount { serial: next_serial(mut h), account_id: id.clone() }) }
+        if active.codex is .Some(id) { h.active_codex = .Some(ActiveAccount { serial: next_serial(mut h), account_id: id.clone() }) }
+        h.accepting = true
+    }
+}
+
+/// Checks every account's usage each five minutes, until [[Pool.stop]] or its scope's end.
+pub fn Pool.run() needs { Pool, Deps } {
+    Pool.with_core { c =>
+        while is_wanted(c) {
+            refresh_usage(c, "", false)
+            let _ = pause(c, USAGE_INTERVAL_MS)
+        }
+    }
+}
+
+/// Stops for good: takes no more requests, lets the ones in progress finish for a while, and then
+/// ends them.
+pub fn Pool.stop() needs { Pool, http.ClientReactorCtrl, std.sys.Clock } {
+    Pool.with_core { c => stop_pool(c) }
+    http.ClientReactorCtrl.cancel_all()
+}
+
+priv fn stop_pool(c: Core) needs { std.sys.Clock } {
+    c.hub.with { mut h => h.accepting = false }
+    c.stopped.notify_all()
+    let until = std.sys.Clock.now() + c.options.drain_ms.to_u64() * 1_000_000
+    while in_flight_total(c) > 0 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(POLL_MS)) }
+    link_close(c.relay.link)
+}
+
+// --- Serving ---
+
+/// The provider that a path belongs to.
+priv fn route_provider(method: str, path: str) -> Option<nova.protocol.PoolProvider> {
+    match path {
+        "/v1/messages" | "/v1/messages/count_tokens" => if method == "POST" { .Some(.Claude) } else { .None },
+        "/v1/responses" | "/v1/images/generations" | "/v1/images/edits" | "/v1/alpha/search" => if method == "POST" { .Some(.Codex) } else { .None },
+        "/v1/models" => if method == "GET" || method == "HEAD" { .Some(.Codex) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn send_text(status: u16, message: str) needs { Responder } {
+    if Responder.begin(status, [("Content-Type", "text/plain; charset=utf-8"), ("X-Content-Type-Options", "nosniff")]) { let _ = Responder.write("$message\n") }
+}
+
+/// Answers a request whose path has [[ROUTE_PREFIX]] still in it.
+priv fn serve_route(c: Core, req: PoolRequest) needs { Deps, Responder } {
+    if !req.path.starts_with("$ROUTE_PREFIX/") {
+        send_text(404, "404 page not found")
+        return
+    }
+    let r = PoolRequest { method: req.method.clone(), path: req.path[ROUTE_PREFIX.len()..].clone(), query: req.query.clone(), headers: req.headers.clone(), body: req.body.clone() }
+    if route_provider(r.method, r.path) is .Some(p) {
+        handle_request(c, p, r)
+    } else if r.path == "/availability" && (r.method == "GET" || r.method == "HEAD") {
+        if request_host(c, r.headers).is_empty() {
+            let _ = Responder.begin(401, [])
+            return
+        }
+        let a = nova.protocol.PoolAvailability { claude: can_serve(c, .Claude), codex: can_serve(c, .Codex) }
+        if Responder.begin(200, [("Content-Type", "application/json")]) { let _ = Responder.write("${nova.protocol.encode(a)}\n") }
+    } else if r.path == "/api/hello" && r.method == "HEAD" {
+        let _ = Responder.begin(200, [])
+    } else {
+        send_text(404, "404 page not found")
+    }
+}
+
+/// Answers one HTTP request below [[ROUTE_PREFIX]] through the [[Responder]] in scope.
+pub fn Pool.serve(req: PoolRequest) needs { Pool, Deps, Responder } { Pool.with_core { c => serve_route(c, req) } }
+
+/// Lends this pool to the daemon at the other end of the pipe. Its requests count as the host
+/// `host_id`'s. Returns when the connection is over.
+pub fn Pool.serve_relay(host_id: str) needs { Pool, Deps, RelayPipe } { Pool.with_core { c => run_served(c, host_id) } }
+
+/// Uses the pool at the other end of the pipe as this daemon's parent pool. Returns when the
+/// connection is over or a newer one takes its place.
+pub fn Pool.attach_relay() needs { Pool, Deps, RelayPipe } fails { nova.store.Error } {
+    let out: Result<(), nova.store.Error> = .Err(.Canceled)
+    Pool.with_core { c => out = try run_attached(c) }
+    out?
+}
+
+/// Whether an account of this pool can serve the provider: enabled, and with a readable secret.
+priv fn usable_kinds(c: Core, p: nova.protocol.PoolProvider) -> Vec<nova.protocol.PoolAccountKind> needs { Deps } {
+    let out: Vec<nova.protocol.PoolAccountKind> = []
+    for a in nova.store.list_pool_accounts() ?? [] {
+        if a.enabled && a.provider == p && (try read_account_secret(c.secrets, a.id)) is .Ok(_) { out.push(a.kind.clone()) }
+    }
+    out
+}
+
+priv fn can_serve(c: Core, p: nova.protocol.PoolProvider) -> bool needs { Deps } {
+    if !(nova.store.is_pool_provider_routing_enabled(p) ?? false) { return false }
+    match parent_for(c, p) {
+        .Direct(x) => parent_availability(c, x).serves(p),
+        .Relayed => true,
+        .None => !usable_kinds(c, p).is_empty(),
+    }
+}
+
+/// Whether the provider's sessions should go through the pool.
+pub fn Pool.can_serve(p: nova.protocol.PoolProvider) -> bool needs { Pool, Deps } {
+    let out = false
+    Pool.with_core { c => out = can_serve(c, p) }
+    out
+}
+
+/// How a provider's session reaches the pool.
+@derive(Eq, Show)
+pub struct SessionRouting {
+    /// Environment variables; an empty value removes what the daemon itself inherited.
+    pub env: Map<str, str>,
+    pub extra_args: Vec<str> = [],
+    /// Changes whenever the routing does, so that live sessions are started again.
+    pub signature: str = "",
+    /// False for a session with a login of its own.
+    pub routed: bool = false,
+}
+
+/// How to start a session of `provider_id` for a thread. `hub_base_url` is this daemon's address.
+pub fn Pool.session_routing(provider_id: str, thread_id: str, host_id: str, hub_base_url: str) -> SessionRouting needs { Pool, Deps } {
+    let out = SessionRouting { env: Map.new() }
+    let p = nova.protocol.PoolProvider.from_text(provider_id)
+    if !p.valid() { return out }
+    Pool.with_core { c => out = session_routing(c, p, thread_id, host_id, hub_base_url) }
+    out
+}
+
+priv fn session_routing(c: Core, p: nova.protocol.PoolProvider, thread_id: str, host_id: str, hub_base_url: str) -> SessionRouting needs { Deps } {
+    let bypassed = nova.store.is_pool_thread_bypassed(thread_id) ?? false
+    let env: Map<str, str> = Map.new()
+    let token: str = if !bypassed && !nova.protocol.trim_space(hub_base_url).is_empty() && can_serve(c, p) { hub_token_for(c.secrets, host_id, PoolTime.now_ms()) ?? "" } else { "" }
+    if token.is_empty() {
+        if c.options.parent is .Some(_) {
+            let inherited: Vec<str> = if p is .Codex { ["NOVA_CODEX_POOL_AUTH_TOKEN"] } else { ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "ENABLE_PROMPT_CACHING_1H"] }
+            for name in inherited { env.insert(name.clone(), "") }
+        }
+        return SessionRouting { env, signature: if bypassed { "bypassed" } else { "direct" } }
+    }
+    let base = "${trim_slashes(hub_base_url)}$ROUTE_PREFIX"
+    let sum: [u8; 32] = std.crypto.sha256(token)
+    let signature = "pooled:${p.text()}:$base#${std.enc.hex_str(sum[..4])}"
+    let args: Vec<str> = []
+    env.insert(PARENT_URL_ENV.clone(), base.clone())
+    env.insert(PARENT_TOKEN_ENV.clone(), token.clone())
+    if p is .Codex {
+        env.insert("NOVA_CODEX_POOL_AUTH_TOKEN", token)
+        let v1 = nova.protocol.encode("$base/v1")
+        let at = "model_providers.$CODEX_POOL_PROVIDER."
+        for setting in [
+            "openai_base_url=$v1",
+            "model_provider=\"$CODEX_POOL_PROVIDER\"",
+            "${at}name=\"OpenAI\"",
+            "${at}base_url=$v1",
+            "${at}wire_api=\"responses\"",
+            "${at}requires_openai_auth=true",
+            "${at}supports_websockets=false",
+            "${at}env_http_headers.$HUB_TOKEN_HEADER=\"NOVA_CODEX_POOL_AUTH_TOKEN\"",
+        ] {
+            args.push("-c")
+            args.push(setting.clone())
+        }
+        return SessionRouting { env, extra_args: args, signature, routed: true }
+    }
+    env.insert("ANTHROPIC_BASE_URL", base)
+    env.insert("ANTHROPIC_AUTH_TOKEN", token)
+    env.insert("ENABLE_TOOL_SEARCH", "true")
+    // Without it Claude Code refreshes this machine's own login, which spends its refresh token.
+    env.insert("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1")
+    // Behind another address Claude Code keeps prompts cached for 5 minutes only. Subscriptions get
+    // the hour that a direct login has; for keys that cost money, writing it would cost more.
+    let kinds = usable_kinds(c, p)
+    let only_keys = !kinds.is_empty() && kinds.filter({ k => !(k is .APIKey) }).is_empty()
+    if proxying_parent(c) is .Some(_) || !only_keys {
+        env.insert("ENABLE_PROMPT_CACHING_1H", "1")
+        signature = "$signature:1h"
+    } else if c.options.parent is .Some(_) {
+        env.insert("ENABLE_PROMPT_CACHING_1H", "")
+    }
+    SessionRouting { env, signature, routed: true }
+}
+
+// --- Accounts ---
+
+priv fn summaries(c: Core, names: Map<str, str>) -> Vec<nova.protocol.PoolAccountSummary> needs { Deps } fails { nova.store.Error } {
+    let accounts = accounts_by_priority()?
+    let quotas = nova.store.list_pool_quotas()?
+    let now = PoolTime.now_ms()
+    let out: Vec<nova.protocol.PoolAccountSummary> = []
+    for a in accounts {
+        let q = quotas.lookup(a.id) ?? nova.store.empty_pool_quota(a.id)
+        out.push(nova.protocol.PoolAccountSummary {
+            pool_account: a.clone(),
+            last_used_host_name: names.lookup(a.last_used_host_id) ?? "",
+            pool_quota_state: q.pool_quota_state.clone(),
+            in_flight: in_flight_for(c, a.id),
+            status: account_status(a, q, now),
+        })
+    }
+    out
+}
+
+priv fn host_names() -> Map<str, str> needs { PoolHost } { PoolHost.host_names() ?? Map.new() }
+
+priv fn summary(c: Core, id: str) -> nova.protocol.PoolAccountSummary needs { Deps } fails { nova.store.Error } {
+    for a in summaries(c, host_names())? { if a.pool_account.id == id { return a.clone() } }
+    fail .NotFound("")
+}
+
+priv fn routing_flags() -> nova.protocol.PoolAvailability needs { Deps } fails { nova.store.Error } {
+    nova.protocol.PoolAvailability { claude: nova.store.is_pool_provider_routing_enabled(.Claude)?, codex: nova.store.is_pool_provider_routing_enabled(.Codex)? }
+}
+
+/// The answer to `pool.status`. Hosts that aren't enrolled any more lose their token here.
+pub fn Pool.status() -> nova.protocol.PoolStatus needs { Pool, Deps } fails { nova.store.Error } {
+    let out: Result<nova.protocol.PoolStatus, nova.store.Error> = .Err(.Canceled)
+    Pool.with_core { c => out = try pool_status(c) }
+    out?
+}
+
+priv fn pool_status(c: Core) -> nova.protocol.PoolStatus needs { Deps } fails { nova.store.Error } {
+    let enrolled = PoolHost.host_names()
+    if enrolled is .Some(n) { prune_hub_tokens(c.secrets, n.keys())? }
+    let names = enrolled ?? Map.new()
+    let accounts = summaries(c, names)?
+    let hosts = list_hub_tokens(c.secrets)?
+    for i in 0..hosts.len() { hosts[i].host_name = names.lookup(hosts[i].host_id) ?? "" }
+    let cfg = nova.store.get_pool_config()?
+    let parent: Option<nova.protocol.PoolParentStatus> = if c.options.parent is .Some(p) {
+        .Some(nova.protocol.PoolParentStatus { base_url: p.base_url.clone(), mode: cfg.parent_mode.clone(), availability: parent_availability(c, p) })
+    } else if relay_was_used(c) {
+        .Some(nova.protocol.PoolParentStatus { base_url: "http://$RELAY_HOST$ROUTE_PREFIX", mode: cfg.parent_mode.clone(), availability: relay_availability(c) })
+    } else {
+        .None
+    }
+    nova.protocol.PoolStatus {
+        route: ROUTE_PREFIX,
+        enabled_account_count: accounts.filter({ a => a.pool_account.enabled }).len().to_i64(),
+        in_flight: in_flight_total(c),
+        accepting: is_accepting(c),
+        hosts: nova.protocol.List.made(hosts),
+        accounts: nova.protocol.List.made(accounts),
+        routing: routing_flags()?,
+        config: cfg,
+        parent,
+    }
+}
+
+pub fn Pool.config() -> nova.protocol.PoolConfig needs { Deps } fails { nova.store.Error } { nova.store.get_pool_config()? }
+
+pub fn Pool.update_config(u: nova.protocol.PoolConfigUpdate) -> nova.protocol.PoolConfig needs { Deps } fails { nova.store.Error } {
+    let cfg = nova.store.update_pool_config(u)?
+    PoolHost.changed()
+    cfg
+}
+
+pub fn Pool.accounts() -> Vec<nova.protocol.PoolAccountSummary> needs { Pool, Deps } fails { nova.store.Error } {
+    let out: Result<Vec<nova.protocol.PoolAccountSummary>, nova.store.Error> = .Err(.Canceled)
+    Pool.with_core { c => out = try summaries(c, host_names()) }
+    out?
+}
+
+/// Stores a new account last in its provider's order, or with `priority`, and asks for its usage.
+priv fn add_account(c: Core, account: nova.protocol.PoolAccount, secret: AccountSecret, priority: Option<i64>) -> nova.protocol.PoolAccountSummary needs { Deps } fails { nova.store.Error } {
+    let a = account.clone()
+    let next: i64 = 1
+    for other in nova.store.list_pool_accounts()? { if other.provider == a.provider && other.priority >= next { next = other.priority + 1 } }
+    a.priority = priority ?? next
+    a.id = nova.store.new_id("")?
+    a.enabled = true
+    a.created_at = PoolTime.now_ms()
+    write_account_secret(c.secrets, a.id, secret)?
+    if (try nova.store.insert_pool_account(a)) is .Err(e) {
+        let _ = (try delete_account_secret(c.secrets, a.id)).ok()
+        fail e
+    }
+    PoolHost.changed()
+    refresh_usage(c, a.id, true)
+    summary(c, a.id)?
+}
+
+/// Adds a Claude API key. Other accounts are added by signing in: refresh tokens work once, so a
+/// login shared with a local CLI would sign one of the two out.
+pub fn Pool.add_api_key(p: nova.protocol.PoolAccountAddParams) -> nova.protocol.PoolAccountSummary needs { Pool, Deps } fails { nova.store.Error } {
+    if !p.provider.valid() { fail invalid("unknown provider ${nova.protocol.go_quoted(p.provider.text())}") }
+    if !(p.source_kind is .APIKey) { fail invalid("unknown sourceKind ${nova.protocol.go_quoted(p.source_kind.text())}") }
+    if !(p.provider is .Claude) { fail invalid("Codex accounts can only be added by device login") }
+    let key: str = nova.protocol.trim_space(p.api_key).to_owned()
+    if key.is_empty() { fail invalid("apiKey is required") }
+    let a = nova.protocol.PoolAccount { provider: .Claude, kind: .APIKey, label: or_text(nova.protocol.trim_space(p.label).to_owned(), "Claude API key") }
+    let out: Result<nova.protocol.PoolAccountSummary, nova.store.Error> = .Err(.Canceled)
+    Pool.with_core { c => out = try add_account(c, a, AccountSecret { kind: .APIKey, api_key: key.clone() }, p.priority) }
+    out?
+}
+
+/// Removes an account with its secret and all that refers to it. False when there's none.
+pub fn Pool.remove_account(id: str) -> bool needs { Pool, Deps } fails { nova.store.Error } {
+    let out: Result<bool, nova.store.Error> = .Err(.Canceled)
+    Pool.with_core { c => out = try remove_account(c, id) }
+    let removed = out?
+    if removed { PoolHost.changed() }
+    removed
+}
+
+priv fn remove_account(c: Core, id: str) -> bool needs { Deps } fails { nova.store.Error } {
+    // With all three, nothing in progress can write the account's secret, quota or bindings again.
+    let done: Result<bool, nova.store.Error> = c.secret_lock.with { mut _a => c.quota_lock.with { mut _b => c.persist_lock.with { mut _c => try drop_account(c, id) } } }
+    done?
+}
+
+priv fn drop_account(c: Core, id: str) -> bool needs { Deps } fails { nova.store.Error } {
+    if !nova.store.delete_pool_account(id)? { return false }
+    let _ = (try delete_account_secret(c.secrets, id)).ok()
+    c.hub.with { mut h =>
+        let _ = h.refresh.backoffs.remove(id)
+        let _ = h.refresh.rejections.remove(id)
+        let _ = h.pacing.remove(id)
+        let _ = h.usage_checked_at.remove(id)
+        let _ = h.last_picked.remove(id)
+        for key in h.affinity.keys() { if h.affinity.get_view(key) is .Some(b) && b.account_id == id { let _ = h.affinity.remove(key) } }
+        if h.active_claude is .Some(a) && a.account_id == id { h.active_claude = .None }
+        if h.active_codex is .Some(a) && a.account_id == id { h.active_codex = .None }
+    }
+    true
+}
+
+/// Turns an account on, clears its error and hold, and asks for its usage. Turning it off keeps them.
+pub fn Pool.set_enabled(id: str, enabled: bool) -> nova.protocol.PoolAccountSummary needs { Pool, Deps } fails { nova.store.Error } {
+    let out: Result<nova.protocol.PoolAccountSummary, nova.store.Error> = .Err(.Canceled)
+    Pool.with_core { c => out = try set_enabled(c, id, enabled) }
+    out?
+}
+
+priv fn set_enabled(c: Core, id: str, enabled: bool) -> nova.protocol.PoolAccountSummary needs { Deps } fails { nova.store.Error } {
+    let _ = nova.store.set_pool_account_enabled(id, enabled)?
+    if enabled {
+        forget_rejection(c, id)
+        update_quota(c, id, .Ready)
+    }
+    PoolHost.changed()
+    if enabled { refresh_usage(c, id, true) }
+    summary(c, id)?
+}
+
+pub fn Pool.set_priority(id: str, priority: i64) -> nova.protocol.PoolAccountSummary needs { Pool, Deps } fails { nova.store.Error } {
+    let _ = nova.store.set_pool_account_priority(id, priority)?
+    PoolHost.changed()
+    let out: Result<nova.protocol.PoolAccountSummary, nova.store.Error> = .Err(.Canceled)
+    Pool.with_core { c => out = try summary(c, id) }
+    out?
+}
+
+pub fn Pool.reorder(provider: nova.protocol.PoolProvider, ids: Vec<str>) -> Vec<nova.protocol.PoolAccountSummary> needs { Pool, Deps } fails { nova.store.Error } {
+    nova.store.reorder_pool_accounts(provider, ids)?
+    PoolHost.changed()
+    Pool.accounts()?
+}
+
+/// Asks the provider for the account's usage now.
+pub fn Pool.refresh_account(id: str) -> nova.protocol.PoolAccountSummary needs { Pool, Deps } fails { nova.store.Error } {
+    let _ = nova.store.get_pool_account(id)?
+    Pool.with_core { c => refresh_usage(c, id, true) }
+    PoolHost.changed()
+    let out: Result<nova.protocol.PoolAccountSummary, nova.store.Error> = .Err(.Canceled)
+    Pool.with_core { c => out = try summary(c, id) }
+    out?
+}
+
+/// Turns the pool on or off for a provider.
+pub fn Pool.set_routing(provider: nova.protocol.PoolProvider, enabled: bool) -> nova.protocol.PoolAvailability needs { Deps } fails { nova.store.Error } {
+    nova.store.set_pool_provider_routing_enabled(provider, enabled)?
+    PoolHost.changed()
+    routing_flags()?
+}
+
+/// Makes a thread use the machine's own login, or the pool again.
+pub fn Pool.set_bypass(thread_id: str, bypassed: bool) -> nova.protocol.PoolBypassStatus needs { Deps } fails { nova.store.Error } {
+    nova.store.set_pool_thread_bypass(thread_id, bypassed)?
+    PoolHost.changed()
+    nova.protocol.PoolBypassStatus { thread_id: thread_id.clone(), bypassed }
+}
+
+pub fn Pool.bypass(thread_id: str) -> nova.protocol.PoolBypassStatus needs { Deps } fails { nova.store.Error } {
+    nova.protocol.PoolBypassStatus { thread_id: thread_id.clone(), bypassed: nova.store.is_pool_thread_bypassed(thread_id)? }
+}
+
+/// Gives a new hub token to the host with this id or name.
+pub fn Pool.rotate_token(host: str) -> nova.protocol.PoolHubTokenSummary needs { Pool, Deps } fails { nova.store.Error } {
+    let names = host_names()
+    let matches: Vec<str> = []
+    for id in names.keys() { if id == host || names.lookup(id) == .Some(host.clone()) { matches.push(id.clone()) } }
+    if matches.is_empty() { fail .NotFound("host $host does not exist") }
+    if matches.len() > 1 { fail invalid("host name $host matches more than one host") }
+    let id = matches[0].clone()
+    let out: Result<nova.protocol.PoolHubTokenSummary, nova.store.Error> = .Err(.Canceled)
+    Pool.with_core { c => out = try rotate_hub_token(c.secrets, id, PoolTime.now_ms()) }
+    let made = out?
+    made.host_name = names.lookup(id) ?? ""
+    PoolHost.changed()
+    made
+}
+
+// --- Signing in ---
+
+pub fn Pool.start_claude_login() -> nova.protocol.PoolClaudeLoginStartResult needs { Pool, Deps } fails { nova.store.Error } {
+    let out: Result<(str, str), nova.store.Error> = .Err(.Canceled)
+    Pool.with_core { c => out = try start_claude_login(c) }
+    let (id, url) = out?
+    nova.protocol.PoolClaudeLoginStartResult { session_id: id, authorize_url: url }
+}
+
+/// Finishes the login with what the user pasted, and adds the account.
+pub fn Pool.complete_claude_login(session_id: str, pasted: str) -> nova.protocol.PoolAccountSummary needs { Pool, Deps } fails { nova.store.Error } {
+    let out: Result<nova.protocol.PoolAccountSummary, nova.store.Error> = .Err(.Canceled)
+    Pool.with_core { c => out = try finish_claude_login(c, session_id, pasted) }
+    out?
+}
+
+priv fn finish_claude_login(c: Core, session_id: str, pasted: str) -> nova.protocol.PoolAccountSummary needs { Deps } fails { nova.store.Error } {
+    let who = complete_claude_login(c, session_id, pasted) catch { LoginError { message } => fail invalid(message) }
+    add_account(c, who.account, who.secret, .None)?
+}
+
+pub fn Pool.start_codex_login() -> nova.protocol.PoolCodexLoginStartResult needs { Pool, Deps } fails { nova.store.Error } {
+    let out: Result<nova.protocol.PoolCodexLoginStartResult, nova.store.Error> = .Err(.Canceled)
+    Pool.with_core { c => out = try start_codex_login(c) }
+    out?
+}
+
+/// Looks whether the user has approved the login, and adds the account once they have.
+pub fn Pool.poll_codex_login(session_id: str) -> nova.protocol.PoolCodexLoginPollResult needs { Pool, Deps } {
+    let out = nova.protocol.PoolCodexLoginPollResult { status: .Pending }
+    Pool.with_core { c => out = finish_codex_login(c, session_id) }
+    out
+}
+
+priv fn finish_codex_login(c: Core, session_id: str) -> nova.protocol.PoolCodexLoginPollResult needs { Deps } {
+    match move (try poll_codex_login(c, session_id)) {
+        .Ok(.None) => nova.protocol.PoolCodexLoginPollResult { status: .Pending },
+        .Ok(.Some(who)) => {
+            // The tokens are spent already, so the account is saved even if the client leaves.
+            let saved: Result<nova.protocol.PoolAccountSummary, nova.store.Error> = .Err(.Canceled)
+            save_account(c, who, mut saved)
+            match saved {
+                .Ok(s) => nova.protocol.PoolCodexLoginPollResult { status: .Complete, account: .Some(s.clone()) },
+                .Err(_) => nova.protocol.PoolCodexLoginPollResult { status: .Error, message: "Codex account could not be saved. Start again." },
+            }
+        },
+        .Err(e) => nova.protocol.PoolCodexLoginPollResult { status: .Error, message: e.message },
+    }
+}
+
+priv fn save_account(c: Core, who: SignedIn, mut saved: Result<nova.protocol.PoolAccountSummary, nova.store.Error>) needs { Deps } {
+    defer { saved = try add_account(c, who.account, who.secret, .None) }
+}
+
+pub fn Pool.cancel_codex_login(session_id: str) -> bool needs { Pool } {
+    let out = false
+    Pool.with_core { c => out = cancel_codex_login(c, session_id) }
+    out
+}

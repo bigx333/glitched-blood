@@ -1,0 +1,535 @@
+/// Passing a client's request on to a provider, from one account to the next until one answers.
+namespace nova.accountpool
+
+/// The longest hold that a request waits out instead of trying another account.
+priv const MAX_INLINE_HOLD_MS: i64 = 20_000
+priv const MAX_FAILURE_DETAIL: u64 = 1024
+priv const FAILURE_DETAIL_MS: i64 = 250
+priv const OUTAGE_FIRST_MS: i64 = 2_000
+priv const OUTAGE_MAX_MS: i64 = 8_000
+
+/// A request to the pool.
+pub struct PoolRequest {
+    pub method: str = "POST",
+    /// Below [[ROUTE_PREFIX]]: `/v1/messages`.
+    pub path: str = "",
+    /// Without its `?`.
+    pub query: str = "",
+    /// Names in lower case.
+    pub headers: Vec<(str, str)> = [],
+    pub body: Vec<u8> = [],
+}
+
+/// Where the pool writes its answer to one request.
+pub service Responder {
+    /// Sends the head. False when the client is gone.
+    fn begin(status: u16, headers: [(str, str)]) -> bool
+    /// Sends part of the body, waiting while the client is behind. False when it's gone.
+    fn write(bytes: [u8]) -> bool
+    /// Breaks the answer off, so that the client doesn't take it for a whole one.
+    fn abort()
+}
+
+priv struct Failure {
+    status: u16,
+    message: str,
+    retry_after: str = "",
+}
+
+priv fn send_failure(p: nova.protocol.PoolProvider, f: Failure) needs { Responder } {
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+    if !f.retry_after.is_empty() { headers.push(("Retry-After", f.retry_after.clone())) }
+    if Responder.begin(f.status, headers) { let _ = Responder.write(error_body(p, f.status, f.message)) }
+}
+
+/// Whole seconds, rounded up.
+priv fn seconds_up(ms: i64) -> str { "${std.f64.ceil(ms.to_f64() / 1000.0).to_i64()}" }
+
+priv fn canceled_failure(c: Core) -> Failure {
+    if std.tasks.scope_cancelled() { Failure { status: 499, message: "Account Pooler request was canceled." } } else { Failure { status: 503, message: "Account Pooler stopped accepting requests." } }
+}
+
+// --- Requests in progress ---
+
+priv fn acquire(c: Core, key: str) { c.hub.with { mut h => h.in_flight.insert(key.clone(), (h.in_flight.lookup(key) ?? 0) + 1) } }
+
+priv fn release(c: Core, key: str) {
+    c.hub.with { mut h =>
+        let left = (h.in_flight.lookup(key) ?? 0) - 1
+        if left > 0 { h.in_flight.insert(key.clone(), left) } else { let _ = h.in_flight.remove(key) }
+    }
+}
+
+priv fn in_flight_for(c: Core, id: str) -> i64 { c.hub.with { mut h => h.in_flight.lookup(id) ?? 0 } }
+
+priv fn in_flight_total(c: Core) -> i64 {
+    c.hub.with { mut h =>
+        let total: i64 = 0
+        for n in h.in_flight.values_view() { total += n }
+        total
+    }
+}
+
+priv fn is_accepting(c: Core) -> bool { c.hub.with { mut h => h.accepting } }
+
+// --- Outages ---
+
+/// How long requests to the provider still hold off.
+priv fn outage_wait(c: Core, p: nova.protocol.PoolProvider) -> i64 needs { PoolTime } {
+    let now = PoolTime.now_ms()
+    let o: Outage = c.hub.with { mut h => if p is .Codex { h.outage_codex } else { h.outage_claude } }
+    std.num.max(0, o.retry_at - now)
+}
+
+priv fn set_outage(mut h: HubState, p: nova.protocol.PoolProvider, o: Outage) { if p is .Codex { h.outage_codex = o } else { h.outage_claude = o } }
+
+/// Starts or prolongs an outage and answers the wait. Requests that fail together count once.
+priv fn record_outage(c: Core, p: nova.protocol.PoolProvider) -> i64 needs { PoolTime } {
+    let now = PoolTime.now_ms()
+    c.hub.with { mut h =>
+        let o = if p is .Codex { h.outage_codex } else { h.outage_claude }
+        if o.retry_at <= now {
+            let delay = std.num.min(OUTAGE_MAX_MS, std.num.max(OUTAGE_FIRST_MS, o.delay_ms * 2))
+            o = Outage { retry_at: now + delay, delay_ms: delay }
+            set_outage(mut h, p, o)
+        }
+        o.retry_at - now
+    }
+}
+
+priv fn unreachable_failure(p: nova.protocol.PoolProvider, wait_ms: i64) -> Failure {
+    Failure { status: 502, message: "Account Pooler could not reach ${upstream_name(p)}.", retry_after: "${(wait_ms + 999) / 1000}" }
+}
+
+// --- Pacing ---
+
+/// Has requests for the account wait `ms` together, and answers the wait's serial.
+priv fn start_pacing(c: Core, id: str, held_until: i64, ms: i64) -> Pacing needs { std.sys.Clock } {
+    let done_ns = std.sys.Clock.now() + ms.to_u64() * 1_000_000
+    c.hub.with { mut h =>
+        let p = Pacing { serial: next_serial(mut h), held_until, done_ns }
+        h.pacing.insert(id.clone(), p)
+        p
+    }
+}
+
+priv fn end_pacing(c: Core, id: str, p: Option<Pacing>) {
+    if p is .Some(x) {
+        c.hub.with { mut h => if h.pacing.get_view(id) is .Some(now) && now.serial == x.serial { let _ = h.pacing.remove(id) } }
+    }
+}
+
+/// The wait that's on for this hold, if any. One for another hold is over.
+priv fn current_pacing(c: Core, id: str, held_until: i64, held_ms: i64) -> Option<Pacing> {
+    c.hub.with { mut h =>
+        let p: Option<Pacing> = h.pacing.lookup(id)
+        if p is .Some(x) && (x.held_until != held_until || held_ms <= 0) {
+            let _ = h.pacing.remove(id)
+            p = .None
+        }
+        p
+    }
+}
+
+/// Waits a pacing out. Answers [[is_wanted]].
+priv fn await_pacing(c: Core, p: Pacing) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    pause(c, if p.done_ns > now { ((p.done_ns - now + 999_999) / 1_000_000).to_i64() } else { 0 })
+}
+
+// --- Forwarding ---
+
+priv fn read_bearer(value: str) -> str {
+    if value.len() > 7 && std.text.eq_ignore_ascii_case(value[..7].clone(), "bearer ") { nova.protocol.trim_space(value[7..].clone()).to_owned() } else { "" }
+}
+
+/// The host whose hub token the request has, "" when it has none that's valid.
+priv fn request_host(c: Core, headers: [(str, str)]) -> str needs { Deps } {
+    let token = header_value(headers, HUB_TOKEN_HEADER) ?? ""
+    if token.is_empty() { token = read_bearer(header_value(headers, "authorization") ?? "") }
+    authenticate_hub_token(c.secrets, token, PoolTime.now_ms()) ?? ""
+}
+
+/// Answers a request for a provider.
+priv fn handle_request(c: Core, p: nova.protocol.PoolProvider, req: PoolRequest) needs { Deps, Responder } {
+    let host = request_host(c, req.headers)
+    if host.is_empty() {
+        send_failure(p, Failure { status: 401, message: "Invalid Account Pooler bearer token." })
+        return
+    }
+    if !is_accepting(c) {
+        send_failure(p, Failure { status: 503, message: "Account Pooler is not accepting requests." })
+        return
+    }
+    match parent_for(c, p) {
+        .None => forward(c, p, host, req),
+        parent => forward_to_parent(c, p, parent, req),
+    }
+}
+
+/// How an attempt with one account went.
+priv enum Attempt {
+    /// The client has its answer.
+    Served,
+    /// The client left or the pool stopped.
+    Unwanted,
+    /// The provider can't be reached, which another account wouldn't change.
+    Outage(i64),
+    /// On to the next account; if none answers, the client gets this failure.
+    Next(Option<Failure>),
+}
+
+priv fn forward(c: Core, p: nova.protocol.PoolProvider, host: str, req: PoolRequest) needs { Deps, Responder } {
+    let known = try accounts_by_priority()
+    let accounts = match known {
+        .Ok(all_) => all_.filter({ a => a.provider == p }),
+        .Err(e) => {
+            send_failure(p, if is_wanted(c) { Failure { status: 500, message: e.text() } } else { canceled_failure(c) })
+            return
+        },
+    }
+    let parsed = parse_request(p, req.body, req.headers)
+    let r = Route { provider: p.clone(), family: parsed.family.clone(), key: affinity_key(p, host, parsed.affinity_id), candidates: Set.new(), attempted: Set.new() }
+    if !r.key.is_empty() { r.parent_key = affinity_key(p, host, parsed.parent_affinity_id) }
+    let enabled = false
+    for a in accounts {
+        enabled = enabled || a.enabled
+        let _ = r.candidates.insert(a.id.clone())
+    }
+    if enabled && outage_wait(c, p) > 0 {
+        send_failure(p, unreachable_failure(p, outage_wait(c, p)))
+        return
+    }
+    let failure: Option<Failure> = .None
+    let waited: Set<str> = Set.new()
+    let usage_checked = false
+    while r.attempted.len() < r.candidates.len() {
+        if !is_wanted(c) { break }
+        let picked = match move (try select_account(c, mut r)) {
+            .Ok(s) => s,
+            .Err(e) => {
+                send_failure(p, if is_wanted(c) { Failure { status: 500, message: e.text() } } else { canceled_failure(c) })
+                return
+            },
+        }
+        let .Some(s) = picked else {
+            if usage_checked { break }
+            // The windows may have been reset early.
+            usage_checked = true
+            refresh_exhausted_usage(c, r)
+            continue
+        }
+        let id = s.account.id.clone()
+        let held_until = s.quota.pool_quota_state.held_until ?? 0
+        let held_ms = held_until - PoolTime.now_ms()
+        let pacing = current_pacing(c, id, held_until, held_ms)
+        if held_ms > 0 {
+            if pacing is .Some(x) {
+                let _ = waited.insert(id.clone())
+                if !await_pacing(c, x) { break }
+            } else if held_ms > MAX_INLINE_HOLD_MS || waited.contains(id) {
+                let f = Failure { status: 429, message: "The current Account Pooler account is temporarily rate limited.", retry_after: seconds_up(held_ms) }
+                if s.keep_affinity {
+                    send_failure(p, f)
+                    return
+                }
+                failure = .Some(f)
+                let _ = r.attempted.insert(id.clone())
+                r.previous = id
+                continue
+            } else {
+                let _ = waited.insert(id.clone())
+                let _ = pause(c, held_ms)
+                continue
+            }
+        }
+        r.previous = id.clone()
+        let _ = r.attempted.insert(id.clone())
+        note_used(id, host)
+        match attempt(c, r, s, req, parsed, pacing, waited.contains(id)) {
+            .Served => return,
+            .Unwanted => break,
+            .Outage(wait) => {
+                send_failure(p, unreachable_failure(p, wait))
+                return
+            },
+            .Next(f) => if f is .Some(_) { failure = f.clone() },
+        }
+    }
+    if !is_wanted(c) { send_failure(p, canceled_failure(c)) } else if failure is .Some(f) { send_failure(p, f) } else { send_failure(p, none_eligible(accounts, r.family)) }
+}
+
+/// Stamps the account as used, also for a client that has left.
+priv fn note_used(id: str, host: str) needs { Deps } {
+    defer { if nova.store.record_pool_account_used(id, PoolTime.now_ms(), host) ?? false { PoolHost.changed() } }
+}
+
+/// Statuses that another account may not get.
+priv fn is_retryable(status: u16) -> bool { status is 401 | 403 | 408 | 500 | 502 | 503 | 504 | 529 }
+
+priv fn secret_failure(c: Core, id: str, e: SecretError) -> Option<Failure> needs { Deps } {
+    match e {
+        .Transient { message, .. } => .Some(Failure { status: 503, message: message.clone() }),
+        .Broken(message) => {
+            mark_error(c, id, message)
+            .None
+        },
+        .Canceled => .None,
+    }
+}
+
+/// Tries one account, a second time after a short hold or a refreshed token.
+priv fn attempt(c: Core, r: Route, s: Selection, req: PoolRequest, parsed: ParsedRequest, waiting: Option<Pacing>, has_waited: bool) -> Attempt needs { Deps, Responder } {
+    let p = r.provider.clone()
+    let id = s.account.id.clone()
+    let pacing = waiting
+    let paced = has_waited
+    let retried = false
+    let secret = match move (try fresh_secret(c, s.account, SecretUse {})) {
+        .Ok(x) => x,
+        .Err(e) => {
+            end_pacing(c, id, pacing)
+            if !is_wanted(c) { return .Unwanted }
+            return .Next(secret_failure(c, id, e))
+        },
+    }
+    loop {
+        if !is_wanted(c) { return .Unwanted }
+        let cfg = match move (try nova.store.get_pool_config()) {
+            .Ok(x) => x,
+            .Err(_) => {
+                end_pacing(c, id, pacing)
+                return if is_wanted(c) { .Next(.Some(Failure { status: 502, message: "Account Pooler could not reach ${upstream_name(p)}." })) } else { .Unwanted }
+            },
+        }
+        let headers = match move (try upstream_headers(p, req.headers, s.account, secret)) {
+            .Ok(x) => x,
+            .Err(e) => {
+                end_pacing(c, id, pacing)
+                mark_error(c, id, e.text())
+                return .Next(.None)
+            },
+        }
+        let bodyless = req.method == "GET" || req.method == "HEAD"
+        let out = Outgoing { method: req.method.clone(), url: upstream_url(p, cfg, req.path, req.query), headers, body: if bodyless { [] } else { parsed.body_for(req.body, s.account.account_uuid) } }
+        acquire(c, id)
+        let up = match move (try open_call(out)) {
+            .Ok(x) => move x,
+            .Err(e) => {
+                release(c, id)
+                end_pacing(c, id, pacing)
+                if !is_wanted(c) { return .Unwanted }
+                if e is .Unreachable(_) { return .Outage(record_outage(c, p)) }
+                return .Next(.Some(Failure { status: 502, message: "Account Pooler could not reach ${upstream_name(p)}." }))
+            },
+        }
+        c.hub.with { mut h => set_outage(mut h, p, Outage {}) }
+        if std.tasks.scope_cancelled() {
+            end_call(c, id, move up)
+            return .Unwanted
+        }
+        let status = up.status
+        let got = up.headers.clone()
+        update_quota(c, id, .Headers { provider: p.clone(), headers: got.clone(), family: r.family.clone(), now_ms: PoolTime.now_ms() })
+        let ok = status >= 200 && status < 300
+        if !ok {
+            end_pacing(c, id, pacing)
+            pacing = .None
+        }
+        if status == 429 {
+            if is_quota_rejection(p, got) {
+                end_call(c, id, move up)
+                PoolHost.changed()
+                return .Next(.None)
+            }
+            let now = PoolTime.now_ms()
+            let wait = retry_after_ms(header_value(got, "retry-after") ?? "", now)
+            update_quota(c, id, .HeldUntil(now + wait))
+            PoolHost.changed()
+            if !paced && wait <= MAX_INLINE_HOLD_MS {
+                paced = true
+                let hold = start_pacing(c, id, now + wait, wait)
+                pacing = .Some(hold)
+                end_call(c, id, move up)
+                if !await_pacing(c, hold) { return .Unwanted }
+                continue
+            }
+            // A conversation that can't move gets the provider's own answer.
+            if !s.keep_affinity { return .Next(.Some(Failure { status: 429, message: end_with_detail(c, id, move up), retry_after: seconds_up(wait) })) }
+        }
+        if is_retryable(status) {
+            let detail = end_with_detail(c, id, move up)
+            if !is_wanted(c) { return .Unwanted }
+            let f = Failure { status, message: if detail.is_empty() { "${upstream_name(p)} returned HTTP $status." } else { detail }, retry_after: header_value(got, "retry-after") ?? "" }
+            if status == 401 && secret.is_oauth() && !retried {
+                retried = true
+                match move (try fresh_secret(c, s.account, SecretUse { rejected: true, access_token: secret.access_token.clone() })) {
+                    .Ok(next) => {
+                        secret = next
+                        continue
+                    },
+                    .Err(e) => {
+                        if !is_wanted(c) { return .Unwanted }
+                        if e is .Transient { .. } { return .Next(secret_failure(c, id, e)) }
+                        mark_auth_error(c, s.account, secret, if e is .Broken(m) { m.clone() } else { f.message.clone() })
+                        return .Next(.Some(f))
+                    },
+                }
+            }
+            if status == 401 || status == 403 { mark_auth_error(c, s.account, secret, f.message) }
+            return .Next(.Some(f))
+        }
+        if ok { accept_selection(c, r, s) }
+        pass_answer(c, id, status, got, move up)
+        return .Served
+    }
+}
+
+priv fn end_call(c: Core, key: str, move up: Upstream) needs { Net } {
+    close_call(move up)
+    release(c, key)
+}
+
+/// Ends a call, after reading what the start of its body says about the failure.
+priv fn end_with_detail(c: Core, key: str, move up: Upstream) -> str needs { Net } {
+    let raw: Vec<u8> = []
+    let done = std.sync.WaitFlag.new()
+    // The timer ends this scope only, and with it the read.
+    scope {
+        let me = std.tasks.scope_token()
+        let timer = fork { if !done.wait_timeout(FAILURE_DETAIL_MS.to_u64() * 1_000_000) { me.cancel() } }
+        raw = read_body(mut up, MAX_FAILURE_DETAIL).0
+        done.notify_all()
+        timer.join_ok()
+    }
+    std.sync.WaitFlag.close(move done)
+    end_call(c, key, move up)
+    nova.protocol.trim_space(std.text.from_utf8_lossy(raw)).to_owned()
+}
+
+/// Headers about one connection, or about a body length that the pool doesn't promise.
+priv const DROPPED_HEADERS: str = " content-length connection keep-alive proxy-authenticate proxy-authorization te trailer transfer-encoding upgrade "
+
+priv fn passed_headers(h: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for f in h { if !DROPPED_HEADERS.contains(" ${f.0} ") { out.push((f.0.clone(), f.1.clone())) } }
+    out
+}
+
+priv fn is_event_stream(h: [(str, str)]) -> bool {
+    let kind = header_value(h, "content-type") ?? ""
+    std.text.eq_ignore_ascii_case(kind[..kind.find(";") ?? kind.len()].trim(), "text/event-stream")
+}
+
+/// Tells the client that the body broke off: as an event in an event stream, else by breaking off too.
+priv fn end_broken(h: [(str, str)], why: str) needs { Responder } {
+    if is_event_stream(h) {
+        let _ = Responder.write("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":${nova.protocol.go_quoted(why)}}}\n\n")
+    } else {
+        Responder.abort()
+    }
+}
+
+/// Passes the provider's answer on as it arrives.
+priv fn pass_answer(c: Core, key: str, status: u16, headers: [(str, str)], move up: Upstream) needs { Net, std.sys.Clock, Responder } {
+    let open = Responder.begin(status, passed_headers(headers))
+    while open {
+        match (try next_piece(mut up)) {
+            .Ok(.Some(chunk)) => { open = Responder.write(chunk) },
+            .Ok(.None) => break,
+            .Err(e) => {
+                if !std.tasks.scope_cancelled() { end_broken(headers, call_error_text(e)) }
+                break
+            },
+        }
+    }
+    end_call(c, key, move up)
+}
+
+/// Why no account can take the request, and when one can.
+priv fn none_eligible(accounts: Vec<nova.protocol.PoolAccount>, family: nova.protocol.PoolModelFamily) -> Failure needs { Deps } {
+    let now = PoolTime.now_ms()
+    let enabled = accounts.filter({ a => a.enabled })
+    if enabled.is_empty() { return Failure { status: 503, message: "Account Pooler has no enabled account" } }
+    let next: Option<i64> = .None
+    for a in enabled {
+        let q = stored_quota(a.id)
+        if !q.pool_quota_state.error.is_empty() { continue }
+        let reset = blocking_reset_at(q, family, now)
+        if reset is .None && is_quota_exhausted(q, family, now) { continue }
+        let at = std.num.max(q.pool_quota_state.held_until ?? 0, reset ?? 0)
+        if at > now && at < (next ?? std.i64.MAX) { next = .Some(at) }
+    }
+    let seconds = std.f64.ceil(((next ?? now + 1000) - now).to_f64() / 1000.0).to_i64()
+    Failure { status: 429, message: "No Account Pooler account is currently eligible.", retry_after: "${std.num.max(1, seconds)}" }
+}
+
+// --- Usage checks ---
+
+priv const USAGE_INTERVAL_MS: i64 = 300_000
+priv const EXHAUSTED_USAGE_INTERVAL_MS: i64 = 30_000
+
+/// Asks the provider about the account `id`, or about all for "", unless that was done within five
+/// minutes. `force` asks anyway.
+priv fn refresh_usage(c: Core, id: str, force: bool) needs { Deps } {
+    let all_ = accounts_by_priority() ?? []
+    check_usage(c, all_.filter({ a => id.is_empty() || a.id == id }), if force { 0 } else { USAGE_INTERVAL_MS })
+}
+
+/// Asks about the accounts that keep the request from being served.
+priv fn refresh_exhausted_usage(c: Core, r: Route) needs { Deps } {
+    let now = PoolTime.now_ms()
+    let left: Vec<nova.protocol.PoolAccount> = []
+    for a in accounts_by_priority() ?? [] {
+        if !is_untried(r, a.id) { continue }
+        let q = stored_quota(a.id)
+        if q.pool_quota_state.error.is_empty() && is_quota_exhausted(q, r.family, now) { left.push(a.clone()) }
+    }
+    check_usage(c, left, EXHAUSTED_USAGE_INTERVAL_MS)
+}
+
+/// Checks each provider's accounts one after another: providers limit bursts of usage checks.
+priv fn check_usage(c: Core, accounts: Vec<nova.protocol.PoolAccount>, min_interval_ms: i64) needs { Deps } {
+    let signed_in = accounts.filter({ a => a.enabled && a.kind is .OAuth })
+    let claude = signed_in.filter({ a => a.provider is .Claude })
+    let codex = signed_in.filter({ a => a.provider is .Codex })
+    let _ = all { check_in_turn(c, claude, min_interval_ms), check_in_turn(c, codex, min_interval_ms) }
+}
+
+priv fn check_in_turn(c: Core, accounts: Vec<nova.protocol.PoolAccount>, min_interval_ms: i64) needs { Deps } {
+    for a in accounts { if is_wanted(c) { check_account_usage(c, a, min_interval_ms) } }
+}
+
+@derive(Copy)
+priv enum Turn { Go, Wait, Skip }
+
+priv fn check_account_usage(c: Core, a: nova.protocol.PoolAccount, min_interval_ms: i64) needs { Deps } {
+    let now = PoolTime.now_ms()
+    let turn: Turn = c.hub.with { mut h =>
+        let last: Option<i64> = h.usage_checked_at.lookup(a.id)
+        if (h.in_flight.lookup(a.id) ?? 0) > 0 { Turn.Skip } else if h.usage_running.contains(a.id) { Turn.Wait } else if last is .Some(at) && now - at < min_interval_ms { Turn.Skip } else {
+            h.usage_checked_at.insert(a.id.clone(), now)
+            let _ = h.usage_running.insert(a.id.clone())
+            Turn.Go
+        }
+    }
+    match turn {
+        .Skip => {},
+        .Wait => while c.hub.with({ mut h => h.usage_running.contains(a.id) }) && pause(c, POLL_MS) {},
+        .Go => {
+            ask_usage(c, a)
+            c.hub.with { mut h => { let _ = h.usage_running.remove(a.id) } }
+        },
+    }
+}
+
+priv fn ask_usage(c: Core, a: nova.protocol.PoolAccount) needs { Deps } {
+    let .Ok(secret) = (try fresh_secret(c, a, SecretUse {})) else { return }
+    if !secret.is_oauth() { return }
+    let .Ok(u) = (try fetch_usage(c, a, secret)) else { return }
+    if u.payload is .Some(raw) { update_quota(c, a.id, .Usage { provider: a.provider.clone(), payload: raw.clone(), now_ms: PoolTime.now_ms() }) }
+    defer {
+        if !u.subscription_type.is_empty() && u.subscription_type != a.subscription_type { let _ = (try nova.store.set_pool_account_subscription_type(a.id, u.subscription_type)).ok() }
+        if !u.account_uuid.is_empty() { let _ = (try nova.store.set_pool_account_uuid(a.id, u.account_uuid)).ok() }
+    }
+}

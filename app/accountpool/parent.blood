@@ -1,0 +1,99 @@
+/// A pool that this one passes requests to: that of the daemon whose session started this daemon, or
+/// of a Nova app on another machine, reached through a relay.
+namespace nova.accountpool
+
+/// How a daemon started in a pooled session finds its parent's pool.
+pub const PARENT_URL_ENV: str = "NOVA_ACCOUNT_POOL_PARENT_URL"
+pub const PARENT_TOKEN_ENV: str = "NOVA_ACCOUNT_POOL_PARENT_TOKEN"
+pub const HUB_TOKEN_HEADER: str = "x-nova-account-pool-token"
+priv const PARENT_AVAILABILITY_MS: i64 = 30_000
+
+pub struct ParentPool {
+    pub base_url: str,
+    pub token: str,
+}
+
+/// The parent that [[PARENT_URL_ENV]] and [[PARENT_TOKEN_ENV]] name, if both make sense.
+pub fn read_parent_pool(url: str, token: str) -> Option<ParentPool> {
+    let base: str = nova.protocol.trim_space(url).to_owned()
+    let secret: str = nova.protocol.trim_space(token).to_owned()
+    if !nova.protocol.is_http_url(base) || !is_hub_token(secret) { return .None }
+    .Some(ParentPool { base_url: trim_slashes(base), token: secret })
+}
+
+/// The parent's availability as last heard.
+priv struct Availability {
+    value: nova.protocol.PoolAvailability = nova.protocol.PoolAvailability {},
+    /// When to ask again; 0 is now.
+    expires_at: i64 = 0,
+}
+
+/// Where a request goes instead of to this pool's accounts.
+priv enum Parent {
+    None,
+    Direct(ParentPool),
+    Relayed,
+}
+
+/// Whether the configuration lets requests go to a parent.
+priv fn may_proxy() -> bool needs { Deps } {
+    match (try nova.store.get_pool_config()) { .Ok(cfg) => cfg.parent_mode is .Proxy, .Err(_) => false }
+}
+
+priv fn proxying_parent(c: Core) -> Option<ParentPool> needs { Deps } {
+    if c.options.parent is .Some(p) && may_proxy() { .Some(ParentPool { base_url: p.base_url.clone(), token: p.token.clone() }) } else { .None }
+}
+
+/// The pool that serves the provider's requests for this one.
+priv fn parent_for(c: Core, p: nova.protocol.PoolProvider) -> Parent needs { Deps } {
+    if proxying_parent(c) is .Some(x) { return .Direct(x) }
+    if c.options.parent is .None && relay_was_used(c) && may_proxy() && relay_availability(c).serves(p) { .Relayed } else { .None }
+}
+
+/// What the direct parent can serve, asked at most twice a minute. One that doesn't answer serves
+/// nothing.
+priv fn parent_availability(c: Core, parent: ParentPool) -> nova.protocol.PoolAvailability needs { Deps } {
+    let now = PoolTime.now_ms()
+    c.parent_seen.with { mut a =>
+        if a.expires_at <= now {
+            let raw: Option<Vec<u8>> = get_json("${parent.base_url}/availability", [(HUB_TOKEN_HEADER, parent.token.clone())], 2_000) ?? .None
+            a.value = if raw is .Some(r) { nova.protocol.decode_bytes<nova.protocol.PoolAvailability>(r) ?? nova.protocol.PoolAvailability {} } else { nova.protocol.PoolAvailability {} }
+            a.expires_at = now + PARENT_AVAILABILITY_MS
+        }
+        a.value
+    }
+}
+
+priv const NOT_FOR_PARENT: str = " authorization x-api-key x-nova-account-pool-token host content-length connection transfer-encoding "
+
+/// The client's headers without its credentials, and with the parent's token if there is one.
+priv fn parent_headers(inbound: [(str, str)], token: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for h in inbound { if !NOT_FOR_PARENT.contains(" ${h.0} ") { out.push((h.0.clone(), h.1.clone())) } }
+    if !token.is_empty() { out.push((HUB_TOKEN_HEADER, token.clone())) }
+    out
+}
+
+/// Passes the request to the parent and its answer back.
+priv fn forward_to_parent(c: Core, p: nova.protocol.PoolProvider, parent: Parent, req: PoolRequest) needs { Deps, Responder } {
+    acquire(c, PARENT_KEY)
+    let sent: Result<(), CallError> = match parent {
+        .Direct(x) => try {
+            let query = if req.query.is_empty() { "" } else { "?${req.query}" }
+            let up = open_call(Outgoing { method: req.method.clone(), url: "${x.base_url}${req.path}$query", headers: parent_headers(req.headers, x.token), body: req.body.clone() })?
+            let headers = up.headers.clone()
+            let status = up.status
+            // This also ends the call.
+            pass_answer(c, PARENT_KEY, status, headers, move up)
+        },
+        _ => try relay_request(c, req),
+    }
+    if !(parent is .Direct(_)) || sent is .Err(_) { release(c, PARENT_KEY) }
+    let .Err(e) = sent else { return }
+    if std.tasks.scope_cancelled() {
+        send_failure(p, Failure { status: 499, message: "Account Pooler request was canceled." })
+        return
+    }
+    let message = if e is .Detached { "Account Pooler lost its connection to the Nova app that owns the pool. Open Nova there, then retry." } else { "Account Pooler could not reach the parent pool." }
+    send_failure(p, Failure { status: 502, message })
+}

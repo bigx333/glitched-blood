@@ -1,0 +1,270 @@
+/// What the pool's tests share: a provider that answers from memory, a clock that the test sets, and
+/// a client that keeps the pool's answers.
+namespace nova.accountpool
+
+const START_MS: i64 = 1_800_000_000_000
+const DAY_MS: i64 = 86_400_000
+const TEST_HOST: str = "host-1"
+
+/// One answer of the fake provider.
+struct Reply {
+    status: u16 = 200,
+    headers: Vec<(str, str)> = [],
+    body: str = "",
+    /// The body only comes after [[Fake.open_gate]].
+    gated: bool = false,
+}
+
+struct FakeState {
+    /// The credential of each request for a model, in order.
+    attempts: Vec<str> = [],
+    /// Other requests as `METHOD path`.
+    calls: Vec<str> = [],
+    /// Every request's headers and body.
+    seen: Vec<(Vec<(str, str)>, str)> = [],
+    always: Map<str, Reply>,
+    once: Map<str, Vec<Reply>>,
+    down: bool = false,
+    dials: u64 = 0,
+    bodies: Map<u32, (str, bool)>,
+    next: u32 = 0,
+    delay_ms: i64 = 0,
+    running: u64 = 0,
+    peak: u64 = 0,
+}
+
+/// Sets what the fake provider answers, by credential for models and by path for the rest. Without
+/// a word, models answer `{"account":"<credential>"}` and the rest `{}`.
+shareable service Fake {
+    fn always(key: str, r: Reply)
+    fn once(key: str, r: Reply)
+    fn usual(key: str)
+    fn go_down(down: bool)
+    fn slow(ms: i64)
+    fn open_gate()
+    fn attempts() -> Vec<str>
+    fn calls(of: str) -> u64
+    fn last_headers() -> Vec<(str, str)>
+    fn last_body() -> str
+    fn dials() -> u64
+    fn peak() -> u64
+}
+
+fn fake_state() -> std.sync.Mutex<FakeState> { std.sync.Mutex.new(FakeState { always: Map.new(), once: Map.new(), bodies: Map.new() }) }
+
+fn fake_open(s: std.sync.Mutex<FakeState>, cap: http.BodyMintCap, req: http.ClientRequest) -> http.OpenedResponse from {} needs { std.sys.Clock } fails { http.ClientError } {
+    let headers = plain_headers(req.headers)
+    let path = nova.protocol.parse_url(req.url) catch { _ => fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: .InvalidUrl { detail: "" } } }
+    let key = header_value(headers, "x-api-key") ?? ""
+    if key.is_empty() { key = read_bearer(header_value(headers, "authorization") ?? "") }
+    let model = path.path.contains("/v1/") || path.path.starts_with("/codex/")
+    let delay: i64 = s.with { mut f =>
+        f.running += 1
+        f.peak = std.num.max(f.peak, f.running)
+        f.delay_ms
+    }
+    if delay > 0 { std.sys.Clock.sleep(std.time.millis(delay)) }
+    let got: Option<(Reply, u32)> = s.with { mut f =>
+        f.running -= 1
+        if f.down {
+            f.dials += 1
+            Option<(Reply, u32)>.None
+        } else {
+            if model { f.attempts.push(key.clone()) } else { f.calls.push(path.path.clone()) }
+            let body: str = match req.body { .Bytes(data) => std.text.from_utf8_lossy(data), .Text(t) | .Json(t) => t.clone(), .Empty => "" }
+            f.seen.push((headers.clone(), body))
+            let name = if model { key.clone() } else { path.path.clone() }
+            let r: Reply = Reply { body: if model { "{\"account\":\"$key\"}" } else { "{}" } }
+            r = f.always.lookup(name) ?? r
+            if f.once.remove(name) is .Some(queue) {
+                if queue.len() > 0 { r = queue.remove(0) ?? r }
+                if queue.len() > 0 { f.once.insert(name.clone(), queue) }
+            }
+            f.next += 1
+            f.bodies.insert(f.next, (r.body.clone(), r.gated))
+            .Some((r, f.next))
+        }
+    }
+    let .Some((r, slot)) = got else { fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: .Connect { detail: "no route to host" } } }
+    let out = http.ClientHeaders.new()
+    for h in r.headers { out.append(h.0, h.1) ?? () }
+    http.OpenedResponse.new(r.status, out, http.BodyHandle.mint(cap, slot, 1))
+}
+
+fn fake_read(s: std.sync.Mutex<FakeState>, gate: std.sync.WaitFlag, cap: http.BodyMintCap, h: http.BodyHandle) -> http.ClientBodyChunk fails { http.ClientError } {
+    let (slot, _) = http.BodyHandle.parts(cap, h) ?? (0, 0)
+    let gated: bool = s.with { mut f => (f.bodies.lookup(slot) ?? ("", false)).1 }
+    if gated && !gate.wait_cancel(.None) { fail http.ClientError.Request { method: .Get, url: "", kind: .Cancelled } }
+    let text: str = s.with { mut f => (f.bodies.remove(slot) ?? ("", false)).0 }
+    http.ClientBodyChunk { data: std.bytes.of_str(text), done: text.is_empty() }
+}
+
+layer FakeProvider: Fake, http.Client needs { std.sys.Clock } {
+    let state: std.sync.Mutex<FakeState> = fake_state()
+    let gate: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { fake_open(state, cap, req)? }
+    fn read_body(mut handle: http.BodyHandle, _max: u64) -> http.ClientBodyChunk fails { http.ClientError } { fake_read(state, gate, cap, handle)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { let _ = http.BodyHandle.unpack(cap, move handle) }
+    fn execute_all(_reqs: [http.ClientRequest], _n: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { [] }
+    fn always(key: str, r: Reply) { state.with { mut f => f.always.insert(key.clone(), r.clone()) } }
+    fn once(key: str, r: Reply) {
+        state.with { mut f =>
+            let queue = f.once.remove(key) ?? []
+            queue.push(r.clone())
+            f.once.insert(key.clone(), queue)
+        }
+    }
+    fn usual(key: str) { state.with { mut f => { let _ = f.always.remove(key) } } }
+    fn go_down(down: bool) { state.with { mut f => f.down = down } }
+    fn slow(ms: i64) { state.with { mut f => { f.delay_ms = ms; f.peak = 0 } } }
+    fn open_gate() { gate.notify_all() }
+    fn attempts() -> Vec<str> { state.with { mut f => f.attempts.clone() } }
+    fn calls(of: str) -> u64 { state.with { mut f => f.calls.filter({ x => x == of }).len() } }
+    fn last_headers() -> Vec<(str, str)> { state.with { mut f => f.seen[f.seen.len() - 1].0.clone() } }
+    fn last_body() -> str { state.with { mut f => f.seen[f.seen.len() - 1].1.clone() } }
+    fn dials() -> u64 { state.with { mut f => f.dials } }
+    fn peak() -> u64 { state.with { mut f => f.peak } }
+}
+
+shareable service TestTime {
+    fn advance(ms: i64)
+}
+
+layer SetTime: TestTime, PoolTime {
+    let at: std.sync.Mutex<i64> = std.sync.Mutex.new<i64>(START_MS)
+    fn now_ms() -> i64 { at.with { mut t => t } }
+    fn advance(ms: i64) { at.with { mut t => t += ms } }
+}
+
+shareable service Changes { fn count() -> u64 }
+
+/// A daemon with one enrolled host called `laptop`.
+layer Laptop: PoolHost, Changes {
+    let n: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    fn host_names() -> Option<Map<str, str>> {
+        let m: Map<str, str> = Map.new()
+        m.insert(TEST_HOST.clone(), "laptop")
+        .Some(m)
+    }
+    fn changed() { n.with { mut x => x += 1 } }
+    fn count() -> u64 { n.with { mut x => x } }
+}
+
+fn fake_options() -> PoolOptions {
+    PoolOptions {
+        claude_token_url: "http://fake/oauth/token",
+        claude_usage_url: "http://fake/usage",
+        claude_profile_url: "http://fake/profile",
+        codex_auth_base_url: "http://fake/auth/",
+        codex_usage_url: "http://fake/codex-usage",
+        drain_ms: 2_000,
+        relay_wait_ms: 50,
+    }
+}
+
+/// The answer the pool gave a client.
+struct Got {
+    status: u16 = 0,
+    headers: Vec<(str, str)> = [],
+    body: str = "",
+    aborted: bool = false,
+}
+
+service Client { fn got() -> Got }
+
+fn no_answer() -> std.sync.Mutex<Got> { std.sync.Mutex.new(Got {}) }
+
+layer TestClient: Responder, Client {
+    let g: std.sync.Mutex<Got> = no_answer()
+    fn begin(status: u16, headers: [(str, str)]) -> bool {
+        g.with { mut x =>
+            x.status = status
+            for h in headers { x.headers.push((std.text.ascii_lower_str(h.0.clone()), h.1.clone())) }
+        }
+        true
+    }
+    fn write(bytes: [u8]) -> bool { g.with { mut x => x.body = "${x.body}${std.text.from_utf8_lossy(bytes)}" }; true }
+    fn abort() { g.with { mut x => x.aborted = true } }
+    fn got() -> Got { g.with { mut x => Got { status: x.status, headers: x.headers.clone(), body: x.body.clone(), aborted: x.aborted } } }
+}
+
+fn ask(req: PoolRequest) -> Got needs { Pool, Deps } {
+    provide { TestClient } {
+        Pool.serve(req)
+        Client.got()
+    }
+}
+
+fn token_of(host: str) -> str needs { Pool, Deps } {
+    let out = ""
+    Pool.with_core { c => out = hub_token_for(c.secrets, host, START_MS) ?? "" }
+    out
+}
+
+fn is_codex(p: nova.protocol.PoolProvider) -> bool { p is .Codex }
+
+/// Sends a request for a model as [[TEST_HOST]].
+fn post(p: nova.protocol.PoolProvider, body: str, headers: Vec<(str, str)>) -> Got needs { Pool, Deps } {
+    let all_: Vec<(str, str)> = [(HUB_TOKEN_HEADER, token_of(TEST_HOST)), ("content-type", "application/json")]
+    for h in headers { all_.push((h.0.clone(), h.1.clone())) }
+    ask(PoolRequest { path: if is_codex(p) { "/api/pool/v1/responses" } else { "/api/pool/v1/messages" }, headers: all_, body: std.bytes.of_str(body) })
+}
+
+/// The account that a successful answer names; its status and body when there's none.
+fn served(g: Got) -> str {
+    let name = text_member(json_object(g.body), "account")
+    if g.status == 200 && !name.is_empty() { name } else { "${g.status} ${g.body}" }
+}
+
+fn claude_turn(model: str, session: str, parent: str) -> str {
+    let user = "{\"account_uuid\":\"invalid-account-uuid\",\"parent_session_id\":\"$parent\",\"session_id\":\"$session\"}"
+    "{\"model\":\"$model\",\"metadata\":{\"user_id\":${nova.protocol.encode(user)}}}"
+}
+
+/// Sends one turn of a conversation, optionally as a subagent of `parent`, and gives who served it.
+fn turn_of(p: nova.protocol.PoolProvider, id: str, parent: str) -> str needs { Pool, Deps } {
+    if !is_codex(p) { return served(post(p, claude_turn("claude-fable-5", id, parent), [])) }
+    let headers: Vec<(str, str)> = [("thread-id", id.clone())]
+    if !parent.is_empty() { headers.push(("x-codex-parent-thread-id", parent.clone())) }
+    served(post(p, "{}", headers))
+}
+
+fn turn(p: nova.protocol.PoolProvider, id: str) -> str needs { Pool, Deps } { turn_of(p, id, "") }
+
+/// Adds an account with this credential and gives its id: an API key for Claude, else a sign-in.
+fn add(p: nova.protocol.PoolProvider, key: str) -> str needs { Pool, Deps } fails { nova.store.Error } {
+    if is_codex(p) { return add_oauth(p, key)? }
+    Pool.add_api_key(nova.protocol.PoolAccountAddParams { provider: p.clone(), source_kind: .APIKey, api_key: key.clone(), label: key.clone() })?.pool_account.id
+}
+
+fn add_oauth(p: nova.protocol.PoolProvider, token: str) -> str needs { Pool, Deps } fails { nova.store.Error } {
+    let a = nova.protocol.PoolAccount { provider: p.clone(), kind: .OAuth, label: token.clone(), codex_account_id: if is_codex(p) { "codex-$token" } else { "" } }
+    let secret = AccountSecret { kind: .OAuth, access_token: token.clone(), refresh_token: "refresh-1", expires_at: .Some(PoolTime.now_ms() + DAY_MS) }
+    let out: Result<nova.protocol.PoolAccountSummary, nova.store.Error> = .Err(.Canceled)
+    Pool.with_core { c => out = try add_account(c, a, secret, .None) }
+    out?.pool_account.id
+}
+
+fn secret_of(id: str) -> Option<AccountSecret> needs { Pool, Deps } {
+    let out: Option<AccountSecret> = .None
+    Pool.with_core { c => out = (try read_account_secret(c.secrets, id)).ok() }
+    out
+}
+
+fn set_mode(mode: nova.protocol.PoolRoutingMode) needs { Deps } fails { nova.store.Error } {
+    let _ = Pool.update_config(nova.protocol.PoolConfigUpdate { routing_mode: .Some(mode.clone()) })?
+}
+
+/// Points the pool at the fake provider.
+fn use_fake() needs { Pool, Deps } fails { nova.store.Error } {
+    let _ = Pool.update_config(nova.protocol.PoolConfigUpdate { anthropic_upstream_base_url: .Some("http://fake"), codex_upstream_base_url: .Some("http://fake/codex") })?
+    Pool.start()?
+}
+
+/// Replaces an account's stored quota.
+fn set_quota(id: str, s: nova.protocol.PoolQuotaState) needs { Deps } fails { nova.store.Error } {
+    nova.store.upsert_pool_quota(nova.protocol.PoolQuota { account_id: id.clone(), pool_quota_state: s.clone() })?
+}
+
+fn seconds_from_start(s: i64) -> str { "${START_MS / 1000 + s}" }

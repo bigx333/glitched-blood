@@ -1,0 +1,350 @@
+namespace nova.accountpool
+
+/// A window of 7 days, a fifth full, that ends in so many days.
+fn weekly(p: nova.protocol.PoolProvider, days: i64) -> Vec<(str, str)> {
+    if is_codex(p) { return [("x-codex-primary-used-percent", "20"), ("x-codex-primary-window-minutes", "10080"), ("x-codex-primary-reset-at", seconds_from_start(days * 86400))] }
+    [("anthropic-ratelimit-unified-7d-utilization", "0.2"), ("anthropic-ratelimit-unified-7d-reset", seconds_from_start(days * 86400))]
+}
+
+/// A refusal because the 5-hour window is used up until `s` seconds after the start.
+fn exhausted(p: nova.protocol.PoolProvider, s: i64) -> Vec<(str, str)> {
+    if is_codex(p) { return [("x-codex-secondary-over-limit", "true"), ("x-codex-secondary-window-minutes", "300"), ("x-codex-secondary-reset-at", seconds_from_start(s))] }
+    [("anthropic-ratelimit-unified-5h-status", "rejected"), ("anthropic-ratelimit-unified-5h-reset", seconds_from_start(s))]
+}
+
+fn both(a: Vec<(str, str)>, b: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out = a.clone()
+    for x in b { out.push((x.0.clone(), x.1.clone())) }
+    out
+}
+
+fn account_json(key: str) -> str { "{\"account\":\"$key\"}" }
+
+fn check_weekly_reset(p: nova.protocol.PoolProvider) needs { Pool, Deps, Fake, TestTime } fails { nova.store.Error } {
+    let first = add(p, "sk-first")?
+    let _ = add(p, "sk-second")?
+    set_mode(.WeeklyReset)?
+    Fake.always("sk-first", Reply { headers: weekly(p, 4), body: account_json("sk-first") })
+    let good = Reply { headers: weekly(p, 2), body: account_json("sk-second") }
+    Fake.always("sk-second", good)
+    assert turn(p, "original") == "sk-first"
+    let _ = Pool.set_enabled(first, false)?
+    assert turn(p, "seed-second") == "sk-second"
+    let _ = Pool.set_enabled(first, true)?
+    assert turn(p, "original") == "sk-second"
+    Fake.always("sk-second", Reply { status: 429, headers: both(weekly(p, 2), exhausted(p, 60)) })
+    assert turn(p, "original") == "sk-first" && turn(p, "original") == "sk-first"
+    TestTime.advance(60_000)
+    Fake.always("sk-second", good)
+    assert turn(p, "original") == "sk-second"
+    Fake.always("sk-second", Reply { status: 503, headers: weekly(p, 2) })
+    assert turn(p, "original") == "sk-first"
+    Fake.always("sk-second", good)
+    assert turn(p, "original") == "sk-second"
+    Fake.always("sk-second", Reply { status: 429, headers: both(weekly(p, 2), [("retry-after", "60")]) })
+    assert turn(p, "original") == "sk-first" && turn(p, "original") == "sk-first"
+    TestTime.advance(60_000)
+    Fake.always("sk-second", good)
+    assert turn(p, "original") == "sk-second"
+    let want: Vec<str> = ["sk-first", "sk-second", "sk-second", "sk-second", "sk-first", "sk-first", "sk-second", "sk-second", "sk-first", "sk-second", "sk-second", "sk-first", "sk-first", "sk-second"]
+    assert Fake.attempts() == want
+}
+
+test "hub: weekly-reset routing fails over and returns, for Claude" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(":memory:", .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            check_weekly_reset(.Claude)?
+        }
+    }
+}
+
+test "hub: weekly-reset routing fails over and returns, for Codex" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(":memory:", .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            check_weekly_reset(.Codex)?
+        }
+    }
+}
+
+test "hub: a session and the active account stay where a failover took them" {
+    for p in [nova.protocol.PoolProvider.Claude, nova.protocol.PoolProvider.Codex] {
+        provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+            let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            provide { nova.store.sqlite.Open(":memory:", .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+                use_fake()?
+                for k in ["sk-first", "sk-second", "sk-third"] { let _ = add(p, k)? }
+                assert turn(p, "warm") == "sk-first"
+                for k in ["sk-first", "sk-second"] { Fake.always(k, Reply { status: 503 }) }
+                assert turn(p, "warm") == "sk-third" && turn(p, "warm") == "sk-third" && turn(p, "fresh") == "sk-third"
+                for k in ["sk-first", "sk-second"] { Fake.usual(k) }
+                assert turn(p, "warm") == "sk-third" && turn(p, "after") == "sk-third"
+                let want: Vec<str> = ["sk-first", "sk-first", "sk-second", "sk-third", "sk-third", "sk-third", "sk-third", "sk-third"]
+                assert Fake.attempts() == want
+                // Both are stored, for the next start.
+                assert nova.store.load_pool_affinity_bindings(0, 100)?.filter({ b => b.key.ends_with("|\"session:warm\"") }).len() == 1
+                let active = nova.store.load_pool_active_accounts()?
+                assert (if is_codex(p) { active.codex } else { active.claude }) is .Some(_)
+            }
+        }
+    }
+}
+
+test "hub: used-up accounts aren't asked until they reset" {
+    for p in [nova.protocol.PoolProvider.Claude, nova.protocol.PoolProvider.Codex] {
+        provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+            let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            provide { nova.store.sqlite.Open(":memory:", .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+                use_fake()?
+                let _ = add(p, "sk-first")?
+                let _ = add(p, "sk-second")?
+                assert turn(p, "q") == "sk-first"
+                Fake.always("sk-first", Reply { status: 429, headers: exhausted(p, 60) })
+                assert turn(p, "q") == "sk-second" && turn(p, "q") == "sk-second"
+                TestTime.advance(60_000)
+                Fake.usual("sk-first")
+                assert turn(p, "q") == "sk-second" && Fake.attempts().len() == 5
+                Fake.always("sk-first", Reply { status: 429, headers: exhausted(p, 120) })
+                Fake.always("sk-second", Reply { status: 429, headers: exhausted(p, 180) })
+                let g = post(p, if is_codex(p) { "{}" } else { claude_turn("claude-fable-5", "q", "") }, [("thread-id", "q")])
+                assert g.status == 429 && header_value(g.headers, "retry-after") == .Some("60") && g.body.contains("No Account Pooler account is currently eligible.")
+                assert Fake.attempts().len() == 7
+                assert !turn(p, "q").starts_with("sk-") && Fake.attempts().len() == 7
+                TestTime.advance(60_000)
+                Fake.usual("sk-first")
+                assert turn(p, "q") == "sk-first" && turn(p, "q") == "sk-first" && Fake.attempts().len() == 9
+                let st = Pool.status()?
+                assert st.accounts.items[0].status is .Ready && st.accounts.items[1].status is .Exhausted
+            }
+        }
+    }
+}
+
+test "hub: tokens, hello and availability" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(":memory:", .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            let early = post(.Claude, "{}", [])
+            assert early.status == 503 && early.body == "{\"error\":{\"message\":\"Account Pooler is not accepting requests.\",\"type\":\"api_error\"},\"type\":\"error\"}"
+            use_fake()?
+            let none = ask(PoolRequest { path: "/api/pool/v1/messages" })
+            assert none.status == 401 && none.body == "{\"error\":{\"message\":\"Invalid Account Pooler bearer token.\",\"type\":\"authentication_error\"},\"type\":\"error\"}"
+            assert ask(PoolRequest { method: "HEAD", path: "/api/pool/api/hello" }).status == 200
+            assert ask(PoolRequest { method: "GET", path: "/api/pool/availability" }).status == 401 && ask(PoolRequest { path: "/api/pool/nope" }).status == 404
+            let who = PoolRequest { method: "GET", path: "/api/pool/availability", headers: [("authorization", "bearer ${token_of(TEST_HOST)}")] }
+            assert ask(who).body == "{\"claude\":false,\"codex\":false}\n"
+            let _ = add(.Claude, "sk-first")?
+            assert ask(who).body == "{\"claude\":true,\"codex\":false}\n"
+            let empty = post(.Codex, "{}", [])
+            assert empty.status == 503 && empty.body == "{\"error\":{\"code\":null,\"message\":\"Account Pooler has no enabled account\",\"type\":\"api_error\"}}"
+        }
+    }
+}
+
+test "hub: only harmless headers and the account's own identity reach the provider" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(":memory:", .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            let id = add(.Claude, "sk-first")?
+            let _ = nova.store.set_pool_account_uuid(id, NEW_UUID)?
+            let user = "{\"account_uuid\":\"$ORIG_UUID\",\"session_id\":\"s1\"}"
+            let g = post(.Claude, "{\"metadata\":{\"user_id\":${nova.protocol.encode(user)}},\"model\":\"claude-opus-5\"}", [("anthropic-beta", "x"), ("x-secret", "nope"), ("cookie", "c"), ("x-stainless-os", "mac")])
+            assert served(g) == "sk-first" && user_id_in(Fake.last_body()).contains(NEW_UUID)
+            let h = Fake.last_headers()
+            assert header_value(h, "anthropic-beta") == .Some("x") && header_value(h, "x-stainless-os") == .Some("mac") && header_value(h, "x-api-key") == .Some("sk-first")
+            for gone in ["x-secret", "cookie", HUB_TOKEN_HEADER, "authorization"] { assert header_value(h, gone) is .None }
+
+            let _ = add_oauth(.Codex, "tok")?
+            assert served(post(.Codex, "{}", [("originator", "o"), ("x-codex-beta", "b"), ("anthropic-beta", "x")])) == "tok"
+            let c = Fake.last_headers()
+            assert header_value(c, "chatgpt-account-id") == .Some("codex-tok") && header_value(c, "authorization") == .Some("Bearer tok") && header_value(c, "x-codex-beta") == .Some("b") && header_value(c, "originator") == .Some("o")
+            assert header_value(c, "anthropic-beta") is .None && header_value(c, HUB_TOKEN_HEADER) is .None
+            // Headers about the connection don't come back, others do.
+            Fake.always("sk-first", Reply { headers: [("Keep-Alive", "x"), ("Request-Id", "r")], body: account_json("sk-first") })
+            let back = post(.Claude, "{}", [])
+            assert header_value(back.headers, "request-id") == .Some("r") && header_value(back.headers, "keep-alive") is .None
+        }
+    }
+}
+
+test "hub: a short hold is waited out on the same account" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(":memory:", .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            let _ = add(.Claude, "sk-first")?
+            let _ = add(.Claude, "sk-second")?
+            Fake.once("sk-first", Reply { status: 429, headers: [("retry-after", "0.05")] })
+            let from = std.sys.Clock.now()
+            assert turn(.Claude, "s") == "sk-first" && std.sys.Clock.now() - from >= 50_000_000
+            assert Fake.attempts() == ["sk-first", "sk-first"]
+        }
+    }
+}
+
+test "hub: a refused token is refreshed once" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(":memory:", .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            let id = add_oauth(.Claude, "stale-token")?
+            Fake.always("stale-token", Reply { status: 401, body: "{\"error\":\"expired\"}" })
+            Fake.always("/oauth/token", Reply { body: "{\"access_token\":\"fresh-token\",\"refresh_token\":\"refresh-2\",\"expires_in\":3600}" })
+            assert turn(.Claude, "s") == "fresh-token" && Fake.calls("/oauth/token") == 1
+            assert secret_of(id) == .Some(AccountSecret { kind: .OAuth, access_token: "fresh-token", refresh_token: "refresh-2", expires_at: .Some(START_MS + 3_600_000) })
+            assert nova.store.get_pool_quota(id)?.pool_quota_state.error == ""
+
+            // Many requests at once share one refresh.
+            Fake.always("fresh-token", Reply { status: 401 })
+            Fake.always("/oauth/token", Reply { body: "{\"access_token\":\"third\",\"expires_at\":${START_MS / 1000 + 60000}}" })
+            Fake.slow(20)
+            let (a, b, c, d) = all { turn(.Claude, "s"), turn(.Claude, "t"), turn(.Claude, "u"), turn(.Claude, "v") }
+            assert a == "third" && b == "third" && c == "third" && d == "third" && Fake.calls("/oauth/token") == 2
+            let kept = secret_of(id) ?? AccountSecret {}
+            assert kept.refresh_token == "refresh-2" && kept.expires_at == .Some(START_MS + 60_000_000)
+        }
+    }
+}
+
+test "hub: a refused API key marks its account until it's enabled again" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(":memory:", .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            let id = add(.Claude, "sk-first")?
+            Fake.always("sk-first", Reply { status: 401, body: " bad key " })
+            let alone = post(.Claude, "{}", [])
+            assert alone.status == 401 && alone.body.contains("\"message\":\"bad key\"")
+            let _ = Pool.set_enabled(id, true)?
+            let _ = add(.Claude, "sk-second")?
+            assert turn(.Claude, "s") == "sk-second"
+            let first = Pool.status()?.accounts.items[0].clone()
+            assert first.pool_account.id == id && first.status is .Error && first.pool_quota_state.error == "bad key"
+            assert Pool.set_enabled(id, true)?.status is .Ready
+        }
+    }
+}
+
+test "hub: a removed account's secret and quota don't come back" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            let id = add_oauth(.Claude, "old")?
+            TestTime.advance(DAY_MS + 1000)
+            Fake.always("/oauth/token", Reply { body: "{\"access_token\":\"new\",\"refresh_token\":\"r\",\"expires_in\":3600}", gated: true })
+            scope {
+                let request = fork { turn(.Claude, "s") }
+                while Fake.calls("/oauth/token") == 0 { std.sys.Clock.sleep(std.time.millis(2)) }
+                let removed = Pool.remove_account(id) ?? false
+                Fake.open_gate()
+                let _ = request.join_ok()
+                assert removed
+            }
+            assert secret_of(id) is .None
+            Pool.with_core { c => update_quota(c, id, .Error("late")) }
+            assert nova.store.list_pool_quotas()?.is_empty() && !Pool.remove_account(id)?
+        }
+    }
+}
+
+test "hub: a provider that can't be reached is left alone for a while" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(":memory:", .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            for k in ["sk-first", "sk-second", "sk-third"] { let _ = add(.Claude, k)? }
+            let steps: Vec<(i64, str, u64)> = [(0, "2", 1), (0, "2", 1), (2000, "4", 2), (4000, "8", 3), (8000, "8", 4)]
+            Fake.go_down(true)
+            for s in steps {
+                TestTime.advance(s.0)
+                let g = post(.Claude, "{}", [])
+                assert g.status == 502 && header_value(g.headers, "retry-after") == .Some(s.1.clone()) && Fake.dials() == s.2
+            }
+            TestTime.advance(8000)
+            Fake.go_down(false)
+            assert turn(.Claude, "s") == "sk-first"
+            Fake.go_down(true)
+            assert header_value(post(.Claude, "{}", []).headers, "retry-after") == .Some("2")
+        }
+    }
+}
+
+test "hub: a refresh that fails early leaves the working token alone" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(":memory:", .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            let id = add_oauth(.Claude, "oauth")?
+            Fake.always("/oauth/token", Reply { status: 400, body: "{\"error\":\"invalid_grant\"}" })
+            TestTime.advance(DAY_MS - 60_000)
+            assert turn(.Claude, "s") == "oauth" && turn(.Claude, "s") == "oauth"
+            assert Fake.calls("/oauth/token") == 1 && nova.store.get_pool_quota(id)?.pool_quota_state.error == ""
+            TestTime.advance(61_000)
+            assert post(.Claude, "{}", []).status != 200 && Fake.calls("/oauth/token") == 1
+            assert nova.store.get_pool_quota(id)?.pool_quota_state.error == "OAuth refresh failed with HTTP 400."
+            let _ = Pool.set_enabled(id, true)?
+            assert Fake.calls("/oauth/token") == 2
+
+            // A provider that is only down is asked again, less and less often.
+            let other = add_oauth(.Codex, "c")?
+            Fake.always("/auth/oauth/token", Reply { status: 503, headers: [("retry-after", "3")] })
+            Pool.with_core { c =>
+                write_account_secret(c.secrets, other, AccountSecret { kind: .OAuth, access_token: "c", refresh_token: "r", expires_at: .Some(PoolTime.now_ms() - 1) }) ?? ()
+            }
+            let waits: Vec<(i64, u64)> = [(0, 1), (2_999, 1), (1, 2), (5_999, 2), (1, 3)]
+            for w in waits {
+                TestTime.advance(w.0)
+                let g = post(.Codex, "{}", [])
+                assert g.status == 503 && g.body.contains("OAuth refresh failed with HTTP 503.") && Fake.calls("/auth/oauth/token") == w.1
+            }
+        }
+    }
+}
+
+test "hub: usage is checked one account at a time" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(":memory:", .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            let ids = [add_oauth(.Claude, "a")?, add_oauth(.Claude, "b")?, add_oauth(.Claude, "c")?]
+            let before = Fake.calls("/usage")
+            Fake.always("/usage", Reply { body: "{\"five_hour\":{\"utilization\":30,\"resets_at\":1800003600},\"seven_day\":{\"utilization\":55}}" })
+            Fake.always("/profile", Reply { body: "{\"account\":{\"uuid\":\"$ORIG_UUID\"}}" })
+            Fake.slow(5)
+            Pool.with_core { c => refresh_usage(c, "", true) }
+            assert Fake.peak() == 1 && Fake.calls("/usage") == before + 3
+            let s = nova.store.get_pool_quota(ids[0])?.pool_quota_state
+            assert s.five_hour_utilization == .Some(0.3) && s.five_hour_reset_at == .Some(1_800_003_600_000) && s.seven_day_utilization == .Some(0.55)
+            assert nova.store.get_pool_account(ids[0])?.account_uuid == ORIG_UUID
+            // Not again within five minutes, unless forced.
+            Pool.with_core { c => refresh_usage(c, "", false) }
+            assert Fake.calls("/usage") == before + 3
+            TestTime.advance(USAGE_INTERVAL_MS)
+            Pool.with_core { c => refresh_usage(c, "", false) }
+            assert Fake.calls("/usage") == before + 6
+
+            let codex = add_oauth(.Codex, "x")?
+            Fake.always("/codex-usage", Reply { body: "{\"plan_type\":\"pro\",\"rate_limit\":{\"primary_window\":{\"used_percent\":50}}}" })
+            let got = Pool.refresh_account(codex)?
+            assert got.pool_account.subscription_type == "pro" && got.pool_quota_state.limit_windows.items[0].pool_family_quota.utilization == .Some(0.5)
+        }
+    }
+}

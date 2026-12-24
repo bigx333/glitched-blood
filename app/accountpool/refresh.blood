@@ -1,0 +1,302 @@
+/// Usable secrets: one refresh at a time for each account, shared by the requests that need it, and
+/// none again soon after one failed. Refresh tokens work once, so a refresh is never cut short.
+namespace nova.accountpool
+
+priv const MAX_REFRESH_BACKOFF_MS: i64 = 60_000
+priv const MAX_REFRESH_BACKOFFS: u64 = 1024
+
+/// What a request knows about the secret it wants: that the provider refused `access_token`.
+@derive(Eq)
+priv struct SecretUse {
+    rejected: bool = false,
+    access_token: str = "",
+}
+
+@derive(Copy, Eq)
+priv enum FlightKind {
+    Refresh,
+    /// Checks whether a refused token is still the stored one.
+    RejectionCheck,
+}
+
+/// Work on one account's secret.
+priv struct Flight {
+    serial: u64,
+    kind: FlightKind,
+    /// Requests waiting for it.
+    waiters: u64 = 0,
+}
+
+/// What a finished flight tells those who waited.
+priv struct Landed {
+    kind: FlightKind,
+    use_: SecretUse,
+    result: Result<AccountSecret, SecretError>,
+    waiters: u64,
+}
+
+/// Keeps an account's refresh from being tried again too soon.
+priv struct Backoff {
+    rejected: bool,
+    access_token: str,
+    retry_at: i64,
+    delay_ms: i64,
+    error: SecretError,
+}
+
+/// A refresh token that the provider refused. It's never sent again.
+priv struct Rejection {
+    refresh_token: str,
+    error: SecretError,
+}
+
+priv struct RefreshState {
+    flights: Map<str, Flight>,
+    landed: Map<u64, Landed>,
+    backoffs: Map<str, Backoff>,
+    rejections: Map<str, Rejection>,
+}
+
+priv fn refresh_state_new() -> RefreshState { RefreshState { flights: Map.new(), landed: Map.new(), backoffs: Map.new(), rejections: Map.new() } }
+
+priv enum Joined {
+    /// The caller does the work.
+    Lead(u64),
+    Wait(u64),
+}
+
+/// Starts a flight for the account, or joins the one that's on.
+priv fn join_flight(c: Core, id: str, kind: FlightKind) -> Joined {
+    c.hub.with { mut h =>
+        if h.refresh.flights.get_view(id) is .Some(f) {
+            let serial = f.serial
+            h.refresh.flights.insert(id.clone(), Flight { serial, kind: f.kind, waiters: f.waiters + 1 })
+            Joined.Wait(serial)
+        } else {
+            let serial = next_serial(mut h)
+            h.refresh.flights.insert(id.clone(), Flight { serial, kind })
+            Joined.Lead(serial)
+        }
+    }
+}
+
+/// Ends the caller's flight and leaves its result to those who wait.
+priv fn land(c: Core, id: str, use_: SecretUse, result: Result<AccountSecret, SecretError>) {
+    c.hub.with { mut h =>
+        if h.refresh.flights.remove(id) is .Some(f) {
+            if f.waiters > 0 { h.refresh.landed.insert(f.serial, Landed { kind: f.kind, use_: use_.clone(), result: result.clone(), waiters: f.waiters }) }
+        }
+    }
+}
+
+/// Stops waiting for a flight, landed or not.
+priv fn leave_flight(c: Core, id: str, serial: u64) {
+    c.hub.with { mut h =>
+        if h.refresh.flights.get_view(id) is .Some(f) && f.serial == serial {
+            h.refresh.flights.insert(id.clone(), Flight { serial, kind: f.kind, waiters: f.waiters - 1 })
+        } else if h.refresh.landed.remove(serial) is .Some(done) {
+            if done.waiters > 1 {
+                done.waiters -= 1
+                h.refresh.landed.insert(serial, done)
+            }
+        }
+    }
+}
+
+/// Waits for a joined flight. None when the caller isn't wanted any more.
+priv fn await_flight(c: Core, id: str, serial: u64) -> Option<(FlightKind, SecretUse, Result<AccountSecret, SecretError>)> {
+    loop {
+        let done: Option<(FlightKind, SecretUse, Result<AccountSecret, SecretError>)> = c.hub.with { mut h =>
+            if h.refresh.landed.get_view(serial) is .Some(l) { Option.Some((l.kind, l.use_.clone(), l.result.clone())) } else { .None }
+        }
+        if done is .Some(_) || !pause(c, POLL_MS) {
+            leave_flight(c, id, serial)
+            return done
+        }
+    }
+}
+
+/// A secret that should work, refreshed when that's due or `use_` says the last one was refused.
+priv fn fresh_secret(c: Core, account: nova.protocol.PoolAccount, use_: SecretUse) -> AccountSecret needs { Deps } fails { SecretError } {
+    loop {
+        match join_flight(c, account.id, .Refresh) {
+            .Lead(_) => {
+                let result: Result<AccountSecret, SecretError> = .Err(.Canceled)
+                refresh_to_the_end(c, account, use_, mut result)
+                return match result { .Ok(s) => s.clone(), .Err(e) => fail e.clone() }
+            },
+            .Wait(serial) => {
+                let .Some((kind, their_use, result)) = await_flight(c, account.id, serial) else { fail .Canceled }
+                if kind is .RejectionCheck { continue }
+                let (busy, refused_token): (bool, Option<str>) = c.hub.with { mut h =>
+                    let refused: Option<str> = if h.refresh.backoffs.get_view(account.id) is .Some(b) && b.rejected { .Some(b.access_token.clone()) } else { .None }
+                    (h.refresh.flights.contains(account.id), refused)
+                }
+                if busy { continue }
+                let secret = match result { .Ok(s) => s.clone(), .Err(e) => fail e.clone() }
+                if secret.is_oauth() && refused_token == .Some(secret.access_token.clone()) { continue }
+                // Their token may be the one that was refused here.
+                let same = use_.rejected && secret.is_oauth() && secret.access_token == use_.access_token
+                if !same || their_use == use_ { return secret }
+            },
+        }
+    }
+}
+
+/// Runs the caller's flight. A client that leaves doesn't end it: nothing cancels a `defer`.
+priv fn refresh_to_the_end(c: Core, account: nova.protocol.PoolAccount, use_: SecretUse, mut result: Result<AccountSecret, SecretError>) needs { Deps } {
+    defer {
+        let meant = use_.clone()
+        result = try run_refresh(c, account, mut meant)
+        land(c, account.id, meant, result)
+    }
+}
+
+priv fn forget_backoff(c: Core, id: str) { c.hub.with { mut h => { let _ = h.refresh.backoffs.remove(id) } } }
+
+/// Reads the account's secret and refreshes it if needed. `use_` becomes what the refresh was for.
+priv fn run_refresh(c: Core, account: nova.protocol.PoolAccount, mut use_: SecretUse) -> AccountSecret needs { Deps } fails { SecretError } {
+    let id = account.id.clone()
+    let secret = try { read_account_secret(c.secrets, id)? } catch { e => fail SecretError.Broken(e.text()) }
+    let refused = secret.is_oauth() && use_.rejected && secret.access_token == use_.access_token
+    // The backoff only counts for the token it was made for.
+    let (waiting, was_refused, retry_at, delay, why): (bool, bool, i64, i64, SecretError) = c.hub.with { mut h =>
+        let known: (bool, bool, i64, i64, SecretError) = (false, false, 0, 0, .Canceled)
+        if h.refresh.backoffs.get_view(id) is .Some(b) {
+            if secret.is_oauth() && b.access_token == secret.access_token { known = (true, b.rejected, b.retry_at, b.delay_ms, b.error.clone()) }
+        }
+        if !known.0 { let _ = h.refresh.backoffs.remove(id) }
+        known
+    }
+    let force = refused || was_refused
+    if force && secret.is_oauth() { use_ = SecretUse { rejected: true, access_token: secret.access_token.clone() } }
+    let broken = stored_quota(id).pool_quota_state.error
+    if !broken.is_empty() { fail .Broken(broken) }
+    let now = PoolTime.now_ms()
+    // Whether the token still works even if it can't be refreshed.
+    let usable = !force && secret.is_oauth() && (secret.expires_at ?? now) > now
+    if waiting && now < retry_at && (!refused || was_refused) { if usable { return secret } else { fail why } }
+    if !is_refresh_due(secret, force, now) {
+        forget_backoff(c, id)
+        return secret
+    }
+    let rejection: Option<SecretError> = c.hub.with { mut h =>
+        if h.refresh.rejections.get_view(id) is .Some(r) && r.refresh_token == secret.refresh_token { Option.Some(r.error.clone()) } else { .None }
+    }
+    if rejection is .Some(e) { if usable { return secret } else { fail e.clone() } }
+    match (try refresh_secret(c, account.provider, secret)) {
+        .Ok(next) => {
+            let stored: Result<(), nova.store.Error> = c.secret_lock.with { mut _l => try {
+                // The account may have been removed meanwhile; its secret must not come back.
+                let _ = nova.store.get_pool_account(id)?
+                write_account_secret(c.secrets, id, next)?
+            } }
+            forget_backoff(c, id)
+            if stored is .Err(e) { fail .Broken(e.text()) }
+            update_quota(c, id, .Error(""))
+            next
+        },
+        .Err(.Transient { message, retry_after_ms }) => {
+            let e: SecretError = .Transient { message: message.clone(), retry_after_ms }
+            let next_delay = std.num.min(MAX_REFRESH_BACKOFF_MS, std.num.max(if waiting { delay * 2 } else { 1000 }, retry_after_ms))
+            let entry = Backoff { rejected: force, access_token: secret.access_token.clone(), retry_at: PoolTime.now_ms() + next_delay, delay_ms: next_delay, error: e.clone() }
+            c.hub.with { mut h => add_backoff(mut h.refresh, id, move entry) }
+            if usable { secret } else { fail e }
+        },
+        .Err(e) => {
+            c.hub.with { mut h =>
+                let _ = h.refresh.backoffs.remove(id)
+                h.refresh.rejections.insert(id.clone(), Rejection { refresh_token: secret.refresh_token.clone(), error: e.clone() })
+            }
+            // The access token works until it expires.
+            if usable { secret } else { fail e.clone() }
+        },
+    }
+}
+
+priv fn add_backoff(mut r: RefreshState, id: str, move entry: Backoff) {
+    let _ = r.backoffs.remove(id)
+    r.backoffs.insert(id.clone(), move entry)
+    if r.backoffs.len() <= MAX_REFRESH_BACKOFFS { return }
+    for old in r.backoffs.keys() {
+        if r.backoffs.len() <= MAX_REFRESH_BACKOFFS { break }
+        if old != id { let _ = r.backoffs.remove(old) }
+    }
+}
+
+/// Lets the account's refresh token be tried again.
+priv fn forget_rejection(c: Core, id: str) { c.hub.with { mut h => { let _ = h.refresh.rejections.remove(id) } } }
+
+/// Marks the account as broken, unless its token was replaced since the provider refused it.
+priv fn mark_auth_error(c: Core, account: nova.protocol.PoolAccount, refused: AccountSecret, message: str) needs { Deps } {
+    if !refused.is_oauth() {
+        mark_error(c, account.id, message)
+        return
+    }
+    loop {
+        match join_flight(c, account.id, .RejectionCheck) {
+            .Wait(serial) => if await_flight(c, account.id, serial) is .None { return },
+            .Lead(_) => {
+                let current: Option<AccountSecret> = (try read_account_secret(c.secrets, account.id)).ok()
+                let retrying: bool = c.hub.with { mut h =>
+                    if h.refresh.backoffs.get_view(account.id) is .Some(b) { b.rejected && b.access_token == refused.access_token } else { false }
+                }
+                if current is .Some(s) && s.is_oauth() && s.access_token == refused.access_token && !retrying && is_wanted(c) { mark_error(c, account.id, message) }
+                land(c, account.id, SecretUse {}, .Err(.Canceled))
+                return
+            },
+        }
+    }
+}
+
+// --- Stored quotas ---
+
+/// A change to an account's quota.
+priv enum QuotaChange {
+    /// Sets why the account is unusable; "" clears it.
+    Error(str),
+    HeldUntil(i64),
+    /// Clears the error and the hold.
+    Ready,
+    Headers { provider: nova.protocol.PoolProvider, headers: Vec<(str, str)>, family: nova.protocol.PoolModelFamily, now_ms: i64 },
+    Usage { provider: nova.protocol.PoolProvider, payload: Vec<u8>, now_ms: i64 },
+}
+
+priv fn stored_quota(id: str) -> nova.protocol.PoolQuota needs { Deps } { nova.store.get_pool_quota(id) ?? nova.store.empty_pool_quota(id) }
+
+priv fn changed_quota(q: nova.protocol.PoolQuota, change: QuotaChange) -> nova.protocol.PoolQuota {
+    match change {
+        .Headers { provider, headers, family, now_ms } => return quota_from_headers(provider, q, headers, family, now_ms),
+        .Usage { provider, payload, now_ms } => return quota_from_usage(provider, q, payload, now_ms) ?? q.clone(),
+        _ => {},
+    }
+    let next = q.clone()
+    match change {
+        .Error(message) => { next.pool_quota_state.error = message.clone() },
+        .HeldUntil(at) => { next.pool_quota_state.held_until = .Some(at) },
+        _ => {
+            next.pool_quota_state.error = ""
+            next.pool_quota_state.held_until = .None
+        },
+    }
+    next
+}
+
+/// Changes an account's stored quota, also for a client that has left. A removed account stays
+/// removed.
+priv fn update_quota(c: Core, id: str, change: QuotaChange) needs { Deps } {
+    defer {
+        c.quota_lock.with { mut _l =>
+            if (try nova.store.get_pool_account(id)) is .Ok(_) {
+                let next = changed_quota(stored_quota(id), change)
+                next.account_id = id.clone()
+                let _ = (try nova.store.upsert_pool_quota(next)).ok()
+            }
+        }
+    }
+}
+
+priv fn mark_error(c: Core, id: str, message: str) needs { Deps } {
+    update_quota(c, id, .Error(message[..message.floor_char_boundary(1000)].clone()))
+    PoolHost.changed()
+}

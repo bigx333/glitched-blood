@@ -1,0 +1,299 @@
+/// HTTP/2 over a [[RelayPipe]], for either end of a relay. One task reads the pipe and one writes it;
+/// requests on any thread work on their stream under the link's lock.
+namespace nova.accountpool
+
+/// A connection to another Nova daemon that carries bytes in messages, such as a WebSocket.
+pub shareable service RelayPipe {
+    /// The next bytes, waiting for them. None once the connection is over.
+    fn receive() -> Option<Vec<u8>>
+    /// Sends bytes, waiting while the peer is behind. False once the connection is over.
+    fn send(bytes: [u8]) -> bool
+    /// Ends the connection, also for a [[RelayPipe.receive]] that waits.
+    fn close()
+    /// The other daemon has started to use the relay.
+    fn attached() {}
+}
+
+priv const LINK_BELLS: u64 = 64
+/// How much of a body may wait to be sent on one stream.
+priv const LINK_SEND_AHEAD: u64 = 262_144
+priv const LINK_CHUNK: u64 = 65_536
+/// A silent connection is asked for a sign of life, and given up when none comes.
+priv const LINK_PING_NS: u64 = 20_000_000_000
+priv const LINK_DEAD_NS: u64 = 35_000_000_000
+priv const LINK_PING: [u8; 17] = b"\x00\x00\x08\x06\x00\x00\x00\x00\x00nova-hub"
+
+/// One request or response on the link, as far as it has arrived.
+priv struct LinkStream {
+    status: u16 = 0,
+    /// For a request, with HTTP/2's `:method` and `:path`.
+    headers: Vec<(str, str)> = [],
+    headed: bool = false,
+    chunks: Vec<Vec<u8>> = [],
+    ended: bool = false,
+}
+
+priv struct Link {
+    /// Counts connections. Work on an older one is over.
+    generation: u64 = 0,
+    live: bool = false,
+    /// Whether there ever was a connection.
+    used: bool = false,
+    /// No connection will come any more.
+    closed: bool = false,
+    conn: http.H2Conn,
+    /// Bytes for the pipe.
+    out: std.bytes.Bytes,
+    streams: Map<u32, LinkStream>,
+}
+
+priv struct LinkCell {
+    state: std.sync.Mutex<Link>,
+    /// Says that there may be bytes for the pipe.
+    flush: std.sync.Channel<u8>,
+    /// Wake those who wait for a stream, by its id. Some may share one, so waits are short.
+    bells: Vec<std.sync.Channel<u8>>,
+    heard_ns: std.sync.Atomic<u64>,
+}
+
+priv fn link_config() -> http.H2Config { http.H2Config { max_streams: 1000, max_send_body: 4 * LINK_SEND_AHEAD, max_send_buffered: 1 << 30, max_buffered: 1 << 30, max_body: 1 << 30, ..http.H2Config.streaming() } }
+
+priv fn link_cell_new() -> LinkCell {
+    let bells: Vec<std.sync.Channel<u8>> = Vec.new_linear<std.sync.Channel<u8>>()
+    for _ in 0..LINK_BELLS { bells.push_linear(std.sync.Channel.new<u8>(1)) }
+    let unused = std.bytes.Bytes.new()
+    LinkCell {
+        state: std.sync.Mutex.new(Link { conn: http.H2Conn.open(.Client, link_config(), mut unused), out: std.bytes.Bytes.new(), streams: Map.new() }),
+        flush: std.sync.Channel.new<u8>(1),
+        bells,
+        heard_ns: std.sync.Atomic.new<u64>(0),
+    }
+}
+
+priv fn link_cell_end(move cell: LinkCell) {
+    let LinkCell { state, flush, bells, heard_ns: _ } = move cell
+    let _ = std.sync.Mutex.into_inner(move state)
+    flush.release()
+    Vec.drain_with<std.sync.Channel<u8>>(move bells) { move b => b.release() }
+}
+
+priv fn link_flush(l: LinkCell) { let _ = l.flush.try_send(0) }
+
+priv fn link_ring_all(l: LinkCell) { for b in l.bells { let _ = b.try_send(0) } }
+
+/// Waits a moment for news of the stream.
+priv fn link_await(l: LinkCell, id: u32) { let _ = l.bells[id.to_u64() % LINK_BELLS].recv_timeout(20_000_000) }
+
+/// Starts a connection, replacing the current one. None once the link is closed.
+priv fn link_open(l: LinkCell, role: http.H2Role, now_ns: u64) -> Option<u64> {
+    l.heard_ns.store(now_ns, .Relaxed)
+    let generation: Option<u64> = l.state.with { mut s =>
+        if s.closed { Option<u64>.None } else {
+            s.generation += 1
+            s.live = true
+            s.used = true
+            s.out.clear()
+            s.streams.clear()
+            s.conn = http.H2Conn.open(role, link_config(), mut s.out)
+            .Some(s.generation)
+        }
+    }
+    link_ring_all(l)
+    link_flush(l)
+    generation
+}
+
+/// Ends the connection `generation`, if it's still the current one.
+priv fn link_drop(l: LinkCell, generation: u64) {
+    l.state.with { mut s =>
+        if s.generation == generation {
+            s.live = false
+            s.streams.clear()
+        }
+    }
+    link_ring_all(l)
+    link_flush(l)
+}
+
+priv fn link_close(l: LinkCell) {
+    l.state.with { mut s =>
+        s.closed = true
+        s.live = false
+        s.streams.clear()
+    }
+    link_ring_all(l)
+    link_flush(l)
+}
+
+/// The generation of the connection there is now.
+priv fn link_current(l: LinkCell) -> Option<u64> { l.state.with { mut s => if s.live { Option.Some(s.generation) } else { .None } } }
+
+/// Writes to the pipe what the streams have for it, until the connection is over; then closes it.
+priv fn link_write_loop(l: LinkCell, generation: u64) needs { RelayPipe, std.sys.Clock } {
+    let pinged = false
+    loop {
+        let bytes: Option<Vec<u8>> = l.state.with { mut s =>
+            if s.generation != generation || !s.live { Option<Vec<u8>>.None } else { .Some(std.bytes.Bytes.into_vec(std.mem.replace(mut s.out, std.bytes.Bytes.new()))) }
+        }
+        let .Some(b) = bytes else { break }
+        if std.tasks.scope_cancelled() { break }
+        if b.len() > 0 {
+            if !RelayPipe.send(b) { break }
+            continue
+        }
+        let _ = l.flush.recv_timeout(1_000_000_000)
+        let silent = std.sys.Clock.now() - std.num.min(l.heard_ns.load(.Relaxed), std.sys.Clock.now())
+        if silent > LINK_DEAD_NS { break }
+        if silent < LINK_PING_NS { pinged = false } else if !pinged {
+            pinged = true
+            l.state.with { mut s => s.out.push_bytes(LINK_PING) }
+        }
+    }
+    RelayPipe.close()
+}
+
+/// Reads the pipe until the connection is over, and gives each new stream to `on_stream`.
+@inline
+priv fn link_read_loop(l: LinkCell, generation: u64, on_stream: |u32| -> () from { on_stream }) needs { RelayPipe, std.sys.Clock } {
+    while RelayPipe.receive() is .Some(bytes) {
+        l.heard_ns.store(std.sys.Clock.now(), .Relaxed)
+        let .Some(fresh) = link_feed(l, generation, bytes) else { break }
+        for id in fresh { on_stream(id) }
+    }
+}
+
+/// Takes bytes from the pipe and gives the streams that have a head now. None when the connection
+/// is over.
+priv fn link_feed(l: LinkCell, generation: u64, bytes: [u8]) -> Option<Vec<u32>> {
+    let fresh: Vec<u32> = []
+    let ok = l.state.with { mut s =>
+        if s.generation != generation || !s.live { false } else { (try link_take(mut s, bytes, mut fresh)) is .Ok(_) }
+    }
+    link_flush(l)
+    link_ring_all(l)
+    if ok { .Some(fresh) } else { .None }
+}
+
+priv fn link_take(mut s: Link, bytes: [u8], mut fresh: Vec<u32>) fails { http.H2Error } {
+    let at: u64 = 0
+    while s.conn.receive_stream(bytes, mut at, mut s.out)? is .Some(event) {
+        match event {
+            .Headers { stream, headers, end_stream } => {
+                let st = LinkStream { headed: true, ended: end_stream }
+                for f in headers {
+                    let name = std.text.from_utf8_lossy(f.name)
+                    let value = std.text.from_utf8_lossy(f.value)
+                    if name == ":status" { st.status = (std.num.parse_u64(value) ?? 0).to_u16() }
+                    st.headers.push((name, value))
+                }
+                s.streams.insert(stream, st)
+                fresh.push(stream)
+            },
+            .Data { stream, bytes: data, end_stream } => {
+                if s.streams.remove(stream) is .Some(st) {
+                    if data.len() > 0 { st.chunks.push(data.clone()) }
+                    st.ended = end_stream
+                    s.streams.insert(stream, st)
+                }
+            },
+            .Trailers { stream, .. } => {
+                if s.streams.remove(stream) is .Some(st) {
+                    st.ended = true
+                    s.streams.insert(stream, st)
+                }
+            },
+            .Reset { stream, .. } => { let _ = s.streams.remove(stream) },
+            .Informational { .. } | .GoAway { .. } => {},
+        }
+    }
+}
+
+/// What a stream has for its reader.
+priv enum LinkRead {
+    Head { status: u16, headers: Vec<(str, str)> },
+    Chunk(Vec<u8>),
+    End,
+    /// Nothing yet.
+    Wait,
+    /// The stream or its connection broke off.
+    Broken,
+}
+
+/// The next piece of the stream's body; `head` asks for its head instead.
+priv fn link_read(l: LinkCell, generation: u64, id: u32, head: bool) -> LinkRead {
+    let got: LinkRead = l.state.with { mut s =>
+        if s.generation != generation { LinkRead.Broken } else if s.streams.remove(id) is .Some(st) {
+            let out: LinkRead = .Wait
+            if head {
+                if st.headed { out = .Head { status: st.status, headers: st.headers.clone() } }
+            } else if st.chunks.len() > 0 {
+                let chunk: Vec<u8> = st.chunks.remove(0) ?? []
+                let _ = (try s.conn.release_stream_capacity(id, chunk.len(), mut s.out)).ok()
+                out = .Chunk(chunk)
+            } else if st.ended {
+                out = .End
+            }
+            s.streams.insert(id, st)
+            out
+        } else { .Broken }
+    }
+    if got is .Chunk(_) { link_flush(l) }
+    got
+}
+
+/// Whether the stream is still wanted by the peer.
+priv fn link_has(l: LinkCell, generation: u64, id: u32) -> bool { l.state.with { mut s => s.generation == generation && s.streams.contains(id) } }
+
+/// Sends a head. False when the stream is gone.
+priv fn link_send_head(l: LinkCell, generation: u64, id: u32, fields: Vec<http.H2Field>) -> bool {
+    let ok = l.state.with { mut s => s.generation == generation && s.streams.contains(id) && (try s.conn.send_headers(id, fields.clone(), false, mut s.out)) is .Ok(_) }
+    link_flush(l)
+    ok
+}
+
+/// Sends part of a body, waiting while much is under way. `last` ends it. False when the stream is
+/// gone, or the calling task isn't wanted any more.
+priv fn link_send_body(l: LinkCell, generation: u64, id: u32, data: [u8], last: bool) -> bool {
+    let at: u64 = 0
+    loop {
+        let to = std.num.min(at + LINK_CHUNK, data.len())
+        let (gone, full): (bool, bool) = l.state.with { mut s =>
+            if s.generation != generation || !s.streams.contains(id) { (true, false) } else if s.conn.stream_pending(id) >= LINK_SEND_AHEAD { (false, true) } else {
+                ((try s.conn.send_data(id, data[at..to], last && to == data.len(), mut s.out)) is .Err(_), false)
+            }
+        }
+        if gone { return false }
+        link_flush(l)
+        if full {
+            if std.tasks.scope_cancelled() { return false }
+            link_await(l, id)
+            continue
+        }
+        at = to
+        if at >= data.len() { return true }
+    }
+}
+
+/// Forgets a stream; `broken` tells the peer that it broke off.
+priv fn link_end_stream(l: LinkCell, generation: u64, id: u32, broken: bool) {
+    l.state.with { mut s =>
+        if s.generation == generation && s.live {
+            if broken && s.streams.contains(id) { s.conn.reset(id, .Cancel, mut s.out) }
+            let _ = s.streams.remove(id)
+        }
+    }
+    link_flush(l)
+}
+
+/// Header fields that HTTP/2 has no place for.
+priv const NOT_FOR_H2: str = " connection keep-alive proxy-connection transfer-encoding upgrade te host "
+
+priv fn h2_fields(pseudo: [(str, str)], headers: [(str, str)]) -> Vec<http.H2Field> {
+    let out: Vec<http.H2Field> = []
+    for h in pseudo { out.push(http.H2Field.new(h.0, h.1)) }
+    for h in headers {
+        let name = std.text.ascii_lower_str(h.0.clone())
+        if !NOT_FOR_H2.contains(" $name ") { out.push(http.H2Field.new(name, h.1)) }
+    }
+    out
+}

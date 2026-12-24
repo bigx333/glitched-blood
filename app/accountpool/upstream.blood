@@ -1,0 +1,142 @@
+/// Requests to providers and to a parent pool, answered as a stream.
+namespace nova.accountpool
+
+/// Why a request got no answer.
+@derive(Eq, Show)
+priv enum CallError {
+    /// No connection could be made at all.
+    Unreachable(str),
+    /// The client left, or the pool stopped.
+    Canceled,
+    /// The relay to the pool's owner is down.
+    Detached,
+    Failed(str),
+}
+
+priv fn call_error_text(e: CallError) -> str {
+    match e {
+        .Unreachable(t) | .Failed(t) => t.clone(),
+        .Canceled => "context canceled",
+        .Detached => "account pool: the Nova app that owns the pool is not connected",
+    }
+}
+
+priv struct Outgoing {
+    method: str = "POST",
+    url: str = "",
+    headers: Vec<(str, str)> = [],
+    body: Vec<u8> = [],
+    connect_ms: u64 = 30_000,
+    /// For the whole exchange; 0 is no limit.
+    total_ms: u64 = 0,
+}
+
+priv fn call_error(e: http.ClientError) -> CallError {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Cancelled => .Canceled,
+            .Connect { .. } | .Dns { .. } => .Unreachable("$e"),
+            .Timeout { phase } => if phase is .Connect { .Unreachable("$e") } else { .Failed("$e") },
+            _ => .Failed("$e"),
+        },
+        _ => .Failed("$e"),
+    }
+}
+
+/// How the pool's `http.Client.Reactor` is set up. As with Go's client any address will do, since the
+/// pool's configuration decides where requests go. Give the pool a reactor of its own:
+/// [[Pool.stop]] ends every request on it.
+pub fn pool_http_config() -> http.ClientReactorConfig { http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true) }
+
+priv fn client_request(o: Outgoing) -> http.ClientRequest fails { CallError } {
+    let method: http.Method = match o.method { "GET" => .Get, "HEAD" => .Head, _ => .Post }
+    let req = http.ClientRequest.new(method, o.url)
+        .with_timeout(http.ClientTimeout { connect_ms: o.connect_ms, headers_ms: 0, total_ms: o.total_ms, idle_ms: 0 })
+        .with_max_response_bytes(1 << 40)
+    for h in o.headers {
+        req = req.with_added_header(h.0, h.1) catch { _ => fail CallError.Failed("invalid header ${h.0}") }
+    }
+    if method is .Post { req = req.with_bytes_body(o.body.clone()) }
+    req
+}
+
+/// An answer whose body is still to be read.
+priv struct Upstream {
+    status: u16,
+    /// With names in lower case.
+    headers: Vec<(str, str)>,
+    body: http.BodyHandle,
+}
+
+priv fn open_call(o: Outgoing) -> Upstream needs { http.Client } fails { CallError } {
+    let req = client_request(o)?
+    match move (try http.Client.open(req)) {
+        .Ok(r) => {
+            let (status, headers, body) = http.OpenedResponse.into_parts(move r)
+            Upstream { status, headers: plain_headers(headers), body }
+        },
+        .Err(e) => fail call_error(e),
+    }
+}
+
+priv fn close_call(move up: Upstream) needs { http.Client } {
+    let Upstream { status: _, headers: _, body } = move up
+    http.Client.close_body_quiet(move body)
+}
+
+/// The next piece of the body, as soon as there is one. None at its end.
+priv fn next_piece(mut up: Upstream) -> Option<Vec<u8>> needs { http.Client } fails { CallError } {
+    loop {
+        match (try http.Client.read_body(mut up.body, 32_768)) {
+            .Ok(piece) => {
+                if piece.data.len() > 0 { return .Some(piece.data.clone()) }
+                if piece.done { return .None }
+            },
+            .Err(e) => fail call_error(e),
+        }
+    }
+}
+
+priv fn plain_headers(headers: http.ClientHeaders) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for h in headers.entries() { out.push((std.text.ascii_lower_str(h.name.clone()), std.text.from_utf8_lossy(h.value))) }
+    out
+}
+
+/// A whole answer.
+priv struct Answer {
+    status: u16 = 0,
+    headers: Vec<(str, str)> = [],
+    body: Vec<u8> = [],
+    /// Whether the body ended as it should; if not, `body` has what came.
+    whole: bool = true,
+}
+
+priv fn answered_ok(a: Answer) -> bool { a.status >= 200 && a.status < 300 }
+
+/// Reads at most `limit` bytes of the body, and says whether it broke off before that.
+priv fn read_body(mut up: Upstream, limit: u64) -> (Vec<u8>, bool) needs { http.Client } {
+    let out = std.bytes.Bytes.new()
+    let whole = true
+    while out.len() < limit {
+        match (try next_piece(mut up)) {
+            .Ok(.Some(piece)) => out.push_bytes(piece),
+            .Ok(.None) => break,
+            .Err(_) => {
+                whole = false
+                break
+            },
+        }
+    }
+    out.truncate(limit)
+    (std.bytes.Bytes.into_vec(move out), whole)
+}
+
+/// Sends a request and reads the answer, up to `limit` bytes of it.
+priv fn call(o: Outgoing, limit: u64) -> Answer needs { http.Client } fails { CallError } {
+    let up = open_call(o)?
+    let (body, whole) = read_body(mut up, limit)
+    let answer = Answer { status: up.status, headers: up.headers.clone(), body, whole }
+    close_call(move up)
+    answer
+}

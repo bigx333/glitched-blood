@@ -1,0 +1,324 @@
+/// Which account a request goes to. A conversation stays with its account, so that prompt caches stay
+/// warm; new ones follow the routing mode.
+namespace nova.accountpool
+
+/// How long a conversation keeps its account: longer than the 1-hour prompt cache.
+priv const AFFINITY_IDLE_MS: i64 = 3_900_000
+
+/// A request on its way through the accounts.
+priv struct Route {
+    provider: nova.protocol.PoolProvider,
+    family: nova.protocol.PoolModelFamily,
+    /// The conversation's key, or "".
+    key: str = "",
+    parent_key: str = "",
+    /// The accounts there were when it came.
+    candidates: Set<str>,
+    attempted: Set<str>,
+    /// The account tried last.
+    previous: str = "",
+    /// The conversation's binding and the active account when it came.
+    binding: Option<u64> = .None,
+    active: Option<u64> = .None,
+    /// The account the conversation must not be moved from by a short hold.
+    pinned: str = "",
+}
+
+/// Whether the account can still be tried for this request.
+priv fn is_untried(r: Route, id: str) -> bool { r.candidates.contains(id) && !r.attempted.contains(id) }
+
+priv struct Candidate {
+    account: nova.protocol.PoolAccount,
+    quota: nova.protocol.PoolQuota,
+}
+
+/// The chosen account, and what its success changes.
+priv struct Selection {
+    account: nova.protocol.PoolAccount,
+    quota: nova.protocol.PoolQuota,
+    keep_affinity: bool = false,
+    /// The binding to replace, if the conversation moves to this account or stays with it.
+    rebind: Option<u64> = .None,
+    /// The active account to replace.
+    advance: Option<u64> = .None,
+}
+
+priv fn affinity_key(p: nova.protocol.PoolProvider, host_id: str, id: str) -> str {
+    if id.is_empty() { "" } else { "${nova.protocol.go_quoted(p.text())}|${nova.protocol.go_quoted(host_id)}|${nova.protocol.go_quoted(id)}" }
+}
+
+priv fn active_account(h: HubState, p: nova.protocol.PoolProvider) -> Option<ActiveAccount> { if p is .Codex { h.active_codex.clone() } else { h.active_claude.clone() } }
+
+priv fn set_active_account(mut h: HubState, p: nova.protocol.PoolProvider, move a: Option<ActiveAccount>) { if p is .Codex { h.active_codex = a } else { h.active_claude = a } }
+
+/// Puts the conversation last in the order in which old ones are dropped.
+priv fn bind_conversation(mut h: HubState, key: str, move b: Binding) {
+    let _ = h.affinity.remove(key)
+    h.affinity.insert(key.clone(), move b)
+}
+
+/// Every account, by priority across providers.
+priv fn accounts_by_priority() -> Vec<nova.protocol.PoolAccount> needs { Deps } fails { nova.store.Error } {
+    let all_ = nova.store.list_pool_accounts()?
+    let order = [i for i in 0..all_.len()]
+    // Equal priorities keep their order.
+    order.sort_by { a, b => match all_[a].priority.cmp(all_[b].priority) { .Equal => a.cmp(b), o => o } }
+    [all_[i].clone() for i in order]
+}
+
+priv fn find_candidate(list: Vec<Candidate>, id: str) -> Option<u64> {
+    if id.is_empty() { return .None }
+    for i in 0..list.len() { if list[i].account.id == id { return .Some(i) } }
+    .None
+}
+
+priv fn is_held(q: nova.protocol.PoolQuota, now: i64) -> bool { (q.pool_quota_state.held_until ?? now) > now }
+
+/// The candidates that are left for a request, in order of priority.
+priv struct Field {
+    accounts: Vec<nova.protocol.PoolAccount>,
+    /// Whose shared windows have room.
+    available: Vec<Candidate> = [],
+    /// Which the provider still accepts for the family.
+    usable: Vec<Candidate> = [],
+    /// `usable`, or only those below the switch threshold while one of them is free.
+    eligible: Vec<Candidate> = [],
+    /// `eligible` that weren't tried yet and aren't on hold.
+    open: Vec<Candidate> = [],
+}
+
+priv fn survey(r: Route, cfg: nova.protocol.PoolConfig, now: i64) -> Field needs { Deps } fails { nova.store.Error } {
+    let f = Field { accounts: accounts_by_priority()? }
+    let quotas = nova.store.list_pool_quotas()?
+    let included: Vec<Candidate> = []
+    let free = false
+    for a in f.accounts {
+        if a.provider != r.provider || !a.enabled { continue }
+        let c = Candidate { account: a.clone(), quota: quotas.lookup(a.id) ?? nova.store.empty_pool_quota(a.id) }
+        if !c.quota.pool_quota_state.error.is_empty() || is_quota_exhausted(c.quota, shared_quota(), now) { continue }
+        f.available.push(c.clone())
+        if is_quota_exhausted(c.quota, r.family, now) { continue }
+        f.usable.push(c.clone())
+        if is_past_threshold(c.quota, r.family, cfg.switch_threshold, now) { continue }
+        if is_untried(r, a.id) && !is_held(c.quota, now) { free = true }
+        included.push(c)
+    }
+    f.eligible = if free { included } else { f.usable.clone() }
+    for c in f.eligible { if is_untried(r, c.account.id) && !is_held(c.quota, now) { f.open.push(c.clone()) } }
+    f
+}
+
+/// The next account for the request; none when there's none left.
+priv fn select_account(c: Core, mut r: Route) -> Option<Selection> needs { Deps } fails { nova.store.Error } {
+    let cfg = nova.store.get_pool_config()?
+    let now = PoolTime.now_ms()
+    let f = survey(r, cfg, now)?
+    let (chosen, evicted): (Option<Selection>, Vec<str>) = match cfg.routing_mode {
+        .WeeklyReset => (first_to_reset(f, r.family), []),
+        .LoadBalance => c.hub.with { mut h => select_balanced(mut h, c.options.max_affinity, mut r, f, now) },
+        _ => c.hub.with { mut h => select_sequential(mut h, c.options.max_affinity, mut r, f, cfg.switch_threshold, now) },
+    }
+    forget_bindings(evicted)
+    chosen
+}
+
+priv fn forget_bindings(keys: Vec<str>) needs { Deps } {
+    defer { for i in 0..keys.len() { let _ = (try nova.store.delete_pool_affinity_binding(keys[i])).ok() } }
+}
+
+/// Spends the quota that expires first.
+priv fn first_to_reset(f: Field, family: nova.protocol.PoolModelFamily) -> Option<Selection> {
+    let best: Option<u64> = .None
+    let soonest: i64 = std.i64.MAX
+    for i in 0..f.open.len() {
+        let at = governing_weekly_reset_at(f.open[i].quota, family) ?? std.i64.MAX
+        if best is .None || at < soonest { best = .Some(i); soonest = at }
+    }
+    if best is .Some(i) { .Some(Selection { account: f.open[i].account.clone(), quota: f.open[i].quota.clone() }) } else { .None }
+}
+
+/// The conversation's binding, and the account it still holds to: "" when it's been idle too long.
+priv fn bound_account(h: HubState, key: str, now: i64) -> (Option<Binding>, str) {
+    let b: Option<Binding> = if key.is_empty() { .None } else { h.affinity.get_cloned(key) }
+    let id: str = if b is .Some(x) && now - x.last_used_at < AFFINITY_IDLE_MS { x.account_id.clone() } else { "" }
+    (b, id)
+}
+
+/// Binds a new conversation to the selected account, or notes that a bound one is in use. Answers the
+/// binding and the conversations dropped to make room.
+priv fn touch_binding(mut h: HubState, max: u64, key: str, old: Option<Binding>, bound_id: str, selected: str, now: i64) -> (Option<Binding>, Vec<str>) {
+    let b = old.clone()
+    if !key.is_empty() && old is .None {
+        let fresh = Binding { serial: next_serial(mut h), account_id: selected.clone(), last_used_at: now, confirmed: false }
+        bind_conversation(mut h, key, fresh.clone())
+        b = .Some(fresh)
+    } else if old is .Some(o) && !bound_id.is_empty() && o.account_id == selected {
+        let used = o.clone()
+        used.last_used_at = now
+        bind_conversation(mut h, key, used.clone())
+        b = .Some(used)
+    }
+    let evicted: Vec<str> = []
+    while h.affinity.len() > max {
+        let oldest: str = h.affinity.key_at(0) ?? ""
+        let _ = h.affinity.remove(oldest)
+        evicted.push(oldest)
+    }
+    (b, evicted)
+}
+
+/// The binding that this request's success replaces. `refused` says that the conversation's own
+/// account only refuses this model family: then the conversation stays with it.
+priv fn binding_to_replace(r: Route, b: Option<Binding>, bound: str, selected: str, refused: bool) -> Option<u64> {
+    let .Some(x) = b else { return .None }
+    if refused { return .None }
+    if bound.is_empty() || bound == selected || (r.binding == Option.Some(x.serial) && r.attempted.contains(bound)) { .Some(x.serial) } else { .None }
+}
+
+/// Keeps to one account until it's used up, then goes on to the next by priority.
+priv fn select_sequential(mut h: HubState, max: u64, mut r: Route, f: Field, threshold: f64, now: i64) -> (Option<Selection>, Vec<str>) {
+    let (binding, bound_id) = bound_account(h, r.key, now)
+    let bound = find_candidate(f.usable, bound_id)
+    let inherited: Option<u64> = .None
+    if bound is .None && !r.parent_key.is_empty() {
+        let (_, parent_id) = bound_account(h, r.parent_key, now)
+        if is_untried(r, parent_id) { inherited = find_candidate(f.usable, parent_id) }
+    }
+    let active = active_account(h, r.provider)
+    let active_id: str = if active is .Some(a) { a.account_id.clone() } else { "" }
+    let in_turn = find_candidate(f.eligible, active_id)
+    let anchor = or_text(r.previous, or_text(bound_id, active_id))
+    let selected: Option<Candidate> = if bound is .Some(i) && is_untried(r, bound_id) {
+        .Some(f.usable[i].clone())
+    } else if inherited is .Some(i) {
+        .Some(f.usable[i].clone())
+    } else if bound_id.is_empty() && r.previous.is_empty() && in_turn is .Some(i) && is_untried(r, active_id) {
+        .Some(f.eligible[i].clone())
+    } else {
+        next_after(f, anchor)
+    }
+    let .Some(s) = selected else { return (.None, []) }
+    let id = s.account.id.clone()
+    let was_confirmed = !bound_id.is_empty() && (if binding is .Some(b) { b.confirmed } else { false })
+    if r.active is .None {
+        if was_confirmed { r.pinned = bound_id.clone() }
+        if r.pinned.is_empty() && inherited is .Some(i) { r.pinned = f.usable[i].account.id.clone() }
+    }
+    let (now_bound, evicted) = touch_binding(mut h, max, r.key, binding, bound_id, id, now)
+    let confirmed = !bound_id.is_empty() && (if now_bound is .Some(b) { b.confirmed } else { false })
+    let turn = active ?? ActiveAccount { serial: next_serial(mut h), account_id: id.clone() }
+    if active_account(h, r.provider) is .None { set_active_account(mut h, r.provider, .Some(turn.clone())) }
+    if r.binding is .None && now_bound is .Some(b) { r.binding = .Some(b.serial) }
+    if r.active is .None { r.active = .Some(turn.serial) }
+
+    // A request that only its family's weekly window sends elsewhere must not move the conversation
+    // (the family is refused there) or the active account (the family is past the threshold there).
+    let family_refused = confirmed && bound is .None && find_candidate(f.available, bound_id) is .Some(_)
+    let detour = if find_candidate(f.available, turn.account_id) is .Some(i) {
+        let q = f.available[i].quota
+        !is_past_threshold(q, shared_quota(), threshold, now) && is_past_threshold(q, r.family, threshold, now)
+    } else { false }
+    let moves = !detour && (in_turn is .None || turn.account_id == id || (r.active == Option.Some(turn.serial) && r.attempted.contains(turn.account_id)))
+    let held_by: str = if bound is .Some(_) { bound_id } else { "" }
+    (.Some(Selection {
+        account: s.account.clone(),
+        quota: s.quota.clone(),
+        keep_affinity: !r.pinned.is_empty() && id == r.pinned,
+        rebind: if r.key.is_empty() { .None } else { binding_to_replace(r, now_bound, held_by, id, family_refused) },
+        advance: if moves { .Some(turn.serial) } else { .None },
+    }), evicted)
+}
+
+/// The open candidate that comes first after the account `anchor`, going round.
+priv fn next_after(f: Field, anchor: str) -> Option<Candidate> {
+    let n = f.accounts.len()
+    let start: u64 = 0
+    for i in 0..n { if !anchor.is_empty() && f.accounts[i].id == anchor { start = i + 1; break } }
+    for k in 0..n {
+        if find_candidate(f.open, f.accounts[(start + k) % n].id) is .Some(i) { return .Some(f.open[i].clone()) }
+    }
+    .None
+}
+
+/// Spreads new conversations over the accounts by load and remaining quota.
+priv fn select_balanced(mut h: HubState, max: u64, mut r: Route, f: Field, now: i64) -> (Option<Selection>, Vec<str>) {
+    let (binding, bound_id) = bound_account(h, r.key, now)
+    let bound = find_candidate(f.usable, bound_id)
+    let selected: Option<Candidate> = if bound is .Some(i) && is_untried(r, bound_id) { .Some(f.usable[i].clone()) } else { least_loaded(h, f.open, r.family, now) }
+    let .Some(s) = selected else { return (.None, []) }
+    let id = s.account.id.clone()
+    h.pick_seq += 1
+    h.last_picked.insert(id.clone(), h.pick_seq)
+    let (now_bound, evicted) = touch_binding(mut h, max, r.key, binding, bound_id, id, now)
+    let confirmed = !bound_id.is_empty() && (if now_bound is .Some(b) { b.confirmed } else { false })
+    if r.binding is .None && now_bound is .Some(b) { r.binding = .Some(b.serial) }
+    let detour = confirmed && find_candidate(f.available, bound_id) is .Some(_) && bound is .None
+    let held_by: str = if bound is .Some(_) { bound_id } else { "" }
+    (.Some(Selection {
+        account: s.account.clone(),
+        quota: s.quota.clone(),
+        rebind: if r.key.is_empty() { .None } else { binding_to_replace(r, now_bound, held_by, id, detour) },
+    }), evicted)
+}
+
+/// Subscriptions before keys that cost money, then the fewest requests in progress, the emptiest
+/// window, and the longest without work.
+priv fn load_order(h: HubState, a: Candidate, b: Candidate, family: nova.protocol.PoolModelFamily, now: i64) -> Ordering {
+    let metered = (a.account.kind is .APIKey, b.account.kind is .APIKey)
+    if metered.0 != metered.1 { return if metered.1 { .Less } else { .Greater } }
+    let busy = (h.in_flight.lookup(a.account.id) ?? 0, h.in_flight.lookup(b.account.id) ?? 0)
+    if busy.0 != busy.1 { return busy.0.cmp(busy.1) }
+    let used = (effective_utilization(a.quota, family, now), effective_utilization(b.quota, family, now))
+    if used.0 != used.1 { return if used.0 < used.1 { .Less } else { .Greater } }
+    let picked = (h.last_picked.lookup(a.account.id) ?? 0, h.last_picked.lookup(b.account.id) ?? 0)
+    if picked.0 != picked.1 { return picked.0.cmp(picked.1) }
+    (a.account.last_used_at ?? 0).cmp(b.account.last_used_at ?? 0)
+}
+
+priv fn least_loaded(h: HubState, open: Vec<Candidate>, family: nova.protocol.PoolModelFamily, now: i64) -> Option<Candidate> {
+    if open.is_empty() { return .None }
+    let best: u64 = 0
+    for i in 1..open.len() { if load_order(h, open[i], open[best], family, now) is .Less { best = i } }
+    .Some(open[best].clone())
+}
+
+/// The account answered: binds the conversation to it and makes it the active one, as far as the
+/// selection says and nobody was faster.
+priv fn accept_selection(c: Core, r: Route, s: Selection) needs { Deps } {
+    let id = s.account.id.clone()
+    let now = PoolTime.now_ms()
+    let (rebound, advanced): (bool, bool) = c.hub.with { mut h =>
+        let rebound = if s.rebind is .Some(serial) { if h.affinity.get_view(r.key) is .Some(b) { b.serial == serial } else { false } } else { false }
+        if rebound { bind_conversation(mut h, r.key, Binding { serial: next_serial(mut h), account_id: id.clone(), last_used_at: now, confirmed: true }) }
+        let advanced = if s.advance is .Some(serial) { if active_account(h, r.provider) is .Some(a) { a.serial == serial } else { false } } else { false }
+        if advanced { set_active_account(mut h, r.provider, .Some(ActiveAccount { serial: next_serial(mut h), account_id: id.clone() })) }
+        (rebound, advanced)
+    }
+    defer {
+        if rebound { persist_binding(c, r.key) }
+        if advanced { persist_active(c, r.provider) }
+    }
+}
+
+/// Stores the conversation's account as it is now.
+priv fn persist_binding(c: Core, key: str) needs { Deps } {
+    c.persist_lock.with { mut _l =>
+        let b: Option<Binding> = c.hub.with { mut h => h.affinity.get_cloned(key) }
+        if b is .Some(x) {
+            if (try nova.store.get_pool_account(x.account_id)) is .Ok(_) {
+                let _ = (try nova.store.upsert_pool_affinity_binding(nova.store.PoolAffinityBinding { key: key.clone(), account_id: x.account_id.clone(), last_used_at: x.last_used_at })).ok()
+            }
+        } else {
+            let _ = (try nova.store.delete_pool_affinity_binding(key)).ok()
+        }
+    }
+}
+
+priv fn persist_active(c: Core, p: nova.protocol.PoolProvider) needs { Deps } {
+    c.persist_lock.with { mut _l =>
+        let a: Option<ActiveAccount> = c.hub.with { mut h => active_account(h, p) }
+        if a is .Some(x) {
+            if (try nova.store.get_pool_account(x.account_id)) is .Ok(_) { let _ = (try nova.store.upsert_pool_active_account(p, x.account_id)).ok() }
+        }
+    }
+}

@@ -1,0 +1,206 @@
+/// What differs between the providers: which headers pass, where requests go, and how tokens are
+/// refreshed and usage is asked for.
+namespace nova.accountpool
+
+priv const CLAUDE_CLIENT_ID: str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+priv const CLAUDE_OAUTH_BETA: str = "oauth-2025-04-20"
+priv const CODEX_CLIENT_ID: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+/// A token is refreshed this long before it expires.
+priv const REFRESH_WINDOW_MS: i64 = 300_000
+priv const MIB: u64 = 1_048_576
+
+priv fn upstream_name(p: nova.protocol.PoolProvider) -> str { if p is .Codex { "ChatGPT" } else { "Anthropic" } }
+
+priv fn parse_request(p: nova.protocol.PoolProvider, body: [u8], h: [(str, str)]) -> ParsedRequest {
+    if p is .Codex { parse_codex_request(body, h) } else { parse_claude_request(body) }
+}
+
+priv fn trim_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    s[..end].clone()
+}
+
+priv fn join_upstream(base: str, path: str, query: str) -> str {
+    let from: u64 = 0
+    while from < path.len() && path.byte(from) == '/' { from += 1 }
+    let url = "${trim_slashes(base)}/${path[from..]}"
+    if query.is_empty() { url } else { "$url?$query" }
+}
+
+/// Where a request for `path` goes. ChatGPT serves `/responses` directly below its base, without
+/// OpenAI's `/v1`.
+priv fn upstream_url(p: nova.protocol.PoolProvider, cfg: nova.protocol.PoolConfig, path: str, query: str) -> str {
+    if p is .Codex {
+        join_upstream(cfg.codex_upstream_base_url, if path.starts_with("/v1/") { path[4..].clone() } else { path.clone() }, query)
+    } else {
+        join_upstream(cfg.anthropic_upstream_base_url, path, query)
+    }
+}
+
+priv const CLAUDE_HEADERS: str = " accept content-type user-agent x-app "
+priv const CODEX_HEADERS: str = " accept content-encoding content-type openai-beta originator session-id session_id thread-id user-agent x-openai-internal-codex-responses-lite "
+
+/// Whether the client's header may reach the provider.
+priv fn passes(p: nova.protocol.PoolProvider, name: str) -> bool {
+    if name.starts_with("x-stainless-") { return true }
+    if p is .Codex { name.starts_with("x-codex-") || CODEX_HEADERS.contains(" $name ") } else { name.starts_with("anthropic-") || CLAUDE_HEADERS.contains(" $name ") }
+}
+
+/// The headers for the provider: the client's harmless ones and the account's credentials.
+priv fn upstream_headers(p: nova.protocol.PoolProvider, inbound: [(str, str)], account: nova.protocol.PoolAccount, secret: AccountSecret) -> Vec<(str, str)> fails { nova.store.Error } {
+    if p is .Codex && (!secret.is_oauth() || account.codex_account_id.is_empty()) {
+        fail .Other("Codex accounts require OAuth credentials and a ChatGPT account id.")
+    }
+    let out: Vec<(str, str)> = []
+    for h in inbound { if passes(p, h.0) { out.push((h.0.clone(), h.1.clone())) } }
+    if secret.is_oauth() { out.push(("Authorization", "Bearer ${secret.access_token}")) } else { out.push(("X-Api-Key", secret.api_key.clone())) }
+    if p is .Codex { out.push(("Chatgpt-Account-Id", account.codex_account_id.clone())) }
+    out
+}
+
+priv fn quota_from_headers(p: nova.protocol.PoolProvider, prev: nova.protocol.PoolQuota, h: [(str, str)], family: nova.protocol.PoolModelFamily, now_ms: i64) -> nova.protocol.PoolQuota {
+    if p is .Codex { quota_from_codex_headers(prev, h, now_ms) } else { quota_from_claude_headers(prev, h, family, now_ms) }
+}
+
+priv fn is_quota_rejection(p: nova.protocol.PoolProvider, h: [(str, str)]) -> bool {
+    if p is .Codex { is_codex_quota_rejection(h) } else { is_claude_quota_rejection(h) }
+}
+
+/// An error in the provider's own JSON, so that its clients understand it.
+priv fn error_body(p: nova.protocol.PoolProvider, status: u16, message: str) -> str {
+    let text = nova.protocol.encode(message)
+    if p is .Codex {
+        return if status == 429 { "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":$text,\"type\":\"rate_limit_error\"}}" } else { "{\"error\":{\"code\":null,\"message\":$text,\"type\":\"api_error\"}}" }
+    }
+    let kind = match status { 401 => "authentication_error", 429 => "rate_limit_error", _ => "api_error" }
+    "{\"error\":{\"message\":$text,\"type\":\"$kind\"},\"type\":\"error\"}"
+}
+
+// --- Refreshing tokens ---
+
+/// Why there is no usable secret.
+@derive(Eq, Show)
+priv enum SecretError {
+    /// It may work later. `retry_after_ms` is how long the provider asked to wait.
+    Transient { message: str, retry_after_ms: i64 },
+    /// The account has to be signed in again, or repaired.
+    Broken(str),
+    Canceled,
+}
+
+/// Whether the token expires soon, or must be replaced anyway.
+priv fn is_refresh_due(s: AccountSecret, force: bool, now_ms: i64) -> bool {
+    s.is_oauth() && (force || (s.expires_at ?? std.i64.MAX) <= now_ms + REFRESH_WINDOW_MS)
+}
+
+@derive(nova.protocol.Wire)
+priv struct TokenAnswer {
+    @nova.protocol.Wire(name: "access_token") access_token: str = "",
+    @nova.protocol.Wire(name: "refresh_token") refresh_token: str = "",
+    @nova.protocol.Wire(name: "id_token") id_token: str = "",
+    @nova.protocol.Wire(name: "expires_in") expires_in: Option<f64> = .None,
+    @nova.protocol.Wire(name: "expires_at") expires_at: Option<f64> = .None,
+}
+
+priv fn json_headers() -> Vec<(str, str)> { [("Content-Type", "application/json"), ("Accept", "application/json")] }
+
+priv fn transient(message: str, retry_after_ms: i64) -> SecretError { .Transient { message: message.clone(), retry_after_ms } }
+
+/// Spends the refresh token on new ones.
+priv fn refresh_secret(c: Core, p: nova.protocol.PoolProvider, secret: AccountSecret) -> AccountSecret needs { Deps } fails { SecretError } {
+    let (url, client_id) = if p is .Codex { ("${trim_slashes(c.options.codex_auth_base_url)}/oauth/token", CODEX_CLIENT_ID) } else { (c.options.claude_token_url.clone(), CLAUDE_CLIENT_ID) }
+    let body = "{\"client_id\":\"$client_id\",\"grant_type\":\"refresh_token\",\"refresh_token\":${nova.protocol.encode(secret.refresh_token)}}"
+    let sent = try call(Outgoing { url, headers: json_headers(), body: std.bytes.of_str(body), total_ms: 15_000 }, MIB)
+    let answer = match move sent { .Ok(a) => a, .Err(_) => fail transient("OAuth refresh failed due to a network error or timeout.", 0) }
+    if !answered_ok(answer) {
+        let message = "OAuth refresh failed with HTTP ${answer.status}."
+        // Only these say that the refresh token itself was refused.
+        if answer.status == 400 || answer.status == 401 { fail .Broken(message) }
+        fail transient(message, retry_after_ms(header_value(answer.headers, "retry-after") ?? "", PoolTime.now_ms()))
+    }
+    if !answer.whole { fail transient("OAuth refresh response failed due to a network error or timeout.", 0) }
+    let parsed: Option<TokenAnswer> = (try nova.protocol.decode_bytes<TokenAnswer>(answer.body)).ok()
+    let t = parsed ?? TokenAnswer {}
+    if t.access_token.is_empty() { fail transient("OAuth refresh returned an invalid response.", 0) }
+    let next = AccountSecret {
+        kind: .OAuth,
+        access_token: t.access_token.clone(),
+        refresh_token: or_text(t.refresh_token, secret.refresh_token),
+        id_token: secret.id_token.clone(),
+    }
+    if p is .Codex {
+        next.id_token = or_text(t.id_token, secret.id_token)
+        next.expires_at = codex_token_expiry(t.access_token)
+    } else {
+        let now = PoolTime.now_ms()
+        let at = t.expires_at ?? 0.0
+        let within = t.expires_in ?? 0.0
+        next.expires_at = .Some(if at > 0.0 { epoch_ms(at) } else if within > 0.0 { epoch_ms(now.to_f64() + within * 1000.0) } else { now + 3_600_000 })
+    }
+    next
+}
+
+// --- Usage ---
+
+/// What the provider's account endpoints say. The defaults say nothing.
+priv struct UsageUpdate {
+    payload: Option<Vec<u8>> = .None,
+    subscription_type: str = "",
+    account_uuid: str = "",
+}
+
+/// A 2xx answer's body.
+priv fn get_json(url: str, headers: Vec<(str, str)>, timeout_ms: u64) -> Option<Vec<u8>> needs { http.Client } fails { CallError } {
+    let a = call(Outgoing { method: "GET", url: url.clone(), headers: headers.clone(), total_ms: timeout_ms }, 4 * MIB)?
+    if !answered_ok(a) { return .None }
+    if !a.whole { fail .Failed("unexpected EOF") }
+    .Some(a.body)
+}
+
+@derive(nova.protocol.Wire)
+priv struct ProfileAccount {
+    uuid: str = "",
+    email: str = "",
+    @nova.protocol.Wire(name: "display_name") display_name: str = "",
+    @nova.protocol.Wire(name: "has_claude_max") has_claude_max: bool = false,
+    @nova.protocol.Wire(name: "has_claude_pro") has_claude_pro: bool = false,
+    @nova.protocol.Wire(name: "subscription_type") subscription_type: str = "",
+    @nova.protocol.Wire(name: "rate_limit_tier") rate_limit_tier: str = "",
+}
+
+@derive(nova.protocol.Wire)
+priv struct ProfileOrganization {
+    name: str = "",
+    @nova.protocol.Wire(name: "organization_type") organization_type: str = "",
+    @nova.protocol.Wire(name: "rate_limit_tier") rate_limit_tier: str = "",
+}
+
+@derive(nova.protocol.Wire)
+priv struct ClaudeProfile {
+    account: Option<ProfileAccount> = .None,
+    organization: Option<ProfileOrganization> = .None,
+}
+
+priv fn fetch_usage(c: Core, account: nova.protocol.PoolAccount, secret: AccountSecret) -> UsageUpdate needs { http.Client } fails { CallError } {
+    if account.provider is .Codex {
+        if account.codex_account_id.is_empty() { return UsageUpdate {} }
+        let headers: Vec<(str, str)> = [("Authorization", "Bearer ${secret.access_token}"), ("Chatgpt-Account-Id", account.codex_account_id.clone()), ("Originator", "nova"), ("Accept", "application/json")]
+        let .Some(raw) = get_json(c.options.codex_usage_url, headers, 15_000)? else { return UsageUpdate {} }
+        let (_, plan) = quota_from_codex_usage(nova.protocol.PoolQuota {}, raw, 0)
+        return UsageUpdate { payload: .Some(raw), subscription_type: plan }
+    }
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${secret.access_token}"), ("Anthropic-Beta", CLAUDE_OAUTH_BETA), ("Accept", "application/json")]
+    let out = UsageUpdate { payload: get_json(c.options.claude_usage_url, headers, 10_000)? }
+    if !account.account_uuid.is_empty() { return out }
+    let profile: Option<Vec<u8>> = get_json(c.options.claude_profile_url, headers, 10_000) ?? .None
+    if profile is .Some(raw) {
+        let p: ClaudeProfile = nova.protocol.decode_bytes(raw) ?? ClaudeProfile {}
+        if p.account is .Some(a) && is_uuid(a.uuid) { out.account_uuid = a.uuid.clone() }
+    }
+    out
+}
+
+priv fn quota_from_usage(p: nova.protocol.PoolProvider, prev: nova.protocol.PoolQuota, payload: [u8], now_ms: i64) -> Option<nova.protocol.PoolQuota> {
+    if p is .Codex { quota_from_codex_usage(prev, payload, now_ms).0 } else { quota_from_claude_usage(prev, payload, now_ms) }
+}
