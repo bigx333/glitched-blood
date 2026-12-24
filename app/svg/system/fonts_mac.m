@@ -287,47 +287,81 @@ static Bitmap draw_glyph(const Glyph *g, double x) {
     return (Bitmap){(long)l, (long)t, w, h, pix};
 }
 
-typedef struct { int dx, dy; float d; } Reach;
-
-static int nearer(const void *a, const void *b) {
-    float x = ((const Reach *)a)->d, y = ((const Reach *)b)->d;
-    return x < y ? -1 : x > y;
+// Raises what of `out` is around a pixel to min(reach - distance, 1).
+static void spread(float *out, long w, long h, long x, long y, float reach, long pad) {
+    for (long dy = -pad; dy <= pad; dy++) {
+        if (y + dy < 0 || y + dy >= h) continue;
+        for (long dx = -pad; dx <= pad; dx++) {
+            if (x + dx < 0 || x + dx >= w) continue;
+            float v = fminf(reach - (float)sqrt((double)(dx * dx + dy * dy)), 1);
+            float *to = &out[(y + dy) * w + x + dx];
+            if (v > *to) *to = v;
+        }
+    }
 }
 
-static float value(const Bitmap *b, long x, long y) { return x < 0 || y < 0 || x >= b->w || y >= b->h ? 0 : b->pix[y * b->w + x] / 255.0f; }
+// How far each pixel is covered by the pixels of `b`, in an image `pad` larger on each side, dilated by
+// r: the most of min(r + c - distance, 1) over every pixel of coverage c, or 1 - c of the `background`.
+// Nearly all pixels are full or empty, so of the full ones only the nearest is looked for.
+static bool dilate(const Bitmap *b, long w, long h, long pad, float r, bool background, float *out) {
+    int far = 1 << 14;
+    int *up = malloc((size_t)(w * h) * sizeof *up);
+    if (!up) return false;
+    #define COVER(x, y) ((x) < pad || (y) < pad || (x) >= pad + b->w || (y) >= pad + b->h ? 0 : b->pix[((y) - pad) * b->w + (x) - pad])
+    int full = background ? 0 : 255;
+    // The rows to the nearest full pixel of each column.
+    for (long x = 0; x < w; x++) {
+        // Around the image all is background.
+        int d = background ? 0 : far;
+        for (long y = 0; y < h; y++) {
+            d = COVER(x, y) == full ? 0 : d < far ? d + 1 : far;
+            up[y * w + x] = d;
+        }
+        d = background ? 0 : far;
+        for (long y = h - 1; y >= 0; y--) {
+            d = COVER(x, y) == full ? 0 : d < far ? d + 1 : far;
+            if (d < up[y * w + x]) up[y * w + x] = d;
+        }
+    }
+    for (long y = 0; y < h; y++)
+        for (long x = 0; x < w; x++) {
+            long best = (pad + 1) * (pad + 1);
+            for (long dx = -pad; dx <= pad; dx++) {
+                long d = x + dx < 0 || x + dx >= w ? (background ? 0 : far) : up[y * w + x + dx];
+                long sq = dx * dx + d * d;
+                if (sq < best) best = sq;
+            }
+            float v = fminf(r + 1 - (float)sqrt((double)best), 1);
+            out[y * w + x] = v > 0 ? v : 0;
+        }
+    for (long y = pad; y < pad + b->h; y++)
+        for (long x = pad; x < pad + b->w; x++) {
+            int c = COVER(x, y);
+            if (c > 0 && c < 255) spread(out, w, h, x, y, background ? r + 1 - c / 255.0f : r + c / 255.0f, pad);
+        }
+    #undef COVER
+    free(up);
+    return true;
+}
 
 // The coverage of a stroke reaching `r` pixels to each side of the glyph's edge, round at corners: what
-// the glyph dilated by r covers and eroded by r does not.
+// the glyph dilated by r covers and eroded by r does not. The original tries every pixel in reach.
 static Bitmap stroke_glyph(Bitmap b, float r) {
     long pad = (long)ceilf(r) + 1;
     Bitmap out = {b.left - pad, b.top - pad, b.w + 2 * pad, b.h + 2 * pad, NULL};
-    Reach *reach = malloc((size_t)((2 * pad + 1) * (2 * pad + 1)) * sizeof *reach);
-    out.pix = calloc((size_t)(out.w * out.h), 1);
-    if (!reach || !out.pix) {
-        free(reach);
+    size_t n = (size_t)(out.w * out.h);
+    float *over = malloc(n * sizeof *over), *in = malloc(n * sizeof *in);
+    out.pix = calloc(n, 1);
+    if (!over || !in || !out.pix || !dilate(&b, out.w, out.h, pad, r, false, over) || !dilate(&b, out.w, out.h, pad, r, true, in)) {
         free(out.pix);
-        return (Bitmap){0};
+        out = (Bitmap){0};
     }
-    size_t n = 0;
-    for (int dy = (int)-pad; dy <= pad; dy++)
-        for (int dx = (int)-pad; dx <= pad; dx++) {
-            float d = (float)sqrt((double)(dx * dx + dy * dy));
-            if (d < r + 1) reach[n++] = (Reach){dx, dy, d};
-        }
-    // Nearest first: that's where coverage saturates soonest.
-    qsort(reach, n, sizeof *reach, nearer);
-    for (long y = 0; y < out.h; y++)
-        for (long x = 0; x < out.w; x++) {
-            float in = 0, over = 0;
-            for (size_t k = 0; k < n && (over < 1 || in < 1); k++) {
-                float c = value(&b, x - pad + reach[k].dx, y - pad + reach[k].dy);
-                if (c > 0) over = fmaxf(over, fminf(r + c - reach[k].d, 1));
-                if (c < 1) in = fmaxf(in, fminf(r + 1 - c - reach[k].d, 1));
-            }
-            float v = over + in - 1;
-            if (v > 0) out.pix[y * out.w + x] = (uint8_t)(v * 255 + 0.5f);
-        }
-    free(reach);
+    for (size_t i = 0; out.pix && i < n; i++) {
+        float v = over[i] + in[i] - 1;
+        if (v > 0) out.pix[i] = (uint8_t)(v * 255 + 0.5f);
+    }
+    free(over);
+    free(in);
     return out;
 }
 

@@ -45,9 +45,10 @@ the straight colors that `nova.ui.pictures.Pixels` and PNG files hold.
 
 Documents come from agents and files. Nothing outside the document is ever loaded: links only work
 inside it, and images only as SVG data URLs of up to 4 MiB in all, without images of their own. There are
-limits on elements (262,144), their depth (256), nodes (131,072), nesting through `use`, markers and
-masks (400), CSS work, pixels visited and layer memory. Beyond them `TooComplex` is returned, or the rest
-is left out where MyGo does so.
+limits on elements (262,144), their depth (256), attributes of one (4,096), nodes (131,072), nesting
+through `use`, markers and masks (400), CSS work, drawing work and layer memory (1 GiB). Beyond them an
+error is returned, or the rest is left out where MyGo does so. A drawing that reaches a limit has taken a
+few seconds by then.
 
 ## Comparing with MyGo
 
