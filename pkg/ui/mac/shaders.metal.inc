@@ -34,8 +34,26 @@ struct QuadFOut {
     float4 mask  [[color(0), index(1)]];
 };
 
+#if UI_SRGB_BLEND
+// The target keeps encoded sRGB, so blending happens there, as in CSS (metal_mac.m,
+// ui_metal_set_options). Premultiplied linear in, premultiplied sRGB out, and back.
+static inline float4 ui_out(float4 c) {
+    float a = max(c.a, 1e-4f);
+    float3 l = max(c.rgb / a, float3(0.0f));
+    return float4(select(1.055f * pow(max(l, float3(0.0031308f)), float3(1.0f / 2.4f)) - 0.055f, l * 12.92f, l <= 0.0031308f) * a, c.a);
+}
+static inline float4 ui_in(float4 c) {
+    float a = max(c.a, 1e-4f);
+    float3 e = max(c.rgb / a, float3(0.0f));
+    return float4(select(pow((e + 0.055f) / 1.055f, float3(2.4f)), e / 12.92f, e <= 0.04045f) * a, c.a);
+}
+#else
+#define ui_out(c) (c)
+#define ui_in(c) (c)
+#endif
+
 static inline QuadFOut quad_over(float4 c) {
-    return QuadFOut { c, float4(0.0f, 0.0f, 0.0f, c.a) };
+    return QuadFOut { ui_out(c), float4(0.0f, 0.0f, 0.0f, c.a) };
 }
 
 static inline float2 to_ndc_pt(float2 pt, float2 viewport_pt) {
@@ -221,6 +239,10 @@ vertex QuadVOut quad_vs(
     // Only a plain rect casts a shadow: a glass quad keeps its rim light in the shadow lanes.
     float pad  = (q.kind == 0u && blur > 0.01f && float(q.shadow.w) > 0.001f) ? (blur * 2.4f + abs(dy) + 2.0f) : 1.5f;
 
+#if UI_NOVA_PAINT
+    if (q.kind == 32u) pad = max(abs(float(q.border.x)), abs(float(q.border.y))) + max(float(q.border.w), 0.0f) + float(q.border.z) * 1.5f + 2.0f;
+#endif
+
     float x0 = q.rect.x - pad;
     float y0 = q.rect.y - pad;
     float x1 = q.rect.x + q.rect.z + pad;
@@ -277,12 +299,39 @@ fragment QuadFOut quad_fs(
             pt.y >= q.rect.y && pt.y < q.rect.y + q.rect.w) ? 1.0f : 0.0f)
         : clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);
 
+#if UI_NOVA_PAINT
+    // CSS box shadows (ui.engine.QUAD_SHADOW, 32, and QUAD_SHADOW_INSET, 33): the box offset, and grown
+    // by the spread or, inset, shrunk by it into a hole; then blurred by a Gaussian of blur / 2.
+    if (q.kind == 32u || q.kind == 33u) {
+        bool inset = q.kind == 33u;
+        if (inset ? fill_cov <= 0.0005f : fill_cov >= 0.9995f) discard_fragment();
+        float2 sp = p - float2(q.border.xy);
+        float blur = float(q.border.z);
+        float grow = inset ? -float(q.border.w) : float(q.border.w);
+        float2 half_sh = max(half_sz + grow, float2(0.0f));
+        half4 radii = select(half4(0.0h), max(q.radii + half(grow), half4(0.0h)), q.radii > half4(0.01h));
+        float cov;
+        if (min(half_sh.x, half_sh.y) <= 0.0f) {
+            cov = 0.0f;
+        } else if (blur < 0.5f) {
+            cov = clamp(0.5f - sdf_rrect(sp, half_sh, quad_corner_radius(sp, radii), squircle) / (2.0f * aa), 0.0f, 1.0f);
+        } else {
+            cov = shadow_rounded_box(sp, half_sh, shadow_corner_radius(sp, radii, blur), blur, max(max(radii.x, radii.y), max(radii.z, radii.w)) <= 0.01h);
+        }
+        cov = inset ? (1.0f - cov) * fill_cov : cov * (1.0f - fill_cov);
+        float4 out_col = float4(q.second_ink) * (cov * clip_cov);
+        if (out_col.a <= 0.0005f) discard_fragment();
+        if (blur >= 0.5f) out_col.rgb = ign_dither_srgb(in.pos.xy, out_col);
+        return quad_over(out_col);
+    }
+#endif
+
     // Vibrancy hole: punch alpha (or replace with optional translucent tint) via dual-source
     // mask = fill_cov so NSVisualEffectView shines through even over earlier opaque quads.
     if (q.kind == 1u) {
         float vc = fill_cov * clip_cov;
         if (vc <= 0.0005f) discard_fragment();
-        return QuadFOut { float4(q.fill) * vc, float4(0.0f, 0.0f, 0.0f, vc) };
+        return QuadFOut { ui_out(float4(q.fill) * vc), float4(0.0f, 0.0f, 0.0f, vc) };
     }
 
     // Radial Gaussian glow (kind 4): rect = center/half-extents, fill = peak premul linear sRGB, shadow.x = sigma.
@@ -376,7 +425,7 @@ fragment QuadFOut quad_fs(
         float t = (float(q.shadow.x) > 0.5f)
             ? clamp((pt.y - q.rect.y) / max(q.rect.w, 1.0f), 0.0f, 1.0f)
             : clamp((pt.x - q.rect.x) / max(q.rect.z, 1.0f), 0.0f, 1.0f);
-        float4 grad = mix(float4(q.fill), float4(q.second_ink), t);
+        float4 grad = ui_in(mix(ui_out(float4(q.fill)), ui_out(float4(q.second_ink)), t));
         float bw = float(q.border.x);
         float rim_a = float(q.shadow.y);
         float ra = 0.0f;
@@ -478,12 +527,12 @@ fragment float4 tri_fs(
     float wc = cross2(e0, pt - t.a) / area2;
     float3 w = max(float3(wa, 1.0f - wa - wc, wc), float3(0.0f));
     w /= max(w.x + w.y + w.z, 1e-6f);
-    float4 col = (float4(t.ink_a) * w.x + float4(t.ink_b) * w.y + float4(t.ink_c) * w.z) * cov;
+    float4 col = ui_in(ui_out(float4(t.ink_a)) * w.x + ui_out(float4(t.ink_b)) * w.y + ui_out(float4(t.ink_c)) * w.z) * cov;
     if (col.a <= 0.0005f) discard_fragment();
     if (!(all(t.ink_a == t.ink_b) && all(t.ink_a == t.ink_c))) {
         col.rgb = ign_dither_srgb(in.pos.xy, col);
     }
-    return col;
+    return ui_out(col);
 }
 
 vertex GlyphVOut glyph_vs(
@@ -545,6 +594,9 @@ static inline float txb_srgb_cov(float a, float ink_lin, float ink_srgb, float b
 // bg_srgb = 0.06), including shared mid-luminance inks (#73787F) and theme accents.
 static inline float txb_text_coverage(float cov, float luminance, uint pol) {
     float a = saturate(cov);
+#if UI_SRGB_BLEND
+    return a;
+#endif
     float ink_lin = saturate(luminance);
     float ink_srgb = txb_srgb_encode(ink_lin);
     if (pol == 1u) return txb_srgb_cov(a, ink_lin, ink_srgb, 0.94f);
@@ -602,7 +654,7 @@ fragment float4 glyph_fs(
     float luminance = saturate(dot(lin.rgb / alpha, float3(0.2126f, 0.7152f, 0.0722f)));
     float boosted = txb_text_coverage(cov, luminance, pol) * coverage_scale;
     if (boosted <= 0.002f) discard_fragment();
-    return lin * boosted;
+    return ui_out(lin * boosted);
 }
 
 // One color-glyph instance (e.g. AppleColorEmoji) from the sRGB-premultiplied BGRA8 color-glyph
@@ -651,7 +703,7 @@ fragment float4 color_glyph_fs(
     if (tex.a * scale <= 0.002f) discard_fragment();
     float3 sr = clamp(tex.rgb / tex.a, float3(0.0f), float3(1.0f));
     float3 tex_lin = float3(txb_srgb_decode(sr.r), txb_srgb_decode(sr.g), txb_srgb_decode(sr.b)) * tex.a;
-    return float4(tex_lin, tex.a) * scale;
+    return ui_out(float4(tex_lin, tex.a) * scale);
 }
 
 // One icon instance from the BGRA8 icon atlas (sRGB-premultiplied, sampled unorm so bilinear
@@ -676,12 +728,12 @@ fragment float4 icon_fs(
     if (tex.a <= 0.002f) discard_fragment();
     float4 tint = float4(in.color);
     if (tint.a > 0.001f) {
-        return tint * (tex.a * clip_cov);
+        return ui_out(tint * (tex.a * clip_cov));
     }
     float op = tint.a < -0.001f ? -tint.a : 1.0f;
     float3 sr = clamp(tex.rgb / tex.a, float3(0.0f), float3(1.0f));
     float3 lin = float3(txb_srgb_decode(sr.r), txb_srgb_decode(sr.g), txb_srgb_decode(sr.b)) * tex.a;
-    return float4(lin, tex.a) * (op * clip_cov);
+    return ui_out(float4(lin, tex.a) * (op * clip_cov));
 }
 
 // One stroke instance covers its curve's bounding box plus a point of feather; the fragment shader
@@ -916,7 +968,7 @@ fragment float4 stroke_fs(
     if (feather > 0.01f) {
         out_col.rgb = ign_dither_srgb(in.pos.xy, out_col);
     }
-    return out_col;
+    return ui_out(out_col);
 }
 
 // One image instance is its rect as two triangles, its texture coordinates spread across it.
@@ -969,7 +1021,7 @@ fragment float4 image_fs(
     float4 pm = (texels & 1u) != 0u ? c : float4(c.rgb * c.a, c.a);
     float4 out_col = pm * float4(m.tint) * clip_cov;
     if (out_col.a <= 0.0005f) discard_fragment();
-    return out_col;
+    return ui_out(out_col);
 }
 
 // Frosted backdrop. vs_fullscreen covers the target with one triangle; fs_blur is one direction of a
@@ -1073,7 +1125,7 @@ fragment FrostedFOut fs_frosted(
     float2 across = p / max(half_sz, float2(1.0f));
     float2 bent = pt - across * (edge * 3.0f);
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    float4 b = blurred.sample(s, bent / max(f.viewport_pt, float2(1.0f)));
+    float4 b = ui_in(blurred.sample(s, bent / max(f.viewport_pt, float2(1.0f))));
     // Linear sRGB / ITU-R BT.709 luminance weights (matches kCGColorSpaceSRGB render target).
     float lum = dot(b.rgb, float3(0.2126390f, 0.7151687f, 0.0721923f));
     float3 scattered = mix(b.rgb, float3(lum), 0.28f);
@@ -1082,7 +1134,7 @@ fragment FrostedFOut fs_frosted(
     float spec = edge * edge * (0.25f + 0.75f * clamp(-across.y, 0.0f, 1.0f)) * 0.06f;
     float3 frosted = scattered + float3(frost_lift + spec);
     FrostedFOut out;
-    out.color = float4(frosted * k, k);
+    out.color = ui_out(float4(frosted * k, k));
     out.source = float4(0.0f, 0.0f, 0.0f, b.a);
     return out;
 }

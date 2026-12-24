@@ -318,10 +318,12 @@ typedef enum {
 typedef struct UiMetalPipelines {
     id<MTLLibrary> library;
     id<MTLRenderPipelineState> state[PIPE_COUNT];
+    bool encoded; // The target holds sRGB values and blends them (paint_mac.inc).
 } UiMetalPipelines;
 
 typedef struct {
     id<MTLRenderPipelineState> state[UI_MAX_MATERIALS];
+    id<MTLRenderPipelineState> shadow; // Set for a frame with shadows that its own quad pipeline lacks.
     bool any;
 } UiMaterialPipelines;
 
@@ -401,6 +403,9 @@ static atomic_uint_fast64_t g_trace_win_seq = 0;
 @class UiShaderLane;
 
 struct UiMetal {
+    bool                       encoded;        // UI_RENDER_SRGB_BLEND
+    bool                       font_smoothing; // UI_RENDER_FONT_SMOOTHING
+    uint8_t                    glyph_shade;    // Of the run being shaped, 0 (dark) to 3; 0 without smoothing.
     UiShaderLane              *shaders; // App shaders (shader_mac.inc), made by the first frame with one.
     id<MTLDevice>              device;
     id<MTLCommandQueue>        queue;
@@ -819,12 +824,13 @@ void ui_metal_trace_sync_tx(UiMetal *m, uint32_t reason_mask, bool flushed, uint
     if (b->n >= m->trace.interval) trace_flush_bucket(m, bi, false);
 }
 
-#include "text_style_mac.inc"
 
 static inline float srgb_to_lin(uint8_t c) {
     float s = (float)c / 255.0f;
     return s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
 }
+
+#include "text_style_mac.inc"
 
 static inline uint8_t lin_to_srgb_u8(float c) {
     if (!(c > 0.0f)) return 0u;
@@ -2605,7 +2611,8 @@ static bool txb_ensure_raster_scratch(UiMetal *m, uint32_t gw, uint32_t gh) {
     if (nw == 0 || nh == 0) return false;
     uint8_t *buf = malloc((size_t)nw * (size_t)nh);
     if (!buf) return false;
-    CGContextRef ctx = CGBitmapContextCreate(buf, (size_t)nw, (size_t)nh, 8, (size_t)nw, m->txb_gray_space, (CGBitmapInfo)kCGImageAlphaNone);
+    CGContextRef ctx = CGBitmapContextCreate(buf, (size_t)nw, (size_t)nh, 8, (size_t)nw,
+        m->font_smoothing ? NULL : m->txb_gray_space, (CGBitmapInfo)(m->font_smoothing ? kCGImageAlphaOnly : kCGImageAlphaNone));
     if (!ctx) { free(buf); return false; }
     if (m->txb_raster_ctx) CGContextRelease(m->txb_raster_ctx);
     free(m->txb_raster_buf);
@@ -2685,7 +2692,8 @@ static const AtlasEntry *atlas_lookup_or_raster(
     if (!is_color && !m->atlas_tex) return NULL;
     if (font_id == 0u) return glyph_fallback(m);
     // Exact collision-free 51-bit key: color (1) | monotonic font_id (32) | CGGlyph (16) | subpixel bin (2).
-    uint64_t key = (is_color ? COLOR_GLYPH_KEY_BIT : 0uLL) |
+    uint8_t shade = is_color ? 0u : m->glyph_shade;
+    uint64_t key = (is_color ? COLOR_GLYPH_KEY_BIT : 0uLL) | ((uint64_t)shade << 51) |
                    ((uint64_t)font_id << 18) | ((uint64_t)glyph << 2) | (uint64_t)(subbin & 3u);
     uint64_t h = key;
     h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9uLL;
@@ -2717,7 +2725,8 @@ miss:;
     float sub_off = (float)(subbin & 3u) * 0.25f;
     // Color bitmap strikes (sbix) can anti-alias 1 px beyond their typographic bounding box;
     // outer exact-zero rows/cols are trimmed after rasterization so extra pad wastes no atlas space.
-    int pad = is_color ? 2 : 1;
+    // Smoothing spreads a glyph up to a pixel further.
+    int pad = is_color || m->font_smoothing ? 2 : 1;
     int max_dim = GLYPH_MAX_PX - (2 * pad + 1);
     // Check before float-to-int conversion, including pathological font metrics.
     if (!isfinite(bb.origin.x) || !isfinite(bb.origin.y) ||
@@ -2795,10 +2804,12 @@ miss:;
         CGContextSetAllowsFontSubpixelPositioning(ctx, true);
         CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
     } else {
-        CGContextSetAllowsFontSmoothing(ctx, false);
+        CGContextSetAllowsFontSmoothing(ctx, m->font_smoothing);
+        CGContextSetShouldSmoothFonts(ctx, m->font_smoothing);
         CGContextSetShouldSubpixelPositionFonts(ctx, true);
         CGContextSetAllowsFontSubpixelPositioning(ctx, true);
-        CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+        if (m->font_smoothing) smooth_glyph_fill(ctx, shade);
+        else CGContextSetGrayFillColor(ctx, 1.0, 1.0);
     }
     // The persistent bitmap can be taller than this glyph. Translate the glyph into its top
     // gh rows so packed rows match the old per-glyph context bit-for-bit.
@@ -3684,6 +3695,7 @@ static bool shape_runs_to_glyphs(
         };
 
         float pitch = run_pitch_pt(tr);
+        m->glyph_shade = m->font_smoothing ? text_shade(tr->rgba[0], tr->rgba[1], tr->rgba[2]) : 0u;
         if (!cur_font || tr->size_milli != cur_size || key != cur_face) {
             if (cur_font) CFRelease(cur_font);
             cur_font = copy_font_with_meta(m, tr->size_milli, key, &cur_system_mono, &cur_has_features);
@@ -4751,11 +4763,15 @@ static inline void offscreen_target_dims(UiMetal *m, uint32_t *out_w, uint32_t *
     *out_h = ph;
 }
 
+static inline MTLPixelFormat target_format(bool encoded) {
+    return encoded ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatBGRA8Unorm_sRGB;
+}
+
 static void create_offscreen_texture(UiMetal *m) {
     @autoreleasepool {
         uint32_t pw, ph;
         offscreen_target_dims(m, &pw, &ph);
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:pw height:ph mipmapped:NO];
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target_format(m->encoded) width:pw height:ph mipmapped:NO];
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         td.storageMode = cpu_tex_storage_mode(m->device);
         m->offscreen_tex = [m->device newTextureWithDescriptor:td];
@@ -4786,7 +4802,7 @@ static bool ensure_blur_textures(UiMetal *m) {
     uint32_t h = m->height_pt > 1 ? (m->height_pt / 2u) : 1u;
     m->blur_idle_frames = 0u;
     if (m->blur_tex_a && m->blur_tex_b && m->blur_w == w && m->blur_h == h) return true;
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:w height:h mipmapped:NO];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target_format(m->encoded) width:w height:h mipmapped:NO];
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     td.storageMode = MTLStorageModePrivate;
     m->blur_tex_a = [m->device newTextureWithDescriptor:td];
@@ -4876,7 +4892,7 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, siz
     }
 
     MTLRenderPipelineColorAttachmentDescriptor *color = pd.colorAttachments[0];
-    color.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+    color.pixelFormat = target_format(p->encoded);
     if (pass != PIPE_BLUR) {
         // Premultiplied source-over except for the dual-source mask of vibrancy
         // quads (punch a hole) and the alpha of a frosted composite.
@@ -4916,6 +4932,8 @@ static bool open_ui_pipelines(UiMetal *m, char *diag, size_t cap) {
     p->library = source_library(m->device, ui_shaders_msl, sizeof(ui_shaders_msl) - 1, diag, cap);
     return p->library && build_pipeline(p, PIPE_QUAD, diag, cap);
 }
+
+#include "paint_mac.inc"
 
 // Reload validates all nine stages, including effects the current window hasn't used.
 static bool build_ui_pipelines(id<MTLDevice> dev, const char *src, size_t len,
@@ -5009,7 +5027,7 @@ void ui_metal_set_overlay_layer(UiMetal *m, void *ca_metal_layer_or_null) {
     m->overlay_allocated = false;
     if (ov) {
         ov.device = m->device;
-        ov.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+        ov.pixelFormat = target_format(m->encoded);
         ov.framebufferOnly = YES;
         ov.opaque = NO;
         CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -5099,7 +5117,7 @@ bool ui_metal_register_material(
         pd.vertexFunction = vert;
         pd.fragmentFunction = frag;
         MTLRenderPipelineColorAttachmentDescriptor *color = pd.colorAttachments[0];
-        color.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+        color.pixelFormat = target_format(m->encoded);
         color.blendingEnabled = YES;
         color.sourceRGBBlendFactor = MTLBlendFactorOne;
         color.sourceAlphaBlendFactor = MTLBlendFactorOne;
@@ -5125,6 +5143,12 @@ static inline uint32_t quad_material_slot(uint32_t kind) {
         return kind - UI_QUAD_MATERIAL_BASE;
     }
     return 0u;
+}
+
+static inline id<MTLRenderPipelineState> quad_pipeline(const UiMaterialPipelines *mats, uint32_t kind, id<MTLRenderPipelineState> usual) {
+    if (mats->shadow && quad_is_shadow(kind)) return mats->shadow;
+    uint32_t slot = quad_material_slot(kind);
+    return slot > 0u && mats->state[slot - 1u] ? mats->state[slot - 1u] : usual;
 }
 
 static void draw_quads_range(
@@ -5153,12 +5177,10 @@ static void draw_quads_range(
     uint32_t run_start = start;
     uint32_t limit = start + count;
     while (run_start < limit) {
-        uint32_t s0 = quad_material_slot(quads[run_start].kind);
-        id<MTLRenderPipelineState> pso = (s0 > 0u && mats->state[s0 - 1u]) ? mats->state[s0 - 1u] : default_pso;
+        id<MTLRenderPipelineState> pso = quad_pipeline(mats, quads[run_start].kind, default_pso);
         uint32_t run_end = run_start + 1u;
         while (run_end < limit) {
-            uint32_t sn = quad_material_slot(quads[run_end].kind);
-            id<MTLRenderPipelineState> npso = (sn > 0u && mats->state[sn - 1u]) ? mats->state[sn - 1u] : default_pso;
+            id<MTLRenderPipelineState> npso = quad_pipeline(mats, quads[run_end].kind, default_pso);
             if (npso != pso) break;
             run_end++;
         }
@@ -5172,7 +5194,7 @@ static void draw_quads_range(
 }
 bool ui_metal_reload_shaders_from_source(UiMetal *m, const char *msl_src, size_t len, char *err_buf, size_t err_cap) {
     if (err_buf && err_cap > 0) err_buf[0] = '\0';
-    if (!m || !m->device || !m->pso_mu_init) {
+    if (!m || !m->device || !m->pso_mu_init || m->encoded) {
         copy_shader_diag("renderer unavailable", err_buf, err_cap);
         return false;
     }
@@ -5203,7 +5225,7 @@ bool ui_metal_reload_shaders_from_source(UiMetal *m, const char *msl_src, size_t
 }
 
 bool ui_metal_reload_shaders_async(UiMetal *m, const uint8_t *msl_src, uint64_t len) {
-    if (!m || !m->device || !m->pso_mu_init || !msl_src || len == 0 || len > (8u << 20)) return false;
+    if (!m || !m->device || !m->pso_mu_init || m->encoded || !msl_src || len == 0 || len > (8u << 20)) return false;
     if (atomic_load(&m->shader_shutdown)) return false;
     NSData *payload = [NSData dataWithBytes:msl_src length:(NSUInteger)len];
     if (!payload) return false;
@@ -5385,6 +5407,8 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
         ui_metal_destroy(m);
         return NULL;
     }
+    uint32_t options = atomic_load(&g_render_options);
+    if (options) (void)ui_metal_set_options(m, options);
     return m;
 }
 
@@ -5661,6 +5685,10 @@ static bool encode_frame_passes(
         pthread_mutex_lock(&m->pso_mu);
         mats = m->materials;
         pthread_mutex_unlock(&m->pso_mu);
+    }
+    if (!psos.encoded && frame_has_shadows(m->slots[ri].quads.items, f->base_q_end + f->ov_q_count)) {
+        mats.shadow = shadow_pipeline(m);
+        if (mats.shadow) mats.any = true;
     }
 
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -6827,6 +6855,14 @@ bool ui_metal_save_png(UiMetal *m, const char *path) {
                 px[i + 0u] = r; px[i + 1u] = gr; px[i + 2u] = bl; px[i + 3u] = 255u;
             } else {
                 float af = (float)al / 255.0f;
+                if (m->encoded) {
+                    // Blended in sRGB, the texels are premultiplied there too.
+                    px[i + 0u] = (uint8_t)fminf(255.0f, (float)r / af + 0.5f);
+                    px[i + 1u] = (uint8_t)fminf(255.0f, (float)gr / af + 0.5f);
+                    px[i + 2u] = (uint8_t)fminf(255.0f, (float)bl / af + 0.5f);
+                    px[i + 3u] = al;
+                    continue;
+                }
                 px[i + 0u] = lin_to_srgb_u8(srgb_to_lin(r)  / af);
                 px[i + 1u] = lin_to_srgb_u8(srgb_to_lin(gr) / af);
                 px[i + 2u] = lin_to_srgb_u8(srgb_to_lin(bl) / af);

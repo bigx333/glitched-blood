@@ -80,13 +80,14 @@ typedef struct {
 
 // Programs are the process's, not a window's: every window draws with the one default device.
 static os_unfair_lock g_shader_mu = OS_UNFAIR_LOCK_INIT;
-static id<MTLRenderPipelineState> g_shader_screen[UI_MAX_SHADERS];
-static id<MTLRenderPipelineState> g_shader_pass[UI_MAX_SHADERS];
+// For a linear target, for one that holds sRGB values, and for passes.
+enum { SHADER_LINEAR, SHADER_ENCODED, SHADER_PASS, SHADER_KINDS };
+static id<MTLRenderPipelineState> g_shader_pso[UI_MAX_SHADERS][SHADER_KINDS];
 
 static id<MTLDevice> ui_default_device(void);
 
-static bool shader_build(id<MTLDevice> dev, const char *msl, size_t len, id<MTLRenderPipelineState> __strong *screen,
-                         id<MTLRenderPipelineState> __strong *pass, char *err, size_t cap) {
+static bool shader_build(id<MTLDevice> dev, const char *msl, size_t len, id<MTLRenderPipelineState> __strong out[SHADER_KINDS],
+                         char *err, size_t cap) {
     // Reading the pixel below lets a shader blend in sRGB, as the original does. Other GPUs blend
     // linearly in fixed function.
     bool fetch = [dev supportsFamily:MTLGPUFamilyApple1];
@@ -97,13 +98,14 @@ static bool shader_build(id<MTLDevice> dev, const char *msl, size_t len, id<MTLR
     [src appendBytes:ui_shader_entry length:sizeof(ui_shader_entry) - 1];
     id<MTLLibrary> lib = source_library(dev, src.bytes, src.length, err, cap);
     if (!lib) return false;
-    for (int i = 0; i < 2; i++) {
+    static NSString *const names[SHADER_KINDS] = { @"blood_shader_fs", @"blood_shader_encoded_fs", @"blood_shader_pass_fs" };
+    for (int i = 0; i < SHADER_KINDS; i++) {
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
         pd.vertexFunction = [lib newFunctionWithName:@"blood_shader_vs"];
-        pd.fragmentFunction = [lib newFunctionWithName:i == 0 ? @"blood_shader_fs" : @"blood_shader_pass_fs"];
+        pd.fragmentFunction = [lib newFunctionWithName:names[i]];
         MTLRenderPipelineColorAttachmentDescriptor *color = pd.colorAttachments[0];
-        color.pixelFormat = i == 0 ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm;
-        if (i == 0 && !fetch) {
+        color.pixelFormat = i == SHADER_PASS ? MTLPixelFormatRGBA8Unorm : target_format(i == SHADER_ENCODED);
+        if (i != SHADER_PASS && !fetch) {
             color.blendingEnabled = YES;
             color.sourceRGBBlendFactor = MTLBlendFactorOne;
             color.sourceAlphaBlendFactor = MTLBlendFactorOne;
@@ -113,7 +115,7 @@ static bool shader_build(id<MTLDevice> dev, const char *msl, size_t len, id<MTLR
         NSError *e = nil;
         id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&e];
         if (!pso) { copy_shader_diag(e.localizedDescription.UTF8String, err, cap); return false; }
-        if (i == 0) *screen = pso; else *pass = pso;
+        out[i] = pso;
     }
     return true;
 }
@@ -122,7 +124,7 @@ static bool shader_build(id<MTLDevice> dev, const char *msl, size_t len, id<MTLR
 // 1 plus the length of the message left in `err`; a slot whose new source fails keeps its old one.
 uint64_t blood_ui_shader_set(uint64_t slot, const uint8_t *msl, uint64_t len, uint8_t *err, uint64_t cap) {
     char diag[1024] = { 0 };
-    id<MTLRenderPipelineState> screen = nil, pass = nil;
+    id<MTLRenderPipelineState> made[SHADER_KINDS] = { nil };
     bool ok = false;
     @autoreleasepool {
         if (slot == 0 || slot > UI_MAX_SHADERS) copy_shader_diag("shader slot out of range", diag, sizeof(diag));
@@ -130,12 +132,11 @@ uint64_t blood_ui_shader_set(uint64_t slot, const uint8_t *msl, uint64_t len, ui
         else {
             id<MTLDevice> dev = ui_default_device();
             if (!dev) copy_shader_diag("no Metal device", diag, sizeof(diag));
-            else ok = shader_build(dev, (const char *)msl, (size_t)len, &screen, &pass, diag, sizeof(diag));
+            else ok = shader_build(dev, (const char *)msl, (size_t)len, made, diag, sizeof(diag));
         }
         if (ok) {
             os_unfair_lock_lock(&g_shader_mu);
-            g_shader_screen[slot - 1] = screen;
-            g_shader_pass[slot - 1] = pass;
+            for (int i = 0; i < SHADER_KINDS; i++) g_shader_pso[slot - 1][i] = made[i];
             os_unfair_lock_unlock(&g_shader_mu);
             return 0;
         }
@@ -149,7 +150,7 @@ uint64_t blood_ui_shader_set(uint64_t slot, const uint8_t *msl, uint64_t len, ui
 static id<MTLRenderPipelineState> shader_program(UiMetal *m, uint32_t slot, bool pass) {
     if (slot == 0u || slot > UI_MAX_SHADERS) return nil;
     os_unfair_lock_lock(&g_shader_mu);
-    id<MTLRenderPipelineState> pso = pass ? g_shader_pass[slot - 1u] : g_shader_screen[slot - 1u];
+    id<MTLRenderPipelineState> pso = g_shader_pso[slot - 1u][pass ? SHADER_PASS : m->encoded ? SHADER_ENCODED : SHADER_LINEAR];
     os_unfair_lock_unlock(&g_shader_mu);
     return pso.device == m->device ? pso : nil;
 }
@@ -200,18 +201,22 @@ static UiShaderText *shader_text(UiMetal *m, UiShaderLane *lane, const ImageInst
         size_t bpr = (w + 15u) & ~15u;
         uint8_t *px = calloc(h, bpr);
         CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
-        CGContextRef ctx = px && gray ? CGBitmapContextCreate(px, w, h, 8, bpr, gray, (CGBitmapInfo)kCGImageAlphaNone) : NULL;
+        CGContextRef ctx = px && gray ? CGBitmapContextCreate(px, w, h, 8, bpr, m->font_smoothing ? NULL : gray,
+            (CGBitmapInfo)(m->font_smoothing ? kCGImageAlphaOnly : kCGImageAlphaNone)) : NULL;
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:w height:h mipmapped:NO];
         td.usage = MTLTextureUsageShaderRead;
         td.storageMode = cpu_tex_storage_mode(m->device);
         id<MTLTexture> tex = ctx ? [m->device newTextureWithDescriptor:td] : nil;
         if (tex) {
-            CGContextSetAllowsFontSmoothing(ctx, false);
+            CGContextSetAllowsFontSmoothing(ctx, m->font_smoothing);
+            CGContextSetShouldSmoothFonts(ctx, m->font_smoothing);
             CGContextSetShouldAntialias(ctx, true);
             CGContextSetAllowsFontSubpixelPositioning(ctx, true);
             CGContextSetShouldSubpixelPositionFonts(ctx, true);
             CGContextSetAllowsFontSubpixelQuantization(ctx, false);
-            CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+            // As white text, whatever the shader then colors it.
+            if (m->font_smoothing) smooth_glyph_fill(ctx, 3u);
+            else CGContextSetGrayFillColor(ctx, 1.0, 1.0);
             CGContextTranslateCTM(ctx, at_x, (CGFloat)h - at_y);
             CGContextScaleCTM(ctx, sc, sc);
             CGContextSetTextPosition(ctx, 0.0, 0.0);
@@ -233,6 +238,10 @@ static UiShaderText *shader_text(UiMetal *m, UiShaderLane *lane, const ImageInst
     CFRelease(line);
     CFRelease(font);
     return hit;
+}
+
+static void shader_forget_text(UiMetal *m) {
+    if (m->shaders) [m->shaders->texts removeAllObjects];
 }
 
 static inline uint32_t shader_word(const uint8_t *p, uint32_t i) {

@@ -4788,6 +4788,18 @@ void blood_mac_set_post_pass(uint64_t host, UiMetalPostPassFn fn, void *ctx) {
     ui_metal_set_post_pass(s->metal, fn, ctx);
 }
 
+uint64_t blood_ui_set_render_options(uint64_t host, uint64_t bits) {
+    if (host == 0uLL) {
+        ui_metal_set_default_options((uint32_t)bits);
+        return 1u;
+    }
+    BORROW_SHELL(s, host);
+    if (!s || !s->metal) return 0u;
+    @autoreleasepool {
+        return ui_metal_set_options(s->metal, (uint32_t)bits) ? 1u : 0u;
+    }
+}
+
 uint32_t blood_mac_register_material(
     uint64_t host, uint32_t slot,
     const char *msl_src, uint64_t msl_len,

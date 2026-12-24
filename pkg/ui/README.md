@@ -173,6 +173,23 @@ let prose = v.style(ui.Style { font: ui.Font { line_height: 20.15, letter_spacin
 
 To make a variant of a style, write `ui.Style { radius: 10.0, ..base }` or use a `with_*` helper such as `base.with_bg(c)`.
 
+### Shadows and blending on macOS
+
+`shadows` takes up to four CSS-like shadows, painted in order. An outer one shows only outside the box and an `inset` one lies over its fill, inside the border:
+
+```blood
+let raised = ui.Style { bg: .Some(accent), radius: 8.0, shadows: ui.Shadows.of([
+    ui.Shadow { y: 1.0, color: ui.Color.srgb(255, 255, 255, 0.18), inset: true }
+    ui.Shadow { y: 4.0, blur: 14.0, color: accent.with_alpha(0.32), hover: true }
+]) }
+```
+
+`ui` blends in linear light and draws type without font smoothing. For the look of CSS and AppKit, call this once, before the first window:
+
+```blood
+ui.set_render_options(ui.RenderOptions { srgb_blend: true, font_smoothing: true })   // needs { ui.RenderHost }
+```
+
 ## Shaders
 
 On macOS a node can be filled by a fragment shader of your own, written in Metal. Load it once into a slot you number, then draw it with its uniforms:

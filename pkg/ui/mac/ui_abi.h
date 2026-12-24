@@ -50,6 +50,11 @@ void  blood_mac_set_post_pass(uint64_t host, UiMetalPostPassFn fn, void *ctx);
 #define UI_MAX_MATERIALS      8u
 uint32_t blood_mac_register_material(uint64_t host, uint32_t slot, const char *msl_src, uint64_t msl_len, const char *fn_name, uint64_t fn_len);
 
+// UI_RENDER_* bits (mac/paint_mac.inc) for one window, or with host 0 for those opened later.
+uint64_t blood_ui_set_render_options(uint64_t host, uint64_t bits);
+// App shaders (mac/shader_mac.inc): 0, or 1 plus the length of the message in `err`.
+uint64_t blood_ui_shader_set(uint64_t slot, const uint8_t *msl, uint64_t len, uint8_t *err, uint64_t cap);
+
 // Native macOS accessibility adapter internal C interface (a11y_mac.m -> shell_mac.m).
 typedef struct UiMacA11y UiMacA11y;
 typedef void (*UiA11yActionCb)(void *ctx, uint32_t action, uint64_t node_id);
@@ -118,6 +123,8 @@ void     ui_metal_set_icon_ready_cb(UiMetal *m, void (*cb)(void *), void *ctx);
 void     ui_metal_set_shader_ready_cb(UiMetal *m, void (*cb)(void *), void *ctx);
 void     ui_metal_set_post_pass(UiMetal *m, UiMetalPostPassFn fn, void *ctx);
 void     ui_metal_set_overlay_layer(UiMetal *m, void *ca_metal_layer_or_null);
+void     ui_metal_set_default_options(uint32_t bits);
+bool     ui_metal_set_options(UiMetal *m, uint32_t bits);
 bool     ui_metal_register_material(UiMetal *m, uint32_t slot, const char *msl_src, size_t msl_len, const char *fn_name, size_t fn_len, char *err_buf, size_t err_cap);
 bool     ui_metal_reload_shaders_from_source(UiMetal *m, const char *msl_src, size_t len, char *err_buf, size_t err_cap);
 bool     ui_metal_reload_shaders_async(UiMetal *m, const uint8_t *msl_src, uint64_t len);

@@ -18,7 +18,7 @@ New files are ours alone; "hook" marks an edit to an upstream file to carry over
 Backported from upstream `origin/dev` (`7d6d509`), same fields, defaults and wire bits, without dev's presentation scale, soft breaks and right-to-left changes. On a rebase to a release that has them, drop every hook here except the macOS drawing, which upstream lacks.
 
 - New: `ui/mac/text_style_mac.inc`, `ui/font_style_tests.blood`.
-- Hooks from upstream: `ui/slab/slab.blood` (`Font`), `ui/slab/{field,rev}.blood`, `ui/gpu/{encode,paint_text,abi}.blood` (`run_style` in clip lane 1), `ui/host/text.blood`, `ui/text/measure_cache.blood`, `ui/inspect/tape.blood`, `ui/field/layout.blood`, `ui/view.blood` (`measure_bytes`), and their tests. `size_of<ui.Style>()` is now 432.
+- Hooks from upstream: `ui/slab/slab.blood` (`Font`), `ui/slab/{field,rev}.blood`, `ui/gpu/{encode,paint_text,abi}.blood` (`run_style` in clip lane 1), `ui/host/text.blood`, `ui/text/measure_cache.blood`, `ui/inspect/tape.blood`, `ui/field/layout.blood`, `ui/view.blood` (`measure_bytes`), and their tests. `size_of<ui.Style>()` grows by 8.
 - Hook, ours, `ui/mac/metal_mac.m`: the font, width, label and frame caches key on slot plus feature bits; text attributes come from `copy_text_attrs`; `shape_runs_to_glyphs` places lines at the run's pitch.
 
 ### ui: app-supplied fragment shaders (macOS)
@@ -27,6 +27,15 @@ Backported from upstream `origin/dev` (`7d6d509`), same fields, defaults and wir
 - A shader draw is an `ImageInst` whose `image` has bit 30 set; its payload rides in the frame's text bytes and `uv` says where. No host ABI struct or `WindowHost` call changed.
 - Hook, `ui/mac/metal_mac.m`: `UiMetal.shaders`; the include before `draw_images` and a branch in its loop; `shader_encode_passes` in `encode_frame_passes`; `shader_capture` after the images are partitioned; the reset in `ui_metal_destroy`.
 - Hook, Blood: `ImageAt` gains `data_at`, `data_len` and `time`; `Decl.drifting` counts live shaders; `Shown.paint_ns` is set by `paint_live`; `emit_images_before` calls `shader_inst`; `append_extras` shifts `data_at`; the idle check in `step.blood` asks `drifting()` even without canvases; `package.blood` lists `nova_stubs.c`.
+
+### ui: CSS shadows, sRGB blending and font smoothing (macOS)
+
+- New: `ui/gpu/shadow.blood` (`Shadow`, `Shadows`), `ui/render_options.blood`, `ui/paint_options_tests.blood`, `ui/mac/paint_mac.inc`.
+- A shadow is a `QuadInst` of kind 32, or 33 when inset, with its geometry in `border` and its color in `second_ink`.
+- Hook, `ui/mac/shaders.metal.inc`: the shadow kinds behind `UI_NOVA_PAINT`; every fragment's output through `ui_out`, which is the identity unless `UI_SRGB_BLEND` is set. With both unset the source compiles to what upstream's does, so `shaders.metallib` is upstream's and only the source hash in `shaders_metallib.inc` was restamped (SHA-256 of `ui_types.metal.inc` followed by `shaders.metal.inc`). A window that needs either compiles the source at run time, once; Metal caches the result.
+- Hook, `ui/mac/metal_mac.m`: `UiMetal.encoded`, `font_smoothing` and `glyph_shade`; `target_format` wherever a render target or its pipeline is made; `quad_pipeline`; the glyph cache key has the shade in bits 51 and 52; live shader reload is refused while blending in sRGB.
+- Hook, `ui/mac/{shell_mac.m,ui_abi.h}`: `blood_ui_set_render_options`.
+- Hook, Blood: `Style.shadows`; `quad_reach`, `surface_reach` and `emit_surface` in `ui/gpu/encode.blood`; `shadow_quad` in `ui/gpu/abi.blood`; the matching test in `ui/inspect/layout_lint.blood`.
 
 ### Known upstream test failure here
 

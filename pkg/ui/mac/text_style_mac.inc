@@ -62,3 +62,20 @@ static inline float text_line_inset(float pitch, float natural, float base) {
     float extra = pitch - natural;
     return extra * (extra >= 0.0f ? ratio : 1.0f - ratio);
 }
+
+// Core Graphics' font smoothing emboldens glyphs more the lighter their color is, in four steps of its
+// relative luminance, so smoothed glyphs are cached for each.
+static inline uint8_t text_shade(uint8_t r, uint8_t g, uint8_t b) {
+    float y = 0.2126f * srgb_to_lin(r) + 0.7152f * srgb_to_lin(g) + 0.0722f * srgb_to_lin(b);
+    return (uint8_t)fminf(y * 4.0f + 0.5f, 3.0f);
+}
+
+// Fills with the gray a shade stands for. The context keeps alpha alone; the gray only sets how much
+// smoothing emboldens.
+static void smooth_glyph_fill(CGContextRef ctx, uint8_t shade) {
+    double y = (double)shade / 4.0;
+    double gray = y <= 0.0031308 ? y * 12.92 : 1.055 * pow(y, 1.0 / 2.4) - 0.055;
+    CGContextSetAllowsFontSubpixelQuantization(ctx, false);
+    CGContextSetShouldSubpixelQuantizeFonts(ctx, false);
+    CGContextSetRGBFillColor(ctx, gray, gray, gray, 1.0);
+}

@@ -60,20 +60,8 @@ static inline ShaderIn blood_shader_in(BloodShaderV v, constant BloodShaderDraw 
     return in;
 }
 
-fragment float4 blood_shader_fs(BloodShaderV v [[stage_in]],
-#if BLOOD_BLEND_SRGB
-    float4 dst [[color(0)]],
-#endif
-    constant float2 &target_px [[buffer(4)]],
-    constant Uniforms &u [[buffer(5)]], constant BloodShaderDraw &d [[buffer(6)]],
-    device const float *data [[buffer(7)]], array<texture2d<float>, 4> tex [[texture(0)]],
-    texture2d<float> mask [[texture(4)]]) {
-#if BLOOD_BLEND_SRGB
-    float3 ds = dst.a > 0.0f ? blood_to_srgb(dst.rgb / dst.a) * dst.a : float3(0.0f);
-    float4 under = float4(ds, dst.a);
-#else
-    float4 under = float4(0.0f);
-#endif
+static inline float4 blood_shader_color(BloodShaderV v, float4 under, float2 target_px, constant Uniforms &u,
+    constant BloodShaderDraw &d, device const float *data, array<texture2d<float>, 4> tex, texture2d<float> mask) {
     float2 pt = v.pos.xy * d.viewport / max(target_px, float2(1.0f));
     float cover = blood_clip(d, pt) * d.alpha;
     if (d.flags & 2u) {
@@ -86,7 +74,40 @@ fragment float4 blood_shader_fs(BloodShaderV v [[stage_in]],
 #if BLOOD_BLEND_SRGB
     c = clamp(c + under * (1.0f - c.a), 0.0f, 1.0f);
 #endif
+    return c;
+}
+
+// For a target that holds linear light behind an sRGB format, the usual one.
+fragment float4 blood_shader_fs(BloodShaderV v [[stage_in]],
+#if BLOOD_BLEND_SRGB
+    float4 dst [[color(0)]],
+#endif
+    constant float2 &target_px [[buffer(4)]],
+    constant Uniforms &u [[buffer(5)]], constant BloodShaderDraw &d [[buffer(6)]],
+    device const float *data [[buffer(7)]], array<texture2d<float>, 4> tex [[texture(0)]],
+    texture2d<float> mask [[texture(4)]]) {
+#if BLOOD_BLEND_SRGB
+    float4 under = float4(dst.a > 0.0f ? blood_to_srgb(dst.rgb / dst.a) * dst.a : float3(0.0f), dst.a);
+#else
+    float4 under = float4(0.0f);
+#endif
+    float4 c = blood_shader_color(v, under, target_px, u, d, data, tex, mask);
     return c.a > 0.0f ? float4(blood_to_linear(c.rgb / c.a) * c.a, c.a) : float4(0.0f);
+}
+
+// For a target that holds sRGB values (RenderOptions.srgb_blend).
+fragment float4 blood_shader_encoded_fs(BloodShaderV v [[stage_in]],
+#if BLOOD_BLEND_SRGB
+    float4 under [[color(0)]],
+#endif
+    constant float2 &target_px [[buffer(4)]],
+    constant Uniforms &u [[buffer(5)]], constant BloodShaderDraw &d [[buffer(6)]],
+    device const float *data [[buffer(7)]], array<texture2d<float>, 4> tex [[texture(0)]],
+    texture2d<float> mask [[texture(4)]]) {
+#if !BLOOD_BLEND_SRGB
+    float4 under = float4(0.0f);
+#endif
+    return blood_shader_color(v, under, target_px, u, d, data, tex, mask);
 }
 
 // A pass keeps the numbers the shader returns: no blending and no color conversion.
