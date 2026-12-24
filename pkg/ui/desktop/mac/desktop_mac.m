@@ -1666,3 +1666,46 @@ int32_t blood_ui_desktop_clipboard_write_png(const uint8_t *png, uint64_t png_le
         return status;
     }
 }
+
+int32_t blood_ui_desktop_clipboard_write_rich(const uint8_t *text, uint64_t text_len, const uint8_t *html, uint64_t html_len,
+                                              const uint8_t *markdown, uint64_t markdown_len) {
+    const uint64_t cap = BLOOD_DESKTOP_MAX_CLIPBOARD_PNG_BYTES;
+    if (text == NULL || text_len == 0 || (html == NULL && html_len != 0) || (markdown == NULL && markdown_len != 0) ||
+        text_len > cap || html_len > cap - text_len || markdown_len > cap - text_len - html_len) {
+        return BLOOD_DESKTOP_ERR_INVALID_ARG;
+    }
+    @autoreleasepool {
+        BOOL is_main = [NSThread isMainThread];
+        if (!is_main && !desktop_has_app()) return BLOOD_DESKTOP_ERR_NO_APP;
+
+        NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+        BOOL ok = [item setData:[NSData dataWithBytes:text length:(NSUInteger)text_len] forType:NSPasteboardTypeString];
+        if (html_len != 0) {
+            ok = ok && [item setData:[NSData dataWithBytes:html length:(NSUInteger)html_len] forType:NSPasteboardTypeHTML];
+        }
+        if (markdown_len != 0) {
+            ok = ok && [item setData:[NSData dataWithBytes:markdown length:(NSUInteger)markdown_len]
+                             forType:@"net.daringfireball.markdown"];
+        }
+        if (!ok) return BLOOD_DESKTOP_ERR_FAILED;
+        __block int32_t status = BLOOD_DESKTOP_ERR_FAILED;
+        dispatch_block_t blk = ^{
+            @autoreleasepool {
+                @try {
+                    NSPasteboard *pb = desktop_pasteboard();
+                    if (pb == nil) return;
+                    [pb clearContents];
+                    status = [pb writeObjects:@[item]] ? BLOOD_DESKTOP_OK : BLOOD_DESKTOP_ERR_FAILED;
+                } @catch (__unused NSException *ex) {
+                    status = BLOOD_DESKTOP_ERR_FAILED;
+                }
+            }
+        };
+        if (is_main) {
+            blk();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), blk);
+        }
+        return status;
+    }
+}

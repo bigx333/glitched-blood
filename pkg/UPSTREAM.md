@@ -118,6 +118,14 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - New: `ui/slab/scope_memo.blood`, `ui/scope_memo_tests.blood`. Upstream runs a memo inside `View.scope` uncached, as a view's memo book is typed by its messages. `ScopeMemos` holds a book for each type of message and depth of scopes, in typed boxes.
 - Hook: `scope_enter`, `scope_restore_buffers` and `View.begin` in `ui/view.blood`, whose `View.scope` now needs `Child: std.Storable`; `take_memo` and `reset_memo` in `ui/slab/memo.blood`. Two tests in `ui/scope_tests.blood` that stated the old limit.
 
+### ui: wheel to outer handlers, image corners, measuring limits, rich text on the clipboard
+
+- New: `ui/wheel_tests.blood`, `ui/image_corner_tests.blood`.
+- A wheel or pan an `on_input` passes on goes to the next `on_input` around it before anything scrolls. Hooks: `ask_wheel` and `ProbeRole.Wheel` in `ui/step.blood`, `Scene.pick_input_around` in `ui/routing/routes.blood`.
+- An image is cut by its own style's corners: `emit_images_before` in `ui/gpu/encode.blood`.
+- `ui/text/measure_cache.blood` keeps 32,768 widths (2 MiB of text) instead of 1,024 and measures 8,192 a pass instead of 256: a long chat has thousands of words. The memory is only taken as it fills. Two tests in `ui/measure_text_tests.blood` read the limits instead of stating them.
+- `ui.desktop.clipboard_write_rich` copies text with its HTML and Markdown as one item (macOS only): `RichText`, a call in `Host` and `MemoryDesktopCtrl`, and `blood_ui_desktop_clipboard_write_rich` in the three native files.
+
 ### ui.app: other packages may depend on it
 
 - Hook: `ffi: Ffi {}` in `ui/app/package.blood`, without which its tests are refused as soon as a package depends on it (a dependent then needs `allow_ffi: true`), and `main` in `ui/app/guide_tests.blood` needs `ui.WindowHost` instead of providing it.

@@ -814,12 +814,35 @@ static void test_clipboard_files_and_png(void) {
     pump_main_until(^BOOL { return atomic_load_explicit(&bgOk, memory_order_acquire); },
                     2.0, "off-main clipboard round-trip with NSApp");
 
+    /* Rich text: one item with every form given, in order; the text is required and forms may be absent. */
+    const uint8_t rText[] = "caf\xc3\xa9", rHtml[] = "<meta charset=\"utf-8\"><b>caf\xc3\xa9</b>", rMd[] = "**caf\xc3\xa9**";
+    CHECK(blood_ui_desktop_clipboard_write_rich(NULL, 0, rHtml, 1, rMd, 1) == BLOOD_DESKTOP_ERR_INVALID_ARG, "rich without text");
+    CHECK(blood_ui_desktop_clipboard_write_rich(rText, 5, NULL, 1, NULL, 0) == BLOOD_DESKTOP_ERR_INVALID_ARG, "rich NULL html");
+    CHECK(blood_ui_desktop_clipboard_write_rich(rText, 5, rHtml, BLOOD_DESKTOP_MAX_CLIPBOARD_PNG_BYTES, NULL, 0) ==
+              BLOOD_DESKTOP_ERR_INVALID_ARG, "rich over cap");
+    pb.dataByType[NSPasteboardTypePNG] = [NSData dataWithBytes:pngBytes length:sizeof(pngBytes)];
+    CHECK(blood_ui_desktop_clipboard_write_rich(rText, sizeof(rText) - 1, rHtml, sizeof(rHtml) - 1, rMd, sizeof(rMd) - 1) ==
+              BLOOD_DESKTOP_OK, "write rich ok");
+    CHECK(pb.dataByType.count == 0 && pb.writtenObjects.count == 1, "rich is one item and clears prior data");
+    NSPasteboardItem *richItem = pb.writtenObjects[0];
+    CHECK([richItem.types isEqualToArray:(@[@"public.utf8-plain-text", @"public.html", @"net.daringfireball.markdown"])], "rich types");
+    CHECK([[richItem stringForType:NSPasteboardTypeString] isEqualToString:@"café"], "rich text");
+    CHECK([[richItem stringForType:NSPasteboardTypeHTML] isEqualToString:@"<meta charset=\"utf-8\"><b>café</b>"], "rich html");
+    CHECK([[richItem stringForType:@"net.daringfireball.markdown"] isEqualToString:@"**café**"], "rich markdown");
+    CHECK(blood_ui_desktop_clipboard_write_rich(rText, 5, NULL, 0, rMd, sizeof(rMd) - 1) == BLOOD_DESKTOP_OK, "rich without html");
+    richItem = pb.writtenObjects[0];
+    CHECK([richItem.types isEqualToArray:(@[@"public.utf8-plain-text", @"net.daringfireball.markdown"])], "rich types without html");
+    pb.writeObjectsReturnsNo = YES;
+    CHECK(blood_ui_desktop_clipboard_write_rich(rText, 5, NULL, 0, NULL, 0) == BLOOD_DESKTOP_ERR_FAILED, "rich writeObjects NO");
+    pb.writeObjectsReturnsNo = NO;
+
     /* nil pasteboard fails closed. */
     blood_ui_desktop_test_set_pasteboard(nil);
     CHECK(blood_ui_desktop_clipboard_read_files(&tok, &len) == BLOOD_DESKTOP_ERR_FAILED, "nil pb read files");
     CHECK(blood_ui_desktop_clipboard_write_files(dummy, sizeof(dummy)) == BLOOD_DESKTOP_ERR_FAILED, "nil pb write files");
     CHECK(blood_ui_desktop_clipboard_read_png(&tok, &len) == BLOOD_DESKTOP_ERR_FAILED, "nil pb read png");
     CHECK(blood_ui_desktop_clipboard_write_png(pngBytes, sizeof(pngBytes)) == BLOOD_DESKTOP_ERR_FAILED, "nil pb write png");
+    CHECK(blood_ui_desktop_clipboard_write_rich(rText, 5, NULL, 0, NULL, 0) == BLOOD_DESKTOP_ERR_FAILED, "nil pb write rich");
 }
 
 static void test_shared_url_vectors_and_opener(void) {

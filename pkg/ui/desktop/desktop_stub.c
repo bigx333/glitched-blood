@@ -119,3 +119,14 @@ int32_t blood_ui_desktop_clipboard_write_png(const uint8_t *png, uint64_t png_le
     (void)png_len;
     return BLOOD_DESKTOP_ERR_UNSUPPORTED;
 }
+
+int32_t blood_ui_desktop_clipboard_write_rich(const uint8_t *text, uint64_t text_len, const uint8_t *html, uint64_t html_len,
+                                              const uint8_t *markdown, uint64_t markdown_len) {
+    (void)text;
+    (void)text_len;
+    (void)html;
+    (void)html_len;
+    (void)markdown;
+    (void)markdown_len;
+    return BLOOD_DESKTOP_ERR_UNSUPPORTED;
+}

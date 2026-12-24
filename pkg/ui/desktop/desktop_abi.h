@@ -203,6 +203,18 @@ int32_t blood_ui_desktop_clipboard_write_png(
     const uint8_t *png, uint64_t png_len
 );
 
+/* Writes UTF-8 text (required) with its HTML and Markdown forms (absent when empty) to the system
+ * clipboard as one item, clearing prior contents. All together at most
+ * `BLOOD_DESKTOP_MAX_CLIPBOARD_PNG_BYTES`. macOS only; elsewhere returns UNSUPPORTED.
+ *
+ * Threading (macOS): same off-main-thread `NSApp` guard as `blood_ui_desktop_clipboard_read_files`.
+ */
+int32_t blood_ui_desktop_clipboard_write_rich(
+    const uint8_t *text, uint64_t text_len,
+    const uint8_t *html, uint64_t html_len,
+    const uint8_t *markdown, uint64_t markdown_len
+);
+
 #ifdef __cplusplus
 }
 #endif

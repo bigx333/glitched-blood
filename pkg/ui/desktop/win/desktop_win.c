@@ -1338,6 +1338,17 @@ int32_t blood_ui_desktop_clipboard_write_png(const uint8_t *png, uint64_t png_le
 
 // ---- Unsupported desktop integrations ----
 
+int32_t blood_ui_desktop_clipboard_write_rich(const uint8_t *text, uint64_t text_len, const uint8_t *html, uint64_t html_len,
+                                              const uint8_t *markdown, uint64_t markdown_len) {
+    (void)text;
+    (void)text_len;
+    (void)html;
+    (void)html_len;
+    (void)markdown;
+    (void)markdown_len;
+    return BLOOD_DESKTOP_ERR_UNSUPPORTED;
+}
+
 int32_t blood_ui_desktop_set_dock_badge(uint32_t has_label, const uint8_t *label, uint64_t label_len) {
     if (has_label == 0u && label_len != 0u) return BLOOD_DESKTOP_ERR_INVALID_ARG;
     if (has_label != 0u && !desktop_validate_utf8_no_nul(label, label_len, BLOOD_DESKTOP_MAX_INPUT_BYTES)) {
