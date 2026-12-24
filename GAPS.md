@@ -9,3 +9,4 @@
 | `app/secrets` | A secret file that isn't UTF-8 is refused instead of read; the vault can then neither add to nor forget that thread, but `delete` works | Values are `str`; reading it loosely would write a damaged value back | `internal/daemon/secrets/secrets.go` |
 | `app/lifecycle`, `app/cliupdate` | Environment variables that aren't UTF-8 aren't passed to the daemon or an updater | `std.sys.Command.env` is text | `internal/daemon/lifecycle/manager.go`, `internal/daemon/cliupdate/runner.go` |
 | `app/annotate` | A cropped screenshot is always written as 8-bit RGBA | `pkg/image` decodes to RGBA8 only | `internal/annotate/crop.go` |
+| `app/git`, `app/ptyhost` | Child processes don't get environment variables whose value isn't UTF-8 (Go passes the raw bytes) | `std.sys.Command` and `pty.EnvPolicy` take text | `internal/daemon/runtime/git/runner.go`, `internal/daemon/runtime/pty/manager.go` |
