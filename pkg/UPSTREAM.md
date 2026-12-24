@@ -92,6 +92,13 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - New: `ui/size.blood` (`View.on_size`, `Scene.settle_sizes`, `SizeDriver`), `ui/size_tests.blood`, `ui/app/size_tests.blood`.
 - Hook: `SizeDriver` between the step and the present in `ui/window/run.blood` and `ui/app/runner.blood`, each with a `Sizing` stage; `InputDriver.begin_size` in `ui/step.blood`, an input probe under a key of its own; `Mark.known` in `ui/view.blood` and `ui/slab/memo.blood`.
 
+### ui: secret fields
+
+- New: `ui/field/secret.blood`, `ui/secret_tests.blood`, `ui/mac/secure_mac.inc`; `check_secure` in `ui/mac/nova_smoke_mac.m`, which `ui/nova_mac_tests.blood` builds with `UI_NOVA_TEST` to count the calls without making them. `nova_smoke --secure-real`, by hand, makes them.
+- A secret field is declared as bullets, in `declare_field_styled`, and `take_field_change` turns a change against them into one against the text. So nothing after the declaration has the text to leak. The top bit of `FieldBinding.text_rev` tells the two apart.
+- Hook, Blood: `FieldSpec.secret`, `FieldBinding.secret` and wiping in `SimpleFieldBook` in `ui/view.blood`; `TextField.secret` and `FieldChange.secret` in `ui/field/`; no copy, no preedit and `ImeCursor.secret_at` in `ui/slab/field.blood`; `SECURE` in `ui/a11y.blood`. `ImeCursor.pad` is 1 for a secret field.
+- Hook, `ui/mac/shell_mac.m`: `secure_sync` where a window becomes or stops being key, closes or is adopted, and in `blood_ui_set_ime_cursor`; no text for input methods. `ui/mac/a11y_mac.m`: the secure subrole.
+
 ### ui: popovers drawn beside their button
 
 - New: `ui/popover_tests.blood`.

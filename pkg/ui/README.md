@@ -256,6 +256,8 @@ ui.kit.button(mut v, "save", "Save", ui.kit.ButtonStyle { kind: .Primary }, .Dar
 
 It also has accordions, avatars, badges, cards, checkboxes, dialogs, dividers, drawers, menus, popovers, progress bars and meters, radio groups, segmented controls, selects, skeletons, sliders, spinners, tabs, toasts and tooltips.
 
+`ui.FieldSpec { secret: true }` is for passwords and keys, with `v.field` and `v.text_field` alike. The field shows a bullet for each character, and its text reaches only its own state and the message about a change: not the frame, measuring, accessibility, input methods or the clipboard. Copy and Cut do nothing. On macOS, secure keyboard entry is on while its window is key and the caret is in it. Draw it with `secret: false` to show the text. `v.field` overwrites the text and its history when the field leaves the view; an app that keeps the `ui.TextField` calls `wipe` when it is done, and looks after the copies it makes itself.
+
 ## Screen readers
 
 Text and buttons speak their own text and a field its label. `v.name(text)` names anything else, such as a row of icons or an image, and `v.describe(flags, value)` adds a value and state such as `ui.CHECKED`. Like `v.on_click`, both go first inside a container or right after a node.

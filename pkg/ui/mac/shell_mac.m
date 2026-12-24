@@ -1173,6 +1173,7 @@ static inline const UiOverlayRect *shell_overlay_rects_locked(const MacShell *s)
 }
 
 #include "surface_order_mac.inc"
+#include "secure_mac.inc"
 
 static bool shell_overlay_has_hits(MacShell *s) {
     if (!s) return false;
@@ -1777,7 +1778,7 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
 - (nullable NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range actualRange:(nullable NSRangePointer)actualRange {
     if (actualRange) *actualRange = NSMakeRange(NSNotFound, 0);
     BORROW_SHELL(s, self.shellHandle);
-    if (!s || range.location == NSNotFound) return nil;
+    if (!s || range.location == NSNotFound || shell_is_secret(s)) return nil;
     ImePreeditSnap snap;
     snapshot_ime_preedit(s, &snap);
     if (snap.len == 0u) return nil;
@@ -1975,6 +1976,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
             post_wakeup_event();
         }
     }
+    secure_sync();
     if (resync) sync_close_menu_for_key_window(win);
 }
 - (void)windowDidBecomeKey:(NSNotification *)n {
@@ -1990,6 +1992,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
             post_wakeup_event();
         }
     }
+    secure_sync();
     if (have) sync_close_menu_item(tabbed);
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
@@ -4368,6 +4371,8 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
     bool deactivated = false;
     pthread_mutex_lock(&s->mu);
     deactivated = (s->ime_cursor.active != 0u && next.active == 0u);
+    bool was_secret = s->ime_cursor.active != 0u && s->ime_cursor.pad != 0u;
+    bool secret = next.active != 0u && next.pad != 0u;
     s->ime_cursor = next;
     if (next.active == 0u) {
         s->ime_preedit_len = 0u;
@@ -4382,6 +4387,10 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
         @autoreleasepool {
             [s->metal_view.inputContext discardMarkedText];
         }
+    }
+    if (secret != was_secret && !s->headless) {
+        @autoreleasepool { secure_input_sources(s, secret); }
+        secure_sync();
     }
     return 1u;
 }
@@ -4865,6 +4874,7 @@ static void finish_close_shell(MacShell *s) {
         @autoreleasepool {
             detach_appkit(s);
         }
+        secure_sync();
     }
     pthread_mutex_lock(&s->a11y_mu);
     ui_mac_a11y_destroy(s->a11y);
@@ -4983,6 +4993,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
 
     @autoreleasepool {
         if (!s->headless) {
+            secure_input_sources(s, false);
+            secure_sync();
             s->left_drag_sibling = nil;
             if (s->window) {
                 pthread_mutex_lock(&s->a11y_mu);

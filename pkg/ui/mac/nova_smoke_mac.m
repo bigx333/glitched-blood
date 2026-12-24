@@ -4,6 +4,7 @@
 #error "pkg/ui/mac requires -fobjc-arc"
 #endif
 #import <Cocoa/Cocoa.h>
+#import <Carbon/Carbon.h>
 #include <math.h>
 #include <objc/runtime.h>
 #include <stdio.h>
@@ -380,6 +381,122 @@ static bool check_app(const char *self_path) {
     return true;
 }
 
+// ---- Secret fields ----------------------------------------------------------------------------
+
+extern int (*ui_test_secure_call)(bool on);
+extern uint64_t ui_test_key_host;
+static int g_secure_on_calls, g_secure_off_calls;
+static bool g_secure_state;
+
+static int count_secure(bool on) {
+    // Each call must change something: an extra one would leave the machine's own count off by one.
+    if (on == g_secure_state) return fprintf(stderr, "secure entry turned %s twice\n", on ? "on" : "off"), abort(), 1;
+    g_secure_state = on;
+    if (on) g_secure_on_calls++; else g_secure_off_calls++;
+    return 0;
+}
+
+static void set_caret(uint64_t host, bool active, bool secret) {
+    UiImeCursor c = { .x = 10, .y = 10, .w = 1.5f, .h = 16, .active = active, .pad = secret };
+    (void)blood_ui_set_ime_cursor(host, &c, 1);
+}
+
+// Tells `host`'s delegate it became or stopped being key, as AppKit would.
+static void set_key(uint64_t host, bool key) {
+    ui_test_key_host = key ? host : 0uLL;
+    NSWindow *win = window_of(host);
+    NSNotification *n = [NSNotification notificationWithName:key ? NSWindowDidBecomeKeyNotification : NSWindowDidResignKeyNotification object:win];
+    if (key) [win.delegate windowDidBecomeKey:n];
+    else [win.delegate windowDidResignKey:n];
+}
+
+static bool check_secure(void) {
+    ui_test_secure_call = count_secure;
+    uint64_t a = open_hidden(300, 200), b = open_hidden(300, 200);
+    CHECK(a && b, "open");
+    set_caret(a, true, true);
+    CHECK(!g_secure_state, "on in a window that isn't key");
+    set_key(a, true);
+    CHECK(g_secure_state && g_secure_on_calls == 1, "key window: %d", g_secure_on_calls);
+    set_caret(a, true, true);
+    set_key(a, true);
+    CHECK(g_secure_on_calls == 1, "again: %d", g_secure_on_calls);
+    CHECK([metal_view_of(a).inputContext.allowedInputSourceLocales isEqual:@[NSAllRomanInputSourcesLocaleIdentifier]], "input sources");
+    // Input methods are told nothing, not even of a dead key.
+    NSView<NSTextInputClient> *mv = (NSView<NSTextInputClient> *)metal_view_of(a);
+    [mv setMarkedText:@"´" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+    CHECK([mv attributedSubstringForProposedRange:NSMakeRange(0, 5) actualRange:NULL] == nil, "text for input methods");
+    [mv unmarkText];
+    // To an ordinary field, back, to no field.
+    set_caret(a, true, false);
+    CHECK(!g_secure_state && metal_view_of(a).inputContext.allowedInputSourceLocales == nil, "ordinary field");
+    set_caret(a, true, true);
+    CHECK(g_secure_state, "back");
+    set_caret(a, false, false);
+    CHECK(!g_secure_state, "no field");
+    // The window stops being key, and is again.
+    set_caret(a, true, true);
+    set_key(a, false);
+    CHECK(!g_secure_state, "not key");
+    set_key(a, true);
+    CHECK(g_secure_state, "key again");
+    // Another window of ours becomes key: its field decides.
+    set_key(b, true);
+    CHECK(!g_secure_state, "other window");
+    set_caret(b, true, true);
+    CHECK(g_secure_state, "other window's secret field");
+    blood_ui_close(b);
+    CHECK(!g_secure_state, "closed while on");
+    set_key(a, true);
+    CHECK(g_secure_state, "first window again");
+    blood_ui_close(a);
+    CHECK(!g_secure_state && g_secure_on_calls == g_secure_off_calls, "%d on, %d off", g_secure_on_calls, g_secure_off_calls);
+
+    // Assistive technology sees a secure text field.
+    uint64_t c = open_hidden(300, 200);
+    UiA11yNode node = { .id = 7, .w = 100, .h = 20, .label_len = 5, .role = 8, .flags = UI_A11Y_FLAG_SECURE };
+    CHECK(blood_ui_a11y_update(c, &node, 1, NULL, 0, (const uint8_t *)"Token", 5, 7, 1), "a11y update");
+    id el = metal_view_of(c).accessibilityChildren.firstObject;
+    CHECK([[el accessibilitySubrole] isEqual:NSAccessibilitySecureTextFieldSubrole] && [[el accessibilityRole] isEqual:NSAccessibilityTextFieldRole], "subrole");
+    CHECK([el accessibilityValue] == nil && [[el accessibilityLabel] isEqual:@"Token"], "value");
+    blood_ui_close(c);
+    ui_test_secure_call = NULL;
+    printf("secure=ok ");
+    return true;
+}
+
+static int say_secure(bool on) { printf(on ? "on " : "off "); fflush(stdout); return 0; }
+
+// Ends the process while its key window is in a secret field.
+static int secure_exit(void) {
+    ui_test_secure_call = say_secure;
+    uint64_t host = open_hidden(300, 200);
+    set_caret(host, true, true);
+    set_key(host, true);
+    exit(0);
+}
+
+// By hand only: `nova_smoke --secure-real` shows a key window for a moment and uses the real thing.
+static int secure_real(void) {
+    if (IsSecureEventInputEnabled()) { printf("already on: another app has it\n"); return 2; }
+    uint64_t host = open_hidden(200, 80);
+    blood_ui_set_visible(host, 1);
+    for (int i = 0; i < 50 && !window_of(host).isKeyWindow; i++) { drain(host); CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true); }
+    bool key = window_of(host).isKeyWindow;
+    set_caret(host, true, true);
+    bool on = IsSecureEventInputEnabled();
+    set_caret(host, true, false);
+    bool off = !IsSecureEventInputEnabled();
+    set_caret(host, true, true);
+    bool again = IsSecureEventInputEnabled();
+    blood_ui_set_visible(host, 0);
+    drain(host);
+    bool hidden = !IsSecureEventInputEnabled();
+    blood_ui_close(host);
+    printf("key=%d on=%d off=%d again=%d hidden=%d closed=%d\n", key, on, off, again, hidden, !IsSecureEventInputEnabled());
+    return key && on && off && again && hidden ? 0 : 1;
+}
+
 static int second_instance(const char *name) {
     NSMutableData *args = [NSMutableData data];
     put_u32(args, 2);
@@ -403,9 +520,12 @@ int main(int argc, char **argv) {
         if (argc == 3 && strcmp(argv[1], "--second") == 0) return second_instance(argv[2]);
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        if (argc == 2 && strcmp(argv[1], "--secure-exit") == 0) return secure_exit();
+        if (argc == 2 && strcmp(argv[1], "--secure-real") == 0) return secure_real();
         bool ok = check_pointer();
         ok = check_text_style() && ok;
         ok = check_app(argv[0]) && ok;
+        ok = check_secure() && ok;
         printf("done=%d\n", ok);
         return ok ? 0 : 1;
     }

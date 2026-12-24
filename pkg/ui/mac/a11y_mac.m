@@ -128,6 +128,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 - (NSAccessibilitySubrole)accessibilitySubrole {
     if (self.roleRaw == UI_A11Y_ROLE_LIST_ITEM) return NSAccessibilityTableRowSubrole;
     if (self.roleRaw == UI_A11Y_ROLE_DIALOG) return NSAccessibilityDialogSubrole;
+    if (self.roleRaw == UI_A11Y_ROLE_TEXT_FIELD && (self.flagsRaw & UI_A11Y_FLAG_SECURE) != 0u) return NSAccessibilitySecureTextFieldSubrole;
     return nil;
 }
 
