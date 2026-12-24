@@ -7,6 +7,7 @@ The desktop window. One package per area, joined by `window`:
 | `backend` | The services jobs use: `Backend` (calls to the hub), `Desk` (the Mac), `Hubs`. `Backend.Memory` scripts them in tests |
 | `state` | `AppState`: what more than one area reads, and the rules that keep it right |
 | `shell`, `tile`, `composer`, `thread`, `visuals`, `panes`, `pages`, `settings` | The areas |
+| `app/nova/live` | One more area without views: reads the hub's data, follows its events |
 | `window` | `Root`: every area's state, message and job in one; where each view goes; the loop and its worker threads |
 | `fixture`, `demo` | The original gallery's data, and the window over it without a hub |
 | `usage`, `wind` | Drawing used by areas, without state of its own |
@@ -25,6 +26,8 @@ The desktop window. One package per area, joined by `window`:
 | `sync(app, s, cx)` | Runs after every message: loads what came into view. Keep it cheap: compare `app.rev([...])` with the last one seen |
 | `next_frame(app, s, now_ns)` | When the area next moves by itself. `.None` at rest, so the window sleeps |
 | `run(job)` | Does a job on a worker thread and returns a message |
+| `lay_out(app, s, room, measure)` | In `layout.blood`. Lays out rich text with the real window's widths, before each frame. Must cost nothing while nothing changed. `room` is the page's size, `app.pane_room(…)` a pane's |
+| `ime_cursor(app, s, measure)` | In `layout.blood`. The caret of a focused rich text `Editor`; without it, dead keys and input methods don't work there |
 
 Views are plain functions in the area's other files: `draw(app, s, t, …, mut v: ui.View<Msg>)`. They read, and never change anything.
 
@@ -67,7 +70,7 @@ Nothing changes in `window`. `thread/area.blood` is a complete small example wit
 - **The Mac.** Add a function to `Desk` rather than calling an API from a view or `on`.
 - **Focus.** `cx.cmds.focus(id)`. `nova.ui.state.place(…)` and `app.pane_place(…)` give the ID an area's keys start from. A control not drawn yet gets the focus once it is.
 - **Shortcuts** go in `state/shortcuts.blood` and `shell/shortcuts.blood`. A dialog over the window turns off keys declared below it, so `window` declares these above everything.
-- **Clock.** `app.now` is the wall clock, for ages; `t.now_ns` is for motion. Nothing else reads a clock.
+- **Clock.** `app.now` is the wall clock, for ages. `app.motion_ns` is the one frames are drawn on, the same as `t.now_ns`: stamp with it what a view animates from. Nothing else reads a clock.
 - **Look.** `t` carries the colors, reduced motion and, in pictures, a frozen clock. Switching light and dark is only a different `t`.
 
 ## Speed
@@ -96,9 +99,9 @@ What each area reads, for a memo or for `sync`:
 ```sh
 cd "$(tools/scratch.sh <area> app/ui/<area>)"
 export BLOOD_DB=/tmp/nova-port/<area>/store
-blood test app/ui/<area>
-blood build nova.gallery.main --dev -o /tmp/nova-port/<area>/gallery
-blood build nova.ui.demo.main --dev -o /tmp/nova-port/<area>/demo
+<repo>/tools/blood test app/ui/<area>
+<repo>/tools/blood build nova.gallery.main --dev -o /tmp/nova-port/<area>/gallery
+<repo>/tools/blood build nova.ui.demo.main --dev -o /tmp/nova-port/<area>/demo
 cd <repo>
 /tmp/nova-port/<area>/gallery --dump --only issues /tmp/nova-port/<area>/out     # then nova.parity, see app/parity/README.md
 /tmp/nova-port/<area>/demo th-chat                                              # a real window; --light, or no thread for Home
@@ -112,7 +115,7 @@ All 39 app scenes of the original are in `app/gallery/app_scenes.blood`, with it
 g.scene(95, "threads-filtered", { dark => d.scene(dark) }) { mut s => go(mut s, .Threads); s.click("Filter threads"); s.type_text("relay") }
 ```
 
-`change(mut s) { mut app => … }` sets up shared state. `fixture/data.json` comes from the original (`fixture/original/dump.sh`); answers to other calls go in `ANSWERS` in `fixture/fixture.blood`. A call without one fails, as in the original's gallery.
+`change(mut s) { mut app => … }` sets up shared state. A scene draws `next_frame` when it's due, as the window does. `fit(mut s)` runs `lay_out`; `change` does it, and a script that types or clicks can call it again. `fixture/data.json` comes from the original (`fixture/original/dump.sh`); answers to other calls go in `ANSWERS` in `fixture/fixture.blood`. A call without one fails, as in the original's gallery.
 
 **Test an area** by calling `on` and reading the state, or draw it with `ui.Scene`, as `window/window_tests.blood` does for the whole window.
 
