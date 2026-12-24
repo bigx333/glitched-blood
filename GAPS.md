@@ -17,7 +17,10 @@ Nothing stands in the way of these. The row goes with the fix.
 | `app/server` | The check for CLI updates in the background looks at this machine only, not at connected hosts. One the user asks for does both | `announce_cli_updates` doesn't ask them | `internal/daemon/server/handlers_cliupdate.go` |
 | `app/server` | A host that hangs delays news of subagents on other hosts by 15 s, not 5 | `poll_peers` has no limit of its own | `internal/daemon/server/subagent_peers.go` |
 | `app/rpc` | What follows `invalid params: ` in an error is worded differently, and so is the refusal of a request to `/api/pool/relay` that is no WebSocket | `nova.protocol.json_syntax_error` and `json_type_error` have Go's words, but aren't used here yet; the other text is of Go's WebSocket library | `internal/daemon/server/handlers.go`, `handlers_pool_relay.go` |
-| `app/ui/visuals` | A visual that sends a prompt while the agent works doesn't say `Prompt queued` | The answer of `message.send` isn't looked at | `cmd/nova/visuals.go` |
+| `app/ui/thread` | The header has no button for the thread's browser | It waits for `AppState.browser_toggle`, which is being written | `internal/ui/thread/timeline.go` |
+| `app/ui/thread` | A message's exact time, and what the header's title and lamps say on hover, reach assistive technology but show no tooltip | It waits for `v.tip`, which is being written | `internal/ui/thread/timeline.go` |
+| `app/ui/thread` | Copying a selection from a message puts plain text on the clipboard, without the HTML beside it | `Desk.copy_text` takes text only; `ui.desktop` can do both since 848d062 | `internal/ui/markdown/view.go` |
+| `app/ui/visuals` | HTML pages in a chat show as a card that opens them, not live | The window has to call `nova.ui.visuals.step_pages` and provide the web views, which is being written | `internal/ui/visuals/pool.go` |
 
 ## Reaching other machines and services
 
@@ -63,6 +66,7 @@ Nothing stands in the way of these. The row goes with the fix.
 | `app/theme/sound` | Sounds play on macOS only | The original's audio library also plays on Linux and Windows; `pkg/audio` has no output, so `sound_mac.c` is ours | `internal/ui/theme/sound.go` |
 | `app/ui/pictures` | An SVG shown as a picture lacks its text, `<style>` rules, radial gradients, masks and filters, and doesn't follow light and dark | `pkg/svg` doesn't draw them | `internal/ui/visuals/image_view.go` (MyGo's `ui.ParseSVG`) |
 | `app/ui/state` | A shortcut on the Insert key does nothing | `ui.KeyIn` has no such key | `internal/ui/state/shortcuts.go` |
+| `app/ui/visuals` | A slider's knob doesn't grow into a lens of glass while it is held | The glass effect is the toolkit's own drawing there; `pkg/ui` has none for a control | MyGo's `ui/slider.go` |
 | `app/ui/visuals` | A visual that the hub can't send isn't read from this Mac's data folder instead | `Backend.download_visual` takes no path; only daemons older than its route need it | `cmd/nova/visuals.go` |
 
 ## Text and diagrams
