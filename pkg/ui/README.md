@@ -119,6 +119,7 @@ v.col("list", ui.Box { gap: 4.0 }) { mut v =>
 |---|---|
 | `v.col(key, box)` | top to bottom |
 | `v.row(key, box)` | left to right |
+| `v.wrap(key, box, line_gap)` | left to right, onto more lines when they don't fit (a negative `line_gap` means `box.gap`) |
 | `v.stack(key, box)` | on top of each other |
 | `v.scroll(key, box)` | in a scrolling column |
 | `v.grid(key, box, cols)` | in columns of `ui.GridTrack.Fixed`, `.Fr` or `.Auto` |

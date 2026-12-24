@@ -37,6 +37,11 @@ Backported from upstream `origin/dev` (`7d6d509`), same fields, defaults and wir
 - Hook, `ui/mac/{shell_mac.m,ui_abi.h}`: `blood_ui_set_render_options`.
 - Hook, Blood: `Style.shadows`; `quad_reach`, `surface_reach` and `emit_surface` in `ui/gpu/encode.blood`; `shadow_quad` in `ui/gpu/abi.blood`; the matching test in `ui/inspect/layout_lint.blood`.
 
+### ui: wrapping rows
+
+- New: `ui/slab/wrap.blood` (`View.wrap`), `ui/wrap_tests.blood`.
+- Hook: `Kind.Wrap` in `ui/slab/slab.blood`; one arm in each pass of `ui/slab/layout.blood`; the kind lists in `ui/a11y.blood` and `ui/slab/memo_layout.blood`.
+
 ### Known upstream test failure here
 
 `ui.rounded_clip_tests.rounded_clip_abi_nested_hit_and_metal` reads `tools/ui-preview/build.sh`, which we don't vendor.
