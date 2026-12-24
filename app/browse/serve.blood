@@ -1,0 +1,391 @@
+/// What the UI thread does for the pages and for other threads.
+namespace nova.browse
+
+/// Why a call of an agent's got nothing done, in words for the agent.
+@derive(Eq)
+priv struct Refusal { message: str }
+
+priv fn refusal(message: str) -> Refusal { Refusal { message: message.clone() } }
+
+/// Does the work that waits, and returns the next thing for the app to do; `.None` once there is
+/// nothing left.
+pub fn Tabs.next(mut t: Tabs) -> Option<Notice> needs { Pages, Remote, std.sys.Clock } {
+    loop {
+        if t.notices.pop_front() is .Some(n) { return .Some(n) }
+        end_leases(mut t)
+        close_unleased(mut t)
+        if Pages.next() is .Some(e) { t.hear(e); continue }
+        let Request { ticket, ask } = Remote.take() ?? return t.notices.pop_front()
+        // The caller may have given up since.
+        if Remote.is_awaited(ticket) { t.serve(ticket, move ask) }
+    }
+}
+
+// ---- What pages tell ------------------------------------------------------------------------
+
+priv fn tab_of(t: Tabs, page: PageId) -> Option<u64> { t.all.find_index({ x => x.page == .Some(page) }) }
+
+priv fn Tabs.hear(mut t: Tabs, e: Event) needs { Pages, Remote } {
+    match e {
+        .Evaluated { request, answer } => end_call(mut t, request, .Evaluated(answer.clone())),
+        .Captured { request, answer } => end_call(mut t, request, .Captured(answer.clone())),
+        .Navigated { page, url } => {
+            let i = tab_of(t, page) ?? return
+            t.stop_annotating(t.all[i].id, true)
+            if !url.is_empty() { arrive(mut t, i, url) }
+        },
+        .Titled { page, title } => {
+            let i = tab_of(t, page) ?? return
+            t.all[i].title = title.trim().clone()
+            t.rev += 1
+            t.notices.push_back(.Retitled { tab: t.all[i].id })
+        },
+        .Failed { page, why, .. } => {
+            let i = tab_of(t, page) ?? return
+            t.all[i].has_failed = true
+            t.all[i].error = why.clone()
+            t.all[i].is_loading = false
+            t.rev += 1
+        },
+        .Opened { page, url } => {
+            let i = tab_of(t, page) ?? return
+            if normal_url(url).is_empty() { return }
+            let thread = t.all[i].thread.clone()
+            let id = t.open(thread, url)
+            let _ = t.ensure_page(id)
+        },
+        .Changed { page } => {
+            let i = tab_of(t, page) ?? return
+            t.all[i].is_loading = Pages.state(page).loading
+            t.rev += 1
+        },
+    }
+}
+
+priv fn end_call(mut t: Tabs, request: u64, move a: Answer) needs { Remote } {
+    let i = t.calls.find_index({ c => c.request == request }) ?? return
+    let call = t.calls.try_remove(i) ?? return
+    Remote.answer(call.ticket, move a)
+}
+
+// ---- What other threads ask -----------------------------------------------------------------
+
+priv fn Tabs.serve(mut t: Tabs, ticket: u64, move ask: Ask) needs { Pages, Remote, std.sys.Clock } {
+    let a: Answer = match ask {
+        .Eval { page, js } => return start_call(mut t, ticket, page, Pages.eval(page, js)),
+        .Capture { page } => return start_call(mut t, ticket, page, Pages.capture(page)),
+        .Turn { tab, token } => {
+            t.turns.push(Turn { tab, token, ticket })
+            return begin_turns(mut t)
+        },
+        .EndTurn { token } => {
+            t.turns.retain { x => x.token != token }
+            return begin_turns(mut t)
+        },
+        .Tabs { thread, args } => answer_tab(try t.manage(thread, args)),
+        .List { thread } => .Text(t.list(thread)),
+        .Lease { thread, tab, shows } => answer_held(try t.lease(thread, tab, shows)),
+        .Navigate { thread, args } => answer_held(try t.lead(thread, args)),
+        .Act { thread, ref } => answer_held(try t.lease_ref(thread, ref)),
+        .Scroll { thread, ref, tab } => answer_held(try t.lease_scroll(thread, ref, tab)),
+        .Show { tab } => { t.show(tab); .Done },
+        .Warm { tab, on } => match t.index(tab) {
+            .Some(i) => {
+                t.all[i].is_warm = on
+                t.rev += 1
+                .Done
+            },
+            .None => .Refused("Tab $tab was closed."),
+        },
+        .Look { tab } => match t.index(tab) {
+            .Some(i) => .Look { is_loading: t.state(tab).loading, has_failed: t.all[i].has_failed, url: t.all[i].url.clone() },
+            .None => .Refused("Tab $tab was closed."),
+        },
+        .OpenedSince { last } => {
+            let out = ""
+            for x in t.all { if x.id > last { out.push("The page opened tab ${x.id} at ${x.url}.\n") } }
+            .Text(out)
+        },
+        .Keep { tab, snapshot } => { t.keep(tab, snapshot); .Done },
+    }
+    Remote.answer(ticket, move a)
+}
+
+/// The engine numbers its answers from 1; 0 is a page that has closed.
+priv fn start_call(mut t: Tabs, ticket: u64, page: PageId, request: u64) needs { Remote } {
+    if request == 0 { Remote.answer(ticket, .Refused("The page closed.")) }
+    else { t.calls.push(Call { request, ticket, page }) }
+}
+
+priv fn answer_held(r: Result<Held, Refusal>) -> Answer {
+    match r { .Ok(h) => .Tab(h.clone()), .Err(e) => .Refused(e.message.clone()) }
+}
+
+priv fn answer_tab(r: Result<Option<Held>, Refusal>) -> Answer {
+    match r { .Ok(.Some(h)) => .Tab(h.clone()), .Ok(.None) => .Done, .Err(e) => .Refused(e.message.clone()) }
+}
+
+/// Lets the first caller waiting for each tab run its scripts.
+priv fn begin_turns(mut t: Tabs) needs { Remote } {
+    let i: u64 = 0
+    while i < t.turns.len() {
+        let x = t.turns[i].clone()
+        if x.has_begun { i += 1; continue }
+        if !Remote.is_awaited(x.ticket) { let _ = t.turns.try_remove(i); continue }
+        let is_free = true
+        for j in 0..i { if t.turns[j].tab == x.tab { is_free = false } }
+        if is_free {
+            t.turns[i].has_begun = true
+            Remote.answer(x.ticket, .Done)
+        }
+        i += 1
+    }
+}
+
+/// Keeps the tab's latest snapshot, which its refs are of, and its address, which a page may have
+/// changed within its document.
+priv fn Tabs.keep(mut t: Tabs, id: i64, s: nova.webtarget.Snapshot) {
+    let i = t.index(id) ?? return
+    match t.snapshots.find_index({ x => x.0 == id }) {
+        .Some(k) => { if t.snapshots[k].1.epoch <= s.epoch { t.snapshots[k] = (id, s.clone()) } },
+        .None => t.snapshots.push((id, s.clone())),
+    }
+    if !is_other_route(t.all[i].url, s.url) { return }
+    arrive(mut t, i, s.url)
+    if !s.title.is_empty() { t.all[i].title = s.title.trim().clone() }
+}
+
+/// Whether `now` is another address of the site at `was`.
+priv fn is_other_route(was: str, now: str) -> bool {
+    if was.is_empty() || now.is_empty() || was == now { return false }
+    let a = nova.protocol.parse_url(was) catch { _ => return false }
+    let b = nova.protocol.parse_url(now) catch { _ => return false }
+    if a.host.is_empty() || std.text.ascii_lower_str(a.host.clone()) != std.text.ascii_lower_str(b.host.clone()) { return false }
+    if a.scheme != b.scheme || !(b.scheme == "http" || b.scheme == "https") { return false }
+    root_path(a.path) != root_path(b.path) || query_of(was) != query_of(now)
+}
+
+priv fn root_path(path: str) -> str { if path.is_empty() { "/" } else { path.clone() } }
+
+/// The query and fragment of an address, as written.
+priv fn query_of(url: str) -> (str, str) {
+    let hash = url.find("#") ?? url.len()
+    let ask = url[..hash].find("?") ?? hash
+    let fragment = if hash < url.len() { url[hash + 1..].clone() } else { "" }
+    let query = if ask < hash { url[ask + 1..hash].clone() } else { "" }
+    (query, fragment)
+}
+
+// ---- Which tab ------------------------------------------------------------------------------
+
+/// The open tab `id`, if `thread` may use it: its own, and any for a call that names no thread.
+priv fn Tabs.reach(t: Tabs, id: i64, thread: str) -> u64 fails { Refusal } {
+    let i = t.index(id) ?? fail refusal("No tab $id is open: browser_tabs lists them.")
+    if !thread.is_empty() && t.all[i].thread != thread {
+        fail refusal("Tab $id belongs to another thread; open your own with browser_tabs action=\"new\".")
+    }
+    i
+}
+
+/// The tab a call of `thread` that names none uses. It never looks past the thread's own: the one it
+/// used last of those it leases, else the newest the user floated, else the one shown last, else its
+/// newest. A call naming no thread uses the one shown last.
+priv fn caller_tab(t: Tabs, thread: str) -> Option<i64> {
+    if thread.is_empty() { return active_tab(t) }
+    if last_leased(t, thread) is .Some(id) { return .Some(id) }
+    if user_float(t, thread) is .Some(id) && is_free(t, id, thread) { return .Some(id) }
+    if active_tab(t) is .Some(id) && is_free(t, id, thread) { return .Some(id) }
+    let out: Option<i64> = .None
+    for x in t.all { if is_free(t, x.id, thread) { out = .Some(x.id) } }
+    out
+}
+
+priv fn is_free(t: Tabs, id: i64, thread: str) -> bool {
+    let i = t.index(id) ?? return false
+    let owner = lease_of(t, id) ?? thread.clone()
+    t.all[i].thread == thread && owner == thread
+}
+
+priv fn short_id(thread: str) -> str { if thread.len() <= 8 { thread.clone() } else { std.text.from_utf8_lossy(std.bytes.of_str(thread)[..8]) } }
+
+/// Leases the tab to `thread`, or renews its lease. A call naming no thread may only use a tab
+/// nobody leases, and leases none.
+priv fn Tabs.claim(mut t: Tabs, id: i64, thread: str) needs { std.sys.Clock } fails { Refusal } {
+    if lease_of(t, id) is .Some(owner) && owner != thread {
+        fail refusal("Tab $id is leased by another thread (${short_id(owner)}); open a new tab with browser_tabs action=\"new\" instead.")
+    }
+    if thread.is_empty() { return }
+    t.leases.retain { l => l.tab != id }
+    t.leases.push(Lease { tab: id, thread: thread.clone(), until: std.sys.Clock.now() + t.lease_ns })
+    t.rev += 1
+}
+
+priv fn Tabs.leased_tab(mut t: Tabs, tab: Option<i64>, thread: str) -> i64 needs { std.sys.Clock } fails { Refusal } {
+    let id = match tab {
+        .Some(id) => { let _ = t.reach(id, thread)?; id },
+        .None => caller_tab(t, thread) ?? fail refusal("This thread has no browser tab: open one with browser_navigate or browser_tabs new."),
+    }
+    t.claim(id, thread)?
+    id
+}
+
+/// The tab with its page, made if there is none.
+priv fn Tabs.hold(mut t: Tabs, id: i64) -> Held needs { Pages } fails { Refusal } {
+    let i = t.index(id) ?? fail refusal("Tab $id was closed.")
+    let is_new = t.all[i].page is .None
+    let page = match t.ensure_page(id) {
+        .Some(p) => p,
+        .None => fail refusal(
+            if !t.all[i].error.is_empty() { "Tab $id's page could not start: ${t.all[i].error}" }
+            else if t.all[i].url.is_empty() { "Tab $id has no address yet: load one with browser_navigate." }
+            else { "The browser has no pages here." }),
+    }
+    Held { tab: id, page, url: t.all[i].url.clone(), is_new, last_tab: t.last_id }
+}
+
+priv fn web_url(typed: str) -> str fails { Refusal } {
+    let url = normal_url(typed)
+    if url.is_empty() || !nova.protocol.is_http_url(url) { fail refusal("${nova.protocol.go_quoted(typed)} is not an http or https address.") }
+    url
+}
+
+priv fn Tabs.target_thread(t: Tabs, thread: str) -> str {
+    if !thread.trim().is_empty() { return thread.trim().clone() }
+    if t.home_thread.is_empty() { "default" } else { t.home_thread.clone() }
+}
+
+// ---- The tools' steps -----------------------------------------------------------------------
+
+priv fn Tabs.lease(mut t: Tabs, thread: str, tab: Option<i64>, shows: bool) -> Held needs { Pages, std.sys.Clock } fails { Refusal } {
+    let id = t.leased_tab(tab, thread)?
+    let held = t.hold(id)?
+    if shows { t.show(id) }
+    held
+}
+
+/// `browser_tabs`, but for its list. Returns the tab a `new` opened.
+priv fn Tabs.manage(mut t: Tabs, thread: str, args: ToolArgs) -> Option<Held> needs { Pages, Remote, std.sys.Clock } fails { Refusal } {
+    match args.action {
+        "list" => (),
+        "new" => {
+            if args.url.is_empty() { fail refusal("browser_tabs new needs a url.") }
+            let url = web_url(args.url)?
+            let before = active_tab(t)
+            let id = t.open(t.target_thread(thread), url)
+            match (try t.hold(id)) {
+                .Ok(held) => {
+                    let _ = try t.claim(id, thread)
+                    return .Some(held.clone())
+                },
+                .Err(e) => {
+                    t.close(id)
+                    if before is .Some(b) { t.active = b }
+                    fail e.clone()
+                },
+            }
+        },
+        "select" => {
+            let i = t.reach(args.tab ?? fail refusal("browser_tabs select needs a tab."), thread)?
+            let id = t.all[i].id
+            t.claim(id, thread)?
+            t.all[i].float_closed = false
+            raise(mut t, i)
+            t.show(id)
+        },
+        "close" => {
+            let i = t.reach(args.tab ?? fail refusal("browser_tabs close needs a tab."), thread)?
+            let id = t.all[i].id
+            t.claim(id, thread)?
+            t.close(id)
+        },
+        "release" => {
+            match args.tab {
+                .Some(id) => {
+                    let _ = t.reach(id, thread)?
+                    if lease_of(t, id) is .Some(owner) && owner != thread {
+                        fail refusal("Tab $id is leased by another thread (${short_id(owner)}) and cannot be released by this thread.")
+                    }
+                    t.leases.retain { l => l.tab != id }
+                },
+                .None => t.leases.retain { l => l.thread != thread },
+            }
+            t.rev += 1
+            close_unleased(mut t)
+        },
+        _ => fail refusal("browser_tabs takes list, new, select, close or release, not ${nova.protocol.go_quoted(args.action)}."),
+    }
+    .None
+}
+
+priv fn Tabs.list(t: Tabs, thread: str) -> str {
+    let out = ""
+    for x in t.all {
+        if !thread.is_empty() && x.thread != thread { continue }
+        out.push("- tab ${x.id}: ${nova.protocol.go_quoted(x.label())} ${x.url}")
+        if x.id == t.active { out.push(if x.placed == .Shown { " (shown)" } else { " (shown, the pane closed)" }) }
+        if lease_of(t, x.id) is .Some(owner) { out.push(if owner == thread { " [leased]" } else { " [leased by ${short_id(owner)}]" }) }
+        out.push("\n")
+    }
+    if out.is_empty() { "No tabs are open." } else { out }
+}
+
+/// `browser_navigate`, whose arguments the caller checked.
+priv fn Tabs.lead(mut t: Tabs, thread: str, args: ToolArgs) -> Held needs { Pages, Remote, std.sys.Clock } fails { Refusal } {
+    let url = if args.url.is_empty() { "" } else { web_url(args.url)? }
+    let is_fresh = false
+    let id: i64 = if args.tab is .Some(tab) {
+        let _ = t.reach(tab, thread)?
+        tab
+    } else if url.is_empty() {
+        t.leased_tab(.None, thread)?
+    } else if caller_tab(t, thread) is .Some(own) { own } else {
+        is_fresh = true
+        t.open(t.target_thread(thread), url)
+    }
+    t.claim(id, thread)?
+    if t.index(id) is .Some(i) {
+        t.all[i].float_closed = false
+        raise(mut t, i)
+    }
+    if !url.is_empty() && !is_fresh { t.navigate(id, url) } else if args.action == "reload" { t.reload(id) }
+    let held = match (try t.hold(id)) {
+        .Ok(h) => h.clone(),
+        .Err(e) => {
+            if is_fresh { t.close(id) }
+            fail e.clone()
+        },
+    }
+    let can = t.state(id)
+    if args.action == "back" {
+        if !can.can_go_back { fail refusal("Tab $id has no page to go back to.") }
+        t.back(id)
+    } else if args.action == "forward" {
+        if !can.can_go_forward { fail refusal("Tab $id has no page to go forward to.") }
+        t.forward(id)
+    }
+    t.show(id)
+    held
+}
+
+/// The tab whose latest snapshot has `ref`, and that snapshot.
+priv fn Tabs.snapshot_of(t: Tabs, ref: str) -> (i64, nova.webtarget.Snapshot) fails { Refusal } {
+    let (epoch, _) = nova.webtarget.parse_ref(ref) catch { e => fail refusal(e.message) }
+    let i = t.snapshots.find_index({ s => s.1.epoch.to_u64() == epoch }) ?? fail refusal("$ref is from no tab's latest snapshot; take a new snapshot.")
+    t.snapshots[i].clone()
+}
+
+priv fn Tabs.lease_ref(mut t: Tabs, thread: str, ref: str) -> Held needs { Pages, std.sys.Clock } fails { Refusal } {
+    let (id, snapshot) = t.snapshot_of(ref)?
+    let _ = t.reach(id, thread)?
+    t.claim(id, thread)?
+    let held = t.hold(id)?
+    Held { snapshot: .Some(snapshot), ..held }
+}
+
+priv fn Tabs.lease_scroll(mut t: Tabs, thread: str, ref: str, tab: Option<i64>) -> Held needs { Pages, std.sys.Clock } fails { Refusal } {
+    if ref.is_empty() { return t.lease(thread, tab, true)? }
+    let (id, snapshot) = t.snapshot_of(ref)?
+    if tab is .Some(named) && named != id { fail refusal("$ref belongs to tab $id, not tab $named.") }
+    let held = t.lease(thread, .Some(id), true)?
+    Held { snapshot: .Some(snapshot), ..held }
+}

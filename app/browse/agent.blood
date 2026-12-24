@@ -1,0 +1,283 @@
+/// Answers agents' browser tools (`nova.browsermcp`). They act on the app's own tabs, so the user
+/// sees what an agent does, and a tab belongs to the thread that last used it. Calls run on worker
+/// threads; what they need of tabs and pages they ask of the UI thread.
+namespace nova.browse
+
+/// The longest a call may take.
+priv const TOOL_NS: u64 = 60_000_000_000
+priv const GAVE_UP: str = "The browser didn't finish in time, or the call was cancelled."
+
+@derive(Copy, Eq)
+pub struct Timings {
+    /// How long an action waits for a load it may have started to show.
+    pub settle_ns: u64 = 300_000_000
+    /// The longest it waits for one to finish.
+    pub load_ns: u64 = 15_000_000_000
+    /// How long a page placed unseen gets to lay out before its picture.
+    pub paint_ns: u64 = 300_000_000
+}
+
+/// Renders HTML off screen for `nova mcp`'s `html_preview`.
+pub shareable service VisualPreviews {
+    fn render(req: nova.browsermcp.VisualPreviewRequest) -> nova.browsermcp.VisualPreviewResult fails { nova.browsermcp.CallError };
+}
+
+/// For an app that renders none.
+pub layer VisualPreviews.Nothing: VisualPreviews {
+    fn render(_req: nova.browsermcp.VisualPreviewRequest) -> nova.browsermcp.VisualPreviewResult fails { nova.browsermcp.CallError } { fail .NoApp }
+}
+
+/// The browser that `nova.browsermcp.serve_app` offers agents: the app's `Tabs`.
+pub layer AgentBrowser(webtarget: nova.webtarget.Webtarget, timings: Timings): nova.browsermcp.Browser needs { Remote, VisualPreviews, std.sys.Clock } {
+    fn call(thread: str, tool: str, args: str) -> nova.browsermcp.Reply fails { nova.browsermcp.CallError } {
+        if tool == nova.browsermcp.INTERNAL_VISUAL_PREVIEW_TOOL { return preview(args)? }
+        let c = Caller { thread: thread.clone(), deadline: std.sys.Clock.now() + TOOL_NS, timings }
+        run_tool(webtarget, c, tool, read_args(tool, args)?)?
+    }
+}
+
+priv struct Caller { thread: str, deadline: u64, timings: Timings }
+
+priv fn failed(message: str) -> nova.browsermcp.CallError { nova.browsermcp.CallError.Failed { message: message.clone() } }
+
+priv fn text_reply(text: str) -> nova.browsermcp.Reply { nova.browsermcp.Reply { text: text.clone() } }
+
+priv fn is_blank_json(args: str) -> bool { args.trim().is_empty() || args.trim() == "null" }
+
+priv fn read_args(tool: str, args: str) -> ToolArgs fails { nova.browsermcp.CallError } {
+    if is_blank_json(args) { return ToolArgs {} }
+    nova.protocol.decode<ToolArgs>(args) catch { bad => fail failed("$tool's arguments: ${bad.format()}") }
+}
+
+priv fn preview(args: str) -> nova.browsermcp.Reply needs { VisualPreviews } fails { nova.browsermcp.CallError } {
+    let req = nova.browsermcp.VisualPreviewRequest {}
+    if !is_blank_json(args) {
+        req = nova.protocol.decode<nova.browsermcp.VisualPreviewRequest>(args) catch { bad => fail failed("visual preview arguments: ${bad.format()}") }
+    }
+    let out = VisualPreviews.render(req)?
+    nova.browsermcp.Reply { text: nova.protocol.encode(out), image: out.png.clone(), mime_type: if out.png.is_empty() { "" } else { "image/png" } }
+}
+
+priv fn run_tool(w: nova.webtarget.Webtarget, c: Caller, tool: str, args: ToolArgs) -> nova.browsermcp.Reply
+    needs { Remote, std.sys.Clock } fails { nova.browsermcp.CallError }
+{
+    let text = match tool {
+        "browser_tabs" => manage_tabs(w, c, args)?,
+        "browser_navigate" => navigate(w, c, args)?,
+        "browser_snapshot" => {
+            let held = ask_tab(c, .Lease { thread: c.thread.clone(), tab: args.tab, shows: false })?
+            if held.is_new { loaded(w, c, held, args.full)? } else { snapshot(w, c, held, args.full)? }
+        },
+        "browser_screenshot" => return screenshot(c, args)?,
+        "browser_click" | "browser_type" | "browser_select" => act(w, c, tool, args)?,
+        "browser_scroll" => scroll(w, c, args)?,
+        "browser_wait_for" => wait_for(w, c, args)?,
+        _ => fail failed("no tool $tool"),
+    }
+    text_reply(text)
+}
+
+// ---- Asking the UI thread -------------------------------------------------------------------
+
+priv fn ask(c: Caller, move a: Ask) -> Answer needs { Remote } fails { nova.browsermcp.CallError } {
+    let got = Remote.ask(move a, c.deadline) catch { _ => fail failed(GAVE_UP) }
+    if got is .Refused(why) { fail failed(why) }
+    got
+}
+
+priv fn ask_tab(c: Caller, move a: Ask) -> Held needs { Remote } fails { nova.browsermcp.CallError } {
+    match ask(c, move a)? { .Tab(h) => h.clone(), _ => fail failed(GAVE_UP) }
+}
+
+/// Waits, but not past the call's deadline.
+priv fn pause(c: Caller, ns: u64) needs { std.sys.Clock } fails { nova.browsermcp.CallError } {
+    let now = std.sys.Clock.now()
+    let left = if c.deadline > now { c.deadline - now } else { 0 }
+    if ns > 0 && !rest(std.num.min(ns, left)) || left == 0 || ns > left || std.tasks.scope_cancelled() { fail failed(GAVE_UP) }
+}
+
+/// A page's or an engine's error, in words for the agent.
+priv fn page_error(message: str) -> str {
+    if message == OUT_OF_TIME {
+        return "The page didn't answer in time. It may be showing a dialog (alert, confirm) the user must answer in the browser pane."
+    }
+    let out = message.clone()
+    for prefix in ["Error: ", "webtarget: "] { if out.starts_with(prefix) { out = out[prefix.len()..].clone() } }
+    out
+}
+
+/// Waits for the caller's turn to run scripts in the tab.
+priv fn take_turn(c: Caller, tab: i64, token: u64) needs { Remote } fails { nova.browsermcp.CallError } {
+    let _ = ask(c, .Turn { tab, token })?
+}
+
+// ---- The tools ------------------------------------------------------------------------------
+
+priv fn manage_tabs(w: nova.webtarget.Webtarget, c: Caller, args: ToolArgs) -> str needs { Remote, std.sys.Clock } fails { nova.browsermcp.CallError } {
+    if ask(c, .Tabs { thread: c.thread.clone(), args: args.clone() })? is .Tab(held) { return loaded(w, c, held, false)? }
+    match ask(c, .List { thread: c.thread.clone() })? { .Text(out) => out.clone(), _ => "" }
+}
+
+priv fn navigate(w: nova.webtarget.Webtarget, c: Caller, args: ToolArgs) -> str needs { Remote, std.sys.Clock } fails { nova.browsermcp.CallError } {
+    if !args.url.is_empty() {
+        if !args.action.is_empty() { fail failed("browser_navigate takes a url or an action, not both.") }
+    } else if args.action.is_empty() {
+        fail failed("browser_navigate needs a url, or an action: back, forward or reload.")
+    } else if args.action != "back" && args.action != "forward" && args.action != "reload" {
+        fail failed("browser_navigate's action is back, forward or reload, not ${nova.protocol.go_quoted(args.action)}.")
+    }
+    let held = ask_tab(c, .Navigate { thread: c.thread.clone(), args: args.clone() })?
+    loaded(w, c, held, false)?
+}
+
+priv fn screenshot(c: Caller, args: ToolArgs) -> nova.browsermcp.Reply needs { Remote, std.sys.Clock } fails { nova.browsermcp.CallError } {
+    let held = ask_tab(c, .Lease { thread: c.thread.clone(), tab: args.tab, shows: true })?
+    if held.is_new { let _ = wait_for_load(c, held.tab)? }
+    let image = match (try capture_page(held.page, c.deadline)) {
+        .Ok(png) => png.clone(),
+        .Err(.NotLaidOut) => capture_unseen(c, held) catch { e => fail failed("Tab ${held.tab}'s screenshot failed: $e") },
+        .Err(.Failed { why }) => fail failed("Tab ${held.tab}'s screenshot failed: ${page_error(why)}"),
+    }
+    nova.browsermcp.Reply { text: "Screenshot of tab ${held.tab} (${held.url}).", image, mime_type: "image/png" }
+}
+
+/// Captures a page that was never shown, once the app has placed it unseen to give it a size.
+priv fn capture_unseen(c: Caller, held: Held) -> Vec<u8> needs { Remote, std.sys.Clock } fails { nova.browsermcp.CallError } {
+    // It ends even if this call gives up, or the app would keep placing the page.
+    defer Remote.tell(.Warm { tab: held.tab, on: false })
+    let _ = ask(c, .Warm { tab: held.tab, on: true })?
+    pause(c, c.timings.paint_ns)?
+    capture_page(held.page, c.deadline) catch {
+        CaptureError.NotLaidOut => fail failed("the page has never been on screen, so it has no size to capture yet. Open the browser pane or the floating browser for this thread and try again."),
+        CaptureError.Failed { why } => fail failed(page_error(why)),
+    }
+}
+
+priv fn act(w: nova.webtarget.Webtarget, c: Caller, tool: str, args: ToolArgs) -> str needs { Remote, std.sys.Clock } fails { nova.browsermcp.CallError } {
+    let held = ask_tab(c, .Act { thread: c.thread.clone(), ref: args.ref.clone() })?
+    act_in_page(w, c, tool, args, held)?
+    match (try after_act(w, c, held)) {
+        .Ok(out) => out.clone(),
+        .Err(e) => {
+            let verb = match tool { "browser_type" => "typing", "browser_select" => "selection", _ => "click" }
+            "The $verb went through, but what followed didn't finish: ${page_error("$e")} Take a new snapshot to see the page.\n"
+        },
+    }
+}
+
+priv fn act_in_page(w: nova.webtarget.Webtarget, c: Caller, tool: str, args: ToolArgs, held: Held) needs { Remote } fails { nova.browsermcp.CallError } {
+    let snap = held.snapshot ?? fail failed(GAVE_UP)
+    let token = Remote.token()
+    defer Remote.tell(.EndTurn { token })
+    take_turn(c, held.tab, token)?
+    let choice = if args.value is .Some(value) { nova.webtarget.Choice.Value { value: value.clone() } }
+        else if args.label is .Some(label) { nova.webtarget.Choice.Label { label: label.clone() } }
+        else if tool == "browser_select" { fail failed("select needs a value or label") }
+        else { nova.webtarget.Choice.Label { label: "" } }
+    provide { PageScripts(held.page, c.deadline) } {
+        try {
+            match tool {
+                "browser_click" => w.click(snap, args.ref)?,
+                "browser_type" => w.type_text(snap, args.ref, args.text, args.submit)?,
+                _ => w.select(snap, args.ref, choice)?,
+            }
+        } catch { nova.webtarget.Error { message } => fail failed(page_error(message)) }
+    }
+}
+
+/// The page after an action, and the tabs it opened.
+priv fn after_act(w: nova.webtarget.Webtarget, c: Caller, held: Held) -> str needs { Remote, std.sys.Clock } fails { nova.browsermcp.CallError } {
+    let _ = ask(c, .Show { tab: held.tab })?
+    let out = loaded(w, c, held, false)?
+    match (try ask(c, .OpenedSince { last: held.last_tab })) { .Ok(.Text(opened)) => "$opened$out", _ => out }
+}
+
+priv fn scroll(w: nova.webtarget.Webtarget, c: Caller, args: ToolArgs) -> str needs { Remote, std.sys.Clock } fails { nova.browsermcp.CallError } {
+    let held = ask_tab(c, .Scroll { thread: c.thread.clone(), ref: args.ref.clone(), tab: args.tab })?
+    scroll_page(w, c, args, held)?
+    snapshot(w, c, held, false)?
+}
+
+priv fn scroll_page(w: nova.webtarget.Webtarget, c: Caller, args: ToolArgs, held: Held) needs { Remote } fails { nova.browsermcp.CallError } {
+    let token = Remote.token()
+    defer Remote.tell(.EndTurn { token })
+    take_turn(c, held.tab, token)?
+    provide { PageScripts(held.page, c.deadline) } {
+        w.scroll(args.direction, args.amount, args.ref, held.snapshot) catch { nova.webtarget.Error { message } => fail failed(page_error(message)) }
+    }
+}
+
+priv fn wait_for(w: nova.webtarget.Webtarget, c: Caller, args: ToolArgs) -> str needs { Remote, std.sys.Clock } fails { nova.browsermcp.CallError } {
+    if args.text.is_empty() && args.selector.is_empty() && args.url.is_empty() { fail failed("browser_wait_for needs at least one of text, selector or url.") }
+    let ms: i64 = if args.timeout_ms > 0 { std.num.clamp(args.timeout_ms, 100, 30_000) } else { 10_000 }
+    let held = ask_tab(c, .Lease { thread: c.thread.clone(), tab: args.tab, shows: false })?
+    let until = std.sys.Clock.now() + ms.to_u64() * 1_000_000
+    while !is_met(w, c, args, held)? {
+        let now = std.sys.Clock.now()
+        if now >= until { fail failed("Timed out after ${seconds_text(ms)} waiting on tab ${held.tab}.") }
+        pause(c, std.num.min(150_000_000, until - now))?
+    }
+    snapshot(w, c, held, false)?
+}
+
+priv fn is_met(w: nova.webtarget.Webtarget, c: Caller, args: ToolArgs, held: Held) -> bool needs { Remote } fails { nova.browsermcp.CallError } {
+    let token = Remote.token()
+    defer Remote.tell(.EndTurn { token })
+    take_turn(c, held.tab, token)?
+    let until = nova.webtarget.WaitCondition { text: args.text.clone(), selector: args.selector.clone(), url: args.url.clone(), gone: args.gone }
+    provide { PageScripts(held.page, c.deadline) } {
+        w.check_condition(until) catch { nova.webtarget.Error { message } => fail failed(page_error(message)) }
+    }
+}
+
+/// Under a minute, as Go writes a duration: `250ms`, `1.5s`, `10s`.
+priv fn seconds_text(ms: i64) -> str {
+    if ms < 1000 { return "${ms}ms" }
+    let rest = "${1000 + ms % 1000}"[1..].clone()
+    while rest.ends_with("0") { rest = rest[..rest.len() - 1].clone() }
+    if rest.is_empty() { "${ms / 1000}s" } else { "${ms / 1000}.${rest}s" }
+}
+
+// ---- Loads and snapshots --------------------------------------------------------------------
+
+/// Waits for the tab to load. Returns whether it still does.
+priv fn wait_for_load(c: Caller, tab: i64) -> bool needs { Remote, std.sys.Clock } fails { nova.browsermcp.CallError } {
+    pause(c, c.timings.settle_ns)?
+    let until = std.sys.Clock.now() + c.timings.load_ns
+    loop {
+        match ask(c, .Look { tab })? {
+            .Look { is_loading, has_failed, url } => {
+                if !is_loading || std.sys.Clock.now() > until {
+                    if has_failed { fail failed("Tab $tab couldn't load $url; the tab says why.") }
+                    return is_loading
+                }
+            },
+            _ => fail failed(GAVE_UP),
+        }
+        pause(c, 100_000_000)?
+    }
+}
+
+/// The page once it has loaded.
+priv fn loaded(w: nova.webtarget.Webtarget, c: Caller, held: Held, is_full: bool) -> str needs { Remote, std.sys.Clock } fails { nova.browsermcp.CallError } {
+    let still = wait_for_load(c, held.tab)?
+    let out = snapshot(w, c, held, is_full)?
+    if still { "The page is still loading.\n$out" } else { out }
+}
+
+priv fn snapshot(w: nova.webtarget.Webtarget, c: Caller, held: Held, is_full: bool) -> str needs { Remote } fails { nova.browsermcp.CallError } {
+    let token = Remote.token()
+    defer Remote.tell(.EndTurn { token })
+    take_turn(c, held.tab, token)?
+    let s = provide { PageScripts(held.page, c.deadline) } {
+        w.take(nova.webtarget.Options { is_full }) catch {
+            nova.webtarget.Error { message } => fail failed("Tab ${held.tab}'s page couldn't be read: ${page_error(message)}"),
+        }
+    }
+    Remote.tell(.Keep { tab: held.tab, snapshot: s.clone() })
+    let out = "Tab ${held.tab}: ${nova.protocol.go_quoted(s.title)}\nURL: ${s.url}\n"
+    if s.truncated { out.push("The snapshot was cut short; its end says where.\n") }
+    out.push("\n")
+    out.push(s.text)
+    out
+}

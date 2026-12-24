@@ -1,0 +1,617 @@
+/// The app's browser tabs, on the UI thread: their pages, which thread's agent leases each, and how
+/// they stand between a pane and their thread's floating browser. It draws nothing.
+///
+/// The app runs `Tabs.next` until it has nothing, whenever `ui.webview.event_fd()` is readable,
+/// `Wake.wake` was called, or `Tabs.next_due` passes, and does what each `Notice` says before asking
+/// again. After its layout changes it tells where every tab stands with `Tabs.place`, and which pane
+/// tabs closed with `Tabs.pane_closed`.
+namespace nova.browse
+
+/// The page a new tab opens at, given none.
+pub const NEW_TAB_URL: str = "https://example.com"
+/// How long an agent keeps a tab after it last used it.
+pub const LEASE_NS: u64 = 300_000_000_000
+/// A page placed unseen for a screenshot lays out at this size, inside a one-pixel clip.
+pub const WARM_WIDTH: f32 = 1280.0
+pub const WARM_HEIGHT: f32 = 800.0
+/// The least a floating page is zoomed to.
+priv const MIN_FLOAT_ZOOM: f64 = 0.4
+
+/// Where a tab's pane tab is in its thread's layout.
+@derive(Copy, Eq, Show)
+pub enum Placed {
+    /// In no pane
+    Nowhere
+    /// In the thread's hidden side panel
+    HiddenPanel
+    /// In a pane, behind another tab or another pane expanded
+    Behind
+    /// In a pane, as what it shows
+    Shown
+}
+
+pub struct Tab {
+    pub id: i64
+    /// The thread it belongs to.
+    pub thread: str
+    /// Its pane tab's ID, kept after that closes so that docking brings the same one back.
+    pub pane: str = ""
+    pub placed: Placed = .Nowhere
+    /// None until something shows the tab or an agent uses it.
+    pub page: Option<PageId> = .None
+    pub url: str
+    pub title: str = ""
+    pub is_loading: bool = false
+    /// No page could be made; `error` says why.
+    pub could_not_start: bool = false
+    /// The last load failed; `error` says why.
+    pub has_failed: bool = false
+    pub error: str = ""
+    /// Goes up when the address field must show `url` again.
+    pub address_rev: u64 = 0
+    /// Its pane closed while an agent leased it or the user floated it, and the page lives on.
+    pub is_detached: bool = false
+    /// The user closed the floating browser on it. The agent's next navigation or the header's
+    /// button shows it again.
+    pub float_closed: bool = false
+    /// The user showed it with the header's button, whether or not pages float by themselves.
+    pub float_opened: bool = false
+    /// The user put it in the floating browser. It lives on without a lease until it is docked.
+    pub is_user_float: bool = false
+    /// The float focuses its address field as it shows. The view clears it.
+    pub focus_address: bool = false
+    /// A screenshot needs it placed once, unseen; see `Tabs.warm`.
+    pub is_warm: bool = false
+    pub annotation: Annotation = Annotation {}
+    /// Orders what was put forward for the float.
+    priv float_seq: u64 = 0
+    priv zoom: f64 = 1.0
+    /// Where it was, for going back while there is no page.
+    priv history: Vec<str> = []
+    priv at: u64 = 0
+}
+
+/// What the app does to its layout.
+@derive(Eq, Show)
+pub enum Notice {
+    /// Open a pane tab in the tab's thread, with its `pane` ID if it has one, then call
+    /// `Tabs.set_pane`. The tab may have closed since.
+    OpenPane { tab: i64 }
+    /// Focus its pane tab, if a pane holds it. Never opens one.
+    FocusPane { tab: i64 }
+    /// The tab is gone: close its pane tab, if there is one.
+    ClosePane { thread: str, pane: str }
+    /// Its title or address changed, for the pane tab.
+    Retitled { tab: i64 }
+    /// Something the user should read.
+    Toast { is_error: bool, title: str, body: str }
+    /// Run it off the UI thread with `run_annotate`, and give the result to `Tabs.annotated`.
+    Annotate(AnnotateJob)
+    /// Marks for the composer of `thread`: "" for the thread on screen, or Home.
+    AddAnnotation { thread: str, name: str, payload: str, image: Vec<u8> }
+}
+
+priv struct Lease { tab: i64, thread: str, until: u64 }
+/// A script the engine runs for a caller.
+priv struct Call { request: u64, ticket: u64, page: PageId }
+/// A caller that runs scripts in a tab, or waits to.
+priv struct Turn { tab: i64, token: u64, ticket: u64, has_begun: bool = false }
+
+pub struct Tabs {
+    /// All of them, oldest first.
+    pub all: Vec<Tab> = []
+    /// The one shown last, or 0.
+    pub active: i64 = 0
+    /// Whose tabs a call without a thread opens: the thread on screen. The app sets it.
+    pub home_thread: str = ""
+    /// Goes up with every change.
+    pub rev: u64 = 0
+    /// How long leases last.
+    pub lease_ns: u64 = LEASE_NS
+    priv last_id: i64 = 0
+    priv last_float: u64 = 0
+    priv leases: Vec<Lease> = []
+    priv snapshots: Vec<(i64, nova.webtarget.Snapshot)> = []
+    priv calls: Vec<Call> = []
+    priv turns: Vec<Turn> = []
+    priv notices: std.VecDeque<Notice> = std.VecDeque.new()
+}
+
+pub fn Tabs.new() -> Tabs { Tabs {} }
+
+// ---- Finding --------------------------------------------------------------------------------
+
+pub fn Tabs.index(t: Tabs, id: i64) -> Option<u64> { t.all.find_index({ x => x.id == id }) }
+
+/// The tab of a pane tab.
+pub fn Tabs.of_pane(t: Tabs, thread: str, pane: str) -> Option<i64> {
+    let i = t.all.find_index({ x => x.thread == thread && x.pane == pane && !x.is_detached }) ?? return .None
+    .Some(t.all[i].id)
+}
+
+/// The tab shown last, else the newest.
+priv fn active_tab(t: Tabs) -> Option<i64> {
+    if t.index(t.active) is .Some(_) { return .Some(t.active) }
+    if t.all.is_empty() { .None } else { .Some(t.all[t.all.len() - 1].id) }
+}
+
+/// The tab the user floated last in `thread`.
+priv fn user_float(t: Tabs, thread: str) -> Option<i64> {
+    let best: Option<u64> = .None
+    for i in 0..t.all.len() {
+        if t.all[i].thread != thread || !t.all[i].is_user_float { continue }
+        if best is .Some(b) && t.all[i].float_seq < t.all[b].float_seq { continue }
+        best = .Some(i)
+    }
+    match best { .Some(b) => .Some(t.all[b].id), .None => .None }
+}
+
+/// What a tab is called.
+pub fn Tab.label(t: Tab) -> str {
+    let title = t.title.trim()
+    if !title.is_empty() { return title.clone() }
+    if (try nova.protocol.parse_url(t.url)) is .Ok(u) && !u.host.is_empty() { return u.host.clone() }
+    if t.url.is_empty() { "Browser" } else { t.url.clone() }
+}
+
+/// `label`, short enough for a pane's tab.
+pub fn Tab.short_label(t: Tab) -> str {
+    let label = t.label()
+    if label.len() <= 28 { return label }
+    let cut: u64 = 27
+    while cut > 0 && std.bytes.of_str(label)[cut] & 0xc0 == 0x80 { cut -= 1 }
+    "${label[..cut]}…"
+}
+
+/// An address as typed, with a scheme; "" for none.
+pub fn normal_url(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.is_empty() { return "" }
+    let lower = std.text.ascii_lower_str(s.clone())
+    for scheme in ["http://", "https://", "file://", "about:"] { if lower.starts_with(scheme) { return s } }
+    if s.starts_with("localhost") || s.starts_with("127.0.0.1") { "http://$s" } else { "https://$s" }
+}
+
+// ---- Opening, showing and closing -----------------------------------------------------------
+
+priv fn add_tab(mut t: Tabs, thread: str, pane: str, url: str) -> i64 {
+    t.last_id += 1
+    let id = t.last_id
+    t.all.push(Tab { id, thread: thread.clone(), pane: pane.clone(), url: url.clone(), history: [url.clone()] })
+    t.rev += 1
+    id
+}
+
+/// Opens a tab in a pane of `thread` and makes it the active one.
+pub fn Tabs.open(mut t: Tabs, thread: str, url: str) -> i64 {
+    let at = normal_url(url)
+    if at.is_empty() { at = NEW_TAB_URL }
+    let owner = if thread.trim().is_empty() { "default" } else { thread.clone() }
+    let id = add_tab(mut t, owner, "", at)
+    t.active = id
+    t.notices.push_back(.OpenPane { tab: id })
+    id
+}
+
+/// The tab of a Browser pane the user opened: the thread's detached page if it has one, rather than
+/// a second, else a new tab at `url`.
+pub fn Tabs.for_pane(mut t: Tabs, thread: str, pane: str, url: str) -> i64 {
+    if t.of_pane(thread, pane) is .Some(id) { return id }
+    let i = t.all.len()
+    while i > 0 {
+        i -= 1
+        if t.all[i].thread != thread || !t.all[i].is_detached || t.all[i].page is .None { continue }
+        t.all[i].pane = pane.clone()
+        t.all[i].placed = .Shown
+        t.all[i].is_detached = false
+        t.all[i].is_user_float = false
+        t.all[i].float_opened = false
+        t.rev += 1
+        return t.all[i].id
+    }
+    let at = normal_url(url)
+    if at.is_empty() { at = NEW_TAB_URL }
+    let id = add_tab(mut t, thread, pane, at)
+    t.place(id, .Shown)
+    if t.active == 0 { t.active = id }
+    id
+}
+
+/// The pane tab the app opened for `Notice.OpenPane`.
+pub fn Tabs.set_pane(mut t: Tabs, id: i64, pane: str, placed: Placed) {
+    let i = t.index(id) ?? return
+    t.all[i].pane = pane.clone()
+    t.all[i].is_detached = false
+    t.place(id, placed)
+}
+
+/// Tells where the tab's pane tab is now.
+pub fn Tabs.place(mut t: Tabs, id: i64, placed: Placed) {
+    let i = t.index(id) ?? return
+    if t.all[i].placed == placed { return }
+    t.all[i].placed = placed
+    t.rev += 1
+}
+
+/// Makes the tab's page if there is none. Call it for a tab a pane shows.
+pub fn Tabs.ensure_page(mut t: Tabs, id: i64) -> Option<PageId> needs { Pages } {
+    let i = t.index(id) ?? return .None
+    if t.all[i].page is .Some(p) { return .Some(p) }
+    if t.all[i].could_not_start || t.all[i].url.is_empty() { return .None }
+    let url = t.all[i].url.clone()
+    t.rev += 1
+    match (try Pages.open(url)) {
+        .Ok(page) => {
+            t.all[i].page = .Some(page)
+            t.all[i].has_failed = false
+            t.all[i].error = ""
+            t.all[i].is_loading = Pages.state(page).loading
+            .Some(page)
+        },
+        .Err(e) => {
+            t.all[i].could_not_start = true
+            t.all[i].error = e.message.clone()
+            .None
+        },
+    }
+}
+
+/// Makes the tab the active one and focuses its pane, if it has one.
+pub fn Tabs.show(mut t: Tabs, id: i64) {
+    if t.index(id) is .None { return }
+    t.active = id
+    t.rev += 1
+    t.notices.push_back(.FocusPane { tab: id })
+}
+
+/// Closes the tab, its page and its pane tab.
+pub fn Tabs.close(mut t: Tabs, id: i64) needs { Pages, Remote } {
+    let i = t.index(id) ?? return
+    let tab = t.all.try_remove(i) ?? return
+    if !tab.pane.is_empty() && !tab.is_detached { t.notices.push_back(.ClosePane { thread: tab.thread.clone(), pane: tab.pane.clone() }) }
+    if tab.page is .Some(p) { Pages.close(p) }
+    t.leases.retain { l => l.tab != id }
+    t.snapshots.retain { s => s.0 != id }
+    t.turns.retain { x => x.tab != id || !x.has_begun }
+    begin_turns(mut t)
+    if t.active == id { t.active = if t.all.is_empty() { 0 } else { t.all[t.all.len() - 1].id } }
+    t.rev += 1
+}
+
+/// A pane tab closed. Its page goes with it, unless an agent leases it or the user floated it.
+pub fn Tabs.pane_closed(mut t: Tabs, thread: str, pane: str) needs { Pages, Remote, std.sys.Clock } {
+    let id = t.of_pane(thread, pane) ?? return
+    end_leases(mut t)
+    let i = t.index(id) ?? return
+    t.all[i].placed = .Nowhere
+    if !t.all[i].is_user_float && lease_of(t, id) is .None { t.close(id); return }
+    t.stop_annotating(id, true)
+    t.all[i].is_detached = true
+    t.rev += 1
+}
+
+/// The thread was archived: its leases end and its pages without a pane go. An agent that works on
+/// keeps what it opens after.
+pub fn Tabs.thread_archived(mut t: Tabs, thread: str) needs { Pages, Remote } {
+    t.leases.retain { l => l.thread != thread }
+    for id in ids_where(t, { x => x.thread == thread && x.is_detached }) { t.close(id) }
+    t.rev += 1
+}
+
+/// The thread is gone, or with "" every thread, as on a switch of hubs: so are its pages.
+pub fn Tabs.thread_gone(mut t: Tabs, thread: str) needs { Pages, Remote } {
+    for id in ids_where(t, { x => thread.is_empty() || x.thread == thread }) { t.close(id) }
+}
+
+priv fn ids_where(t: Tabs, wants: |Tab| -> bool) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for x in t.all { if wants(x) { out.push(x.id) } }
+    out
+}
+
+// ---- The toolbar ----------------------------------------------------------------------------
+
+priv fn record(mut b: Tab, url: str) {
+    if url.is_empty() { return }
+    b.history.truncate(b.at + 1)
+    if b.history.is_empty() || b.history[b.history.len() - 1] != url {
+        b.history.push(url.clone())
+        b.at = b.history.len() - 1
+    }
+}
+
+priv fn arrive(mut t: Tabs, i: u64, url: str) {
+    t.all[i].url = url.clone()
+    t.all[i].address_rev += 1
+    t.all[i].has_failed = false
+    t.all[i].error = ""
+    record(mut t.all[i], url)
+    t.rev += 1
+    t.notices.push_back(.Retitled { tab: t.all[i].id })
+}
+
+/// Goes to an address as typed.
+pub fn Tabs.navigate(mut t: Tabs, id: i64, typed: str) needs { Pages } {
+    let url = normal_url(typed)
+    let i = t.index(id) ?? return
+    if url.is_empty() { return }
+    arrive(mut t, i, url)
+    match t.all[i].page {
+        .Some(page) => match (try Pages.load(page, url)) {
+            .Ok(_) => t.all[i].is_loading = Pages.state(page).loading,
+            .Err(e) => {
+                t.all[i].has_failed = true
+                t.all[i].error = e.message.clone()
+            },
+        },
+        .None => {
+            t.all[i].could_not_start = false
+            let _ = t.ensure_page(id)
+        },
+    }
+}
+
+pub fn Tabs.reload(mut t: Tabs, id: i64) needs { Pages } {
+    let i = t.index(id) ?? return
+    t.all[i].has_failed = false
+    t.all[i].error = ""
+    t.rev += 1
+    match t.all[i].page {
+        .Some(page) => {
+            Pages.reload(page)
+            t.all[i].is_loading = Pages.state(page).loading
+        },
+        .None => {
+            t.all[i].could_not_start = false
+            let _ = t.ensure_page(id)
+        },
+    }
+}
+
+pub fn Tabs.stop(mut t: Tabs, id: i64) needs { Pages } {
+    let i = t.index(id) ?? return
+    t.all[i].is_loading = false
+    if t.all[i].page is .Some(page) {
+        Pages.stop(page)
+        t.all[i].is_loading = Pages.state(page).loading
+    }
+    t.rev += 1
+}
+
+pub fn Tabs.back(mut t: Tabs, id: i64) needs { Pages } {
+    let i = t.index(id) ?? return
+    if t.all[i].page is .Some(page) {
+        Pages.back(page)
+        t.all[i].is_loading = Pages.state(page).loading
+    } else if t.all[i].at > 0 { step_to(mut t, i, t.all[i].at - 1) }
+    t.rev += 1
+}
+
+pub fn Tabs.forward(mut t: Tabs, id: i64) needs { Pages } {
+    let i = t.index(id) ?? return
+    if t.all[i].page is .Some(page) {
+        Pages.forward(page)
+        t.all[i].is_loading = Pages.state(page).loading
+    } else if t.all[i].at + 1 < t.all[i].history.len() { step_to(mut t, i, t.all[i].at + 1) }
+    t.rev += 1
+}
+
+priv fn step_to(mut t: Tabs, i: u64, at: u64) {
+    t.all[i].at = at
+    t.all[i].url = t.all[i].history[at].clone()
+    t.all[i].address_rev += 1
+}
+
+/// What the bar's buttons can do now.
+pub fn Tabs.state(t: Tabs, id: i64) -> PageState needs { Pages } {
+    let i = t.index(id) ?? return PageState {}
+    match t.all[i].page {
+        .Some(page) => Pages.state(page),
+        .None => PageState { loading: t.all[i].is_loading, can_go_back: t.all[i].at > 0, can_go_forward: t.all[i].at + 1 < t.all[i].history.len() },
+    }
+}
+
+/// Zooms the tab's page, once per change: a zoom reloads the page's scripts.
+pub fn Tabs.zoom(mut t: Tabs, id: i64, factor: f64) needs { Pages } {
+    let i = t.index(id) ?? return
+    let page = t.all[i].page ?? return
+    if t.all[i].zoom == factor { return }
+    t.all[i].zoom = factor
+    Pages.zoom(page, factor)
+}
+
+/// The zoom of a page in a float `width` wide: laid out `WARM_WIDTH` wide, for sites' desktop layout,
+/// and scaled to fit, in steps of a hundredth. 1 before the float has a width.
+pub fn float_zoom(width: f32) -> f64 {
+    if width <= 0.0 { return 1.0 }
+    let z = std.num.min(std.num.max(width.to_f64() / WARM_WIDTH.to_f64(), MIN_FLOAT_ZOOM), 1.0)
+    (z * 100.0).round() / 100.0
+}
+
+// ---- The floating browser -------------------------------------------------------------------
+
+/// Puts the tab before others in its thread's float.
+priv fn raise(mut t: Tabs, i: u64) {
+    t.last_float += 1
+    t.all[i].float_seq = t.last_float
+}
+
+/// The page the thread's float and header button are about: the one its agent used last, or one the
+/// user floated since; the user's too while a pane shows the agent's.
+pub fn Tabs.thread_page(t: Tabs, thread: str) -> Option<i64> {
+    if thread.is_empty() { return .None }
+    let floated = user_float(t, thread)
+    let leased = last_leased(t, thread) ?? return floated
+    let user = floated ?? return .Some(leased)
+    let l = t.index(leased) ?? return floated
+    let u = t.index(user) ?? return .Some(leased)
+    if t.all[l].float_seq > t.all[u].float_seq && t.all[l].placed != .Shown { .Some(leased) } else { floated }
+}
+
+/// The tab the thread's floating browser shows, if any. `auto_show` is the setting of that name.
+pub fn Tabs.floating(t: Tabs, thread: str, auto_show: bool) -> Option<i64> {
+    let id = t.thread_page(thread) ?? return .None
+    let i = t.index(id) ?? return .None
+    if t.all[i].page is .None || t.all[i].float_closed || t.all[i].placed == .Shown { return .None }
+    if t.all[i].float_opened || auto_show { .Some(id) } else { .None }
+}
+
+/// What the browser button in a thread's header does.
+@derive(Copy, Eq, Show)
+pub enum Toggle {
+    /// Opens a page in the floating browser
+    Open
+    /// Shows the thread's page
+    Show
+    /// Hides the floating browser
+    Hide
+    /// A pane has the page, so the button does nothing
+    InPane
+}
+
+/// The newest tab of the thread that stands at one of `places`.
+priv fn newest_placed(t: Tabs, thread: str, places: [Placed]) -> Option<i64> {
+    let out: Option<i64> = .None
+    for x in t.all {
+        if x.thread != thread || x.is_detached { continue }
+        for p in places { if x.placed == p { out = .Some(x.id) } }
+    }
+    out
+}
+
+pub fn Tabs.toggle(t: Tabs, thread: str, auto_show: bool) -> Toggle {
+    let id = t.thread_page(thread)
+    let has_page = false
+    if id is .Some(x) && t.index(x) is .Some(i) { has_page = !(t.all[i].page is .None) }
+    if !has_page {
+        if newest_placed(t, thread, [.Behind, .Shown]) is .Some(_) { return .InPane }
+        return if newest_placed(t, thread, [.HiddenPanel]) is .Some(_) { .Show } else { .Open }
+    }
+    if id is .Some(x) && t.index(x) is .Some(i) && t.all[i].placed == .Shown { return .InPane }
+    if t.floating(thread, auto_show) == id { .Hide } else { .Show }
+}
+
+/// Does what `toggle` says.
+pub fn Tabs.press_toggle(mut t: Tabs, thread: str, auto_show: bool) needs { Pages, Remote } {
+    match t.toggle(thread, auto_show) {
+        .InPane => (),
+        .Open => t.open_floating(thread),
+        .Hide => { if t.thread_page(thread) is .Some(id) { t.close_float(id) } },
+        .Show => {
+            let id = t.thread_page(thread)
+            if id is .Some(x) && t.index(x) is .Some(i) && !(t.all[i].page is .None) {
+                t.all[i].float_closed = false
+                t.all[i].float_opened = true
+                t.rev += 1
+            } else if newest_placed(t, thread, [.HiddenPanel]) is .Some(hidden) { t.dock(hidden) }
+        },
+    }
+}
+
+/// Hides the float the tab is in. The page stays.
+pub fn Tabs.close_float(mut t: Tabs, id: i64) {
+    let i = t.index(id) ?? return
+    t.all[i].float_closed = true
+    t.all[i].float_opened = false
+    t.rev += 1
+}
+
+/// Opens a page of the user's in the thread's floating browser. The thread's agent uses it next.
+priv fn Tabs.open_floating(mut t: Tabs, thread: str) needs { Pages, Remote } {
+    let before = t.active
+    let id = add_tab(mut t, thread, "", NEW_TAB_URL)
+    let i = t.index(id) ?? return
+    t.all[i].is_detached = true
+    t.all[i].is_user_float = true
+    t.all[i].float_opened = true
+    t.all[i].focus_address = true
+    t.active = id
+    raise(mut t, i)
+    if t.ensure_page(id) is .Some(_) { return }
+    let why = t.all[i].error.clone()
+    t.close(id)
+    t.active = before
+    t.notices.push_back(.Toast { is_error: true, title: "Browser couldn't start", body: if why.is_empty() { "The page could not be made." } else { why } })
+}
+
+/// Puts the tab back in a pane of its thread.
+pub fn Tabs.dock(mut t: Tabs, id: i64) {
+    let i = t.index(id) ?? return
+    t.all[i].float_closed = false
+    t.all[i].float_opened = false
+    t.all[i].is_user_float = false
+    t.active = id
+    t.rev += 1
+    if t.all[i].placed is .Behind | .Shown {
+        t.notices.push_back(.FocusPane { tab: id })
+    } else {
+        t.all[i].is_detached = false
+        t.notices.push_back(.OpenPane { tab: id })
+    }
+}
+
+/// Whether the tab's page could float. The app then closes its pane tab, and calls `popped_out` if
+/// it did close.
+pub fn Tabs.can_pop_out(t: Tabs, id: i64) -> bool { t.index(id) is .Some(i) && !(t.all[i].page is .None) }
+
+/// The tab's pane tab was closed to float the page: the same page, unreloaded.
+pub fn Tabs.popped_out(mut t: Tabs, id: i64) {
+    let i = t.index(id) ?? return
+    t.stop_annotating(id, true)
+    t.all[i].is_user_float = true
+    t.all[i].float_opened = true
+    t.all[i].float_closed = false
+    t.all[i].is_detached = true
+    t.all[i].placed = .Nowhere
+    t.active = id
+    raise(mut t, i)
+    t.rev += 1
+}
+
+/// The pages to place unseen, `WARM_WIDTH` by `WARM_HEIGHT` at opacity 0 inside a one-pixel clip, so a
+/// screenshot can be taken: those no pane or float of `on_screen`, the thread on screen, shows.
+pub fn Tabs.warm(t: Tabs, on_screen: str, auto_show: bool) -> Vec<(i64, PageId)> {
+    let out: Vec<(i64, PageId)> = []
+    for x in t.all {
+        if !x.is_warm || (x.thread == on_screen && x.placed == .Shown) || t.floating(on_screen, auto_show) == .Some(x.id) { continue }
+        if x.page is .Some(p) { out.push((x.id, p)) }
+    }
+    out
+}
+
+// ---- Leases ---------------------------------------------------------------------------------
+
+priv fn lease_of(t: Tabs, id: i64) -> Option<str> {
+    let i = t.leases.find_index({ l => l.tab == id }) ?? return .None
+    .Some(t.leases[i].thread.clone())
+}
+
+/// The tab the thread's agent used last of those it leases.
+priv fn last_leased(t: Tabs, thread: str) -> Option<i64> {
+    let best: i64 = 0
+    let until: u64 = 0
+    for x in t.all {
+        for l in t.leases { if l.tab == x.id && l.thread == thread && l.until > until { best = x.id; until = l.until } }
+    }
+    if best == 0 { .None } else { .Some(best) }
+}
+
+/// Ends the leases that ran out.
+priv fn end_leases(mut t: Tabs) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let before = t.leases.len()
+    t.leases.retain { l => l.until > now }
+    if t.leases.len() != before { t.rev += 1 }
+}
+
+/// Closes the pages that only a lease kept.
+priv fn close_unleased(mut t: Tabs) needs { Pages, Remote } {
+    for id in ids_where(t, { x => x.is_detached && !x.is_user_float }) { if lease_of(t, id) is .None { t.close(id) } }
+}
+
+/// When a lease ends next, on `std.sys.Clock`: `Tabs.next` has work then.
+pub fn Tabs.next_due(t: Tabs) -> Option<u64> {
+    let out: Option<u64> = .None
+    for l in t.leases { out = .Some(match out { .Some(at) => std.num.min(at, l.until), .None => l.until }) }
+    out
+}

@@ -1,0 +1,232 @@
+/// The Annotate overlay of a tab. The page shows it, and the user marks elements and regions there;
+/// the comment and the send are the app's, in a popover at the newest mark, which the page can
+/// neither read nor forge.
+///
+/// `Tabs.toggle_annotate` and `Tabs.send_annotation` run on the UI thread and hand out jobs as
+/// notices. `run_annotate` does one on a worker, and `Tabs.annotated` hears what came of it.
+namespace nova.browse
+
+/// How long opening and closing the overlay, reading its marks and taking the picture may take.
+priv const OVERLAY_NS: u64 = 5_000_000_000
+/// How long the page gets to paint without the overlay before the picture.
+priv const REPAINT_NS: u64 = 150_000_000
+/// The least time between two looks at the marks, for a page that answers at once.
+priv const MARK_GAP_NS: u64 = 100_000_000
+
+pub struct Annotation {
+    pub is_on: bool = false
+    /// What the user typed. The view sets it.
+    pub comment: str = ""
+    pub marks: i64 = 0
+    /// Where the newest mark shows in the page, in CSS pixels, for the popover; none while it is
+    /// closed.
+    pub popover: Option<nova.annotate.Rect> = .None
+    /// Counts the marks' changes. Each focuses the comment again.
+    pub seq: i64 = 0
+    /// Numbers the overlays. What an earlier one answers is ignored.
+    priv run: i64 = 0
+    priv is_sending: bool = false
+    /// The overlay ended while a send was reading it, which the send handles.
+    priv has_ended: bool = false
+    /// What waits for its turn: the page must see it in the order it was asked for.
+    priv queue: Vec<AnnotateJob> = []
+    priv is_busy: bool = false
+}
+
+@derive(Eq)
+priv enum AnnotateOp {
+    Open { theme: nova.annotate.Theme }
+    Wait { seen: i64, not_before: u64 }
+    Send { comment: str, url: str, view_width: f64 }
+    Stop
+}
+
+/// Something to do in a page off the UI thread, with `run_annotate`.
+@derive(Eq)
+pub struct AnnotateJob {
+    priv tab: i64
+    priv page: PageId
+    priv run: i64
+    priv op: AnnotateOp
+}
+
+impl Show for AnnotateJob {
+    fn show(x: Self, mut s: str) { s.push("annotate job of tab ${x.tab}") }
+}
+
+@derive(Eq)
+priv struct Sent { name: str, payload: str, image: Vec<u8> }
+
+@derive(Eq)
+priv enum AnnotateResult {
+    Opened { why: Option<nova.annotate.Error> }
+    Waited { event: Result<nova.annotate.Event, nova.annotate.Error>, asked: u64 }
+    Sent(Result<Sent, nova.annotate.Error>)
+    Stopped
+}
+
+/// What came of an `AnnotateJob`.
+@derive(Eq)
+pub struct AnnotateDone {
+    priv tab: i64
+    priv run: i64
+    priv result: AnnotateResult
+}
+
+// ---- The UI thread --------------------------------------------------------------------------
+
+/// Opens the overlay in the tab's page, or closes it.
+pub fn Tabs.toggle_annotate(mut t: Tabs, id: i64, theme: nova.annotate.Theme) {
+    let i = t.index(id) ?? return
+    if t.all[i].annotation.is_on { return t.stop_annotating(id, true) }
+    let page = t.all[i].page ?? return
+    let old = t.all[i].annotation.clone()
+    let run = old.run + 1
+    t.all[i].annotation = Annotation { is_on: true, run, queue: old.queue.clone(), is_busy: old.is_busy }
+    t.rev += 1
+    queue_op(mut t, i, AnnotateJob { tab: id, page, run, op: .Open { theme: theme.clone() } })
+}
+
+/// Reads the marks, closes the overlay, and sends them to the chat with the comment and a picture cut
+/// to them. `view_width` is how wide the page shows. With nothing marked, the overlay stays.
+pub fn Tabs.send_annotation(mut t: Tabs, id: i64, view_width: f64) {
+    let i = t.index(id) ?? return
+    let page = t.all[i].page ?? return
+    if !t.all[i].annotation.is_on || t.all[i].annotation.is_sending { return }
+    t.all[i].annotation.is_sending = true
+    t.rev += 1
+    // The page's word on the address could be anything.
+    let op: AnnotateOp = .Send { comment: t.all[i].annotation.comment.clone(), url: t.all[i].url.clone(), view_width }
+    queue_op(mut t, i, AnnotateJob { tab: id, page, run: t.all[i].annotation.run, op })
+}
+
+/// Drops the tab's overlay. With `closes`, the page is asked to remove it.
+pub fn Tabs.stop_annotating(mut t: Tabs, id: i64, closes: bool) {
+    let i = t.index(id) ?? return
+    if !t.all[i].annotation.is_on { return }
+    let run = t.all[i].annotation.run
+    t.all[i].annotation.run += 1
+    t.all[i].annotation.is_on = false
+    t.all[i].annotation.is_sending = false
+    t.all[i].annotation.has_ended = false
+    t.all[i].annotation.popover = .None
+    t.rev += 1
+    if closes && t.all[i].page is .Some(page) { queue_op(mut t, i, AnnotateJob { tab: id, page, run, op: .Stop }) }
+}
+
+priv fn queue_op(mut t: Tabs, i: u64, move job: AnnotateJob) {
+    t.all[i].annotation.queue.push(move job)
+    if !t.all[i].annotation.is_busy { next_op(mut t, i) }
+}
+
+priv fn next_op(mut t: Tabs, i: u64) {
+    let next = t.all[i].annotation.queue.try_remove(0)
+    t.all[i].annotation.is_busy = next is .Some(_)
+    if next is .Some(job) { t.notices.push_back(.Annotate(job.clone())) }
+}
+
+/// Hears what came of a job.
+pub fn Tabs.annotated(mut t: Tabs, done: AnnotateDone) {
+    let i = t.index(done.tab) ?? return
+    if !(done.result is .Waited { .. }) { next_op(mut t, i) }
+    if t.all[i].annotation.run != done.run { return }
+    match done.result {
+        .Stopped => (),
+        .Opened { why: .None } => wait_for_marks(mut t, i, 0, 0),
+        .Opened { why: .Some(e) } => overlay_ended(mut t, i, "Couldn't annotate this page", .Some("$e")),
+        .Waited { event: .Err(e), .. } => overlay_ended(mut t, i, "Annotating stopped", .Some("$e")),
+        .Waited { event: .Ok(.Closed), .. } => overlay_ended(mut t, i, "", .None),
+        .Waited { event: .Ok(.Marked { seq, count, last }), asked } => {
+            t.all[i].annotation.marks = count
+            t.all[i].annotation.seq = seq
+            // The popover closes only once no mark is left.
+            if last is .Some(_) || count == 0 { t.all[i].annotation.popover = last }
+            t.rev += 1
+            wait_for_marks(mut t, i, seq, asked + MARK_GAP_NS)
+        },
+        .Sent(r) => sent(mut t, i, r),
+    }
+}
+
+priv fn wait_for_marks(mut t: Tabs, i: u64, seen: i64, not_before: u64) {
+    let page = t.all[i].page ?? return
+    t.notices.push_back(.Annotate(AnnotateJob { tab: t.all[i].id, page, run: t.all[i].annotation.run, op: .Wait { seen, not_before } }))
+}
+
+/// Whatever ended it, the user, the page or a forged answer, the page is told to show it no more.
+priv fn overlay_ended(mut t: Tabs, i: u64, title: str, why: Option<str>) {
+    if t.all[i].annotation.is_sending { t.all[i].annotation.has_ended = true; return }
+    t.stop_annotating(t.all[i].id, true)
+    if why is .Some(body) { t.notices.push_back(.Toast { is_error: true, title: title.clone(), body: body.clone() }) }
+}
+
+priv fn sent(mut t: Tabs, i: u64, r: Result<Sent, nova.annotate.Error>) {
+    let id = t.all[i].id
+    let has_ended = t.all[i].annotation.has_ended
+    t.all[i].annotation.is_sending = false
+    t.all[i].annotation.has_ended = false
+    t.rev += 1
+    match r {
+        .Err(.NoMarks) if has_ended => t.stop_annotating(id, true),
+        .Err(.NoMarks) => t.notices.push_back(.Toast { is_error: false, title: "Mark an element or region first", body: "" }),
+        .Err(e) => {
+            t.stop_annotating(id, true)
+            t.notices.push_back(.Toast { is_error: true, title: "Annotation not added", body: "$e" })
+        },
+        .Ok(s) => {
+            // Reading the marks closed the overlay.
+            t.stop_annotating(id, false)
+            let thread = if t.all[i].thread == "default" { "" } else { t.all[i].thread.clone() }
+            t.notices.push_back(.AddAnnotation { thread, name: s.name.clone(), payload: s.payload.clone(), image: s.image.clone() })
+        },
+    }
+}
+
+// ---- A worker -------------------------------------------------------------------------------
+
+/// Does the job. It may take as long as the user does to mark something.
+pub fn run_annotate(annotator: nova.annotate.Annotator, job: AnnotateJob) -> AnnotateDone needs { Remote, std.sys.Clock } {
+    let result = match job.op {
+        .Open { theme } => provide { PageScripts(job.page, std.sys.Clock.now() + OVERLAY_NS) } { AnnotateResult.Opened { why: (try annotator.open(theme, job.run)).err() } },
+        .Stop => provide { PageScripts(job.page, std.sys.Clock.now() + OVERLAY_NS) } {
+            let _ = try annotator.stop(job.run)
+            AnnotateResult.Stopped
+        },
+        .Wait { seen, not_before } => {
+            let now = std.sys.Clock.now()
+            if not_before > now { let _ = rest(not_before - now) }
+            let asked = std.sys.Clock.now()
+            // It ends with the overlay, or the page.
+            let event = provide { PageScripts(job.page, std.u64.MAX) } { try annotator.wait(job.run, seen) }
+            AnnotateResult.Waited { event, asked }
+        },
+        .Send { comment, url, view_width } => AnnotateResult.Sent(try collect(annotator, job, comment, url, view_width)),
+    }
+    AnnotateDone { tab: job.tab, run: job.run, result }
+}
+
+priv fn collect(annotator: nova.annotate.Annotator, job: AnnotateJob, comment: str, url: str, view_width: f64) -> Sent
+    needs { Remote, std.sys.Clock } fails { nova.annotate.Error }
+{
+    let deadline = std.sys.Clock.now() + OVERLAY_NS
+    let marks = provide { PageScripts(job.page, deadline) } { annotator.collect(job.run)? }
+    marks.comment = comment.clone()
+    marks.url = url.clone()
+    let name = "browser-annotation-${nova.protocol.Time.now().unix_nanos()}"
+    let image: Vec<u8> = []
+    let shows: Option<nova.annotate.Rect> = .None
+    // Without a picture the marks still go.
+    if rest(REPAINT_NS) && (try capture_page(job.page, deadline)) is .Ok(png) && (try nova.annotate.crop(png, marks, view_width)) is .Ok(c) {
+        image = c.png.clone()
+        shows = .Some(c.shows)
+    }
+    Sent { name, payload: nova.annotate.payload(marks, shows, "$name.png"), image }
+}
+
+/// Sleeps for `ns`. Returns false, sooner, when the calling task is cancelled.
+priv fn rest(ns: u64) -> bool {
+    let nothing: std.sync.Channel<()> = std.sync.Channel.new<()>(1)
+    let _ = nothing.recv_timeout(ns)
+    std.sync.Channel.release(move nothing)
+    !std.tasks.scope_cancelled()
+}

@@ -1,0 +1,206 @@
+/// Work for the UI thread, asked for by others. Agents' tools run on worker threads, while pages and
+/// tabs belong to the UI thread, which must never wait: a caller posts an `Ask` and sleeps until the
+/// UI thread answers its ticket (`Tabs.next`).
+namespace nova.browse
+
+/// Ends the UI thread's wait, so that it runs `Tabs.next`. The app's window provides it.
+pub shareable service Wake { fn wake(); }
+
+/// For a UI thread that looks by itself, as in tests.
+pub layer Wake.Nobody: Wake { fn wake() {} }
+
+/// What a call names and a tool passes on: a browser tool's arguments.
+@derive(nova.protocol.Wire, Eq)
+priv struct ToolArgs {
+    action: str = ""
+    url: str = ""
+    tab: Option<i64> = .None
+    full: bool = false
+    r#ref: str = ""
+    text: str = ""
+    submit: bool = false
+    value: Option<str> = .None
+    label: Option<str> = .None
+    direction: str = ""
+    amount: i64 = 0
+    selector: str = ""
+    gone: bool = false
+    timeout_ms: i64 = 0
+}
+
+priv enum Ask {
+    Eval { page: PageId, js: str }
+    Capture { page: PageId }
+    /// `browser_tabs`; `.Tab` answers a new one.
+    Tabs { thread: str, args: ToolArgs }
+    List { thread: str }
+    /// Leases a tab with a page; `.Tab` answers.
+    Lease { thread: str, tab: Option<i64>, shows: bool }
+    Navigate { thread: str, args: ToolArgs }
+    /// The tab whose latest snapshot has `ref`, leased, to act on.
+    Act { thread: str, ref: str }
+    /// The same to scroll, where `tab` may name it too.
+    Scroll { thread: str, ref: str, tab: Option<i64> }
+    Show { tab: i64 }
+    /// Places the tab's page unseen, to give it a size, or stops.
+    Warm { tab: i64, on: bool }
+    Look { tab: i64 }
+    /// The tabs opened after `last`, as lines for the agent.
+    OpenedSince { last: i64 }
+    /// A snapshot was taken of the tab.
+    Keep { tab: i64, snapshot: nova.webtarget.Snapshot }
+    /// Waits for the tab's turn: one call at a time runs scripts in a page. `token` names the turn.
+    Turn { tab: i64, token: u64 }
+    EndTurn { token: u64 }
+}
+
+/// A leased tab.
+@derive(Eq)
+priv struct Held {
+    tab: i64
+    page: PageId
+    url: str
+    /// The page was only just made, so it is loading.
+    is_new: bool = false
+    /// The newest tab there was.
+    last_tab: i64 = 0
+    snapshot: Option<nova.webtarget.Snapshot> = .None
+}
+
+priv enum Answer {
+    Done
+    Text(str)
+    Tab(Held)
+    Look { is_loading: bool, has_failed: bool, url: str }
+    Evaluated(Result<str, str>)
+    Captured(Result<Vec<u8>, CaptureError>)
+    Refused(str)
+}
+
+priv struct Request { ticket: u64, ask: Ask }
+
+priv linear struct Waiter { ticket: u64, reply: std.sync.Sink<Answer> }
+
+/// Why no answer came.
+@derive(Eq, Copy)
+priv enum NoAnswer { Late, Cancelled, Closed }
+
+pub shareable service Remote {
+    /// Posts `ask` and waits for its answer until `deadline`, on `std.sys.Clock`.
+    priv fn ask(move ask: Ask, deadline: u64) -> Answer fails { NoAnswer };
+    /// Posts `ask` and waits for nothing.
+    priv fn tell(move ask: Ask);
+    /// A number no other turn has.
+    priv fn token() -> u64;
+    // The UI thread's side.
+    priv fn take() -> Option<Request>;
+    priv fn answer(ticket: u64, move a: Answer);
+    /// Whether anyone still waits for the ticket's answer.
+    priv fn is_awaited(ticket: u64) -> bool;
+}
+
+priv fn drop_requests(move c: std.sync.Channel<Request>) { std.sync.Channel.release(move c) }
+
+priv fn no_waiters() -> std.sync.Mutex<Vec<Waiter>> { std.sync.Mutex.new(Vec.new_linear<Waiter>()) }
+
+priv fn drop_waiter(move w: Waiter) {
+    let Waiter { ticket: _, reply } = move w
+    std.sync.Sink.release(move reply)
+}
+
+priv fn drop_waiters(move m: std.sync.Mutex<Vec<Waiter>>) {
+    let all = std.sync.Mutex.into_inner(move m)
+    all.drain_with { move w => drop_waiter(move w) }
+}
+
+/// Takes out the waiter for `ticket`, as none or one.
+priv fn remove_waiter(all: std.sync.Mutex<Vec<Waiter>>, ticket: u64) -> Vec<Waiter> {
+    std.sync.Mutex.with(all) { mut all =>
+        let out = Vec.new_linear<Waiter>()
+        for i in 0..all.len() {
+            if all[i].ticket == ticket {
+                if all.try_remove(i) is .Some(w) { out.push(move w) }
+                break
+            }
+        }
+        out
+    }
+}
+
+/// Requests in this process. Whoever serves them runs `Tabs.next` on the UI thread.
+pub layer Remote.Live: Remote needs { Wake, std.sys.Clock } {
+    let requests: std.sync.Channel<Request> = std.sync.Channel.unbounded<Request>()
+    defer drop_requests(move requests)
+    let waiters: std.sync.Mutex<Vec<Waiter>> = no_waiters()
+    defer drop_waiters(move waiters)
+    let numbers: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+
+    fn ask(move ask: Ask, deadline: u64) -> Answer fails { NoAnswer } {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail .Late }
+        let ticket = numbers.fetch_add(1, .Relaxed)
+        let inbox: std.sync.Channel<Answer> = std.sync.Channel.new<Answer>(1)
+        defer std.sync.Channel.release(move inbox)
+        std.sync.Mutex.with(waiters) { mut all => all.push(Waiter { ticket, reply: inbox.sink() }) }
+        defer { let gone = remove_waiter(waiters, ticket); gone.drain_with { move w => drop_waiter(move w) } }
+        if requests.try_send(Request { ticket, ask: move ask }) is .Err(_) { fail .Closed }
+        Wake.wake()
+        match inbox.recv_timeout(deadline - now) {
+            .Ok(a) => a,
+            .Err(why) => fail if std.tasks.scope_cancelled() { NoAnswer.Cancelled } else if why is .Timeout { NoAnswer.Late } else { NoAnswer.Closed },
+        }
+    }
+    fn tell(move ask: Ask) {
+        if requests.try_send(Request { ticket: 0, ask: move ask }) is .Ok(_) { Wake.wake() }
+    }
+    fn token() -> u64 { numbers.fetch_add(1, .Relaxed) }
+    fn take() -> Option<Request> { requests.try_recv().ok() }
+    fn answer(ticket: u64, move a: Answer) {
+        let to = remove_waiter(waiters, ticket)
+        if to.try_pop() is .Some(w) {
+            let _ = w.reply.try_send(move a)
+            drop_waiter(move w)
+        }
+        to.drain_with { move w => drop_waiter(move w) }
+    }
+    fn is_awaited(ticket: u64) -> bool {
+        ticket == 0 || std.sync.Mutex.with(waiters) { mut all =>
+            let found = false
+            for i in 0..all.len() { if all[i].ticket == ticket { found = true } }
+            found
+        }
+    }
+}
+
+/// A page's scripts, run from any thread but the UI's. Each fails once `deadline` passes.
+pub layer PageScripts(page: PageId, deadline: u64): nova.webtarget.Page needs { Remote } {
+    fn eval(code: str) -> str fails { nova.webtarget.Error } {
+        let got = Remote.ask(.Eval { page, js: code.clone() }, deadline) catch { e => fail nova.webtarget.Error { message: no_answer(e) } }
+        match got {
+            .Evaluated(.Ok(json)) => json.clone(),
+            .Evaluated(.Err(why)) => fail nova.webtarget.Error { message: why.clone() },
+            .Refused(why) => fail nova.webtarget.Error { message: why.clone() },
+            _ => fail nova.webtarget.Error { message: "the page gave no answer" },
+        }
+    }
+}
+
+/// What a script says that ran out of time, for `agent_error` to know.
+priv const OUT_OF_TIME: str = "context deadline exceeded"
+
+priv fn no_answer(e: NoAnswer) -> str {
+    match e {
+        .Late | .Cancelled => OUT_OF_TIME,
+        .Closed => "The browser has closed.",
+    }
+}
+
+/// A PNG of the part of `page` that shows, from any thread but the UI's.
+priv fn capture_page(page: PageId, deadline: u64) -> Vec<u8> needs { Remote } fails { CaptureError } {
+    let got = Remote.ask(.Capture { page }, deadline) catch { e => fail CaptureError.Failed { why: no_answer(e) } }
+    match got {
+        .Captured(.Ok(png)) => png.clone(),
+        .Captured(.Err(e)) => fail e.clone(),
+        _ => fail CaptureError.Failed { why: "the page gave no answer" },
+    }
+}
