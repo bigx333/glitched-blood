@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "ui_abi.h"
+#include "../ui_clips.h"
 
 #define CHECK(cond, ...) do { \
     if (!(cond)) { \
@@ -118,11 +119,109 @@ static bool check_pointer(void) {
     return true;
 }
 
-int main(void) {
+static float measure(uint64_t host, const char *text, float size, uint32_t key) {
+    return blood_ui_measure_text(host, (const uint8_t *)text, strlen(text), size, key, NULL, 0);
+}
+
+// Rows of `px` (w x h BGRA) holding ink on the dark side of mid-gray, as [first, last] per line.
+static uint32_t ink_lines(const uint8_t *px, uint32_t w, uint32_t h, uint32_t (*rows)[2], uint32_t cap) {
+    uint32_t n = 0u;
+    bool in = false;
+    for (uint32_t y = 0; y < h; y++) {
+        bool ink = false;
+        for (uint32_t x = 0; x < w && !ink; x++) ink = px[(y * w + x) * 4u + 1u] < 128u;
+        if (ink && !in && n < cap) rows[n][0] = y;
+        if (ink && n < cap) rows[n][1] = y;
+        if (!ink && in) n++;
+        in = ink;
+    }
+    return n;
+}
+
+static bool check_text_style(void) {
+    static const char title[] = "text";
+    uint64_t host = blood_ui_open(300, 200, (const uint8_t *)title, 4, UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON);
+    CHECK(host != 0u, "open");
+    // Font.feature_bits for -0.5 pt at 20 pt: 102/4096 em, negative.
+    uint32_t tight = (1024u | 102u) << 8;
+    float plain = measure(host, "Pull requests", 20.0f, 0u);
+    float tracked = measure(host, "Pull requests", 20.0f, tight);
+    CHECK(plain > 90.0f && fabsf(plain - tracked - 13.0f * 0.5f) < 0.02f, "widths %.3f, %.3f", plain, tracked);
+    CHECK(fabsf(measure(host, "Pull requests", 20.0f, tight) - tracked) < 0.001f, "cached width");
+    CHECK(fabsf(measure(host, "Pull requests", 20.0f, 0u) - plain) < 0.001f, "plain width after tracked");
+    CHECK(fabsf(measure(host, "111", 20.0f, 512u << 8) - measure(host, "888", 20.0f, 512u << 8)) < 0.001f, "tabular digits");
+    uint64_t stops[2] = { 0, 13 };
+    float xs[2] = { 0 };
+    CHECK(blood_ui_field_offsets(host, (const uint8_t *)"Pull requests", 13, 20.0f, tight, stops, 2, xs, 2) == 2u, "offsets");
+    // CoreText puts the last caret at the ink, before the last glyph's own spacing.
+    CHECK(fabsf(xs[1] - tracked - 0.5f) < 0.02f, "field end %.3f", xs[1]);
+
+    // Tight text keeps the ink of its last glyph: as many inked columns as the same letters loose.
+    static uint8_t px[600 * 400 * 4];
+    uint32_t last_ink[2] = { 0u, 0u };
+    for (int i = 0; i < 2; i++) {
+        uint32_t none = UI_NO_CLIP, style = (1024u | 307u) << 8; // -1.5 pt at 20 pt.
+        float w = measure(host, "HH", 20.0f, style);
+        QuadInst sheet = { .rect = { 0, 0, 300, 200 }, .fill = { 1, 1, 1, 1 } };
+        TextRun run = { .rect = { 10, 10, i ? 200.0f : w, 30 }, .byte_len = 2, .size_milli = 20 * 16,
+                        .align = UI_RUN_CLIP_INDEX | UI_RUN_BANDED, .rgba = { 0, 0, 0, 255 } };
+        memcpy(&run.clip, &none, 4);
+        memcpy((uint8_t *)&run.clip + 4, &style, 4);
+        (void)blood_ui_present_frame(host, &sheet, 1, NULL, 0, NULL, 0, &run, 1, (const uint8_t *)"HH", 2,
+                                     NULL, 0, NULL, 0, NULL, 0, UI_PRESENT_OFFSCREEN, 0);
+        CHECK(blood_ui_read_pixels(host, px, sizeof(px)) == sizeof(px), "pixels");
+        for (uint32_t y = 0; y < 400u; y++) for (uint32_t x = 0; x < 600u; x++) {
+            if (px[(y * 600u + x) * 4u + 1u] < 250u && x > last_ink[i]) last_ink[i] = x;
+        }
+    }
+    CHECK(last_ink[0] == last_ink[1] && last_ink[0] > 0u, "last ink %u, unclipped %u", last_ink[0], last_ink[1]);
+
+    // Three hard lines of 14 pt text at a pitch of 30 pt, trimmed, then one that keeps its leading.
+    static const char text[] = "HHH\nHHH\nHHH";
+    QuadInst paper = { .rect = { 0, 0, 300, 200 }, .fill = { 1, 1, 1, 1 } };
+    float metrics[4];
+    CHECK(blood_ui_font_metrics(host, 14.0f, 0, metrics, 4) == 4u, "metrics");
+    float natural = metrics[0] + metrics[1] + metrics[2];
+    for (int keep = 0; keep < 2; keep++) {
+        uint32_t style = ((uint32_t)(30.0f * 16.0f) << 19) | (keep ? 0x80000000u : 0u);
+        uint32_t none = UI_NO_CLIP;
+        TextRun run = { .rect = { 10, 10, 200, keep ? 90.0f : natural + 60.0f }, .byte_len = sizeof(text) - 1,
+                        .size_milli = 14 * 16, .align = UI_RUN_CLIP_INDEX | UI_RUN_BANDED, .rgba = { 0, 0, 0, 255 } };
+        memcpy(&run.clip, &none, 4);
+        memcpy((uint8_t *)&run.clip + 4, &style, 4);
+        (void)blood_ui_present_frame(host, &paper, 1, NULL, 0, NULL, 0, &run, 1, (const uint8_t *)text, sizeof(text) - 1,
+                                     NULL, 0, NULL, 0, NULL, 0, UI_PRESENT_OFFSCREEN, 0);
+        CHECK(blood_ui_read_pixels(host, px, sizeof(px)) == sizeof(px), "pixels");
+        uint32_t rows[8][2];
+        uint32_t n = ink_lines(px, 600, 400, rows, 8);
+        CHECK(n == 3u, "keep=%d: %u lines", keep, n);
+        CHECK(rows[1][0] - rows[0][0] == 60u && rows[2][0] - rows[1][0] == 60u, "keep=%d: rows %u %u %u", keep, rows[0][0], rows[1][0], rows[2][0]);
+        // The first baseline sits an ascent below the top, plus the leading kept above it.
+        float base = metrics[2] * 0.5f + metrics[0];
+        float want = 10.0f + base + (keep ? (30.0f - natural) * base / natural : 0.0f);
+        CHECK(fabsf((float)(rows[0][1] + 1u) * 0.5f - want) <= 0.75f, "keep=%d: baseline %.2f, want %.2f", keep, (float)(rows[0][1] + 1u) * 0.5f, want);
+    }
+    blood_ui_close(host);
+    printf("text=ok ");
+    return true;
+}
+
+// nova_smoke --measure FONT_FILE SIZE KEY TEXT: a width by hand, in a registered face.
+static int measure_file(char **argv) {
+    uint64_t host = blood_ui_open(100, 100, (const uint8_t *)"m", 1, UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON);
+    if (!host || !blood_ui_font(host, 16, (const uint8_t *)argv[0], strlen(argv[0]), 0)) return 1;
+    printf("%.3f\n", measure(host, argv[3], strtof(argv[1], NULL), 16u | ((uint32_t)strtoul(argv[2], NULL, 0) << 8)));
+    blood_ui_close(host);
+    return 0;
+}
+
+int main(int argc, char **argv) {
     @autoreleasepool {
+        if (argc == 6 && strcmp(argv[1], "--measure") == 0) return measure_file(argv + 2);
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         bool ok = check_pointer();
+        ok = check_text_style() && ok;
         printf("done=%d\n", ok);
         return ok ? 0 : 1;
     }

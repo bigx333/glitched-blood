@@ -163,6 +163,14 @@ let row = v.style(ui.Style {
 })
 ```
 
+Text takes its size, weight, spacing and line height from `ui.Font`, all in points:
+
+```blood
+let prose = v.style(ui.Style { font: ui.Font { line_height: 20.15, letter_spacing: -0.1, ..ui.Font.sized(13.0, 0) } })
+```
+
+`letter_spacing` adds space after every glyph; a negative value tightens. `line_height` is the distance between baselines. With `trim_line_height: true`, the default, one line keeps its natural height and each further line adds `line_height`. With `false` every line takes the full height, and the extra splits above and below by the font's ascent ratio. For CSS half-leading, keep the default and pad the box by half of `line_height` minus the natural height. The Linux host ignores both fields when drawing. Multi-line editors ignore `line_height`.
+
 To make a variant of a style, write `ui.Style { radius: 10.0, ..base }` or use a `with_*` helper such as `base.with_bg(c)`.
 
 ## Clicks and keys
