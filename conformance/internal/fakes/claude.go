@@ -234,6 +234,18 @@ func (c *claudeCLI) oneTurn(m obj) {
 				c.mu.Unlock()
 			}
 		}
+	case gateRE.MatchString(prompt):
+		name := gateRE.FindStringSubmatch(prompt)[1]
+		c.text(1, "At gate "+name+".")
+		for !passed(name) {
+			select {
+			case <-c.stop:
+				c.result("interrupted", false, "")
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+		c.text(1, " Passed.")
 	case strings.Contains(prompt, "[slow]"):
 		for i := range 10 {
 			select {

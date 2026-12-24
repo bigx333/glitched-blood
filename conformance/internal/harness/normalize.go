@@ -29,9 +29,9 @@ var (
 	hexRE    = regexp.MustCompile(`\b[0-9a-f]{7,16}\b`)
 )
 
-// Keys whose values say how long something took, or when a pending report is
-// due. They come and go with timing, so they are removed instead of masked.
-var durationKeys = map[string]bool{"durationMs": true, "duration_ms": true, "latencyMs": true, "latency_ms": true, "elapsedMs": true, "elapsed_ms": true, "uptimeSeconds": true, "reportAt": true, "report_at": true}
+// Keys whose values say how long something took. They vanish when zero, so
+// they are removed instead of masked.
+var durationKeys = map[string]bool{"durationMs": true, "duration_ms": true, "latencyMs": true, "latency_ms": true, "elapsedMs": true, "elapsed_ms": true, "uptimeSeconds": true}
 
 // Keys that always hold a process or random value.
 var hiddenKeys = map[string]string{
@@ -357,7 +357,7 @@ func canonicalEvents(items []any) any {
 	var last float64
 	for _, it := range items {
 		m, _ := it.(map[string]any)
-		if bootNoise(it) {
+		if bootNoise(it) || cancelEcho(dig(it, "delta")) {
 			continue
 		}
 		switch m["type"] {
@@ -402,6 +402,14 @@ var asyncDeltas = map[string]bool{"prompt_suggestion": true, "git_change": true,
 // background after every start. The providers scenarios look at them.
 func bootNoise(it any) bool {
 	return dig(it, "hint", "table") == "providers" || deltaKind(it) == "provider_rate_limits"
+}
+
+// cancelEcho reports the first of the two updates a canceled automation run
+// may send. Whether the run's end or the cancel call comes first is a race;
+// the update that says who canceled always comes.
+func cancelEcho(delta any) bool {
+	run := dig(delta, "automationRun", "run")
+	return dig(run, "status") == "canceled" && dig(run, "error") == nil
 }
 
 func checkSeq(m map[string]any, last float64, ok bool) (float64, bool) {

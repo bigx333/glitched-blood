@@ -161,15 +161,19 @@ func join(a, b string) string {
 }
 
 func brief(v any) string {
-	var b strings.Builder
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(v)
-	s := strings.TrimSpace(b.String())
+	s := compact(v)
 	if len(s) > 300 {
 		s = s[:300] + "…"
 	}
 	return s
+}
+
+func compact(v any) string {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+	return strings.TrimSpace(b.String())
 }
 
 func unimplemented(want, got any) bool {

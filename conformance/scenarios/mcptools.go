@@ -162,18 +162,18 @@ func init() {
 		s := m.Tool("crew_spawn", M{"title": "Worker", "prompt": "Start working", "provider_id": "claude", "model_id": "sonnet", "worktree": "worktree"})
 		wid := firstOf(s, "thread.id", "id", "thread_id", "threadId")
 		m.Tool("crew_wait", M{"thread_ids": L{wid}, "timeout_seconds": 10})
-		settle(d, cid)
+		// Each report arrives before the next one is sent; crew-merged has the
+		// other case.
+		reported(d, cid, 1)
 		m.Tool("crew_message", M{"thread_id": wid, "text": "And again"})
-		settle(d, wid)
+		reported(d, cid, 2)
 		m.Tool("crew_read", M{"thread_id": wid, "limit": 10})
 		worker := d.MCP(wid, p.Str("id"), nil)
 		worker.Request("tools of a crew member", "tools/list", nil)
-		settle(d, cid)
 		worker.Tool("message_agent", M{"to": "boss", "message": "Finished", "state": "final"})
 		worker.ToolAs("by id", "message_agent", M{"to": cid, "message": "Still here", "state": "working"})
 		worker.ToolAs("nobody", "message_agent", M{"to": "nobody", "message": "x"})
-		sleep(200)
-		settle(d, cid)
+		reported(d, cid, 3)
 		m.Tool("captain_list", M{})
 		m.Tool("captain_status", M{})
 		m.Tool("captain_create", M{"name": "Second", "alias": "second", "project_id": p.Str("id")})
@@ -182,6 +182,29 @@ func init() {
 		m.Tool("crew_remove", M{"thread_id": wid, "reason": "Done"})
 		m.ToolAs("after removal", "crew_list", M{})
 		messages(d, cid, "the captain's side")
+	})
+
+	// Two crew threads end within the merge window: the captain gets one
+	// notification with both reports.
+	add("mcptools/crew-merged", func(w *World) {
+		d := w.Daemon("data")
+		_, p := repoProject(w, d, "alpha")
+		cap := d.Call("captain.create", M{"title": "Boss", "projectId": p.Str("id"), "providerId": "claude", "modelId": "sonnet", "meta": M{"alias": "boss"}})
+		cid := cap.Str("id")
+		m := d.MCP(cid, p.Str("id"), nil)
+		var crew []string
+		for _, g := range []string{"a", "b"} {
+			s := m.ToolAs(g, "crew_spawn", M{"title": "Worker " + g, "prompt": "[gate:" + g + "]", "provider_id": "claude", "model_id": "sonnet", "worktree": "worktree"})
+			crew = append(crew, s.Str("thread.id"))
+			w.WaitFake("claude", "[gate:"+g+"]")
+		}
+		openGate(w, "a")
+		d.WaitThread(crew[0], "idle", "error")
+		openGate(w, "b")
+		reported(d, cid, 2)
+		m.Tool("crew_list", M{})
+		m.Tool("captain_status", M{})
+		messages(d, cid, "one notification for both")
 	})
 
 	add("mcptools/subagents", func(w *World) {
@@ -193,19 +216,44 @@ func init() {
 		m := d.MCP(t.Str("id"), p.Str("id"), nil)
 		a := m.Tool("subagent_draft", M{"title": "Helper", "prompt": "[tool] help", "provider_id": "claude", "model_id": "sonnet"})
 		ref := firstOf(a, "thread.subagent.path", "subagent.path", "path", "ref")
-		sid := firstOf(a, "thread.id", "id")
+		pid := t.Str("id")
 		m.Tool("subagent_start", M{"ref": ref, "placement": "fresh"})
-		settle(d, sid)
+		// Each report arrives before the next one is sent; subagents-merged has
+		// the other case.
+		reported(d, pid, 1)
 		m.Tool("subagent_list", M{"tree": true})
 		m.Tool("subagent_read", M{"ref": ref})
 		m.Tool("subagent_diff", M{"ref": ref})
 		m.Tool("subagent_message", M{"ref": ref, "text": "More"})
-		settle(d, sid)
+		reported(d, pid, 2)
 		m.Tool("subagent_open_pr", M{"ref": ref, "title": "Help", "body": "B"})
-		c := m.Tool("subagent_create", M{"title": "Quick", "prompt": "Quick job", "placement": "shared", "provider_id": "claude", "model_id": "sonnet"})
-		settle(d, firstOf(c, "thread.id", "id"))
+		m.Tool("subagent_create", M{"title": "Quick", "prompt": "Quick job", "placement": "shared", "provider_id": "claude", "model_id": "sonnet"})
+		reported(d, pid, 3)
 		m.Tool("subagent_stop", M{"all": true})
 		m.ToolAs("missing", "subagent_read", M{"ref": "42"})
+		messages(d, pid, "the parent's side")
+	})
+
+	// Two subagents finish while their parent works: it hears about both at
+	// once when its own turn ends.
+	add("mcptools/subagents-merged", func(w *World) {
+		d := w.Daemon("data")
+		_, p := repoProject(w, d, "alpha")
+		t := providerThread(d, "claude", "sonnet", "Parent", M{"projectId": p.Str("id"), "worktreeMode": "worktree"})
+		pid := t.Str("id")
+		m := d.MCP(pid, p.Str("id"), nil)
+		d.CallAs("busy parent", "message.send", M{"threadId": pid, "text": "[gate:parent]"})
+		w.WaitFake("claude", "[gate:parent]")
+		for _, title := range []string{"First", "Second"} {
+			s := m.ToolAs(title, "subagent_create", M{"title": title, "prompt": title + " job", "placement": "fresh", "provider_id": "claude", "model_id": "sonnet"})
+			d.WaitThread(s.Str("thread.id"), "idle", "error")
+			d.WaitEffects()
+		}
+		m.ToolAs("both wait for the parent", "subagent_list", M{})
+		openGate(w, "parent")
+		reported(d, pid, 2)
+		m.ToolAs("both reported", "subagent_list", M{})
+		messages(d, pid, "one notification for both")
 	})
 
 	add("mcptools/pulls", func(w *World) {

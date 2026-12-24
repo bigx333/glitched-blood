@@ -95,7 +95,9 @@ func init() {
 		d.HTTP("POST /api/shutdown", "/api/shutdown", harness.HTTPOpts{Label: "full", Token: d.Token(false)})
 		w.Record("daemon exit", "after HTTP shutdown", M{"exited": d.WaitExit(10 * time.Second), "files": d.Files("daemon.json", "ipc-token", "host-id", "daemon.lock")})
 		d.Launch()
-		d.Call("daemon.shutdown", M{"force": true})
+		// The connection may close before the answer is written.
+		r := d.Peek("daemon.shutdown", M{"force": true})
+		w.Record("rpc:daemon.shutdown", "answered or closed", r.Get("ok") == true || r.Closed())
 		w.Record("daemon exit", "after RPC shutdown", M{"exited": d.WaitExit(10 * time.Second)})
 	})
 

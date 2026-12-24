@@ -44,6 +44,39 @@ func settle(d *harness.Daemon, thread string) bool {
 	return d.WaitQuiet()
 }
 
+// reported waits until n crew or subagent reports reached a thread and the
+// turns they start are over. The daemon holds reports back for 350 ms to merge
+// them, so a thread that looks idle may still have one coming.
+func reported(d *harness.Daemon, thread string, n int) bool {
+	ok := d.Poll(6*second, func() bool {
+		r := d.Peek("message.list", M{"threadId": thread, "limit": 200})
+		return r.Unknown() || r.Err() != "" || reportCount(r) >= n
+	})
+	settle(d, thread)
+	return ok
+}
+
+// reportCount counts the reports in a thread's notifications; a merged one
+// lists several.
+func reportCount(r *harness.Res) int {
+	n := 0
+	items, _ := r.Get("turnItems").([]any)
+	for _, it := range items {
+		m, _ := it.(M)
+		if m["kind"] != "notification" {
+			continue
+		}
+		s, _ := m["inputSummary"].(string)
+		in, _ := parseJSON(s).(M)
+		list, _ := in["reports"].([]any)
+		n += max(1, len(list))
+	}
+	return n
+}
+
+// openGate lets a turn with the prompt tag [gate:name] finish.
+func openGate(w *World, name string) { w.MustWrite("gates/"+name, "") }
+
 // messages records a thread's conversation.
 func messages(d *harness.Daemon, thread, label string) *harness.Res {
 	return d.Full().CallAs(label, "message.list", M{"threadId": thread})

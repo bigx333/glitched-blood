@@ -134,8 +134,7 @@ func init() {
 		d.Call("captain.crewList", M{"id": a.Str("id")})
 		// The captain hears when crew work ends.
 		say(d, tid, "Swab the deck")
-		sleep(400)
-		settle(d, a.Str("id"))
+		reported(d, a.Str("id"), 1)
 		messages(d, a.Str("id"), "captain after crew finished")
 		d.Call("captain.crewMove", M{"fromCaptainId": a.Str("id"), "toCaptainId": b.Str("id"), "threadId": tid})
 		c.CallAs("wrong captain", "captain.crewMove", M{"fromCaptainId": a.Str("id"), "toCaptainId": b.Str("id"), "threadId": tid})
@@ -162,7 +161,8 @@ func init() {
 		w.Remote(dir, "octo/alpha")
 		w.MustWrite("gh.json", ghState)
 		parent := providerThread(d, "claude", "sonnet", "Boss", M{"projectId": p.Str("id"), "worktreeMode": "worktree"}).Str("id")
-		wait := func(r *harness.Res) { settle(d, r.Str("thread.id")) }
+		reports := 0
+		wait := func(*harness.Res) { reports++; reported(d, parent, reports) }
 		a := d.Call("subagent.draft", M{"parentThreadId": parent, "title": "Helper", "prompt": "[tool] help", "providerId": "claude", "modelId": "sonnet"})
 		ref := a.Str("thread.subagent.path")
 		c.CallAs("change the draft", "subagent.draft", M{"parentThreadId": parent, "ref": ref, "title": "Better helper"})
@@ -193,7 +193,6 @@ func init() {
 		d.Agent().CallAs("agent", "subagent.openPR", M{"parentThreadId": parent, "ref": ref})
 		d.Agent().CallAs("agent", "subagent.list", M{"parentThreadId": parent})
 		c.CallAs("internal", "subagent.peer", M{}).Loose("err.message")
-		sleep(300)
 		settle(d, parent)
 		messages(d, parent, "parent hears the reports")
 		c.CallAs("after all", "subagent.list", M{"parentThreadId": parent, "tree": true})
@@ -220,10 +219,10 @@ func init() {
 		settle(d, id)
 		c.CallAs("twice", "reply_action.press", M{"threadId": id, "actionId": r.Str("actions.0.id")})
 		sub := c.CallAs("subagent", "reply_action.press", M{"actionId": r.Str("actions.1.id")})
-		settle(d, sub.Str("action.startedThreadId"))
+		if sub.Err() == "" {
+			reported(d, id, 1)
+		}
 		c.CallAs("missing", "reply_action.press", M{"actionId": "missing"})
-		sleep(200)
-		settle(d, id)
 		c.CallAs("after pressing", "reply_action.list", M{"threadId": id})
 		s.Quiet(150 * ms).Record()
 	})

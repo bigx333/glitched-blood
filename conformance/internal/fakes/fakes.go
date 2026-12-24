@@ -9,6 +9,7 @@
 //	[plan]     report a plan (agy only)
 //	[hang]     answer partly, then wait to be interrupted
 //	[until-steer]  answer partly, then finish when a steer arrives (claude only)
+//	[gate:x]   answer partly, then finish when <root>/gates/x exists (claude only)
 //	[slow]     answer in ten chunks, 40 ms apart
 //	[error]    end the turn with an error
 //	[crash]    exit with code 3 in the middle of the turn
@@ -21,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -137,6 +139,14 @@ func readLines(fn func(obj)) {
 			return
 		}
 	}
+}
+
+var gateRE = regexp.MustCompile(`\[gate:(\w+)\]`)
+
+// passed reports whether the scenario opened a gate.
+func passed(name string) bool {
+	_, err := os.Stat(filepath.Join(root(), "gates", name))
+	return err == nil
 }
 
 // drain drops a stop meant for an earlier turn.

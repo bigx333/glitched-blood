@@ -97,6 +97,12 @@ func (r *Res) Unknown() bool {
 	return strings.Contains(s, "unknown RPC method") || r.Err() == "harness"
 }
 
+// Closed reports that the connection ended before an answer came.
+func (r *Res) Closed() bool {
+	m, _ := r.errv.(map[string]any)
+	return r.Err() == "harness" && m["message"] == "connection closed"
+}
+
 // Loose compares the given result paths by presence only, for values such as
 // operating system error texts that no port has to reproduce.
 func (r *Res) Loose(paths ...string) *Res {

@@ -237,7 +237,7 @@ func (w *World) orderRows(daemon string, tables map[string][]map[string]any, t *
 			if n == "events" {
 				// The order of concurrent events is not part of the contract.
 				r["seq"] = "<seq>"
-				if p, _ := r["payload_json"].(string); strings.Contains(p, `"table":"providers"`) || strings.Contains(p, "provider_rate_limits") {
+				if p, _ := r["payload_json"].(string); strings.Contains(p, `"table":"providers"`) || strings.Contains(p, "provider_rate_limits") || cancelEcho(parseJSONText(p)) {
 					continue
 				}
 			}
@@ -251,8 +251,16 @@ func (w *World) orderRows(daemon string, tables map[string][]map[string]any, t *
 	}
 	for _, n := range names {
 		out := []any{}
+		last := ""
 		for _, r := range sorted[n] {
-			out = append(out, w.norm.value(map[string]any(r.raw)))
+			v := w.norm.value(map[string]any(r.raw))
+			if s := compact(v); n == "events" && r.raw["event_type"] == "hint" {
+				if s == last {
+					continue // repeating a hint changes nothing
+				}
+				last = s
+			}
+			out = append(out, v)
 		}
 		if len(out) > 0 {
 			t.Databases[daemon+"."+n] = out
