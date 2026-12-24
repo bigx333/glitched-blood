@@ -1,0 +1,136 @@
+namespace nova.accountpool
+
+test "login: what the user may paste" {
+    let good: Vec<(str, str)> = [("https://console.anthropic.com/oauth/code/callback?code=c1&state=st", "c1"), ("https://x/cb?state=st&code=a%2Fb#frag", "a/b"), ("c2#st", "c2"), (" c3 # ", "c3"), ("  c5  ", "c5"), ("https://x/cb?other=1", "https://x/cb?other=1")]
+    for g in good { assert parse_manual_code(g.0, "st")? == (g.1.clone(), "st") }
+    for bad in ["https://x.example/cb?code=c1&state=other", "c4#bad"] { assert (try parse_manual_code(bad, "st")).err() == .Some(LoginError { message: "OAuth state mismatch. Start again." }) }
+    for bad in ["   ", "#st"] { assert (try parse_manual_code(bad, "st")).err() == .Some(LoginError { message: "Paste the authorization code." }) }
+    assert query_escape("a b:/é~") == "a+b%3A%2F%C3%A9~"
+}
+
+test "login: Claude's code is traded for tokens once" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            let login = Pool.start_claude_login()?
+            let q = nova.rpc.HttpRequest { method: "GET", path: "", query: login.authorize_url[login.authorize_url.find("?")? + 1..].clone() }
+            assert login.authorize_url.starts_with("https://claude.ai/oauth/authorize?client_id=$CLAUDE_CLIENT_ID&code=true&code_challenge=")
+            assert q.query_param("code_challenge_method") == "S256" && q.query_param("redirect_uri") == CLAUDE_REDIRECT_URI && q.query_param("scope") == CLAUDE_SCOPES
+            Fake.always("/oauth/token", Reply { body: "{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_in\":3600}" })
+            Fake.always("/profile", Reply { body: "{\"account\":{\"uuid\":\"$ORIG_UUID\",\"email\":\"p@example.com\",\"has_claude_max\":true},\"organization\":{\"rate_limit_tier\":\"t5\"}}" })
+            let a = Pool.complete_claude_login(login.session_id, "the-code#${q.query_param("state")}")?.pool_account
+            assert a.label == "p@example.com" && a.email == "p@example.com" && a.subscription_type == "max" && a.rate_limit_tier == "t5" && a.account_uuid == ORIG_UUID && a.kind is .OAuth && a.enabled
+            assert secret_of(a.id) == .Some(AccountSecret { kind: .OAuth, access_token: "at", refresh_token: "rt", expires_at: .Some(START_MS + 3_600_000) })
+            assert (try Pool.complete_claude_login(login.session_id, "the-code")).err() == .Some(.InvalidInput(START_AGAIN))
+
+            // Another start replaces a login, and one lasts ten minutes.
+            let old = Pool.start_claude_login()?
+            let new = Pool.start_claude_login()?
+            assert (try Pool.complete_claude_login(old.session_id, "c")).err() == .Some(.InvalidInput(START_AGAIN))
+            TestTime.advance(LOGIN_TTL_MS)
+            assert (try Pool.complete_claude_login(new.session_id, "c")).err() == .Some(.InvalidInput(CODE_EXPIRED))
+            let answers: Vec<(Reply, str)> = [
+                (Reply { status: 400 }, "Claude token exchange failed (HTTP 400). Start again."),
+                (Reply { body: "{\"access_token\":\"at\"}" }, "Claude token exchange returned an invalid response. Start again."),
+            ]
+            for x in answers {
+                Fake.always("/oauth/token", x.0)
+                assert (try Pool.complete_claude_login(Pool.start_claude_login()?.session_id, "c")).err() == .Some(.InvalidInput(x.1.clone()))
+            }
+        }
+    }
+}
+
+test "login: the verifier sent for a code matches its challenge" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            let login = Pool.start_claude_login()?
+            let q = nova.rpc.HttpRequest { method: "GET", path: "", query: login.authorize_url[login.authorize_url.find("?")? + 1..].clone() }
+            Fake.always("/oauth/token", Reply { status: 500 })
+            assert (try Pool.complete_claude_login(login.session_id, "the-code")).is_err()
+            let sent = json_object(Fake.last_body())
+            assert text_member(sent, "code") == "the-code" && text_member(sent, "grant_type") == "authorization_code" && text_member(sent, "state") == q.query_param("state")
+            assert std.enc.base64_str(std.crypto.sha256(text_member(sent, "code_verifier")), .UrlNoPad) == q.query_param("code_challenge")
+        }
+    }
+}
+
+const GRANT: str = "{\"authorization_code\":\"ac\",\"code_challenge\":\"cc\",\"code_verifier\":\"cv\"}"
+const DEVICE: str = "{\"device_auth_id\":\"dev\",\"user_code\":\"ABCD\",\"interval\":\"5\",\"expires_in\":900}"
+
+test "login: Codex's device code is polled until it's approved" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            Fake.always("/auth/api/accounts/deviceauth/usercode", Reply { body: DEVICE })
+            let id_token = fake_jwt("{\"email\":\"d@example.com\",\"$CHATGPT_AUTH_CLAIM\":{\"chatgpt_account_id\":\"acct-9\"}}")
+            let poll = "/auth/api/accounts/deviceauth/token"
+            Fake.once(poll, Reply { status: 400, body: "{\"error\":{\"code\":\"slow_down\"}}" })
+            Fake.once(poll, Reply { status: 403 })
+            Fake.always(poll, Reply { body: GRANT })
+            Fake.always("/auth/oauth/token", Reply { body: "{\"access_token\":\"${fake_jwt("{\"exp\":1800003600}")}\",\"refresh_token\":\"rt\",\"id_token\":\"$id_token\"}" })
+            let s = Pool.start_codex_login()?
+            assert s.interval_ms == 5000 && s.expires_at == START_MS + 600_000 && s.verification_uri == "http://fake/auth/codex/device" && s.user_code == "ABCD"
+            assert Pool.poll_codex_login(s.session_id).status is .Pending && Fake.calls(poll) == 0
+            // Asking to slow down adds five seconds; a 403 only means "not yet".
+            let steps: Vec<(i64, u64)> = [(5_000, 1), (5_000, 1), (5_000, 2)]
+            for x in steps {
+                TestTime.advance(x.0)
+                assert Pool.poll_codex_login(s.session_id).status is .Pending && Fake.calls(poll) == x.1
+            }
+            TestTime.advance(10_000)
+            let done = Pool.poll_codex_login(s.session_id)
+            assert done.status is .Complete
+            let a = (done.account ?? nova.protocol.PoolAccountSummary {}).pool_account
+            assert a.codex_account_id == "acct-9" && a.email == "d@example.com" && a.label == "d@example.com" && a.provider is .Codex
+            let secret = secret_of(a.id) ?? AccountSecret {}
+            assert secret.id_token == id_token && secret.refresh_token == "rt" && secret.expires_at == .Some(1_800_003_600_000)
+            assert Fake.calls("/auth/oauth/token") == 1
+            let again = Pool.poll_codex_login(s.session_id)
+            assert again.status is .Error && again.message == START_AGAIN
+
+            let other = Pool.start_codex_login()?
+            assert Pool.cancel_codex_login(other.session_id) && !Pool.cancel_codex_login(other.session_id)
+            let late = Pool.start_codex_login()?
+            TestTime.advance(600_000)
+            assert Pool.poll_codex_login(late.session_id).message == CODE_EXPIRED
+            Fake.always(poll, Reply { status: 400, body: "{\"error\":{\"code\":\"access_denied\"}}" })
+            let refused = Pool.start_codex_login()?
+            TestTime.advance(5_000)
+            assert Pool.poll_codex_login(refused.session_id).message == "Codex authorization was declined. Start again."
+            Fake.always("/auth/api/accounts/deviceauth/usercode", Reply { body: "{\"user_code\":\"x\"}" })
+            assert (try Pool.start_codex_login()).err() == .Some(.Other("Codex device login returned an invalid response."))
+        }
+    }
+}
+
+test "login: a login canceled during the exchange adds no account" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            Fake.always("/auth/api/accounts/deviceauth/usercode", Reply { body: DEVICE })
+            Fake.always("/auth/api/accounts/deviceauth/token", Reply { body: GRANT })
+            Fake.always("/auth/oauth/token", Reply { body: "{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"id_token\":\"${fake_jwt("{\"chatgpt_account_id\":\"a\"}")}\"}", gated: true })
+            let s = Pool.start_codex_login()?
+            TestTime.advance(5_000)
+            scope {
+                let polling = fork { Pool.poll_codex_login(s.session_id) }
+                while Fake.calls("/auth/oauth/token") == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+                let canceled = Pool.cancel_codex_login(s.session_id)
+                Fake.open_gate()
+                let r = polling.join_ok()
+                assert canceled && r.status is .Error && r.message == START_AGAIN
+            }
+            assert Pool.accounts()?.is_empty()
+        }
+    }
+}

@@ -1,0 +1,113 @@
+namespace nova.accountpool
+
+/// A connection between two pools, kept in memory.
+shareable service Wire2 {
+    fn put(to_child: bool, bytes: [u8]) -> bool
+    fn take(to_child: bool) -> Option<Vec<u8>>
+    fn cut()
+}
+
+fn wire_new() -> std.sync.Channel<Vec<u8>> { std.sync.Channel.new<Vec<u8>>(8) }
+
+fn wire_end(move ch: std.sync.Channel<Vec<u8>>) { ch.release() }
+
+layer InMemory: Wire2 {
+    let down: std.sync.Channel<Vec<u8>> = wire_new()
+    defer wire_end(move down)
+    let up: std.sync.Channel<Vec<u8>> = wire_new()
+    defer wire_end(move up)
+    fn put(to_child: bool, bytes: [u8]) -> bool { if to_child { down.send(std.slice.to_vec(bytes)) is .Ok(_) } else { up.send(std.slice.to_vec(bytes)) is .Ok(_) } }
+    fn take(to_child: bool) -> Option<Vec<u8>> { if to_child { (try down.recv()).ok() } else { (try up.recv()).ok() } }
+    fn cut() {
+        down.close()
+        up.close()
+    }
+}
+
+layer PipeEnd(child: bool): RelayPipe needs { Wire2 } {
+    fn receive() -> Option<Vec<u8>> { Wire2.take(child) }
+    fn send(bytes: [u8]) -> bool { Wire2.put(!child, bytes) }
+    fn close() { Wire2.cut() }
+}
+
+/// Waits up to five seconds until the relayed pool has said what it serves.
+fn relay_is_up() -> bool needs { Pool, std.sys.Clock } {
+    for _ in 0..2500 {
+        let up = false
+        Pool.with_core { c => up = link_current(c.relay.link) is .Some(_) && c.relay.seen.with({ mut a => a.expires_at > 0 }) }
+        if up { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+/// What a child with a relay to an owner with one account checks. The provider's answers are the
+/// owner's: a child has none of its own.
+fn check_child() needs { Pool, Deps, Fake, TestTime } {
+    assert relay_is_up()
+    let r = route("claude", "t")
+    assert r.routed && r.signature.ends_with(":1h") && r.env.lookup("ANTHROPIC_AUTH_TOKEN") == .Some(token_of(TEST_HOST))
+    assert Pool.can_serve(.Claude) && !Pool.can_serve(.Codex) && route("codex", "t").signature == "direct"
+    let many = std.tasks.for_n_bounded(20, 10) { i => turn(.Claude, "s$i") }
+    for who in many { assert who == "sk-owner" }
+    // Larger than any window of the connection.
+    let pad = std.text.repeat("x", 6 << 20)
+    let big = post(.Claude, "{\"model\":\"claude-fable-5\",\"pad\":\"$pad\"}", [])
+    assert served(big) == "sk-owner"
+    assert Fake.attempts().is_empty()
+    let st = Pool.status() ?? nova.protocol.PoolStatus {}
+    let parent = st.parent ?? nova.protocol.PoolParentStatus {}
+    assert parent.availability.claude && parent.base_url == "http://nova-hub.relay/api/pool" && st.in_flight == 0
+    let missing = ask(PoolRequest { method: "GET", path: "/api/pool/v1/models", headers: [(HUB_TOKEN_HEADER, token_of(TEST_HOST))] })
+    assert missing.status == 503 && missing.body.contains("has no enabled account")
+}
+
+/// What a child does once the connection is gone.
+fn check_dropped() needs { Pool, Deps, Fake, TestTime } {
+    TestTime.advance(10 * RELAY_AVAILABILITY_MS)
+    // It doesn't fall back to a login that it doesn't have.
+    assert route("claude", "t").routed
+    let g = post(.Claude, "{}", [])
+    assert g.status == 502 && g.body.contains("lost its connection")
+    // In isolation it only uses accounts of its own.
+    let _ = Pool.update_config(nova.protocol.PoolConfigUpdate { parent_mode: .Some(.Isolate) }) ?? nova.protocol.PoolConfig {}
+    assert !Pool.can_serve(.Claude)
+    let _ = add(.Claude, "sk-child") ?? ""
+    assert turn(.Claude, "s") == "sk-child"
+}
+
+test "relay: a child is served from its owner's pool until the connection drops" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks, InMemory } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("owner.sqlite")?, .{}), nova.store.Store.Live(tmp.join("owner")?), FakeProvider, SetTime, PoolHost.None, Pool.Live(tmp.join("owner")?, fake_options()) } {
+            use_fake()?
+            let _ = add(.Claude, "sk-owner")?
+            let home = tmp.join("child")?
+            let ran = false
+            scope {
+                let serving = fork { provide { PipeEnd(false) } { Pool.serve_relay("sandbox-1") } }
+                try {
+                    provide { nova.store.sqlite.Open("$home/s.sqlite", .{}), nova.store.Store.Live(home), FakeProvider, SetTime, Laptop, Pool.Live(home, fake_options()) } {
+                        use_fake()?
+                        assert !route("claude", "t").routed
+                        scope {
+                            let attached = fork { provide { PipeEnd(true) } { try Pool.attach_relay() } }
+                            check_child()
+                            Wire2.cut()
+                            let _ = attached.join_ok()
+                        }
+                        check_dropped()
+                        ran = true
+                    }
+                } catch { _ => Wire2.cut() }
+                serving.join_ok()
+            }
+            assert ran
+            // The usage counts as the sandbox's, and its own token never reached the provider.
+            let used = Pool.accounts()?[0].pool_account.clone()
+            assert used.last_used_host_id == "sandbox-1" && Fake.attempts().len() == 21
+            assert header_value(Fake.last_headers(), HUB_TOKEN_HEADER) is .None && Pool.status()?.in_flight == 0
+        }
+    }
+}

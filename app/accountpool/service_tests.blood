@@ -1,0 +1,207 @@
+namespace nova.accountpool
+
+const HUB_URL: str = "http://127.0.0.1:4242"
+
+fn route(provider: str, thread: str) -> SessionRouting needs { Pool, Deps } { Pool.session_routing(provider, thread, TEST_HOST, HUB_URL) }
+
+test "service: how sessions are sent through the pool" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            let direct = route("claude", "t1")
+            assert !direct.routed && direct.signature == "direct" && direct.env.is_empty() && direct.extra_args.is_empty()
+            let _ = add(.Claude, "sk-first")?
+            let _ = add(.Codex, "x")?
+            let token = token_of(TEST_HOST)
+            let base = "$HUB_URL/api/pool"
+            let hash = std.enc.hex_32(std.crypto.sha256(token))[..8].clone()
+            let c = route("claude", "t1")
+            // Keys that cost money keep the cheaper 5-minute cache.
+            assert c.routed && c.signature == "pooled:claude:$base#$hash" && c.extra_args.is_empty()
+            assert nova.protocol.encode(c.env) == "{\"ANTHROPIC_AUTH_TOKEN\":\"$token\",\"ANTHROPIC_BASE_URL\":\"$base\",\"CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST\":\"1\",\"ENABLE_TOOL_SEARCH\":\"true\",\"NOVA_ACCOUNT_POOL_PARENT_TOKEN\":\"$token\",\"NOVA_ACCOUNT_POOL_PARENT_URL\":\"$base\"}"
+            let _ = add_oauth(.Claude, "oauth")?
+            let hour = route("claude", "t1")
+            assert hour.env.lookup("ENABLE_PROMPT_CACHING_1H") == .Some("1") && hour.signature == "${c.signature}:1h"
+
+            let x = route("codex", "t1")
+            assert x.signature == "pooled:codex:$base#$hash" && x.env.lookup("NOVA_CODEX_POOL_AUTH_TOKEN") == .Some(token.clone()) && x.env.len() == 3
+            let want: Vec<str> = [
+                "-c", "openai_base_url=\"$base/v1\"",
+                "-c", "model_provider=\"nova-account-pool\"",
+                "-c", "model_providers.nova-account-pool.name=\"OpenAI\"",
+                "-c", "model_providers.nova-account-pool.base_url=\"$base/v1\"",
+                "-c", "model_providers.nova-account-pool.wire_api=\"responses\"",
+                "-c", "model_providers.nova-account-pool.requires_openai_auth=true",
+                "-c", "model_providers.nova-account-pool.supports_websockets=false",
+                "-c", "model_providers.nova-account-pool.env_http_headers.x-nova-account-pool-token=\"NOVA_CODEX_POOL_AUTH_TOKEN\"",
+            ]
+            assert x.extra_args == want
+
+            assert Pool.set_bypass("t1", true)?.bypassed && Pool.bypass("t1")?.bypassed
+            assert route("claude", "t1").signature == "bypassed" && route("claude", "t2").routed
+            let flags = Pool.set_routing(.Claude, false)?
+            assert !flags.claude && flags.codex && route("claude", "t2").signature == "direct"
+            assert route("mock", "t2") == SessionRouting { env: Map.new() } && Pool.session_routing("codex", "t2", TEST_HOST, " ").signature == "direct"
+            let before = route("codex", "t2").signature
+            let _ = Pool.rotate_token(TEST_HOST)?
+            assert route("codex", "t2").signature != before
+        }
+    }
+}
+
+test "service: an isolated child drops what it inherited from its parent's session" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let secret = std.text.repeat("a", 43)
+        let parent = read_parent_pool(" http://127.0.0.1:1/api/pool/ ", secret)
+        assert (if parent is .Some(p) { p.base_url } else { "" }) == "http://127.0.0.1:1/api/pool"
+        for url in ["", "ftp://x", "http://"] { assert read_parent_pool(url, secret) is .None }
+        for token in ["short", ""] { assert read_parent_pool("http://x", token) is .None }
+        provide { nova.store.sqlite.Open(":memory:", .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), PoolOptions { parent, ..fake_options() }) } {
+            use_fake()?
+            let _ = Pool.update_config(nova.protocol.PoolConfigUpdate { parent_mode: .Some(.Isolate) })?
+            let c = route("claude", "t")
+            assert !c.routed && nova.protocol.encode(c.env) == "{\"ANTHROPIC_AUTH_TOKEN\":\"\",\"ANTHROPIC_BASE_URL\":\"\",\"CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST\":\"\",\"ENABLE_PROMPT_CACHING_1H\":\"\"}"
+            assert nova.protocol.encode(route("codex", "t").env) == "{\"NOVA_CODEX_POOL_AUTH_TOKEN\":\"\"}"
+            let _ = add(.Claude, "sk-own")?
+            assert route("claude", "t").env.lookup("ENABLE_PROMPT_CACHING_1H") == .Some("")
+            let st = Pool.status()?.parent ?? nova.protocol.PoolParentStatus {}
+            assert st.mode is .Isolate && st.base_url == "http://127.0.0.1:1/api/pool"
+        }
+    }
+}
+
+test "service: a parent pool serves its child's requests" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let secret = std.text.repeat("b", 43)
+        provide { nova.store.sqlite.Open(":memory:", .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), PoolOptions { parent: read_parent_pool("http://parent/api/pool", secret), ..fake_options() }) } {
+            use_fake()?
+            assert !Pool.can_serve(.Claude)
+            Fake.always("/api/pool/availability", Reply { body: "{\"claude\":true,\"codex\":false}" })
+            // The first answer counts for half a minute.
+            assert !Pool.can_serve(.Claude)
+            TestTime.advance(PARENT_AVAILABILITY_MS)
+            assert Pool.can_serve(.Claude) && !Pool.can_serve(.Codex) && Fake.calls("/api/pool/availability") == 2
+            assert route("claude", "t").env.lookup("ENABLE_PROMPT_CACHING_1H") == .Some("1")
+            Fake.always("", Reply { status: 201, headers: [("content-type", "x/y")], body: "from the parent" })
+            let g = post(.Claude, "{\"model\":\"m\"}", [("x-api-key", "mine"), ("authorization", "Bearer mine"), ("x-kept", "yes")])
+            assert g.status == 201 && g.body == "from the parent" && header_value(g.headers, "content-type") == .Some("x/y")
+            let h = Fake.last_headers()
+            assert header_value(h, HUB_TOKEN_HEADER) == .Some(secret.clone()) && header_value(h, "x-kept") == .Some("yes") && header_value(h, "x-api-key") is .None && header_value(h, "authorization") is .None
+            assert Fake.last_body() == "{\"model\":\"m\"}"
+            Fake.go_down(true)
+            let down = post(.Claude, "{}", [])
+            assert down.status == 502 && down.body.contains("could not reach the parent pool") && Pool.status()?.in_flight == 0
+        }
+    }
+}
+
+test "service: accounts are added, ordered, renamed hosts shown and removed" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            let ids = [add(.Claude, "k1")?, add(.Claude, "k2")?, add(.Claude, "k3")?]
+            assert [a.pool_account.priority for a in Pool.accounts()?] == [1, 2, 3]
+            let bad: Vec<(nova.protocol.PoolAccountAddParams, str)> = [
+                (nova.protocol.PoolAccountAddParams { provider: .Codex, source_kind: .APIKey, api_key: "x" }, "Codex accounts can only be added by device login"),
+                (nova.protocol.PoolAccountAddParams { provider: .Unknown("x"), source_kind: .APIKey }, "unknown provider \"x\""),
+                (nova.protocol.PoolAccountAddParams { provider: .Claude, source_kind: .Unknown("cli") }, "unknown sourceKind \"cli\""),
+                (nova.protocol.PoolAccountAddParams { provider: .Claude, source_kind: .APIKey, api_key: " " }, "apiKey is required"),
+            ]
+            for b in bad { assert (try Pool.add_api_key(b.0)).err() == .Some(.InvalidInput(b.1.clone())) }
+            let named = Pool.add_api_key(nova.protocol.PoolAccountAddParams { provider: .Claude, source_kind: .APIKey, api_key: " key ", priority: .Some(9) })?
+            assert named.pool_account.label == "Claude API key" && named.pool_account.priority == 9
+            assert (secret_of(named.pool_account.id) ?? AccountSecret {}).api_key == "key" && !nova.protocol.encode(named).contains("\"key\"")
+            assert Pool.remove_account(named.pool_account.id)? && secret_of(named.pool_account.id) is .None
+
+            let order = Pool.reorder(.Claude, [ids[2].clone(), ids[0].clone(), ids[1].clone()])?
+            assert order[0].pool_account.id == ids[2] && Pool.set_priority(ids[1], 0)?.pool_account.priority == 0
+            assert Pool.remove_account(ids[1])? && !Pool.remove_account(ids[1])?
+            assert turn(.Claude, "s") == "k3"
+            let _ = token_of("gone")
+            let st = Pool.status()?
+            assert st.route == "/api/pool" && st.accepting && st.enabled_account_count == 2 && st.parent is .None
+            // The host that isn't enrolled lost its token.
+            assert st.hosts.len() == 1 && st.hosts.items[0].host_name == "laptop" && st.hosts.items[0].last_used_at == .Some(START_MS)
+            assert st.accounts.items[0].last_used_host_name == "laptop"
+            let rotated = Pool.rotate_token("laptop")?
+            assert rotated.host_id == TEST_HOST && rotated.host_name == "laptop"
+            assert (try Pool.rotate_token("nope")).err() == .Some(.NotFound("host nope does not exist"))
+            assert (try Pool.refresh_account("nope")).err() == .Some(.NotFound("")) && (try Pool.set_enabled("nope", true)).err() == .Some(.NotFound(""))
+            assert Changes.count() > 0
+        }
+    }
+}
+
+test "service: conversations and the active account survive a restart, and stopping ends requests" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop } {
+            provide { Pool.Live(tmp.path(), fake_options()) } {
+                use_fake()?
+                let first = add(.Claude, "sk-first")?
+                let _ = add(.Claude, "sk-second")?
+                let _ = Pool.set_enabled(first, false)?
+                assert turn(.Claude, "s") == "sk-second"
+                let _ = Pool.set_enabled(first, true)?
+                Pool.with_core { c => stop_pool(c) }
+                assert turn(.Claude, "s").contains("not accepting requests")
+            }
+            provide { Pool.Live(tmp.path(), fake_options()) } {
+                Pool.start()?
+                assert turn(.Claude, "s") == "sk-second" && turn(.Claude, "new") == "sk-second"
+                // Stopping waits for the request in progress, whose answer is still whole.
+                Fake.once("sk-second", Reply { body: account_json("late"), gated: true })
+                scope {
+                    let slow = fork { turn(.Claude, "s") }
+                    while (Pool.status() ?? nova.protocol.PoolStatus {}).in_flight == 0 { std.sys.Clock.sleep(std.time.millis(2)) }
+                    let stopping = fork { Pool.with_core { c => stop_pool(c) } }
+                    std.sys.Clock.sleep(std.time.millis(30))
+                    Fake.open_gate()
+                    stopping.join_ok()
+                    let who = slow.join_ok()
+                    assert who == "late"
+                }
+            }
+        }
+    }
+}
+
+/// Runs a request in a scope that is cancelled while the provider refreshes a token.
+fn leave_during_refresh() needs { Pool, Deps, Fake } {
+    scope {
+        let me = std.tasks.scope_token()
+        let leaving = fork {
+            while Fake.calls("/oauth/token") == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            me.cancel()
+            std.sys.Clock.sleep(std.time.millis(20))
+            Fake.open_gate()
+        }
+        let _ = turn(.Claude, "s")
+        leaving.join_ok()
+    }
+}
+
+test "service: a client that leaves doesn't cost the account its refresh token" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            let id = add_oauth(.Claude, "old")?
+            TestTime.advance(DAY_MS)
+            Fake.always("/oauth/token", Reply { body: "{\"access_token\":\"new\",\"refresh_token\":\"next\",\"expires_in\":3600}", gated: true })
+            leave_during_refresh()
+            assert (secret_of(id) ?? AccountSecret {}).refresh_token == "next" && Fake.calls("/oauth/token") == 1
+            assert turn(.Claude, "s") == "new" && Pool.status()?.in_flight == 0
+        }
+    }
+}

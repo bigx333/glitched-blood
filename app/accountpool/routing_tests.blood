@@ -1,0 +1,284 @@
+namespace nova.accountpool
+
+/// Three accounts for the provider, and routing by load.
+fn balance_three(p: nova.protocol.PoolProvider) needs { Pool, Deps } fails { nova.store.Error } {
+    for k in ["sk-first", "sk-second", "sk-third"] { let _ = add(p, k)? }
+    set_mode(.LoadBalance)?
+}
+
+fn check_spread(p: nova.protocol.PoolProvider) needs { Pool, Deps } fails { nova.store.Error } {
+    balance_three(p)?
+    let got = [turn(p, id) for id in ["a", "b", "c", "a", "b", "c", "d", "d"]]
+    assert got == ["sk-first", "sk-second", "sk-third", "sk-first", "sk-second", "sk-third", "sk-first", "sk-first"]
+    // Subagents get an account of their own rather than their parent's.
+    let sub = [turn(p, "main"), turn_of(p, "sub-1", "main"), turn_of(p, "sub-2", "main"), turn_of(p, "sub-1", "main"), turn(p, "main")]
+    assert sub == ["sk-second", "sk-third", "sk-first", "sk-third", "sk-second"]
+}
+
+test "routing: load balancing spreads new conversations and keeps old ones, for Claude" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            check_spread(.Claude)?
+        }
+    }
+}
+
+test "routing: load balancing spreads new conversations and keeps old ones, for Codex" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            check_spread(.Codex)?
+        }
+    }
+}
+
+test "routing: load balancing prefers accounts with fewer requests in progress" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            let _ = add(.Claude, "sk-first")?
+            let _ = add(.Claude, "sk-second")?
+            set_mode(.LoadBalance)?
+            Fake.once("sk-first", Reply { body: account_json("sk-first"), gated: true })
+            scope {
+                let slow = fork { turn(.Claude, "slow") }
+                while Fake.attempts().len() == 0 { std.sys.Clock.sleep(std.time.millis(2)) }
+                let (b, c) = (turn(.Claude, "b"), turn(.Claude, "c"))
+                let busy = (Pool.status() ?? nova.protocol.PoolStatus {}).in_flight
+                Fake.open_gate()
+                let s = slow.join_ok()
+                assert b == "sk-second" && c == "sk-second" && s == "sk-first" && busy == 1
+            }
+            assert turn(.Claude, "d") == "sk-first" && Pool.status()?.in_flight == 0
+        }
+    }
+}
+
+test "routing: conversations that start together use every account and stay" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            balance_three(.Claude)?
+            Fake.slow(3)
+            let served_by = std.tasks.for_n_bounded(9, 9) { i => turn(.Claude, "conv-$i") }
+            for k in ["sk-first", "sk-second", "sk-third"] { assert served_by.contains(k) }
+            for i in 0..9 { assert turn(.Claude, "conv-$i") == served_by[i] }
+            // One conversation's requests may also come together.
+            let shared = std.tasks.for_n_bounded(24, 12) { _ => turn(.Claude, "shared") }
+            for s in shared { assert s.starts_with("sk-") }
+        }
+    }
+}
+
+test "routing: load balancing prefers the emptier account and ignores expired windows" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            balance_three(.Claude)?
+            let ids = [a.pool_account.id.clone() for a in Pool.accounts()?]
+            set_quota(ids[0], nova.protocol.PoolQuotaState { five_hour_utilization: .Some(0.7), five_hour_reset_at: .Some(START_MS + 60_000) })?
+            set_quota(ids[1], nova.protocol.PoolQuotaState { five_hour_utilization: .Some(0.9), five_hour_reset_at: .Some(START_MS) })?
+            set_quota(ids[2], nova.protocol.PoolQuotaState { seven_day_utilization: .Some(0.3), seven_day_reset_at: .Some(START_MS + 60_000) })?
+            assert turn(.Claude, "a") == "sk-second" && turn(.Claude, "b") == "sk-second"
+            set_quota(ids[1], nova.protocol.PoolQuotaState { five_hour_utilization: .Some(0.9), five_hour_reset_at: .Some(START_MS + 60_000) })?
+            assert turn(.Claude, "c") == "sk-third"
+        }
+    }
+}
+
+test "routing: load balancing prefers subscriptions to keys that cost money" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            let _ = add(.Claude, "sk-metered")?
+            let subs = [add_oauth(.Claude, "oauth-1")?, add_oauth(.Claude, "oauth-2")?]
+            set_mode(.LoadBalance)?
+            assert [turn(.Claude, id) for id in ["a", "b", "c"]] == ["oauth-1", "oauth-2", "oauth-1"]
+            for id in subs { set_quota(id, nova.protocol.PoolQuotaState { five_hour_status: "rejected", five_hour_reset_at: .Some(START_MS + 60_000) })? }
+            assert turn(.Claude, "a") == "sk-metered"
+            TestTime.advance(60_000)
+            assert turn(.Claude, "d").starts_with("oauth-")
+        }
+    }
+}
+
+test "routing: load balancing fails over and moves the conversation" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            balance_three(.Claude)?
+            let ids = [a.pool_account.id.clone() for a in Pool.accounts()?]
+            let (fable, sonnet) = ("claude-fable-5", "claude-sonnet-5")
+            assert model_turn(fable, "main") == "sk-first"
+            Fake.always("sk-first", Reply { status: 503 })
+            assert model_turn(fable, "main") == "sk-second"
+            Fake.usual("sk-first")
+            assert model_turn(fable, "main") == "sk-second"
+            Fake.always("sk-second", Reply { status: 429, headers: [("retry-after", "60")] })
+            assert model_turn(fable, "main") == "sk-third"
+            Fake.usual("sk-second")
+            assert model_turn(fable, "main") == "sk-third"
+            Fake.always("sk-third", Reply { status: 429, headers: exhausted(.Claude, 60) })
+            assert model_turn(fable, "main") == "sk-first"
+            Fake.usual("sk-third")
+            assert model_turn(fable, "main") == "sk-first"
+            TestTime.advance(61_000)
+            let refused = nova.protocol.PoolQuotaState {}
+            refused.family_weekly.fable = .Some(nova.protocol.PoolFamilyQuota { utilization: .Some(1.0), status: "rejected", reset_at: .Some(START_MS + 7 * DAY_MS) })
+            set_quota(ids[0], refused)?
+            assert model_turn(fable, "main") == "sk-second" && model_turn(sonnet, "main") == "sk-first"
+            let want: Vec<str> = ["sk-first", "sk-first", "sk-second", "sk-second", "sk-second", "sk-third", "sk-third", "sk-third", "sk-first", "sk-first", "sk-second", "sk-first"]
+            assert Fake.attempts() == want
+        }
+    }
+}
+
+test "routing: a conversation goes on where its first answer came from" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            balance_three(.Claude)?
+            let ids = [a.pool_account.id.clone() for a in Pool.accounts()?]
+            Fake.always("sk-first", Reply { status: 429, headers: [
+                ("anthropic-ratelimit-unified-5h-utilization", "0.10"),
+                ("anthropic-ratelimit-unified-7d-utilization", "0.20"),
+                ("anthropic-ratelimit-unified-7d_sonnet-utilization", "1.0"),
+                ("anthropic-ratelimit-unified-7d_sonnet-status", "rejected"),
+                ("anthropic-ratelimit-unified-7d_sonnet-reset", seconds_from_start(604_800)),
+            ] })
+            // The first account refuses the family before the conversation ever had an answer there.
+            assert model_turn("claude-sonnet-5", "fresh") == "sk-second" && model_turn("claude-sonnet-5", "fresh") == "sk-second"
+            assert model_turn("claude-opus-5", "fresh") == "sk-second"
+            let refused = nova.protocol.PoolQuotaState {}
+            refused.family_weekly.sonnet = .Some(nova.protocol.PoolFamilyQuota { utilization: .Some(1.0), status: "rejected", reset_at: .Some(START_MS + 7 * DAY_MS) })
+            set_quota(ids[1], refused)?
+            // Only this family goes elsewhere; the conversation stays.
+            assert model_turn("claude-sonnet-5", "fresh") == "sk-third" && model_turn("claude-opus-5", "fresh") == "sk-second"
+        }
+    }
+}
+
+fn model_turn(model: str, id: str) -> str needs { Pool, Deps } { served(post(.Claude, claude_turn(model, id, ""), [])) }
+
+fn check_threshold(mode: nova.protocol.PoolRoutingMode, another: str) needs { Pool, Deps } fails { nova.store.Error } {
+    set_mode(mode)?
+    let first = add(.Claude, "sk-first")?
+    let second = add(.Claude, "sk-second")?
+    let later: Option<i64> = .Some(START_MS + DAY_MS)
+    assert turn(.Claude, "pinned") == "sk-first"
+    let warned = nova.protocol.PoolQuotaState { seven_day_utilization: .Some(0.99), seven_day_status: "allowed_warning", seven_day_reset_at: later }
+    set_quota(first, warned)?
+    assert turn(.Claude, "pinned") == "sk-first" && turn(.Claude, "new") == "sk-second"
+    // Only one family is refused, so the conversation comes back from its detour.
+    let no_fable = warned.clone()
+    no_fable.family_weekly.fable = .Some(nova.protocol.PoolFamilyQuota { utilization: .Some(1.0), status: "rejected" })
+    set_quota(first, no_fable)?
+    assert turn(.Claude, "pinned") == "sk-second" && model_turn("claude-sonnet-5", "pinned") == "sk-first"
+    set_quota(first, warned)?
+    set_quota(second, nova.protocol.PoolQuotaState { seven_day_utilization: .Some(1.0), seven_day_status: "allowed", seven_day_reset_at: later })?
+    assert turn(.Claude, "another") == another
+    set_quota(first, nova.protocol.PoolQuotaState { seven_day_utilization: .Some(1.0), seven_day_status: "rejected", seven_day_reset_at: later })?
+    assert turn(.Claude, "pinned") == "sk-second"
+    let st = Pool.status()?
+    assert st.accounts.items[0].status is .Exhausted && st.accounts.items[1].status is .Ready
+}
+
+test "routing: an account past the threshold serves until it's refused, in sequence" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            check_threshold(.Sequential, "sk-second")?
+        }
+    }
+}
+
+test "routing: an account past the threshold serves until it's refused, by load" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            check_threshold(.LoadBalance, "sk-first")?
+        }
+    }
+}
+
+test "routing: a binding that has expired doesn't pin a held account" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            let first = add(.Claude, "sk-first")?
+            let second = add(.Claude, "sk-second")?
+            let _ = Pool.set_enabled(first, false)?
+            assert turn(.Claude, "s1") == "sk-second"
+            let _ = Pool.set_enabled(first, true)?
+            let _ = Pool.set_enabled(second, false)?
+            assert turn(.Claude, "other") == "sk-first"
+            let _ = Pool.set_enabled(second, true)?
+            TestTime.advance(AFFINITY_IDLE_MS + 1000)
+            Fake.always("sk-first", Reply { status: 429, headers: [("retry-after", "60")] })
+            Fake.always("sk-second", Reply { status: 429, headers: [("retry-after", "30")] })
+            assert model_turn("claude-sonnet-5", "s1").starts_with("429 ")
+            TestTime.advance(35_000)
+            Fake.usual("sk-second")
+            assert turn(.Claude, "s1") == "sk-second"
+        }
+    }
+}
+
+test "routing: a confirmed conversation waits for its held account instead of moving" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), fake_options()) } {
+            use_fake()?
+            let _ = add(.Claude, "sk-first")?
+            let _ = add(.Claude, "sk-second")?
+            assert turn(.Claude, "s") == "sk-first"
+            Fake.once("sk-first", Reply { status: 429, headers: [("retry-after", "60")], body: "slow down" })
+            // The provider's own answer passes, and later requests are refused without asking it.
+            let g = post(.Claude, claude_turn("claude-fable-5", "s", ""), [])
+            assert g.status == 429 && g.body == "slow down" && Fake.attempts().len() == 2
+            let again = post(.Claude, claude_turn("claude-fable-5", "s", ""), [])
+            assert again.status == 429 && header_value(again.headers, "retry-after") == .Some("60") && again.body.contains("temporarily rate limited") && Fake.attempts().len() == 2
+            assert turn(.Claude, "new") == "sk-second"
+            TestTime.advance(60_000)
+            assert turn(.Claude, "s") == "sk-first"
+        }
+    }
+}
+
+test "routing: only so many conversations are remembered" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { nova.store.sqlite.Open(":memory:", .{}), nova.store.Store.Live(tmp.path()), FakeProvider, SetTime, Laptop, Pool.Live(tmp.path(), PoolOptions { max_affinity: 2, ..fake_options() }) } {
+            use_fake()?
+            let _ = add(.Claude, "sk-first")?
+            for id in ["a", "b", "a", "c"] { assert turn(.Claude, id) == "sk-first" }
+            let kept = [b.key.clone() for b in nova.store.load_pool_affinity_bindings(0, 100)?]
+            assert kept.len() == 2 && kept[0].ends_with(":a\"") && kept[1].ends_with(":c\"") && kept[0].starts_with("\"claude\"|\"host-1\"|")
+        }
+    }
+}
