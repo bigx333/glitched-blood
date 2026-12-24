@@ -1,0 +1,486 @@
+/// What a Markdown view keeps between frames, and what its input does: selection, links, code blocks
+/// that scroll sideways, and what was copied a moment ago. `Reader.draw` draws it.
+namespace nova.richtext.draw
+
+/// A link under the pointer: a part's, by its index in `Text.links`.
+@derive(Copy, Eq, Show)
+pub struct LinkAt { pub part: u64, pub link: u64 }
+
+/// How much a press selects, and dragging from it adds.
+@derive(Copy, Eq)
+priv enum Grain { Character, Word, Part }
+
+pub struct Reader {
+    pub text: nova.richtext.Markdown
+    pub page: Page
+    /// Where the selection started, all that the press took, and where it goes to.
+    priv from: Option<nova.richtext.Selection> = .None
+    priv selected: Option<nova.richtext.Selection> = .None
+    priv grain: Grain = .Character
+    priv selecting: bool = false
+    /// The link pressed, which a release on it follows.
+    priv pressed: Option<LinkAt> = .None
+    priv hovered: Option<LinkAt> = .None
+    priv hovered_x: f32 = 0.0
+    priv hovered_y: f32 = 0.0
+    /// When a link's tip shows, in the clock of `on`; 0 for never.
+    priv tip_at: u64 = 0
+    priv now: u64 = 0
+    /// The code block copied, or sent to the terminal, a moment ago.
+    priv copied: u64 = NIL
+    priv sent: u64 = NIL
+    priv flashed_until: u64 = 0
+    /// Front matter is open.
+    priv open: bool = false
+    /// How far the wide blocks are scrolled, by the ids of their parts.
+    priv scrolled: Vec<(u64, f32)> = []
+}
+
+/// How long a pointer rests on a link before its tip shows, and a button says that it copied.
+const TIP_DELAY: u64 = 600_000_000
+priv const FLASH: u64 = 2_000_000_000
+
+/// What a reader's controls and pointer send. Give it back to `Reader.on`.
+@derive(Eq)
+pub enum ReaderEvent {
+    /// Points in the page. `clicks` counts presses: two take a word, three a paragraph.
+    Press { x: f32, y: f32, clicks: u32, extend: bool }
+    Drag { x: f32, y: f32 }
+    Release { x: f32, y: f32 }
+    Hover { x: f32, y: f32 }
+    Leave
+    /// A right click, with where it is in the window.
+    Context { x: f32, y: f32, win_x: f32, win_y: f32 }
+    ScrollSideways { part: u64, dx: f32 }
+    /// ⌘C, ⇧⌘C and ⌘A, or a menu's items.
+    Copy
+    CopyMarkdown
+    SelectAll
+    ClearSelection
+    /// The buttons of code block `part`.
+    CopyCode { part: u64 }
+    RunCode { part: u64 }
+    ToggleDiagram { part: u64 }
+    ExpandDiagram { part: u64 }
+    /// The box of the task on a line of the source.
+    Check { line: u64, checked: bool }
+    ToggleFrontMatter
+    /// An element standing in a line was clicked.
+    Widget(str)
+    /// Time passed, for tips and for buttons that said they copied.
+    Tick
+}
+
+/// What a reader wants of the app.
+@derive(Eq)
+pub enum Ask {
+    /// Follow a link. The app has its own destinations; give the browser one only when
+    /// `nova.richtext.safe_to_open` lets it.
+    Open(str)
+    /// Put a selection on the clipboard, in as many of these as it takes.
+    Copy { text: str, html: str, markdown: str }
+    CopyText(str)
+    /// Open a context menu at a point of the window. `link` is what the pointer is on, if it goes
+    /// anywhere.
+    Menu { x: f32, y: f32, link: str, selected: bool }
+    /// Scroll the text's `y` to the top of the view: a heading or a footnote was linked to.
+    ScrollTo(f32)
+    Widget(str)
+    /// Send a command to the terminal without running it.
+    Run { language: str, code: str }
+    /// Open a diagram large, by its key in `Media.diagrams`.
+    Expand { key: str, title: str }
+    /// Write a task's box in the source the text came from.
+    Check { line: u64, checked: bool }
+}
+
+pub fn Reader.new(move options: nova.richtext.Options) -> Reader { Reader { text: nova.richtext.Markdown.new(move options), page: Page.new() } }
+
+/// A reader of finished text.
+pub fn Reader.of<R: nova.richtext.Resolver>(move options: nova.richtext.Options, mut h: nova.richtext.Highlighter, r: R, text: str) -> Reader {
+    let reader = Reader.new(move options)
+    reader.text.show(mut h, r, text)
+    reader
+}
+
+/// Lays the text out for drawing `width` wide. Drawing does it when it has to, but then for each
+/// frame, and through the view's cache of widths, which holds a thousand words. Call this from the
+/// window's loop after each update, with `host_width` for `measure`.
+pub fn Reader.lay_out(mut r: Reader, skin: Skin, media: Media, width: f32, measure: |[u8], ui.Font| -> f32) {
+    r.page.lay_out(r.text, skin, media, width, r.open, measure)
+}
+
+pub fn Reader.is_laid_out(r: Reader, media: Media, width: f32) -> bool { r.page.is_fresh(r.text, media, width, r.open) }
+
+/// Shows other text, forgetting what was selected in the last.
+pub fn Reader.reset(mut r: Reader) {
+    r.from = .None
+    r.selected = .None
+    r.selecting = false
+    r.pressed = .None
+    r.hovered = .None
+    r.tip_at = 0
+    r.scrolled.clear()
+}
+
+/// What is selected, if anything is.
+pub fn Reader.selection(r: Reader) -> Option<nova.richtext.Selection> {
+    let .Some(s) = r.selected else { return .None }
+    // Text may have changed under it.
+    if s.from == s.to || s.to.part >= r.text.parts().len { .None } else { .Some(s) }
+}
+
+/// The shape the pointer should have over the text.
+pub fn Reader.cursor(r: Reader) -> ui.PointerCursor {
+    if r.hovered.is_some() && !r.selecting { .Pointer } else { .Text }
+}
+
+/// How far the wide block of a part is scrolled, by the part's id.
+pub fn Reader.scroll_of(r: Reader, id: u64) -> f32 {
+    for (k, x) in r.scrolled { if k == id { return x } }
+    0.0
+}
+
+/// How long from now the reader wants a `Tick`, in nanoseconds, or 0. Ask after each `on`, and send it
+/// with `cmds.after`.
+pub fn Reader.tick_in(r: Reader) -> u64 {
+    let at = r.flashed_until
+    if r.tip_at > r.now && (at == 0 || r.tip_at < at) { at = r.tip_at }
+    if at > r.now { at - r.now } else { 0 }
+}
+
+/// Handles `ev` at time `now`, a steady clock in nanoseconds.
+pub fn Reader.on(mut r: Reader, ev: ReaderEvent, mut media: Media, now: u64) -> Option<Ask> {
+    r.now = now
+    match ev {
+        .Press { x, y, clicks, extend } => r.press(x, y, clicks, extend),
+        .Drag { x, y } => r.drag(x, y),
+        .Release { x, y } => {
+            r.selecting = false
+            let pressed = r.pressed
+            r.pressed = .None
+            let .Some(l) = pressed else { return .None }
+            // A drag that selected is no click.
+            if r.selection().is_some() || r.link_at(x, y) != .Some(l) { return .None }
+            return r.follow(l)
+        },
+        .Hover { x, y } => {
+            let l = r.link_at(x, y)
+            if l != r.hovered {
+                r.hovered = l
+                r.hovered_x = x
+                r.hovered_y = y
+                r.tip_at = 0
+                if l is .Some(at) && !r.text.parts()[at.part].text.links[at.link].tip.is_empty() {
+                    r.tip_at = now + TIP_DELAY
+                }
+            }
+        },
+        .Leave => {
+            r.hovered = .None
+            r.tip_at = 0
+        },
+        .Context { x, y, win_x, win_y } => {
+            r.tip_at = 0
+            let link: str = ""
+            if r.link_at(x, y) is .Some(l) {
+                let target = r.text.parts()[l.part].text.links[l.link]
+                // A heading's or a footnote's link has no address of its own.
+                if target.kind == .Open && target.live { link = target.dest.clone() }
+            }
+            return .Some(.Menu { x: win_x, y: win_y, link: move link, selected: r.selection().is_some() })
+        },
+        .ScrollSideways { part, dx } => r.scroll_sideways(part, dx),
+        .Copy => {
+            let .Some(s) = r.selection() else { return .None }
+            return .Some(.Copy { text: r.text.copy_text(s), html: r.text.copy_html(s), markdown: r.text.copy_markdown(s) })
+        },
+        .CopyMarkdown => {
+            let .Some(s) = r.selection() else { return .None }
+            return .Some(.CopyText(r.text.copy_markdown(s)))
+        },
+        .SelectAll => {
+            r.selected = r.text.select_all()
+            r.from = r.selected
+        },
+        .ClearSelection => {
+            r.selected = .None
+            r.from = .None
+        },
+        .CopyCode { part } => {
+            if part >= r.text.parts().len { return .None }
+            r.copied = r.text.parts()[part].id
+            r.flashed_until = now + FLASH
+            return .Some(.CopyText(r.text.parts()[part].code.text()))
+        },
+        .RunCode { part } => {
+            if part >= r.text.parts().len { return .None }
+            r.sent = r.text.parts()[part].id
+            r.flashed_until = now + FLASH
+            let code = r.text.parts()[part].code
+            return .Some(.Run { language: code.language.clone(), code: code.text() })
+        },
+        .ToggleDiagram { part } => if part < r.text.parts().len { media.toggle_source(r.text.parts()[part].id) },
+        .ExpandDiagram { part } => {
+            if part >= r.text.parts().len { return .None }
+            let code = r.text.parts()[part].code
+            let title: str = "Mermaid diagram"
+            if media.diagram_of(code) is .Ready(d) { title = d.title() }
+            return .Some(.Expand { key: media.diagram_key(code), title: move title })
+        },
+        .Check { line, checked } => return .Some(.Check { line, checked }),
+        .ToggleFrontMatter => r.open = !r.open,
+        .Widget(dest) => return .Some(.Widget(dest.clone())),
+        .Tick => {
+            if r.flashed_until != 0 && now >= r.flashed_until {
+                r.copied = NIL
+                r.sent = NIL
+                r.flashed_until = 0
+            }
+        },
+    }
+    .None
+}
+
+priv fn Reader.press(mut r: Reader, x: f32, y: f32, clicks: u32, extend: bool) {
+    r.tip_at = 0
+    r.pressed = if clicks == 1 && !extend { r.link_at(x, y) } else { .None }
+    let .Some(at) = r.place_at(x, y) else {
+        r.selected = .None
+        r.from = .None
+        return
+    }
+    r.selecting = true
+    if extend && r.from is .Some(from) {
+        r.selected = .Some(join(from, nova.richtext.Selection { from: at, to: at }))
+        return
+    }
+    r.grain = if clicks % 3 == 2 { .Word } else if clicks % 3 == 0 { .Part } else { .Character }
+    let s = r.around(at)
+    r.from = .Some(s)
+    r.selected = .Some(s)
+}
+
+priv fn Reader.drag(mut r: Reader, x: f32, y: f32) {
+    if !r.selecting { return }
+    let .Some(at) = r.place_at(x, y) else { return }
+    let .Some(from) = r.from else { return }
+    r.selected = .Some(join(from, r.around(at)))
+}
+
+/// What a press at `at` takes.
+priv fn Reader.around(r: Reader, at: nova.richtext.Place) -> nova.richtext.Selection {
+    let (a, z): (u64, u64) = match r.grain {
+        .Character => (at.at, at.at),
+        .Part => (0, r.text.text_len(at.part)),
+        .Word => nova.richtext.word_range(part_text(r.text.parts()[at.part]), at.at),
+    }
+    nova.richtext.Selection { from: nova.richtext.Place { part: at.part, at: a }, to: nova.richtext.Place { part: at.part, at: z } }
+}
+
+/// The two selections and all between them.
+priv fn join(a: nova.richtext.Selection, b: nova.richtext.Selection) -> nova.richtext.Selection {
+    nova.richtext.Selection { from: nova.richtext.Selection.between(a.from, b.from).from, to: nova.richtext.Selection.between(a.to, b.to).to }
+}
+
+/// The text of a part that a selection's offsets are in.
+fn part_text(p: nova.richtext.Part) -> str {
+    if p.kind is .Code | .Html | .Math | .FrontMatter { plain_code(p.code) } else { p.text.plain.clone() }
+}
+
+/// What following a link does: here, for the text's own headings and footnotes, else in the app.
+priv fn Reader.follow(r: Reader, at: LinkAt) -> Option<Ask> {
+    let l = r.text.parts()[at.part].text.links[at.link]
+    if !l.live && l.kind == .Open { return .None }
+    let target: Option<u64> = match l.kind {
+        .Open => return .Some(.Open(l.dest.clone())),
+        .Anchor => r.text.anchor(l.dest),
+        .Footnote => r.text.footnote(l.dest),
+    }
+    let .Some(part) = target else { return .None }
+    if part < r.page.places.len() { .Some(.ScrollTo(r.page.places[part].y)) } else { .None }
+}
+
+priv fn Reader.scroll_sideways(mut r: Reader, part: u64, dx: f32) {
+    if part >= r.page.places.len() || part >= r.text.parts().len { return }
+    let most = overflow(r.text.parts()[part], r.page.places[part], r.text.look())
+    let id = r.text.parts()[part].id
+    let x = std.f32.max(0.0, std.f32.min(most, r.scroll_of(id) + dx))
+    for i in 0..r.scrolled.len() {
+        if r.scrolled[i].0 == id {
+            r.scrolled[i] = (id, x)
+            return
+        }
+    }
+    if x > 0.0 { r.scrolled.push((id, x)) }
+}
+
+/// How much wider what a part holds is than its room.
+fn overflow(p: nova.richtext.Part, at: Place, look: nova.richtext.Look) -> f32 {
+    let room = match p.kind {
+        .Code | .FrontMatter => at.w - 2.0 * look.em(0.85) - 2.0 * nova.theme.HAIRLINE_WIDTH,
+        .Math | .Table { .. } => at.w,
+        _ => return 0.0,
+    }
+    std.f32.max(0.0, at.inner - room)
+}
+
+/// Where a part's lines of code start below its top, or 0 for a part without a header.
+fn code_top(p: nova.richtext.Part, media: Media, look: nova.richtext.Look) -> f32 {
+    match p.kind {
+        .Code => {
+            let error = if nova.richtext.is_mermaid(p.code.language) && !p.code.open && media.diagram_of(p.code) is .Failed(_) { error_height() } else { 0.0 }
+            CODE_HEADER + nova.theme.HAIRLINE_WIDTH + error + look.em(0.25)
+        },
+        .FrontMatter => front_matter_header(look) + 1.0 + nova.theme.HAIRLINE_WIDTH + look.em(0.25),
+        _ => 0.0,
+    }
+}
+
+/// The part whose text is nearest a point, and the place in it.
+pub fn Reader.place_at(r: Reader, x: f32, y: f32) -> Option<nova.richtext.Place> {
+    let parts = r.text.parts()
+    let best = NIL
+    let least: f32 = 0.0
+    for i in 0..std.num.min<u64>(parts.len, r.page.places.len()) {
+        let at = r.page.places[i]
+        if r.text.text_len(i) == NIL || at.h <= 0.0 { continue }
+        let dy = std.f32.max(0.0, std.f32.max(at.y - y, y - (at.y + at.h)))
+        let dx = std.f32.max(0.0, std.f32.max(at.x - x, x - (at.x + at.w)))
+        // What is on the pointer's line comes before what is nearer to it above or below.
+        let d = dy * 10_000.0 + dx
+        if best == NIL || d < least {
+            best = i
+            least = d
+        }
+    }
+    if best == NIL { return .None }
+    .Some(nova.richtext.Place { part: best, at: r.byte_at(best, x, y) })
+}
+
+/// The byte of part `i`'s text nearest a point of the page.
+priv fn Reader.byte_at(r: Reader, i: u64, x: f32, y: f32) -> u64 {
+    let p = r.text.parts()[i]
+    let at = r.page.places[i]
+    let look = r.text.look()
+    let left = x - at.x + r.scroll_of(scroll_owner(r.text.parts(), i))
+    if p.kind is .Code | .FrontMatter && at.lines.lines.is_empty() {
+        let n = p.code.lines.len()
+        if n == 0 || at.pitch <= 0.0 { return 0 }
+        // The body is at the bottom of the block, whatever is above it.
+        let top = at.h - look.em(0.85) - nova.theme.HAIRLINE_WIDTH - n.to_f32() * at.pitch
+        let k = line_index(y - at.y - top, at.pitch, n)
+        let line = p.code.lines[k]
+        return line.start + code_byte_at(line.text, left - nova.theme.HAIRLINE_WIDTH - look.em(0.85), at.size)
+    }
+    let n = at.lines.lines.len()
+    if n == 0 || at.pitch <= 0.0 { return 0 }
+    let k = line_index(y - at.y, at.pitch, n)
+    let text = part_text(p)
+    at.lines.byte_at(text, k, left - line_left(p, at, k), p.kind is .Html | .Math | .Code)
+}
+
+priv fn line_index(y: f32, pitch: f32, n: u64) -> u64 {
+    if y <= 0.0 { return 0 }
+    std.num.min<u64>((y / pitch).to_u64(), n - 1)
+}
+
+/// The id of the part that scrolls part `i`: the table around a cell, or itself.
+fn scroll_owner(parts: [nova.richtext.Part], i: u64) -> u64 {
+    if parts[i].kind is .Cell { .. } {
+        let k = i
+        while k > 0 {
+            k -= 1
+            if parts[k].kind is .Table { .. } { return parts[k].id }
+        }
+    }
+    parts[i].id
+}
+
+/// The byte of a line of code nearest `x`: every column is as wide as another, but for wide text.
+priv fn code_byte_at(line: str, x: f32, size: f32) -> u64 {
+    let b: [u8] = line
+    let cell = advance(' ', true) * size / 1000.0
+    let col: f32 = 0.0
+    let i: u64 = 0
+    while i < b.len {
+        let (c, _) = ui.utf8_scalar(b, i, b.len)
+        let w = if c == '\t' { 4.0 - (col - 4.0 * std.f32.floor(col / 4.0)) } else { advance(c, true) / advance(' ', true) }
+        if x < (col + w / 2.0) * cell { return i }
+        col += w
+        i = ui.next_utf8_cluster(b, i, b.len)
+    }
+    b.len
+}
+
+/// The byte of line `k` nearest `x` from where the line starts. Within a fragment the font's own
+/// advances share out its measured width.
+pub fn Lines.byte_at(l: Lines, text: str, k: u64, x: f32, mono: bool) -> u64 {
+    let line = l.lines[k]
+    let b: [u8] = text
+    for f in line.from..line.to {
+        let frag = l.frags[f]
+        let last = f + 1 == line.to
+        if x > frag.x + frag.w && !last { continue }
+        if x <= frag.x { return frag.start }
+        let total: f32 = 0.0
+        let i = frag.start
+        while i < frag.end {
+            total += advance(ui.utf8_scalar(b, i, frag.end).0, mono)
+            i = ui.next_utf8_cluster(b, i, frag.end)
+        }
+        let scale = if total > 0.0 { frag.w / total } else { 0.0 }
+        let at = frag.x
+        i = frag.start
+        while i < frag.end {
+            let w = advance(ui.utf8_scalar(b, i, frag.end).0, mono) * scale
+            if x < at + w / 2.0 { return i }
+            at += w
+            i = ui.next_utf8_cluster(b, i, frag.end)
+        }
+    }
+    line.end
+}
+
+/// The link at a point of the page.
+pub fn Reader.link_at(r: Reader, x: f32, y: f32) -> Option<LinkAt> {
+    let parts = r.text.parts()
+    for i in 0..std.num.min<u64>(parts.len, r.page.places.len()) {
+        if parts[i].text.links.is_empty() { continue }
+        let at = r.page.places[i]
+        if y < at.y || y >= at.y + at.h || x < at.x || x > at.x + at.w { continue }
+        let k = line_index(y - at.y, at.pitch, at.lines.lines.len())
+        let left = x - at.x + r.scroll_of(scroll_owner(parts, i)) - line_left(parts[i], at, k)
+        for f in at.lines.lines[k].from..at.lines.lines[k].to {
+            let frag = at.lines.frags[f]
+            let run = parts[i].text.runs[frag.piece]
+            let pad = if run.style.chip { nova.theme.SPACE_4 } else { 0.0 }
+            if run.link != NIL && left >= frag.x - pad && left < frag.x + frag.w + pad { return .Some(LinkAt { part: i, link: run.link }) }
+        }
+    }
+    .None
+}
+
+/// The wide block at a point, which a wheel scrolls sideways.
+fn Reader.wide_at(r: Reader, x: f32, y: f32) -> u64 {
+    let parts = r.text.parts()
+    for i in 0..std.num.min<u64>(parts.len, r.page.places.len()) {
+        if !(parts[i].kind is .Code | .Math | .FrontMatter | .Table { .. }) { continue }
+        let at = r.page.places[i]
+        if y >= at.y && y < at.y + at.h && x >= at.x && x <= at.x + at.w && overflow(parts[i], at, r.text.look()) > 0.0 { return i }
+    }
+    NIL
+}
+
+/// An item of the menu a right click opens.
+pub struct MenuItem { pub label: str, pub keys: str, pub event: ReaderEvent, pub enabled: bool }
+
+/// The items of a text's context menu. The app adds its own, for a link or a selection.
+pub fn Reader.menu(r: Reader) -> Vec<MenuItem> {
+    let any = r.selection().is_some()
+    [
+        MenuItem { label: "Copy", keys: "⌘C", event: .Copy, enabled: any },
+        MenuItem { label: "Select All", keys: "⌘A", event: .SelectAll, enabled: true },
+        MenuItem { label: "Copy as Markdown", keys: "⇧⌘C", event: .CopyMarkdown, enabled: any },
+    ]
+}
