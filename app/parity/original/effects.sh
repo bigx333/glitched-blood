@@ -20,9 +20,10 @@ rsync -a --delete --exclude .git "$original/" "$work/app/"
 rsync -a --delete "$mygo/" "$work/mygo/"
 chmod -R u+w "$work/mygo"
 cp "$here/theme_effects_test.go" "$work/app/internal/ui/theme/zz_effects_test.go"
+cp "$here/usage_effects_test.go" "$work/app/internal/ui/usage/zz_effects_test.go"
 cp "$here/wind_effects_test.go" "$work/app/internal/ui/wind/zz_effects_test.go"
 perl -0pi -e 's/(func \(p \*Painter\) Accelerated\(\) bool \{\n)/$1\treturn true\n/' "$work/mygo/ui/canvas.go"
 grep -A1 'Painter) Accelerated' "$work/mygo/ui/canvas.go" | grep -q 'return true'
 cd "$work/app"
 go mod edit -replace "github.com/egoist/mygo=$work/mygo"
-NOVA_EFFECTS="$out" go test -vet=off -count=1 -run '^TestDump(Effects|Wind)$' ./internal/ui/theme/ ./internal/ui/wind/
+NOVA_EFFECTS="$out" go test -vet=off -count=1 -run '^TestDump(Effects|Usage|Wind)$' ./internal/ui/theme/ ./internal/ui/usage/ ./internal/ui/wind/

@@ -21,7 +21,7 @@ OURS is the gallery's output directory. OUT gets, per scene, one picture with th
 
 ## Shader effects
 
-The references were drawn without a GPU, so `nova.parity.effects` compares the live effects instead: the wind's field and glyphs, the aurora, dots, stars, wave, electricity, shimmer, effort ring and composer edge, 147 pictures at fixed inputs and times, dark and light.
+The references were drawn without a GPU, so `nova.parity.effects` compares the live effects instead: the wind's field and glyphs, the aurora, dots, stars, wave, electricity, shimmer, effort ring, composer edge, usage rings and usage summaries, 165 pictures at fixed inputs and times, dark and light.
 
 ```sh
 app/parity/original/effects.sh /tmp/nova-port/<area>/fx-go                       # the original's, 30 s
@@ -29,4 +29,4 @@ blood build nova.parity.effects.main --dev -o /tmp/nova-port/<area>/fx          
 /tmp/nova-port/<area>/fx --only wind /tmp/nova-port/<area>/fx-go OUT             # from the repository root
 ```
 
-`effects.sh` runs the original's own code and `.kage` files in a scratch copy, on MyGo's CPU renderer, which it tells to report a GPU. The report gives the largest and mean difference of a channel, out of 255, and the share of pixels more than 4 off. `OUT/<shot>.png` stacks the original, the port, and their difference times 8. To add a shot, name it the same in `original/theme_effects_test.go` or `wind_effects_test.go` and in `effects/shots.blood`.
+`effects.sh` runs the original's own code and `.kage` files in a scratch copy, on MyGo's CPU renderer, which it tells to report a GPU. The report gives the largest and mean difference of a channel, out of 255, and the share of pixels more than 4 off. `OUT/<shot>.png` stacks the original, the port, and their difference times 8. To add a shot, name it the same in one of the `original/*_effects_test.go` and in `effects/shots.blood`.
