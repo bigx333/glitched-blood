@@ -13,6 +13,11 @@ priv struct StageState {
     /// Seams that fail: after how many more times, and how often then.
     failing: Vec<(str, u64, u64)> = []
     logs: Vec<str> = []
+    /// What threads' sessions were started with, failed starts included.
+    requests: Vec<nova.provider.SessionRequest> = []
+    /// Provider sessions that can't be resumed any more.
+    lost: Vec<str> = []
+    routing: nova.server.engine.SessionRouting = nova.server.engine.SessionRouting {}
     settles: u64 = 0
 }
 
@@ -24,6 +29,12 @@ priv shareable service Stage {
     fn forget_events()
     fn note_log(line: str)
     fn logs() -> Vec<str>
+    fn note_request(req: nova.provider.SessionRequest)
+    fn requests() -> Vec<nova.provider.SessionRequest>
+    fn lose(provider_session: str)
+    fn is_lost(provider_session: str) -> bool
+    fn route(to: nova.server.engine.SessionRouting)
+    fn routing() -> nova.server.engine.SessionRouting
     fn note_settle()
     fn settles() -> u64
     /// Has the engine wait at the seam `name` the next time it gets there.
@@ -48,6 +59,12 @@ priv layer Stage.Live: Stage needs { std.sys.Clock } {
     fn forget_events() { all.with { mut s => s.events = [] } }
     fn note_log(line: str) { all.with { mut s => s.logs.push(line.clone()) } }
     fn logs() -> Vec<str> { all.with { mut s => s.logs.clone() } }
+    fn note_request(req: nova.provider.SessionRequest) { all.with { mut s => s.requests.push(req.clone()) } }
+    fn requests() -> Vec<nova.provider.SessionRequest> { all.with { mut s => s.requests.clone() } }
+    fn lose(provider_session: str) { all.with { mut s => s.lost.push(provider_session.clone()) } }
+    fn is_lost(provider_session: str) -> bool { all.with { mut s => s.lost.contains(provider_session) } }
+    fn route(to: nova.server.engine.SessionRouting) { all.with { mut s => s.routing = to.clone() } }
+    fn routing() -> nova.server.engine.SessionRouting { all.with { mut s => s.routing.clone() } }
     fn note_settle() { all.with { mut s => s.settles += 1 } }
     fn settles() -> u64 { all.with { mut s => s.settles } }
     fn shut(name: str) { all.with { mut s => s.gates.push(name.clone()) } }
@@ -97,6 +114,11 @@ priv layer Seams.Watched: Seams needs { Stage, nova.store.sqlite.Sqlite, std.sys
         if Stage.must_fail("enqueued") { fail .Other("enqueued, but it looks failed") }
         saved
     }
+    fn before_start(req: nova.provider.SessionRequest) fails { nova.provider.Error } {
+        Stage.note_request(req)
+        if Stage.is_lost(req.provider_session_id) { fail nova.provider.Error { kind: .Failed, message: "stale provider session: not found" } }
+        if Stage.must_fail("start") { fail nova.provider.Error { kind: .Failed, message: "provider binary not available: agy not found in PATH" } }
+    }
     fn before_steer(text: str) fails { nova.provider.Error } {
         Stage.note_log("steer text: $text")
         Stage.pass("steer")
@@ -110,7 +132,7 @@ priv layer Seams.Watched: Seams needs { Stage, nova.store.sqlite.Sqlite, std.sys
 
 priv layer nova.server.engine.Hooks.Watched: nova.server.engine.Hooks needs { Stage } {
     fn run_ended(_thread_id: str, run_id: str, status: nova.protocol.RunStatus, _error: str) { Stage.note_end(run_id, status) }
-    fn session_routing(_provider_id: str, _thread_id: str) -> nova.server.engine.SessionRouting { nova.server.engine.SessionRouting {} }
+    fn session_routing(_provider_id: str, _thread_id: str) -> nova.server.engine.SessionRouting { Stage.routing() }
 }
 
 /// Keeps what is published. Nobody is subscribed.
@@ -148,11 +170,13 @@ priv fn run_case(name: str) needs { nova.provider.System, nova.store.sqlite.LibS
     let rig = rig_of(name)
     let tmp = std.r#test.TempDir.with_prefix("nova-engine")?
     defer std.r#test.TempDir.close_quiet(move tmp)
-    let dir = tmp.path()
+    // Agents may not work inside the daemon's own folder, so it's beside theirs.
+    let dir = std.path.join(tmp.path(), "data")
+    nova.lifecycle.make_dirs(dir, 0o700) catch { e => fail nova.store.Error.Other("$e") }
     let git_env = nova.git.HostEnv.capture()
     let git = if rig.fake_tools { std.path.join(dir, "bin/git") } else { "git" }
     let gh = std.path.join(dir, "bin/gh")
-    let home = std.path.join(dir, "home")
+    let home = std.path.join(tmp.path(), "home")
     provide {
         nova.store.sqlite.Open(nova.store.db_path(dir), .{}), nova.store.Store.Live(dir), nova.store.RunJournal.Live(std.path.join(dir, "journals"), .{}),
         nova.provider.Providers.Live(mock_options(rig)), nova.secrets.Vault.Live(nova.secrets.under(dir)),
@@ -181,7 +205,7 @@ priv fn run_case(name: str) needs { nova.provider.System, nova.store.sqlite.LibS
     }
 }
 
-priv fn with_engine(name: str) needs { Deps, Stage } fails { nova.store.Error } {
+priv fn with_engine(name: str) needs { Deps, Stage, nova.workspace.Memory } fails { nova.store.Error } {
     let done: Result<(), nova.store.Error> = .Ok(())
     Host.with_core { c => done = try the_case(c, name) }
     done?
@@ -189,7 +213,7 @@ priv fn with_engine(name: str) needs { Deps, Stage } fails { nova.store.Error } 
 
 priv fn mock_options(rig: Rig) -> nova.provider.Options {
     let adapters: Vec<nova.provider.AdapterConfig> = [.Mock(nova.provider.MockConfig { turns: rig.turns.clone(), capabilities: rig.caps.clone() })]
-    if !rig.other.is_empty() { adapters.push(.Mock(nova.provider.MockConfig { driver_id: rig.other.clone() })) }
+    if !rig.other.is_empty() { adapters.push(.Mock(nova.provider.MockConfig { driver_id: rig.other.clone(), turns: rig.turns.clone() })) }
     if !rig.adapters.is_empty() { adapters = [nova.provider.AdapterConfig.Mock(a.clone()) for a in rig.adapters] }
     nova.provider.Options { env: nova.provider.HostEnv.sealed([("PATH", "/nonexistent"), ("HOME", "/nonexistent")]), adapters }
 }
@@ -354,6 +378,30 @@ priv fn steers_sent() -> Vec<str> needs { nova.provider.Providers } {
     let out: Vec<str> = []
     for log in nova.provider.Providers.mock_sessions() { for t in log.steers { out.push(t.text.clone()) } }
     out
+}
+
+/// A new folder outside the daemon's own.
+priv fn folder(name: str) -> str needs { Deps } fails { nova.store.Error } {
+    let data = nova.store.Store.data_dir()
+    let path = std.path.join(up_to_byte(data, data.len() - "/data".len()), name)
+    nova.lifecycle.make_dirs(path, 0o755) catch { e => fail other("$e") }
+    path
+}
+
+priv fn put_file(dir: str, name: str, text: str) needs { Deps } fails { nova.store.Error } { std.sys.write_text(std.path.join(dir, name), text) catch { e => fail other("$e") } }
+
+/// Sends a message and waits until its run is over.
+priv fn full_turn(c: Core, p: nova.protocol.MessageSendParams) -> nova.protocol.Run needs { Deps } fails { nova.store.Error } {
+    let sent = send_message(c, "", p)?
+    let .Some(run) = sent.run else { fail other("no run") }
+    until("the turn is over", { => is_over(c, run) })?
+    nova.store.get_run(run.id)?
+}
+
+priv fn is_over(c: Core, run: nova.protocol.Run) -> bool needs { Deps } {
+    let now = (try nova.store.get_run(run.id)).ok()
+    let t = (try nova.store.get_thread(run.thread_id)).ok()
+    now is .Some(r) && !(r.status is .Starting | .Running) && t is .Some(x) && x.active_run_id.is_empty() && !has_active_run(c, run.thread_id)
 }
 
 /// Every steer the provider was given, over all sessions.

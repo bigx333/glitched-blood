@@ -1,0 +1,406 @@
+/// Sessions, prompts, failures, editing, forking and recovery, ported from `orchestrator_test.go` and `speed_disposition_test.go`.
+namespace nova.orchestrator
+
+/// The names of the servers in a `--mcp-config` file.
+priv fn mcp_names(path: str) -> Vec<str> needs { Deps } fails { nova.store.Error } {
+    let text = text_in(path)?
+    let file = nova.protocol.decode<McpFile>(text) catch { e => fail other("$e") }
+    let names = file.mcp_servers.keys()
+    names.sort()
+    names
+}
+
+priv fn text_in(path: str) -> str needs { Deps } fails { nova.store.Error } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    match text { .Some(t) => t.clone(), .None => fail other("can't read $path") }
+}
+
+@derive(nova.protocol.Wire)
+priv struct McpFile { mcp_servers: Map<str, std.json.Value> = Map.new() }
+
+priv fn drive_file(volume: str, path: str, text: str) needs { Deps } fails { nova.store.Error } {
+    let written: Option<nova.workspace.DriveWritten> = try nova.workspace.DriveFiles.write(volume, path, std.bytes.of_str(text), "init", .None)
+    if written is .None { fail other("$path wasn't written") }
+}
+
+/// Saves a memory as a file, and gives its id.
+priv fn remember(p: nova.protocol.MemorySaveParams) -> str needs { nova.workspace.Memory } fails { nova.store.Error } {
+    let saved = nova.workspace.Memory.save(p) catch { e => fail other("$e") }
+    saved.id
+}
+
+/// Whether clients were told that this changed.
+priv fn was_hinted(table: str, id: str) -> bool needs { Stage } {
+    for ev in Stage.events() { if ev.hint is .Some(h) && h.table == table && h.entity_id == id { return true } }
+    false
+}
+
+/// The reply of a run that failed.
+priv fn failed_reply(run: nova.protocol.Run) -> nova.protocol.Message needs { Deps } fails { nova.store.Error } {
+    for m in messages(run.thread_id) { if m.run_id == run.id && m.role == .Assistant && m.status == "error" { return m.clone() } }
+    fail other("no failed reply")
+}
+
+priv fn title_of(thread_id: str) -> str needs { Deps } { match (try nova.store.get_thread(thread_id)) { .Ok(t) => t.title.clone(), .Err(_) => "" } }
+
+priv fn basics_rig(name: str) -> Option<Rig> {
+    let rig = match name {
+        "resume" => Rig {},
+        "resume fails late" => Rig { turns: [nova.provider.MockTurn { wait_until_stopped: true }] },
+        "mcp configuration" => Rig {},
+        "roles, rules and Drive" => Rig {},
+        "memory and instructions" => Rig {},
+        "upload, fork and rollback" => Rig {},
+        "start fails" => Rig {},
+        "fatal error" => Rig { turns: [nova.provider.MockTurn { wait_until_stopped: true }] },
+        "question over a restart" => Rig {},
+        "recovery" => Rig { config: Config { poll_ms: 300 } },
+        "edited message" => Rig {},
+        "superseded run" => Rig { turns: [nova.provider.MockTurn { text: ["Before steer.", " Done."], step_delay_ms: 50, ack_steers: false }, nova.provider.MockTurn { text: ["Run B streaming"], wait_until_stopped: true }] },
+        "speed on Claude" => Rig { other: "claude" },
+        "speed on Codex" => Rig { other: "codex", turns: [nova.provider.MockTurn { text: ["ok"], step_delay_ms: 250 }] },
+        _ => return .None,
+    }
+    .Some(rig)
+}
+
+/// Runs the case, if it's one of these.
+priv fn basics_case(c: Core, name: str) -> bool needs { Deps, Stage, nova.workspace.Memory } fails { nova.store.Error } {
+    match name {
+        "resume" => case_resume(c)?,
+        "resume fails late" => case_resume_fails_late(c)?,
+        "mcp configuration" => case_mcp_configuration(c)?,
+        "roles, rules and Drive" => case_roles_rules_and_rive(c)?,
+        "memory and instructions" => case_memory_and_instructions(c)?,
+        "upload, fork and rollback" => case_upload_fork_and_rollback(c)?,
+        "start fails" => case_start_fails(c)?,
+        "fatal error" => case_fatal_error(c)?,
+        "question over a restart" => case_question_over_a_restart(c)?,
+        "recovery" => case_recovery(c)?,
+        "edited message" => case_edited_message(c)?,
+        "superseded run" => case_superseded_run(c)?,
+        "speed on Claude" => case_speed_on_laude(c)?,
+        "speed on Codex" => case_speed_on_odex(c)?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn case_resume(c: Core) needs { Deps, Stage, nova.workspace.Memory } fails { nova.store.Error } {
+    let t = mock_thread("Resume Test")?
+    let first = full_turn(c, say(t.id, "first", ""))?
+    assert !first.provider_session_id.is_empty()
+    stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: t.id.clone(), teardown: true })?
+    let second = full_turn(c, say(t.id, "second", ""))?
+    assert second.status == .Completed && second.provider_session_id == first.provider_session_id
+    let asked = Stage.requests()
+    assert asked.len() == 2 && asked[0].provider_session_id == "" && asked[1].provider_session_id == first.provider_session_id
+
+    // The provider refuses to resume it, as Codex does.
+    Stage.lose(first.provider_session_id)
+    stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: t.id.clone(), teardown: true })?
+    let third = full_turn(c, say(t.id, "third", ""))?
+    assert third.status == .Completed && !third.provider_session_id.is_empty() && third.provider_session_id != first.provider_session_id
+}
+
+test "basics: a new session resumes the thread's last, or starts afresh when that is gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("resume")? }
+}
+
+priv fn case_resume_fails_late(c: Core) needs { Deps, Stage, nova.workspace.Memory } fails { nova.store.Error } {
+    let s = begin(c)?
+    let first = nova.store.get_run(s.run_id)?.provider_session_id
+    stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: s.id.clone(), teardown: true })?
+    until("the session is gone", { => session_now(c, s.sid) is .None })?
+    let sent = send_message(c, "", say(s.id, "fourth", ""))?
+    let .Some(run) = sent.run else { fail other("no run") }
+    until("the turn is sent", { => turns_sent() == ["fourth"] })?
+    let .Some(live) = live_session(c, s.id) else { fail other("no session") }
+    let resumed = Scene { id: s.id.clone(), run_id: run.id.clone(), sid: live.id, session: live.session }
+    assert Stage.requests()[1].provider_session_id == first
+    feed(c, resumed, .Error(nova.provider.ErrorEvent { code: "process_exited", message: "No conversation found with session ID", fatal: true }))
+    nova.provider.Providers.close(resumed.session)
+    until("a new session has the turn", { => session_now(c, resumed.sid) is .None && turns_sent() == ["fourth"] && run_status(run.id) == .Running })?
+    let asked = Stage.requests()
+    assert asked.len() == 3 && asked[2].provider_session_id == ""
+    let now = nova.store.get_run(run.id)?.provider_session_id
+    assert !now.is_empty() && now != first
+    assert runs(s.id).len() == 2 && count_user_messages(s.id, "fourth") == 1
+}
+
+test "basics: a resumed session that dies with its first turn is replaced, and the turn sent again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("resume fails late")? }
+}
+
+priv fn case_mcp_configuration(c: Core) needs { Deps, Stage, nova.workspace.Memory } fails { nova.store.Error } {
+    let a = nova.store.create_project(nova.protocol.ProjectCreateParams { name: "ProjA", root_path: folder("a")? })?
+    let b = nova.store.create_project(nova.protocol.ProjectCreateParams { name: "ProjB", root_path: folder("b")? })?
+    let env: Map<str, str> = Map.new()
+    env.insert("LOG_LEVEL", "debug")
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Authorization", "Bearer secret")
+    let files = nova.store.upsert_mcp_server(nova.protocol.MCPServer {
+        name: "fs-mcp", scope: "global", transport: .Stdio, command: "/usr/local/bin/mcp-fs", args: ["--readonly"], env, enabled: true,
+    })?
+    let linear = nova.store.upsert_mcp_server(nova.protocol.MCPServer {
+        name: "linear-http", scope: "project", project_id: a.id.clone(), transport: .HTTP, url: "http://127.0.0.1:8080/mcp", headers, enabled: true,
+    })?
+    let _ = nova.store.upsert_mcp_server(nova.protocol.MCPServer { name: "disabled-mcp", scope: "global", transport: .Stdio, command: "/bin/false" })?
+    let _ = nova.store.upsert_mcp_server(nova.protocol.MCPServer {
+        name: "other-proj-mcp", scope: "project", project_id: b.id.clone(), transport: .SSE, url: "http://127.0.0.1:9090/sse", enabled: true,
+    })?
+    let t = nova.store.create_thread(nova.protocol.ThreadCreateParams { title: "MCP Thread", project_id: a.id.clone(), provider_id: "mock", model_id: "mock-fast" })?
+    let _ = full_turn(c, say(t.id, "check mcp", ""))?
+
+    let path = std.path.join(std.path.join(nova.store.Store.data_dir(), "mcp-configs"), "${t.id}.json")
+    let first = Stage.requests()[0].clone()
+    assert first.mcp_config_path == path
+    assert mcp_names(path)? == ["fs-mcp", "linear-http", "nova", "nova-browser"]
+    let text = text_in(path)?
+    assert text.contains("\"command\": \"/usr/local/bin/mcp-fs\"") && text.contains("\"type\": \"http\"") && text.contains("\"url\": \"http://127.0.0.1:8080/mcp\"")
+    let codex = std.text.join(first.codex_mcp_args, " ")
+    for part in ["nova.command=", "nova.args=", "nova-browser.command=", "nova-browser.args=", "fs-mcp.command=", "linear-http.url="] { assert codex.contains("mcp_servers.$part") }
+
+    let _ = nova.store.toggle_mcp_server(files.id, false)?
+    let _ = nova.store.toggle_mcp_server(linear.id, false)?
+    let _ = full_turn(c, say(t.id, "only builtin nova mcp now", ""))?
+    assert Stage.requests().len() == 2 && Stage.requests()[1].mcp_config_path == path
+    assert mcp_names(path)? == ["nova", "nova-browser"]
+    assert !std.text.join(Stage.requests()[1].codex_mcp_args, " ").contains("fs-mcp")
+    forget_thread(c, t.id)
+    assert !is_file(path)
+}
+
+test "basics: sessions get the enabled MCP servers of their project, and restart when those change" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("mcp configuration")? }
+}
+
+priv fn case_roles_rules_and_rive(c: Core) needs { Deps, Stage, nova.workspace.Memory } fails { nova.store.Error } {
+    let repo = folder("repo")?
+    let _ = folder("repo/.nova/rules")?
+    let _ = folder("repo/.cursor/rules")?
+    put_file(repo, ".nova/rules/style.md", "Use pure Go without CGO.")?
+    put_file(repo, ".cursor/rules/safety.mdc", "Never force push main.")?
+    let project = nova.store.create_project(nova.protocol.ProjectCreateParams { name: "Fleet", root_path: repo.clone() })?
+    let captain = nova.store.create_captain(nova.protocol.CaptainCreateParams {
+        title: "Platform", project_id: project.id.clone(), provider_id: "mock",
+        meta: nova.protocol.CaptainMeta { alias: "plat", system_note: "Captain-only note: batch merges on Fridays." },
+    })?
+    let volume = nova.workspace.DriveFiles.create_volume(.Captain, captain.id, "platform-drive") catch { e => fail other("$e") }
+    drive_file(volume.id, "AGENTS.md", "Report PRs and blockers only.")?
+    drive_file(volume.id, "CREW.md", "End with a concise handoff summary.")?
+    drive_file(volume.id, "NOTES.md", "## Now\n- Ship MCP injection.")?
+    let crew = nova.store.create_thread(nova.protocol.ThreadCreateParams { title: "Crew Worker 1", project_id: project.id.clone(), captain_id: captain.id.clone(), worktree_path: repo.clone() })?
+
+    let role = context_preview(c, captain.id)?.system_prompt
+    for part in [
+        "Glitched Nova Workspace & Built-in MCP Tools", "Captain Orchestration Role", "crew_spawn", "clarify_questions", "tool_search", "tool_call", "thread_read_item",
+        "show_visual", "html_preview", "html_render", "show_image", "Needs you", "Use pure Go without CGO.", "Never force push main.", "Report PRs and blockers only.",
+        "End with a concise handoff summary.", "Ship MCP injection.", "Captain-only note: batch merges on Fridays.",
+    ] { assert role.contains(part) }
+    let worker = context_preview(c, crew.id)?.system_prompt
+    for part in ["Glitched Nova Workspace & Built-in MCP Tools", "Crew Worker Role", "Platform", "message_agent", "End with a concise handoff summary."] { assert worker.contains(part) }
+    for part in ["Report PRs and blockers only.", "Ship MCP injection.", "Captain-only note: batch merges on Fridays."] { assert !worker.contains(part) }
+
+    let _ = nova.store.update_preferences("{\"captainPrompt\":\"Custom Captain Directive: coordinate release trains strictly.\",\"crewPrompt\":\"Custom Crew Directive: always include benchmark timings.\"}")?
+    let own_role = context_preview(c, captain.id)?.system_prompt
+    assert own_role.contains("Custom Captain Directive: coordinate release trains strictly.") && !own_role.contains("## Captain Orchestration Role")
+    let own_worker = context_preview(c, crew.id)?.system_prompt
+    assert own_worker.contains("Custom Crew Directive: always include benchmark timings.") && !own_worker.contains("## Crew Worker Role")
+}
+
+test "basics: captains and crews get their role, the rules of the work tree and their Drive documents" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("roles, rules and Drive")? }
+}
+
+priv fn case_memory_and_instructions(c: Core) needs { Deps, Stage, nova.workspace.Memory } fails { nova.store.Error } {
+    let work = folder("work")?
+    put_file(work, "AGENTS.md", "Workspace rule: always use table-driven tests.")?
+    put_file(work, "CLAUDE.md", "Claude note: prefer minimal diffs.")?
+    put_file(nova.store.Store.data_dir(), "AGENTS.md", "Global rule: concise replies.")?
+    let a = nova.store.create_project(nova.protocol.ProjectCreateParams { name: "ProjA", root_path: work.clone() })?
+    let b = nova.store.create_project(nova.protocol.ProjectCreateParams { name: "ProjB", root_path: folder("b")? })?
+    let _ = remember(nova.protocol.MemorySaveParams { scope: .User, title: "Go Style", body: "Prefer stdlib over extra deps." })?
+    let _ = remember(nova.protocol.MemorySaveParams { scope: .ProjectUser, project_id: a.id.clone(), title: "Local Port", body: "Dev server runs on port 4321." })?
+    let _ = nova.store.save_memory_topic(nova.protocol.MemorySaveParams { scope: .Project, project_id: a.id.clone(), title: "DB Schema", body: "SQLite WAL mode is enabled." })?
+    let gone = remember(nova.protocol.MemorySaveParams { scope: .User, title: "Forgotten Secret", body: "DO_NOT_INJECT_FORGOTTEN" })?
+    let _ = nova.workspace.Memory.forget(gone) catch { e => fail other("$e") }
+    let _ = remember(nova.protocol.MemorySaveParams { scope: .Project, project_id: b.id.clone(), title: "Other Project", body: "DO_NOT_INJECT_OTHER_PROJECT" })?
+    let t = nova.store.create_thread(nova.protocol.ThreadCreateParams { title: "Memory Thread", project_id: a.id.clone(), worktree_path: work.clone(), provider_id: "mock", model_id: "mock-fast" })?
+    assert context_preview(c, t.id)?.memory_count == 3
+    let _ = full_turn(c, say(t.id, "hello", ""))?
+    let got = Stage.requests()[0].system_prompt.clone()
+    for part in [
+        "Workspace rule: always use table-driven tests.", "Claude note: prefer minimal diffs.", "Global rule: concise replies.", "Prefer stdlib over extra deps.",
+        "Dev server runs on port 4321.", "SQLite WAL mode is enabled.",
+    ] { assert got.contains(part) }
+    assert !got.contains("DO_NOT_INJECT")
+}
+
+test "basics: sessions get the instructions and memories that apply to them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("memory and instructions")? }
+}
+
+priv fn case_upload_fork_and_rollback(c: Core) needs { Deps, Stage, nova.workspace.Memory } fails { nova.store.Error } {
+    let t = mock_thread("Attach Thread")?
+    let saved = nova.workspace.DriveFiles.save_attachment(t.id, "ui-shot.png", "", [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D]) catch { e => fail other("$e") }
+    let kept = nova.store.create_attachment(nova.protocol.Attachment { local_path: "", mime_type: "application/octet-stream", ..saved })?
+    let _ = full_turn(c, nova.protocol.MessageSendParams { thread_id: t.id.clone(), text: "Look at this screenshot", attachment_ids: [kept.id.clone()] })?
+    let .Some(turn) = turn_with("Look at this screenshot") else { fail other("no turn") }
+    assert turn.attachments.len() == 1 && turn.attachments[0].path == nova.workspace.DriveFiles.blob_path(kept.sha256) && turn.attachments[0].mime_type == "image/png"
+
+    Stage.forget_events()
+    let copy = fork_thread(c, "fork-1", nova.protocol.ThreadForkParams { thread_id: t.id.clone(), title: "Forked Copy" })?
+    assert copy.parent_thread_id == t.id && was_hinted(nova.protocol.TABLE_THREADS, copy.id)
+    let cp = nova.store.create_checkpoint(nova.protocol.Checkpoint { thread_id: t.id.clone(), turn_index: 1, tree_sha: "deadbeef", base_sha: "cafebabe" })?
+    Stage.forget_events()
+    rollback_thread(c, "rb-1", nova.protocol.ThreadRollbackParams { thread_id: t.id.clone(), checkpoint_id: cp.id.clone() })?
+    assert was_hinted(nova.protocol.TABLE_CHECKPOINTS, cp.id) && was_hinted(nova.protocol.TABLE_TURN_DIFFS, cp.id) && was_hinted(nova.protocol.TABLE_THREADS, t.id)
+}
+
+test "basics: an upload reaches the provider with its path and type; forking and rolling back tell clients" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("upload, fork and rollback")? }
+}
+
+priv fn case_start_fails(c: Core) needs { Deps, Stage, nova.workspace.Memory } fails { nova.store.Error } {
+    let t = mock_thread("Missing Binary Captain")?
+    Stage.make_fail("start", 0, 1)
+    let run = full_turn(c, say(t.id, "Start captain", ""))?
+    assert run.status == .Failed && nova.store.get_thread(t.id)?.status == .Error
+    until("its end is announced", { => Stage.ends(run.id).len() == 1 })?
+    let why = "provider binary not available: agy not found in PATH"
+    let shown = failed_reply(run)?
+    assert shown.text == "⚠ $why" && was_hinted(nova.protocol.TABLE_MESSAGES, shown.id)
+    let (text, turn, ended) = (false, false, false)
+    for ev in Stage.events() {
+        let .Some(d) = ev.delta else { continue }
+        if d.text is .Some(x) && x.delta.contains(why) { text = true }
+        if d.turn_end is .Some(x) && x.outcome == "error" { turn = true }
+        if d.run_end is .Some(x) && x.status == .Failed { ended = true }
+    }
+    assert text && turn && ended
+}
+
+test "basics: a run whose session can't start shows why, to clients and in the thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("start fails")? }
+}
+
+priv fn case_fatal_error(c: Core) needs { Deps, Stage, nova.workspace.Memory } fails { nova.store.Error } {
+    let s = begin(c)?
+    let why = "INVALID_ARGUMENT (code 400): bad tool schema"
+    feed(c, s, .Error(nova.provider.ErrorEvent { code: "invalid_argument", message: why.clone(), fatal: true }))
+    until("the run fails", { => run_status(s.run_id) == .Failed })?
+    let shown = failed_reply(nova.store.get_run(s.run_id)?)?
+    assert shown.text == "⚠ $why" && was_hinted(nova.protocol.TABLE_MESSAGES, shown.id)
+    let ended = false
+    for ev in Stage.events() { if ev.delta is .Some(d) { if d.run_end is .Some(x) && x.status == .Failed { ended = true } } }
+    assert ended
+}
+
+test "basics: a fatal error before any text ends the run and is shown" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("fatal error")? }
+}
+
+priv fn case_question_over_a_restart(c: Core) needs { Deps, Stage, nova.workspace.Memory } fails { nova.store.Error } {
+    let t = nova.store.create_thread(nova.protocol.ThreadCreateParams { title: "Persistent Clarify Thread" })?
+    let question = create_request(c, nova.protocol.RequestCreateParams { thread_id: t.id.clone(), kind: .Clarify, title: "Pick rollout window" })?
+    let permission = create_request(c, nova.protocol.RequestCreateParams { thread_id: t.id.clone(), kind: .Permission, title: "Run bash command" })?
+    let _ = recover_in(c)?
+    assert nova.store.get_runtime_request(question.id)?.status == .Pending && nova.store.get_runtime_request(permission.id)?.status == .Dismissed
+    let now = nova.store.get_thread(t.id)?
+    assert now.needs_attention && now.status == .Waiting
+}
+
+test "basics: a question to the user survives a restart, a permission doesn't" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("question over a restart")? }
+}
+
+priv fn case_recovery(c: Core) needs { Deps, Stage, nova.workspace.Memory } fails { nova.store.Error } {
+    let t = nova.store.create_thread(nova.protocol.ThreadCreateParams { title: "New Thread" })?
+    let run = old_run(t.id, 1, .Running)?
+    nova.store.update_thread_runtime_state(t.id, .Working, run, false)?
+    let _ = nova.store.append_tool_output(t.id, run, "item-1", "stdout", "dangling output\n") catch { e => fail other("$e") }
+    let _ = nova.store.RunJournal.flush(t.id) catch { e => fail other("$e") }
+    let title = nova.protocol.encode(TitleGenerate { thread_id: t.id.clone(), prompt: "Please refactor the SQLite connection pool for concurrency" })
+    let at = nova.store.now()
+    // Due only once this has looked at them: here the engine is running already.
+    let later = at.add_nanos(1_500_000_000)
+    let _ = commit(c, nova.store.CommitRequest { thread_id: t.id.clone(), effects: [
+        nova.store.EffectInput { replay_safe: false, max_attempts: 1, ..effect_now(t.id, EFFECT_START, "{}", later) },
+        nova.store.EffectInput { replay_safe: true, max_attempts: 3, ..effect_now(t.id, EFFECT_TITLE, title, later) },
+    ] }, [])?
+    let found = recover_in(c)?
+    assert found.aborted_runs == 1 && found.closed_journals == 1 && found.retired_effects == 1 && found.pending_effects == 1
+    assert run_status(run) == .Aborted && nova.store.get_thread(t.id)?.status == .Idle
+    until("the title is made", { => title_of(t.id).contains("Refactor the SQLite") })?
+}
+
+test "basics: after a crash, runs, journals and effects are put in order, and what may run again does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("recovery")? }
+}
+
+priv fn case_edited_message(c: Core) needs { Deps, Stage, nova.workspace.Memory } fails { nova.store.Error } {
+    let t = mock_thread("Edit Thread")?
+    let _ = full_turn(c, say(t.id, "original prompt", ""))?
+    let first = messages(t.id)[0].clone()
+    let edited = edit_message(c, "cmd-edit-2", nova.protocol.MessageEditParams { thread_id: t.id.clone(), message_id: first.id.clone(), text: "edited prompt" })?
+    let .Some(run) = edited.run else { fail other("no run") }
+    until("the turn is over", { => is_over(c, run) })?
+    let mine = [m.clone() for m in messages(t.id) if m.role == .User]
+    assert mine.len() == 1 && mine[0].text == "edited prompt" && mine[0].active_version == 2 && mine[0].run_id == run.id
+}
+
+test "basics: an edited message is sent again as its new version" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("edited message")? }
+}
+
+priv fn case_superseded_run(c: Core) needs { Deps, Stage, nova.workspace.Memory } fails { nova.store.Error } {
+    let s = begin_said(c, "Before steer.")?
+    let _ = steer_and_wait(c, s, "Follow up")?
+    until("the provider ends its turn", { => is_held(c, s.id) })?
+    feed(c, s, text("api-msg-superseded", "Partial follow-up."))
+    assert has_active_run(c, s.id)
+    let next = start_new_turn(c, s)?
+    until("the new run takes over", { => run_status(s.run_id) == .Completed && run_status(next) == .Running })?
+    let now = nova.store.get_thread(s.id)?
+    assert now.status == .Working && now.active_run_id == next
+}
+
+test "basics: settling a run that another took over leaves the thread to that one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("superseded run")? }
+}
+
+priv fn case_speed_on_laude(c: Core) needs { Deps, Stage, nova.workspace.Memory } fails { nova.store.Error } {
+    let t = nova.store.create_thread(nova.protocol.ThreadCreateParams { title: "Claude Speed Thread", provider_id: "claude", model_id: "claude-model", speed: .Standard })?
+    let _ = nova.store.update_thread(nova.protocol.ThreadUpdateParams { id: t.id.clone(), disposition: .Some(.Settled) })?
+    let _ = full_turn(c, say(t.id, "first standard turn", ""))?
+    let now = nova.store.get_thread(t.id)?
+    assert now.disposition == .Open && !now.settled
+    let _ = full_turn(c, nova.protocol.MessageSendParams { speed: .Fast, ..say(t.id, "second fast turn", "") })?
+    let asked = Stage.requests()
+    assert asked.len() == 2 && asked[0].speed == .Standard && asked[1].speed == .Fast
+}
+
+test "basics: Claude's session starts anew for another speed, and a settled thread opens again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("speed on Claude")? }
+}
+
+priv fn case_speed_on_odex(c: Core) needs { Deps, Stage, nova.workspace.Memory } fails { nova.store.Error } {
+    let t = nova.store.create_thread(nova.protocol.ThreadCreateParams { title: "Codex Speed Thread", provider_id: "codex", model_id: "codex-model", speed: .Fast })?
+    let sent = send_message(c, "", say(t.id, "codex fast turn", ""))?
+    let .Some(run) = sent.run else { fail other("no run") }
+    let later = nova.store.now().add_nanos(3_600_000_000_000)
+    let _ = nova.store.update_thread(nova.protocol.ThreadUpdateParams { id: t.id.clone(), disposition: .Some(.Snoozed), snoozed_until: .Some(later) })?
+    until("the turn is over", { => is_over(c, run) })?
+    let now = nova.store.get_thread(t.id)?
+    assert now.disposition == .Open && now.snoozed_until is .None
+    let _ = full_turn(c, nova.protocol.MessageSendParams { speed: .Ultrafast, ..say(t.id, "codex ultrafast turn", "") })?
+    assert Stage.requests().len() == 1
+    let .Some(first) = turn_with("codex fast turn") else { fail other("no turn") }
+    let .Some(second) = turn_with("codex ultrafast turn") else { fail other("no turn") }
+    assert first.speed == .Fast && second.speed == .Ultrafast
+}
+
+test "basics: Codex's session takes another speed with a turn, and a turn's end wakes a snoozed thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("speed on Codex")? }
+}
