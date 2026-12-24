@@ -1,0 +1,453 @@
+/// How much of a subscription is used up. The CLIs report it in passing, and can be asked.
+namespace nova.provider
+
+priv const SESSION_MINS: i64 = 300
+priv const WEEK_MINS: i64 = 10_080
+priv const MONTH_MINS: i64 = 43_200
+
+/// The provider IDs of the drivers with a subscription.
+pub const CLAUDE_DRIVER_ID: str = "claude"
+pub const CODEX_DRIVER_ID: str = "codex"
+
+/// What was seen of one provider's usage, which may be a part of it.
+priv struct LimitUpdate {
+    provider_id: str
+    plan_label: str = ""
+    /// Merged by ID: what a window leaves out keeps its earlier value.
+    windows: Vec<nova.protocol.RateLimitWindow> = []
+    /// These are all windows; others are dropped.
+    replace: bool = false
+    /// The answer to a question, rather than something said in passing.
+    probe: bool = false
+    /// Why there is no usage.
+    unavailable: str = ""
+}
+
+/// The latest usage per provider.
+priv linear struct Limits {
+    by_id: Map<str, nova.protocol.ProviderRateLimits>
+    /// When each provider last refused a request.
+    rejected_at: Map<str, nova.protocol.Time>
+    watchers: Vec<std.sync.Sink<nova.protocol.ProviderRateLimits>>
+    /// The file they are kept in, or blank.
+    path: str
+}
+
+priv fn limits_new(path: str) -> Limits needs { std.sys.Fs } {
+    let l = Limits {
+        by_id: Map.new(), rejected_at: Map.new(), watchers: Vec.new_linear<std.sync.Sink<nova.protocol.ProviderRateLimits>>(), path: trimmed(path),
+    }
+    if l.path.is_empty() { return move l }
+    let saved: Vec<nova.protocol.ProviderRateLimits> = nova.protocol.decode<Vec<nova.protocol.ProviderRateLimits>>(std.sys.Fs.read_text(l.path) ?? "") ?? []
+    for one in saved {
+        let id = trimmed(one.provider_id)
+        // Nothing has confirmed these since the daemon started.
+        if !id.is_empty() && !l.by_id.contains(id) { l.by_id.insert(id, nova.protocol.ProviderRateLimits { stale: true, ..one.clone() }) }
+    }
+    move l
+}
+
+priv fn limits_drop(move l: Limits) {
+    let Limits { by_id: _, rejected_at: _, watchers, path: _ } = move l
+    watchers.drain_with { move w => std.sync.Sink.release(move w) }
+}
+
+/// Merges `u`, and saves and publishes the result if anything visible changed.
+priv fn apply_limits(mut l: Limits, u: LimitUpdate, now: nova.protocol.Time) -> bool needs { std.sys.Fs, std.sys.Random } {
+    if trimmed(u.provider_id).is_empty() { return false }
+    let prev = l.by_id.lookup(u.provider_id)
+    let next = merge_limits(prev ?? nova.protocol.ProviderRateLimits {}, u, now)
+    let changed = match prev { .Some(p) => !is_same_usage(p, next), .None => true }
+    if !changed && prev is .Some(p) {
+        // Small steps add up against the values last published, instead of creeping by unseen.
+        next = nova.protocol.ProviderRateLimits { updated_at: next.updated_at, probed_at: next.probed_at, ..p.clone() }
+    }
+    for w in u.windows { if w.rejected() { l.rejected_at.insert(u.provider_id.clone(), now) } }
+    l.by_id.insert(u.provider_id.clone(), next.clone())
+    if !changed { return false }
+    if !l.path.is_empty() { save_limits(l) }
+    for i in 0..l.watchers.len() { let _ = l.watchers[i].try_send(next.clone()) }
+    true
+}
+
+priv fn save_limits(l: Limits) needs { std.sys.Fs, std.sys.Random } {
+    let ids = l.by_id.keys()
+    ids.sort()
+    let all: Vec<nova.protocol.ProviderRateLimits> = []
+    for id in ids { if l.by_id.lookup(id) is .Some(one) { all.push(one.clone()) } }
+    let json = std.json.format_pretty(nova.protocol.encode(all)) ?? return
+    // Usage is seen again soon enough if this fails.
+    let _ = write_private(l.path, json)
+}
+
+/// Writes a file only the user can read, all or nothing. `false` if it can't.
+priv fn write_private(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let dir = std.path.parent(path) ?? "."
+    if (try nova.lifecycle.make_dirs(dir, 0x1c0)) is .Err(_) { return false }
+    (try nova.lifecycle.write_file_atomic(path, content, 0x180)) is .Ok(_)
+}
+
+/// A provider's usage without what a window that's over said.
+priv fn current_limits(rl: nova.protocol.ProviderRateLimits, now: nova.protocol.Time) -> nova.protocol.ProviderRateLimits {
+    let out = rl.clone()
+    for w in mut out.windows {
+        if w.resets_at is .Some(at) && !at.after(now) {
+            w.used_percent = .None
+            w.status = ""
+        }
+    }
+    out
+}
+
+priv fn merge_limits(prev: nova.protocol.ProviderRateLimits, u: LimitUpdate, now: nova.protocol.Time) -> nova.protocol.ProviderRateLimits {
+    let next = prev.clone()
+    next.provider_id = u.provider_id.clone()
+    if !trimmed(u.plan_label).is_empty() { next.plan_label = trimmed(u.plan_label) }
+    if u.probe {
+        next.probed_at = .Some(now)
+        next.unavailable = trimmed(u.unavailable)
+    } else if !u.windows.is_empty() {
+        // Usage seen live proves that the account has limits after all.
+        next.unavailable = ""
+    }
+    // After a failed probe the last good windows stay.
+    if u.windows.is_empty() && (!u.replace || (u.probe && !u.unavailable.is_empty())) { return next }
+
+    let old = prev.windows
+    let merged: Vec<nova.protocol.RateLimitWindow> = if u.replace { [] } else { old.clone() }
+    for w in u.windows {
+        if w.id.is_empty() { continue }
+        let at = old.find_index({ o => o.id == w.id })
+        if at is .Some(i) && !u.replace {
+            merged[i] = merge_window(old[i], w, false, now)
+        } else if at is .Some(i) {
+            merged.push(merge_window(old[i], w, true, now))
+        } else {
+            merged.push(w.clone())
+        }
+    }
+    sort_windows(mut merged)
+    next.windows = merged
+    next.updated_at = .Some(now)
+    next.stale = false
+    next
+}
+
+/// Fills what `w` lacks from `old`. A missing status takes over a rejection only while that can
+/// still hold.
+priv fn merge_window(old: nova.protocol.RateLimitWindow, w: nova.protocol.RateLimitWindow, replace: bool, now: nova.protocol.Time) -> nova.protocol.RateLimitWindow {
+    let out = w.clone()
+    if out.kind.text().is_empty() { out.kind = old.kind.clone() }
+    if out.label.is_empty() { out.label = old.label.clone() }
+    if out.scope.is_empty() { out.scope = old.scope.clone() }
+    if out.used_percent is .None { out.used_percent = old.used_percent }
+    if out.resets_at is .None { out.resets_at = old.resets_at }
+    if out.window_duration_mins == 0 { out.window_duration_mins = old.window_duration_mins }
+    if out.status.is_empty() && !old.status.is_empty() && (!old.rejected() || rejection_holds(out, replace, now)) { out.status = old.status.clone() }
+    out
+}
+
+/// Whether a rejection can still be true: the window isn't over, and it's used up or, in a partial
+/// update, unknown.
+priv fn rejection_holds(w: nova.protocol.RateLimitWindow, replace: bool, now: nova.protocol.Time) -> bool {
+    if w.resets_at is .Some(at) && !at.after(now) { return false }
+    match w.used_percent { .Some(p) => p >= 100.0, .None => !replace }
+}
+
+priv fn window_rank(w: nova.protocol.RateLimitWindow) -> u64 {
+    let rank: u64 = match w.kind { .Session => 0, .Weekly => 2, .Monthly => 4, .Other => 6, .Unknown(k) => if k.is_empty() { 6 } else { 0 } }
+    if w.scope.is_empty() { rank } else { rank + 1 }
+}
+
+priv fn sort_windows(mut ws: Vec<nova.protocol.RateLimitWindow>) {
+    ws.sort_by { a, b => match window_rank(a).cmp(window_rank(b)) { .Equal => a.id.cmp(b.id), o => o } }
+}
+
+priv fn is_same_usage(a: nova.protocol.ProviderRateLimits, b: nova.protocol.ProviderRateLimits) -> bool {
+    if a.plan_label != b.plan_label || a.stale != b.stale || a.unavailable != b.unavailable || a.windows.len() != b.windows.len() { return false }
+    if (a.updated_at is .None) != (b.updated_at is .None) { return false }
+    for i in 0..a.windows.len() {
+        let (x, y) = (a.windows[i].clone(), b.windows[i].clone())
+        if x.id != y.id || x.kind != y.kind || x.label != y.label || x.scope != y.scope || x.status != y.status { return false }
+        if x.window_duration_mins != y.window_duration_mins || !is_close(x.used_percent, y.used_percent) || !is_near(x.resets_at, y.resets_at) { return false }
+    }
+    true
+}
+
+priv fn is_close(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) { (.Some(x), .Some(y)) => std.f64.abs(x - y) < 0.05, (.None, .None) => true, _ => false }
+}
+
+/// Reset times jitter by a second or two.
+priv fn is_near(a: Option<nova.protocol.Time>, b: Option<nova.protocol.Time>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => { let d = x.sub(y); d > -5_000_000_000 && d < 5_000_000_000 },
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+// Reading what the CLIs say
+
+priv fn percent(v: f64) -> Option<f64> {
+    if std.f64.is_nan(v) || !std.f64.is_finite(v) { return .Some(0.0) }
+    .Some(std.num.clamp<f64>(v, 0.0, 100.0))
+}
+
+priv fn epoch_time(v: Option<f64>) -> Option<nova.protocol.Time> {
+    let s = v ?? return .None
+    if !std.f64.is_finite(s) || s <= 0.0 { return .None }
+    let whole = std.f64.floor(s)
+    .Some(nova.protocol.Time { secs: whole.to_i64(), nanos: ((s - whole) * 1000000000.0).to_u32() })
+}
+
+priv fn iso_time(v: Option<str>) -> Option<nova.protocol.Time> {
+    let s = trimmed(v ?? "")
+    if s.is_empty() { return .None }
+    let at = (try nova.protocol.Time.parse(s)).ok()
+    // A time without a zone is in UTC.
+    if at is .None { at = (try nova.protocol.Time.parse("${s}Z")).ok() }
+    match at { .Some(t) => .Some(t.utc()), .None => .None }
+}
+
+/// `five_hour` as `Five hour`.
+priv fn title_word(s: str) -> str {
+    let t = trimmed(s.replace("_", " "))
+    if t.is_empty() { return "" }
+    let first: u8 = std.text.ascii_upper(t.byte(0))
+    let out: str = ""
+    std.text.push_scalar(mut out, first.to_u32())
+    if t.byte(0) >= 0x80 { return t }
+    out.push(t[1..])
+    out
+}
+
+priv fn window_label(kind: nova.protocol.RateLimitWindowKind, scope: str) -> str {
+    let base: str = match kind { .Session => "Session (5h)", .Weekly => "Weekly", .Monthly => "Monthly", _ => "Other" }
+    if scope.is_empty() { base } else { "$base · $scope" }
+}
+
+@derive(nova.protocol.Wire)
+priv struct ClaudeLimitInfo {
+    status: str = ""
+    rate_limit_type: str = ""
+    utilization: Option<f64> = .None
+    resets_at: Option<f64> = .None
+    overage_status: str = ""
+    is_using_overage: Option<bool> = .None
+}
+
+@derive(nova.protocol.Wire)
+priv struct ClaudeLimitFrame {
+    status: str = ""
+    @nova.protocol.Wire(name: "rate_limit_info") info: ClaudeLimitInfo = ClaudeLimitInfo {}
+}
+
+priv fn claude_window(bucket: str, used: Option<f64>, resets_at: Option<nova.protocol.Time>, status: str) -> Option<nova.protocol.RateLimitWindow> {
+    let id = folded(bucket)
+    let w = nova.protocol.RateLimitWindow { id: id.clone(), used_percent: used, resets_at, status: status.clone() }
+    if id == "five_hour" {
+        w.kind = .Session
+        w.window_duration_mins = SESSION_MINS
+    } else if id == "seven_day" {
+        w.kind = .Weekly
+        w.window_duration_mins = WEEK_MINS
+    } else if id.starts_with("seven_day_") && id != "seven_day_overage_included" {
+        w.kind = .Weekly
+        w.scope = title_word(id["seven_day_".len()..])
+        w.window_duration_mins = WEEK_MINS
+    } else if id == "overage" {
+        w.kind = .Other
+    } else {
+        return .None
+    }
+    w.label = if bucket == "overage" { "Extra usage" } else { window_label(w.kind, w.scope) }
+    .Some(w)
+}
+
+/// A `rate_limit_event` line: its overall status, and the window it's about if it names one.
+priv fn parse_claude_limit_event(line: str) -> (str, Option<LimitUpdate>) {
+    let frame = nova.protocol.decode<ClaudeLimitFrame>(line) ?? return ("", .None)
+    let info = frame.info
+    let status = first_non_empty([folded(info.status), folded(frame.status)])
+    let used: Option<f64> = match info.utilization { .Some(u) => percent(u * 100.0), .None => .None }
+    let shown = status.clone()
+    // An exhausted window that extra usage pays for is a warning: requests still go through.
+    if shown == nova.protocol.RATE_LIMIT_STATUS_REJECTED && overage_covers(info) { shown = nova.protocol.RATE_LIMIT_STATUS_WARNING }
+    match claude_window(info.rate_limit_type, used, epoch_time(info.resets_at), shown) {
+        .Some(w) => (status, .Some(LimitUpdate { provider_id: CLAUDE_DRIVER_ID, windows: [w] })),
+        .None => (status, .None),
+    }
+}
+
+priv fn overage_covers(info: ClaudeLimitInfo) -> bool {
+    if info.is_using_overage ?? false { return true }
+    let s = folded(info.overage_status)
+    s == nova.protocol.RATE_LIMIT_STATUS_ALLOWED || s == nova.protocol.RATE_LIMIT_STATUS_WARNING
+}
+
+@derive(nova.protocol.Wire)
+priv struct ClaudeUsage {
+    @nova.protocol.Wire(name: "subscription_type") subscription_type: str = ""
+    @nova.protocol.Wire(name: "rate_limits_available") rate_limits_available: Option<bool> = .None
+    @nova.protocol.Wire(name: "rate_limits") rate_limits: Map<str, nova.protocol.RawJson> = Map.new()
+}
+
+@derive(nova.protocol.Wire)
+priv struct ClaudeBucket {
+    @nova.protocol.Wire(name: "display_name") display_name: str = ""
+    utilization: Option<f64> = .None
+    @nova.protocol.Wire(name: "resets_at") resets_at: Option<str> = .None
+}
+
+@derive(Copy, nova.protocol.Wire)
+priv struct ClaudeExtraUsage {
+    @nova.protocol.Wire(name: "is_enabled") is_enabled: Option<bool> = .None
+    @nova.protocol.Wire(name: "monthly_limit") monthly_limit: Option<f64> = .None
+    @nova.protocol.Wire(name: "used_credits") used_credits: Option<f64> = .None
+    utilization: Option<f64> = .None
+}
+
+priv fn no_claude_usage(plan: str, why: str) -> LimitUpdate {
+    LimitUpdate { provider_id: CLAUDE_DRIVER_ID, probe: true, plan_label: plan.clone(), unavailable: why.clone() }
+}
+
+priv fn claude_usage_failed() -> LimitUpdate { no_claude_usage("", "Claude did not report usage.") }
+
+/// The body of the answer to `get_usage`.
+priv fn parse_claude_usage(raw: str) -> LimitUpdate {
+    let body = nova.protocol.decode<ClaudeUsage>(raw) ?? return no_claude_usage("", "Claude returned no usage data.")
+    let plan = claude_plan_label(body.subscription_type)
+    if !(body.rate_limits_available ?? true) { return no_claude_usage(plan, "This Claude account has no subscription usage limits.") }
+    if body.rate_limits.len() == 0 { return no_claude_usage(plan, "Claude returned no usage data.") }
+    let windows: Vec<nova.protocol.RateLimitWindow> = []
+    let keys = body.rate_limits.keys()
+    keys.sort()
+    for key in keys {
+        let one = body.rate_limits.lookup(key) ?? nova.protocol.RawJson.none()
+        if key == "model_scoped" {
+            for e in one.decode<Vec<ClaudeBucket>>() ?? [] { if scoped_window(e) is .Some(w) { windows.push(w.clone()) } }
+        } else if key == "extra_usage" {
+            if spend_window(one.decode<ClaudeExtraUsage>() ?? ClaudeExtraUsage {}) is .Some(w) { windows.push(w.clone()) }
+        } else {
+            let b = one.decode<ClaudeBucket>() ?? continue
+            let used = b.utilization ?? continue
+            if claude_window(key, percent(used), iso_time(b.resets_at), "") is .Some(w) { windows.push(w.clone()) }
+        }
+    }
+    if windows.is_empty() { return no_claude_usage(plan, "Claude reported no usage windows for this account.") }
+    sort_windows(mut windows)
+    LimitUpdate { provider_id: CLAUDE_DRIVER_ID, probe: true, replace: true, plan_label: plan, windows }
+}
+
+priv fn scoped_window(b: ClaudeBucket) -> Option<nova.protocol.RateLimitWindow> {
+    let name = trimmed(b.display_name)
+    let used = b.utilization ?? return .None
+    if name.is_empty() { return .None }
+    .Some(nova.protocol.RateLimitWindow {
+        id: "seven_day_${lower(name.replace(" ", "_"))}", kind: .Weekly, label: window_label(.Weekly, name), scope: name, used_percent: percent(used),
+        resets_at: iso_time(b.resets_at), window_duration_mins: WEEK_MINS,
+    })
+}
+
+priv fn spend_window(e: ClaudeExtraUsage) -> Option<nova.protocol.RateLimitWindow> {
+    if !(e.is_enabled ?? false) { return .None }
+    let used: Option<f64> = .None
+    if e.used_credits is .Some(c) && e.monthly_limit is .Some(limit) && limit > 0.0 {
+        used = percent(c / limit * 100.0)
+    } else if e.utilization is .Some(u) {
+        used = percent(u)
+    }
+    if used is .None { return .None }
+    .Some(nova.protocol.RateLimitWindow { id: "monthly_spend", kind: .Monthly, label: "Monthly extra usage", used_percent: used })
+}
+
+priv fn claude_plan_label(subscription: str) -> str {
+    let s = folded(subscription)
+    if s.is_empty() { "" } else { "Claude ${title_word(s)}" }
+}
+
+@derive(Copy, nova.protocol.Wire)
+priv struct CodexWindow {
+    used_percent: Option<f64> = .None
+    resets_at: Option<f64> = .None
+    window_duration_mins: Option<f64> = .None
+}
+
+@derive(nova.protocol.Wire)
+priv struct CodexLimits {
+    limit_id: Option<str> = .None
+    plan_type: Option<str> = .None
+    rate_limit_reached_type: Option<str> = .None
+    primary: Option<CodexWindow> = .None
+    secondary: Option<CodexWindow> = .None
+}
+
+@derive(nova.protocol.Wire)
+priv struct CodexLimitsFrame {
+    rate_limits: Option<CodexLimits> = .None
+    rate_limits_by_limit_id: Map<str, CodexLimits> = Map.new()
+}
+
+priv fn codex_window(id: str, wire: CodexWindow, usual_mins: i64) -> nova.protocol.RateLimitWindow {
+    let mins = usual_mins
+    if wire.window_duration_mins is .Some(m) && m > 0.0 { mins = m.to_i64() }
+    let w = nova.protocol.RateLimitWindow { id: id.clone(), resets_at: epoch_time(wire.resets_at), window_duration_mins: mins }
+    if mins >= MONTH_MINS {
+        w.kind = .Monthly
+        w.label = "Monthly"
+    } else if mins >= WEEK_MINS {
+        w.kind = .Weekly
+        w.label = "Weekly"
+    } else {
+        w.kind = .Session
+        w.label = if mins > 0 && mins % 60 == 0 { "Session (${nova.protocol.RateLimitWindow { window_duration_mins: mins }.short_label()})" } else { "Session" }
+    }
+    if wire.used_percent is .Some(p) {
+        w.used_percent = percent(p)
+        // 100% alone is no refusal: credits may cover it.
+        w.status = nova.protocol.RATE_LIMIT_STATUS_ALLOWED
+    }
+    w
+}
+
+/// Codex's usage; `None` when it says nothing about the main allowance.
+priv fn codex_update(snap: CodexLimits) -> Option<LimitUpdate> {
+    let limit = snap.limit_id ?? ""
+    if !limit.is_empty() && limit != "codex" { return .None }
+    let plan = folded(snap.plan_type ?? "")
+    let u = LimitUpdate { provider_id: CODEX_DRIVER_ID, plan_label: if plan.is_empty() { "" } else { "ChatGPT ${title_word(plan)}" } }
+    if snap.primary is .Some(w) { u.windows.push(codex_window("primary", w, if plan == "free" || plan == "go" { MONTH_MINS } else { SESSION_MINS })) }
+    if snap.secondary is .Some(w) { u.windows.push(codex_window("secondary", w, WEEK_MINS)) }
+    if !trimmed(snap.rate_limit_reached_type ?? "").is_empty() {
+        // Codex names the reason but not the window, so the fullest one it is.
+        let best: Option<u64> = .None
+        let most: f64 = -1.0
+        for i in 0..u.windows.len() {
+            if u.windows[i].used_percent is .Some(p) && p > most { best = .Some(i); most = p }
+        }
+        if best is .Some(i) { u.windows[i].status = nova.protocol.RATE_LIMIT_STATUS_REJECTED }
+    }
+    if u.windows.is_empty() && u.plan_label.is_empty() { .None } else { .Some(u) }
+}
+
+/// The params of `account/rateLimits/updated`.
+priv fn parse_codex_limits_updated(params: str) -> Option<LimitUpdate> {
+    let p = nova.protocol.decode<CodexLimitsFrame>(params) ?? return .None
+    codex_update(p.rate_limits ?? return .None)
+}
+
+priv fn codex_usage_failed() -> LimitUpdate { LimitUpdate { provider_id: CODEX_DRIVER_ID, probe: true, unavailable: "Codex did not report usage." } }
+
+/// The result of `account/rateLimits/read`.
+priv fn parse_codex_limits_read(result: str) -> LimitUpdate {
+    let none = LimitUpdate { provider_id: CODEX_DRIVER_ID, probe: true, unavailable: "Codex returned no usage data." }
+    let r = nova.protocol.decode<CodexLimitsFrame>(result) ?? return none
+    let snap = r.rate_limits
+    if r.rate_limits_by_limit_id.lookup("codex") is .Some(main) { snap = .Some(main.clone()) }
+    if snap is .None { return none }
+    let u = codex_update(snap ?? CodexLimits {}) ?? LimitUpdate { provider_id: CODEX_DRIVER_ID }
+    u.probe = true
+    if u.windows.is_empty() { u.unavailable = "Codex reported no usage windows for this account." } else { u.replace = true }
+    u
+}

@@ -1,0 +1,195 @@
+namespace nova.provider
+
+priv fn window(id: str, used: Option<f64>, status: str) -> nova.protocol.RateLimitWindow {
+    nova.protocol.RateLimitWindow { id: id.clone(), used_percent: used, status: status.clone() }
+}
+
+priv fn seen(windows: Vec<nova.protocol.RateLimitWindow>) -> LimitUpdate { LimitUpdate { provider_id: CLAUDE_DRIVER_ID, windows: windows.clone() } }
+
+priv fn window_ids(u: LimitUpdate) -> Vec<str> { [w.id.clone() for w in u.windows] }
+
+test "Claude's rate_limit_event" {
+    let (status, u) = parse_claude_limit_event("{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed_warning\",\"rateLimitType\":\"seven_day\",\"utilization\":0.83,\"resetsAt\":1796983200,\"overageStatus\":\"rejected\",\"isUsingOverage\":false},\"uuid\":\"u1\"}")
+    let w = (u ?? seen([])).windows[0]
+    assert status == "allowed_warning" && w.id == "seven_day" && w.kind == .Weekly && w.window_duration_mins == WEEK_MINS && w.status == "allowed_warning"
+    assert is_close(w.used_percent, .Some(83.0)) && w.resets_at == .Some(nova.protocol.Time.from_unix(1796983200))
+    let cases = [
+        ("{\"rate_limit_info\":{\"status\":\"allowed\"}}", false, "allowed"), ("{\"status\":\"rejected\"}", false, "rejected"), ("{}", false, ""),
+        ("{\"rate_limit_info\":{\"status\":\"allowed\",\"rateLimitType\":\"weird\",\"utilization\":0.5}}", false, "allowed"),
+        ("{\"rate_limit_info\":{\"status\":\"rejected\",\"rateLimitType\":\"five_hour\",\"resetsAt\":1796482800}}", true, "rejected"), ("not json", false, ""),
+    ]
+    for c in cases {
+        let (s, got) = parse_claude_limit_event(c.0)
+        assert s == c.2 && (got is .Some(_)) == c.1
+        // A missing percentage is unknown, never 0%.
+        if got is .Some(x) { assert x.windows[0].used_percent is .None && x.windows[0].rejected() }
+    }
+    let (_, scoped) = parse_claude_limit_event("{\"rate_limit_info\":{\"rateLimitType\":\"seven_day_opus\",\"utilization\":0.1}}")
+    assert scoped is .Some(x) && x.windows[0].scope == "Opus" && x.windows[0].label == "Weekly · Opus"
+    let (_, extra) = parse_claude_limit_event("{\"rate_limit_info\":{\"rateLimitType\":\"overage\",\"utilization\":0.5}}")
+    assert extra is .Some(x) && x.windows[0].kind == .Other && x.windows[0].label == "Extra usage"
+    for covered in ["\"isUsingOverage\":true", "\"overageStatus\":\"allowed\""] {
+        let (s, got) = parse_claude_limit_event("{\"rate_limit_info\":{\"status\":\"rejected\",\"rateLimitType\":\"five_hour\",\"utilization\":1.0,$covered}}")
+        assert s == "rejected" && got is .Some(x) && x.windows[0].status == "allowed_warning"
+    }
+}
+
+test "Claude's get_usage" {
+    let u = parse_claude_usage("{\"session\":{},\"subscription_type\":\"max\",\"rate_limits_available\":true,\"rate_limits\":{\"five_hour\":{\"utilization\":54,\"resets_at\":\"2026-12-05T14:39:00Z\"},\"seven_day\":{\"utilization\":250,\"resets_at\":\"2026-12-11T08:59:00+00:00\"},\"seven_day_opus\":{\"utilization\":null,\"resets_at\":null},\"seven_day_sonnet\":null,\"model_scoped\":[{\"display_name\":\"Fable\",\"utilization\":73,\"resets_at\":\"2026-12-11T08:59:00\"},{\"display_name\":\"Ghost\",\"utilization\":null,\"resets_at\":null}],\"extra_usage\":{\"is_enabled\":true,\"monthly_limit\":50000,\"used_credits\":4631,\"utilization\":9.26}}}")
+    assert u.probe && u.replace && u.unavailable == "" && u.plan_label == "Claude Max"
+    assert window_ids(u) == ["five_hour", "seven_day", "seven_day_fable", "monthly_spend"]
+    assert u.windows[0].used_percent == .Some(54.0) && u.windows[1].used_percent == .Some(100.0) && u.windows[2].scope == "Fable"
+    let day = nova.protocol.Time.parse("2026-12-11T08:59:00Z")?
+    assert u.windows[1].resets_at == .Some(day) && u.windows[2].resets_at == .Some(day) && is_close(u.windows[3].used_percent, .Some(9.262))
+    for raw in ["{\"session\":{},\"rate_limits_available\":false,\"rate_limits\":null}", "", "{\"rate_limits_available\":true,\"rate_limits\":{\"five_hour\":null}}", "{\"subscription_type\":\"pro\"}"] {
+        let none = parse_claude_usage(raw)
+        assert none.unavailable != "" && none.windows.is_empty() && !none.replace
+    }
+    let spent = parse_claude_usage("{\"rate_limits\":{\"five_hour\":{\"utilization\":10},\"extra_usage\":{\"is_enabled\":true,\"monthly_limit\":5000,\"used_credits\":5000}}}")
+    assert spent.windows[1].id == "monthly_spend" && spent.windows[1].used_percent == .Some(100.0) && !spent.windows[1].rejected()
+}
+
+test "Codex's rate limits" {
+    let u = parse_codex_limits_updated("{\"rateLimits\":{\"limitId\":\"codex\",\"planType\":\"pro\",\"primary\":{\"usedPercent\":97,\"windowDurationMins\":300,\"resetsAt\":1796482800},\"secondary\":{\"usedPercent\":40,\"windowDurationMins\":10080,\"resetsAt\":1796983200}}}") ?? seen([])
+    assert u.plan_label == "ChatGPT Pro" && window_ids(u) == ["primary", "secondary"]
+    assert u.windows[0].kind == .Session && u.windows[0].status == "allowed" && u.windows[0].label == "Session (5h)" && u.windows[1].kind == .Weekly
+    let sparse = parse_codex_limits_updated("{\"rateLimits\":{\"secondary\":{\"usedPercent\":12}}}") ?? seen([])
+    assert window_ids(sparse) == ["secondary"] && sparse.plan_label == "" && sparse.windows[0].window_duration_mins == WEEK_MINS && sparse.windows[0].resets_at is .None
+    let unknown = parse_codex_limits_updated("{\"rateLimits\":{\"primary\":{\"resetsAt\":1796482800}}}") ?? seen([])
+    assert unknown.windows[0].used_percent is .None && unknown.windows[0].status == ""
+    let free = parse_codex_limits_updated("{\"rateLimits\":{\"planType\":\"free\",\"primary\":{\"usedPercent\":5}}}") ?? seen([])
+    assert free.windows[0].kind == .Monthly
+    for raw in ["{\"rateLimits\":{\"limitId\":\"gpt-5-codex-mini\",\"primary\":{\"usedPercent\":99}}}", "{}", "{\"rateLimits\":null}", "nope"] { assert parse_codex_limits_updated(raw) is .None }
+    let reached = parse_codex_limits_updated("{\"rateLimits\":{\"rateLimitReachedType\":\"rate_limit_reached\",\"primary\":{\"usedPercent\":60},\"secondary\":{\"usedPercent\":99}}}") ?? seen([])
+    assert reached.windows[1].rejected() && !reached.windows[0].rejected()
+    let full = parse_codex_limits_updated("{\"rateLimits\":{\"primary\":{\"usedPercent\":100}}}") ?? seen([])
+    assert !full.windows[0].rejected()
+
+    let read = parse_codex_limits_read("{\"rateLimits\":{\"limitId\":\"other\",\"primary\":{\"usedPercent\":1}},\"rateLimitsByLimitId\":{\"codex\":{\"planType\":\"plus\",\"primary\":{\"usedPercent\":30,\"windowDurationMins\":300}}}}")
+    assert read.probe && read.replace && read.plan_label == "ChatGPT Plus" && read.windows[0].used_percent == .Some(30.0)
+    assert parse_codex_limits_read("{\"rateLimits\":{}}").unavailable == "Codex reported no usage windows for this account."
+    assert parse_codex_limits_read("[]").unavailable == "Codex returned no usage data."
+}
+
+/// Merges updates without a file or watchers.
+priv fn merged(mut l: nova.protocol.ProviderRateLimits, u: LimitUpdate, now: i64) -> nova.protocol.RateLimitWindow {
+    l = merge_limits(l, u, nova.protocol.Time.from_unix(now))
+    if l.windows.is_empty() { nova.protocol.RateLimitWindow {} } else { l.windows[0].clone() }
+}
+
+test "a rejection lasts only while it can hold" {
+    let l = nova.protocol.ProviderRateLimits {}
+    let reset: Option<nova.protocol.Time> = .Some(nova.protocol.Time.from_unix(1000))
+    let hit = nova.protocol.RateLimitWindow { resets_at: reset, ..window("five_hour", .Some(100.0), "rejected") }
+    assert merged(mut l, seen([hit.clone()]), 10).rejected()
+    // Still full before the reset; a later probe at 3% clears it.
+    let full = LimitUpdate { probe: true, replace: true, ..seen([nova.protocol.RateLimitWindow { status: "", ..hit.clone() }]) }
+    assert merged(mut l, full, 20).rejected()
+    let low = LimitUpdate { probe: true, replace: true, ..seen([nova.protocol.RateLimitWindow { resets_at: .Some(nova.protocol.Time.from_unix(9000)), ..window("five_hour", .Some(3.0), "") }]) }
+    assert !merged(mut l, low, 30).rejected()
+    assert merged(mut l, seen([hit.clone()]), 40).rejected()
+    assert merged(mut l, seen([window("five_hour", .None, "")]), 50).rejected()
+    assert !merged(mut l, seen([window("five_hour", .None, "")]), 1060).rejected()
+    let over = current_limits(nova.protocol.ProviderRateLimits { windows: [hit] }, nova.protocol.Time.from_unix(1000)).windows[0]
+    assert over.used_percent is .None && !over.rejected() && over.resets_at == reset
+    // A failed probe keeps the windows and says why; live usage takes that back.
+    let failed = LimitUpdate { probe: true, unavailable: "nope", ..seen([]) }
+    let _ = merged(mut l, failed, 60)
+    assert l.unavailable == "nope" && l.windows.len() == 1 && l.probed_at is .Some(_)
+    let _ = merged(mut l, seen([window("five_hour", .Some(12.0), "")]), 70)
+    assert l.unavailable == ""
+}
+
+test "usage is merged, published when it changes, and kept" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("nova-limits")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/data/rate-limits.json"
+        let now = nova.protocol.Time.now()
+        let news = std.sync.Channel.unbounded<nova.protocol.ProviderRateLimits>()
+        defer std.sync.Channel.release(move news)
+        let l = limits_new(path)
+        l.watchers.push(news.sink())
+        let first = nova.protocol.RateLimitWindow { kind: .Session, label: "Session (5h)", window_duration_mins: 300, ..window("five_hour", .Some(42.0), "") }
+        let steps = [(first, true), (window("five_hour", .None, "rejected"), true), (window("five_hour", .Some(42.01), "rejected"), false), (window("five_hour", .Some(42.04), "rejected"), false), (window("five_hour", .Some(42.08), "rejected"), true)]
+        let published: u64 = 0
+        for s in steps {
+            assert apply_limits(mut l, seen([s.0.clone()]), now) == s.1
+            if s.1 { published += 1 }
+        }
+        assert news.len() == published && l.rejected_at.contains("claude")
+        let probe = LimitUpdate { probe: true, replace: true, plan_label: "Claude Max", ..seen([nova.protocol.RateLimitWindow { kind: .Weekly, ..window("seven_day", .Some(18.0), "") }, window("five_hour", .Some(43.0), "")]) }
+        assert apply_limits(mut l, probe, now)
+        limits_drop(move l)
+
+        let again = limits_new(path)
+        let kept = again.by_id.lookup("claude") ?? nova.protocol.ProviderRateLimits {}
+        assert kept.stale && kept.plan_label == "Claude Max" && [w.id.clone() for w in kept.windows] == ["five_hour", "seven_day"]
+        // The same values are news once they are confirmed.
+        assert apply_limits(mut again, seen([window("five_hour", .Some(43.0), "")]), now)
+        assert !(again.by_id.lookup("claude") ?? kept).stale
+        limits_drop(move again)
+        assert std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.mode & 0x1ff == 0x180
+    }
+}
+
+priv fn mock_core(m: MockConfig, cache: str) -> std.sync.Shared<Core> needs { std.sys.Fs } {
+    core_new(Options { env: HostEnv.sealed([]), adapters: [.Mock(m.clone())], cache_path: cache.clone() })
+}
+
+priv fn probe_count(c: Core) -> u64 { c.adapters[0].shared.with { mut a => a.probes } }
+
+priv fn model(id: str) -> nova.protocol.ModelInfo { nova.protocol.ModelInfo { id: id.clone(), provider_id: "claude", name: id.clone(), enabled: true } }
+
+test "refreshes at the same time share one probe" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        let core = mock_core(MockConfig { probe_delay_ms: 80 }, "")
+        let counts = core.with { c => std.tasks.for_n_bounded<u64>(4, 4, { _ => (refresh(c) ?? []).len() }) }
+        assert counts == [1, 1, 1, 1] && core.with({ c => probe_count(c) }) == 1
+        core_release(move core)
+    }
+}
+
+test "providers are kept for the next start" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("nova-registry")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/provider-models-cache.json"
+        let one = mock_core(MockConfig { driver_id: "claude", models: [model("sonnet")] }, path)
+        assert !one.with { c => c.registry.with { mut r => r.is_from_cache } }
+        assert one.with({ c => (providers(c) ?? []).len() }) == 1 && one.with({ c => probe_count(c) }) == 1
+        core_release(move one)
+        assert std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.mode & 0x1ff == 0x180
+        let text = std.sys.Fs.read_text(path)?
+        assert text.starts_with("{\n  \"version\": 1,\n  \"updatedAt\": \"") && text.ends_with("}\n")
+        // A provider this daemon doesn't have is left out.
+        std.sys.write_text(path, text.replace("\"providers\": [", "\"providers\": [{\"id\": \"ghost\", \"name\": \"Ghost\"},"))?
+
+        let two = mock_core(MockConfig { driver_id: "claude", models: [model("opus"), model("sonnet")] }, path)
+        two.with { c => set_model_flags(c, "claude", "sonnet", .None, .Some(true)) ?? () }
+        let kept = two.with { c => providers(c) ?? [] }
+        assert two.with({ c => probe_count(c) }) == 0 && kept.len() == 1 && kept[0].models.len() == 1 && kept[0].models[0].favorite && kept[0].models[0].enabled
+        let fresh = two.with { c => refresh(c) ?? [] }
+        assert fresh[0].models.len() == 2 && two.with({ c => probe_count(c) }) == 1
+        let r = two.with { c => try set_model_flags(c, "nope", "x", .None, .None) }
+        assert r is .Err(e) && e.message == "unknown provider: nope"
+        core_release(move two)
+
+        std.sys.write_text(path, "{not-valid-json")?
+        let three = mock_core(MockConfig { driver_id: "claude" }, path)
+        assert !three.with { c => c.registry.with { mut r => r.is_from_cache } }
+        core_release(move three)
+    }
+}
+
+test "a probe that fails still names the provider" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        provide { Providers.Live(Options { env: HostEnv.sealed([]), adapters: [.Mock(MockConfig { probe_error: "boom" })] }) } {
+            let p = Providers.probe("mock")?
+            assert p.error is .Some(e) && e.message == "boom" && p.info.id == "mock" && !p.info.available && p.info.error == "boom" && p.info.capabilities.streaming
+            assert Providers.drivers() == ["mock"] && Providers.models("mock")?.len() == 1 && (try Providers.models("x")) is .Err(_)
+            assert Providers.rate_limits("").is_empty()
+            Providers.refresh_rate_limits("", true)
+        }
+    }
+}

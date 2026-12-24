@@ -1,0 +1,332 @@
+/// Which CLIs there are, their models, and how much of their subscriptions is used.
+namespace nova.provider
+
+priv const CACHE_VERSION: i64 = 1
+/// Asking for usage may start a CLI this often at most.
+priv const LIMIT_SPAWN_NS: u64 = 600_000_000_000
+/// And ask one that runs this often, however many windows are open.
+priv const LIMIT_REFRESH_NS: u64 = 30_000_000_000
+
+@derive(nova.protocol.Wire)
+priv struct CacheFile {
+    version: i64 = 0
+    updated_at: nova.protocol.Time = nova.protocol.Time {}
+    providers: nova.protocol.List<nova.protocol.ProviderInfo> = nova.protocol.List {}
+}
+
+/// The user's own settings for a model.
+@derive(Copy)
+priv struct ModelFlags {
+    enabled: Option<bool> = .None
+    favorite: Option<bool> = .None
+}
+
+/// When a provider was last asked for its usage, on the monotonic clock.
+@derive(Copy)
+priv struct LimitClock {
+    spawned_at: Option<u64> = .None
+    refreshed_at: Option<u64> = .None
+    is_busy: bool = false
+}
+
+priv linear struct Registry {
+    probes: Map<str, nova.protocol.ProviderInfo>
+    /// By provider and model ID with a NUL between.
+    flags: Map<str, ModelFlags>
+    /// The probes come from the file, so they are good enough to start with.
+    is_from_cache: bool = false
+    is_refreshing: bool = false
+    /// Callers that wait for the refresh. They get nothing when it was cancelled.
+    waiting: Vec<std.sync.Sink<Vec<nova.protocol.ProviderInfo>>>
+    clocks: Map<str, LimitClock>
+}
+
+/// A probe's result: the provider as far as it's known, and what went wrong.
+pub struct Probe {
+    pub info: nova.protocol.ProviderInfo
+    pub error: Option<Error> = .None
+}
+
+priv fn registry_new() -> Registry {
+    Registry {
+        probes: Map.new(), flags: Map.new(), waiting: Vec.new_linear<std.sync.Sink<Vec<nova.protocol.ProviderInfo>>>(), clocks: Map.new(),
+    }
+}
+
+priv fn registry_drop(move r: Registry) {
+    let Registry { probes: _, flags: _, is_from_cache: _, is_refreshing: _, waiting, clocks: _ } = move r
+    waiting.drain_with { move w => std.sync.Sink.release(move w) }
+}
+
+/// Reads the probes of the last run, for the CLIs this one has too.
+priv fn load_cache(c: Core) needs { std.sys.Fs } {
+    if c.cache_path.is_empty() { return }
+    let file = nova.protocol.decode<CacheFile>(std.sys.Fs.read_text(c.cache_path) ?? "") ?? return
+    if file.version != CACHE_VERSION { return }
+    for p in file.providers.items {
+        let id = trimmed(p.id)
+        let i = find_adapter(c, id) ?? continue
+        adapter_seed(c, i, p.models)
+        c.registry.with { mut r =>
+            r.probes.insert(id.clone(), nova.protocol.ProviderInfo { id: id.clone(), ..p.clone() })
+            r.is_from_cache = true
+        }
+    }
+}
+
+/// Keeps the probes for the next run. Best effort: they can be made again.
+priv fn save_cache(c: Core) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if c.cache_path.is_empty() { return }
+    c.cache_lock.with { mut _busy => write_cache(c) }
+}
+
+priv fn write_cache(c: Core) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let all = probed(c)
+    if all.is_empty() { return }
+    let file = CacheFile { version: CACHE_VERSION, updated_at: nova.protocol.Time.now(), providers: nova.protocol.List.made(all) }
+    let json = std.json.format_pretty(nova.protocol.encode(file)) ?? return
+    let _ = write_private(c.cache_path, "$json\n")
+}
+
+/// The driver IDs, sorted.
+priv fn drivers(c: Core) -> Vec<str> {
+    let ids: Vec<str> = []
+    for i in 0..c.adapters.len() { ids.push(c.adapters[i].id.clone()) }
+    ids.sort()
+    ids
+}
+
+/// The providers that were probed, in order, with the models their sessions reported since.
+priv fn probed(c: Core) -> Vec<nova.protocol.ProviderInfo> {
+    let out: Vec<nova.protocol.ProviderInfo> = []
+    for id in drivers(c) {
+        let info = c.registry.with({ mut r => r.probes.lookup(id) }) ?? continue
+        let i = find_adapter(c, id) ?? continue
+        out.push(adapter_freshen(c, i, info))
+    }
+    out
+}
+
+priv fn with_flags(c: Core, info: nova.protocol.ProviderInfo) -> nova.protocol.ProviderInfo {
+    let out = info.clone()
+    c.registry.with { mut r => for m in mut out.models { apply_flags(r, info.id, mut m) } }
+    out
+}
+
+priv fn apply_flags(r: Registry, provider_id: str, mut m: nova.protocol.ModelInfo) {
+    if m.provider_id.is_empty() { m.provider_id = provider_id.clone() }
+    if r.flags.lookup("${m.provider_id}\0${m.id}") is .Some(f) {
+        if f.enabled is .Some(on) { m.enabled = on }
+        if f.favorite is .Some(on) { m.favorite = on }
+    }
+}
+
+priv fn snapshot(c: Core) -> Vec<nova.protocol.ProviderInfo> { [with_flags(c, p) for p in probed(c)] }
+
+/// Probes every CLI at once. Callers that come while that runs share its result.
+priv fn refresh(c: Core) -> Vec<nova.protocol.ProviderInfo>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { Error }
+{
+    loop {
+        check_cancelled()?
+        let inbox: std.sync.Channel<Vec<nova.protocol.ProviderInfo>> = std.sync.Channel.new<Vec<nova.protocol.ProviderInfo>>(1)
+        let leads = c.registry.with { mut r =>
+            let leads = !r.is_refreshing
+            if leads { r.is_refreshing = true } else { r.waiting.push(inbox.sink()) }
+            leads
+        }
+        let out: Option<Vec<nova.protocol.ProviderInfo>> = .None
+        if leads {
+            out = run_refresh(c)
+            settle_refresh(c, out)
+        } else {
+            out = (try inbox.recv()).ok()
+        }
+        std.sync.Channel.release(move inbox)
+        // Without a result either this caller was cancelled, or the one that led, and someone has to try again.
+        if move out is .Some(all) { return all }
+    }
+}
+
+priv fn settle_refresh(c: Core, out: Option<Vec<nova.protocol.ProviderInfo>>) {
+    c.registry.with { mut r =>
+        r.is_refreshing = false
+        while r.waiting.try_pop() is .Some(w) {
+            if out is .Some(all) { let _ = w.try_send(all.clone()) }
+            std.sync.Sink.release(move w)
+        }
+    }
+}
+
+/// `None` when the calling task was cancelled.
+priv fn run_refresh(c: Core) -> Option<Vec<nova.protocol.ProviderInfo>>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks }
+{
+    let n = c.adapters.len()
+    let found: Vec<nova.protocol.ProviderInfo> = []
+    if n > 0 { found = std.tasks.for_n_bounded<nova.protocol.ProviderInfo>(n, n, { i => probe_adapter(c, i).info.clone() }) }
+    if std.tasks.scope_cancelled() { return .None }
+    c.registry.with { mut r =>
+        for i in 0..n { r.probes.insert(c.adapters[i].id.clone(), found[i].clone()) }
+        r.is_from_cache = false
+    }
+    save_cache(c)
+    .Some(snapshot(c))
+}
+
+priv fn probe_adapter(c: Core, i: u64) -> Probe
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.ProcSys }
+{
+    let id = c.adapters[i].id.clone()
+    match (try adapter_probe(c, i)) {
+        .Ok(info) => {
+            let found = info.clone()
+            if found.id.is_empty() { found.id = id.clone() }
+            // This read the usage too, so there's no need to start a CLI for that soon.
+            if found.authenticated { note_spawn(c, id) }
+            Probe { info: found }
+        },
+        .Err(e) => Probe {
+            info: nova.protocol.ProviderInfo { id: id.clone(), name: id, error: e.message.clone(), capabilities: adapter_capabilities(c, i) },
+            error: .Some(e.clone()),
+        },
+    }
+}
+
+/// Probes one CLI.
+priv fn probe_one(c: Core, id: str) -> Probe
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.ProcSys } fails { Error }
+{
+    let i = known_adapter(c, trimmed(id))?
+    let p = probe_adapter(c, i)
+    c.registry.with { mut r => r.probes.insert(c.adapters[i].id.clone(), p.info.clone()) }
+    if p.error is .None { save_cache(c) }
+    Probe { info: with_flags(c, p.info), error: p.error.clone() }
+}
+
+priv fn known_adapter(c: Core, id: str) -> u64 fails { Error } {
+    find_adapter(c, id) ?? fail Error.with(.UnknownProvider, id)
+}
+
+/// Every provider as last probed, probing first if some never were.
+priv fn providers(c: Core) -> Vec<nova.protocol.ProviderInfo>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { Error }
+{
+    let is_known = c.registry.with { mut r => r.probes.len() >= c.adapters.len() || (r.is_from_cache && r.probes.len() > 0) }
+    if is_known { snapshot(c) } else { refresh(c)? }
+}
+
+/// The models of one provider, or of all when `id` is blank.
+priv fn models(c: Core, id: str) -> Vec<nova.protocol.ModelInfo>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks } fails { Error }
+{
+    let ids = drivers(c)
+    if trimmed(id).is_empty() {
+        // Probing all of them once is better than each caller starting its own CLIs.
+        let _ = try providers(c)
+    } else {
+        ids = [c.adapters[known_adapter(c, trimmed(id))?].id.clone()]
+    }
+    let all: Vec<nova.protocol.ModelInfo> = []
+    for one in ids {
+        let i = known_adapter(c, one)?
+        let found = try { adapter_models(c, i)? } catch { e => fail e.wrap("models for $one") }
+        c.registry.with { mut r => for m in mut found { apply_flags(r, one, mut m) } }
+        for m in found { all.push(m.clone()) }
+    }
+    all
+}
+
+/// Overrides whether a model is offered and a favorite, as far as given.
+priv fn set_model_flags(c: Core, provider_id: str, model_id: str, enabled: Option<bool>, favorite: Option<bool>) fails { Error } {
+    let id = trimmed(provider_id)
+    let _ = known_adapter(c, id)?
+    c.registry.with { mut r =>
+        let key = "$id\0${trimmed(model_id)}"
+        let f = r.flags.lookup(key) ?? ModelFlags {}
+        if enabled is .Some(_) { f.enabled = enabled }
+        if favorite is .Some(_) { f.favorite = favorite }
+        r.flags.insert(key, f)
+    }
+}
+
+// Usage
+
+priv fn see_limits(c: Core, u: LimitUpdate) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now = nova.protocol.Time.now()
+    c.limits.with { mut l => let _ = apply_limits(mut l, u, now) }
+}
+
+priv fn limits_of(c: Core, id: str) -> Option<nova.protocol.ProviderRateLimits> needs { std.sys.Clock } {
+    let now = nova.protocol.Time.now()
+    match c.limits.with({ mut l => l.by_id.lookup(id) }) { .Some(rl) => .Some(current_limits(rl, now)), .None => .None }
+}
+
+priv fn rejected_at(c: Core, id: str) -> Option<nova.protocol.Time> { c.limits.with { mut l => l.rejected_at.lookup(id) } }
+
+priv fn watch_limits(c: Core, to: std.sync.Sink<nova.protocol.ProviderRateLimits>) { c.limits.with { mut l => l.watchers.push(to.share()) } }
+
+/// The latest usage of one provider, or of all when `id` is blank. The plan's name comes from the
+/// probe when the usage has none.
+priv fn all_limits(c: Core, id: str) -> Vec<nova.protocol.ProviderRateLimits> needs { std.sys.Clock } {
+    let ids = c.limits.with { mut l => l.by_id.keys() }
+    ids.sort()
+    let out: Vec<nova.protocol.ProviderRateLimits> = []
+    for one in ids {
+        if !id.is_empty() && one != id { continue }
+        let rl = limits_of(c, one) ?? continue
+        if rl.plan_label.is_empty() {
+            let probe = c.registry.with { mut r => r.probes.lookup(rl.provider_id) }
+            if probe is .Some(p) { rl.plan_label = p.plan_label.clone() }
+        }
+        out.push(rl)
+    }
+    out
+}
+
+/// Asks one provider, or all, for their usage, through a session that runs or else, if
+/// `allow_spawn`, by starting the CLI for a moment. Both only every so often. What they answer goes
+/// into the store.
+priv fn refresh_limits(c: Core, id: str, allow_spawn: bool)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks }
+{
+    let n = c.adapters.len()
+    if n == 0 { return }
+    let _ = std.tasks.for_n_bounded<bool>(n, n, { i => refresh_limits_of(c, i, id, allow_spawn) })
+}
+
+priv fn refresh_limits_of(c: Core, i: u64, id: str, allow_spawn: bool) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.ProcSys }
+{
+    let mine = c.adapters[i].id.clone()
+    if (!id.is_empty() && mine != id) || !adapter_has_limits(c, i) { return false }
+    let now = std.sys.Clock.now()
+    let may_spawn = c.registry.with { mut r =>
+        let k = r.clocks.lookup(mine) ?? LimitClock {}
+        if k.is_busy || !is_due(k.refreshed_at, LIMIT_REFRESH_NS, now) { Option<bool>.None } else {
+            // Only a CLI that's known to be there and signed in is worth starting.
+            let is_ready = match r.probes.lookup(mine) { .Some(p) => p.available && p.authenticated, .None => false }
+            let spawn = allow_spawn && is_ready && is_due(k.spawned_at, LIMIT_SPAWN_NS, now)
+            // Counted before it's tried, so that a failure isn't repeated right away either.
+            r.clocks.insert(mine.clone(), LimitClock { spawned_at: if spawn { .Some(now) } else { k.spawned_at }, refreshed_at: .Some(now), is_busy: true })
+            Option<bool>.Some(spawn)
+        }
+    }
+    let spawn = may_spawn ?? return false
+    let _ = try adapter_ask_limits(c, i, spawn)
+    c.registry.with { mut r =>
+        let k = r.clocks.lookup(mine) ?? LimitClock {}
+        r.clocks.insert(mine.clone(), LimitClock { is_busy: false, ..k })
+    }
+    true
+}
+
+priv fn is_due(at: Option<u64>, every: u64, now: u64) -> bool { match at { .Some(t) => now >= t + every, .None => true } }
+
+priv fn note_spawn(c: Core, id: str) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    c.registry.with { mut r =>
+        let k = r.clocks.lookup(id) ?? LimitClock {}
+        r.clocks.insert(id.clone(), LimitClock { spawned_at: .Some(now), ..k })
+    }
+}
