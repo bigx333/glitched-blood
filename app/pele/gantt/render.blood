@@ -1,0 +1,514 @@
+/// Gantt charts: the drawing.
+namespace nova.pele.gantt
+
+priv const CHART_WIDTH: f64 = 800.0
+priv const MIN_PLOT: f64 = 240.0
+priv const LABEL_GAP: f64 = 8.0
+
+priv fn gantt_config(config: nova.pele.Object, key: str) -> nova.pele.Value { config.object("gantt").get(key) }
+
+/// A number from the gantt config, clamped.
+priv fn setting(config: nova.pele.Object, key: str, lo: f64, hi: f64) -> Option<f64> {
+    let .Some(n) = gantt_config(config, key).as_num() else { return .None }
+    if n.is_infinite() || n.is_nan() { return .None }
+    .Some(hi.minimum(lo.maximum(n)))
+}
+
+priv fn setting_or(config: nova.pele.Object, key: str, lo: f64, hi: f64, def: f64) -> f64 { setting(config, key, lo, hi) ?? def }
+
+priv fn flag(config: nova.pele.Object, key: str) -> bool { gantt_config(config, key) is .Bool(true) }
+
+/// replace_breaks is raw.replace(/<br\s*\/?>/gi, ' ').
+priv fn replace_breaks(raw: str) -> str {
+    let b: str = ""
+    let i: i64 = 0
+    while i < raw.len().to_i64() {
+        if raw.byte(i.to_u64()) == '<' && i + 2 < raw.len().to_i64() && raw.byte((i + 1).to_u64()) | 0x20 == 'b' && raw.byte((i + 2).to_u64()) | 0x20 == 'r' {
+            let j = i + 3
+            while j < raw.len().to_i64() {
+                let (r, n) = nova.pele.decode(raw, j)
+                if !nova.pele.is_space(r) { break }
+                j += n
+            }
+            if j < raw.len().to_i64() && raw.byte(j.to_u64()) == '/' { j += 1 }
+            if j < raw.len().to_i64() && raw.byte(j.to_u64()) == '>' {
+                b.push(" ")
+                i = j + 1
+                continue
+            }
+        }
+        b.push(nova.pele.char_at(raw, i))
+        i += 1
+    }
+    b
+}
+
+/// one_line lays out a task label, which sits on one row, so only its first line is kept.
+priv fn one_line(raw: str, measurer: nova.pele.Measurer, size: f64, icons: nova.pele.Icons) -> nova.pele.Label {
+    let label = nova.pele.layout_label(replace_breaks(raw), false, measurer, size, 4000.0, 0, icons)
+    if label.lines.len().to_i64() <= 1 { return label.clone() }
+    label.lines.truncate(1)
+    label.widths.truncate(1)
+    label.width = label.widths[0]
+    label.height = label.line_height
+    label
+}
+
+/// value_of is +date for a date that may be undefined.
+priv fn value_of(d: Option<nova.pele.date.Date>) -> f64 {
+    match d { .Some(date) => date.time(), .None => std.f64.NAN }
+}
+
+/// scheduled reports whether scheduling gave the task a start and an end. One that waits on
+/// a task that never resolves has neither.
+priv fn scheduled(t: Task) -> bool { !value_of(t.start_time).is_nan() && !value_of(t.end_time).is_nan() }
+
+priv fn sign(v: f64) -> i64 {
+    if v < 0.0 {
+        return -1
+    } else if v > 0.0 {
+        return 1
+    }
+    0
+}
+
+/// pack_rows is Mermaid's compact mode: within a section, a task goes on the first row that is
+/// free when it starts.
+priv fn pack_rows(tasks: [Task], group: [i64], offset: i64, mut row_of: [i64]) -> i64 {
+    let sorted: Vec<i64> = []
+    for i in group {
+        if scheduled(tasks[i.to_u64()]) { sorted.push(i) }
+    }
+    sorted.sort_by { a, b =>
+        let d = value_of(tasks[a.to_u64()].start_time) - value_of(tasks[b.to_u64()].start_time)
+        if d != 0.0 { return nova.pele.ordering(sign(d)) }
+        nova.pele.ordering(tasks[a.to_u64()].order - tasks[b.to_u64()].order)
+    }
+    let free: Vec<f64> = []
+    for i in sorted {
+        let start = value_of(tasks[i.to_u64()].start_time)
+        let row: i64 = 0
+        while row < free.len().to_i64() && start < free[row.to_u64()] {
+            row += 1
+        }
+        if row == free.len().to_i64() { free.push(0.0) }
+        free[row.to_u64()] = value_of(tasks[i.to_u64()].end_time)
+        row_of[i.to_u64()] = offset + row
+    }
+    let rows = free.len().to_i64()
+    for i in group {
+        if row_of[i.to_u64()] < 0 {
+            row_of[i.to_u64()] = offset + rows
+            rows += 1
+        }
+    }
+    std.num.max<i64>(rows, 1)
+}
+
+priv struct Bar {
+    pub task: i64 = 0
+    pub label: nova.pele.Label = nova.pele.Label {}
+    pub row: i64 = 0
+    pub x0: f64 = 0.0
+    pub x1: f64 = 0.0
+    pub label_x: f64 = 0.0
+    pub inside: bool = false
+}
+
+priv fn render_gantt(model: GanttDb, config: nova.pele.Object, rc: nova.pele.Context) -> nova.pele.Rendered fails { nova.pele.Error } {
+    let options = rc.options
+    let size = options.font_size ?? 16.0
+    let measurer = rc.options.measurer
+    let pad = options.padding ?? 8.0
+    let loc: view time.TimeZone = options.zone
+    let now_ms = options.now
+    let label_size = setting_or(config, "fontSize", 4.0, 72.0, (size * 0.8125).js_round())
+    let section_size = setting_or(config, "sectionFontSize", 4.0, 72.0, label_size)
+    let tick_size = (size * 0.75).js_round()
+    let bar_height = setting_or(config, "barHeight", 4.0, 400.0, (label_size * 1.85).js_round())
+    let bar_gap = setting_or(config, "barGap", 0.0, 400.0, (bar_height / 4.0).js_round())
+    let row_height = bar_height + bar_gap
+    let section_styles = setting_or(config, "numberSectionStyles", 1.0, 1000.0, 4.0).js_round()
+    let compact = model.display_mode == "compact"
+    let top_axis = model.top_axis || flag(config, "topAxis")
+    let sched = model.get_tasks(now_ms, loc)?
+    let tasks = sched.tasks.clone()
+    let row_tasks: Vec<i64> = []
+    let verts: Vec<i64> = []
+    for i in 0..tasks.len().to_i64() {
+        let t = tasks[i.to_u64()]
+        if !t.vert {
+            row_tasks.push(i)
+        } else if scheduled(t) {
+            verts.push(i)
+        }
+    }
+    let categories: Map<str, i64> = Map.new()
+    // groups are the tasks of each section, and sections their names, in the order of categories.
+    let groups: Vec<Vec<i64>> = []
+    let sections: Vec<str> = []
+    for i in row_tasks {
+        let section = tasks[i.to_u64()].section.clone()
+        let found = categories.get_cloned(section)
+        let ok = found.is_some()
+        let k = found ?? 0
+        if !ok {
+            k = categories.len().to_i64()
+            categories.insert(section.clone(), k)
+            groups.push([])
+            sections.push(section)
+        }
+        groups[k.to_u64()].push(i)
+    }
+    let row_of: Vec<i64> = Vec.filled(tasks.len().to_i64().to_u64(), 0i64)
+    for i in 0..row_of.len() {
+        row_of[i] = -1
+    }
+    let row_section: Vec<str> = []
+    if compact {
+        for k in 0..groups.len() {
+            let group = groups[k]
+            let rows = pack_rows(tasks, group, row_section.len().to_i64(), mut row_of)
+            for _ in 0..rows {
+                row_section.push(sections[k].clone())
+            }
+        }
+    } else {
+        for i in row_tasks {
+            row_of[i.to_u64()] = row_section.len().to_i64()
+            row_section.push(tasks[i.to_u64()].section.clone())
+        }
+    }
+    let row_count = row_section.len().to_i64()
+    let start = std.f64.INFINITY
+    let stop = std.f64.NEG_INFINITY
+    for t in tasks {
+        if !scheduled(t) { continue }
+        start = start.minimum(value_of(t.start_time))
+        stop = stop.maximum(value_of(t.end_time))
+    }
+    let has_plot = start <= stop
+    let title = nova.pele.layout_label(model.title, false, measurer, size, 4000.0, nova.pele.BOLD, rc.icons)
+    let title_height: f64 = 0.0
+    if title.height > 0.0 { title_height = title.height + 16.0 }
+    let title_attrs = " class=\"pele-title\" font-weight=\"var(--_tw)\""
+    if !has_plot {
+        let width = (title.width.maximum(1.0) + 2.0 * pad).ceil()
+        let height = (title.height.maximum(1.0) + 2.0 * pad).ceil()
+        let content = nova.pele.label_svg(title, width / 2.0, pad + title.height / 2.0, title_attrs, nova.pele.Icons {})
+        return nova.pele.Rendered {
+            svg: render_gantt_doc(width, height, content, size, options, rc, model),
+            width,
+            height,
+            links: [],
+        }
+    }
+    let section_labels: Vec<nova.pele.Label> = []
+    let section_width: f64 = 0.0
+    for section in sections {
+        let label = nova.pele.layout_label(section, false, measurer, section_size, 180.0, 0, rc.icons)
+        section_labels.push(label.clone())
+        section_width = section_width.maximum(label.width)
+    }
+    let axis_format = model.axis_format.clone()
+    if axis_format.is_empty() {
+        if model.date_format == "D" {
+            axis_format = "%d"
+        } else {
+            axis_format = gantt_config(config, "axisFormat").as_str() ?? "%Y-%m-%d"
+        }
+    }
+    let sample_width = measurer.width(render_gantt_tick_label(start, axis_format, loc), tick_size, 0).maximum(measurer.width(render_gantt_tick_label(stop, axis_format, loc), tick_size, 0))
+    let left_padding = setting(config, "leftPadding", 0.0, 2000.0)
+        ?? if section_width > 0.0 { (section_width + 24.0).maximum(sample_width / 2.0) } else { 0.0f64.maximum(sample_width / 2.0) }
+    let left = pad + left_padding
+    let right_padding = setting_or(config, "rightPadding", 0.0, 2000.0, 16.0f64.maximum(sample_width / 2.0))
+    let target = nova.pele.cap_width(options, setting_or(config, "useWidth", 100.0, 20000.0, CHART_WIDTH), 280.0, 0.0)
+    let plot_width = MIN_PLOT.maximum(target - left - right_padding - pad)
+    let right = left + plot_width
+    let scale: f64 = 0.0
+    if stop > start { scale = plot_width / (stop - start) }
+    let tick_height = (tick_size * 1.75).js_round()
+    let given_top = setting(config, "topPadding", 0.0, 2000.0)
+    let given_start = setting(config, "gridLineStartPadding", 0.0, 2000.0)
+    let (top_padding, has_top_padding) = (given_top ?? 0.0, given_top.is_some())
+    let (grid_start, has_grid_start) = (given_start ?? 0.0, given_start.is_some())
+    let head_height = pad + title_height
+    if top_axis { head_height += tick_height }
+    let plot_top = head_height
+    if has_top_padding {
+        plot_top = head_height.maximum(top_padding)
+    } else {
+        plot_top = head_height.maximum(0.0)
+    }
+    // Mermaid starts its grid lines above the first row by the difference between these two
+    // settings. Here that only uses room a larger topPadding leaves free.
+    let grid_lead: f64 = 0.0
+    if has_top_padding && has_grid_start {
+        grid_lead = 0.0f64.maximum((top_padding - grid_start).minimum(plot_top - head_height))
+    }
+    let plot_height = std.num.max<i64>(row_count, 1).to_f64() * row_height
+    let plot_bottom = plot_top + plot_height
+    // Bars and where their labels go: inside when they fit, otherwise beside the bar on the
+    // side with room.
+    let bars: Vec<Bar> = []
+    let extent = right + right_padding
+    for i in row_tasks {
+        let t = tasks[i.to_u64()]
+        let label = one_line(t.task, measurer, label_size, rc.icons)
+        let row = row_of[i.to_u64()]
+        if !scheduled(t) {
+            let label_x = left + LABEL_GAP + label.width / 2.0
+            extent = extent.maximum(label_x + label.width / 2.0)
+            bars.push(Bar { task: i, label: label.clone(), row, x0: std.f64.NAN, x1: std.f64.NAN, label_x })
+            continue
+        }
+        let x0 = render_gantt_x(value_of(t.start_time), scale, left, plot_width, start)
+        let end = t.end_time
+        if t.render_end_time.is_some() { end = t.render_end_time }
+        let min_width: f64 = 2.0
+        if t.milestone { min_width = 0.0 }
+        let x1 = render_gantt_x(value_of(end), scale, left, plot_width, start).maximum(x0 + min_width)
+        if t.milestone {
+            let mid = x0 + (render_gantt_x(value_of(t.end_time), scale, left, plot_width, start) - x0) / 2.0
+            x0 = mid - bar_height / 2.0
+            x1 = mid + bar_height / 2.0
+        }
+        let inside = !t.milestone && label.width + 2.0 * LABEL_GAP <= x1 - x0
+        let label_x = (x0 + x1) / 2.0
+        if !inside {
+            let fits_right = x1 + LABEL_GAP + label.width <= right + right_padding
+            let fits_left = x0 - LABEL_GAP - label.width >= left
+            if fits_right || !fits_left {
+                label_x = x1 + LABEL_GAP + label.width / 2.0
+            } else {
+                label_x = x0 - LABEL_GAP - label.width / 2.0
+            }
+            extent = extent.maximum(label_x + label.width / 2.0)
+        }
+        bars.push(Bar { task: i, label, row, x0, x1, label_x, inside })
+    }
+    let interval = model.tick_interval.clone() ?? ""
+    if interval.is_empty() { interval = gantt_config(config, "tickInterval").as_str() ?? "" }
+    let weekday = model.weekday.clone() ?? gantt_config(config, "weekday").as_str() ?? "sunday"
+    let count = 2.0f64.maximum(10.0f64.minimum((plot_width / (sample_width + 24.0)).floor()))
+    let (tick_times, ok) = interval_ticks(interval, weekday, start, stop, (plot_width / 3.0).ceil(), loc)
+    if !ok { tick_times = auto_ticks(start, stop, count, loc) }
+    let grid: str = ""
+    let axis_bottom: str = ""
+    let axis_top: str = ""
+    let last_right = std.f64.NEG_INFINITY
+    let last_label = ""
+    let bottom_y = plot_bottom + tick_height / 2.0 + 2.0
+    let top_y = plot_top - grid_lead - tick_height / 2.0 - 2.0
+    for t in tick_times {
+        let tx = render_gantt_x(t, scale, left, plot_width, start)
+        grid.push("M${tx.px()},${(plot_top - grid_lead).px()}V${plot_bottom.px()}")
+        let label = render_gantt_tick_label(t, axis_format, loc)
+        let width = measurer.width(label, tick_size, 0)
+        // A label is skipped when it would run into the one before it or only repeat it; its
+        // grid line stays.
+        if tx - width / 2.0 < last_right + 8.0 || label == last_label { continue }
+        last_right = tx + width / 2.0
+        last_label = label.clone()
+        extent = extent.maximum(last_right)
+        let body = "text-anchor=\"middle\">${label.esc()}</text>"
+        axis_bottom.push("<text x=\"${tx.px()}\" y=\"${(bottom_y + tick_size * 0.35).px()}\" $body")
+        if top_axis { axis_top.push("<text x=\"${tx.px()}\" y=\"${(top_y + tick_size * 0.35).px()}\" $body") }
+    }
+    // Vertical markers take no row. Their labels go under the axis, on as many lines as it
+    // takes to keep them apart.
+    let vert_lines: str = ""
+    let vert_labels: str = ""
+    let vert_ends: Vec<f64> = []
+    let vert_top = plot_bottom + tick_height + 4.0
+    let vert_line = (label_size * 1.5).js_round()
+    let sorted_verts = verts.clone()
+    sorted_verts.sort_by { a, b => nova.pele.ordering(sign(value_of(tasks[a.to_u64()].start_time) - value_of(tasks[b.to_u64()].start_time))) }
+    for i in sorted_verts {
+        let t = tasks[i.to_u64()]
+        let vx = render_gantt_x(value_of(t.start_time), scale, left, plot_width, start)
+        let label = one_line(t.task, measurer, label_size, rc.icons)
+        let cx = (pad + label.width / 2.0).maximum(vx)
+        let line: i64 = 0
+        while line < vert_ends.len().to_i64() && cx - label.width / 2.0 < vert_ends[line.to_u64()] + 8.0 {
+            line += 1
+        }
+        if line == vert_ends.len().to_i64() { vert_ends.push(0.0) }
+        vert_ends[line.to_u64()] = cx + label.width / 2.0
+        extent = extent.maximum(vert_ends[line.to_u64()])
+        let id = t.id.esc_text()
+        vert_lines.push("<path class=\"pele-vert\" data-id=\"$id\" d=\"M${vx.px()},${(plot_top - grid_lead).px()}V${plot_bottom.px()}\"/>")
+        vert_labels.push(nova.pele.label_svg(label, cx, vert_top + line.to_f64() * vert_line + vert_line / 2.0, " class=\"pele-vert-label\" data-id=\"$id\"", nova.pele.Icons {}))
+    }
+    let width = (extent.maximum(pad + title.width) + pad).ceil()
+    let vert_height: f64 = 0.0
+    if !vert_ends.is_empty() { vert_height = 4.0 + vert_ends.len().to_i64().to_f64() * vert_line }
+    let height = (plot_bottom + tick_height + vert_height + pad).ceil()
+    // Section bands, one per run of rows that share a section, shaded on alternate sections.
+    let bands: str = ""
+    let section_out: str = ""
+    let row: i64 = 0
+    while row < row_count {
+        let section = row_section[row.to_u64()].clone()
+        let end = row + 1
+        while end < row_count && row_section[end.to_u64()] == section {
+            end += 1
+        }
+        let category = categories.get_cloned(section) ?? 0
+        let index = category.to_f64() % section_styles
+        let y = plot_top + row.to_f64() * row_height
+        let h = (end - row).to_f64() * row_height
+        if categories.len().to_i64() > 1 || !section.is_empty() {
+            let fill = "none"
+            if index % 2.0 == 0.0 { fill = "var(--_s)" }
+            bands.push("<rect class=\"pele-section pele-section-${num(index)}\" x=\"0\" y=\"${y.px()}\" width=\"${num(width)}\" height=\"${h.px()}\" fill=\"$fill\"/>")
+        }
+        let label = section_labels[category.to_u64()]
+        section_out.push(nova.pele.label_svg(label, pad + 8.0 + label.width / 2.0, y + h / 2.0, " class=\"pele-section-label\" data-id=\"${section.esc_text()}\"", rc.icons))
+        row = end
+    }
+    // Excluded days, as Mermaid marks them: a day at a time from the first task's start, and
+    // not at all when the chart spans more than five years.
+    let excluded: str = ""
+    if (!model.excludes.is_empty() || !model.includes.is_empty()) && add(nova.pele.date.new(start), 6.0, "y", loc).time() > stop {
+        // from and to are the run of excluded days so far, NaN when there is none.
+        let from = std.f64.NAN
+        let to = std.f64.NAN
+        let d = nova.pele.date.new(start)
+        loop {
+            let in_range = d.time() <= stop
+            if in_range && sched.is_invalid_date(d)? {
+                if from.is_nan() { from = d.time() }
+                to = d.time()
+                d = add_days(d, 1.0, loc)
+                continue
+            }
+            if !from.is_nan() {
+                let day_start = nova.pele.date.new(from)
+                day_start.set_hours(loc, 0.0, 0.0, 0.0, 0.0)
+                let day_end = nova.pele.date.new(to)
+                day_end.set_hours(loc, 23.0, 59.0, 59.0, 999.0)
+                let ex0 = left.maximum(render_gantt_x(day_start.time(), scale, left, plot_width, start))
+                let ex1 = right.minimum(render_gantt_x(day_end.time(), scale, left, plot_width, start))
+                if ex1 > ex0 {
+                    excluded.push("<rect x=\"${ex0.px()}\" y=\"${plot_top.px()}\" width=\"${(ex1 - ex0).px()}\" height=\"${plot_height.px()}\"/>")
+                }
+                from = std.f64.NAN
+            }
+            if !in_range { break }
+            d = add_days(d, 1.0, loc)
+        }
+    }
+    let links: Vec<nova.pele.Link> = []
+    let tasks_out: str = ""
+    for b in bars {
+        let t: view Task = tasks[b.task.to_u64()]
+        let cy = plot_top + b.row.to_f64() * row_height + row_height / 2.0
+        let (shape, text_fill) = bar_shape(t, b, cy, bar_height)
+        let plain = "$shape${nova.pele.label_svg(b.label, b.label_x, cy, " class=\"pele-label\"$text_fill", nova.pele.Icons {})}"
+        let body = match model.links.get_cloned(t.id) {
+            .Some(url) => nova.pele.linked(plain, url, t.id, mut links, options, ""),
+            .None => plain,
+        }
+        tasks_out.push("<g class=\"${bar_classes(t, b)}\" data-id=\"${t.id.esc_text()}\">$body</g>")
+    }
+    let today = ""
+    if model.today_marker != "off" && now_ms >= start && now_ms <= stop && stop > start {
+        let tx = render_gantt_x(now_ms, scale, left, plot_width, start)
+        let top = plot_top - grid_lead
+        let style = ""
+        if !model.today_marker.is_empty() {
+            style = nova.pele.resolve_style(model.today_marker.split(",")).line.clone()
+        }
+        today = "<g class=\"pele-today\"><path d=\"M${tx.px()},${top.px()}V${plot_bottom.px()}\" fill=\"none\" stroke=\"var(--_c)\" stroke-width=\"2\"$style/>"
+        if style.is_empty() {
+            today.push("<path d=\"M${(tx - 4.0).px()},${(top - 5.0).px()}H${(tx + 4.0).px()}L${tx.px()},${(top + 1.0).px()}Z\" fill=\"var(--_c)\"/>")
+        }
+        today.push("</g>")
+    }
+    let axis_line = "M${left.px()},${plot_bottom.px()}H${right.px()}"
+    if top_axis { axis_line.push("M${left.px()},${(plot_top - grid_lead).px()}H${right.px()}") }
+    let content: str = ""
+    content.push(nova.pele.label_svg(title, width / 2.0, pad + title.height / 2.0, title_attrs, nova.pele.Icons {}))
+    if bands.len().to_i64() > 0 { content.push("<g class=\"pele-sections\">$bands</g>") }
+    if excluded.len().to_i64() > 0 {
+        content.push("<g class=\"pele-excluded\" fill=\"var(--_a)\">$excluded</g>")
+    }
+    content.push("<g class=\"pele-grid\" fill=\"none\"><path d=\"$grid\" stroke=\"var(--_b)\" stroke-dasharray=\"1 3\"/><path d=\"$axis_line\" stroke=\"var(--_b)\"/></g>")
+    if vert_lines.len().to_i64() > 0 {
+        content.push("<g class=\"pele-verts\" fill=\"none\" stroke=\"var(--_l)\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\">$vert_lines</g>")
+    }
+    content.push(today)
+    content.push("<g class=\"pele-tasks\" font-size=\"${label_size.px()}\">$tasks_out</g>")
+    content.push("<g class=\"pele-section-labels\" font-size=\"${section_size.px()}\">$section_out</g>")
+    content.push("<g class=\"pele-axis\" font-size=\"${num(tick_size)}\" fill=\"var(--_m)\">$axis_bottom$axis_top</g>")
+    if vert_labels.len().to_i64() > 0 {
+        content.push("<g class=\"pele-vert-labels\" font-size=\"${label_size.px()}\">$vert_labels</g>")
+    }
+    nova.pele.Rendered {
+        svg: render_gantt_doc(width, height, content, size, options, rc, model),
+        width,
+        height,
+        links,
+    }
+}
+
+priv fn render_gantt_doc(width: f64, height: f64, content: str, size: f64, options: nova.pele.Options, rc: nova.pele.Context, model: GanttDb) -> str {
+    nova.pele.document("gantt", width, height, size, nova.pele.DocumentOptions {
+        id_prefix: options.id_prefix.clone(),
+        responsive: rc.responsive,
+        font_family: options.font_family.clone(),
+        font_family_mono: options.font_family_mono.clone(),
+    }, nova.pele.Accessible { acc_title: model.acc_title.clone(), acc_descr: model.acc_descr.clone() }, content)
+}
+
+priv fn render_gantt_tick_label(t: f64, axis_format: str, loc: time.TimeZone) -> str {
+    time_format(axis_format, nova.pele.date.new(t), loc)
+}
+
+priv fn render_gantt_x(t: f64, scale: f64, left: f64, plot_width: f64, start: f64) -> f64 {
+    if scale == 0.0 { return left + plot_width / 2.0 }
+    left + (t - start) * scale
+}
+
+priv fn bar_state(t: Task) -> str { if t.active { "active" } else if t.done { "done" } else { "" } }
+
+priv fn bar_classes(t: Task, b: Bar) -> str {
+    let classes = "pele-task"
+    let state = bar_state(t)
+    if !state.is_empty() { classes.push(" pele-$state") }
+    if t.crit { classes.push(" pele-crit") }
+    if t.milestone { classes.push(" pele-milestone") }
+    if t.classes.contains("clickable") { classes.push(" pele-clickable") }
+    if b.x0.is_nan() { classes.push(" pele-unscheduled") }
+    classes
+}
+
+/// A task's bar or diamond, and the attribute that colors its label.
+priv fn bar_shape(t: Task, b: Bar, cy: f64, bar_height: f64) -> (str, str) {
+    if b.x0.is_nan() { return ("", " fill=\"var(--_m)\"") }
+    let state = bar_state(t)
+    // A critical task takes the critical color in place of the accent. Done, it keeps the fill of
+    // finished work and only its border is in that color.
+    let color: str = if t.crit { nova.pele.CRITICAL } else { "var(--_c)" }
+    let paint = match state {
+        "done" => "fill=\"var(--_a)\"",
+        "active" => "fill=\"$color\" fill-opacity=\"0.25\"",
+        _ => "fill=\"$color\"",
+    }
+    let stroke = if state == "done" && !t.crit { "stroke=\"var(--_b)\"" } else { "stroke=\"$color\"" }
+    let text_fill = if b.inside { if state.is_empty() { " fill=\"var(--_bg)\"" } else { "" } } else if state == "done" { " fill=\"var(--_m)\"" } else { "" }
+    if t.milestone {
+        let cx = (b.x0 + b.x1) / 2.0
+        let r = bar_height / 2.0
+        return (
+            "<path d=\"M${cx.px()},${(cy - r).px()}L${(cx + r).px()},${cy.px()}L${cx.px()},${(cy + r).px()}L${(cx - r).px()},${cy.px()}Z\" $paint $stroke stroke-linejoin=\"round\"/>",
+            text_fill,
+        )
+    }
+    (
+        "<rect x=\"${b.x0.px()}\" y=\"${(cy - bar_height / 2.0).px()}\" width=\"${(b.x1 - b.x0).px()}\" height=\"${bar_height.px()}\" $paint $stroke${nova.pele.ROUNDED_STYLE}/>",
+        text_fill,
+    )
+}

@@ -82,6 +82,25 @@ func sourcesOf(t *testing.T, typ string) []string {
 	return sources
 }
 
+// exportZones are the time zones a type's cases are drawn in.
+func exportZones(typ string) []string {
+	if zonedTypes[typ] {
+		return testZones
+	}
+	return []string{""}
+}
+
+// inZone sets the time zone, and adds it to the options of a case when the type depends on it.
+func inZone(t *testing.T, zone string, js map[string]any, opts *pele.Options) map[string]any {
+	if zone == "" {
+		return js
+	}
+	opts.Location = location(t, zone)
+	out := map[string]any{"zone": zone}
+	maps.Copy(out, js)
+	return out
+}
+
 // digest stands for a drawing in the committed cases; an error is kept as it is.
 func digest(want string) string {
 	if strings.HasPrefix(want, "error ") {
@@ -106,7 +125,9 @@ func TestExportGolden(t *testing.T) {
 			return
 		}
 		opts.Now = fixedNow
-		_ = enc.Encode(map[string]any{"src": src, "options": js, "want": digest(describe(src, opts))})
+		for _, zone := range exportZones(typ) {
+			_ = enc.Encode(map[string]any{"src": src, "options": inZone(t, zone, js, &opts), "want": digest(describe(src, opts))})
+		}
 	}
 	r := rand.New(rand.NewPCG(3, 5))
 	for i, src := range sourcesOf(t, typ) {
@@ -137,7 +158,9 @@ func TestExportDrawings(t *testing.T) {
 			return
 		}
 		opts.Now = fixedNow
-		_ = enc.Encode(map[string]any{"src": src, "options": js, "want": describe(src, opts)})
+		for _, zone := range exportZones(typ) {
+			_ = enc.Encode(map[string]any{"src": src, "options": inZone(t, zone, js, &opts), "want": describe(src, opts)})
+		}
 	}
 	sources := sourcesOf(t, typ)
 	for _, src := range sources {

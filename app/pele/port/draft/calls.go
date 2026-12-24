@@ -376,6 +376,9 @@ func (p *printer) builtin(name string, x *ast.CallExpr) out {
 		}
 		return out{"Vec.filled(" + p.index(a[1]) + ", " + p.typedZero(s.Elem()) + ")", post}
 	case "new":
+		if !info.Types[a[0]].IsType() {
+			return out{".Some(" + p.own(a[0]) + ")", post}
+		}
 		return out{p.zero(info.TypeOf(a[0])), post}
 	case "min", "max":
 		t := info.TypeOf(x)

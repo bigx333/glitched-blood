@@ -26,6 +26,9 @@ package() {
   else echo "./internal/$1"; fi
 }
 
+# What pele-go calls a type whose directory has another name.
+kind() { case "$1" in quadrant) echo quadrantChart ;; *) echo "$1" ;; esac; }
+
 # A private workspace with your directories, and a line for each type that types.blood doesn't list yet.
 workspace() {
   paths=""
@@ -56,13 +59,13 @@ draft)
   for t in "$@"; do set -- "$@" "$(package "$t")"; shift; done
   cd "$scratch/go" && GOFLAGS=-mod=mod go run ./cmd/draft -o "$scratch/draft" "$@" ;;
 gotest)
-  cd "$scratch/go" && go vet "$(package "$1")" && go test -count=1 "$(package "$1")" && go test -count=1 -run "TestCorpusParity/$1\$" . ;;
+  cd "$scratch/go" && go vet "$(package "$1")" && go test -count=1 "$(package "$1")" && go test -count=1 -run "TestCorpusParity/$(kind "$1")\$" . ;;
 check) workspace "$@"; "$root/tools/blood" check app/pele ;;
 test) workspace "$@"; "$root/tools/blood" test app/pele ;;
 build) workspace "$@"; "$root/tools/blood" build app/pele/parity -o "$scratch/parity" ;;
 compare)
   cases="$scratch/cases/$1.jsonl"
-  [ -s "$cases" ] || (cd "$scratch/oracle" && PELE_TYPE=$1 PELE_OUT="$cases" PELE_EXTRA="$here/extra/$1.json $scratch/cases/extra-$1.json" go test -count=1 -run 'TestExportDrawings$' .)
+  [ -s "$cases" ] || (cd "$scratch/oracle" && PELE_TYPE=$(kind "$1") PELE_OUT="$cases" PELE_EXTRA="$here/extra/$1.json $scratch/cases/extra-$1.json" go test -count=1 -run 'TestExportDrawings$' .)
   rm -f "$cases".part.*
   split -l $(($(wc -l < "$cases") / 3 + 1)) "$cases" "$cases.part."
   bad=0
@@ -73,6 +76,6 @@ compare)
   exit $bad ;;
 golden)
   mkdir -p "$here/../parity/testdata"
-  cd "$scratch/oracle" && PELE_TYPE=$1 PELE_EXTRA="$here/extra/$1.json $scratch/cases/extra-$1.json" PELE_GOLDEN="$here/../parity/testdata/$1.jsonl" go test -count=1 -run 'TestExportGolden$' . ;;
+  cd "$scratch/oracle" && PELE_TYPE=$(kind "$1") PELE_EXTRA="$here/extra/$1.json $scratch/cases/extra-$1.json" PELE_GOLDEN="$here/../parity/testdata/$1.jsonl" go test -count=1 -run 'TestExportGolden$' . ;;
 *) echo "unknown command: $cmd" >&2; exit 2 ;;
 esac

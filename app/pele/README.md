@@ -16,6 +16,9 @@ The original app calls pele-go with empty options, which measures text with the 
 (`Measurer.Arial`), not with `fontmeasure`. `Measurer.Fonts` is the port of `fontmeasure`, for a host that
 has the font files.
 
+`gantt` needs to know what time it is and in which zone, and rendering can't look: a host passes `now`, in
+milliseconds since 1970, and `zone`, from `time.load_system`. Without them it is 1970 in UTC.
+
 ## What is where
 
 | Directory | What it does |
@@ -27,6 +30,7 @@ has the font files.
 | `svg/` | Numbers and escaping, the document and its theme, edges, markers, shapes, groups, titles |
 | `layout/` | Layered layout, nested groups, components, swimlanes |
 | `common/` | What several types share, from pele-go's `internal/diagrams/common` |
+| `date/` | Dates as JavaScript has them, in a time zone |
 | `url/` | Which links are safe, and WHATWG and IDNA parsing of them |
 | `flowchart/`, `sequence/`, … | One directory for each type |
 | `parity/` | A program that compares with pele-go, and the committed cases |
@@ -134,7 +138,7 @@ In the original's names: `text.Layout` is `layout_label`, `common.LineEnd` `src_
 is `snake_case`. The tool knows these.
 
 Not here yet: the token lexer (`tokens.go`, `defs.go`, `acc_descr.go`) and the outline parser (`outline.go`), which
-only types in part A use, and `jsdate`, which only `gantt` uses. Their owners port them first.
+only types in part A use. Their owners port them first.
 
 Shared directories are open to all three of us for additions. A change to what a helper does needs a run of
 `compare` for the types already in, and a message to the others. Commit it by itself, at once.
