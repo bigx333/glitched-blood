@@ -1,0 +1,192 @@
+/// Docker images: pulling them, and the base image with the toolchain and `novad` in it.
+namespace nova.sandbox
+
+priv const BASE_IMAGE_REPO: str = "glitched-nova-sandbox"
+/// Raised when the toolchain script changes, so that old base images aren't used.
+priv const BASE_RECIPE: str = "v3"
+priv const TOOLCHAIN_SECONDS: i64 = 300
+priv const MAX_TAG: u64 = 128
+priv const IMAGE_LABEL: str = "Preparing Docker environment"
+
+/// Pulls `image`. It takes as long as it takes.
+priv fn docker_pull(limit: Limit, at: DockerAddress, image: str) needs { Web } fails { Error } {
+    let (repo, tag) = image_parts(image)
+    if repo.is_empty() { fail other("docker image reference is empty") }
+    let query: Vec<(str, str)> = [("fromImage", repo)]
+    if !tag.is_empty() { query.push(("tag", tag)) }
+    let reply = try {
+        Web.send(WebRequest {
+            method: .Post,
+            url: "${at.base}$DOCKER_API/images/create?${encode_query(query)}",
+            socket: at.socket.clone(),
+            deadline_ns: limit.at_ns,
+            max_reply: std.u64.MAX,
+        })?
+    } catch { e => fail wrap("docker pull $image", e) }
+    if reply.status < 200 || reply.status >= 300 { fail api_error("docker", reply.status, reply.body[..std.num.min<u64>(reply.body.len(), 4096)]) }
+    // A pull that fails later has already answered 200.
+    let raw: [u8] = reply.body
+    let pos = std.json.skip_ws(raw, 0)
+    while pos < raw.len() {
+        let line = DockerPullLine.read(raw, mut pos) catch {
+            bad => fail if reply.broken is .Some(e) { wrap("read docker pull stream for $image", e) }
+                else { other("read docker pull stream for $image: ${bad.format()}") },
+        }
+        let problem = first_non_empty([(line.error_detail ?? DockerPullError {}).message, line.error])
+        if !problem.is_empty() { fail other("docker pull $image failed: $problem") }
+        pos = std.json.skip_ws(raw, pos)
+    }
+    if reply.broken is .Some(e) { fail wrap("read docker pull stream for $image", e) }
+}
+
+/// The repository and tag of an image; no tag for one named by digest.
+priv fn image_parts(image: str) -> (str, str) {
+    let s = image.trim()
+    if s.is_empty() || s.contains("@") { return (s, "") }
+    let colon = s.rfind(":") ?? return (s, "latest")
+    let slash = s.rfind("/") ?? 0
+    if colon < slash { return (s, "latest") }
+    let tag = s[colon + 1..].trim()
+    (s[..colon].trim(), if tag.is_empty() { "latest" } else { tag })
+}
+
+priv fn has_image(limit: Limit, at: DockerAddress, image: str) -> bool needs { Web, std.sys.Clock } {
+    (try ask_raw(limit, docker_request(at, .Get, "/images/${path_escape(image)}/json", .None))) is .Ok(r) && r.status == 200
+}
+
+// Architecture
+
+/// `amd64` or `arm64`, for the names in use.
+priv fn known_arch(arch: str) -> Option<str> {
+    match std.text.ascii_lower_str(arch.trim()) {
+        "arm64" | "aarch64" => .Some("arm64"),
+        "amd64" | "x86_64" | "x64" => .Some("amd64"),
+        _ => .None,
+    }
+}
+
+priv fn linux_arch(arch: str) -> str { known_arch(arch) ?? "amd64" }
+
+/// The architecture in the reply at `path`, or `""`.
+priv fn arch_at(limit: Limit, at: DockerAddress, path: str) -> str needs { Web, std.sys.Clock } {
+    let found = (docker_get_json<DockerArch>(limit, at, path) ?? DockerArch {}).architecture
+    if found.trim().is_empty() { "" } else { linux_arch(found) }
+}
+
+priv fn image_arch(limit: Limit, at: DockerAddress, image: str) -> str needs { Web, std.sys.Clock } {
+    if image.trim().is_empty() { "" } else { arch_at(limit, at, "/images/${path_escape(image.trim())}/json") }
+}
+
+/// From the image, else the daemon. Docker's `Platform` only names the system, as a rule.
+priv fn container_arch(limit: Limit, at: DockerAddress, c: DockerInspect) -> str needs { Web, std.sys.Clock } {
+    for image in [c.image.clone(), c.config.image.clone()] {
+        let arch = image_arch(limit, at, image)
+        if !arch.is_empty() { return arch }
+    }
+    let arch = arch_at(limit, at, "/info")
+    if !arch.is_empty() { arch } else { known_arch(c.platform) ?? "" }
+}
+
+/// The daemon's own architecture.
+priv fn docker_arch(limit: Limit, creds: Map<str, str>) -> str needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs } {
+    first_non_empty([arch_at(limit, docker_at(creds), "/info"), "amd64"])
+}
+
+// The base image
+
+/// The image `glitched-nova-sandbox:<base>-<recipe>-<arch>-<fingerprint>`, with the toolchain and
+/// `novad` installed and no credentials in it. Built in a temporary container when it isn't there;
+/// callers at the same time build it once.
+priv fn docker_base_image(limit: Limit, creds: Map<str, str>, base: str, bundle: Bundle) -> str
+    needs { Sandboxes, Web, Progress, std.Log, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let at = docker_at(creds)
+    let arch = first_non_empty([image_arch(limit, at, base), docker_arch(limit, creds)])
+    let tag = base_tag(base, arch, bundle.fingerprint)
+    let image = "$BASE_IMAGE_REPO:$tag"
+    image_progress("Checking cached base image…", "running")
+    if has_image(limit, at, image) {
+        image_progress("Reusing cached base image", "done")
+        return image
+    }
+
+    let lock = "docker $image"
+    take_lock(limit, lock)?
+    defer Sandboxes.unlock(lock)
+    if has_image(limit, at, image) {
+        image_progress("Reusing cached base image", "done")
+        return image
+    }
+    if !has_image(limit, at, base) {
+        image_progress("Pulling $base…", "running")
+        try { docker_pull(limit, at, base)? } catch { e => fail wrap("pull base docker image $base", e) }
+    }
+
+    // Without Nova's label, so it's never listed, and without anything of the user's.
+    let builder = DockerCreate { image: base.clone(), cmd: ["sleep", "infinity"], working_dir: WORK_DIR }
+    builder.labels.insert("glitched-nova.builder", "true")
+    let made = try { ask_json<DockerId>(limit, docker_request(at, .Post, "/containers/create", .Some(nova.protocol.encode(builder))))? } catch {
+        e => fail wrap("create base image builder container", e),
+    }
+    let id = made.id.trim()
+    if id.is_empty() { fail other("docker create builder container returned empty ID") }
+    defer { let _ = try docker_delete(Limit {}, creds, id) }
+
+    try { docker_do(limit, at, .Post, "/containers/${path_escape(id)}/start", 304)? } catch { e => fail wrap("start base image builder container", e) }
+    image_progress("Installing git, Node.js, Claude Code, Codex, and Antigravity…", "running")
+    try { install_toolchain(limit, creds, id)? } catch { e => fail wrap("prepare toolchain in base image builder", e) }
+    image_progress("Installing novad daemon…", "running")
+    let inst = nova.protocol.SandboxInstance { id: id.clone(), provider_id: .Docker, arch }
+    try { install_bundle(limit, creds, inst, bundle)? } catch { e => fail wrap("install novad bundle in base image builder", e) }
+
+    image_progress("Saving reusable base image…", "running")
+    let path = "/commit?container=${query_escape(id)}&repo=${query_escape(BASE_IMAGE_REPO)}&tag=${query_escape(tag)}"
+    try { let _ = ask_raw(limit, docker_request(at, .Post, path, .None))? } catch { e => fail wrap("commit docker base image $image", e) }
+    image_progress("Base image ready", "done")
+    image
+}
+
+priv fn image_progress(detail: str, phase: str) needs { Progress } { Progress.report("base_image", IMAGE_LABEL, detail, phase) }
+
+priv fn install_toolchain(limit: Limit, creds: Map<str, str>, id: str) needs { Sandboxes, Web, std.Log, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let r = docker_exec(limit, creds, id, nova.protocol.SandboxExecParams { command: TOOLCHAIN_SCRIPT, timeout_seconds: TOOLCHAIN_SECONDS })?
+    if r.exit_code != 0 {
+        let detail = first_non_empty([r.stderr, r.stdout])
+        fail other(if detail.is_empty() { "toolchain prep exited with status ${r.exit_code}" } else { "toolchain prep exited with status ${r.exit_code}: $detail" })
+    }
+    let warnings = toolchain_warnings(r.stderr)
+    if !warnings.is_empty() { std.Log.warn("sandbox: docker base image toolchain warnings", [.Str("warnings", warnings)]) }
+}
+
+priv fn toolchain_warnings(stderr: str) -> str {
+    let out: Vec<str> = []
+    for line in stderr.split("\n") { if line.trim().starts_with("WARN:") { out.push(line.trim()) } }
+    std.text.join(out, "; ")
+}
+
+priv fn base_tag(base: str, arch: str, fingerprint: str) -> str {
+    let name = tag_part(base)
+    if name.is_empty() { name = "base" }
+    let end = "-$BASE_RECIPE-${linux_arch(arch)}-$fingerprint"
+    if name.len() + end.len() > MAX_TAG {
+        let room = std.num.max<u64>(std.u64.saturating_sub(MAX_TAG, end.len()), 1)
+        name = trim_right(name[..room].clone(), "-.")
+    }
+    "$name$end"
+}
+
+/// `s` in the characters a tag allows, in lower case with single dashes.
+priv fn tag_part(s: str) -> str {
+    let out: str = ""
+    let dash = false
+    let bytes: [u8] = std.text.ascii_lower_str(s.trim())
+    for c in bytes {
+        if std.text.is_ascii_alnum(c) || c == '.' || c == '_' {
+            std.text.push_byte(mut out, c)
+            dash = false
+        } else if !dash && !out.is_empty() {
+            out.push("-")
+            dash = true
+        }
+    }
+    trim_right(trim_left(out, "-."), "-.")
+}

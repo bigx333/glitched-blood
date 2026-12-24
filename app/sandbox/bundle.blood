@@ -1,0 +1,346 @@
+/// The Linux `novad` for a sandbox and the SQLite library the Go build of it needs: finding them on
+/// this machine, packing them and installing them.
+namespace nova.sandbox
+
+priv const REMOTE_BIN: str = "$$HOME/.local/bin"
+priv const REMOTE_DATA: str = "$$HOME/.glitched-nova"
+priv const REMOTE_ARCHIVE: str = "/tmp/novad-bootstrap.tar.gz"
+/// Stays below the smallest limit on a command line.
+priv const UPLOAD_CHUNK: u64 = 49_152
+priv const MAX_DOWNLOAD: u64 = 67_108_864
+
+/// A file to download and its SHA-256.
+pub struct Release {
+    pub url: str
+    pub sha256: str
+}
+
+/// Where the SQLite library comes from: MyGo's release files, unless a copy is found first.
+pub struct SqliteSource {
+    pub amd64: Release = Release {
+        url: "https://github.com/egoist/mygo/releases/download/native-sqlitecore/Sqlitecore-linux-amd64-81aad721b6fd.so",
+        sha256: "81aad721b6fd3673bca25436d9521b2896e4b01e75fa6d41af1b52cd1485fd33",
+    }
+    pub arm64: Release = Release {
+        url: "https://github.com/egoist/mygo/releases/download/native-sqlitecore/Sqlitecore-linux-arm64-2a0725d65873.so",
+        sha256: "2a0725d6587388fefe3f04b28f9eafbd66b2f67aa6d413f89aee32238d1ff4ef",
+    }
+    /// Folders where it may already have been downloaded.
+    pub shared_dirs: Vec<str> = ["/tmp/nova-sqlitecore"]
+    /// Without downloads, `novad` is installed without the library when there's no copy.
+    pub download: bool = true
+}
+
+/// Files to install in a sandbox.
+pub struct Bundle {
+    pub novad: str
+    /// `""` when `novad` goes without it.
+    pub sqlite: str = ""
+    /// 12 hex digits that change with the files.
+    pub fingerprint: str
+}
+
+// Finding the files
+
+/// The files for sandboxes of `arch`. `novad` overrides where the program is.
+priv fn local_bundle(limit: Limit, arch: str, novad: str) -> Bundle
+    needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Error } {
+    let program = novad.trim()
+    if program.is_empty() {
+        program = try { find_novad(arch, "", "")? } catch { e => fail wrap("resolve headless Linux novad binary", e) }
+    }
+    let sqlite = try { find_sqlite(limit, "", arch, program)? } catch {
+        e => if e.kind is .FileNotFound && !Sandboxes.options().sqlite.download { "" } else {
+            fail wrap("resolve Linux libSqlitecore.so (${linux_arch(arch)})", e)
+        },
+    }
+    let print = try { fingerprint_of(program, sqlite)? } catch { e => fail wrap("fingerprint novad bundle", e) }
+    Bundle { novad: program, sqlite, fingerprint: print }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    !path.trim().is_empty() && stat_of(path) is .Some(st) && !(st.kind is .Dir) && st.len > 0
+}
+
+priv fn first_file(places: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    for p in places { if is_file(p) { return .Some(p.clone()) } }
+    .None
+}
+
+/// Beside the running program and in the app's resources.
+priv fn beside_program(name: str) -> Vec<str> needs { std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? return []
+    let dir = std.path.parent(exe) ?? "."
+    [std.path.normalize("$dir/../Resources/$name"), std.path.normalize("$dir/$name")]
+}
+
+/// Files kept for later runs: in the home folder, and for the session.
+priv fn cache_dirs(env: std.sys.EnvMap) -> (str, str) {
+    let home = env_value(env, "HOME")
+    let temp = env.get("TMPDIR") ?? ""
+    (
+        if home.is_empty() { "" } else { std.path.normalize("$home/.glitched-nova/bin") },
+        std.path.normalize("${if temp.is_empty() { "/tmp" } else { temp }}/nova-bootstrap-cache"),
+    )
+}
+
+/// The folder to keep a new file in: `chosen`, else the first of the usual ones that can be made.
+priv fn cache_target(env: std.sys.EnvMap, chosen: str, what: str) -> str needs { std.sys.Fs } fails { Error } {
+    let (kept, temp) = cache_dirs(env)
+    if chosen.is_empty() && !kept.is_empty() && (try nova.lifecycle.make_dirs(kept, 0o700)) is .Ok(_) { return kept }
+    let dir = if chosen.is_empty() { temp } else { chosen.clone() }
+    try { nova.lifecycle.make_dirs(dir, 0o700)? } catch { nova.lifecycle.Error { message, .. } => fail other("create $what cache dir: $message") }
+    dir
+}
+
+/// A Linux `novad` for `arch`: `NOVA_LINUX_NOVAD_BIN`, one shipped with the app, one kept from
+/// before (only in `cache_dir` when that is given), else built from the Go sources.
+priv fn find_novad(arch: str, repo_dir: str, cache_dir: str) -> str
+    needs { Sandboxes, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+    let env = Sandboxes.options().env
+    let goarch = linux_arch(arch)
+    let name = "novad-linux-$goarch"
+    let chosen = cache_dir.trim()
+    let (kept, temp) = cache_dirs(env)
+    let places: Vec<str> = [env_value(env, "NOVA_LINUX_NOVAD_BIN")]
+    places.append_move(beside_program(name))
+    if !chosen.is_empty() { places.push(std.path.normalize("$chosen/$name")) } else {
+        if !kept.is_empty() { places.push("$kept/$name") }
+        places.push("$temp/$name")
+    }
+    if first_file(places) is .Some(found) { return found }
+    build_novad(env, goarch, repo_dir, chosen, name)?
+}
+
+priv fn build_novad(env: std.sys.EnvMap, goarch: str, repo_dir: str, chosen: str, name: str) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+    let go = find_go(env)?
+    let root = find_go_module(env, repo_dir)?
+    let out = "${cache_target(env, chosen, "novad")?}/$name"
+    let temp = "$out.tmp"
+    let build = nova.cliupdate.Runner { dir: root, timeout_ms: 1_800_000 }.run(
+        [go, "build", "-ldflags=-s -w", "-o", temp.clone(), "./cmd/novad"], ["CGO_ENABLED=0", "GOOS=linux", "GOARCH=$goarch"], env,
+    )
+    errdefer { let _ = try std.sys.Fs.remove(temp) }
+    if build.error is .Some(e) {
+        fail err(if e.failure is .Cancelled { .Cancelled } else { .Other }, "cross-compile linux/$goarch novad: ${e.message}: ${build.output.trim()}")
+    }
+    try { std.sys.Fs.rename(temp, out)? } catch {
+        std.sys.IoError { kind, .. } => fail wrap("finalize cached novad binary", file_error("rename", temp, kind)),
+    }
+    out
+}
+
+priv fn find_go(env: std.sys.EnvMap) -> str needs { std.sys.Fs } fails { Error } {
+    for dir in (env.get("PATH") ?? "").split(":") {
+        let path = "$dir/go"
+        if dir.starts_with("/") && is_file(path) && stat_of(path) is .Some(st) && st.mode & 0o111 != 0 { return path }
+    }
+    first_file(["/opt/homebrew/bin/go", "/usr/local/go/bin/go", "/usr/local/bin/go"])
+        ?? fail other("go toolchain not found in PATH or standard locations; set NOVA_LINUX_NOVAD_BIN to a prebuilt Linux novad binary")
+}
+
+/// The Go sources: `repo_dir`, `NOVA_REPO_DIR`, or the folder of this process or program, or above one.
+priv fn find_go_module(env: std.sys.EnvMap, repo_dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let starts: Vec<str> = [repo_dir.trim(), env_value(env, "NOVA_REPO_DIR"), std.sys.Fs.resolve(".") ?? ""]
+    if (try std.sys.Process.self_path()) is .Ok(exe) { starts.push(std.path.parent(exe) ?? "") }
+    for start in starts {
+        if start.is_empty() { continue }
+        let dir = if start.starts_with("/") { std.path.normalize(start) } else { std.sys.Fs.resolve(start) ?? continue }
+        loop {
+            if is_file("$dir/go.mod") && stat_of("$dir/cmd/novad") is .Some(st) && st.kind is .Dir { return dir }
+            let up = std.path.parent(dir) ?? break
+            if up == dir || up.is_empty() { break }
+            dir = up
+        }
+    }
+    fail other("could not locate glitched-nova Go module root (go.mod + cmd/novad); set NOVA_LINUX_NOVAD_BIN or NOVA_REPO_DIR")
+}
+
+/// The SQLite library for `arch`: `NOVA_LINUX_SQLITECORE_LIB`, one shipped with the app, one beside
+/// `novad`, one kept from before (only in `cache_dir` when that is given), else a verified download.
+priv fn find_sqlite(limit: Limit, cache_dir: str, arch: str, novad: str) -> str
+    needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Error } {
+    let opts = Sandboxes.options()
+    let env = opts.env
+    let goarch = linux_arch(arch)
+    let name = "libSqlitecore-linux-$goarch.so"
+    let chosen = cache_dir.trim()
+    let (kept, temp) = cache_dirs(env)
+    let places: Vec<str> = [env_value(env, "NOVA_LINUX_SQLITECORE_LIB")]
+    places.append_move(beside_program(name))
+    let beside = first_non_empty([novad.clone(), env_value(env, "NOVA_LINUX_NOVAD_BIN")])
+    if !beside.is_empty() {
+        let dir = std.path.parent(beside) ?? "."
+        places.push(std.path.normalize("$dir/$name"))
+        places.push(std.path.normalize("$dir/libSqlitecore.so"))
+    }
+    if !chosen.is_empty() { places.push(std.path.normalize("$chosen/$name")) } else {
+        if !kept.is_empty() { places.push("$kept/$name") }
+        for dir in opts.sqlite.shared_dirs { if !dir.trim().is_empty() { places.push("$dir/$name") } }
+        places.push("$temp/$name")
+    }
+    if first_file(places) is .Some(found) { return found }
+    if !opts.sqlite.download { fail err(.FileNotFound, "libSqlitecore.so for linux/$goarch not found locally: file does not exist") }
+    let release = if goarch == "arm64" { opts.sqlite.arm64 } else { opts.sqlite.amd64 }
+    let out = "${cache_target(env, chosen, "sqlitecore")?}/$name"
+    try { download(limit, release, out)? } catch { e => fail wrap("download libSqlitecore.so for linux/$goarch", e) }
+    out
+}
+
+/// Downloads a file to `path`, mode `0755`, if its SHA-256 is right.
+priv fn download(limit: Limit, from: Release, path: str) needs { Web, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let reply = Web.send(WebRequest { url: from.url.clone(), deadline_ns: within(limit, DEFAULT_TIMEOUT_MS).at_ns, max_reply: MAX_DOWNLOAD + 1 })?
+    if reply.status != 200 { fail other("HTTP ${reply.status} from ${redact_url(from.url)}") }
+    if reply.broken is .Some(e) { fail e }
+    if reply.body.is_empty() { fail other("downloaded file is empty") }
+    if reply.body.len() > MAX_DOWNLOAD { fail other("downloaded file exceeds $MAX_DOWNLOAD byte limit") }
+    let want = std.text.ascii_lower_str(from.sha256.trim())
+    let got = std.enc.hex_32(std.crypto.sha256(reply.body))
+    if got != want { fail other("sha256 mismatch: got $got, want $want") }
+    try { nova.lifecycle.write_file_atomic(path, reply.body, 0o755)? } catch { nova.lifecycle.Error { message, .. } => fail other(message) }
+}
+
+/// 12 hex digits of the SHA-256 over both files, with a zero byte between.
+priv fn fingerprint_of(novad: str, sqlite: str) -> str needs { std.sys.Fs } fails { Error } {
+    let sum = std.crypto.Sha256.new()
+    try { hash_file(mut sum, novad)? } catch { e => fail wrap("hash novad binary $novad", e) }
+    if !sqlite.trim().is_empty() {
+        sum.update(b"\0")
+        try { hash_file(mut sum, sqlite)? } catch { e => fail wrap("hash libSqlitecore.so $sqlite", e) }
+    }
+    let hex = std.enc.hex_32(sum.finish())
+    hex[..12].clone()
+}
+
+priv fn hash_file(mut sum: std.crypto.Sha256, path: str) needs { std.sys.Fs } fails { Error } {
+    let bytes = read_whole(path)?
+    if bytes.is_empty() { fail other("file $path is empty") }
+    sum.update(bytes)
+}
+
+priv fn read_whole(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail file_error("open", path, kind) }
+}
+
+// Installing them
+
+/// Installs the files and their fingerprint in `~/.local/bin` of the sandbox, replacing older ones
+/// one by one. Writes no token and no credentials, so the disk can be saved for others.
+priv fn install_bundle(limit: Limit, creds: Map<str, str>, inst: nova.protocol.SandboxInstance, bundle: Bundle)
+    needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if inst.id.trim().is_empty() { fail other("sandbox instance ID is required") }
+    let novad = try { read_whole(bundle.novad)? } catch { e => fail wrap("read novad binary ${bundle.novad}", e) }
+    if novad.is_empty() { fail other("novad binary ${bundle.novad} is empty") }
+    let sqlite: Vec<u8> = []
+    if !bundle.sqlite.is_empty() {
+        sqlite = try { read_whole(bundle.sqlite)? } catch { e => fail wrap("read libSqlitecore.so ${bundle.sqlite}", e) }
+        if sqlite.is_empty() { fail other("libSqlitecore.so ${bundle.sqlite} is empty") }
+    }
+    let archive = try { pack_bundle(novad, sqlite, bundle.fingerprint)? } catch { e => fail wrap("pack novad bundle archive", e) }
+    try { upload_archive(limit, creds, inst, REMOTE_ARCHIVE, archive)? } catch { e => fail wrap("upload novad bundle", e) }
+    let params = nova.protocol.SandboxExecParams { command: install_command(), timeout_seconds: 60 }
+    let r = try { provider_exec(limit, creds, inst, params)? } catch { e => fail wrap("install novad bundle", e) }
+    if r.exit_code != 0 { fail other("install novad bundle failed (exit ${r.exit_code}): ${r.stderr.trim()}") }
+}
+
+priv fn install_command() -> str {
+    let dir = REMOTE_BIN
+    let archive = shell_quote(REMOTE_ARCHIVE)
+    let steps: Vec<str> = [
+        "mkdir -p $dir && TMPDIR_NOVAD=\"$dir/.novad-install.$$$$\" && rm -rf \"$$TMPDIR_NOVAD\" && mkdir -p \"$$TMPDIR_NOVAD\" && ",
+        "(tar -xzf $archive -C \"$$TMPDIR_NOVAD\" && chmod 0755 \"$$TMPDIR_NOVAD/novad\" && mv -f \"$$TMPDIR_NOVAD/novad\" $dir/novad && ",
+        "([ ! -f \"$$TMPDIR_NOVAD/libSqlitecore.so\" ] || (chmod 0755 \"$$TMPDIR_NOVAD/libSqlitecore.so\" && mv -f \"$$TMPDIR_NOVAD/libSqlitecore.so\" $dir/libSqlitecore.so)) && ",
+        "chmod 0644 \"$$TMPDIR_NOVAD/.novad-version\" && mv -f \"$$TMPDIR_NOVAD/.novad-version\" $dir/.novad-version); ",
+        "RC=$$?; rm -rf \"$$TMPDIR_NOVAD\" $archive ${shell_quote("$REMOTE_ARCHIVE.b64")}; exit $$RC",
+    ]
+    std.text.join(steps, "")
+}
+
+/// Succeeds in a sandbox that has the files with this fingerprint.
+priv fn version_check(fingerprint: str, with_sqlite: bool) -> str {
+    let sqlite = if with_sqlite { "[ -f $REMOTE_BIN/libSqlitecore.so ] && " } else { "" }
+    let version = "$REMOTE_BIN/.novad-version"
+    "[ -x $REMOTE_BIN/novad ] && $sqlite[ -f $version ] && [ \"$$(cat $version)\" = ${shell_quote(fingerprint)} ]"
+}
+
+priv fn pack_bundle(novad: [u8], sqlite: [u8], fingerprint: str) -> Vec<u8> fails { Error } {
+    let tar: Vec<u8> = Vec.with_capacity(novad.len() + sqlite.len() + 8192)
+    push_tar_file(mut tar, "novad", 0o755, novad)?
+    if sqlite.len() > 0 { push_tar_file(mut tar, "libSqlitecore.so", 0o755, sqlite)? }
+    push_tar_file(mut tar, ".novad-version", 0o644, fingerprint)?
+    end_tar(mut tar)
+    std.compress.gzip.compress_level(tar, 1)
+}
+
+priv const TAR_BLOCK: u64 = 512
+
+/// Appends a file as Go's `archive/tar` writes one without owner or time.
+priv fn push_tar_file(mut tar: Vec<u8>, name: str, mode: u64, data: [u8]) fails { Error } {
+    let plain: [u8] = name
+    if plain.len() > 100 || !std.bytes.is_ascii(plain) { fail other("write tar header: unsupported file name $name") }
+    let head = std.bytes.Bytes.with_capacity(TAR_BLOCK)
+    head.push_str(name)
+    pad(mut head, 100)
+    push_octal(mut head, mode, 7)
+    push_octal(mut head, 0, 7)
+    push_octal(mut head, 0, 7)
+    push_octal(mut head, data.len(), 11)
+    push_octal(mut head, 0, 11)
+    // The checksum counts itself as spaces.
+    head.push_str("        0")
+    pad(mut head, 257)
+    head.push_str("ustar\0")
+    head.push_str("00")
+    pad(mut head, 329)
+    push_octal(mut head, 0, 7)
+    push_octal(mut head, 0, 7)
+    pad(mut head, TAR_BLOCK)
+    let sum: u64 = 0
+    let bytes: [u8] = head
+    for b in bytes { sum += b.to_u64() }
+    let check = std.bytes.Bytes.new()
+    push_octal(mut check, sum, 6)
+    tar.push_bytes(bytes[..148])
+    tar.push_bytes(check)
+    tar.push_bytes(bytes[155..])
+    tar.push_bytes(data)
+    while tar.len() % TAR_BLOCK != 0 { tar.push(0) }
+}
+
+priv fn end_tar(mut tar: Vec<u8>) { for _ in 0..TAR_BLOCK * 2 { tar.push(0) } }
+
+priv fn pad(mut head: std.bytes.Bytes, to: u64) { while head.len() < to { head.push_byte(0) } }
+
+/// `n` in `digits` octal digits and a zero byte.
+priv fn push_octal(mut head: std.bytes.Bytes, n: u64, digits: u64) {
+    for i in 0..digits { head.push_byte('0' + (n >> ((digits - 1 - i) * 3) & 7).to_u8()) }
+    head.push_byte(0)
+}
+
+/// Uploads the archive through the provider, or in pieces through commands if that fails.
+priv fn upload_archive(limit: Limit, creds: Map<str, str>, inst: nova.protocol.SandboxInstance, path: str, data: [u8])
+    needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let sent = match inst.provider_id {
+        .Boat => try boat_upload(limit, creds, inst.id, path, data),
+        _ => try docker_upload(limit, creds, inst.id, path, data),
+    }
+    if sent is .Ok(_) { return }
+    let text = std.enc.base64_str(data, .Standard)
+    let to = shell_quote(path)
+    let coded = shell_quote("$path.b64")
+    upload_step(limit, creds, inst, "rm -f $to $coded && : > $coded", 15, "prepare base64 upload failed")?
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min<u64>(at + UPLOAD_CHUNK, text.len())
+        upload_step(limit, creds, inst, "printf '%s' ${shell_quote(text[at..end])} >> $coded", 30, "write upload chunk failed")?
+        at = end
+    }
+    upload_step(limit, creds, inst, "base64 -d $coded > $to && rm -f $coded", 30, "decode uploaded archive failed")?
+}
+
+priv fn upload_step(limit: Limit, creds: Map<str, str>, inst: nova.protocol.SandboxInstance, command: str, seconds: i64, what: str)
+    needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let r = provider_exec(limit, creds, inst, nova.protocol.SandboxExecParams { command: command.clone(), timeout_seconds: seconds })?
+    if r.exit_code != 0 { fail other("$what (exit ${r.exit_code}): ${r.stderr.trim()}") }
+}

@@ -1,0 +1,112 @@
+/// Copies of boat.dev VMs.
+namespace nova.sandbox
+
+/// How long deleting a copy that can't be kept may take.
+priv const CLEANUP_MS: u64 = 15_000
+
+/// Copies a VM and names the copy `name`. A running VM is copied from a snapshot verified after this
+/// call. The copy is private, or it's deleted again and this fails.
+priv fn boat_fork(limit: Limit, creds: Map<str, str>, raw_id: str, name: str) -> nova.protocol.SandboxInstance
+    needs { Sandboxes, Web, std.sys.Clock, std.sys.Random } fails { Error } {
+    let id = boat_id(creds, raw_id)?
+    let asked_at = nova.protocol.Time.now()
+    let source = boat_wait_archived(limit, creds, id)?
+    if same_word(meta(source, "visibility"), "shared") {
+        fail other("cannot fork shared organization boat sandbox $id: Boat fork cannot guarantee private visibility; unshare the source sandbox first")
+    }
+    if source.state == STATE_RUNNING || source.state == STATE_STARTING { boat_wait_snapshot(limit, creds, source, asked_at)? }
+
+    let body = BoatFork {
+        no_env: true,
+        monitoring: .Some(false),
+        ttl_seconds: .Some(DEFAULT_BOAT_TTL_SECONDS),
+        labels: boat_labels(managed_labels(Map.new())),
+    }
+    let ask = boat_request(creds, .Post, "/sandboxes/${path_escape(id)}/fork", .Some(nova.protocol.encode(body)), [("Idempotency-Key", new_uuid()?)])
+    let made = try { ask_json<BoatAction>(limit, ask)? } catch {
+        e => {
+            // boat.dev no longer has the disk to copy.
+            if std.text.ascii_lower_str("${e.code} ${e.message}").contains("snapshot_data_expired") {
+                fail err(.SandboxNotFound, "sandbox not found: ${e.message}")
+            }
+            fail e
+        },
+    }
+    let now = nova.protocol.Time.now()
+    let copy = match made.sandbox {
+        .Some(sb) => boat_instance(sb),
+        .None => nova.protocol.SandboxInstance { provider_id: .Boat, state: boat_state(made.status), created_at: now, updated_at: now },
+    }
+    if copy.id.is_empty() { copy.id = made.id.trim() }
+    if copy.id.is_empty() { fail other("boat /fork response missing sandbox id") }
+
+    let kept = boat_keep_private(limit, creds, source, copy)?
+    let new_name = boat_name(name)
+    if new_name.is_empty() { return kept }
+    // The fork request takes no name.
+    let update = nova.protocol.encode(BoatUpdate { name: new_name.clone() })
+    match try ask_json<BoatInfo>(limit, boat_request(creds, .Patch, "/sandboxes/${path_escape(kept.id)}", .Some(update), [])) {
+        .Ok(done) => if !done.sandbox.id.is_empty() { return boat_instance(done.sandbox) },
+        .Err(_) => (),
+    }
+    if kept.name.is_empty() { kept.name = new_name }
+    kept
+}
+
+/// Makes sure nobody else in an organization sees the new `copy`, and deletes it if that fails.
+priv fn boat_keep_private(
+    limit: Limit, creds: Map<str, str>, source: nova.protocol.SandboxInstance, copy: nova.protocol.SandboxInstance,
+) -> nova.protocol.SandboxInstance needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    let id = copy.id.clone()
+    errdefer boat_delete_quiet(creds, id)
+    let cur = copy.clone()
+    // The reply to a fork can leave the visibility out.
+    if meta(cur, "visibility").trim().is_empty() {
+        cur = try { boat_get(limit, creds, id)? } catch { e => fail wrap("failed to verify forked boat sandbox $id visibility", e) }
+        if cur.id.is_empty() { cur.id = id.clone() }
+    }
+    let seen = meta(cur, "visibility")
+    let in_org = !meta(source, "teamId").is_empty() || !meta(cur, "teamId").is_empty() || !cred(creds, CRED_ORG).is_empty() || same_word(seen, "shared")
+    if !in_org || same_word(seen, "private") { return cur }
+
+    try {
+        let _ = ask_raw(limit, boat_request(creds, .Post, "/sandboxes/${path_escape(id)}/unshare", .Some("{}"), []))?
+    } catch { e => fail wrap("failed to make forked boat sandbox $id private", e) }
+    cur = try { boat_get(limit, creds, id)? } catch { e => fail wrap("failed to confirm private visibility on forked boat sandbox $id", e) }
+    if cur.id.is_empty() { cur.id = id.clone() }
+    seen = meta(cur, "visibility")
+    if !same_word(seen, "private") {
+        fail other("forked boat organization sandbox $id did not confirm private visibility (got ${nova.protocol.go_quoted(seen)})")
+    }
+    cur
+}
+
+/// Deletes a VM on the way out, whatever happened to the caller's own limit.
+priv fn boat_delete_quiet(creds: Map<str, str>, id: str) needs { Sandboxes, Web, std.sys.Clock } {
+    let _ = try boat_delete(within(Limit {}, CLEANUP_MS), creds, id)
+}
+
+/// When boat.dev last verified a snapshot of the VM's disk.
+priv fn verified_at(sb: nova.protocol.SandboxInstance) -> nova.protocol.Time {
+    let at = read_time(meta(sb, "snapshotVerifiedAt"))
+    if at.is_zero() { read_time(meta(sb, "snapshotCompletedAt")) } else { at }
+}
+
+priv fn boat_wait_snapshot(limit: Limit, creds: Map<str, str>, source: nova.protocol.SandboxInstance, since: nova.protocol.Time)
+    needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    let timing = Sandboxes.options().timing
+    let wait = within(limit, timing.fork_snapshot_ms)
+    let cur = source.clone()
+    loop {
+        let at = verified_at(cur)
+        if !at.is_zero() && !at.before(since) { return }
+        try { pause(wait, timing.lifecycle_poll_ms)? } catch {
+            e => fail wrap("boat did not verify snapshot for sandbox ${source.id} in time to fork with latest changes", e),
+        }
+        match try boat_get(wait, creds, source.id) {
+            .Ok(next) => cur = next.clone(),
+            // A refusal stays one; anything else may pass.
+            .Err(e) => if (e.status >= 400 && e.status < 500 && e.status != 429) || is_over(wait) { fail e.clone() },
+        }
+    }
+}

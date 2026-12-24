@@ -1,0 +1,181 @@
+/// Starting `novad` in a sandbox.
+namespace nova.sandbox
+
+/// The variable with the token clients have to send.
+priv const REMOTE_TOKEN_ENV: str = "NOVA_REMOTE_TOKEN"
+/// Where `novad` and the agents it starts find their tools.
+priv const REMOTE_PATH: str = "$$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$$PATH"
+priv const SETUP_LABEL: str = "Setting up sandbox daemon"
+priv const WAIT_LABEL: str = "Waiting for daemon readiness"
+
+pub struct Bootstrap {
+    pub inst: nova.protocol.SandboxInstance
+    /// A Linux `novad`; `""` finds one.
+    pub novad: str = ""
+    /// What clients send to the new daemon.
+    pub token: str
+    pub port: i64 = NOVAD_PORT
+    /// Variables for `novad`. They're never installed, so a saved disk doesn't have them, and
+    /// `GH_TOKEN` is kept out of errors and progress.
+    pub env: Map<str, str> = Map.new()
+}
+
+/// Installs `novad` in a running sandbox unless it's there, starts it, waits until it's ready and
+/// returns how to reach it. `creds` come from [[Sandboxes.creds]].
+pub fn bootstrap_novad(creds: Map<str, str>, how: Bootstrap) -> EndpointInfo needs { Io, Progress } fails { Error } {
+    let secret = how.env.get_cloned_str("GH_TOKEN") ?? ""
+    if secret.is_empty() { return bootstrap(creds, how)? }
+    try { provide { ScrubbedProgress(secret.clone()) } { bootstrap(creds, how)? } } catch {
+        e => fail Error { message: scrub(e.message, secret), ..e },
+    }
+}
+
+priv fn setup_progress(detail: str, phase: str) needs { Progress } { Progress.report("bootstrap_novad", SETUP_LABEL, detail, phase) }
+
+priv fn bootstrap(creds: Map<str, str>, how: Bootstrap) -> EndpointInfo needs { Io, Progress } fails { Error } {
+    if how.inst.id.trim().is_empty() { fail other("sandbox instance ID is required") }
+    let token = how.token.trim()
+    if token.is_empty() { fail other("remote token is required to bootstrap novad") }
+    let port = if how.port <= 0 { NOVAD_PORT } else { how.port }
+    setup_progress("Checking novad installation…", "running")
+    let ep = try { launch(creds, how, token, port)? } catch {
+        e => {
+            setup_progress(e.message, "error")
+            fail e
+        },
+    }
+    setup_progress("novad started", "done")
+
+    Progress.report("wait_healthz", WAIT_LABEL, "Polling /healthz…", "running")
+    try { wait_healthy(creds, how.inst, ep, port)? } catch {
+        why => {
+            let e = wrap("wait for novad /healthz", why)
+            Progress.report("wait_healthz", WAIT_LABEL, e.message, "error")
+            fail e
+        },
+    }
+    Progress.report("wait_healthz", WAIT_LABEL, "Daemon ready", "done")
+    ep
+}
+
+priv fn launch(creds: Map<str, str>, how: Bootstrap, token: str, port: i64) -> EndpointInfo needs { Io, Progress } fails { Error } {
+    let limit = Limit {}
+    let bundle = local_bundle(limit, sandbox_arch(limit, creds, how.inst), how.novad)?
+    let check = nova.protocol.SandboxExecParams { command: version_check(bundle.fingerprint, !bundle.sqlite.is_empty()), timeout_seconds: 15 }
+    if (try provider_exec(limit, creds, how.inst, check)) is .Ok(r) && r.exit_code == 0 {
+        setup_progress("Reusing pre-installed novad", "running")
+    } else {
+        setup_progress("Uploading novad + SQLite runtime…", "running")
+        install_bundle(limit, creds, how.inst, bundle)?
+    }
+
+    // boat.dev relays to the loopback, which keeps the port off the VM's public address.
+    let host = if how.inst.provider_id is .Boat { "127.0.0.1" } else { "0.0.0.0" }
+    setup_progress("Starting novad daemon…", "running")
+    let env: Map<str, str> = Map.new()
+    how.env.for_each { k, v => if is_env_name(k) { env.insert(k.clone(), v.clone()) } }
+    env.insert(REMOTE_TOKEN_ENV.clone(), token.clone())
+    let params = nova.protocol.SandboxExecParams { command: launch_command(token, "$host:$port"), env, timeout_seconds: 30, detached: true }
+    let r = try { provider_exec(limit, creds, how.inst, params)? } catch { e => fail wrap("start novad inside sandbox", e) }
+    if r.exit_code != 0 { fail other("start novad failed (exit ${r.exit_code}): ${r.stderr.trim()}") }
+    try { provider_endpoint(limit, creds, how.inst.provider_id, how.inst.id, port)? } catch {
+        e => fail wrap("resolve sandbox endpoint for port $port", e),
+    }
+}
+
+/// Writes the token's file, copies the agents' sign-ins, ends an older `novad` and starts the new one
+/// in the background. `IS_SANDBOX` lets Claude Code skip permissions as root.
+priv fn launch_command(token: str, listen: str) -> str {
+    let data = REMOTE_DATA
+    let steps: Vec<str> = [
+        "export PATH=\"$REMOTE_PATH\" IS_SANDBOX=1 && ",
+        "mkdir -p $data && umask 077 && printf '%s' ${shell_quote(std.enc.base64_str(token, .Standard))} | base64 -d > $data/remote-token && chmod 600 $data/remote-token && ",
+        "{ $HOST_AUTH_SCRIPT; NOVAD_BIN=$REMOTE_BIN/novad; [ -x \"$$NOVAD_BIN\" ] || NOVAD_BIN=\"$$(command -v novad 2>/dev/null || echo $REMOTE_BIN/novad)\"; ",
+        "NOVAD_DIR=\"$$(dirname \"$$NOVAD_BIN\")\"; ",
+        "if [ -f \"$$NOVAD_DIR/libSqlitecore.so\" ]; then export MYGO_NATIVE_SQLITECORE=\"$$NOVAD_DIR/libSqlitecore.so\" LD_LIBRARY_PATH=\"$$NOVAD_DIR$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}\"; fi; ",
+        "(pkill -f '[n]ovad daemon' 2>/dev/null || true); ",
+        "nohup \"$$NOVAD_BIN\" daemon --data-dir $data --listen ${shell_quote(listen)} --remote-token-file $data/remote-token >$data/novad.log 2>&1 </dev/null & }",
+    ]
+    std.text.join(steps, "")
+}
+
+/// The sandbox's architecture, asked for when the provider doesn't say.
+priv fn sandbox_arch(limit: Limit, creds: Map<str, str>, inst: nova.protocol.SandboxInstance) -> str needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs } {
+    if known_arch(inst.arch) is .Some(arch) { return arch }
+    match try provider_exec(limit, creds, inst, nova.protocol.SandboxExecParams { command: "uname -m", timeout_seconds: 10 }) {
+        .Ok(r) => if r.exit_code == 0 { linux_arch(r.stdout) } else { "amd64" },
+        .Err(_) => "amd64",
+    }
+}
+
+/// Waits until the new daemon says it's ready. A failure has the end of its log.
+priv fn wait_healthy(creds: Map<str, str>, inst: nova.protocol.SandboxInstance, ep: EndpointInfo, port: i64)
+    needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let timing = Sandboxes.options().timing
+    let wait = within(Limit {}, timing.health_wait_ms)
+    let last: str = ""
+    loop {
+        match try probe_health(wait, creds, inst, ep, port) {
+            .Ok(_) => return,
+            // Running out of time says less than what went wrong before.
+            .Err(e) => if last.is_empty() || !(e.kind is .TimedOut | .Cancelled) || !is_over(wait) { last = e.message.clone() },
+        }
+        match try pause(wait, timing.health_poll_ms) {
+            .Ok(_) => (),
+            .Err(over) => {
+                let log = if over.kind is .TimedOut { log_tail(creds, inst) } else { "" }
+                let detail = if last.is_empty() { "" } else { "last error: $last" }
+                if !log.is_empty() { detail = "${if detail.is_empty() { "" } else { "$detail; " }}novad.log tail: $log" }
+                fail Error { message: if detail.is_empty() { over.message.clone() } else { "${over.message} ($detail)" }, ..over.clone() }
+            },
+        }
+    }
+}
+
+priv fn log_tail(creds: Map<str, str>, inst: nova.protocol.SandboxInstance) -> str needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs } {
+    let params = nova.protocol.SandboxExecParams { command: "tail -n 20 $REMOTE_DATA/novad.log 2>/dev/null || true", timeout_seconds: 5 }
+    match try provider_exec(within(Limit {}, 5_000), creds, inst, params) {
+        .Ok(r) => first_non_empty([r.stdout.clone(), r.stderr.clone()]),
+        .Err(_) => "",
+    }
+}
+
+priv fn probe_health(limit: Limit, creds: Map<str, str>, inst: nova.protocol.SandboxInstance, ep: EndpointInfo, port: i64)
+    needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if !ep.http_url.is_empty() && !(ep.transport is .SshTunnel) { return probe_url(limit, ep)? }
+    // Only the sandbox itself can reach it.
+    let url = "http://127.0.0.1:$port/healthz"
+    let params = nova.protocol.SandboxExecParams { command: "curl -fsS $url 2>/dev/null || wget -qO- $url", timeout_seconds: 5 }
+    let r = provider_exec(limit, creds, inst, params)?
+    if r.exit_code != 0 || !says_ready(r.stdout) { fail other("in-sandbox /healthz exit=${r.exit_code} stderr=${r.stderr.trim()}") }
+}
+
+priv fn probe_url(limit: Limit, ep: EndpointInfo) needs { Web, std.sys.Clock } fails { Error } {
+    let u = parse_go_url(ep.http_url) ?? fail other("invalid endpoint HTTPURL")
+    add_path(mut u, "/healthz")
+    let query = parse_query(u.query)
+    ep.query_params.for_each { k, v => if query_value(query, k).is_empty() {
+        query.retain { q => q.0 != k }
+        query.push((k.clone(), v.clone()))
+    } }
+    u.query = encode_query(query)
+    let headers: Vec<(str, str)> = []
+    ep.headers.for_each { k, v => if !v.trim().is_empty() { headers.push((k.clone(), v.clone())) } }
+    let reply = try { Web.send(WebRequest { url: url_text(u), headers, deadline_ns: within(limit, 5_000).at_ns, max_reply: 1_048_576 })? } catch {
+        // Without the query, which can hold a token.
+        e => fail wrap("Get ${nova.protocol.go_quoted(redact_url(url_text(u)))}", e),
+    }
+    if reply.broken is .Some(e) { fail e }
+    if reply.status != 200 { fail other("GET /healthz returned status ${reply.status}") }
+    if !says_ready(std.text.from_utf8_lossy(reply.body)) { fail other("GET /healthz reported not ready") }
+}
+
+/// Whether a `/healthz` body means ready: `ready`, else `ok`, else anything.
+priv fn says_ready(body: str) -> bool {
+    if body.trim().is_empty() { return true }
+    let status = nova.protocol.decode<nova.protocol.HealthStatus>(body) ?? return true
+    if status.ready { return true }
+    let doc = std.json.decode_value_bytes(body, std.json.MAX_DEPTH) ?? return true
+    if doc.get_view("ready") is .Some(_) { return false }
+    match doc.get_view("ok") { .Some(.Bool(ok)) => ok, _ => true }
+}

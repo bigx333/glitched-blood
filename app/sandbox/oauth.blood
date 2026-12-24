@@ -1,0 +1,500 @@
+/// Signing in to boat.dev: by entering a code on its site, or in a browser with a registered client
+/// (OAuth 2 with PKCE).
+///
+/// [[BoatAuth.start]] returns at once. The daemon keeps [[BoatAuth.run]] going, which waits for the
+/// code to be entered or for the browser to come back, and stores the tokens.
+namespace nova.sandbox
+
+/// Where the browser returns to, when the port is free. It can be registered at boat.dev.
+pub const BOAT_CALLBACK_PORT: u16 = 27481
+pub const BOAT_CALLBACK_PATH: str = "/api/boat/callback"
+pub const MODE_CLAIM: str = "claim"
+pub const MODE_PKCE: str = "pkce"
+
+priv const FLOW_MS: u64 = 600_000
+priv const MAX_CLAIM_MS: u64 = 1_800_000
+priv const CLAIM_POLL_MS: u64 = 5_000
+priv const MAX_CLAIM_POLL_MS: u64 = 30_000
+/// Failures in a row that end a sign-in.
+priv const MAX_CLAIM_FAILURES: u64 = 4
+/// How long the callback page stays up after a sign-in, for a reload.
+priv const CALLBACK_LINGER_MS: u64 = 500
+priv const CLAIM_EXPIRED: str = "Boat sign-in code expired. Get a new code to try again."
+priv const SUPERSEDED: str = "Boat sign-in was cancelled or superseded"
+
+/// How to sign in. Without a `mode`, a client id given here, or one that is configured when there is
+/// no `email`, means PKCE.
+pub struct SignIn {
+    /// `""`, [[MODE_CLAIM]] or [[MODE_PKCE]].
+    pub mode: str = ""
+    pub email: str = ""
+    pub client_id: str = ""
+    pub client_secret: str = ""
+    pub base_url: str = ""
+    pub org: str = ""
+    /// PKCE: the client's own callback, which hands its query to [[BoatAuth.complete]]. Without one,
+    /// the daemon listens itself.
+    pub redirect_uri: str = ""
+    /// PKCE: the loopback port to listen on instead of [[BOAT_CALLBACK_PORT]] or any free one.
+    pub callback_port: Option<u16> = .None
+}
+
+/// What the browser came back with.
+pub struct Callback {
+    pub state: str = ""
+    pub code: str = ""
+    pub error: str = ""
+    pub error_description: str = ""
+}
+
+/// The sign-in without its secrets.
+@derive(Eq, Show, nova.protocol.Wire)
+pub struct BoatOAuthStatus {
+    pub client_configured: bool = false
+    pub connected: bool = false
+    @nova.protocol.Wire(omitempty: true) pub revoked: bool = false
+    @nova.protocol.Wire(omitempty: true) pub pending: bool = false
+    @nova.protocol.Wire(omitempty: true) pub flow_id: u64 = 0
+    @nova.protocol.Wire(omitempty: true) pub mode: str = ""
+    @nova.protocol.Wire(omitempty: true) pub auth_url: str = ""
+    @nova.protocol.Wire(omitempty: true) pub verification_uri: str = ""
+    @nova.protocol.Wire(omitempty: true) pub user_code: str = ""
+    @nova.protocol.Wire(omitempty: true) pub code_expires_at: Option<nova.protocol.Time> = .None
+    @nova.protocol.Wire(omitempty: true) pub interval_seconds: i64 = 0
+    @nova.protocol.Wire(omitempty: true) pub redirect_uri: str = ""
+    @nova.protocol.Wire(omitempty: true) pub login: str = ""
+    @nova.protocol.Wire(omitempty: true) pub email: str = ""
+    @nova.protocol.Wire(omitempty: true) pub expires_at: Option<nova.protocol.Time> = .None
+    @nova.protocol.Wire(omitempty: true) pub last_error: str = ""
+}
+
+/// The client id and secret to use, or `""`.
+priv fn client_of(creds: Map<str, str>, given: SignIn) -> (str, str) needs { Sandboxes } {
+    let env = Sandboxes.options().env
+    (
+        first_non_empty([given.client_id.clone(), cred(creds, CRED_OAUTH_CLIENT_ID), env_value(env, "BOAT_OAUTH_CLIENT_ID")]),
+        first_non_empty([given.client_secret.clone(), cred(creds, CRED_OAUTH_CLIENT_SECRET), env_value(env, "BOAT_OAUTH_CLIENT_SECRET")]),
+    )
+}
+
+/// Where things stand: connected, waiting for the user, or failed.
+pub fn BoatAuth.status() -> BoatOAuthStatus needs { Sandboxes, Secrets, BoatAuth, std.sys.Clock } {
+    let f = BoatAuth.snapshot()
+    describe_flow(Secrets.get(.Boat) ?? Map.new(), f)
+}
+
+priv fn describe_flow(creds: Map<str, str>, f: FlowState) -> BoatOAuthStatus needs { Sandboxes, std.sys.Clock } {
+    let revoked = is_revoked(creds)
+    let ends = read_time(cred(creds, CRED_TOKEN_EXPIRES_AT))
+    let out = BoatOAuthStatus {
+        client_configured: !client_of(creds, SignIn {}).0.is_empty(),
+        connected: !revoked && !(cred(creds, CRED_ACCESS_TOKEN).is_empty() && cred(creds, CRED_REFRESH_TOKEN).is_empty() && cred(creds, CRED_IDENTITY_ASSERTION).is_empty()),
+        revoked,
+        login: cred(creds, CRED_OAUTH_LOGIN),
+        email: cred(creds, CRED_OAUTH_EMAIL),
+        expires_at: if ends.is_zero() { .None } else { .Some(ends) },
+        last_error: f.last_error.clone(),
+    }
+    if f.pending is .Some(p) && nova.protocol.Time.now().before(p.expires_at) {
+        out.pending = true
+        out.flow_id = p.gen
+        out.mode = if p.pkce { MODE_PKCE } else { MODE_CLAIM }
+        out.auth_url = p.auth_url.clone()
+        out.verification_uri = p.verification_uri.clone()
+        out.user_code = p.user_code.clone()
+        out.redirect_uri = p.redirect_uri.clone()
+        if !p.pkce {
+            out.code_expires_at = .Some(p.expires_at)
+            if p.poll_ms > 0 { out.interval_seconds = std.num.max<i64>(1, (p.poll_ms / 1000).to_i64()) }
+        }
+    } else if !f.last_error.is_empty() { out.flow_id = f.last_error_gen }
+    out
+}
+
+/// Starts a sign-in, ending one under way, and says what the user has to do.
+pub fn BoatAuth.start(how: SignIn) -> BoatOAuthStatus
+    needs { Sandboxes, Secrets, BoatAuth, Web, std.sys.Clock, std.sys.Net, std.sys.Random } fails { Error } {
+    let limit = Limit {}
+    lock_creds(limit)?
+    // Under the lock, so that changing the API's address can't fall in between.
+    let begun = try begin_flow(how)
+    BoatAuth.unlock_creds()
+    let (creds, f) = begun?
+    if f.pkce { start_browser(how, creds, f)? } else { start_claim(limit, creds, f)? }
+}
+
+priv fn begin_flow(how: SignIn) -> (Map<str, str>, Flow) needs { Sandboxes, Secrets, BoatAuth, std.sys.Clock, std.sys.Net } fails { Error } {
+    let creds = Secrets.get(.Boat) ?? Map.new()
+    let (client_id, client_secret) = client_of(creds, how)
+    let email = how.email.trim()
+    let pkce = match std.text.ascii_lower_str(how.mode.trim()) {
+        "claim" => false,
+        "pkce" => true,
+        _ => !how.client_id.trim().is_empty() || (email.is_empty() && !client_id.is_empty()),
+    }
+    if pkce {
+        if client_id.is_empty() { fail no_client_id() }
+    } else {
+        if email.is_empty() { email = cred(creds, CRED_OAUTH_EMAIL) }
+        if !is_email(email) { fail err(.EmailRequired, "enter your boat.dev email address to sign in") }
+    }
+    let (gen, old) = BoatAuth.reserve()
+    close_listener(old)
+    let f = Flow {
+        gen,
+        pkce,
+        email,
+        client_id,
+        client_secret,
+        base_url: base_url_of(creds, how.base_url, DEFAULT_BOAT_URL),
+        org: first_non_empty([how.org.clone(), cred(creds, CRED_ORG)]),
+        expires_at: nova.protocol.Time {},
+        ends_ns: 0,
+    }
+    (creds, f)
+}
+
+priv fn start_claim(limit: Limit, creds: Map<str, str>, begun: Flow) -> BoatOAuthStatus
+    needs { Sandboxes, BoatAuth, Web, std.sys.Clock } fails { Error } {
+    let f = begun.clone()
+    let code = try {
+        let got = request_claim(within(limit, OAUTH_REQUEST_MS), f.base_url, f.email)?
+        got.verification_uri = check_verification_uri(f.base_url, got.verification_uri)?
+        if got.claim_token.is_empty() || got.user_code.is_empty() { fail other("Boat returned an incomplete sign-in challenge") }
+        got
+    } catch {
+        e => {
+            BoatAuth.note_error(f.gen, e.message)
+            fail e
+        },
+    }
+    let ttl = if code.expires_in > 0 { std.num.min<u64>(std.u64.saturating_mul(code.expires_in.to_u64(), 1000), MAX_CLAIM_MS) } else { FLOW_MS }
+    let asked = Sandboxes.options().timing.claim_poll_ms
+    f.poll_ms = if asked > 0 { asked }
+        else if code.interval > 0 { std.num.min<u64>(std.u64.saturating_mul(code.interval.to_u64(), 1000), MAX_CLAIM_POLL_MS) }
+        else { CLAIM_POLL_MS }
+    f.auth_url = code.verification_uri.clone()
+    f.verification_uri = code.verification_uri.clone()
+    f.user_code = code.user_code.clone()
+    f.claim_token = code.claim_token.clone()
+    set_end(mut f, ttl)
+    if !BoatAuth.publish(f, .None) { fail other(SUPERSEDED.clone()) }
+    describe_flow(creds, FlowState { gen: f.gen, pending: .Some(f) })
+}
+
+priv fn set_end(mut f: Flow, ms: u64) needs { std.sys.Clock } {
+    f.expires_at = nova.protocol.Time.now().add_nanos((ms * NS_PER_MS).to_i64())
+    f.ends_ns = within(Limit {}, ms).at_ns
+}
+
+priv fn start_browser(how: SignIn, creds: Map<str, str>, begun: Flow) -> BoatOAuthStatus
+    needs { Sandboxes, BoatAuth, std.sys.Clock, std.sys.Net, std.sys.Random } fails { Error } {
+    let f = begun.clone()
+    f.state = random_base64(32)?
+    f.verifier = random_base64(48)?
+    f.redirect_uri = how.redirect_uri.trim()
+    let listener: Option<i32> = .None
+    if f.redirect_uri.is_empty() {
+        let (fd, uri) = listen_for_callback(how.callback_port)?
+        listener = .Some(std.os.into_raw(move fd))
+        f.redirect_uri = uri
+    }
+    f.auth_url = authorization_url(f.base_url, f.client_id, f.redirect_uri, f.state, pkce_challenge(f.verifier))
+    set_end(mut f, FLOW_MS)
+    if !BoatAuth.publish(f, listener) {
+        close_listener(listener)
+        fail other(SUPERSEDED.clone())
+    }
+    describe_flow(creds, FlowState { gen: f.gen, pending: .Some(f) })
+}
+
+/// The page that asks the user to let Nova in.
+priv fn authorization_url(base_url: str, client_id: str, redirect_uri: str, state: str, challenge: str) -> str {
+    let query: Vec<(str, str)> = [
+        ("response_type", "code"), ("client_id", client_id.trim()), ("redirect_uri", redirect_uri.clone()), ("scope", all_scopes()),
+        ("state", state.clone()), ("code_challenge", challenge.clone()), ("code_challenge_method", "S256"),
+    ]
+    "${boat_origin(base_url)}/api/boat/oauth2/authorize?${encode_query(query)}"
+}
+
+priv fn random_base64(bytes: u64) -> str needs { std.sys.Random } fails { Error } { std.enc.base64_str(random_bytes(bytes)?, .UrlNoPad) }
+
+priv fn pkce_challenge(verifier: str) -> str { std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad) }
+
+/// Listens on this machine for the browser's return: on `port`, else on [[BOAT_CALLBACK_PORT]] or any
+/// free one. Returns the socket and the redirect URI for it.
+pub fn listen_for_callback(port: Option<u16>) -> (std.os.Fd, str) needs { std.sys.Net } fails { Error } {
+    let first = try http.listen(port ?? BOAT_CALLBACK_PORT)
+    let bound = match move first {
+        .Ok(fd) => move fd,
+        .Err(e) => {
+            if port is .Some(_) { fail other("bind boat oauth loopback listener: ${file_error("listen", "127.0.0.1", e.kind).message}") }
+            http.listen(0) catch {
+                std.sys.IoError { kind, .. } => fail other("bind boat oauth loopback listener: ${file_error("listen", "127.0.0.1", kind).message}"),
+            }
+        },
+    }
+    match try std.sys.Net.local_port(bound) {
+        .Ok(n) => (move bound, "http://127.0.0.1:$n$BOAT_CALLBACK_PATH"),
+        .Err(_) => {
+            let _ = try std.sys.Net.close(move bound)
+            fail other("bind boat oauth loopback listener: no port")
+        },
+    }
+}
+
+/// Finishes a PKCE sign-in with what a client's own callback received.
+pub fn BoatAuth.complete(back: Callback) -> BoatOAuthStatus needs { Sandboxes, Secrets, BoatAuth, Web, std.sys.Clock } fails { Error } {
+    let expired = "this Boat sign-in link expired or did not match; start connecting Boat again from Glitched Nova Settings"
+    let f = BoatAuth.snapshot().pending ?? fail other(expired)
+    if nova.protocol.Time.now().after(f.expires_at) || !std.crypto.ct_eq(back.state, f.state) { fail other(expired) }
+    match BoatAuth.claim(f.gen) {
+        .Ours => finish_browser(f, back)?,
+        // A code works once: trading it again would end the session it gave.
+        .Taken => (),
+        .Gone => fail other(expired),
+    }
+    BoatAuth.status()
+}
+
+/// Trades the browser's code for tokens and stores them. The flow has been claimed.
+priv fn finish_browser(f: Flow, back: Callback) needs { BoatAuth, Web, std.sys.Clock } fails { Error } {
+    let refused = back.error.trim()
+    let problem = if !refused.is_empty() { first_non_empty([back.error_description.clone(), "Boat sign-in was declined ($refused)."]) }
+        else if back.code.trim().is_empty() { "Boat did not return an authorization code." } else { "" }
+    if !problem.is_empty() {
+        end_flow(f, problem)
+        fail other(problem)
+    }
+    let limit = within(Limit {}, OAUTH_REQUEST_MS)
+    let tokens = try { exchange_code(limit, f, back.code.trim())? } catch {
+        e => {
+            end_flow(f, e.message)
+            fail e
+        },
+    }
+    let (login, email) = fetch_profile(limit, f.base_url, tokens.access_token) ?? ("", "")
+    let grant = Grant {
+        tokens,
+        client_id: f.client_id.clone(),
+        client_secret: f.client_secret.clone(),
+        base_url: f.base_url.clone(),
+        org: f.org.clone(),
+        login,
+        email,
+    }
+    if !commit_flow(f, grant)? {
+        fail other("this Boat sign-in was cancelled or superseded; start connecting Boat again from Glitched Nova Settings")
+    }
+}
+
+/// Stores the tokens unless the flow has been cancelled. Waits for a renewal under way.
+priv fn commit_flow(f: Flow, grant: Grant) -> bool needs { BoatAuth, std.sys.Clock } fails { Error } {
+    lock_creds(Limit {})?
+    let done = try BoatAuth.commit(f.gen, grant)
+    BoatAuth.unlock_creds()
+    if !(done is .Ok(false)) { BoatAuth.notify() }
+    done?
+}
+
+priv fn end_flow(f: Flow, error: str) needs { BoatAuth } {
+    if BoatAuth.finish(f.gen, error) { BoatAuth.notify() }
+}
+
+/// Ends a sign-in under way.
+pub fn BoatAuth.stop() needs { BoatAuth, std.sys.Net } { close_listener(BoatAuth.cancel()) }
+
+/// Signs out: revokes the token at boat.dev, then forgets it. If boat.dev doesn't confirm, the
+/// credentials stay, for another try.
+pub fn BoatAuth.disconnect() needs { Sandboxes, Secrets, BoatAuth, Web, std.sys.Clock, std.sys.Net } fails { Error } {
+    BoatAuth.stop()
+    let limit = Limit {}
+    lock_creds(limit)?
+    defer BoatAuth.unlock_creds()
+    let creds = try { Secrets.get(.Boat)? } catch { e => fail wrap("read boat oauth credentials", e) }
+    let gen = BoatAuth.snapshot().gen
+    if !creds.is_empty() {
+        let refresh = cred(creds, CRED_REFRESH_TOKEN)
+        let access = cred(creds, CRED_ACCESS_TOKEN)
+        let base = cred(creds, CRED_BASE_URL)
+        try {
+            if !refresh.is_empty() { revoke_token(limit, base, refresh, "")? }
+            else if !access.is_empty() { revoke_token(limit, base, access, "access_token")? }
+        } catch {
+            e => {
+                BoatAuth.note_error(gen, e.message)
+                BoatAuth.notify()
+                fail wrap("revoke boat session", e)
+            },
+        }
+        let next = creds.clone()
+        forget_sign_in(mut next)
+        let _ = next.remove(CRED_API_KEY)
+        Secrets.set(.Boat, next)?
+    }
+    BoatAuth.note_error(gen, "")
+    BoatAuth.notify()
+}
+
+// The task behind a sign-in
+
+/// Finishes sign-ins as they are started, until the calling task is cancelled.
+pub fn BoatAuth.run() needs { Sandboxes, Secrets, BoatAuth, Web, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    while BoatAuth.next() is .Some(gen) {
+        let f = BoatAuth.snapshot().pending ?? continue
+        if f.gen != gen { continue }
+        race { drive_flow(f), wait_replaced(gen) }
+        let _ = BoatAuth.finish(gen, "")
+    }
+}
+
+/// Returns once another sign-in has started or this one was cancelled.
+priv fn wait_replaced(gen: u64) needs { BoatAuth, std.tasks.Tasks } {
+    while BoatAuth.snapshot().gen == gen {
+        if (try std.tasks.sleep(std.time.millis(50))) is .Err(_) { return }
+    }
+}
+
+priv fn drive_flow(f: Flow) needs { Sandboxes, Secrets, BoatAuth, Web, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if !f.pkce { return poll_claim(f) }
+    match BoatAuth.take_listener(f.gen) {
+        .Some(raw) => serve_callback(f, std.os.from_raw(raw)),
+        // A client listens; the flow only has to end in time.
+        .None => while is_waiting(f.gen) && (try pause(Limit { at_ns: f.ends_ns }, 200)) is .Ok(_) {},
+    }
+}
+
+priv fn is_waiting(gen: u64) -> bool needs { BoatAuth } { is_pending(BoatAuth.snapshot(), gen) }
+
+/// Asks whether the code has been entered until it has, or it ends.
+priv fn poll_claim(f: Flow) needs { Sandboxes, BoatAuth, Web, std.sys.Clock } {
+    let limit = Limit { at_ns: f.ends_ns }
+    let every = f.poll_ms
+    let fixed = Sandboxes.options().timing.claim_poll_ms > 0
+    let failures: u64 = 0
+    loop {
+        if (try pause(limit, every)) is .Err(e) {
+            if e.kind is .TimedOut { end_flow(f, CLAIM_EXPIRED) }
+            return
+        }
+        if !is_waiting(f.gen) { return }
+        match try redeem_claim(limit, f.base_url, f.claim_token) {
+            .Ok(tokens) => {
+                if BoatAuth.claim(f.gen) != .Ours { return }
+                // The code is spent, so its end no longer matters.
+                let (login, email) = fetch_profile(Limit {}, f.base_url, tokens.access_token) ?? ("", "")
+                let grant = Grant {
+                    tokens: tokens.clone(),
+                    base_url: f.base_url.clone(),
+                    org: f.org.clone(),
+                    login,
+                    email: first_non_empty([email, f.email.clone()]),
+                }
+                let _ = try commit_flow(f, grant)
+                return
+            },
+            .Err(e) => {
+                if std.tasks.scope_cancelled() { return }
+                if is_past(limit) || e.code == "expired_token" { return end_flow(f, CLAIM_EXPIRED) }
+                if e.code == "authorization_pending" {
+                    failures = 0
+                    continue
+                }
+                if e.code == "slow_down" || e.status == 429 { failures = 0 } else {
+                    failures += 1
+                    let passing = !(e.kind is .OAuth | .OAuthRevoked) || e.status >= 500
+                    if !passing || failures >= MAX_CLAIM_FAILURES { return end_flow(f, e.message) }
+                }
+                if !fixed { every = std.num.min<u64>(every + 5_000, MAX_CLAIM_POLL_MS) }
+            },
+        }
+    }
+}
+
+// The browser's return
+
+/// Serves the callback page until the sign-in has ended, and a moment longer.
+priv fn serve_callback(f: Flow, move fd: std.os.Fd) needs { Sandboxes, Secrets, BoatAuth, Web, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    defer { let _ = try std.sys.Net.close(move fd) }
+    let until: u64 = f.ends_ns
+    let ended = false
+    provide { CallbackPage(f.clone()) } {
+        let _: Option<()> = try http.serve_on(fd, http.ServeOptions { tick_ms: .Some(50), drain_ms: 500 }, { _ =>
+            if !ended && !is_waiting(f.gen) {
+                ended = true
+                until = within(Limit {}, CALLBACK_LINGER_MS).at_ns
+            }
+            if is_over(Limit { at_ns: until }) { .Stop } else { .Continue }
+        })
+    }
+}
+
+priv layer CallbackPage(move f: Flow): http.App needs { Sandboxes, Secrets, BoatAuth, Web, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, BOAT_CALLBACK_PATH, 0)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        answer_callback(f, parse_query(std.text.from_utf8_lossy(req.query())))
+    }
+}
+
+priv fn answer_callback(f: Flow, query: Vec<(str, str)>) -> http.Response needs { Sandboxes, Secrets, BoatAuth, Web, std.sys.Clock } {
+    let back = Callback {
+        state: query_value(query, "state"),
+        code: query_value(query, "code"),
+        error: query_value(query, "error"),
+        error_description: query_value(query, "error_description"),
+    }
+    if !std.crypto.ct_eq(back.state, f.state) {
+        return page(400, "Sign-in expired", "This Boat sign-in link expired or did not match. Start connecting Boat again from Glitched Nova Settings.", false)
+    }
+    // A reload must not trade the code again.
+    if BoatAuth.claim(f.gen) != .Ours {
+        return page(200, "Already connected", "Boat sign-in has already been processed. You can close this tab and return to Glitched Nova.", true)
+    }
+    if (try finish_browser(f, back)) is .Err(e) {
+        if !back.error.trim().is_empty() { return page(200, "Sign-in cancelled", e.message, false) }
+        return page(if back.code.trim().is_empty() { 400 } else { 502 }, "Sign-in failed", e.message, false)
+    }
+    let st = BoatAuth.status()
+    let who = first_non_empty([st.email.clone(), st.login.clone(), "your Boat account"])
+    page(200, "Connected to boat.dev", "Signed in as $who. You can close this tab and return to Glitched Nova.", true)
+}
+
+priv fn page(status: u16, title: str, message: str, ok: bool) -> http.Response {
+    http.Response.text(status, callback_html(title, message, ok))
+        .with_content_type("text/html; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+}
+
+/// The page the browser shows after a sign-in.
+pub fn callback_html(title: str, message: str, ok: bool) -> str {
+    let accent = if ok { "#16a34a" } else { "#dc2626" }
+    let head = html_escape(title)
+    """
+    <!doctype html>
+    <html lang="en">
+    <head>
+    <meta charset="utf-8">
+    <title>$head — Glitched Nova</title>
+    <style>
+      body { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; background: #0f1115; color: #f3f4f6; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+      .card { max-width: 420px; padding: 28px 32px; border-radius: 14px; background: #171a21; border: 1px solid rgba(255,255,255,0.08); box-shadow: 0 20px 50px rgba(0,0,0,0.45); }
+      .dot { display: inline-block; width: 10px; height: 10px; border-radius: 999px; background: $accent; margin-right: 10px; vertical-align: middle; }
+      h1 { font-size: 18px; margin: 0 0 10px; font-weight: 600; }
+      p { font-size: 14px; line-height: 1.5; color: #9ca3af; margin: 0; }
+    </style>
+    </head>
+    <body>
+      <div class="card">
+        <h1><span class="dot"></span>$head</h1>
+        <p>${html_escape(message)}</p>
+      </div>
+    </body>
+    </html>
+    """.trim()
+}
+
+/// Go's `html.EscapeString`.
+priv fn html_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("'", "&#39;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&#34;")
+}

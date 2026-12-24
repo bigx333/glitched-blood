@@ -1,0 +1,274 @@
+/// HTTP as the providers need it: Go's redirects, one deadline over all of them, replies cut at a
+/// size limit instead of refused, and Docker's Unix socket.
+namespace nova.sandbox
+
+/// Go's `http.Client{Timeout: 60 * time.Second}`.
+pub const DEFAULT_TIMEOUT_MS: u64 = 60_000
+priv const MAX_REPLY: u64 = 16_777_216
+priv const MAX_REDIRECTS: u64 = 10
+
+pub struct WebRequest {
+    pub method: http.Method = .Get
+    pub url: str
+    /// Connects to this Unix socket instead of the URL's host.
+    pub socket: str = ""
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+    /// When to give up, on `std.sys.Clock.now()`, redirects and body included.
+    pub deadline_ns: u64 = std.u64.MAX
+    /// The reply's body is cut off here.
+    pub max_reply: u64 = MAX_REPLY
+}
+
+pub struct WebReply {
+    pub status: i64
+    pub body: Vec<u8> = []
+    /// Why the body ended early, when it did.
+    pub broken: Option<Error> = .None
+}
+
+/// Sends requests. Any status is a reply; only transport problems, `TimedOut` and `Cancelled` fail.
+pub shareable service Web {
+    fn send(req: WebRequest) -> WebReply from {} fails { Error };
+}
+
+/// Provide `http.ClientFetch(WEB_HTTP)` for it.
+pub const WEB_HTTP: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+pub layer Web.Live: Web needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn send(req: WebRequest) -> WebReply fails { Error } { follow(req)? }
+}
+
+/// One answer, with where it redirects to.
+priv struct Hop {
+    reply: WebReply
+    location: Option<str> = .None
+}
+
+priv fn follow(req: WebRequest) -> WebReply
+    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let limit = Limit { at_ns: req.deadline_ns }
+    let cur = WebRequest { ..req.clone() }
+    let first_host = host_name((parse_go_url(req.url) ?? GoUrl {}).host)
+    for hops in 0..=MAX_REDIRECTS {
+        check_limit(limit)?
+        let got = one_hop(cur, limit)?
+        let to = match got.location { .Some(l) => l.clone(), .None => return got.reply.clone() }
+        if hops == MAX_REDIRECTS { fail other("stopped after 10 redirects") }
+        let base = http.parse_url(cur.url) ?? fail other("invalid URL")
+        let next = http.resolve_location(base, to) ?? fail other("failed to parse Location header \"$to\"")
+        cur.url = http.url_text(next)
+        if got.reply.status != 307 && got.reply.status != 308 {
+            if !(cur.method is .Get | .Head) { cur.method = .Get }
+            cur.body = []
+            cur.headers.retain { h => std.text.ascii_lower_str(h.0) != "content-type" }
+        }
+        // Go keeps credentials for the first host and its subdomains, whatever the scheme.
+        let host = host_name((parse_go_url(cur.url) ?? GoUrl {}).host)
+        if host != first_host && !host.ends_with(".$first_host") {
+            cur.headers.retain { h => !is_credential(h.0) }
+        }
+    }
+    fail other("stopped after 10 redirects")
+}
+
+priv fn is_credential(name: str) -> bool {
+    match std.text.ascii_lower_str(name) {
+        "authorization" | "www-authenticate" | "cookie" | "cookie2" | "proxy-authorization" | "proxy-authenticate" => true,
+        _ => false,
+    }
+}
+
+priv fn one_hop(req: WebRequest, limit: Limit) -> Hop
+    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let ms = if limit.at_ns == std.u64.MAX { 0 } else {
+        std.num.max<u64>(std.u64.saturating_sub(limit.at_ns, std.sys.Clock.now()) / NS_PER_MS, 1)
+    }
+    let out = http.ClientRequest.new(req.method, req.url)
+    // What Go sends by itself.
+    let agent: str = "Go-http-client/1.1"
+    for (name, value) in req.headers {
+        if std.text.ascii_lower_str(name) == "user-agent" { agent = value.clone() }
+        else { out = out.with_header(name, value) ?? fail other("net/http: invalid header field value for \"$name\"") }
+    }
+    out = out.with_header("User-Agent", agent) ?? fail other("net/http: invalid header field value for \"User-Agent\"")
+    if !req.body.is_empty() { out = out.with_bytes_body(req.body.clone()) }
+    out = out.with_timeout(http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms })
+    if req.socket.is_empty() && is_https_url(req.url) {
+        // `http.Client` refuses a longer reply instead of cutting it.
+        let resp = try { http.Client.execute(out.with_max_response_bytes(req.max_reply))? } catch { e => fail web_error(e) }
+        let location = if http.is_redirect(resp.status) { resp.header("Location") } else { Option<str>.None }
+        return Hop { reply: WebReply { status: resp.status.to_i64(), body: resp.bytes().to_vec() }, location }
+    }
+    stream_hop(out, req.socket, req.max_reply)?
+}
+
+/// A plain exchange, over the Unix socket at `socket` when there is one.
+priv fn stream_hop(req: http.ClientRequest, socket: str, max: u64) -> Hop
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let fd: Option<std.os.Fd> = if socket.is_empty() { .None } else { .Some(dial_unix(socket)?) }
+    try { exchange(req, move fd, max)? } catch { e => fail web_error(e) }
+}
+
+priv fn exchange(req: http.ClientRequest, move fd: Option<std.os.Fd>, max: u64) -> Hop
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: true }
+    provide { http.TlsNone } {
+        let s = match move fd {
+            .Some(sock) => http.HttpStream.open_fd(move sock, req, config)?,
+            .None => http.HttpStream.open(req, config)?,
+        }
+        defer http.HttpStream.close(move s)
+        let status = s.status()
+        let body: Vec<u8> = []
+        let broken: Option<Error> = .None
+        while body.len() < max {
+            match move (try s.next_chunk()) {
+                .Ok(.Some(chunk)) => {
+                    let take = std.num.min<u64>(chunk.len(), max - body.len())
+                    body.push_bytes(chunk.view_of()[..take])
+                },
+                .Ok(.None) => break,
+                .Err(e) => {
+                    broken = .Some(web_error(e))
+                    break
+                },
+            }
+        }
+        Hop {
+            reply: WebReply { status: status.to_i64(), body, broken },
+            location: if http.is_redirect(status) { s.header("Location") } else { .None },
+        }
+    }
+}
+
+/// A shareable layer can't need `std.sys.Unix`, so it's provided here.
+priv fn dial_unix(path: str) -> std.os.Fd needs { std.sys.Net } fails { Error } {
+    provide { std.sys.Unix.Live } {
+        try { std.sys.Unix.connect(path)? } catch {
+            std.sys.IoError { kind, .. } => fail other("dial unix $path: ${file_error("connect", "", kind).message}"),
+        }
+    }
+}
+
+/// The failure without its URL, which can hold secrets.
+priv fn web_error(e: http.ClientError) -> Error {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => err(.TimedOut, "context deadline exceeded"),
+            .Cancelled => err(.Cancelled, "context canceled"),
+            .InvalidUrl { .. } => other("invalid URL"),
+            .InvalidHeader { .. } => other("invalid header field"),
+            .Dns { host, detail } => other("dial tcp: lookup $host: $detail"),
+            .Connect { detail } => other("dial tcp: $detail"),
+            .Tls { detail, .. } => other("tls: $detail"),
+            .Transport { detail } | .BodyRead { detail } => other(detail.clone()),
+            _ => other("request refused"),
+        },
+        .Response { kind, .. } => match kind {
+            .BodyTooLarge { max, .. } => other("the reply is longer than $max bytes"),
+            .Malformed { detail } | .Decode { detail } => other("malformed HTTP response: $detail"),
+            .Status => other("unexpected HTTP status"),
+        },
+    }
+}
+
+// JSON APIs
+
+/// A JSON request to a provider.
+priv struct Ask {
+    provider: nova.protocol.SandboxProviderID
+    method: http.Method = .Get
+    url: str
+    socket: str = ""
+    headers: Vec<(str, str)> = []
+    /// JSON text; `None` sends no body.
+    body: Option<str> = .None
+    timeout_ms: u64 = DEFAULT_TIMEOUT_MS
+}
+
+/// Sends `ask` and returns the body of a 2xx reply. Other statuses fail with them in `status`.
+priv fn ask_raw(limit: Limit, ask: Ask) -> WebReply needs { Web, std.sys.Clock } fails { Error } {
+    let name = ask.provider.text()
+    let headers: Vec<(str, str)> = []
+    if ask.body is .Some(_) { headers.push(("Content-Type", "application/json")) }
+    headers.push(("Accept", "application/json"))
+    for (key, value) in ask.headers { if !value.trim().is_empty() { headers.push((key.clone(), value.clone())) } }
+    let reply = try {
+        Web.send(WebRequest {
+            method: ask.method,
+            url: ask.url.clone(),
+            socket: ask.socket.clone(),
+            headers,
+            body: std.bytes.of_str(ask.body ?? ""),
+            deadline_ns: within(limit, ask.timeout_ms).at_ns,
+        })?
+    } catch { e => fail wrap("$name ${ask.method.name()} ${redact_url(ask.url)}", e) }
+    whole_reply(name, reply)?
+    if reply.status < 200 || reply.status >= 300 { fail api_error(name, reply.status, reply.body) }
+    reply
+}
+
+priv fn whole_reply(name: str, reply: WebReply) fails { Error } {
+    if reply.broken is .Some(e) { fail Error { status: reply.status, ..wrap("read $name response", e) } }
+}
+
+/// `ask_raw`, with the reply read as a `T`. An empty body is the zero `T`.
+priv fn ask_json<T: nova.protocol.Wire>(limit: Limit, ask: Ask) -> T needs { Web, std.sys.Clock } fails { Error } {
+    let reply = ask_raw(limit, ask)?
+    if std.text.from_utf8_lossy(reply.body).trim().is_empty() { return T.zero() }
+    nova.protocol.decode_bytes<T>(reply.body) catch {
+        bad => fail Error { status: reply.status, ..other("decode ${ask.provider.text()} response: ${bad.format()}") },
+    }
+}
+
+/// Reads a provider's error reply: `{"code", "message", "error"}`, where `error` is text or an object
+/// with the other two.
+priv fn api_error(provider: str, status: i64, body: [u8]) -> Error {
+    let code: str = ""
+    let message: str = ""
+    if (try std.json.decode_value_bytes(body, std.json.MAX_DEPTH)) is .Ok(doc) && well_typed(doc) {
+        code = text_at(doc, "code")
+        message = text_at(doc, "message")
+        if doc.get_view("error") is .Some(inner) {
+            match inner {
+                .Str(text) => if message.is_empty() { message = text.trim() },
+                .Object { .. } => {
+                    if code.is_empty() { code = text_at(inner, "code") }
+                    if message.is_empty() { message = text_at(inner, "message") }
+                },
+                _ => (),
+            }
+        }
+    }
+    let kind: ErrorKind = match status {
+        401 | 403 => .Unauthorized,
+        404 => .SandboxNotFound,
+        _ => .Other,
+    }
+    let detail = message.clone()
+    if detail.is_empty() {
+        let raw = std.text.from_utf8_lossy(body).trim()
+        detail = if raw.len() > 512 { "${first_bytes(raw, 512)}..." } else { raw }
+    }
+    let text = if !code.is_empty() && !message.is_empty() { "$provider API error ($status $code): $message" }
+        else if !detail.is_empty() { "$provider API error ($status): $detail" }
+        else { "$provider API error ($status)" }
+    Error { kind, message: text, status, code }
+}
+
+/// Go gives up on the whole object when `code` or `message` isn't text.
+priv fn well_typed(doc: std.json.Value) -> bool {
+    if !(doc is .Object { .. }) { return false }
+    for key in ["code", "message"] {
+        if doc.get_view(key) is .Some(v) && !(v is .Str(_) | .Null) { return false }
+    }
+    true
+}
+
+priv fn text_at(doc: std.json.Value, key: str) -> str {
+    match doc.get_view(key) {
+        .Some(.Str(text)) => text.trim(),
+        _ => "",
+    }
+}

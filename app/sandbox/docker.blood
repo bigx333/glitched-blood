@@ -1,0 +1,438 @@
+/// Local containers, over the Docker Engine API v1.47: Docker Desktop, OrbStack, Colima or Podman.
+namespace nova.sandbox
+
+priv const DOCKER_API: str = "/v1.47"
+pub const DEFAULT_DOCKER_IMAGE: str = "ubuntu:24.04"
+priv const DEFAULT_SOCKET: str = "/var/run/docker.sock"
+priv const WORK_DIR: str = "/workspace"
+priv const MAX_NAME_RETRIES: u64 = 3
+/// Host variables a container gets unless the caller sets them.
+priv const FORWARDED_ENV: [str; 8] = [
+    "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "CLAUDE_CODE_OAUTH_TOKEN",
+]
+/// Agent sign-ins in the home folder, where they're mounted, and whether they're folders.
+priv const HOST_AUTH_MOUNTS: [(str, str, bool); 4] = [
+    (".codex", "/run/nova-host-auth/codex", true),
+    (".claude", "/run/nova-host-auth/claude", true),
+    (".claude.json", "/run/nova-host-auth/claude.json", false),
+    (".gemini", "/run/nova-host-auth/gemini", true),
+]
+/// Antigravity's Linux sign-in, kept for the next container apart from the host's own.
+priv const AGY_HOST_DIR: str = ".glitched-nova/sandbox-auth/antigravity-linux"
+priv const AGY_CONTAINER_DIR: str = "/root/.gemini/antigravity-cli"
+
+priv fn docker_info() -> nova.protocol.SandboxProviderInfo {
+    nova.protocol.SandboxProviderInfo {
+        id: .Docker,
+        name: "Docker / OrbStack",
+        description: "Zero-cost local Linux containers via Docker Desktop, OrbStack, or Colima Unix socket.",
+        docs_url: "https://docs.docker.com/reference/api/engine/",
+        available: true,
+        capabilities: nova.protocol.SandboxCapabilities {
+            supports_base_url: true,
+            supports_stop_resume: true,
+            sizes: [
+                nova.protocol.SandboxSizeSpec { id: "small", label: "Small (2 vCPU · 2 GB RAM)", vcpu: 2, memory_mb: 2048 },
+                nova.protocol.SandboxSizeSpec { id: "default", label: "Default (4 vCPU · 4 GB RAM)", vcpu: 4, memory_mb: 4096, default: true },
+                nova.protocol.SandboxSizeSpec { id: "large", label: "Large (8 vCPU · 8 GB RAM)", vcpu: 8, memory_mb: 8192 },
+            ],
+        },
+        credential_fields: [nova.protocol.SandboxCredentialField {
+            key: CRED_SOCKET_PATH,
+            label: "Docker Socket / Host",
+            description: "Optional Unix socket path or DOCKER_HOST override. Auto-detects OrbStack, Docker, and Colima.",
+            env_var: "DOCKER_HOST",
+            placeholder: DEFAULT_SOCKET,
+        }],
+    }
+}
+
+/// Where the Docker daemon answers.
+priv struct DockerAddress {
+    base: str
+    /// The Unix socket, or `""` for TCP.
+    socket: str = ""
+    /// The address as the user knows it.
+    label: str
+}
+
+priv fn docker_at(creds: Map<str, str>) -> DockerAddress needs { Sandboxes, std.sys.Fs } {
+    let opts = Sandboxes.options()
+    let home = env_value(opts.env, "HOME")
+    let target = first_non_empty([cred(creds, CRED_SOCKET_PATH), cred(creds, CRED_BASE_URL), opts.docker_socket.clone(), env_value(opts.env, "DOCKER_HOST")])
+    if target.is_empty() { target = find_docker_socket(home) }
+    if target.starts_with("http://") || target.starts_with("https://") {
+        return DockerAddress { base: trim_right(target, "/"), label: target }
+    }
+    if target.starts_with("tcp://") { return DockerAddress { base: trim_right("http://${target[6..]}", "/"), label: target } }
+    let socket: str = if target.starts_with("unix://") { target[7..].clone() } else { target }
+    if socket.starts_with("~/") && !home.is_empty() { socket = std.path.normalize("$home/${socket[2..]}") }
+    DockerAddress { base: "http://docker", socket: socket.clone(), label: socket }
+}
+
+priv fn find_docker_socket(home: str) -> str needs { std.sys.Fs } {
+    let places: Vec<str> = [DEFAULT_SOCKET.clone()]
+    if !home.is_empty() {
+        places = ["$home/.orbstack/run/docker.sock", DEFAULT_SOCKET.clone(), "$home/.colima/default/docker.sock", "$home/.docker/run/docker.sock"]
+    }
+    for p in places { if stat_of(p) is .Some(st) && !(st.kind is .Dir) { return p.clone() } }
+    DEFAULT_SOCKET.clone()
+}
+
+/// What `path` leads to, following links.
+priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+}
+
+/// A request to the API below its version.
+priv fn docker_request(at: DockerAddress, method: http.Method, path: str, body: Option<str>) -> Ask {
+    Ask { provider: .Docker, method, url: "${at.base}$DOCKER_API$path", socket: at.socket.clone(), body: body.clone() }
+}
+
+priv fn docker_get_json<T: nova.protocol.Wire>(limit: Limit, at: DockerAddress, path: str) -> T needs { Web, std.sys.Clock } fails { Error } {
+    ask_json<T>(limit, docker_request(at, .Get, path, .None))?
+}
+
+/// Sends a request that is also fine when `fine_status` comes back.
+priv fn docker_do(limit: Limit, at: DockerAddress, method: http.Method, path: str, fine_status: i64) needs { Web, std.sys.Clock } fails { Error } {
+    match try ask_raw(limit, docker_request(at, method, path, .None)) {
+        .Ok(_) => (),
+        .Err(e) => if e.status != fine_status { fail e.clone() },
+    }
+}
+
+priv fn container_id(id: str) -> str fails { Error } {
+    let clean = id.trim()
+    if clean.is_empty() { fail other("container ID is required") }
+    clean
+}
+
+/// Whether the daemon answers.
+priv fn docker_check(limit: Limit, creds: Map<str, str>) -> Checked needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs } {
+    let at = docker_at(creds)
+    let status = nova.protocol.SandboxCredentialStatus {
+        source: "socket",
+        base_url: at.label.clone(),
+        valid: .Some(false),
+        checked_at: .Some(nova.protocol.Time.now()),
+    }
+    let ping = try Web.send(WebRequest {
+        url: "${at.base}/_ping", socket: at.socket.clone(), deadline_ns: within(limit, DEFAULT_TIMEOUT_MS).at_ns, max_reply: 4096,
+    })
+    match ping {
+        .Err(e) => {
+            status.error = "docker daemon unreachable (${at.label}): ${e.message}"
+            return Checked { status, error: .Some(e.clone()) }
+        },
+        .Ok(reply) => if reply.status != 200 {
+            let e = api_error("docker", reply.status, reply.body)
+            status.error = e.message.clone()
+            return Checked { status, error: .Some(e) }
+        },
+    }
+    let version = (docker_get_json<DockerVersion>(limit, at, "/version") ?? DockerVersion {}).version
+    status.masked_hint = if version.is_empty() { at.label.clone() } else { "Docker $version (${at.label})" }
+    status.configured = true
+    status.valid = .Some(true)
+    Checked { status }
+}
+
+/// Creates and starts a container, pulling its image if needed.
+priv fn docker_create(limit: Limit, creds: Map<str, str>, params: nova.protocol.SandboxCreateParams) -> nova.protocol.SandboxInstance
+    needs { Sandboxes, Web, Progress, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let at = docker_at(creds)
+    let image = first_non_empty([params.image.clone(), DEFAULT_DOCKER_IMAGE])
+    let body = nova.protocol.encode(new_container(params, image))
+    let base_name = container_name(params.name)
+    let name = base_name.clone()
+    let pulled = false
+    let renames: u64 = 0
+    create_progress("Creating container…", "running")
+    let id: str = loop {
+        let path = if name.is_empty() { "/containers/create" } else { "/containers/create?name=${query_escape(name)}" }
+        match try ask_json<DockerId>(limit, docker_request(at, .Post, path, .Some(body.clone()))) {
+            .Ok(made) => break made.id.trim(),
+            .Err(e) => if e.status == 404 && !pulled {
+                pulled = true
+                create_progress("Pulling $image…", "running")
+                try { docker_pull(limit, at, image)? } catch { why => fail wrap("pull docker image $image", why) }
+            } else if e.status == 409 && !base_name.is_empty() && renames < MAX_NAME_RETRIES {
+                renames += 1
+                name = with_suffix(base_name, std.enc.hex_str(random_bytes(3)?))
+            } else { fail e.clone() },
+        }
+    }
+    if id.is_empty() { fail other("docker create container returned empty ID") }
+    // Started at once, as only a running container has a port on this machine.
+    create_progress("Starting container…", "running")
+    docker_do(limit, at, .Post, "/containers/${path_escape(id)}/start", 304)?
+    let made = docker_get(limit, creds, id)?
+    create_progress("Container running", "done")
+    made
+}
+
+priv fn create_progress(detail: str, phase: str) needs { Progress } { Progress.report("create_sandbox", "Starting Docker container", detail, phase) }
+
+priv fn new_container(params: nova.protocol.SandboxCreateParams, image: str) -> DockerCreate needs { Sandboxes, std.sys.Fs } {
+    let opts = Sandboxes.options()
+    let labels = managed_labels(params.labels)
+    let size = params.size.trim()
+    if !size.is_empty() { labels.insert("nova.size", size.clone()) }
+    if !params.name.trim().is_empty() { labels.insert("nova.name", params.name.trim()) }
+
+    let env = env_list(params.env)
+    for key in FORWARDED_ENV {
+        let value = opts.env.get(key) ?? ""
+        if !params.env.contains_str(key) && !value.trim().is_empty() { env.push("$key=$value") }
+    }
+    let port = "$NOVAD_PORT/tcp"
+    let host = DockerHostConfig {}
+    // Any free port, on this machine only.
+    host.port_bindings.insert(port.clone(), [DockerPort { host_ip: "127.0.0.1", host_port: "0" }])
+    if opts.host_auth { host.binds = host_auth_binds(env_value(opts.env, "HOME")) }
+    match std.text.ascii_lower_str(size) {
+        "small" => { host.nano_cpus = 2_000_000_000; host.memory = 2_147_483_648 },
+        "large" => { host.nano_cpus = 8_000_000_000; host.memory = 8_589_934_592 },
+        _ => (),
+    }
+    let out = DockerCreate { image: image.clone(), cmd: ["sleep", "infinity"], working_dir: WORK_DIR, env, labels, host_config: host }
+    out.exposed_ports.insert(port, Nothing {})
+    out
+}
+
+/// `KEY=VALUE`s of the variables with a proper name.
+priv fn env_list(env: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    env.for_each { k, v => if is_env_name(k) { out.push("$k=$v") } }
+    out.sort()
+    out
+}
+
+/// Mounts for the agents' sign-ins: read-only from the home folder, and Antigravity's own folder,
+/// which is made if needed.
+priv fn host_auth_binds(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if home.is_empty() { return out }
+    for (name, target, is_folder) in HOST_AUTH_MOUNTS {
+        let path = std.path.normalize("$home/$name")
+        if stat_of(path) is .Some(st) && (st.kind is .Dir) == is_folder { out.push("$path:$target:ro") }
+    }
+    let agy = std.path.normalize("$home/$AGY_HOST_DIR")
+    if (try nova.lifecycle.make_dirs(agy, 0o700)) is .Ok(_) { out.push("$agy:$AGY_CONTAINER_DIR:rw") }
+    out
+}
+
+/// The containers Nova made.
+priv fn docker_list(limit: Limit, creds: Map<str, str>) -> Vec<nova.protocol.SandboxInstance> needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let filters: Map<str, Vec<str>> = Map.new()
+    filters.insert("label", ["$LABEL_MANAGED=true"])
+    let found = docker_get_json<Vec<DockerListed>>(limit, docker_at(creds), "/containers/json?all=true&filters=${query_escape(nova.protocol.encode(filters))}")?
+    [listed_container(c) for c in found]
+}
+
+priv fn listed_container(c: DockerListed) -> nova.protocol.SandboxInstance {
+    let created = nova.protocol.Time.from_unix(c.created)
+    let out = nova.protocol.SandboxInstance {
+        id: c.id.clone(),
+        provider_id: .Docker,
+        name: shown_name(c.names.get_cloned(0) ?? "", c.labels),
+        state: docker_state(c.state),
+        size: c.labels.get_cloned_str("nova.size") ?? "",
+        image: c.image.clone(),
+        platform: "linux",
+        work_dir: WORK_DIR,
+        labels: c.labels.clone(),
+        created_at: created,
+        updated_at: created,
+    }
+    for p in c.ports {
+        if p.private_port != NOVAD_PORT || p.public_port <= 0 { continue }
+        let ip = if p.ip.is_empty() || p.ip == "0.0.0.0" { "127.0.0.1" } else { p.ip.clone() }
+        out.http_url = "http://$ip:${p.public_port}"
+        out.ws_url = "ws://$ip:${p.public_port}/ws"
+        break
+    }
+    out
+}
+
+/// The name the user gave, else Docker's.
+priv fn shown_name(raw: str, labels: Map<str, str>) -> str {
+    let given = (labels.get_cloned_str("nova.name") ?? "").trim()
+    if !given.is_empty() { given } else if raw.starts_with("/") { raw[1..].clone() } else { raw.clone() }
+}
+
+priv fn docker_inspect(limit: Limit, at: DockerAddress, id: str) -> DockerInspect needs { Web, std.sys.Clock } fails { Error } {
+    docker_get_json<DockerInspect>(limit, at, "/containers/${path_escape(id)}/json")?
+}
+
+priv fn docker_get(limit: Limit, creds: Map<str, str>, raw_id: str) -> nova.protocol.SandboxInstance needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let at = docker_at(creds)
+    let c = docker_inspect(limit, at, container_id(raw_id)?)?
+    let ep = docker_port(c, NOVAD_PORT) ?? EndpointInfo {}
+    nova.protocol.SandboxInstance {
+        id: c.id.clone(),
+        provider_id: .Docker,
+        name: shown_name(c.name, c.config.labels),
+        state: docker_state(c.state.status),
+        size: c.config.labels.get_cloned_str("nova.size") ?? "",
+        image: c.config.image.clone(),
+        platform: "linux",
+        arch: container_arch(limit, at, c),
+        work_dir: if c.config.working_dir.is_empty() { WORK_DIR } else { c.config.working_dir.clone() },
+        http_url: ep.http_url,
+        ws_url: ep.ws_url,
+        labels: c.config.labels.clone(),
+        last_error: c.state.error.clone(),
+        created_at: read_time(c.created),
+        updated_at: nova.protocol.Time.now(),
+    }
+}
+
+priv fn docker_start(limit: Limit, creds: Map<str, str>, raw_id: str) -> nova.protocol.SandboxInstance needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let id = container_id(raw_id)?
+    docker_do(limit, docker_at(creds), .Post, "/containers/${path_escape(id)}/start", 304)?
+    docker_get(limit, creds, id)?
+}
+
+priv fn docker_stop(limit: Limit, creds: Map<str, str>, raw_id: str) -> nova.protocol.SandboxInstance needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let id = container_id(raw_id)?
+    docker_do(limit, docker_at(creds), .Post, "/containers/${path_escape(id)}/stop?t=5", 304)?
+    docker_get(limit, creds, id)?
+}
+
+/// Removes a container. One that isn't there is fine.
+priv fn docker_delete(limit: Limit, creds: Map<str, str>, raw_id: str) needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let id = container_id(raw_id)?
+    docker_do(limit, docker_at(creds), .Delete, "/containers/${path_escape(id)}?force=true", 404)?
+}
+
+priv fn docker_exec(limit: Limit, creds: Map<str, str>, raw_id: str, params: nova.protocol.SandboxExecParams) -> nova.protocol.SandboxExecResult
+    needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let at = docker_at(creds)
+    let id = container_id(raw_id)?
+    let command = params.command.trim()
+    let cmd: Vec<str> = if !command.is_empty() { ["/bin/sh", "-lc", command] } else { params.argv.clone() }
+    if cmd.is_empty() { fail other("exec command is required") }
+    let timed = params.timeout_seconds > 0
+    let wait = if timed { within(limit, std.u64.saturating_mul(params.timeout_seconds.to_u64(), 1000)) } else { limit }
+    let body = DockerExec {
+        attach_stdout: !params.detached,
+        attach_stderr: !params.detached,
+        working_dir: params.cwd.trim(),
+        // Unlike the command, the environment doesn't show up in Docker's events.
+        env: env_list(params.env),
+        cmd,
+    }
+    let made = ask_json<DockerId>(wait, docker_request(at, .Post, "/containers/${path_escape(id)}/exec", .Some(nova.protocol.encode(body))))?.id
+    if made.trim().is_empty() { fail other("docker exec create returned empty ID") }
+
+    let start = try Web.send(WebRequest {
+        method: .Post,
+        url: "${at.base}$DOCKER_API/exec/${path_escape(made)}/start",
+        socket: at.socket.clone(),
+        headers: [("Content-Type", "application/json")],
+        body: std.bytes.of_str(nova.protocol.encode(DockerExecStart { detach: params.detached })),
+        // The command's own limit, however long, takes the place of the usual one.
+        deadline_ns: (if timed { wait } else { within(limit, DEFAULT_TIMEOUT_MS) }).at_ns,
+    })
+    let reply = match start {
+        .Ok(r) => r.clone(),
+        .Err(e) => {
+            if e.kind is .TimedOut && is_past(wait) { return nova.protocol.SandboxExecResult { exit_code: 124, timed_out: true, command_id: made } }
+            fail wrap("docker exec start", e)
+        },
+    }
+    if reply.broken is .Some(e) { fail wrap("read docker exec output", e) }
+    if reply.status < 200 || reply.status >= 300 { fail api_error("docker", reply.status, reply.body) }
+    if params.detached { return nova.protocol.SandboxExecResult { command_id: made } }
+    let (stdout, stderr) = split_streams(reply.body)
+    let state = docker_get_json<DockerExecState>(wait, at, "/exec/${path_escape(made)}/json") ?? DockerExecState {}
+    nova.protocol.SandboxExecResult { exit_code: state.exit_code, stdout, stderr, command_id: made }
+}
+
+/// Where `port` of the container answers on this machine.
+priv fn docker_endpoint(limit: Limit, creds: Map<str, str>, raw_id: str, port: i64) -> EndpointInfo needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let id = container_id(raw_id)?
+    docker_port(docker_inspect(limit, docker_at(creds), id)?, if port <= 0 { NOVAD_PORT } else { port })?
+}
+
+priv fn docker_port(c: DockerInspect, port: i64) -> EndpointInfo fails { Error } {
+    let bound = (c.network.ports.get_cloned_str("$port/tcp") ?? []).get_cloned(0) ?? DockerPort {}
+    let host_port = bound.host_port.trim()
+    if host_port.is_empty() { fail other("docker container ${c.id} has no published host port for $port/tcp") }
+    let ip = bound.host_ip.trim()
+    if ip.is_empty() || ip == "0.0.0.0" || ip == "::" { ip = "127.0.0.1" }
+    EndpointInfo { transport: .Direct, http_url: "http://$ip:$host_port", ws_url: "ws://$ip:$host_port/ws" }
+}
+
+/// Puts a file with `data` into the container, as an archive Docker unpacks.
+priv fn docker_upload(limit: Limit, creds: Map<str, str>, raw_id: str, raw_path: str, data: [u8]) needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let at = docker_at(creds)
+    let id = raw_id.trim()
+    let path = std.path.normalize(raw_path.trim())
+    if id.is_empty() || raw_path.trim().is_empty() { fail other("container ID and remotePath are required") }
+    let dir = std.path.parent(path) ?? "/"
+    if dir.is_empty() || dir == "." { dir = "/" }
+    let tar: Vec<u8> = []
+    push_tar_file(mut tar, std.path.file_name(path) ?? path, 0o644, data)?
+    end_tar(mut tar)
+    let reply = try {
+        Web.send(WebRequest {
+            method: .Put,
+            url: "${at.base}$DOCKER_API/containers/${path_escape(id)}/archive?path=${query_escape(dir)}",
+            socket: at.socket.clone(),
+            headers: [("Content-Type", "application/x-tar")],
+            body: tar,
+            deadline_ns: within(limit, DEFAULT_TIMEOUT_MS).at_ns,
+            max_reply: 4096,
+        })?
+    } catch { e => fail wrap("docker upload archive", e) }
+    if reply.status < 200 || reply.status >= 300 { fail api_error("docker", reply.status, reply.body) }
+}
+
+/// Splits Docker's output into stdout and stderr. Each part has an 8-byte header: the stream, three
+/// zeros and the length. Anything else is stdout as it is.
+priv fn split_streams(raw: [u8]) -> (str, str) {
+    let out: Vec<u8> = []
+    let errs: Vec<u8> = []
+    let at: u64 = 0
+    while at + 8 <= raw.len() {
+        let size = raw[at + 4].to_u64() << 24 | raw[at + 5].to_u64() << 16 | raw[at + 6].to_u64() << 8 | raw[at + 7].to_u64()
+        let framed = raw[at] <= 2 && raw[at + 1] == 0 && raw[at + 2] == 0 && raw[at + 3] == 0
+        if !framed || size > raw.len() - at - 8 { break }
+        let part = raw[at + 8..at + 8 + size]
+        if raw[at] == 2 { errs.push_bytes(part) } else { out.push_bytes(part) }
+        at += 8 + size
+    }
+    out.push_bytes(raw[at..])
+    (std.text.from_utf8_lossy(out), std.text.from_utf8_lossy(errs))
+}
+
+priv fn docker_state(state: str) -> str {
+    let s = std.text.ascii_lower_str(state.trim())
+    match s {
+        "created" | "restarting" => STATE_STARTING,
+        "running" => STATE_RUNNING,
+        "removing" => STATE_STOPPING,
+        "paused" | "exited" | "dead" => STATE_STOPPED,
+        _ => if state.is_empty() { STATE_STOPPED } else { s },
+    }
+}
+
+/// `name` in the characters Docker allows, 64 bytes at most.
+priv fn container_name(name: str) -> str {
+    let out: str = ""
+    let bytes: [u8] = name.trim()
+    for c in bytes {
+        if out.len() >= 64 { break }
+        std.text.push_byte(mut out, if std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '-' { c } else { '-' })
+    }
+    trim_left(out, "-.")
+}
+
+priv fn with_suffix(name: str, suffix: str) -> str {
+    let room = 63 - suffix.len()
+    let base = if name.len() > room { trim_right(name[..room].clone(), "-.") } else { name.clone() }
+    "$base-$suffix"
+}

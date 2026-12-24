@@ -1,0 +1,282 @@
+/// What the daemon asks of the providers. Every function takes the provider and finds its
+/// credentials, renewing a boat.dev sign-in first.
+namespace nova.sandbox
+
+priv const PROVIDERS: [str; 2] = ["boat", "docker"]
+
+priv fn provider_info(provider: nova.protocol.SandboxProviderID) -> nova.protocol.SandboxProviderInfo fails { Error } {
+    match provider {
+        .Boat => boat_info(),
+        .Docker => docker_info(),
+        .Unknown(text) => fail err(.ProviderNotFound, "sandbox provider not found: $text"),
+    }
+}
+
+priv fn not_supported(provider: nova.protocol.SandboxProviderID, what: str) -> Error {
+    err(.NotSupported, "sandbox operation not supported by provider: ${provider.text()} does not support $what")
+}
+
+/// The credentials to use for `provider` right now.
+pub fn Sandboxes.creds(provider: nova.protocol.SandboxProviderID) -> Map<str, str> needs { Io } fails { Error } {
+    let info = provider_info(provider)?
+    let creds = Secrets.get(provider)?
+    if !(provider is .Boat) { return creds }
+    let fresh = fresh_creds(Limit {}, creds)?
+    if boat_bearer_token(fresh).is_empty() { fail err(.MissingCredentials, "$MISSING_CREDENTIALS for ${info.id.text()}") }
+    fresh
+}
+
+/// All providers with whether they're set up. Docker is asked whether it's running.
+pub fn Sandboxes.providers() -> Vec<nova.protocol.SandboxProviderInfo> needs { Io } {
+    let out: Vec<nova.protocol.SandboxProviderInfo> = []
+    for name in PROVIDERS {
+        let id = nova.protocol.SandboxProviderID.from_text(name)
+        let info = provider_info(id) ?? continue
+        let status = Secrets.status(id)
+        if id is .Docker && !status.configured {
+            let limit = within(Limit {}, Sandboxes.options().timing.probe_ms)
+            let found = docker_check(limit, Secrets.get(id) ?? Map.new())
+            info.available = found.error is .None
+            status = found.status
+        }
+        if id is .Boat {
+            let sign_in = BoatAuth.status()
+            status.oauth_pending = sign_in.pending
+            status.oauth_flow_id = sign_in.flow_id
+            if !sign_in.pending && !status.configured { status.oauth_error = sign_in.last_error }
+        }
+        info.credentials = status
+        out.push(info)
+    }
+    out
+}
+
+/// Stores a provider's settings. boat.dev takes no API key here, and changing its address ends the
+/// sign-in, so that a token never goes to another host.
+pub fn Sandboxes.set_credentials(params: nova.protocol.SandboxSetCredentialsParams) -> nova.protocol.SandboxCredentialStatus needs { Io } fails { Error } {
+    let _ = provider_info(params.provider_id)?
+    let given = creds_from_form(params.api_key, params.base_url, params.extra)
+    if params.provider_id is .Boat { set_boat_settings(params, given)? } else { Secrets.set(params.provider_id, given)? }
+    Secrets.status(params.provider_id)
+}
+
+priv fn set_boat_settings(params: nova.protocol.SandboxSetCredentialsParams, given: Map<str, str>) needs { Io } fails { Error } {
+    lock_creds(Limit {})?
+    defer BoatAuth.unlock_creds()
+    let next = Secrets.get(.Boat) ?? Map.new()
+    let old_origin = boat_origin(cred(next, CRED_BASE_URL))
+    let _ = next.remove(CRED_API_KEY)
+    let _ = next.remove(CRED_BASE_URL)
+    put_cred(mut next, CRED_BASE_URL, params.base_url)
+    if boat_origin(cred(next, CRED_BASE_URL)) != old_origin {
+        let (_, listener) = BoatAuth.reserve()
+        close_listener(listener)
+        forget_sign_in(mut next)
+    }
+    let _ = next.remove(CRED_ORG)
+    put_cred(mut next, CRED_ORG, params.extra.get_cloned_str(CRED_ORG) ?? "")
+    put_cred(mut next, CRED_OAUTH_CLIENT_ID, cred(given, CRED_OAUTH_CLIENT_ID))
+    put_cred(mut next, CRED_OAUTH_CLIENT_SECRET, cred(given, CRED_OAUTH_CLIENT_SECRET))
+    Secrets.set(.Boat, next)?
+}
+
+pub fn Sandboxes.delete_credentials(provider: nova.protocol.SandboxProviderID) needs { Io } fails { Error } {
+    let _ = provider_info(provider)?
+    Secrets.delete(provider)?
+}
+
+/// Tries the given settings, or the stored ones, without storing anything. The status has the reason
+/// when they don't work.
+pub fn Sandboxes.test_credentials(params: nova.protocol.SandboxTestCredentialsParams) -> Checked needs { Io } fails { Error } {
+    let _ = provider_info(params.provider_id)?
+    let given = creds_from_form(params.api_key, params.base_url, params.extra)
+    if params.provider_id is .Boat { return test_boat(given)? }
+    let source: str = "input"
+    if given.is_empty() {
+        given = Secrets.get(params.provider_id)?
+        source = Secrets.status(params.provider_id).source
+    }
+    let found = docker_check(Limit {}, given)
+    if found.status.source.is_empty() { found.status.source = source }
+    found
+}
+
+priv fn test_boat(given: Map<str, str>) -> Checked needs { Io } fails { Error } {
+    let creds = Secrets.get(.Boat)?
+    if has_sign_in(creds) {
+        match try fresh_creds(Limit {}, creds) {
+            .Ok(fresh) => creds = fresh.clone(),
+            .Err(e) => return Checked {
+                status: nova.protocol.SandboxCredentialStatus {
+                    source: "oauth", auth_method: "oauth", revoked: e.kind is .OAuthRevoked, valid: .Some(false), error: e.message.clone(),
+                },
+                error: .Some(e.clone()),
+            },
+        }
+    }
+    let from = boat_origin(cred(creds, CRED_BASE_URL))
+    given.for_each { k, v => if k != CRED_API_KEY { creds.insert(k.clone(), v.clone()) } }
+    let to = boat_origin(cred(creds, CRED_BASE_URL))
+    if to != from {
+        let e = other("boat API origin changed ($from -> $to); sign in again for the new origin")
+        let status = nova.protocol.SandboxCredentialStatus { source: "none", base_url: cred(creds, CRED_BASE_URL), valid: .Some(false), error: e.message.clone() }
+        return Checked { status, error: .Some(e) }
+    }
+    boat_check(Limit {}, creds)
+}
+
+/// The sandboxes of `provider`, or of every provider that answers when it's empty.
+pub fn Sandboxes.list(provider: nova.protocol.SandboxProviderID) -> Vec<nova.protocol.SandboxInstance> needs { Io } fails { Error } {
+    if !provider.text().trim().is_empty() {
+        let creds = Sandboxes.creds(provider)?
+        return if provider is .Boat { boat_list(Limit {}, creds)? } else { docker_list(Limit {}, creds)? }
+    }
+    let out: Vec<nova.protocol.SandboxInstance> = []
+    for name in PROVIDERS { out.append_move(Sandboxes.list(nova.protocol.SandboxProviderID.from_text(name)) ?? []) }
+    out
+}
+
+pub fn Sandboxes.get(provider: nova.protocol.SandboxProviderID, id: str) -> nova.protocol.SandboxInstance needs { Io } fails { Error } {
+    let creds = Sandboxes.creds(provider)?
+    if provider is .Boat { boat_get(Limit {}, creds, id)? } else { docker_get(Limit {}, creds, id)? }
+}
+
+/// Creates a sandbox, from a prepared image or snapshot unless `params` names one or skips the
+/// bootstrap. If preparing one fails, it's created from scratch.
+pub fn Sandboxes.create(params: nova.protocol.SandboxCreateParams) -> nova.protocol.SandboxInstance needs { Io, Progress } fails { Error } {
+    let creds = Sandboxes.creds(params.provider_id)?
+    let limit = Limit {}
+    let p = params.clone()
+    let prepare = Sandboxes.options().base_env && !p.skip_bootstrap
+    if p.provider_id is .Boat {
+        if prepare && p.snapshot_id.trim().is_empty() { p.snapshot_id = prepared_snapshot(limit, creds, p.size) }
+        return boat_create(limit, creds, p)?
+    }
+    if prepare && p.image.trim().is_empty() { p.image = prepared_image(limit, creds) }
+    docker_create(limit, creds, p)?
+}
+
+/// The base image, or `""` when it can't be had.
+priv fn prepared_image(limit: Limit, creds: Map<str, str>) -> str needs { Io, Progress } {
+    let bundle = local_bundle(limit, docker_arch(limit, creds), "") catch {
+        e => {
+            std.Log.warn("sandbox: skipping docker base image prep", [.Str("err", e.message)])
+            return ""
+        },
+    }
+    docker_base_image(limit, creds, DEFAULT_DOCKER_IMAGE, bundle) catch {
+        e => {
+            std.Log.warn("sandbox: docker base image prep failed (falling back to $DEFAULT_DOCKER_IMAGE)", [.Str("err", e.message)])
+            image_progress("Falling back to $DEFAULT_DOCKER_IMAGE", "done")
+            ""
+        },
+    }
+}
+
+/// The base snapshot, or `""` when it can't be had.
+priv fn prepared_snapshot(limit: Limit, creds: Map<str, str>, size: str) -> str needs { Io, Progress } {
+    let bundle = local_bundle(limit, "amd64", "") catch {
+        e => {
+            std.Log.warn("sandbox: skipping boat base snapshot prep", [.Str("err", e.message)])
+            return ""
+        },
+    }
+    boat_base_snapshot(limit, creds, size, bundle) catch {
+        e => {
+            std.Log.warn("sandbox: boat base snapshot prep failed (falling back to fresh VM)", [.Str("err", e.message)])
+            snapshot_progress("Falling back to fresh VM", "done")
+            ""
+        },
+    }
+}
+
+pub fn Sandboxes.start(provider: nova.protocol.SandboxProviderID, id: str) -> nova.protocol.SandboxInstance needs { Io } fails { Error } {
+    let creds = Sandboxes.creds(provider)?
+    if provider is .Boat { boat_start(Limit {}, creds, id)? } else { docker_start(Limit {}, creds, id)? }
+}
+
+/// Puts off the automatic stop of an idle sandbox, where there is one.
+pub fn Sandboxes.keep_alive(provider: nova.protocol.SandboxProviderID, id: str, ttl_seconds: i64) needs { Io } fails { Error } {
+    let creds = Sandboxes.creds(provider)?
+    if provider is .Boat { boat_keep_alive(Limit {}, creds, id, ttl_seconds)? }
+}
+
+pub fn Sandboxes.stop(provider: nova.protocol.SandboxProviderID, id: str) -> nova.protocol.SandboxInstance needs { Io } fails { Error } {
+    let creds = Sandboxes.creds(provider)?
+    if provider is .Boat { boat_stop(Limit {}, creds, id)? } else { docker_stop(Limit {}, creds, id)? }
+}
+
+/// Removes a sandbox for good.
+pub fn Sandboxes.delete(provider: nova.protocol.SandboxProviderID, id: str) needs { Io } fails { Error } {
+    let creds = Sandboxes.creds(provider)?
+    if provider is .Boat { boat_delete(Limit {}, creds, id)? } else { docker_delete(Limit {}, creds, id)? }
+}
+
+pub fn Sandboxes.fork(provider: nova.protocol.SandboxProviderID, id: str, name: str) -> nova.protocol.SandboxInstance needs { Io } fails { Error } {
+    let creds = Sandboxes.creds(provider)?
+    if !(provider is .Boat) { fail not_supported(provider, "fork") }
+    boat_fork(Limit {}, creds, id, name)?
+}
+
+pub fn Sandboxes.create_snapshot(provider: nova.protocol.SandboxProviderID, id: str, name: str) -> nova.protocol.SandboxSnapshot needs { Io } fails { Error } {
+    let creds = Sandboxes.creds(provider)?
+    if !(provider is .Boat) { fail not_supported(provider, "snapshots") }
+    boat_save_snapshot(Limit {}, creds, id, name)?
+}
+
+pub fn Sandboxes.delete_snapshot(provider: nova.protocol.SandboxProviderID, name: str) needs { Io } fails { Error } {
+    let creds = Sandboxes.creds(provider)?
+    if !(provider is .Boat) { fail not_supported(provider, "snapshot deletion") }
+    boat_delete_snapshot(Limit {}, creds, name)?
+}
+
+/// The saved snapshots of `provider`, or of every provider that has some when it's empty.
+pub fn Sandboxes.list_snapshots(provider: nova.protocol.SandboxProviderID) -> Vec<nova.protocol.SandboxSnapshot> needs { Io } fails { Error } {
+    if provider.text().trim().is_empty() { return Sandboxes.list_snapshots(.Boat) ?? [] }
+    let creds = Sandboxes.creds(provider)?
+    if !(provider is .Boat) { fail not_supported(provider, "snapshots") }
+    boat_list_snapshots(Limit {}, creds)?
+}
+
+/// The address of a sandbox's `desktop` or `browser` stream.
+pub fn Sandboxes.stream_url(provider: nova.protocol.SandboxProviderID, id: str, surface: str) -> str needs { Io } fails { Error } {
+    let creds = Sandboxes.creds(provider)?
+    if !(provider is .Boat) { fail not_supported(provider, "$surface streams") }
+    boat_stream_url(Limit {}, creds, id, surface)?
+}
+
+pub fn Sandboxes.read_file(provider: nova.protocol.SandboxProviderID, id: str, path: str) -> Vec<u8> needs { Io } fails { Error } {
+    let creds = Sandboxes.creds(provider)?
+    if !(provider is .Boat) { fail not_supported(provider, "direct file reads") }
+    boat_read_file(Limit {}, creds, id, path)?
+}
+
+/// Lets `public_key` in over SSH.
+pub fn Sandboxes.add_ssh_key(provider: nova.protocol.SandboxProviderID, id: str, public_key: str) -> SshEndpoint needs { Io } fails { Error } {
+    let creds = Sandboxes.creds(provider)?
+    if !(provider is .Boat) { fail not_supported(provider, "SSH keys") }
+    boat_add_ssh_key(Limit {}, creds, id, public_key)?
+}
+
+/// Runs a command in a sandbox.
+pub fn Sandboxes.exec(provider: nova.protocol.SandboxProviderID, id: str, params: nova.protocol.SandboxExecParams) -> nova.protocol.SandboxExecResult
+    needs { Io } fails { Error } {
+    let creds = Sandboxes.creds(provider)?
+    provider_exec(Limit {}, creds, nova.protocol.SandboxInstance { id: id.clone(), provider_id: provider.clone() }, params)?
+}
+
+/// How to reach `port` of a sandbox, publishing it if needed.
+pub fn Sandboxes.endpoint(provider: nova.protocol.SandboxProviderID, id: str, port: i64) -> EndpointInfo needs { Io } fails { Error } {
+    let creds = Sandboxes.creds(provider)?
+    provider_endpoint(Limit {}, creds, provider, id, port)?
+}
+
+priv fn provider_exec(limit: Limit, creds: Map<str, str>, inst: nova.protocol.SandboxInstance, params: nova.protocol.SandboxExecParams) -> nova.protocol.SandboxExecResult
+    needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if inst.provider_id is .Boat { boat_exec(limit, creds, inst.id, params)? } else { docker_exec(limit, creds, inst.id, params)? }
+}
+
+priv fn provider_endpoint(limit: Limit, creds: Map<str, str>, provider: nova.protocol.SandboxProviderID, id: str, port: i64) -> EndpointInfo
+    needs { Sandboxes, Web, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if provider is .Boat { boat_endpoint(limit, creds, id, port)? } else { docker_endpoint(limit, creds, id, port)? }
+}

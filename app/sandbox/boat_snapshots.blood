@@ -1,0 +1,183 @@
+/// Saved disks at boat.dev, and the one new sandboxes start from.
+namespace nova.sandbox
+
+priv const SNAPSHOT_LABEL: str = "Preparing cloud base snapshot"
+
+priv fn boat_save_snapshot(limit: Limit, creds: Map<str, str>, sandbox_id: str, name: str) -> nova.protocol.SandboxSnapshot
+    needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    let id = boat_id(creds, sandbox_id)?
+    let clean = snapshot_name(name)
+    if clean.is_empty() { fail other("snapshot name must contain at least one lowercase letter or digit") }
+    let body = nova.protocol.encode(BoatSnapshotSave { sandbox_id: id, name: clean })
+    boat_snapshot(boat_post<BoatSnapshotReply>(limit, creds, "/saved-snapshots", body)?.snapshot)
+}
+
+priv fn boat_list_snapshots(limit: Limit, creds: Map<str, str>) -> Vec<nova.protocol.SandboxSnapshot> needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    need_boat_token(creds)?
+    [boat_snapshot(s) for s in boat_get_json<BoatSnapshotList>(limit, creds, "/saved-snapshots")?.snapshots]
+}
+
+priv fn boat_get_snapshot(limit: Limit, creds: Map<str, str>, name: str) -> nova.protocol.SandboxSnapshot needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    boat_snapshot(boat_get_json<BoatSnapshotReply>(limit, creds, "/saved-snapshots/${path_escape(snapshot_ref(creds, name)?)}")?.snapshot)
+}
+
+/// Deletes a snapshot. One that isn't there is fine.
+priv fn boat_delete_snapshot(limit: Limit, creds: Map<str, str>, name: str) needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    let ask = boat_request(creds, .Delete, "/saved-snapshots/${path_escape(snapshot_ref(creds, name)?)}", .None, [])
+    match try ask_raw(limit, ask) {
+        .Ok(_) => (),
+        .Err(e) => if !(e.kind is .SandboxNotFound) { fail e.clone() },
+    }
+}
+
+priv fn snapshot_ref(creds: Map<str, str>, name: str) -> str fails { Error } {
+    need_boat_token(creds)?
+    let clean = name.trim()
+    if clean.is_empty() { fail other("snapshot name is required") }
+    clean
+}
+
+/// The snapshot `nova-base-<fingerprint>`, with `novad` installed and no credentials in it. Made
+/// with a temporary VM when it isn't there; callers at the same time make it once.
+priv fn boat_base_snapshot(limit: Limit, creds: Map<str, str>, size: str, bundle: Bundle) -> str
+    needs { Sandboxes, Web, Progress, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    need_boat_token(creds)?
+    let name = snapshot_name("nova-base-${bundle.fingerprint}")
+    if name.is_empty() { fail other("invalid base snapshot name") }
+    snapshot_progress("Checking saved snapshots…", "running")
+    if has_ready(saved_snapshots(limit, creds)?, name) {
+        snapshot_progress("Reusing saved base snapshot", "done")
+        return name
+    }
+
+    let lock = "boat $name"
+    take_lock(limit, lock)?
+    defer Sandboxes.unlock(lock)
+    let saved = saved_snapshots(limit, creds)?
+    if has_ready(saved, name) {
+        snapshot_progress("Reusing saved base snapshot", "done")
+        return name
+    }
+    if saved.any({ s => same_word(s.name, name) && !is_ready(s.status) && !is_failed(s.status) }) {
+        snapshot_progress("Saving reusable snapshot…", "running")
+        if (try boat_wait_ready(limit, creds, name)) is .Ok(_) {
+            snapshot_progress("Base snapshot ready", "done")
+            return name
+        }
+    }
+
+    snapshot_progress("Creating builder VM…", "running")
+    let params = nova.protocol.SandboxCreateParams {
+        name: "nova-base-builder-${bundle.fingerprint}",
+        size: first_non_empty([size.clone(), "default"]),
+        ttl_seconds: 600,
+    }
+    params.labels.insert("nova.role", "base-snapshot-builder")
+    // The user isn't getting this VM, so its own steps aren't reported.
+    let builder = try { provide { Progress.None } { boat_create(limit, creds, params)? } } catch {
+        e => fail wrap("create boat base-snapshot builder", e),
+    }
+    let id = builder.id.clone()
+    if id.trim().is_empty() { fail other("boat base-snapshot builder returned empty ID") }
+    defer { let _ = try boat_delete(Limit {}, creds, id) }
+
+    let ready = try { boat_wait_running(limit, creds, builder)? } catch { e => fail wrap("wait for boat base-snapshot builder $id", e) }
+    snapshot_progress("Installing novad into snapshot…", "running")
+    try { install_bundle(limit, creds, ready, bundle)? } catch {
+        e => fail wrap("install novad bundle in boat base-snapshot builder $id", e),
+    }
+
+    snapshot_progress("Saving reusable snapshot…", "running")
+    match try boat_save_snapshot(limit, creds, id, name) {
+        .Ok(snap) => if !is_ready(snap.status) {
+            try { boat_wait_ready(limit, creds, name)? } catch { e => fail wrap("wait for boat base snapshot $name ready", e) }
+        },
+        // 409: another machine is saving it.
+        .Err(e) => if e.status != 409 || (try boat_wait_ready(limit, creds, name)) is .Err(_) {
+            fail wrap("create boat base snapshot $name", e)
+        },
+    }
+    snapshot_progress("Base snapshot ready", "done")
+    name
+}
+
+priv fn snapshot_progress(detail: str, phase: str) needs { Progress } { Progress.report("base_snapshot", SNAPSHOT_LABEL, detail, phase) }
+
+priv fn saved_snapshots(limit: Limit, creds: Map<str, str>) -> Vec<nova.protocol.SandboxSnapshot> needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    try { boat_list_snapshots(limit, creds)? } catch { e => fail wrap("list boat snapshots", e) }
+}
+
+priv fn boat_wait_running(limit: Limit, creds: Map<str, str>, made: nova.protocol.SandboxInstance) -> nova.protocol.SandboxInstance
+    needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    let timing = Sandboxes.options().timing
+    let wait = within(limit, timing.builder_wait_ms)
+    let cur = made.clone()
+    loop {
+        if cur.state == STATE_RUNNING { return cur }
+        if cur.state == STATE_ERROR || cur.state == STATE_DELETED {
+            let why = cur.last_error.trim()
+            fail other(if why.is_empty() { "sandbox entered ${cur.state} state" } else { "sandbox entered ${cur.state} state: $why" })
+        }
+        pause(wait, timing.snapshot_poll_ms)?
+        match try boat_get(wait, creds, made.id) {
+            .Ok(next) => cur = next.clone(),
+            .Err(_) => check_limit(wait)?,
+        }
+    }
+}
+
+priv fn boat_wait_ready(limit: Limit, creds: Map<str, str>, name: str) needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    let timing = Sandboxes.options().timing
+    let wait = within(limit, timing.snapshot_ready_ms)
+    loop {
+        let status: str = ""
+        match try boat_get_snapshot(wait, creds, name) {
+            .Ok(snap) => status = snap.status.clone(),
+            .Err(_) => (),
+        }
+        if status.is_empty() {
+            for s in boat_list_snapshots(wait, creds) ?? [] {
+                if same_word(s.name, name) { status = s.status.clone() }
+                if is_ready(status) || is_failed(status) { break }
+            }
+        }
+        if is_ready(status) { return }
+        if is_failed(status) { fail other("snapshot $name entered failed state ${nova.protocol.go_quoted(status)}") }
+        pause(wait, timing.snapshot_poll_ms)?
+    }
+}
+
+priv fn is_ready(status: str) -> bool { same_word(status, "ready") }
+
+priv fn is_failed(status: str) -> bool {
+    match std.text.ascii_lower_str(status.trim()) { "error" | "failed" | "deleted" | "cancelled" => true, _ => false }
+}
+
+priv fn has_ready(snaps: Vec<nova.protocol.SandboxSnapshot>, name: str) -> bool {
+    snaps.any({ s => same_word(s.name, name) && is_ready(s.status) })
+}
+
+priv fn boat_snapshot(s: BoatSnapshot) -> nova.protocol.SandboxSnapshot {
+    let id = s.snapshot_id.trim()
+    nova.protocol.SandboxSnapshot {
+        id: if id.is_empty() { s.name.clone() } else { id },
+        provider_id: .Boat,
+        sandbox_id: s.source_sandbox_id.clone(),
+        name: s.name.clone(),
+        size_bytes: s.size_bytes,
+        status: s.status.clone(),
+        created_at: read_time(s.created_at),
+    }
+}
+
+/// Lower-case letters and digits with single dashes between, 63 bytes at most.
+priv fn snapshot_name(name: str) -> str {
+    let out: str = ""
+    let bytes: [u8] = std.text.ascii_lower_str(name.trim())
+    for c in bytes {
+        if out.len() >= 63 { break }
+        if std.text.is_ascii_alnum(c) { std.text.push_byte(mut out, c) }
+        else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    trim_right(trim_left(out, "-"), "-")
+}

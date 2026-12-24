@@ -1,0 +1,444 @@
+/// boat.dev VMs, over its public API v1.
+namespace nova.sandbox
+
+pub const DEFAULT_BOAT_URL: str = "https://boat.dev/api/v1"
+/// How long an idle VM lives; [[Sandboxes.keep_alive]] renews it.
+pub const DEFAULT_BOAT_TTL_SECONDS: i64 = 900
+
+/// The largest file `PUT /files` takes.
+priv const BOAT_INLINE_MAX: u64 = 5_242_880
+priv const BOAT_MAX_COMMAND_SECONDS: i64 = 600
+priv const BOAT_MAX_TTL_SECONDS: i64 = 2_592_000
+
+priv fn boat_info() -> nova.protocol.SandboxProviderInfo {
+    nova.protocol.SandboxProviderInfo {
+        id: .Boat,
+        name: "Boat.dev",
+        description: "Full-root Ubuntu 24.04 x86_64 cloud VMs with persistent snapshots, fork, SSH, and pre-installed Claude Code, Codex, and Docker.",
+        docs_url: "https://docs.boat.dev",
+        available: true,
+        capabilities: nova.protocol.SandboxCapabilities {
+            supports_base_url: true,
+            supports_stop_resume: true,
+            supports_snapshots: true,
+            supports_fork: true,
+            supports_ssh: true,
+            supports_port_proxy: true,
+            supports_desktop_url: true,
+            supports_browser_url: true,
+            supports_oauth: true,
+            supports_exec_stream: true,
+            preinstalled_agents: ["claude", "codex"],
+            sizes: [
+                nova.protocol.SandboxSizeSpec { id: "small", label: "Small (2 vCPU · 4 GB RAM)", vcpu: 2, memory_mb: 4096 },
+                nova.protocol.SandboxSizeSpec { id: "default", label: "Default (4 vCPU · 8 GB RAM)", vcpu: 4, memory_mb: 8192, default: true },
+                nova.protocol.SandboxSizeSpec { id: "large", label: "Large (8 vCPU · 16 GB RAM)", vcpu: 8, memory_mb: 16384 },
+                nova.protocol.SandboxSizeSpec { id: "xlarge", label: "XLarge (16 vCPU · 32 GB RAM)", vcpu: 16, memory_mb: 32768 },
+            ],
+        },
+        credential_fields: [
+            nova.protocol.SandboxCredentialField {
+                key: CRED_ORG,
+                label: "Organization Wallet",
+                description: "Optional organization ID or name (X-Boat-Org). Leave empty for personal/active wallet.",
+                env_var: "BOAT_ORG",
+                placeholder: "personal",
+            },
+            nova.protocol.SandboxCredentialField {
+                key: CRED_BASE_URL,
+                label: "API Base URL",
+                description: "Optional API base URL override.",
+                env_var: "BOAT_API_URL",
+                placeholder: DEFAULT_BOAT_URL,
+            },
+        ],
+    }
+}
+
+/// The access token to send, or `""`.
+pub fn boat_bearer_token(creds: Map<str, str>) -> str {
+    if is_revoked(creds) { "" } else { cred(creds, CRED_ACCESS_TOKEN) }
+}
+
+priv fn need_boat_token(creds: Map<str, str>) fails { Error } {
+    if boat_bearer_token(creds).is_empty() { fail missing_credentials() }
+}
+
+/// `id`, once there's a token to use it with.
+priv fn boat_id(creds: Map<str, str>, id: str) -> str fails { Error } {
+    need_boat_token(creds)?
+    let clean = id.trim()
+    if clean.is_empty() { fail other("sandbox ID is required") }
+    clean
+}
+
+/// A request to the API at `path`, with the account's token and `more` headers.
+priv fn boat_request(creds: Map<str, str>, method: http.Method, path: str, body: Option<str>, more: Vec<(str, str)>) -> Ask needs { Sandboxes } {
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${boat_bearer_token(creds)}")]
+    let org = cred(creds, CRED_ORG)
+    if !org.is_empty() { headers.push(("X-Boat-Org", org)) }
+    headers.append_cloned(more)
+    Ask { provider: .Boat, method, url: "${base_url_of(creds, Sandboxes.options().boat_url, DEFAULT_BOAT_URL)}$path", headers, body: body.clone() }
+}
+
+priv fn boat_get_json<T: nova.protocol.Wire>(limit: Limit, creds: Map<str, str>, path: str) -> T needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    ask_json<T>(limit, boat_request(creds, .Get, path, .None, []))?
+}
+
+priv fn boat_post<T: nova.protocol.Wire>(limit: Limit, creds: Map<str, str>, path: str, body: str) -> T needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    ask_json<T>(limit, boat_request(creds, .Post, path, .Some(body.clone()), []))?
+}
+
+/// Whether the credentials work.
+priv fn boat_check(limit: Limit, creds: Map<str, str>) -> Checked needs { Sandboxes, Web, std.sys.Clock } {
+    let now = nova.protocol.Time.now()
+    let base = nova.protocol.SandboxCredentialStatus {
+        base_url: base_url_of(creds, Sandboxes.options().boat_url, DEFAULT_BOAT_URL),
+        checked_at: .Some(now),
+        valid: .Some(false),
+        source: "none",
+    }
+    if boat_bearer_token(creds).is_empty() {
+        return Checked { status: nova.protocol.SandboxCredentialStatus { error: MISSING_CREDENTIALS, ..base }, error: .Some(missing_credentials()) }
+    }
+    let known = nova.protocol.SandboxCredentialStatus { configured: true, source: "oauth", auth_method: "oauth", ..base }
+    match try boat_get_json<BoatMe>(limit, creds, "/me") {
+        .Err(e) => {
+            let hint = first_non_empty([cred(creds, CRED_OAUTH_EMAIL), cred(creds, CRED_OAUTH_LOGIN), "Boat OAuth"])
+            Checked { status: nova.protocol.SandboxCredentialStatus { masked_hint: hint, error: e.message.clone(), ..known }, error: .Some(e.clone()) }
+        },
+        .Ok(me) => {
+            let login = me.user.login.trim()
+            let email = me.user.email.trim()
+            Checked {
+                status: nova.protocol.SandboxCredentialStatus {
+                    masked_hint: account_hint(login, email, "Boat OAuth"),
+                    account_login: login,
+                    account_email: email,
+                    valid: .Some(true),
+                    ..known
+                },
+            }
+        },
+    }
+}
+
+priv fn boat_create(limit: Limit, creds: Map<str, str>, params: nova.protocol.SandboxCreateParams) -> nova.protocol.SandboxInstance
+    needs { Sandboxes, Web, Progress, std.sys.Clock, std.sys.Random } fails { Error } {
+    need_boat_token(creds)?
+    let ttl = std.num.min<i64>(if params.ttl_seconds <= 0 { DEFAULT_BOAT_TTL_SECONDS } else { params.ttl_seconds }, BOAT_MAX_TTL_SECONDS)
+    let from = params.snapshot_id.trim()
+    let size = params.size.trim()
+    if size.is_empty() && from.is_empty() { size = "default" }
+    let env: Map<str, str> = Map.new()
+    params.env.for_each { k, v => if is_env_name(k) { env.insert(k.clone(), v.clone()) } }
+    let body = BoatCreate {
+        size,
+        ttl_seconds: .Some(ttl),
+        labels: boat_labels(managed_labels(params.labels)),
+        env,
+        name: boat_name(params.name),
+        from,
+        // Keeps the account's own credentials out of the VM.
+        no_env: true,
+        // Never the organization's default of sharing.
+        visibility: "private",
+        // Command output can hold secrets.
+        monitoring: .Some(false),
+        // Forks start from these.
+        snapshots: .Some(true),
+    }
+    Progress.report("create_sandbox", "Creating cloud VM", "Requesting Boat.dev VM…", "running")
+    let ask = boat_request(creds, .Post, "/sandboxes", .Some(nova.protocol.encode(body)), [("Idempotency-Key", new_uuid()?)])
+    let made = ask_json<BoatInfo>(limit, ask)?
+    Progress.report("create_sandbox", "Creating cloud VM", "Boat.dev VM created", "done")
+    boat_instance(made.sandbox)
+}
+
+priv fn boat_list(limit: Limit, creds: Map<str, str>) -> Vec<nova.protocol.SandboxInstance> needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    need_boat_token(creds)?
+    let out: Vec<nova.protocol.SandboxInstance> = []
+    let path: str = "/sandboxes?limit=100"
+    for _ in 0..20 {
+        let page = boat_get_json<BoatList>(limit, creds, path)?
+        for sb in page.sandboxes { out.push(boat_instance(sb)) }
+        let .Some(info) = page.page_info else { break }
+        let cursor = info.next_cursor ?? ""
+        if !info.has_more || cursor.is_empty() { break }
+        path = "/sandboxes?limit=100&cursor=${query_escape(cursor)}"
+    }
+    out
+}
+
+priv fn boat_get(limit: Limit, creds: Map<str, str>, id: str) -> nova.protocol.SandboxInstance needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    boat_instance(boat_get_json<BoatInfo>(limit, creds, "/sandboxes/${path_escape(boat_id(creds, id)?)}")?.sandbox)
+}
+
+priv fn boat_start(limit: Limit, creds: Map<str, str>, raw_id: str) -> nova.protocol.SandboxInstance needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    let id = boat_id(creds, raw_id)?
+    let cur = boat_wait_archived(limit, creds, id)?
+    // Resuming a VM that runs already would fail.
+    if cur.state == STATE_RUNNING {
+        let _ = try boat_keep_alive(limit, creds, id, DEFAULT_BOAT_TTL_SECONDS)
+        return cur
+    }
+    if cur.state == STATE_STARTING { return cur }
+    if cur.state == STATE_DELETED { fail err(.SandboxNotFound, "sandbox not found") }
+    let body = nova.protocol.encode(BoatResume { ttl_seconds: .Some(DEFAULT_BOAT_TTL_SECONDS), no_env: true })
+    let done = boat_post<BoatAction>(limit, creds, "/sandboxes/${path_escape(id)}/resume", body)?
+    match done.sandbox { .Some(sb) => boat_instance(sb), .None => boat_get(limit, creds, id)? }
+}
+
+/// Moves the VM's stop time to `ttl_seconds` from now. Commands and requests to `novad` don't.
+priv fn boat_keep_alive(limit: Limit, creds: Map<str, str>, raw_id: str, ttl_seconds: i64) needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    let id = boat_id(creds, raw_id)?
+    let ttl = std.num.min<i64>(if ttl_seconds <= 0 { DEFAULT_BOAT_TTL_SECONDS } else { ttl_seconds }, BOAT_MAX_TTL_SECONDS)
+    let body = nova.protocol.encode(BoatUpdate { ttl_seconds: .Some(ttl), extend_only: true })
+    let _ = ask_raw(limit, boat_request(creds, .Patch, "/sandboxes/${path_escape(id)}", .Some(body), []))?
+}
+
+/// The VM, once it isn't being archived any more.
+priv fn boat_wait_archived(limit: Limit, creds: Map<str, str>, id: str) -> nova.protocol.SandboxInstance needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    let cur = boat_get(limit, creds, id)?
+    if !is_archiving(cur) { return cur }
+    let timing = Sandboxes.options().timing
+    let wait = within(limit, timing.archiving_wait_ms)
+    while is_archiving(cur) {
+        try { pause(wait, timing.lifecycle_poll_ms)? } catch { e => fail wrap("boat sandbox $id did not finish archiving in time", e) }
+        match try boat_get(wait, creds, id) {
+            .Ok(next) => cur = next.clone(),
+            .Err(e) => if e.kind is .SandboxNotFound | .Unauthorized || is_over(wait) { fail e.clone() },
+        }
+    }
+    cur
+}
+
+priv fn is_archiving(sb: nova.protocol.SandboxInstance) -> bool {
+    same_word(meta(sb, "rawState"), "archiving") || same_word(sb.state, STATE_STOPPING)
+}
+
+priv fn meta(sb: nova.protocol.SandboxInstance, key: str) -> str { sb.provider_meta.get_cloned_str(key) ?? "" }
+
+priv fn boat_stop(limit: Limit, creds: Map<str, str>, raw_id: str) -> nova.protocol.SandboxInstance needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    let id = boat_id(creds, raw_id)?
+    let done = boat_post<BoatAction>(limit, creds, "/sandboxes/${path_escape(id)}/stop", "{}")?
+    match done.sandbox {
+        .Some(sb) => boat_instance(sb),
+        .None => nova.protocol.SandboxInstance { id, provider_id: .Boat, state: boat_state(done.status), updated_at: nova.protocol.Time.now() },
+    }
+}
+
+priv fn boat_delete(limit: Limit, creds: Map<str, str>, raw_id: str) needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    let id = boat_id(creds, raw_id)?
+    // The API wants the id twice.
+    let _ = ask_raw(limit, boat_request(creds, .Delete, "/sandboxes/${path_escape(id)}", .None, [("X-Ascii-Confirm-Delete", id.clone())]))?
+}
+
+priv fn boat_exec(limit: Limit, creds: Map<str, str>, raw_id: str, params: nova.protocol.SandboxExecParams) -> nova.protocol.SandboxExecResult
+    needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    let id = boat_id(creds, raw_id)?
+    let command = shell_command(params)
+    if command.is_empty() { fail other("exec command is required") }
+    let body = BoatCommand {
+        command,
+        cwd: params.cwd.trim(),
+        timeout_seconds: std.num.clamp<i64>(params.timeout_seconds, 0, BOAT_MAX_COMMAND_SECONDS),
+        detached: params.detached,
+    }
+    let r = boat_post<BoatCommandReply>(limit, creds, "/sandboxes/${path_escape(id)}/commands", nova.protocol.encode(body))?
+    let out = nova.protocol.SandboxExecResult {
+        exit_code: r.exit_code ?? 0,
+        stdout: r.stdout,
+        stderr: r.stderr,
+        timed_out: r.timed_out,
+        command_id: r.command_id,
+    }
+    if r.kind == "command.started" || (params.detached && out.command_id.is_empty() && r.process_id > 0) {
+        if out.command_id.is_empty() && r.process_id > 0 { out.command_id = "${r.process_id}" }
+        out.exit_code = 0
+    }
+    out
+}
+
+/// Publishes `port` through boat.dev's proxy, for a server on the VM's loopback. The proxy's token
+/// goes in a cookie: in the URL it would answer with a redirect.
+priv fn boat_endpoint(limit: Limit, creds: Map<str, str>, raw_id: str, port: i64) -> EndpointInfo needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    let id = boat_id(creds, raw_id)?
+    let body = BoatHost { port: if port <= 0 { NOVAD_PORT } else { port }, localhost: true, title: "novad" }
+    let url = boat_post<BoatUrl>(limit, creds, "/sandboxes/${path_escape(id)}/host", nova.protocol.encode(body))?.url.trim()
+    if url.is_empty() { fail other("boat /host response missing url") }
+    let ep = EndpointInfo { transport: .HttpsProxy, tls_required: is_https_url(url) }
+    if parse_go_url(url) is .Some(u) {
+        let query = parse_query(u.query)
+        let token = query_value(query, "_token")
+        if !token.is_empty() {
+            query.retain { q => q.0 != "_token" && q.0 != "_generation" }
+            let clean = u.clone()
+            clean.query = encode_query(query)
+            url = url_text(clean)
+            ep.headers.insert("Cookie", "_port_auth=$token")
+        }
+    }
+    ep.ws_url = http_to_ws_url(url)
+    ep.http_url = url
+    ep
+}
+
+/// Uploads `data`: inline when it's small, else through a signed URL that gets no credentials.
+priv fn boat_upload(limit: Limit, creds: Map<str, str>, raw_id: str, raw_path: str, data: [u8]) needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    need_boat_token(creds)?
+    let id = raw_id.trim()
+    let path = raw_path.trim()
+    if id.is_empty() || path.is_empty() { fail other("sandbox ID and remotePath are required") }
+    let files = "/sandboxes/${path_escape(id)}/files"
+    if data.len() <= BOAT_INLINE_MAX {
+        let body = nova.protocol.encode(BoatFileWrite { path, content: std.enc.base64_str(data, .Standard), encoding: "base64" })
+        let _ = ask_raw(limit, boat_request(creds, .Put, files, .Some(body), []))?
+        return
+    }
+    let target = boat_post<BoatUrl>(limit, creds, "$files/upload-url", nova.protocol.encode(BoatFileUrl { path, ttl_seconds: 300 }))?.url
+    if target.trim().is_empty() { fail other("boat /files/upload-url returned empty url") }
+    let reply = try {
+        Web.send(WebRequest {
+            method: .Put,
+            url: target,
+            headers: [("Content-Type", "application/octet-stream")],
+            body: data.to_vec(),
+            deadline_ns: within(limit, DEFAULT_TIMEOUT_MS).at_ns,
+            max_reply: 4096,
+        })?
+    } catch { e => fail wrap("boat signed file upload", e) }
+    if reply.status < 200 || reply.status >= 300 { fail api_error("boat", reply.status, reply.body) }
+}
+
+priv fn boat_read_file(limit: Limit, creds: Map<str, str>, raw_id: str, raw_path: str) -> Vec<u8> needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    need_boat_token(creds)?
+    let id = raw_id.trim()
+    let path = raw_path.trim()
+    if id.is_empty() || path.is_empty() { fail other("sandbox ID and remotePath are required") }
+    let found = try { boat_get_json<BoatFileRead>(limit, creds, "/sandboxes/${path_escape(id)}/files?path=${query_escape(path)}&encoding=base64")? } catch {
+        e => match e.status {
+            400 | 404 => fail wrap("sandbox file not found ($path)", e),
+            413 => fail wrap("sandbox file exceeds Boat 5 MiB direct read limit ($path)", e),
+            _ => fail e,
+        },
+    }
+    std.enc.base64_decode_vec(found.content.trim(), .Standard) catch {
+        std.Malformed { at } => fail other("decode boat base64 file content: illegal base64 data at input byte $at"),
+    }
+}
+
+/// Lets `public_key` in over SSH.
+priv fn boat_add_ssh_key(limit: Limit, creds: Map<str, str>, raw_id: str, raw_key: str) -> SshEndpoint needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    need_boat_token(creds)?
+    let id = raw_id.trim()
+    let key = raw_key.trim()
+    if id.is_empty() || key.is_empty() { fail other("sandbox ID and SSH public key are required") }
+    let r = boat_post<BoatSshReply>(limit, creds, "/sandboxes/${path_escape(id)}/sshkey", nova.protocol.encode(BoatSshKey { key: key.clone() }))?
+    let out = SshEndpoint {
+        host: r.machine_ip.trim(),
+        port: 22,
+        user: first_non_empty([r.ssh_user, "user"]),
+        host_key: r.host_key.trim(),
+        remote_port: NOVAD_PORT,
+        public_key: key.clone(),
+        endpoint: r.ssh_endpoint.trim(),
+    }
+    if split_host_port(out.endpoint) is .Some((host, port)) {
+        out.host = host
+        let n = std.num.parse_i64(port) ?? 0
+        if n > 0 { out.port = n }
+    }
+    out
+}
+
+/// Go's `net.SplitHostPort`.
+priv fn split_host_port(text: str) -> Option<(str, str)> {
+    let colon = (try text.rfind(":")).ok()?
+    let host: str = text[..colon].clone()
+    if host.starts_with("[") {
+        if !host.ends_with("]") { return .None }
+        host = host[1..host.len() - 1].clone()
+    } else if host.contains(":") { return .None }
+    if host.contains("[") || host.contains("]") { return .None }
+    .Some((host, text[colon + 1..].clone()))
+}
+
+/// The address of the VM's `desktop` or `browser` stream, waiting for it to start.
+priv fn boat_stream_url(limit: Limit, creds: Map<str, str>, raw_id: str, raw_surface: str) -> str needs { Sandboxes, Web, std.sys.Clock } fails { Error } {
+    let id = boat_id(creds, raw_id)?
+    let surface = std.text.ascii_lower_str(raw_surface.trim())
+    if surface.is_empty() { surface = "desktop" }
+    if surface != "desktop" && surface != "browser" {
+        fail other("unsupported boat stream surface ${nova.protocol.go_quoted(surface)} (expected desktop or browser)")
+    }
+    let timing = Sandboxes.options().timing
+    let wait = within(limit, timing.stream_ready_ms)
+    loop {
+        match try boat_post<BoatStream>(wait, creds, "/sandboxes/${path_escape(id)}/$surface", "{}") {
+            .Ok(r) => {
+                let url = (if surface == "browser" { r.browser_url } else { r.desktop_url }).trim()
+                if !url.is_empty() { return url }
+                if !r.provisioning { fail other("boat /$surface response returned empty stream URL") }
+            },
+            // 503 means the browser is still starting.
+            .Err(e) => if e.status != 503 || is_over(wait) { fail e.clone() },
+        }
+        try { pause(wait, timing.lifecycle_poll_ms)? } catch { e => fail wrap("boat did not prepare $surface stream in time", e) }
+    }
+}
+
+// Reading replies
+
+priv fn boat_instance(sb: BoatSandbox) -> nova.protocol.SandboxInstance {
+    let more: Map<str, str> = Map.new()
+    let known: Vec<(str, str)> = [
+        ("ip", sb.ip.clone()), ("sshEndpoint", sb.ssh_endpoint.clone()), ("archiveAfter", sb.archive_after.clone()),
+        ("rawState", sb.state.clone()), ("snapshotCompletedAt", sb.snapshot_completed_at.clone()),
+        ("snapshotVerifiedAt", sb.snapshot_verified_at.clone()), ("visibility", sb.visibility.clone()),
+        ("teamId", (sb.team ?? BoatTeam {}).id),
+    ]
+    for (key, value) in known { if !value.is_empty() { more.insert(key.clone(), value.clone()) } }
+    nova.protocol.SandboxInstance {
+        id: sb.id.clone(),
+        provider_id: .Boat,
+        name: sb.name.clone(),
+        state: boat_state(sb.state),
+        size: sb.size.clone(),
+        platform: "linux",
+        arch: "amd64",
+        work_dir: "/home/user",
+        desktop_url: sb.desktop_url.clone(),
+        http_url: sb.url.clone(),
+        labels: sb.labels.clone(),
+        provider_meta: more,
+        last_error: sb.error.clone(),
+        created_at: read_time(sb.created_at),
+        updated_at: read_time(sb.updated_at),
+    }
+}
+
+priv fn boat_state(state: str) -> str {
+    let s = std.text.ascii_lower_str(state.trim())
+    match s {
+        "init" | "provisioning" | "provisioned" | "cloning" | "resuming" | "forking" => STATE_STARTING,
+        "ready" | "idle" | "running" => STATE_RUNNING,
+        "archiving" | "stopping" => STATE_STOPPING,
+        "archived" | "stopped" => STATE_STOPPED,
+        "cancelled" => STATE_DELETED,
+        "error" => STATE_ERROR,
+        _ => if state.is_empty() { STATE_STARTING } else { s },
+    }
+}
+
+priv fn boat_name(name: str) -> str { first_bytes(name.trim(), 120) }
+
+/// The labels boat.dev takes: at most 20, with keys of 63 and values of 256 bytes.
+priv fn boat_labels(labels: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    labels.for_each { k, v =>
+        let key = k.trim()
+        if !key.is_empty() && key.len() <= 63 && out.len() < 20 { out.insert(key, first_bytes(v, 256)) }
+    }
+    out
+}

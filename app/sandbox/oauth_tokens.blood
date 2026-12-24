@@ -1,0 +1,338 @@
+/// Requests to boat.dev's sign-in endpoints, and what they mean for the stored credentials.
+namespace nova.sandbox
+
+pub const DEFAULT_BOAT_ORIGIN: str = "https://boat.dev"
+
+pub const BOAT_OAUTH_SCOPES: [str; 16] = [
+    "account.read", "sandbox.read", "sandbox.create", "sandbox.resume", "sandbox.fork", "sandbox.update",
+    "sandbox.stop", "sandbox.delete-own", "exec", "file.read", "file.write", "ssh", "desktop", "host",
+    "snapshot.read", "snapshot.write",
+]
+
+/// How long one request may take.
+priv const OAUTH_REQUEST_MS: u64 = 15_000
+priv const OAUTH_MAX_REPLY: u64 = 1_048_576
+/// Tokens are renewed this long before they end.
+priv const REFRESH_MARGIN_NS: i64 = 600_000_000_000
+priv const ASSERTION_LIFETIME_SECS: i64 = 2_592_000
+priv const GRANT_CLAIM: str = "urn:workos:agent-auth:grant-type:claim"
+priv const GRANT_JWT: str = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+
+priv struct Tokens {
+    access_token: str
+    refresh_token: str = ""
+    expires_at: nova.protocol.Time = nova.protocol.Time {}
+    scope: str = ""
+    /// Renews the access token of a sign-in without a client id.
+    identity_assertion: str = ""
+    assertion_expires_at: nova.protocol.Time = nova.protocol.Time {}
+}
+
+/// The outcome of a sign-in.
+priv struct Grant {
+    tokens: Tokens
+    client_id: str = ""
+    client_secret: str = ""
+    base_url: str = ""
+    org: str = ""
+    login: str = ""
+    email: str = ""
+}
+
+/// The scheme and host the sign-in endpoints are on.
+priv fn boat_origin(base_url: str) -> str {
+    let u = parse_go_url(base_url.trim()) ?? GoUrl {}
+    if u.scheme.is_empty() || u.host.is_empty() { DEFAULT_BOAT_ORIGIN } else { "${u.scheme}://${u.host}" }
+}
+
+priv fn all_scopes() -> str { std.text.join([s.clone() for s in BOAT_OAUTH_SCOPES], " ") }
+
+/// Posts to a sign-in endpoint. A refusal has the kind `OAuth`, or `OAuthRevoked` for a dead token.
+priv fn oauth_post(limit: Limit, url: str, content_type: str, body: str) -> WebReply needs { Web, std.sys.Clock } fails { Error } {
+    let reply = try {
+        Web.send(WebRequest {
+            method: .Post,
+            url: url.clone(),
+            headers: [("Content-Type", content_type.clone()), ("Accept", "application/json")],
+            body: std.bytes.of_str(body),
+            deadline_ns: within(limit, OAUTH_REQUEST_MS).at_ns,
+            max_reply: OAUTH_MAX_REPLY,
+        })?
+    } catch { e => fail wrap("could not reach Boat", e) }
+    whole_reply("boat sign-in", reply)?
+    if reply.status >= 200 && reply.status < 300 { return reply }
+    let said = nova.protocol.decode_bytes<OAuthRefusal>(reply.body) ?? OAuthRefusal {}
+    let code = said.error.trim()
+    let message = first_non_empty([said.error_description.clone(), said.message.clone()])
+    if message.is_empty() { message = if code.is_empty() { "Boat rejected the request (${reply.status})." } else { "Boat rejected the request ($code)." } }
+    fail Error { kind: .OAuth, message, status: reply.status, code }
+}
+
+// Signing in with a code
+
+/// Asks for a code that `email`'s owner enters at boat.dev.
+priv fn request_claim(limit: Limit, base_url: str, email: str) -> ClaimCode needs { Web, std.sys.Clock } fails { Error } {
+    let url = "${boat_origin(base_url)}/api/boat/agent/identity"
+    let refused = match try claim_post(limit, url, [("type", "service_auth"), ("login_hint", email.clone())], "sign-in") {
+        .Ok(code) => return code.clone(),
+        .Err(e) => e.clone(),
+    }
+    if refused.code != "service_auth_not_enabled" { fail refused }
+    // Hosts without service sign-ins take an anonymous one, claimed by email.
+    let token = claim_post(limit, url, [("type", "anonymous")], "sign-in")?.claim_token
+    if token.is_empty() { fail other("Boat did not return a claim token") }
+    let code = claim_post(limit, "$url/claim", [("claim_token", token.clone()), ("email", email.clone())], "claim")?
+    ClaimCode { claim_token: token, ..code }
+}
+
+priv fn claim_post(limit: Limit, url: str, fields: Vec<(str, str)>, what: str) -> ClaimCode needs { Web, std.sys.Clock } fails { Error } {
+    let body: Map<str, str> = Map.new()
+    for (k, v) in fields { body.insert(k.clone(), v.clone()) }
+    let reply = oauth_post(limit, url, "application/json", nova.protocol.encode(body))?
+    let r = nova.protocol.decode_bytes<ClaimReply>(reply.body) catch { _ => fail other("Boat returned an unexpected $what response") }
+    let nested = r.claim ?? ClaimCode {}
+    ClaimCode {
+        claim_token: r.code.claim_token.trim(),
+        user_code: first_non_empty([r.code.user_code.clone(), nested.user_code.clone()]),
+        verification_uri: first_non_empty([r.code.verification_uri.clone(), nested.verification_uri.clone()]),
+        expires_in: if r.code.expires_in == 0 { nested.expires_in } else { r.code.expires_in },
+        interval: if r.code.interval == 0 { nested.interval } else { r.code.interval },
+    }
+}
+
+/// `raw`, when it's a page of the origin being signed in to.
+priv fn check_verification_uri(base_url: str, raw: str) -> str fails { Error } {
+    let text = raw.trim()
+    if text.is_empty() { fail other("Boat did not return a verification URL") }
+    let u = parse_go_url(text) ?? GoUrl {}
+    if u.host.is_empty() || u.user is .Some(_) { fail other("Boat returned an invalid verification URL") }
+    let origin = parse_go_url(boat_origin(base_url)) ?? GoUrl {}
+    if u.scheme != origin.scheme || std.text.ascii_lower_str(u.host) != std.text.ascii_lower_str(origin.host) {
+        fail other("Boat verification URL host ${nova.protocol.go_quoted(u.host)} did not match expected origin ${nova.protocol.go_quoted(origin.host)}")
+    }
+    if u.scheme != "https" && !is_loopback(host_name(origin.host)) { fail other("Boat verification URL must use HTTPS") }
+    url_text(u)
+}
+
+priv fn is_loopback(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    if h == "localhost" || h == "::1" { return true }
+    let parts = h.split(".")
+    if parts.len() != 4 || parts[0] != "127" { return false }
+    for p in parts { if (std.num.parse_u64(p) ?? 256) > 255 { return false } }
+    true
+}
+
+priv fn is_email(raw: str) -> bool {
+    let s = raw.trim()
+    if s.contains(" ") || s.contains("\t") || s.contains("\r") || s.contains("\n") { return false }
+    let (name, domain) = cut(s, "@")
+    !name.is_empty() && !domain.contains("@") && domain.contains(".") && !domain.starts_with(".") && !domain.ends_with(".")
+}
+
+// Tokens
+
+priv fn redeem_claim(limit: Limit, base_url: str, claim_token: str) -> Tokens needs { Web, std.sys.Clock } fails { Error } {
+    ask_tokens(limit, base_url, "", "", [("grant_type", GRANT_CLAIM), ("claim_token", claim_token.trim())], false)?
+}
+
+priv fn exchange_code(limit: Limit, f: Flow, code: str) -> Tokens needs { Web, std.sys.Clock } fails { Error } {
+    let form: Vec<(str, str)> = [
+        ("grant_type", "authorization_code"), ("code", code.clone()),
+        ("code_verifier", f.verifier.clone()), ("redirect_uri", f.redirect_uri.clone()),
+    ]
+    ask_tokens(limit, f.base_url, f.client_id, f.client_secret, form, true)?
+}
+
+/// `needs_client` is for a sign-in with a client id, which always gets a refresh token.
+priv fn ask_tokens(limit: Limit, base_url: str, client_id: str, client_secret: str, fields: Vec<(str, str)>, needs_client: bool) -> Tokens
+    needs { Web, std.sys.Clock } fails { Error } {
+    let form = fields.clone()
+    let id = client_id.trim()
+    if needs_client && id.is_empty() { fail no_client_id() }
+    if !id.is_empty() { form.push(("client_id", id)) }
+    if !client_secret.trim().is_empty() { form.push(("client_secret", client_secret.trim())) }
+    let asked_at = nova.protocol.Time.now()
+    let reply = try { oauth_post(limit, "${boat_origin(base_url)}/api/boat/oauth2/token", "application/x-www-form-urlencoded", encode_query(form))? } catch {
+        e => fail if e.code == "invalid_grant" { Error { kind: .OAuthRevoked, ..e } } else { e },
+    }
+    let r = nova.protocol.decode_bytes<TokenReply>(reply.body) ?? TokenReply {}
+    if r.access_token.trim().is_empty() || (needs_client && r.refresh_token.trim().is_empty()) {
+        fail err(.OAuth, "Boat returned an unexpected token response.")
+    }
+    let seconds: i64 = if r.expires_in <= 0 { 3600 } else { r.expires_in }
+    Tokens {
+        access_token: r.access_token.trim(),
+        refresh_token: r.refresh_token.trim(),
+        expires_at: later(asked_at, seconds),
+        scope: first_non_empty([r.scope.clone(), all_scopes()]),
+        identity_assertion: r.identity_assertion.trim(),
+        assertion_expires_at: assertion_end(r.assertion_expires, asked_at),
+    }
+}
+
+priv fn no_client_id() -> Error {
+    err(.OAuthNotConfigured, "boat oauth client ID is not configured (set BOAT_OAUTH_CLIENT_ID or provide clientId)")
+}
+
+priv fn later(t: nova.protocol.Time, seconds: i64) -> nova.protocol.Time { nova.protocol.Time { secs: std.i64.saturating_add(t.secs, seconds), ..t } }
+
+/// A time as RFC 3339 text, seconds since 1970, or seconds from `now`; else the zero time.
+priv fn assertion_end(raw: nova.protocol.RawJson, now: nova.protocol.Time) -> nova.protocol.Time {
+    if (try raw.decode<str>()) is .Ok(text) {
+        let at = read_time(text)
+        if !at.is_zero() { return at }
+    }
+    let n = raw.decode<i64>() ?? 0
+    if n <= 0 { nova.protocol.Time {} } else if n > 1_000_000_000 { nova.protocol.Time.from_unix(n) } else { later(now, n) }
+}
+
+/// The account's login and email.
+priv fn fetch_profile(limit: Limit, base_url: str, access_token: str) -> (str, str) needs { Web, std.sys.Clock } fails { Error } {
+    let base = base_url_of(Map.new(), base_url, DEFAULT_BOAT_URL)
+    let me = ask_json<BoatMe>(limit, Ask {
+        provider: .Boat,
+        url: "$base/me",
+        headers: [("Authorization", "Bearer ${access_token.trim()}")],
+        timeout_ms: OAUTH_REQUEST_MS,
+    })?
+    (me.user.login.trim(), me.user.email.trim())
+}
+
+priv fn revoke_token(limit: Limit, base_url: str, token: str, hint: str) needs { Web, std.sys.Clock } fails { Error } {
+    let form: Vec<(str, str)> = [("token", token.clone())]
+    if !hint.is_empty() { form.push(("token_type_hint", hint.clone())) }
+    let reply = Web.send(WebRequest {
+        method: .Post,
+        url: "${boat_origin(base_url)}/api/boat/oauth2/revoke",
+        headers: [("Content-Type", "application/x-www-form-urlencoded")],
+        body: std.bytes.of_str(encode_query(form)),
+        deadline_ns: within(limit, OAUTH_REQUEST_MS).at_ns,
+        max_reply: 4096,
+    })?
+    if reply.status < 200 || reply.status >= 300 { fail other("boat revoke failed (${reply.status})") }
+}
+
+// Stored credentials
+
+priv const SIGN_IN_KEYS: [str; 10] = [
+    CRED_ACCESS_TOKEN, CRED_REFRESH_TOKEN, CRED_TOKEN_EXPIRES_AT, CRED_IDENTITY_ASSERTION, CRED_ASSERTION_EXPIRES_AT,
+    CRED_OAUTH_SCOPE, CRED_OAUTH_LOGIN, CRED_OAUTH_EMAIL, CRED_OAUTH_REVOKED, CRED_AUTH_METHOD,
+]
+
+priv fn forget_sign_in(mut creds: Map<str, str>) {
+    for key in SIGN_IN_KEYS { let _ = creds.remove(key) }
+}
+
+priv fn put_cred(mut creds: Map<str, str>, key: str, value: str) {
+    if !value.trim().is_empty() { creds.insert(key.clone(), value.trim()) }
+}
+
+priv fn put_tokens(mut creds: Map<str, str>, t: Tokens, now: nova.protocol.Time) {
+    let _ = creds.remove(CRED_OAUTH_REVOKED)
+    creds.insert(CRED_AUTH_METHOD.clone(), "oauth")
+    creds.insert(CRED_ACCESS_TOKEN.clone(), t.access_token.clone())
+    creds.insert(CRED_TOKEN_EXPIRES_AT.clone(), t.expires_at.utc().text())
+    creds.insert(CRED_OAUTH_SCOPE.clone(), t.scope.clone())
+    put_cred(mut creds, CRED_REFRESH_TOKEN, t.refresh_token)
+    if !t.identity_assertion.is_empty() {
+        creds.insert(CRED_IDENTITY_ASSERTION.clone(), t.identity_assertion.clone())
+        let ends = if t.assertion_expires_at.is_zero() { later(now, ASSERTION_LIFETIME_SECS) } else { t.assertion_expires_at }
+        creds.insert(CRED_ASSERTION_EXPIRES_AT.clone(), ends.utc().text())
+    }
+}
+
+/// Stores a new sign-in, bound to the API it came from.
+priv fn save_grant(g: Grant) needs { Secrets, std.sys.Clock } fails { Error } {
+    let next = Secrets.get(.Boat) ?? Map.new()
+    let _ = next.remove(CRED_API_KEY)
+    let _ = next.remove(CRED_REFRESH_TOKEN)
+    if !g.tokens.refresh_token.is_empty() {
+        let _ = next.remove(CRED_IDENTITY_ASSERTION)
+        let _ = next.remove(CRED_ASSERTION_EXPIRES_AT)
+    }
+    put_tokens(mut next, g.tokens, nova.protocol.Time.now())
+    put_cred(mut next, CRED_OAUTH_LOGIN, g.login)
+    put_cred(mut next, CRED_OAUTH_EMAIL, g.email)
+    put_cred(mut next, CRED_OAUTH_CLIENT_ID, g.client_id)
+    put_cred(mut next, CRED_OAUTH_CLIENT_SECRET, g.client_secret)
+    next.insert(CRED_BASE_URL.clone(), base_url_of(Map.new(), g.base_url, DEFAULT_BOAT_URL))
+    put_cred(mut next, CRED_ORG, g.org)
+    Secrets.set(.Boat, next)?
+}
+
+/// Keeps only that the sign-in ended, for the user to see.
+priv fn mark_revoked(creds: Map<str, str>) needs { Secrets } {
+    let next = creds.clone()
+    for key in [CRED_API_KEY, CRED_ACCESS_TOKEN, CRED_REFRESH_TOKEN, CRED_TOKEN_EXPIRES_AT, CRED_IDENTITY_ASSERTION, CRED_ASSERTION_EXPIRES_AT] {
+        let _ = next.remove(key)
+    }
+    next.insert(CRED_AUTH_METHOD.clone(), "oauth")
+    next.insert(CRED_OAUTH_REVOKED.clone(), "true")
+    let _ = try Secrets.set(.Boat, next)
+}
+
+priv fn has_sign_in(creds: Map<str, str>) -> bool {
+    cred(creds, CRED_AUTH_METHOD) == "oauth" || !cred(creds, CRED_ACCESS_TOKEN).is_empty() || !cred(creds, CRED_REFRESH_TOKEN).is_empty()
+        || !cred(creds, CRED_IDENTITY_ASSERTION).is_empty() || is_revoked(creds)
+}
+
+priv fn needs_refresh(creds: Map<str, str>, now: nova.protocol.Time) -> bool {
+    if cred(creds, CRED_REFRESH_TOKEN).is_empty() && cred(creds, CRED_IDENTITY_ASSERTION).is_empty() { return false }
+    if cred(creds, CRED_ACCESS_TOKEN).is_empty() { return true }
+    let ends = read_time(cred(creds, CRED_TOKEN_EXPIRES_AT))
+    !ends.is_zero() && ends.sub(now) <= REFRESH_MARGIN_NS
+}
+
+/// `creds` with an access token that is good for a while, renewing it if needed. Callers at the
+/// same time renew it once.
+priv fn fresh_creds(limit: Limit, creds: Map<str, str>) -> Map<str, str> needs { Sandboxes, Secrets, BoatAuth, Web, std.sys.Clock } fails { Error } {
+    if !has_sign_in(creds) { return creds.clone() }
+    if is_revoked(creds) { fail oauth_revoked() }
+    if !needs_refresh(creds, nova.protocol.Time.now()) { return creds.clone() }
+
+    lock_creds(limit)?
+    defer BoatAuth.unlock_creds()
+    // Someone may have renewed them, or signed out.
+    let cur = try { Secrets.get(.Boat)? } catch { e => fail wrap("read boat oauth credentials", e) }
+    if cur.is_empty() || !has_sign_in(cur) { fail missing_credentials() }
+    if is_revoked(cur) { fail oauth_revoked() }
+    let now = nova.protocol.Time.now()
+    if !needs_refresh(cur, now) { return cur }
+
+    let refresh = cred(cur, CRED_REFRESH_TOKEN)
+    let assertion = cred(cur, CRED_IDENTITY_ASSERTION)
+    let client = client_of(cur, SignIn {})
+    let base = base_url_of(cur, "", DEFAULT_BOAT_URL)
+    let form: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", refresh.clone())]
+    if refresh.is_empty() {
+        let ends = read_time(cred(cur, CRED_ASSERTION_EXPIRES_AT))
+        if !ends.is_zero() && !now.before(ends) { fail revoked_now(cur) }
+        form = [("grant_type", GRANT_JWT), ("assertion", assertion.clone()), ("resource", "$base/")]
+        client = ("", "")
+    } else if client.0.is_empty() { fail no_client_id() }
+
+    let last = missing_credentials()
+    for _ in 0..2 {
+        match try ask_tokens(limit, base, client.0, client.1, form, !refresh.is_empty()) {
+            .Ok(tokens) => {
+                let next = cur.clone()
+                put_tokens(mut next, tokens, nova.protocol.Time.now())
+                try { Secrets.set(.Boat, next)? } catch { e => fail wrap("persist refreshed boat oauth tokens", e) }
+                return next
+            },
+            .Err(e) => {
+                if e.kind is .OAuthRevoked { fail revoked_now(cur) }
+                last = e.clone()
+            },
+        }
+        check_limit(limit)?
+    }
+    fail last
+}
+
+priv fn revoked_now(creds: Map<str, str>) -> Error needs { Secrets, BoatAuth } {
+    mark_revoked(creds)
+    BoatAuth.notify()
+    oauth_revoked()
+}

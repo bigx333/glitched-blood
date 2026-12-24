@@ -1,0 +1,193 @@
+/// The boat.dev sign-in under way, shared by the requests that start, watch and end it.
+namespace nova.sandbox
+
+/// Hears that the sign-in's state changed.
+pub shareable service OAuthEvents { fn changed(); }
+
+pub layer OAuthEvents.None: OAuthEvents { fn changed() {} }
+
+/// One sign-in. It has secrets, so it isn't shown or sent.
+priv struct Flow {
+    gen: u64
+    /// With a browser and PKCE, else by entering a code.
+    pkce: bool = false
+    state: str = ""
+    verifier: str = ""
+    redirect_uri: str = ""
+    auth_url: str = ""
+    verification_uri: str = ""
+    user_code: str = ""
+    claim_token: str = ""
+    poll_ms: u64 = 0
+    email: str = ""
+    client_id: str = ""
+    client_secret: str = ""
+    base_url: str = ""
+    org: str = ""
+    expires_at: nova.protocol.Time
+    /// `expires_at` on `std.sys.Clock.now()`.
+    ends_ns: u64
+    /// Its code is being, or has been, traded for tokens.
+    claimed: bool = false
+}
+
+priv struct FlowState {
+    /// The number of the last sign-in. A flow with another number has been cancelled.
+    gen: u64 = 0
+    pending: Option<Flow> = .None
+    last_error: str = ""
+    /// The sign-in `last_error` is about.
+    last_error_gen: u64 = 0
+    /// The pending flow's listening socket until [[BoatAuth.run]] takes it.
+    listener: Option<i32> = .None
+}
+
+@derive(Copy, Eq)
+priv enum Claim {
+    Ours
+    /// Someone else has claimed it.
+    Taken
+    Gone
+}
+
+/// The state behind the boat.dev sign-in. Use the functions on it, not these operations.
+pub shareable service BoatAuth {
+    fn snapshot() -> FlowState from {};
+    /// Starts sign-in number `n`, ending the one before. Returns `n` and the listener to close.
+    fn reserve() -> (u64, Option<i32>);
+    /// Ends the sign-in, returning the listener to close.
+    fn cancel() -> Option<i32>;
+    /// Makes `flow` the pending one unless it has been cancelled.
+    fn publish(flow: Flow, listener: Option<i32>) -> bool;
+    /// The next sign-in to run; `None` once the task is cancelled.
+    fn next() -> Option<u64>;
+    fn take_listener(gen: u64) -> Option<i32>;
+    fn claim(gen: u64) -> Claim;
+    /// Ends flow `gen` with an error, or without one for `""`. Answers whether it was pending.
+    fn finish(gen: u64, error: str) -> bool;
+    /// Stores the tokens for flow `gen` and ends it, unless it's gone.
+    fn commit(gen: u64, grant: Grant) -> bool fails { Error };
+    /// Records an error about sign-in `gen` unless a newer one has started.
+    fn note_error(gen: u64, error: str);
+    fn try_lock_creds() -> bool;
+    fn unlock_creds();
+    fn notify();
+}
+
+pub layer BoatAuth.Live: BoatAuth needs { Secrets, OAuthEvents, std.sys.Clock } {
+    let flow: std.sync.Mutex<FlowState> = std.sync.Mutex.new<FlowState>(FlowState {})
+    let started: std.sync.Channel<u64> = new_queue()
+    defer end_queue(move started)
+    // Held while tokens are rotated, so boat.dev never sees a refresh token twice.
+    let creds: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn snapshot() -> FlowState { std.sync.Mutex.with(flow) { mut f => FlowState { listener: .None, ..f.clone() } } }
+
+    fn reserve() -> (u64, Option<i32>) {
+        std.sync.Mutex.with(flow) { mut f =>
+            let old = f.listener
+            f = FlowState { gen: f.gen + 1 }
+            (f.gen, old)
+        }
+    }
+
+    fn cancel() -> Option<i32> {
+        std.sync.Mutex.with(flow) { mut f =>
+            let old = f.listener
+            f.gen += 1
+            f.pending = .None
+            f.listener = .None
+            old
+        }
+    }
+
+    fn publish(flow_: Flow, listener: Option<i32>) -> bool {
+        let live = std.sync.Mutex.with(flow) { mut f =>
+            if f.gen == flow_.gen { f = FlowState { gen: f.gen, pending: .Some(flow_.clone()), listener } }
+            f.gen == flow_.gen
+        }
+        if live { let _ = started.try_send(flow_.gen) }
+        live
+    }
+
+    fn next() -> Option<u64> { (try started.recv()).ok() }
+
+    fn take_listener(gen: u64) -> Option<i32> {
+        std.sync.Mutex.with(flow) { mut f =>
+            if f.gen != gen { return .None }
+            let fd = f.listener
+            f.listener = .None
+            fd
+        }
+    }
+
+    fn claim(gen: u64) -> Claim {
+        std.sync.Mutex.with(flow) { mut f => claim_in(mut f, gen) }
+    }
+
+    fn finish(gen: u64, error: str) -> bool {
+        std.sync.Mutex.with(flow) { mut f =>
+            if !is_pending(f, gen) { return false }
+            f.pending = .None
+            if !error.is_empty() {
+                f.last_error = error.trim()
+                f.last_error_gen = gen
+            }
+            true
+        }
+    }
+
+    fn commit(gen: u64, grant: Grant) -> bool fails { Error } {
+        std.sync.Mutex.with(flow) { mut f =>
+            if !is_pending(f, gen) { return false }
+            f.pending = .None
+            f.last_error = ""
+            f.last_error_gen = 0
+            try { save_grant(grant)? } catch {
+                e => {
+                    f.last_error = e.message.trim()
+                    f.last_error_gen = gen
+                    fail e
+                },
+            }
+            true
+        }
+    }
+
+    fn note_error(gen: u64, error: str) {
+        std.sync.Mutex.with(flow) { mut f =>
+            if f.gen == gen {
+                f.last_error = error.trim()
+                f.last_error_gen = if error.trim().is_empty() { 0 } else { gen }
+            }
+        }
+    }
+
+    fn try_lock_creds() -> bool { creds.try_acquire_one() }
+    fn unlock_creds() { creds.release(1) }
+    fn notify() { OAuthEvents.changed() }
+}
+
+priv fn new_queue() -> std.sync.Channel<u64> { std.sync.Channel.new<u64>(0) }
+priv fn end_queue(move queue: std.sync.Channel<u64>) { std.sync.Channel.release<u64>(move queue) }
+
+priv fn is_pending(f: FlowState, gen: u64) -> bool { f.pending is .Some(p) && p.gen == gen }
+
+priv fn claim_in(mut f: FlowState, gen: u64) -> Claim {
+    if !is_pending(f, gen) { return .Gone }
+    let p = f.pending.clone() ?? return .Gone
+    if p.claimed { return .Taken }
+    p.claimed = true
+    f.pending = .Some(p)
+    .Ours
+}
+
+/// Waits until no one else is changing the credentials.
+priv fn lock_creds(limit: Limit) needs { BoatAuth, std.sys.Clock } fails { Error } {
+    while !BoatAuth.try_lock_creds() { pause(limit, LOCK_POLL_MS)? }
+}
+
+/// Closes a listener nobody serves.
+priv fn close_listener(raw: Option<i32>) needs { std.sys.Net } {
+    if raw is .Some(fd) { let _ = try std.sys.Net.close(std.os.from_raw(fd)) }
+}
