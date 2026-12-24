@@ -17,6 +17,7 @@ Goal: the same product. Same UI, same wire protocol, same database, same CLI and
    - Start every Nova program (`nova`, `novad`, `nova-go`, anything you built, any test or script that starts one) with **both** `HOME=<temp dir>` and `--data-dir <temp dir>`, and `--port 0`. To read about a command, read its source, not `<command> --help`.
    - `reference/nova-go` and `reference/novad-go` refuse to run otherwise. Don't call `reference/bin/` directly. Programs you build have no such guard.
    - No `~/.glitched-nova*`, no ports 28480/28481/27480/27481, no Keychain (`NOVA_DISABLE_KEYCHAIN=1`), no real provider logins or paid API calls. Stop only processes you started, by PID.
+   - `tools/confined.sh COMMAND...` runs tests or programs that are killed as soon as they touch `~/.glitched-nova*`, `~/.claude*` or `~/.codex*`, or connect beyond loopback. It checks itself first; its header says what it can't stop, such as connecting to the user's Nova on port 28480. It comes on top of the rules above, not instead.
    - If it goes wrong anyway: stop, change nothing more, and report exactly what you ran and when.
 7. **Be light on the machine:** about twenty agents share 18 cores and 48 GB. Run every `build`, `check`, `test` and `lint` through `/Users/ncamargo/Projects/glitched-nova-blood/tools/blood` instead of the compiler itself: same arguments, but at most six run at once and the rest wait. Leave room for waiting in your timeouts. Test the files you touch while iterating, and the whole package once at the end. One conformance run at a time per agent.
 8. **One shared checkout.** Everyone works in `/Users/ncamargo/Projects/glitched-nova-blood` at the same time, on `main`. So:
@@ -31,6 +32,8 @@ Goal: the same product. Same UI, same wire protocol, same database, same CLI and
 
 - A channel closes when its last `sink()` is released. Whoever reads from a changing set of senders holds a sink of its own, or it goes deaf when the last sender leaves.
 - `blood check` can pass where `blood build` refuses (`unsupported ownership: UseUninit`), for example with two `fork` sites in one function and a layer that holds state. Build a small program with your layers now and then.
+- A `race` over layers that hold state, taking text or structs along, passes `check` and is refused by `build`. Pass only a number and look the rest up (`app/orchestrator/errands.blood`).
+- Check and forward the same value. Go's JSON decoder folds letters in keys (`ſ`, `K`) and takes the last of two equal keys; ours doesn't fold. So what passed a check here can mean something else to a Go peer. Decode once, check that, and send on `encode(p)`, never the text that came in.
 - Looking at shared state, then clearing a flag in a second locked step, loses whatever arrives in between. Do both under one lock, or look again after clearing.
 - A blocked task holds a thread, and there are 16 per core. One task owns many sockets, processes or sessions; don't give each its own waiting task.
 - A cancelled task can't write to the store. Work that must finish runs detached from its caller.
