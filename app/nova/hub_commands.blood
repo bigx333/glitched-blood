@@ -1,0 +1,223 @@
+/// `nova hub`: the saved hubs.
+namespace nova.nova
+
+priv const HUB_USAGE: str = """
+Usage:
+  nova hub list   [--data-dir D] [--dev] [--json]
+  nova hub add    [--data-dir D] [--dev] --address URL [--pair CODE | --token-env E | --token-file F]
+                  [--token-header H] [--name N] [--use] [--json]
+  nova hub use    [--data-dir D] [--dev] [--json] <local|id|name>
+  nova hub remove [--data-dir D] [--dev] [--json] <id|name>
+
+"""
+
+/// Where the token for a hub is looked for last.
+pub const ENV_HUB_TOKEN: str = "NOVA_HUB_TOKEN"
+
+@derive(nova.protocol.Wire)
+priv struct HubItem {
+    id: str = ""
+    name: str = ""
+    kind: nova.client.HubKind = .Unknown("")
+    @nova.protocol.Wire(omitempty: true) address: str = ""
+    @nova.protocol.Wire(omitempty: true) token_header: str = ""
+    @nova.protocol.Wire(omitempty: true) host_id: str = ""
+    @nova.protocol.Wire(omitempty: true) hostname: str = ""
+    @nova.protocol.Wire(omitempty: true) platform: str = ""
+    @nova.protocol.Wire(omitempty: true) arch: str = ""
+    @nova.protocol.Wire(omitempty: true) version: str = ""
+    active: bool = false
+}
+
+@derive(nova.protocol.Wire)
+priv struct HubItems { active_hub_id: str = "", hubs: Vec<HubItem> = [] }
+
+@derive(nova.protocol.Wire)
+priv struct HubRemoved { id: str = "", name: str = "", removed: bool = true }
+
+priv fn item_of(p: nova.client.HubProfile, active: bool) -> HubItem {
+    HubItem {
+        id: p.id.clone(), name: p.name.clone(), kind: p.kind.clone(), address: p.address.clone(), token_header: p.token_header.clone(), host_id: p.host_id.clone(),
+        hostname: p.hostname.clone(), platform: p.platform.clone(), arch: p.arch.clone(), version: p.version.clone(), active,
+    }
+}
+
+priv fn common_flags() -> Vec<nova.daemoncli.Flag> {
+    [
+        nova.daemoncli.Flag { name: "data-dir", usage: "Override Nova data directory" },
+        nova.daemoncli.Flag { name: "dev", kind: .Bool, usage: "Use isolated development data directory (~/.glitched-nova-dev)" },
+        nova.daemoncli.Flag { name: "json", kind: .Bool, usage: "Emit structured JSON output" },
+    ]
+}
+
+priv fn add_flags() -> Vec<nova.daemoncli.Flag> {
+    let flags = common_flags()
+    for (name, usage) in [
+        ("address", "Remote VPS hub URL (e.g. https://vps.tailnet:3773)"),
+        ("pair", "One-time pairing code generated on the VPS (NOVA-XXXX-XXXX)"),
+        ("token-env", "Environment variable containing remote hub bearer token"),
+        ("token-file", "Path to 0600 file containing remote hub bearer token"),
+        ("token-header", "Custom HTTP header for remote hub token"),
+        ("name", "Display name for the saved hub profile"),
+    ] { flags.push(nova.daemoncli.Flag { name: name.clone(), usage: usage.clone() }) }
+    flags.push(nova.daemoncli.Flag { name: "use", kind: .Bool, usage: "Set this hub as the active default hub" })
+    flags
+}
+
+/// Puts the flags, wherever they stand, before the other words.
+priv fn flags_first(args: Vec<str>, flags: Vec<nova.daemoncli.Flag>) -> Vec<str> {
+    let front: Vec<str> = []
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" {
+            for rest in args.slice(i, args.len()) { words.push(rest.clone()) }
+            break
+        }
+        if !a.starts_with("-") || a == "-" { words.push(a); continue }
+        let name = a.clone()
+        while name.starts_with("-") { name = name[1..].clone() }
+        front.push(a.clone())
+        if !a.contains("=") && i < args.len() && flags.any({ f => f.name == name && f.kind is .Text }) {
+            front.push(args[i].clone())
+            i += 1
+        }
+    }
+    for w in words { front.push(w.clone()) }
+    front
+}
+
+pub fn run_hub(args: Vec<str>) needs { nova.daemoncli.Machine } fails { nova.daemoncli.Exit } {
+    let command: str = if args.is_empty() { "help" } else { args[0].clone() }
+    let adds = command == "add"
+    let title: str = match command {
+        "help" | "--help" | "-h" => {
+            nova.daemoncli.say(HUB_USAGE)
+            return
+        },
+        "list" | "ls" => "hub list",
+        "add" => "hub add",
+        "use" | "switch" => "hub use",
+        "remove" | "rm" | "delete" => "hub remove",
+        _ => {
+            let _ = try std.sys.Stdio.write_err_bytes(HUB_USAGE)
+            fail nova.daemoncli.failed("unknown hub subcommand ${nova.protocol.go_quoted(command)}")
+        },
+    }
+    let flags = if adds { add_flags() } else { common_flags() }
+    let f = nova.daemoncli.parse_flags(title, flags, flags_first(args.slice(1, args.len()), flags))?
+    if f.rest.is_empty() {
+        if title == "hub use" { fail nova.daemoncli.failed("usage: nova hub use <local|id|name>") }
+        if title == "hub remove" { fail nova.daemoncli.failed("usage: nova hub remove <id|name>") }
+    }
+    let address: str = if adds { hub_address(f)? } else { "" }
+    let dir = nova.daemoncli.resolve(f.text("data-dir"), -1, f.is_set("dev"))?.data_dir.clone()
+    provide { nova.client.HubSecrets.File(dir) } {
+        provide { nova.client.HubStore.File(dir) } {
+            match title {
+                "hub list" => list_hubs(f.is_set("json"))?,
+                "hub add" => add_hub(f, address)?,
+                "hub use" => use_hub(f)?,
+                _ => remove_hub(f)?,
+            }
+        }
+    }
+}
+
+priv fn list_hubs(as_json: bool) needs { nova.client.HubStore, std.sys.Stdio } fails { nova.daemoncli.Exit } {
+    let saved = nova.client.HubStore.list() catch { e => fail nova.daemoncli.failed("$e") }
+    let items = saved.profiles.map({ p => item_of(p, p.id == saved.active_id) })
+    if as_json { nova.daemoncli.say_json(HubItems { active_hub_id: saved.active_id.clone(), hubs: items }); return }
+    for h in items {
+        let machine = "${h.platform}/${h.arch}"
+        if machine.starts_with("/") { machine = machine[1..].clone() }
+        if machine.ends_with("/") { machine = machine[..machine.len() - 1].clone() }
+        let address: str = if h.address.is_empty() { "local daemon" } else { h.address.clone() }
+        nova.daemoncli.say("${if h.active { "*" } else { " " }} ${padded(h.name, 18)} ${padded(h.kind.text(), 8)} $address (${h.id})${if machine.is_empty() { "" } else { " [$machine]" }}\n")
+    }
+}
+
+/// `text` with spaces after it up to `width` characters.
+priv fn padded(text: str, width: u64) -> str {
+    let out = text.clone()
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    while n < width {
+        out.push(" ")
+        n += 1
+    }
+    out
+}
+
+/// The address given, as it is saved.
+priv fn hub_address(f: nova.daemoncli.Flags) -> str fails { nova.daemoncli.Exit } {
+    let given = f.text("address")
+    if given.trim().is_empty() && !f.rest.is_empty() { given = f.rest[0].clone() }
+    let a = nova.rpc.normalize_hub_address(given) catch { e => fail nova.daemoncli.failed(e.message) }
+    a.http.clone()
+}
+
+/// The token for a hub that isn't paired with: from a file, a variable, or `NOVA_HUB_TOKEN`.
+priv fn given_token(f: nova.daemoncli.Flags) -> str needs { std.sys.Env, std.sys.Fs } fails { nova.daemoncli.Exit } {
+    let file = f.text("token-file")
+    if !file.trim().is_empty() { return nova.lifecycle.read_token(file) catch { e => fail nova.daemoncli.failed("read --token-file: $e") } }
+    let named = f.text("token-env")
+    let variable: str = if named.trim().is_empty() { ENV_HUB_TOKEN } else { named.trim().clone() }
+    let token: str = (std.sys.Env.var(variable) ?? "").trim().clone()
+    if token.is_empty() {
+        fail nova.daemoncli.failed(if named.trim().is_empty() { "provide --pair, --token-file, --token-env, or NOVA_HUB_TOKEN" } else { "environment variable $named is empty" })
+    }
+    token
+}
+
+priv fn add_hub(f: nova.daemoncli.Flags, address: str) needs { nova.client.HubStore, nova.daemoncli.Machine } fails { nova.daemoncli.Exit } {
+    let name = f.text("name")
+    let header = f.text("token-header")
+    let code = f.text("pair")
+    let token: str = if code.trim().is_empty() { given_token(f)? } else { "" }
+    let reached = provide { http.DnsLookup } {
+        provide { http.Client.Reactor(nova.rpc.hub_http_config()) } {
+            if token.is_empty() {
+                nova.hub.pair_with(address, code, name, header, nova.hub.machine_label()) catch { e => fail nova.daemoncli.failed("redeem pairing code: $e") }
+            } else { nova.hub.verify(address, token, name, header) catch { e => fail nova.daemoncli.failed("verify remote hub auth: $e") } }
+        }
+    }
+    let p = reached.profile.clone()
+    // The same hub again, by its id or address, keeps its place and name.
+    if (try nova.client.HubStore.list()) is .Ok(saved) {
+        for old in saved.profiles {
+            if !(old.kind is .Remote) || !((!p.host_id.is_empty() && old.host_id == p.host_id) || old.address.eq_ignore_ascii_case(address)) { continue }
+            p.id = old.id.clone()
+            if name.trim().is_empty() && !old.name.is_empty() { p.name = old.name.clone() }
+            break
+        }
+    }
+    let kept = nova.client.HubStore.save(p, reached.token) catch { e => fail nova.daemoncli.failed("$e") }
+    let active = f.is_set("use")
+    if active { nova.client.HubStore.set_active(kept.id) catch { e => fail nova.daemoncli.failed("$e") } }
+    if f.is_set("json") { nova.daemoncli.say_json(item_of(kept, active)); return }
+    nova.daemoncli.say("Added hub ${kept.name} (${kept.id}) -> ${kept.address}${if active { " (active)" } else { "" }}\n")
+}
+
+/// The hub the first word names.
+priv fn named_hub(f: nova.daemoncli.Flags) -> nova.client.HubProfile needs { nova.client.HubStore } fails { nova.daemoncli.Exit } {
+    let word: str = f.rest[0].trim().clone()
+    let found = nova.client.HubStore.resolve(word) catch { e => fail nova.daemoncli.failed("$e") }
+    found ?? fail nova.daemoncli.failed("hub ${nova.protocol.go_quoted(word)} not found: client: hub profile not found")
+}
+
+priv fn use_hub(f: nova.daemoncli.Flags) needs { nova.client.HubStore, std.sys.Stdio } fails { nova.daemoncli.Exit } {
+    let p = named_hub(f)?
+    nova.client.HubStore.set_active(p.id) catch { e => fail nova.daemoncli.failed("$e") }
+    if f.is_set("json") { nova.daemoncli.say_json(item_of(p, true)); return }
+    nova.daemoncli.say("Active hub set to ${p.name} (${p.id})\n")
+}
+
+priv fn remove_hub(f: nova.daemoncli.Flags) needs { nova.client.HubStore, std.sys.Stdio } fails { nova.daemoncli.Exit } {
+    let p = named_hub(f)?
+    nova.client.HubStore.delete(p.id) catch { e => fail nova.daemoncli.failed("$e") }
+    if f.is_set("json") { nova.daemoncli.say_json(HubRemoved { id: p.id.clone(), name: p.name.clone() }); return }
+    nova.daemoncli.say("Removed hub ${p.name} (${p.id})\n")
+}

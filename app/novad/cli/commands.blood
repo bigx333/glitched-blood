@@ -1,4 +1,4 @@
-/// `daemon`, `status`, `stop`, `pair`, `mcp`, `browser-mcp` and `pool`.
+/// `daemon`, `status`, `stop`, `pair`, `mcp`, `browser-mcp` and `pool`, for `novad` and `nova`.
 namespace nova.daemoncli
 
 /// The program whose command line this is.
@@ -7,6 +7,8 @@ pub struct Program {
     pub name: str,
     pub version: str,
     pub build_id: str,
+    /// Whether it is `nova`, the desktop app, whose commands differ in a few details from `novad`'s.
+    pub desktop: bool = false,
 }
 
 priv const DATA_DIR: str = "Override daemon data directory"
@@ -17,13 +19,13 @@ pub bundle Machine = {
     std.sys.TlsRoots, std.tasks.Tasks,
 }
 
-priv fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(s) }
+pub fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(s) }
 priv fn say_err(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes(s) }
 
-priv fn failed(message: str) -> Exit { Exit { message: message.clone() } }
+pub fn failed(message: str) -> Exit { Exit { message: message.clone() } }
 
-/// `port` is -1 when it wasn't given.
-priv fn resolve(data_dir: str, port: i64, dev: bool) -> nova.lifecycle.Paths needs { std.sys.Env, std.sys.Fs } fails { Exit } {
+/// The directory and files `--data-dir`, `--port` and `--dev` mean. `port` is -1 when it wasn't given.
+pub fn resolve(data_dir: str, port: i64, dev: bool) -> nova.lifecycle.Paths needs { std.sys.Env, std.sys.Fs } fails { Exit } {
     let named = !data_dir.trim().is_empty() || !(std.sys.Env.var(nova.lifecycle.ENV_DATA_DIR) ?? "").trim().is_empty()
     nova.lifecycle.resolve_paths(nova.lifecycle.PathConfig {
         mode: if dev { .Dev } else { .Prod },
@@ -35,15 +37,41 @@ priv fn resolve(data_dir: str, port: i64, dev: bool) -> nova.lifecycle.Paths nee
 
 // --- daemon ---
 
-priv fn daemon_flags() -> Vec<Flag> {
-    [
+priv fn daemon_flags(desktop: bool) -> Vec<Flag> {
+    let flags: Vec<Flag> = [
         Flag { name: "data-dir", usage: DATA_DIR },
-        Flag { name: "listen", usage: "Listen address (default 127.0.0.1:<port>)" },
-        Flag { name: "port", kind: .Int, usage: "Listen port (0 for ephemeral)", default: "-1" },
+        Flag { name: "listen", usage: if desktop { "Listen address (default 127.0.0.1:<port>; non-loopback requires remote token)" } else { "Listen address (default 127.0.0.1:<port>)" } },
+        Flag { name: "port", kind: .Int, usage: if desktop { "Listen port on 127.0.0.1 (0 for ephemeral)" } else { "Listen port (0 for ephemeral)" }, default: "-1" },
         Flag { name: "remote-token-file", usage: "Path to 0600 file containing static remote bearer token" },
         Flag { name: "remote-token-env", usage: "Env var containing static remote bearer token", default: nova.lifecycle.ENV_REMOTE_TOKEN },
         Flag { name: "dev", kind: .Bool, usage: "Run in isolated development mode (~/.glitched-nova-dev, port 28481)" },
     ]
+    if desktop { flags.push(Flag { name: "check-sqlite", usage: "Verify SQLite WAL availability at path and exit" }) }
+    flags
+}
+
+/// Opens a database at `path` as the daemon would, writes to it and reads it back.
+priv fn check_sqlite(path: str) needs { nova.store.sqlite.LibSqlite, std.sys.Fs, std.sys.Stdio } fails { Exit } {
+    let (mode, value) = try {
+        provide { nova.store.sqlite.Open(path, nova.store.sqlite.Options { readers: 1 }) } {
+            let mode = first_text("PRAGMA journal_mode = WAL")?
+            nova.store.sqlite.Sqlite.script("CREATE TABLE IF NOT EXISTS _nova_check (id INTEGER PRIMARY KEY, val TEXT); INSERT OR REPLACE INTO _nova_check (id, val) VALUES (1, 'ok')")?
+            (mode, first_text("SELECT val FROM _nova_check WHERE id = 1")?)
+        }
+    } catch {
+        nova.store.sqlite.Failure.Sqlite { message, .. } => fail failed(message),
+        std.sys.IoError { kind, .. } => fail failed("open $path: ${std.text.lower(kind.message())}"),
+        _ => fail failed("could not use the database at $path"),
+    }
+    if !mode.eq_ignore_ascii_case("wal") { fail failed("unexpected journal_mode: $mode") }
+    if value != "ok" { fail failed("unexpected query result: $value") }
+    say("sqlite ok (WAL verified at $path)\n")
+}
+
+/// The first column of a query's first row.
+priv fn first_text(query: str) -> str needs { nova.store.sqlite.Sqlite } fails { nova.store.sqlite.Failure } {
+    let done = nova.store.sqlite.Sqlite.run(.Auto, .Exec, query, [])?
+    if done.rows.len() > 0 && done.rows.items[0].vals[0] is .Text(t) { t.clone() } else { "" }
 }
 
 /// The environment for what the daemon starts, without the token it was given.
@@ -62,7 +90,8 @@ priv fn fixed_tokens(paths: nova.lifecycle.Paths, remote: str) -> nova.lifecycle
 }
 
 pub fn run_daemon_command(p: Program, args: [str]) needs { Machine, nova.store.sqlite.LibSqlite, nova.ptyhost.System } fails { Exit } {
-    let f = parse_flags("daemon", daemon_flags(), args)?
+    let f = parse_flags("daemon", daemon_flags(p.desktop), args)?
+    if !f.text("check-sqlite").is_empty() { check_sqlite(f.text("check-sqlite"))?; return }
     let port = f.int("port")
     let paths = resolve(f.text("data-dir"), port, f.is_set("dev"))?
     let asked = f.text("listen").trim()
@@ -118,12 +147,13 @@ priv struct StatusOutput {
     @nova.protocol.Wire(omitempty: true) error: str = "",
 }
 
-priv fn say_json<T: nova.protocol.Wire>(x: T) needs { std.sys.Stdio } {
+/// Prints `x` as indented JSON.
+pub fn say_json<T: nova.protocol.Wire>(x: T) needs { std.sys.Stdio } {
     let text = nova.protocol.encode(x)
     say("${std.json.format_pretty(text) ?? text}\n")
 }
 
-pub fn run_status(args: [str]) needs { Machine } fails { Exit } {
+pub fn run_status(p: Program, args: [str]) needs { Machine } fails { Exit } {
     let f = parse_flags("status", [
         Flag { name: "data-dir", usage: DATA_DIR },
         Flag { name: "dev", kind: .Bool, usage: "Probe isolated development daemon" },
@@ -131,7 +161,7 @@ pub fn run_status(args: [str]) needs { Machine } fails { Exit } {
     ], args)?
     let paths = resolve(f.text("data-dir"), -1, f.is_set("dev"))?
     let dir = paths.data_dir.clone()
-    let out = StatusOutput { data_dir: dir.clone(), host_id: nova.lifecycle.read_host_id(dir) ?? "", port: paths.port }
+    let out = StatusOutput { data_dir: dir.clone(), host_id: if p.desktop { "" } else { nova.lifecycle.read_host_id(dir) ?? "" }, port: paths.port }
     if (try nova.lifecycle.read_daemon_info(dir)) is .Ok(info) {
         if info.port != 0 { out.port = info.port }
         out.http_url = info.daemon.http_url.clone()
@@ -146,7 +176,7 @@ pub fn run_status(args: [str]) needs { Machine } fails { Exit } {
             let h = found.status
             out.running = true
             out.ready = h.ready
-            if !h.host_id.is_empty() { out.host_id = h.host_id.clone() }
+            if !h.host_id.is_empty() && !p.desktop { out.host_id = h.host_id.clone() }
             if h.pid != 0 { out.pid = h.pid }
             out.version = h.version.clone()
             if h.protocol_version > 0 { out.protocol_version = h.protocol_version }
@@ -266,5 +296,33 @@ pub fn run_browser_mcp(args: Vec<str>) needs { Machine, std.os.Libc } fails { Ex
     }
 }
 
-/// A command whose package isn't ported yet.
-pub fn run_missing(what: str) fails { Exit } { fail failed("$what is not implemented in this build yet") }
+pub fn run_pool(p: Program, args: Vec<str>) needs { Machine, std.os.Libc } fails { Exit } {
+    provide { http.DnsLookup } { nova.poolcli.run(p.name, args) catch { e => fail failed(e.message) } }
+}
+
+priv fn text_or(f: Flags, name: str, alias: str) -> str { if f.text(name).trim().is_empty() { f.text(alias) } else { f.text(name) } }
+
+/// Serves Nova's tools to the agent that started this.
+pub fn run_mcp(args: Vec<str>) needs { Machine, std.os.Libc } fails { Exit } {
+    let f = parse_flags("mcp", [
+        Flag { name: "data-dir", usage: DATA_DIR },
+        Flag { name: "dev", kind: .Bool, usage: "Connect to isolated development daemon (~/.glitched-nova-dev)" },
+        Flag { name: "thread", usage: "Calling Nova thread ID to pin MCP tools to" },
+        Flag { name: "thread-id", usage: "Alias for --thread" },
+        Flag { name: "project", usage: "Calling Nova project ID" },
+        Flag { name: "project-id", usage: "Alias for --project" },
+    ], args)?
+    let dir = f.text("data-dir").trim().clone()
+    if dir.is_empty() { dir = resolve("", -1, f.is_set("dev"))?.data_dir.clone() }
+    let config = nova.mcp.Config {
+        data_dir: dir,
+        thread_id: text_or(f, "thread", "thread-id"),
+        project_id: text_or(f, "project", "project-id"),
+        thread_kind: std.sys.Env.var("NOVA_THREAD_KIND") ?? "",
+        expose_all: nova.mcp.is_yes(std.sys.Env.var("NOVA_MCP_EXPOSE_ALL") ?? ""),
+        env_data_dir: std.sys.Env.var(nova.lifecycle.ENV_DATA_DIR) ?? "",
+        cwd: std.sys.Fs.resolve(".") ?? "/",
+        temp_dir: std.sys.Env.var("TMPDIR") ?? "/tmp",
+    }
+    provide { http.DnsLookup, std.Log.Null } { nova.mcp.run(0, 1, config) catch { e => fail failed(e.message()) } }
+}
