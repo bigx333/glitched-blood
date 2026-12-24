@@ -1,0 +1,548 @@
+/// A diff viewer's state: two texts, what changed between them, and the rows that show it. Ports what
+/// the original uses of MyGo's `ui/editor` diff viewer.
+///
+/// Make one per file with `Diff.of_file` or `Diff.of_patch`. Call `lay_out` before each frame, draw
+/// with `draw_diff`, and hand what it sends to `Diff.on`.
+namespace nova.ui.code
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Side { Old, New }
+
+fn Side.index(s: Side) -> u64 { if s == .Old { 0 } else { 1 } }
+
+/// Lines `start` to `end`, both included, of a side's text, counted from 0.
+@derive(Copy, Eq, Show)
+pub struct LineRange { pub side: Side = .New, pub start: u64 = 0, pub end: u64 = 0 }
+
+/// Room under a line for something of the app's, which `draw_diff` asks for by its key.
+@derive(Eq, Show)
+pub struct Note { pub side: Side, pub line: u64, pub height: f32, pub key: str }
+
+/// No line, in a row.
+fn no_line() -> u64 { 0xffff_ffff_ffff_ffff }
+
+@derive(Copy, Eq, Show)
+enum RowKind {
+    /// A line of one side or of both
+    Line
+    /// Unchanged lines that don't show; the number is the gap's
+    Gap(u64)
+    /// The header of a patch's hunk
+    Header(u64)
+    /// A note, by its place in `notes`
+    Note(u64)
+}
+
+@derive(Copy, Eq, Show)
+struct Row {
+    kind: RowKind
+    /// The lines it shows, or `no_line()`
+    a: u64
+    b: u64
+    /// The change it is part of, or `no_line()`
+    hunk: u64
+    h: f32
+    /// Where a side has no line across from the other's: the last row of that empty run
+    run_end: u64 = 0
+}
+
+/// Unchanged lines between changes, `hidden` of which don't show.
+@derive(Copy, Eq, Show)
+struct Gap {
+    /// The first of the run
+    a: u64
+    /// The first hidden line of each side
+    hide_a: u64
+    hide_b: u64
+    hidden: u64
+    before: bool
+    after: bool
+}
+
+/// A patch shown without its files: the texts hold only the lines of its hunks.
+@derive(Eq)
+struct Partial {
+    /// Where each hunk starts in the texts, and in the files
+    old_starts: Vec<u64> = []
+    new_starts: Vec<u64> = []
+    old_file: Vec<u64> = []
+    new_file: Vec<u64> = []
+    headers: Vec<str> = []
+}
+
+/// The words that changed in a line of a hunk.
+struct Words { made: bool = false, offset: u64 = 0, old: Map<u64, Vec<Range>> = Map.new(), new: Map<u64, Vec<Range>> = Map.new() }
+
+pub struct Diff {
+    pub old: Text
+    pub new: Text
+    /// Side by side, or in one column
+    pub split: bool = true
+    pub wrap: bool = false
+    /// Shows every unchanged line
+    pub expanded: bool = false
+    pub notes: Vec<Note> = []
+    /// The lines the user selected by their numbers
+    pub selected: Option<LineRange> = .None
+    priv anchor: u64 = 0
+    hunks: Vec<Hunk>
+    partial: Option<Partial> = .None
+    /// Old lines shown though they are far from a change, as first and last
+    priv revealed: Vec<(u64, u64)> = []
+    /// Grows when something changes that the rows depend on and the key doesn't hold
+    priv edits: u64 = 0
+    rows: Vec<Row> = []
+    gaps: Vec<Gap> = []
+    /// The top of each row, and the bottom of the last
+    tops: Vec<f64> = [0.0]
+    priv built: u64 = 0
+    /// By hunk, each made as it comes into view
+    words: Vec<Words> = []
+    metrics: Metrics = Metrics.new(13.0)
+    /// The width of each side's widest line
+    priv widest: [f32; 2] = [0.0, 0.0]
+    priv widest_of: [u64; 2] = [0, 0]
+    /// The size it is drawn at
+    size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    /// The old side's share of the width
+    share: f32 = 0.5
+    y: f64 = 0.0
+    x: [f32; 2] = [0.0, 0.0]
+    /// The line under the pointer
+    hovered: Option<(Side, u64)> = .None
+    pointer_in: bool = false
+    drag: Dragging = .None
+    /// The size or what shows changed since the last `lay_out`
+    stale: bool = true
+}
+
+/// What the pointer holds.
+@derive(Copy, Eq, Show)
+enum Dragging { None, Lines(Side), Divider, Bar { at: f32 }, SideBar { side: Side, at: f32 } }
+
+/// How many unchanged lines show around a change, and come with each press on an arrow.
+priv const CONTEXT: u64 = 3
+pub const REVEAL: u64 = 100
+/// The height of what stands for lines that don't show, and of a hunk's header.
+const SEPARATOR: f32 = 32.0
+const TEXT_PAD: f32 = 4.0
+/// The room of the bars that mark changes, before the line numbers.
+const BARS: f32 = 6.0
+/// The room of a scroll bar.
+const TRACK: f32 = 12.0
+/// How far lines are laid out beyond the view.
+priv const OVERSCAN: f64 = 60.0
+
+/// A file by its two texts. With its patch, the changes are the patch's.
+pub fn Diff.of_file(path: str, old: str, new: str, patch: Option<FilePatch>) -> Diff {
+    let (a, b) = (Text.new(path, old), Text.new(path, new))
+    if patch is .Some(p) {
+        if (try p.apply(old)) is .Ok(made) && made == new {
+            let hunks: Vec<Hunk> = []
+            for h in p.hunks { push_runs(mut hunks, h, hunk_line(h.old_start, h.old_lines), hunk_line(h.new_start, h.new_lines)) }
+            return Diff { old: move a, new: move b, hunks: move hunks }
+        }
+    }
+    let hunks = compare_lines(a.lines, a.ends, b.lines, b.ends)
+    Diff { old: move a, new: move b, hunks: move hunks }
+}
+
+/// A patch without its files: the lines of its hunks, numbered as in the files, each hunk under its
+/// header. A string or comment that one hunk ends in doesn't go on into the next.
+pub fn Diff.of_patch(p: FilePatch) -> Diff {
+    let name = if p.new_name == "" { p.old_name } else { p.new_name }
+    let grammar = nova.richtext.grammar_for_file(name)
+    let (a, b) = (Text { grammar }, Text { grammar })
+    let part = Partial {}
+    let hunks: Vec<Hunk> = []
+    for h in p.hunks {
+        push_runs(mut hunks, h, a.lines.len(), b.lines.len())
+        part.old_starts.push(a.lines.len())
+        part.new_starts.push(b.lines.len())
+        part.old_file.push(if h.old_start > 0 { h.old_start - 1 } else { 0 })
+        part.new_file.push(if h.new_start > 0 { h.new_start - 1 } else { 0 })
+        part.headers.push("@@ -${h.old_start},${h.old_lines} +${h.new_start},${h.new_lines} @@${if h.section == "" { "" } else { " ${h.section}" }}")
+        let before: u8 = 0
+        for l in h.lines {
+            if l == "" { continue }
+            let c = l.byte(0)
+            if c == '\\' {
+                if before == '-' || before == ' ' { a.ends = false }
+                if before == '+' || before == ' ' { b.ends = false }
+                continue
+            }
+            before = c
+            let text = std.text.strip_suffix(l[1..], "\r") ?? l[1..].clone()
+            if c != '+' { a.lines.push(text.clone()) }
+            if c != '-' { b.lines.push(text) }
+        }
+    }
+    a.restarts = part.old_starts.clone()
+    b.restarts = part.new_starts.clone()
+    Diff { old: move a, new: move b, hunks: move hunks, partial: .Some(move part) }
+}
+
+pub fn Diff.text(d: Diff, side: Side) -> view Text from { d } { if side == .Old { d.old } else { d.new } }
+
+/// The number of a line in its file, from 0.
+pub fn Diff.file_line(d: Diff, side: Side, line: u64) -> u64 {
+    let .Some(p) = d.partial else { return line }
+    let (starts, file) = if side == .Old { (p.old_starts.view_of(), p.old_file.view_of()) } else { (p.new_starts.view_of(), p.new_file.view_of()) }
+    if starts.len() == 0 { return line }
+    let k: u64 = 0
+    while k + 1 < starts.len() && starts[k + 1] <= line { k += 1 }
+    file[k] + line - starts[k]
+}
+
+/// The lines of the files that lines of the viewer show, a run for each hunk they touch, with their
+/// text. Empty when the side has none of them.
+@derive(Eq, Show)
+pub struct Span { pub start: u64, pub end: u64, pub lines: Vec<str> }
+
+pub fn Diff.spans(d: Diff, r: LineRange) -> Vec<Span> {
+    let t = d.text(r.side)
+    let out: Vec<Span> = []
+    let from = std.num.min(r.start, r.end)
+    let to = std.num.min(std.num.max(r.start, r.end) + 1, t.lines.len())
+    for i in from..std.num.max(from, to) {
+        let line = std.text.strip_suffix(t.lines[i], "\r") ?? t.lines[i].clone()
+        let at = d.file_line(r.side, i)
+        let starts = match d.partial { .Some(p) => (if r.side == .Old { p.old_starts } else { p.new_starts }).contains(i), .None => false }
+        if out.is_empty() || starts { out.push(Span { start: at, end: at, lines: [line] }) }
+        else { let k = out.len() - 1; out[k].end = at; out[k].lines.push(line) }
+    }
+    out
+}
+
+/// Whether nothing changed.
+pub fn Diff.is_empty(d: Diff) -> bool { d.hunks.is_empty() }
+
+// Rows.
+
+/// The width of the line numbers, the same on both sides.
+fn Diff.gutter(d: Diff) -> f32 {
+    let most = std.num.max(d.old.lines.len(), d.new.lines.len())
+    let digits = std.num.max("$most".len(), 3).to_f32()
+    std.f32.ceil(digits * d.metrics.advance + d.metrics.advance * 1.5 + TEXT_PAD + BARS)
+}
+
+/// The width of each side; the second is all of it in one column.
+fn Diff.widths(d: Diff) -> [f32; 2] {
+    if !d.split { return [0.0, d.size.w] }
+    let room = std.f32.max(d.size.w - nova.theme.HAIRLINE_WIDTH, 0.0)
+    [room * d.share, room - room * d.share]
+}
+
+/// The room a side has for text.
+priv fn Diff.text_room(d: Diff, side: Side) -> f32 { std.f32.max(d.widths()[side.index()] - d.gutter() - TEXT_PAD - TRACK, 1.0) }
+
+priv fn Diff.key(d: Diff) -> u64 {
+    let k = ui.stamp_mix(ui.stamp_mix(d.old.version, d.new.version), d.edits)
+    k = ui.stamp_mix(k, (if d.split { 1 } else { 0 }) + (if d.wrap { 2 } else { 0 }) + (if d.expanded { 4 } else { 0 }))
+    k = ui.stamp_mix(k, (d.metrics.size * 64.0).to_u64())
+    k = ui.stamp_mix(k, (d.metrics.advance * 4096.0).to_u64())
+    if d.wrap { k = ui.stamp_mix(k, (d.size.w * 16.0).to_u64()); k = ui.stamp_mix(k, (d.share * 65536.0).to_u64()) }
+    for n in d.notes { k = ui.stamp_mix(k, n.line * 2 + n.side.index()); k = ui.stamp_mix(k, (n.height * 16.0).to_u64()) }
+    k
+}
+
+/// Whether it has to be laid out and drawn again.
+pub fn Diff.wants_frame(d: Diff) -> bool { d.stale }
+
+/// Lays out what the next frame shows. `size` is the code font's. While the highlighter has
+/// more to do, `wants_frame` stays true.
+pub fn Diff.lay_out(mut d: Diff, mut h: nova.richtext.Highlighter, size: f32, width: |[u8], ui.Font| -> f32) {
+    if d.metrics.size != size { d.metrics = Metrics.new(size); d.widest_of = [0, 0] }
+    if d.widest_of[0] != d.old.version { d.metrics.measure(d.old, 0, d.old.lines.len(), width); d.widest[0] = widest_line(d.metrics, d.old); d.widest_of[0] = d.old.version }
+    if d.widest_of[1] != d.new.version { d.metrics.measure(d.new, 0, d.new.lines.len(), width); d.widest[1] = widest_line(d.metrics, d.new); d.widest_of[1] = d.new.version }
+    let key = d.key()
+    if d.built != key || d.built == 0 {
+        let hold = d.held_line()
+        d.build()
+        d.built = key
+        d.hold_line(hold)
+    }
+    d.keep_in_bounds()
+    let (from, to) = d.shown()
+    let (a0, a1, b0, b1) = (no_line(), 0u64, no_line(), 0u64)
+    for i in from..to {
+        let r = d.rows[i]
+        if r.kind != .Line { continue }
+        if r.a != no_line() { a0 = std.num.min(a0, r.a); a1 = std.num.max(a1, r.a + 1) }
+        if r.b != no_line() { b0 = std.num.min(b0, r.b); b1 = std.num.max(b1, r.b + 1) }
+        if r.hunk != no_line() { let _ = d.words_of(r.hunk) }
+    }
+    // One column takes unchanged lines from the new text.
+    let one = a0 >= a1 || d.old.highlight(mut h, a0, a1)
+    let two = b0 >= b1 || d.new.highlight(mut h, b0, b1)
+    d.stale = !one || !two
+}
+
+priv fn widest_line(m: Metrics, t: Text) -> f32 {
+    let w: f32 = 0.0
+    for l in t.lines { if l.len().to_f32() * m.advance * TAB > w { w = std.f32.max(w, m.width(l)) } }
+    w
+}
+
+/// The rows of a line of a side.
+fn Diff.wrap_of(d: Diff, side: Side, line: u64) -> Wrap { if d.wrap { d.metrics.wrap(d.text(side).lines[line], d.text_room(side)) } else { Wrap {} } }
+
+priv fn Diff.line_height(d: Diff, side: Side, line: u64) -> f32 { d.wrap_of(side, line).rows().to_f32() * d.metrics.line }
+
+priv fn Diff.build(mut d: Diff) {
+    let (n_old, n_new) = (d.old.lines.len(), d.new.lines.len())
+    d.gaps = d.find_gaps(n_old, n_new)
+    let rows: Vec<Row> = []
+    let by_line: Map<(u8, u64), Vec<u64>> = Map.new()
+    for i in 0..d.notes.len() { by_line.push_entry((d.notes[i].side.index().to_u8(), d.notes[i].line), i) }
+    let header: u64 = 0
+    let (a, b): (u64, u64) = (0, 0)
+    for k in 0..d.hunks.len() + 1 {
+        let last = k == d.hunks.len()
+        let h = if last { Hunk { a0: n_old, a1: n_old, b0: n_new, b1: n_new } } else { d.hunks[k] }
+        // The unchanged lines before it.
+        let n = std.num.min(h.a0 - a, h.b0 - b)
+        let gap: Option<Gap> = d.gaps.get_cloned(k)
+        let i: u64 = 0
+        while i < n {
+            if gap is .Some(g) && g.hidden > 0 && a + i == g.hide_a {
+                rows.push(Row { kind: .Gap(k), a: no_line(), b: no_line(), hunk: no_line(), h: SEPARATOR })
+                i += g.hidden
+                continue
+            }
+            d.push_header(mut rows, mut header, a + i, b + i)
+            d.push_line(mut rows, by_line, a + i, b + i, no_line())
+            i += 1
+        }
+        if last { break }
+        d.push_header(mut rows, mut header, h.a0, h.b0)
+        if d.split { d.push_change(mut rows, by_line, h, k) }
+        else {
+            for i in h.a0..h.a1 { d.push_line(mut rows, by_line, i, no_line(), k) }
+            for i in h.b0..h.b1 { d.push_line(mut rows, by_line, no_line(), i, k) }
+        }
+        a = h.a1
+        b = h.b1
+    }
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        let r = rows[i]
+        let runs = i + 1 < rows.len() && r.hunk != no_line() && rows[i + 1].hunk == r.hunk && (r.a == no_line()) == (rows[i + 1].a == no_line()) && (r.b == no_line()) == (rows[i + 1].b == no_line())
+        rows[i].run_end = if runs { rows[i + 1].run_end } else { i }
+    }
+    d.tops = Vec.with_capacity(rows.len() + 1)
+    let y: f64 = 0.0
+    for r in rows { d.tops.push(y); y += r.h.to_f64() }
+    d.tops.push(y)
+    d.rows = move rows
+}
+
+/// The header of the patch's hunk that starts at these lines, if one does.
+priv fn Diff.push_header(d: Diff, mut rows: Vec<Row>, mut next: u64, a: u64, b: u64) {
+    let .Some(p) = d.partial else { return }
+    while next < p.headers.len() && p.old_starts[next] <= a && p.new_starts[next] <= b {
+        rows.push(Row { kind: .Header(next), a: no_line(), b: no_line(), hunk: no_line(), h: SEPARATOR })
+        next += 1
+    }
+}
+
+/// A line and the notes under it.
+priv fn Diff.push_line(d: Diff, mut rows: Vec<Row>, notes: Map<(u8, u64), Vec<u64>>, a: u64, b: u64, hunk: u64) {
+    let h = d.metrics.line
+    if d.wrap {
+        // One column shows an unchanged line as the new text's.
+        let ha: f32 = if a != no_line() && (d.split || b == no_line()) { d.line_height(.Old, a) } else { 0.0 }
+        let hb: f32 = if b != no_line() { d.line_height(.New, b) } else { 0.0 }
+        h = std.f32.max(ha, hb)
+    }
+    rows.push(Row { kind: .Line, a, b, hunk, h })
+    if notes.len() == 0 { return }
+    if a != no_line() && notes.get_cloned((0, a)) is .Some(list) { for i in list { rows.push(Row { kind: .Note(i), a: no_line(), b: no_line(), hunk, h: d.notes[i].height }) } }
+    if b != no_line() && notes.get_cloned((1, b)) is .Some(list) { for i in list { rows.push(Row { kind: .Note(i), a: no_line(), b: no_line(), hunk, h: d.notes[i].height }) } }
+}
+
+/// The lines of a change side by side. The shorter side's are pushed down to where they pair best.
+priv fn Diff.push_change(mut d: Diff, mut rows: Vec<Row>, notes: Map<(u8, u64), Vec<u64>>, h: Hunk, k: u64) {
+    let (na, nb) = (h.a1 - h.a0, h.b1 - h.b0)
+    let offset = if na > 0 && nb > 0 && na != nb { d.words_of(k).offset } else { 0 }
+    for r in 0..std.num.max(na, nb) {
+        let a = line_in(h.a0, na, r, if na < nb { offset } else { 0 })
+        let b = line_in(h.b0, nb, r, if nb < na { offset } else { 0 })
+        d.push_line(mut rows, notes, a, b, k)
+    }
+}
+
+priv fn line_in(first: u64, n: u64, row: u64, offset: u64) -> u64 { if row < offset || row - offset >= n { no_line() } else { first + row - offset } }
+
+/// Which of the unchanged lines before each change, and after the last, don't show.
+priv fn Diff.find_gaps(d: Diff, n_old: u64, n_new: u64) -> Vec<Gap> {
+    if d.hunks.is_empty() || d.partial is .Some(_) { return [] }
+    let out: Vec<Gap> = []
+    let (a, b): (u64, u64) = (0, 0)
+    for k in 0..d.hunks.len() + 1 {
+        let last = k == d.hunks.len()
+        let (na, nb) = if last { (n_old, n_new) } else { (d.hunks[k].a0, d.hunks[k].b0) }
+        let n = std.num.min(na - a, nb - b)
+        let g = Gap { a, hide_a: a, hide_b: b, hidden: 0, before: k == 0, after: last }
+        if !d.expanded && n > 0 {
+            let top = if g.before { 0 } else { std.num.min(CONTEXT, n) }
+            let bottom = if g.after { 0 } else { std.num.min(CONTEXT, n) }
+            if top < n { for r in d.revealed { if r.0 <= a + top && a + top <= r.1 { top = std.num.min(n, r.1 + 1 - a) } } }
+            if bottom < n { let at = a + n - 1 - bottom; for r in d.revealed { if r.0 <= at && at <= r.1 { bottom = std.num.min(n, a + n - r.0) } } }
+            // A single line shows.
+            if top + bottom + 1 < n {
+                g.hidden = n - top - bottom
+                g.hide_a = a + top
+                g.hide_b = b + top
+            }
+        }
+        out.push(g)
+        if !last { a = d.hunks[k].a1; b = d.hunks[k].b1 }
+    }
+    out
+}
+
+/// Shows more of a gap's lines: those above it when `below` is false, those below, or all.
+fn Diff.reveal(mut d: Diff, gap: u64, down: bool, all: bool) {
+    let .Some(g) = d.gaps.get_cloned(gap) else { return }
+    if g.hidden == 0 { return }
+    let (from, to) = (g.hide_a, g.hide_a + g.hidden - 1)
+    if !all && g.hidden > REVEAL { if down { to = from + REVEAL - 1 } else { from = to + 1 - REVEAL } }
+    d.revealed.push((from, to))
+    d.revealed.sort_by { a, b => a.0.cmp(b.0) }
+    // Those that touch become one.
+    let out: Vec<(u64, u64)> = []
+    for r in d.revealed {
+        if out.len() > 0 && r.0 <= out[out.len() - 1].1 + 1 { let k = out.len() - 1; out[k] = (out[k].0, std.num.max(out[k].1, r.1)) }
+        else { out.push(r) }
+    }
+    d.revealed = move out
+    d.edits += 1
+}
+
+pub fn Diff.expand_all(mut d: Diff) { d.expanded = true }
+
+pub fn Diff.collapse_all(mut d: Diff) {
+    d.expanded = false
+    d.revealed = []
+    d.edits += 1
+}
+
+// The words of a change.
+
+/// Compares the lines of a hunk, once.
+fn Diff.words_of(mut d: Diff, k: u64) -> view Words from { d } {
+    if d.words.len() != d.hunks.len() { d.words = [Words {} for _ in d.hunks] }
+    if !d.words[k].made { d.words[k] = compare_hunk(d.old.lines, d.new.lines, d.hunks[k]) }
+    d.words[k]
+}
+
+/// Longer lines are not compared by words.
+priv const LONGEST_COMPARED: u64 = 1000
+
+priv fn compare_hunk(old: [str], new: [str], h: Hunk) -> Words {
+    let w = Words { made: true }
+    let (na, nb) = (h.a1 - h.a0, h.b1 - h.b0)
+    if na == 0 || nb == 0 { return w }
+    w.offset = best_offset(old[h.a0..h.a1], new[h.b0..h.b1])
+    for i in 0..std.num.min(na, nb) {
+        let a = h.a0 + i + (if na > nb { w.offset } else { 0 })
+        let b = h.b0 + i + (if na < nb { w.offset } else { 0 })
+        if old[a].len() > LONGEST_COMPARED || new[b].len() > LONGEST_COMPARED { continue }
+        let (ra, rb) = compare_words(old[a], new[b])
+        if ra.len() > 0 { w.old.insert(a, ra) }
+        if rb.len() > 0 { w.new.insert(b, rb) }
+    }
+    w
+}
+
+/// How far to push the lines of the shorter side down so that they pair with the most similar of the
+/// longer. Another place has to be better by half a line for each.
+fn best_offset(a: [str], b: [str]) -> u64 {
+    let (short, long) = if a.len() > b.len() { (b, a) } else { (a, b) }
+    if short.len() == long.len() || short.len() == 0 || short.len() * (long.len() - short.len() + 1) > 4096 { return 0 }
+    let xs = [without_spaces(s) for s in short]
+    let ys = [without_spaces(s) for s in long]
+    let best: u64 = 0
+    let best_score = 0.0 - 1.0
+    for off in 0..long.len() - short.len() + 1 {
+        let s = 0.0
+        for i in 0..xs.len() { s += similarity(xs[i], ys[i + off]) }
+        if off == 0 { best_score = s } else if s > best_score + 0.5 * short.len().to_f64() { best = off; best_score = s }
+    }
+    best
+}
+
+priv fn without_spaces(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() { if !nova.protocol.is_space(c) { out.push_scalar(c) } }
+    out
+}
+
+/// How much of two lines is the same at their ends, from 0 to 1.
+priv fn similarity(a: str, b: str) -> f64 {
+    if a == b { return 1.0 }
+    let least = std.num.min(a.len(), b.len())
+    let p: u64 = 0
+    while p < least && a.byte(p) == b.byte(p) { p += 1 }
+    let s: u64 = 0
+    while s < least - p && a.byte(a.len() - 1 - s) == b.byte(b.len() - 1 - s) { s += 1 }
+    (p + s).to_f64() / std.num.max(a.len(), b.len()).to_f64()
+}
+
+// Scrolling.
+
+fn Diff.height(d: Diff) -> f64 { d.tops[d.tops.len() - 1] }
+fn Diff.max_y(d: Diff) -> f64 { std.f64.max(d.height() - d.size.h.to_f64(), 0.0) }
+fn Diff.max_x(d: Diff, side: Side) -> f32 {
+    if d.wrap { return 0.0 }
+    let w = if d.split { d.widest[side.index()] } else { std.f32.max(d.widest[0], d.widest[1]) }
+    // Room for the caret's side of the last character.
+    std.f32.max(w + d.metrics.advance - d.text_room(side), 0.0)
+}
+
+priv fn Diff.keep_in_bounds(mut d: Diff) {
+    d.y = std.f64.max(std.f64.min(d.y, d.max_y()), 0.0)
+    for side in [Side.Old, .New] { let k = side.index(); d.x[k] = std.f32.max(std.f32.min(d.x[k], d.max_x(side)), 0.0) }
+}
+
+/// The row at a height of the content.
+fn Diff.row_at(d: Diff, y: f64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, d.rows.len())
+    while lo + 1 < hi { let mid = (lo + hi) / 2; if d.tops[mid] <= y { lo = mid } else { hi = mid } }
+    lo
+}
+
+/// The rows in view, and a little around it: the first, and the one after the last.
+fn Diff.shown(d: Diff) -> (u64, u64) {
+    if d.rows.is_empty() { return (0, 0) }
+    (d.row_at(d.y - OVERSCAN), std.num.min(d.row_at(d.y + d.size.h.to_f64() + OVERSCAN) + 1, d.rows.len()))
+}
+
+/// The first line in view and how far below the view's top it is, to stay there when rows come or go
+/// above it. A gap's lines come in above the line after it when nothing shows before it.
+priv fn Diff.held_line(d: Diff) -> Option<(u64, u64, f64)> {
+    if d.rows.is_empty() || d.y <= 0.0 && !(d.rows[0].kind is .Gap(_)) { return .None }
+    for i in d.row_at(d.y)..d.rows.len() { if d.rows[i].kind == .Line && d.tops[i] + 0.5 >= d.y { return .Some((d.rows[i].a, d.rows[i].b, d.tops[i] - d.y)) } }
+    .None
+}
+
+priv fn Diff.hold_line(mut d: Diff, was: Option<(u64, u64, f64)>) {
+    let .Some(h) = was else { return }
+    for i in 0..d.rows.len() {
+        let r = d.rows[i]
+        if r.kind == .Line && ((h.1 != no_line() && r.b == h.1) || (h.0 != no_line() && r.a == h.0)) { d.y = d.tops[i] - h.2; return }
+    }
+}
+
+/// Brings a line of the texts into the middle of the view.
+pub fn Diff.show_line(mut d: Diff, side: Side, line: u64) {
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind == .Line && (if side == .Old { d.rows[i].a } else { d.rows[i].b }) == line {
+            d.y = d.tops[i] - (d.size.h / 2.0).to_f64()
+            d.keep_in_bounds()
+            return
+        }
+    }
+}

@@ -1,0 +1,508 @@
+/// The Diffs pane's state: which changes it shows, their files, comments on them, and committing them.
+namespace nova.ui.panes
+
+@derive(Eq)
+pub enum DiffsMsg {
+    Loaded { fetch: u64, turns: Vec<nova.protocol.TurnDiff>, files: Result<Vec<nova.protocol.DiffFile>, nova.ui.backend.CallError> },
+    Refresh,
+    Menu(nova.ui.menu.MenuMsg<DiffsMsg>),
+    Uncommitted,
+    PRPreview,
+    Turn(u64),
+    PreviousTurn,
+    NextTurn,
+    Split(bool),
+    CollapseAll,
+    Wrap,
+    FileList,
+    /// The file list was dragged to this width
+    ListWidth(f32),
+    Pick(str),
+    Open,
+    View(nova.ui.code.DiffMsg),
+    HeaderComment,
+    Draft(str),
+    Queue,
+    SendComment,
+    Quote,
+    CancelComment,
+    Unqueue(str),
+    ClearReview,
+    SendReview,
+    Said { say: Say, reply: Result<nova.protocol.MessageSendResult, nova.ui.backend.CallError> },
+    /// Shows the strip for a commit or a pull request, or hides it
+    Panel(GitPanel),
+    CommitText(str),
+    Commit { push: bool },
+    Committed { message: str, push: bool, sha: Result<str, nova.ui.backend.CallError>, pushed: Option<nova.ui.backend.CallError> },
+    Push,
+    Pushed { branch: str, error: Option<nova.ui.backend.CallError> },
+    PullTitle(str),
+    PullBody(str),
+    PullDraft,
+    CreatePull,
+    PullCreated { title: str, reply: Result<nova.protocol.PullRequest, nova.ui.backend.CallError> },
+    DismissError,
+}
+
+@derive(Eq)
+pub enum DiffsJob {
+    Load { fetch: u64, params: nova.protocol.GitDiffParams },
+    Say(Say),
+    Commit { params: nova.protocol.GitCommitParams, push: Option<nova.protocol.GitPushParams> },
+    Push(nova.protocol.GitPushParams),
+    CreatePull(nova.protocol.PRCreateParams),
+}
+
+@derive(Copy, Eq, Show)
+pub enum GitPanel { None, Commit, Pull }
+
+/// What the pane is waiting for.
+@derive(Copy, Eq, Show)
+enum GitWork { None, Committing, CommittingAndPushing, Pushing, CreatingPull }
+
+/// A comment on some lines.
+@derive(Eq, Show)
+struct Comment {
+    id: str
+    path: str
+    side: nova.ui.code.Side
+    /// The viewer's lines
+    start: u64
+    end: u64
+    /// The file's, a run for each hunk they touch, from 0
+    lines: Vec<(u64, u64)>
+    body: str
+}
+
+@derive(std.Default)
+struct Diffs {
+    scope: Scope = .Uncommitted
+    turns: Vec<nova.protocol.TurnDiff> = []
+    files: Vec<nova.protocol.DiffFile> = []
+    picked: str = ""
+    /// By path, each made as its file is picked
+    views: Map<str, nova.ui.code.Diff> = Map.new()
+    /// `.None` until the preferences say
+    split: Option<bool> = .None
+    wrap: bool = false
+    collapsed: bool = false
+    list_hidden: bool = false
+    /// 0 for the usual width
+    list_width: f32 = 0.0
+    loading: bool = false
+    loaded: bool = false
+    fetch: u64 = 0
+    error: str = ""
+    menu: nova.ui.menu.Menu = nova.ui.menu.Menu.new()
+    /// The lines being commented on, and their file
+    target: Option<(str, nova.ui.code.LineRange)> = .None
+    draft: str = ""
+    queued: Vec<Comment> = []
+    posted: Vec<Comment> = []
+    comments: u64 = 0
+    panel: GitPanel = .None
+    work: GitWork = .None
+    git_error: str = ""
+    message: str = ""
+    pull_title: str = ""
+    pull_body: str = ""
+    pull_draft: bool = false
+}
+
+@derive(Copy, Eq, Show)
+enum Scope { Uncommitted, PRPreview, Turn(u64) }
+
+const LIST_WIDTH: f32 = 220.0
+priv const LIST_MIN: f32 = 150.0
+priv const LIST_MAX: f32 = 380.0
+/// The room of a comment under its line, and of one being written.
+priv const COMMENT_HEIGHT: f32 = 54.0
+priv const DRAFT_HEIGHT: f32 = 84.0
+priv const GIT_LIMIT: std.time.Duration = std.time.Duration { ns: 300_000_000_000 }
+
+/// Where a thread's work is: the machine, the folder, its branch and what it would merge into.
+priv struct WorkPlace { host_id: str, root: str, branch: str, base: str, title: str }
+
+/// A thread's folder: its worktree, else its project's.
+priv fn workspace_root(app: nova.ui.state.AppState, thread_id: str) -> str {
+    if app.find_thread(thread_id) is .Some(th) {
+        if nova.ui.state.trimmed(th.worktree_path) != "" { return th.worktree_path.clone() }
+        if app.project(th.project_id) is .Some(p) && p.root_path != "" { return p.root_path.clone() }
+        if app.is_remote_host(host_of(app, thread_id)) { return "" }
+    }
+    if app.projects.len() > 0 { app.projects[0].root_path.clone() } else { "" }
+}
+
+priv fn work_place(app: nova.ui.state.AppState, thread_id: str) -> WorkPlace {
+    let w = WorkPlace { host_id: "", root: workspace_root(app, thread_id), branch: "", base: "", title: "" }
+    if app.find_thread(thread_id) is .Some(th) {
+        w.host_id = nova.ui.state.trimmed(th.host_id)
+        w.branch = nova.ui.state.trimmed(th.branch)
+        w.title = nova.ui.state.trimmed(th.title)
+        if app.project(th.project_id) is .Some(p) {
+            if w.host_id == "" { w.host_id = nova.ui.state.trimmed(p.host_id) }
+            w.base = nova.ui.state.trimmed(p.default_branch)
+        }
+    }
+    if app.projects.len() > 0 {
+        if w.host_id == "" { w.host_id = nova.ui.state.trimmed(app.projects[0].host_id) }
+        if w.base == "" { w.base = nova.ui.state.trimmed(app.projects[0].default_branch) }
+    }
+    w
+}
+
+priv fn sync_diffs(app: nova.ui.state.AppState, mut d: Diffs, at: At, mut cx: nova.ui.state.Cx<DiffsMsg, DiffsJob>) {
+    if d.split is .None && app.preferences_loaded { d.split = .Some(app.preferences.diff_layout != "unified") }
+    if !d.loaded && !d.loading { load_diffs(app, mut d, at, mut cx) }
+    d.make_view()
+}
+
+priv fn load_diffs(app: nova.ui.state.AppState, mut d: Diffs, at: At, mut cx: nova.ui.state.Cx<DiffsMsg, DiffsJob>) {
+    d.loading = true
+    d.error = ""
+    d.fetch += 1
+    let w = work_place(app, at.thread_id)
+    let p = nova.protocol.GitDiffParams { host_id: w.host_id, worktree_path: w.root, thread_id: at.thread_id.clone() }
+    match d.scope {
+        .Uncommitted => p.scope = .Uncommitted,
+        .PRPreview => p.scope = .PRPreview,
+        .Turn(i) => { p.scope = .Turn; if i < d.turns.len() { p.from_sha = d.turns[i].from_sha.clone(); p.to_sha = d.turns[i].to_sha.clone() } },
+    }
+    cx.run(.Load { fetch: d.fetch, params: p })
+}
+
+fn Diffs.file(d: Diffs, path: str) -> Option<view nova.protocol.DiffFile> from { d } {
+    match d.files.find_index({ f => f.path == path }) { .Some(i) => d.files.get_view(i), .None => .None }
+}
+
+/// Makes the viewer of the picked file, if it hasn't one.
+fn Diffs.make_view(mut d: Diffs) {
+    if d.picked == "" || d.views.contains_str(d.picked) { return }
+    let .Some(f) = d.file(d.picked) else { return }
+    if f.binary { return }
+    let patch: Option<nova.ui.code.FilePatch> = match (try nova.ui.code.parse_patch(f.patch)) { .Ok(list) => list.get_cloned(0), .Err(_) => .None }
+    let whole = f.old_content != "" || f.new_content != ""
+    let v = if whole || patch is .None { nova.ui.code.Diff.of_file(f.path, f.old_content, f.new_content, patch) } else { nova.ui.code.Diff.of_patch(patch ?? nova.ui.code.FilePatch {}) }
+    d.views.insert(d.picked.clone(), move v)
+    d.place_notes()
+}
+
+/// Changes the viewer of the picked file, if there is one.
+fn Diffs.edit_view(mut d: Diffs, change: |mut nova.ui.code.Diff| -> ()) {
+    if d.views.index_of_str_opt(d.picked) is .Some(i) { d.views.with_value_mut(i, change) }
+}
+
+/// Gives the viewer room under its lines for the comments on them.
+fn Diffs.place_notes(mut d: Diffs) {
+    let notes: Vec<nova.ui.code.Note> = []
+    for c in d.posted { if c.path == d.picked { notes.push(nova.ui.code.Note { side: c.side, line: c.end, height: COMMENT_HEIGHT, key: "posted:${c.id}" }) } }
+    for c in d.queued { if c.path == d.picked { notes.push(nova.ui.code.Note { side: c.side, line: c.end, height: COMMENT_HEIGHT, key: "queued:${c.id}" }) } }
+    if d.target is .Some(t) && t.0 == d.picked { notes.push(nova.ui.code.Note { side: t.1.side, line: t.1.end, height: DRAFT_HEIGHT, key: "draft" }) }
+    d.edit_view { mut v => v.notes = notes.clone() }
+}
+
+fn Diffs.start_comment(mut d: Diffs, r: nova.ui.code.LineRange) {
+    d.target = .Some((d.picked.clone(), r))
+    d.place_notes()
+}
+
+fn Diffs.end_comment(mut d: Diffs) {
+    d.target = .None
+    d.edit_view { mut v => v.selected = .None }
+    d.place_notes()
+}
+
+/// The lines of the file being commented on.
+fn Diffs.target_spans(d: Diffs) -> Vec<nova.ui.code.Span> {
+    let .Some(t) = d.target else { return [] }
+    match d.views.get_view_str(t.0) { .Some(v) => v.spans(t.1), .None => [] }
+}
+
+/// The file's lines a selection covers, or the viewer's when it maps to none.
+priv fn span_lines(spans: [nova.ui.code.Span], r: nova.ui.code.LineRange) -> Vec<(u64, u64)> {
+    if spans.len() == 0 { return [(r.start, r.end)] }
+    [(s.start, s.end) for s in spans]
+}
+
+/// Takes the draft as a comment, and closes it. `.None` while it is blank.
+fn Diffs.take_draft(mut d: Diffs) -> Option<Comment> {
+    let body = nova.ui.state.trimmed(d.draft)
+    let .Some(t) = d.target.clone() else { return .None }
+    if body == "" { return .None }
+    d.comments += 1
+    let c = Comment { id: "${d.comments}", path: t.0.clone(), side: t.1.side, start: t.1.start, end: t.1.end, lines: span_lines(d.target_spans(), t.1), body }
+    d.draft = ""
+    .Some(c)
+}
+
+priv fn focus_in_diffs(app: nova.ui.state.AppState, at: At, path: [str], mut cx: nova.ui.state.Cx<DiffsMsg, DiffsJob>) {
+    if app.pane_place(at.thread_id, .Diffs) is .Some(place) {
+        let id = place.child(at.tab).child("diffs")
+        for k in path { id = id.child(k) }
+        cx.cmds.focus(id)
+    }
+}
+
+priv fn on_diffs(mut app: nova.ui.state.AppState, mut d: Diffs, at: At, move msg: DiffsMsg, mut cx: nova.ui.state.Cx<DiffsMsg, DiffsJob>) {
+    match move msg {
+        .Loaded { fetch, turns, files } => {
+            if fetch != d.fetch { return }
+            d.loading = false
+            d.loaded = true
+            match files {
+                .Err(.Unavailable) => {},
+                .Err(e) => { d.error = "$e"; return },
+                .Ok(list) => {
+                    d.files = list.clone()
+                    d.views = Map.new()
+                    if d.file(d.picked) is .None { d.picked = if d.files.len() > 0 { d.files[0].path.clone() } else { "" } }
+                },
+            }
+            if turns.len() > 0 { d.turns = turns }
+        },
+        .Refresh => load_diffs(app, mut d, at, mut cx),
+        .Menu(m) => if d.menu.on(m.clone(), mut cx.cmds) is .Some(chosen) { on_diffs(mut app, mut d, at, chosen.clone(), mut cx) },
+        .Uncommitted => { d.scope = .Uncommitted; load_diffs(app, mut d, at, mut cx) },
+        .PRPreview => { d.scope = .PRPreview; load_diffs(app, mut d, at, mut cx) },
+        .Turn(i) => { d.scope = .Turn(i); load_diffs(app, mut d, at, mut cx) },
+        .PreviousTurn => {
+            if d.turns.is_empty() { return }
+            match d.scope { .Turn(i) => if i > 0 { d.scope = .Turn(i - 1) }, _ => d.scope = .Turn(d.turns.len() - 1) }
+            load_diffs(app, mut d, at, mut cx)
+        },
+        .NextTurn => if d.scope is .Turn(i) {
+            d.scope = if i + 1 < d.turns.len() { .Turn(i + 1) } else { .Uncommitted }
+            load_diffs(app, mut d, at, mut cx)
+        },
+        .Split(on) => d.split = .Some(on),
+        .CollapseAll => {
+            d.collapsed = !d.collapsed
+            let collapse = d.collapsed
+            for i in 0..d.views.len() { d.views.with_value_mut(i) { mut v => if collapse { v.collapse_all() } else { v.expand_all() } } }
+        },
+        .Wrap => d.wrap = !d.wrap,
+        .FileList => d.list_hidden = !d.list_hidden,
+        .ListWidth(w) => d.list_width = std.f32.clamp(w, LIST_MIN, LIST_MAX),
+        .Pick(path) => { d.picked = path; d.make_view(); d.place_notes() },
+        .Open => { let path = d.picked.clone(); let _ = app.open_file(at.thread_id, path, 0) },
+        .View(m) => {
+            let ev: nova.ui.code.DiffEvent = .None
+            d.edit_view { mut v => ev = v.on(m) }
+            match ev {
+                .Selected(r) | .Comment(r) => {
+                    let fresh = d.target is .None
+                    d.start_comment(r)
+                    if fresh && ev is .Comment(_) { focus_in_diffs(app, at, ["view", "rows", "draft", "room", "card", "write", "text"], mut cx) }
+                },
+                _ => {},
+            }
+        },
+        .HeaderComment => {
+            if d.target is .Some(t) && t.0 == d.picked { d.end_comment(); return }
+            // The first line of the new text, or of the old one for a file that was deleted.
+            let side: nova.ui.code.Side = match d.views.get_view_str(d.picked) { .Some(v) => if v.new.lines.is_empty() && v.old.lines.len() > 0 { .Old } else { .New }, .None => .New }
+            d.start_comment(nova.ui.code.LineRange { side })
+            focus_in_diffs(app, at, ["view", "rows", "draft", "room", "card", "write", "text"], mut cx)
+        },
+        .Draft(text) => d.draft = text,
+        .Queue => if d.take_draft() is .Some(c) { d.queued.push(c.clone()); d.end_comment() },
+        .SendComment => if d.take_draft() is .Some(c) {
+            let text = "Review comment on `${c.reference()}`:\n${c.body}"
+            d.posted.push(c.clone())
+            d.end_comment()
+            if say(app, at.thread_id, text) is .Some(s) { cx.run(.Say(s.clone())) }
+        },
+        .Quote => {
+            let .Some(t) = d.target.clone() else { return }
+            let quote = quote_spans(t.0, d.target_spans())
+            if quote == "" { return }
+            app.add_to_chat(at.thread_id, .Text(quote))
+            if nova.ui.state.trimmed(d.draft) == "" { d.end_comment() }
+        },
+        .CancelComment => { d.draft = ""; d.end_comment() },
+        .Unqueue(id) => { d.queued.retain({ c => c.id != id }); d.place_notes() },
+        .ClearReview => { d.queued = []; d.place_notes() },
+        .SendReview => {
+            let n = d.queued.len()
+            if n == 0 { return }
+            let text = review_text(d.queued)
+            for c in d.queued { d.posted.push(c.clone()) }
+            d.queued = []
+            d.place_notes()
+            if say(app, at.thread_id, text) is .Some(s) { cx.run(.Say(s.clone())) }
+            let _ = app.toast(.Success, "Review sent", if n == 1 { "1 inline comment sent to agent" } else { "$n inline comments sent to agent" })
+        },
+        .Said { say, reply } => said(mut app, say, reply),
+        .Panel(p) => {
+            d.git_error = ""
+            d.panel = if d.panel == p { .None } else { p }
+            if d.panel == .Commit { focus_in_diffs(app, at, ["commit", "fields", "message"], mut cx) }
+            if d.panel == .Pull {
+                if nova.ui.state.trimmed(d.pull_title) == "" { let w = work_place(app, at.thread_id); d.pull_title = if w.title != "" { w.title } else { w.branch } }
+                focus_in_diffs(app, at, ["pull", "fields", "title"], mut cx)
+            }
+        },
+        .CommitText(text) => d.message = text,
+        .Commit { push } => {
+            if d.work != .None { return }
+            let message = nova.ui.state.trimmed(d.message)
+            if message == "" { d.git_error = "Commit message is required."; return }
+            d.work = if push { .CommittingAndPushing } else { .Committing }
+            d.git_error = ""
+            let w = work_place(app, at.thread_id)
+            let then: Option<nova.protocol.GitPushParams> = if push { .Some(push_params(w, at.thread_id)) } else { .None }
+            cx.run(.Commit { params: nova.protocol.GitCommitParams { host_id: w.host_id, worktree_path: w.root, thread_id: at.thread_id.clone(), message }, push: then })
+        },
+        .Committed { message, push, sha, pushed } => {
+            d.work = .None
+            match sha {
+                .Err(e) => { d.git_error = "$e"; let _ = app.toast(.Error, "Commit failed", "$e"); return },
+                .Ok(sha) => {
+                    let short = nova.ui.state.first_chars(nova.ui.state.trimmed(sha), 7)
+                    d.message = ""
+                    if pushed is .Some(e) {
+                        d.git_error = if short != "" { "Committed $short, push failed: $e" } else { "Commit succeeded, push failed: $e" }
+                        let _ = app.toast(.Error, "Push failed", "$e")
+                    } else {
+                        d.git_error = ""
+                        d.panel = .None
+                        let _ = app.toast(.Success, if push { "Committed & pushed" } else { "Committed" }, if short != "" { "$short — $message" } else { message })
+                    }
+                },
+            }
+            load_diffs(app, mut d, at, mut cx)
+        },
+        .Push => {
+            if d.work != .None { return }
+            d.work = .Pushing
+            d.git_error = ""
+            cx.run(.Push(push_params(work_place(app, at.thread_id), at.thread_id)))
+        },
+        .Pushed { branch, error } => {
+            d.work = .None
+            if error is .Some(e) { d.git_error = "$e"; let _ = app.toast(.Error, "Push failed", "$e"); return }
+            d.git_error = ""
+            let _ = app.toast(.Success, "Pushed", if branch != "" { "Pushed $branch to origin" } else { "Pushed current branch to origin" })
+        },
+        .PullTitle(text) => d.pull_title = text,
+        .PullBody(text) => d.pull_body = text,
+        .PullDraft => d.pull_draft = !d.pull_draft,
+        .CreatePull => {
+            if d.work != .None { return }
+            let title = nova.ui.state.trimmed(d.pull_title)
+            if title == "" { d.git_error = "Pull request title is required."; return }
+            d.work = .CreatingPull
+            d.git_error = ""
+            let w = work_place(app, at.thread_id)
+            cx.run(.CreatePull(nova.protocol.PRCreateParams { repo_path: w.root, title, body: nova.ui.state.trimmed(d.pull_body), base_branch: w.base, head_branch: w.branch, draft: d.pull_draft, thread_id: at.thread_id.clone() }))
+        },
+        .PullCreated { title, reply } => {
+            d.work = .None
+            match reply {
+                .Err(e) => { d.git_error = "$e"; let _ = app.toast(.Error, "Create PR failed", "$e") },
+                .Ok(p) => {
+                    d.git_error = ""
+                    d.pull_title = ""
+                    d.pull_body = ""
+                    d.panel = .None
+                    if p.id != "" { app.add_created_pull(p) }
+                    let name = nova.ui.state.first_text([p.title, title])
+                    let url = nova.ui.state.trimmed(p.url)
+                    let _ = app.toast(.Success, if p.number > 0 { "PR #${p.number} created" } else { "PR created" }, if url != "" { "$name — $url" } else { name })
+                },
+            }
+        },
+        .DismissError => d.git_error = "",
+    }
+}
+
+priv fn push_params(w: WorkPlace, thread_id: str) -> nova.protocol.GitPushParams {
+    nova.protocol.GitPushParams { host_id: w.host_id.clone(), worktree_path: w.root.clone(), thread_id: thread_id.clone(), branch: w.branch.clone(), set_upstream: true }
+}
+
+priv fn failed_call(r: Result<(), nova.ui.backend.CallError>) -> Option<nova.ui.backend.CallError> { match r { .Ok(_) => .None, .Err(e) => .Some(e.clone()) } }
+
+priv fn run_diffs(move job: DiffsJob) -> DiffsMsg needs { nova.ui.backend.Backend } {
+    match move job {
+        .Load { fetch, params } => {
+            let ask = nova.protocol.GitStatusParams { host_id: params.host_id.clone(), worktree_path: params.worktree_path.clone(), thread_id: params.thread_id.clone() }
+            let turns: Result<nova.protocol.GitTurnsResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_GIT_TURNS, ask, GIT_LIMIT)
+            let files: Result<nova.protocol.GitDiffResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_GIT_DIFF, params, GIT_LIMIT)
+            .Loaded { fetch, turns: match turns { .Ok(t) => t.turns.items.clone(), .Err(_) => [] }, files: match files { .Ok(f) => .Ok(f.files.items.clone()), .Err(e) => .Err(e.clone()) } }
+        },
+        .Say(s) => { let reply = run_say(s); .Said { say: s, reply } },
+        .Commit { params, push } => {
+            let r: Result<nova.protocol.GitCommitResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_GIT_COMMIT, params, GIT_LIMIT)
+            let pushed: Option<nova.ui.backend.CallError> = .None
+            if r.is_ok() && push is .Some(p) { pushed = failed_call(try nova.ui.backend.run(nova.protocol.METHOD_GIT_PUSH, p, GIT_LIMIT)) }
+            .Committed { message: params.message.clone(), push: push is .Some(_), sha: match r { .Ok(x) => .Ok(x.sha.clone()), .Err(e) => .Err(e.clone()) }, pushed }
+        },
+        .Push(p) => { let error = failed_call(try nova.ui.backend.run(nova.protocol.METHOD_GIT_PUSH, p, GIT_LIMIT)); .Pushed { branch: p.branch.clone(), error } },
+        .CreatePull(p) => {
+            let reply: Result<nova.protocol.PullRequest, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_PR_CREATE, p, GIT_LIMIT)
+            .PullCreated { title: p.title.clone(), reply }
+        },
+    }
+}
+
+// What comments say.
+
+/// Runs of lines counted from 1: "10-12, 200-201".
+priv fn lines_text(runs: [(u64, u64)]) -> str {
+    std.text.join([if r.1 > r.0 { "${r.0 + 1}-${r.1 + 1}" } else { "${r.0 + 1}" } for r in runs], ", ")
+}
+
+fn Comment.reference(c: Comment) -> str { "${c.path}:${lines_text(c.lines)}" }
+fn Comment.badge(c: Comment) -> str { "L${lines_text(c.lines)}" }
+
+/// By the lines they cover, then the old side's first.
+priv fn compare_comments(a: Comment, b: Comment) -> Ordering {
+    let (x, y) = ((a.lines[0].0, a.lines[a.lines.len() - 1].1), (b.lines[0].0, b.lines[b.lines.len() - 1].1))
+    if x.0 != y.0 { return x.0.cmp(y.0) }
+    if x.1 != y.1 { return x.1.cmp(y.1) }
+    (if a.side == .Old { 0u64 } else { 1 }).cmp(if b.side == .Old { 0u64 } else { 1 })
+}
+
+/// A review as a message: its comments by file, in the order of the files' first comments.
+priv fn review_text(list: [Comment]) -> str {
+    let out = if list.len() == 1 { "Review feedback (1 inline comment):\n" } else { "Review feedback (${list.len()} inline comments):\n" }
+    let paths: Vec<str> = []
+    for c in list { if !paths.contains(c.path) { paths.push(c.path.clone()) } }
+    for path in paths {
+        let own: Vec<Comment> = []
+        for c in list { if c.path == path { own.push(c.clone()) } }
+        own.sort_by { a, b => compare_comments(a, b) }
+        let last: str = ""
+        for c in own {
+            let r = c.reference()
+            if r != last { out.push("\n### `$r`\n"); last = r }
+            let first = true
+            for line in nova.ui.state.trimmed(c.body).split("\n") { out.push(if first { "- $line\n" } else { "  $line\n" }); first = false }
+        }
+    }
+    std.text.strip_suffix(out, "\n") ?? out
+}
+
+/// "Add to chat" of some lines: where each run is, and its text in a code fence.
+priv fn quote_spans(path: str, spans: [nova.ui.code.Span]) -> str {
+    let blocks: Vec<str> = []
+    for s in spans {
+        let fence = fence_for(s.lines)
+        let to = if s.end > s.start { "-L${s.end + 1}" } else { "" }
+        blocks.push("$path:L${s.start + 1}$to\n$fence\n${std.text.join(s.lines, "\n")}\n$fence")
+    }
+    std.text.join(blocks, "\n\n")
+}
+
+/// Backticks, more than any run of them in the lines.
+priv fn fence_for(lines: [str]) -> str {
+    let longest: u64 = 2
+    for l in lines {
+        let run: u64 = 0
+        for i in 0..l.len() { if l.byte(i) == '`' { run += 1; longest = std.num.max(longest, run) } else { run = 0 } }
+    }
+    let out: str = ""
+    for _ in 0..longest + 1 { out.push("`") }
+    out
+}
