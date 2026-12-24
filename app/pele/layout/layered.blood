@@ -1,0 +1,3211 @@
+/// Layered (Sugiyama-style) layout of a flat graph,
+/// compound layout of graphs nested in groups, and swimlane layout.
+///
+/// Every result matches pele-go to the last bit, so float operations keep its order. Loops that can run
+/// long stop when the caller's scope is cancelled.
+namespace nova.pele.layout
+
+// Kind is what a node of a layered graph stands for.
+// Kind is a u8.
+
+/// The kinds of node.
+pub const KIND_NODE: u8 = 0
+pub const KIND_DUMMY: u8 = 1
+pub const KIND_LABEL: u8 = 2
+pub const KIND_START_PORT: u8 = 3
+pub const KIND_END_PORT: u8 = 4
+
+/// LNode is a node of a layered graph. X, Y and Rank are outputs.
+@derive(Copy)
+pub struct LNode {
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+    pub kind: u8 = 0
+    pub pin: f64 = 0.0
+    /// Port's cross-flow destination; NaN if unknown. Fully hinted port ranks keep this order.
+    pub hint: f64 = 0.0
+    /// Initial cross-flow position; NaN if unknown. Used only when every node in a rank has one.
+    pub key: f64 = 0.0
+    /// How much of the side that edges meet may be shared out between them; 0 keeps them all at its middle.
+    pub span: f64 = 0.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub rank: i64 = 0
+}
+
+/// LEdge is an edge of a layered graph. Reversed, Points, LabelX and LabelY are outputs, and
+/// TailDx and HeadDx are updated where the ends spread along their nodes.
+pub struct LEdge {
+    pub tail: i64 = 0
+    pub head: i64 = 0
+    pub minlen: f64 = 0.0
+    pub label_w: f64 = 0.0
+    pub label_h: f64 = 0.0
+    pub tail_dx: f64 = 0.0
+    pub head_dx: f64 = 0.0
+    /// An end that is held where its offset puts it, and takes no part in sharing out a node's side.
+    pub tail_fixed: bool = false
+    pub head_fixed: bool = false
+    pub reversed: bool = false
+    pub points: Vec<f64> = []
+    pub label_x: f64 = 0.0
+    pub label_y: f64 = 0.0
+}
+
+/// LayeredOptions are the spacing and routing options of a layout.
+pub struct LayeredOptions {
+    pub node_sep: f64 = 0.0
+    pub edge_sep: f64 = 0.0
+    pub rank_sep: f64 = 0.0
+    pub port_sep: f64 = 0.0
+    /// Route edges at right angles, each on a track of its own across the gap between two ranks.
+    pub tracks: bool = false
+    /// Draw every edge straight from point to point: none is given a level to turn onto.
+    pub straight: bool = false
+    /// The caller sets the ends of the edges on one side of a node apart itself, so two edges
+    /// between the same two nodes need no bend to keep them from being drawn as one.
+    pub apart: bool = false
+    /// The room that the marker at the head of an edge takes. A rank of labels whose edges all
+    /// head the same way sits half of this nearer their tails, so that each label is midway along
+    /// the line that shows, and the curves either side of it have the same room to turn in.
+    /// Upstream's undefined is 0.
+    pub head_room: f64 = 0.0
+    /// Keep each group contiguous within ranks. nil is upstream's undefined.
+    pub groups: Option<Groups> = .None
+    /// Compute cross-flow positions in X without full routing.
+    pub order_only: bool = false
+}
+
+/// Groups maps nodes to groups (Of) and groups to parents (Parent). Both use -1 for none.
+pub struct Groups {
+    pub of: Vec<i64> = []
+    pub parent: Vec<i64> = []
+}
+
+/// LayeredResult is the size of a layout.
+@derive(Copy)
+pub struct LayeredResult {
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    /// With OrderOnly: final crossings and crossings before grouping or reordering.
+    pub crossings: i64 = 0
+    pub declared: i64 = 0
+}
+
+/// new_l_node is upstream's lnode().
+pub fn new_l_node(w: f64, h: f64, kind: u8) -> LNode {
+    LNode { w, h, kind, hint: std.f64.NAN, key: std.f64.NAN }
+}
+
+/// new_l_edge is upstream's ledge().
+pub fn new_l_edge(tail: i64, head: i64, minlen: f64, label_w: f64, label_h: f64) -> LEdge {
+    LEdge { tail, head, minlen, label_w, label_h, points: [] }
+}
+
+priv const MAX_SWEEPS: i64 = 24
+
+/// An edge gets a bend point in every rank it skips. Past this many, the longest edges are
+/// drawn as one direct curve instead, which keeps huge graphs from exhausting time and memory.
+priv const MAX_DUMMIES: i64 = 20000
+
+/// The room between two edges that meet one side of a node, and the least that keeps their arrowheads apart.
+priv const PORT_PITCH: f64 = 16.0
+priv const MIN_PITCH: f64 = 8.0
+
+/// Where edges are not given levels, a gap between ranks grows to keep the edges that cross it at
+/// least this steep, up to this many times its usual height. Shallower than that, the edges of a
+/// wide rank are hard to tell apart.
+priv const MIN_SLOPE: f64 = 0.125
+priv const MAX_GAP: f64 = 3.0
+
+/// Tracks: the room kept clear between a rank and the nearest track, the room between two tracks
+/// when the gap has to grow to hold them, and the most they spread to when it has room to spare.
+priv const TRACK_MARGIN: f64 = 18.0
+priv const TRACK_PITCH: f64 = 10.0
+priv const TRACK_SPREAD: f64 = 14.0
+
+/// A curve is one plain S unless it runs more than this many times as far across as the gap is
+/// high, and so does another that it would run along. Then each turns onto a level of its own
+/// to run across on. The levels of a gap keep this far from its ranks, to leave room to turn
+/// in, and from each other.
+priv const LEVEL_WIDE: f64 = 2.0
+priv const LEVEL_MARGIN: f64 = 28.0
+priv const LEVEL_PITCH: f64 = 12.0
+
+/// Two plain curves that would pass too near each other turn at levels of their own as well:
+/// nearer than LEVEL_CLEAR where one of them runs far across, since it stays near the other for
+/// a long way, and otherwise nearer than LEVEL_TOUCH. LEVEL_LEAD is the room a plain curve is
+/// taken to keep straight at each end of its gap.
+priv const LEVEL_LEAD: f64 = 12.0
+priv const LEVEL_CLEAR: f64 = 8.0
+priv const LEVEL_TOUCH: f64 = 4.0
+
+/// Levels tell apart curves that run alongside each other. Where the curves of a gap cross each
+/// other more often than that, runs along levels only make the crossings long and shallow, so
+/// each curve is one plain S instead, and the gap is made this many times as tall as its widest
+/// curve runs across (and no taller than MAX_GAP allows), for them to cross at a clear angle.
+priv const CROSSED_SLOPE: f64 = 0.5
+
+/// How far out of line two points may be and still count as in line.
+priv const IN_LINE: f64 = 0.5
+
+/// A node, with whatever it is already in line with, moves this far at most to bring one more of
+/// its edges into line.
+priv const SNAP_REACH: f64 = 12.0
+
+/// An end that cannot be brought into line leans towards where its edge goes, but keeps this far
+/// from the ends of the part of its side that edges spread along. On a narrow node that leaves
+/// it in the middle.
+priv const LEAN_CLEAR: f64 = 40.0
+
+/// Past this many edges across one gap, tracks are given out in a plain order: weighing every
+/// pair of edges against each other would take too long.
+priv const MAX_WEIGHED: i64 = 400
+
+/// Curve-sampling points per curve.
+priv const SAMPLES: i64 = 16
+
+priv const END_HELD: u8 = 0
+priv const END_LEAVES: u8 = 1
+priv const END_ARRIVES: u8 = 2
+
+/// sign is the sign of a JS comparator's result: NaN and -0 count as equal, as Array.sort takes them.
+priv fn sign(d: f64) -> i64 {
+    if d < 0.0 { return -1 }
+    if d > 0.0 { return 1 }
+    0
+}
+
+/// to_int32 stores a number into an Int32Array.
+priv fn to_int32(v: f64) -> i64 {
+    if v.is_nan() || v.is_infinite() { return 0 }
+    (v.trunc() % 4294967296.0).to_i64().to_u32().to_i32().to_i64()
+}
+
+priv fn b2u(b: bool) -> u8 {
+    if b { return 1 }
+    0
+}
+
+priv fn is_dummy(kind: u8) -> bool { kind == 1 || kind == 2 }
+
+priv fn sort_range_int(mut list: [i64], from: i64, to: i64, key: [i64]) {
+    for i in from + 1..to {
+        let item = list[i.to_u64()]
+        let k = key[item.to_u64()]
+        let j = i - 1
+        while j >= from && (key[list[j.to_u64()].to_u64()] > k || key[list[j.to_u64()].to_u64()] == k && list[j.to_u64()] > item) {
+            list[(j + 1).to_u64()] = list[j.to_u64()]
+            j -= 1
+        }
+        list[(j + 1).to_u64()] = item
+    }
+}
+
+/// sort_by_bary sorts list[:count] by bary, then by pos (descending when right), with insertion
+/// sorts of short runs merged through spare, as upstream does to avoid the comparator overhead
+/// of the built-in sort.
+priv fn sort_by_bary(mut list: [i64], count: i64, bary: [f64], pos: [i64], right: bool, mut spare: [i64]) {
+    let RUN: i64 = 8
+    let s: i64 = 0
+    while s < count {
+        let i = s + 1
+        let end = std.num.min<i64>(count, s + RUN)
+        while i < end {
+            let item = list[i.to_u64()]
+            let j = i - 1
+            while j >= s && bary_before(item, list[j.to_u64()], bary, pos, right) {
+                list[(j + 1).to_u64()] = list[j.to_u64()]
+                j -= 1
+            }
+            list[(j + 1).to_u64()] = item
+            i += 1
+        }
+        s += RUN
+    }
+    let in_list = true
+    let width: i64 = RUN
+    while width < count {
+        if in_list {
+            merge_runs(list, mut spare, width, count, bary, pos, right)
+        } else {
+            merge_runs(spare, mut list, width, count, bary, pos, right)
+        }
+        in_list = !in_list
+        width *= 2
+    }
+    if !in_list { nova.pele.copy_into(mut list, 0, spare[..count.to_u64()]) }
+}
+
+/// merge_runs merges neighbouring sorted runs of from into to.
+priv fn merge_runs(from: [i64], mut to: [i64], width: i64, count: i64, bary: [f64], pos: [i64], right: bool) {
+    let s: i64 = 0
+    while s < count {
+        let mid = std.num.min<i64>(count, s + width)
+        let end = std.num.min<i64>(count, s + 2 * width)
+        let i = s
+        let j = mid
+        let k = s
+        while i < mid && j < end {
+            if bary_before(from[j.to_u64()], from[i.to_u64()], bary, pos, right) {
+                to[k.to_u64()] = from[j.to_u64()]
+                j += 1
+            } else {
+                to[k.to_u64()] = from[i.to_u64()]
+                i += 1
+            }
+            k += 1
+        }
+        while i < mid {
+            to[k.to_u64()] = from[i.to_u64()]
+            k += 1
+            i += 1
+        }
+        while j < end {
+            to[k.to_u64()] = from[j.to_u64()]
+            k += 1
+            j += 1
+        }
+        s += 2 * width
+    }
+}
+
+priv fn bary_before(a: i64, b: i64, bary: [f64], pos: [i64], right: bool) -> bool {
+    bary[a.to_u64()] < bary[b.to_u64()] || bary[a.to_u64()] == bary[b.to_u64()] && (right && pos[a.to_u64()] > pos[b.to_u64()] || !right && pos[a.to_u64()] < pos[b.to_u64()])
+}
+
+priv fn fill_int(n: i64, v: i64) -> Vec<i64> {
+    let s: Vec<i64> = Vec.filled(n.to_u64(), 0i64)
+    for i in 0..s.len() {
+        s[i] = v
+    }
+    s
+}
+
+/// layered lays out one flat graph, writing each node's X, Y and Rank and each edge's route.
+pub fn layered(mut nodes: [LNode], mut edges: [LEdge], opt: LayeredOptions) -> LayeredResult fails { nova.pele.Error } {
+    let real = nodes.len().to_i64()
+    if real == 0 { return LayeredResult {} }
+    let m = edges.len().to_i64()
+    if real == 1 && m == 0 && nodes[0].kind == KIND_NODE {
+        nodes[0].rank = 0
+        nodes[0].x = nodes[0].w / 2.0
+        nodes[0].y = nodes[0].h / 2.0
+        return LayeredResult { width: nodes[0].w, height: nodes[0].h }
+    }
+    // Every edge gets a middle rank of its own when labels or parallel edges need the room.
+    let step: i64 = 1
+    if m > 0 {
+        let seen: Set<i64> = []
+        for i in 0..edges.len() {
+            let a = std.num.min<i64>(edges[i].tail, edges[i].head)
+            let b = std.num.max<i64>(edges[i].tail, edges[i].head)
+            let key = a * real + b
+            let ok = seen.contains(key)
+            if edges[i].label_w > 0.0 || ok {
+                step = 2
+                break
+            }
+            let _ = seen.insert(key)
+        }
+    }
+    orient(nodes, mut edges)?
+    rank(mut nodes, edges, step)?
+    let span: Vec<i64> = Vec.filled(m.to_u64(), 0i64)
+    let dummies: i64 = 0
+    for ei in 0..m.to_u64() {
+        span[ei] = to_int32((nodes[edges[ei].head.to_u64()].rank - nodes[edges[ei].tail.to_u64()].rank).to_f64().abs())
+        if span[ei] > 1 { dummies += span[ei] - 1 }
+    }
+    let direct: Vec<u8> = Vec.filled(m.to_u64(), 0u8)
+    if dummies > MAX_DUMMIES {
+        let longest: Vec<i64> = []
+        for ei in 0..m {
+            if span[ei.to_u64()] > 1 { longest.push(ei) }
+        }
+        longest.sort_by { a, b =>
+            let d = span[b.to_u64()] - span[a.to_u64()]
+            if d != 0 { return nova.pele.ordering(d) }
+            nova.pele.ordering(a - b)
+        }
+        for ei in longest {
+            if dummies <= MAX_DUMMIES { break }
+            direct[ei.to_u64()] = 1
+            dummies -= span[ei.to_u64()] - 1
+        }
+    }
+    let n = real + dummies
+    let all_w: Vec<f64> = Vec.filled(n.to_u64(), 0.0f64)
+    let h: Vec<f64> = Vec.filled(n.to_u64(), 0.0f64)
+    let kind: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    let rank: Vec<i64> = Vec.filled(n.to_u64(), 0i64)
+    let max_rank: i64 = 0
+    for i in 0..real.to_u64() {
+        all_w[i] = nodes[i].w
+        h[i] = nodes[i].h
+        kind[i] = nodes[i].kind
+        rank[i] = nodes[i].rank
+        if nodes[i].rank > max_rank { max_rank = nodes[i].rank }
+    }
+    // The graph that gets ordered and positioned: every edge cut into rank-to-rank segments.
+    let segments: i64 = 0
+    for ei in 0..m.to_u64() {
+        if direct[ei] == 0 { segments += span[ei] }
+    }
+    let ef: Vec<i64> = Vec.filled(segments.to_u64(), 0i64)
+    let et: Vec<i64> = Vec.filled(segments.to_u64(), 0i64)
+    let efd: Vec<f64> = Vec.filled(segments.to_u64(), 0.0f64)
+    let etd: Vec<f64> = Vec.filled(segments.to_u64(), 0.0f64)
+    let first_dummy = fill_int(m, -1)
+    // Which way the edges with a label in each rank head: 1 down, 2 up, 3 both.
+    let heads: Vec<u8> = Vec.filled((max_rank + 1).to_u64(), 0u8)
+    let label_node = fill_int(m, -1)
+    let spans = false
+    for i in 0..real.to_u64() {
+        if nodes[i].span > 0.0 && nodes[i].kind == KIND_NODE { spans = true }
+    }
+    // What each segment's end is to the node it meets, for the ends that may move along the node's side.
+    let efk: Vec<u8> = []
+    let etk: Vec<u8> = []
+    let spreads = false
+    if spans {
+        spreads = true
+        efk = Vec.filled(segments.to_u64(), 0u8)
+        etk = Vec.filled(segments.to_u64(), 0u8)
+    }
+    let first_seg = fill_int(m, -1)
+    let last_seg = fill_int(m, -1)
+    let all_key: Vec<f64> = Vec.filled(n.to_u64(), 0.0f64)
+    for i in 0..all_key.len() {
+        all_key[i] = std.f64.NAN
+    }
+    for i in 0..real.to_u64() {
+        all_key[i] = nodes[i].key
+    }
+    let offsets = false
+    {
+        let next = real
+        let ce: i64 = 0
+        for ei in 0..m.to_u64() {
+            if direct[ei] != 0 { continue }
+            let a = edges[ei].tail
+            let b = edges[ei].head
+            let a_dx = edges[ei].tail_dx
+            let b_dx = edges[ei].head_dx
+            if edges[ei].reversed {
+                let next_0 = edges[ei].head
+                let next_1 = edges[ei].tail
+                a = next_0
+                b = next_1
+                a_dx = edges[ei].head_dx
+                b_dx = edges[ei].tail_dx
+            }
+            if a_dx != 0.0 || b_dx != 0.0 { offsets = true }
+            let ra = rank[a.to_u64()]
+            let rb = rank[b.to_u64()]
+            let label_rank: i64 = -1
+            if edges[ei].label_w > 0.0 {
+                // The label goes halfway along. An edge that passes ranks of nodes on its way has its
+                // label in one of those, beside the nodes, where it takes no height of its own: the one
+                // halfway, or of the two either side of halfway, the one nearer the node the edge starts
+                // from, which is the lower when the edge runs against the flow. An edge between two
+                // neighbouring ranks has its label in the rank between them.
+                label_rank = ra + (rb - ra >> 1)
+                let turn: i64 = -1
+                if edges[ei].reversed { turn = 1 }
+                if step == 2 && rb - ra >= 4 {
+                    if label_rank & 1 == 1 { label_rank += turn }
+                } else if step == 2 && label_rank & 1 == 0 {
+                    label_rank += turn
+                }
+            }
+            let prev = a
+            if rb - ra > 1 { first_dummy[ei] = next }
+            first_seg[ei] = ce
+            if spreads && !(edges[ei].reversed && edges[ei].head_fixed || !edges[ei].reversed && edges[ei].tail_fixed) {
+                if edges[ei].reversed {
+                    efk[ce.to_u64()] = END_ARRIVES
+                } else {
+                    efk[ce.to_u64()] = END_LEAVES
+                }
+            }
+            for r in ra + 1..rb {
+                let d = next
+                next += 1
+                rank[d.to_u64()] = r
+                all_key[d.to_u64()] = all_key[a.to_u64()] + (all_key[b.to_u64()] - all_key[a.to_u64()]) * (r - ra).to_f64() / (rb - ra).to_f64()
+                if r == label_rank {
+                    all_w[d.to_u64()] = edges[ei].label_w
+                    h[d.to_u64()] = edges[ei].label_h
+                    kind[d.to_u64()] = 2
+                    label_node[ei] = d
+                    if edges[ei].reversed {
+                        heads[r.to_u64()] |= 2
+                    } else {
+                        heads[r.to_u64()] |= 1
+                    }
+                } else {
+                    kind[d.to_u64()] = 1
+                }
+                ef[ce.to_u64()] = prev
+                et[ce.to_u64()] = d
+                if prev == a {
+                    efd[ce.to_u64()] = a_dx
+                } else {
+                    efd[ce.to_u64()] = 0.0
+                }
+                ce += 1
+                prev = d
+            }
+            ef[ce.to_u64()] = prev
+            et[ce.to_u64()] = b
+            if prev == a {
+                efd[ce.to_u64()] = a_dx
+            } else {
+                efd[ce.to_u64()] = 0.0
+            }
+            etd[ce.to_u64()] = b_dx
+            if spreads && !(edges[ei].reversed && edges[ei].tail_fixed || !edges[ei].reversed && edges[ei].head_fixed) {
+                if edges[ei].reversed {
+                    etk[ce.to_u64()] = END_LEAVES
+                } else {
+                    etk[ce.to_u64()] = END_ARRIVES
+                }
+            }
+            last_seg[ei] = ce
+            ce += 1
+        }
+    }
+    // Bends belong to the innermost group containing both edge endpoints.
+    let grp: Vec<i64> = []
+    if opt.groups is .Some(groups) {
+        let of = groups.of
+        let parent = groups.parent
+        grp = Vec.filled(n.to_u64(), 0i64)
+        for i in 0..real.to_u64() {
+            grp[i] = of[i]
+        }
+        for ei in 0..m.to_u64() {
+            if first_dummy[ei] < 0 { continue }
+            let gr = layered_lca(of[edges[ei].tail.to_u64()], of[edges[ei].head.to_u64()], parent)
+            let d = first_dummy[ei]
+            let end = first_dummy[ei] + span[ei] - 1
+            while d < end {
+                grp[d.to_u64()] = gr
+                d += 1
+            }
+        }
+    }
+    let succ_start: Vec<i64> = Vec.filled((n + 1).to_u64(), 0i64)
+    let pred_start: Vec<i64> = Vec.filled((n + 1).to_u64(), 0i64)
+    for e in 0..segments.to_u64() {
+        succ_start[(ef[e] + 1).to_u64()] += 1
+        pred_start[(et[e] + 1).to_u64()] += 1
+    }
+    for i in 0..n {
+        succ_start[(i + 1).to_u64()] += succ_start[i.to_u64()]
+        pred_start[(i + 1).to_u64()] += pred_start[i.to_u64()]
+    }
+    let succ_e: Vec<i64> = Vec.filled(segments.to_u64(), 0i64)
+    let pred_e: Vec<i64> = Vec.filled(segments.to_u64(), 0i64)
+    {
+        let sf = succ_start[..n.to_u64()].to_vec()
+        let pf = pred_start[..n.to_u64()].to_vec()
+        for e in 0..segments {
+            succ_e[sf[ef[e.to_u64()].to_u64()].to_u64()] = e
+            sf[ef[e.to_u64()].to_u64()] += 1
+            pred_e[pf[et[e.to_u64()].to_u64()].to_u64()] = e
+            pf[et[e.to_u64()].to_u64()] += 1
+        }
+    }
+    let layer_start: Vec<i64> = Vec.filled((max_rank + 2).to_u64(), 0i64)
+    for i in 0..n.to_u64() {
+        layer_start[(rank[i] + 1).to_u64()] += 1
+    }
+    for r in 0..=max_rank {
+        layer_start[(r + 1).to_u64()] += layer_start[r.to_u64()]
+    }
+    let order: Vec<i64> = Vec.filled(n.to_u64(), 0i64)
+    let pos: Vec<i64> = Vec.filled(n.to_u64(), 0i64)
+    // Initial order: depth-first from the top so that subtrees start out contiguous.
+    {
+        let by_rank: Vec<i64> = Vec.filled(n.to_u64(), 0i64)
+        let fill = layer_start[..(max_rank + 1).to_u64()].to_vec()
+        for i in 0..n {
+            by_rank[fill[rank[i.to_u64()].to_u64()].to_u64()] = i
+            fill[rank[i.to_u64()].to_u64()] += 1
+        }
+        nova.pele.copy_into(mut fill, 0, layer_start[..(max_rank + 1).to_u64()])
+        let visited: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+        let stack: Vec<i64> = []
+        for k in 0..n.to_u64() {
+            nova.pele.check_canceled()?
+            if visited[by_rank[k].to_u64()] != 0 { continue }
+            stack.push(by_rank[k])
+            while !stack.is_empty() {
+                let v = stack[(stack.len().to_i64() - 1).to_u64()]
+                stack.truncate((stack.len().to_i64() - 1).to_u64())
+                if visited[v.to_u64()] != 0 { continue }
+                visited[v.to_u64()] = 1
+                order[fill[rank[v.to_u64()].to_u64()].to_u64()] = v
+                fill[rank[v.to_u64()].to_u64()] += 1
+                let j = succ_start[(v + 1).to_u64()] - 1
+                while j >= succ_start[v.to_u64()] {
+                    let w = et[succ_e[j.to_u64()].to_u64()]
+                    if visited[w.to_u64()] == 0 { stack.push(w) }
+                    j -= 1
+                }
+            }
+        }
+    }
+    for r in 0..=max_rank {
+        let _ = layered_sort_rank(r, { v => all_key[v.to_u64()] }, layer_start, mut order)
+    }
+    let pinned = false
+    for i in 0..real.to_u64() {
+        if nodes[i].pin != 0.0 { pinned = true }
+    }
+    if pinned {
+        for r in 0..=max_rank {
+            let layer = order[layer_start[r.to_u64()].to_u64()..layer_start[(r + 1).to_u64()].to_u64()].to_vec()
+            let index: Map<i64, i64> = []
+            for i in 0..layer.len().to_i64() {
+                let v = layer[i.to_u64()]
+                index.insert(v, i)
+            }
+            layer.sort_by { a, b =>
+                let c = sign(layered_pin_of(a, real, nodes) - layered_pin_of(b, real, nodes))
+                if c != 0 { return nova.pele.ordering(c) }
+                nova.pele.ordering((index.get_cloned(a) ?? 0) - (index.get_cloned(b) ?? 0))
+            }
+            nova.pele.copy_into(mut order, layer_start[r.to_u64()].to_u64(), layer)
+        }
+    }
+    // Preserve port order to avoid crossings outside the group.
+    let fixed: Vec<u8> = Vec.filled((max_rank + 1).to_u64(), 0u8)
+    if layered_sort_rank(0, { a => layered_hint(a, real, nodes) }, layer_start, mut order) { fixed[0] = 1 }
+    if layered_sort_rank(max_rank, { a => layered_hint(a, real, nodes) }, layer_start, mut order) {
+        fixed[max_rank.to_u64()] = 1
+    }
+    let g = Graph { n, real, max_rank, w: all_w, kind, rank, ef, et, efd, etd, succ_start, succ_e, pred_start, pred_e, layer_start, order, pos, offsets, fixed, grp }
+    if opt.groups is .Some(groups) { g.group_parent = groups.parent.clone() }
+    set_positions(mut g)
+    let cut = Segmented { direct, first_dummy, first_seg, last_seg, span, label_node, heads, heights: h, leaving: efk, arriving: etk, spreads, count: segments, step }
+    routed(mut g, mut nodes, mut edges, opt, cut)?
+}
+
+priv fn layered_depth(gr: i64, parent: [i64]) -> i64 {
+    let gr = gr
+    let d: i64 = 0
+    while gr >= 0 {
+        d += 1
+        gr = parent[gr.to_u64()]
+    }
+    d
+}
+
+priv fn layered_lca(x: i64, y: i64, parent: [i64]) -> i64 {
+    let x = x
+    let y = y
+    let dx = layered_depth(x, parent)
+    let dy = layered_depth(y, parent)
+    while dx > dy {
+        x = parent[x.to_u64()]
+        dx -= 1
+    }
+    while dy > dx {
+        y = parent[y.to_u64()]
+        dy -= 1
+    }
+    while x != y {
+        x = parent[x.to_u64()]
+        y = parent[y.to_u64()]
+    }
+    x
+}
+
+priv fn layered_sort_rank(r: i64, key: i64 -> f64, layer_start: [i64], mut order: [i64]) -> bool {
+    let s = layer_start[r.to_u64()]
+    let e = layer_start[(r + 1).to_u64()]
+    if e - s < 2 { return false }
+    for i in s.to_u64()..e.to_u64() {
+        if key(order[i]).is_nan() { return false }
+    }
+    let layer = order[s.to_u64()..e.to_u64()].to_vec()
+    let index: Map<i64, i64> = []
+    for i in 0..layer.len().to_i64() {
+        let v = layer[i.to_u64()]
+        index.insert(v, i)
+    }
+    layer.sort_by { a, b =>
+        let c = sign(key(a) - key(b))
+        if c != 0 { return nova.pele.ordering(c) }
+        nova.pele.ordering((index.get_cloned(a) ?? 0) - (index.get_cloned(b) ?? 0))
+    }
+    nova.pele.copy_into(mut order, s.to_u64(), layer)
+    true
+}
+
+priv fn layered_pin_of(v: i64, real: i64, nodes: [LNode]) -> f64 {
+    if v < real { return nodes[v.to_u64()].pin }
+    0.0
+}
+
+priv fn layered_hint(v: i64, real: i64, nodes: [LNode]) -> f64 {
+    if v < real && (nodes[v.to_u64()].kind == KIND_START_PORT || nodes[v.to_u64()].kind == KIND_END_PORT) {
+        return nodes[v.to_u64()].hint
+    }
+    std.f64.NAN
+}
+
+/// set_positions notes where each node is in its rank.
+priv fn set_positions(mut g: Graph) {
+    let r: i64 = 0
+    while r <= g.max_rank {
+        let s = g.layer_start[r.to_u64()]
+        let i = s
+        while i < g.layer_start[(r + 1).to_u64()] {
+            g.pos[g.order[i.to_u64()].to_u64()] = i - s
+            i += 1
+        }
+        r += 1
+    }
+}
+
+/// segmented is how the edges were cut into segments between neighbouring ranks: for each edge, its
+/// first and last segment, the first of its bends and how many ranks it spans, and the node of its
+/// label; for each segment, how its two ends may move.
+priv struct Segmented {
+    pub direct: Vec<u8> = []
+    pub first_dummy: Vec<i64> = []
+    pub first_seg: Vec<i64> = []
+    pub last_seg: Vec<i64> = []
+    pub span: Vec<i64> = []
+    pub label_node: Vec<i64> = []
+    pub heads: Vec<u8> = []
+    /// The height of each node.
+    pub heights: Vec<f64> = []
+    pub leaving: Vec<u8> = []
+    pub arriving: Vec<u8> = []
+    /// Whether ends spread along their nodes.
+    pub spreads: bool = false
+    pub count: i64 = 0
+    pub step: i64 = 0
+}
+
+/// routed gives the ordered graph its coordinates and every edge its route.
+priv fn routed(mut g: Graph, mut nodes: [LNode], mut edges: [LEdge], opt: LayeredOptions, cut: Segmented) -> LayeredResult fails { nova.pele.Error } {
+    let crossings: i64 = 0
+    let declared: i64 = 0
+    if cut.count > 0 && g.max_rank > 0 {
+        let (next_0, next_1) = reduce_crossings(mut g, nodes)?
+        crossings = next_0
+        declared = next_1
+        set_positions(mut g)
+    }
+    let n = g.n
+    let real = g.real
+    let max_rank = g.max_rank
+    let m = edges.len().to_i64()
+    if opt.order_only {
+        // Points are (rank, cross-flow position) pairs.
+        let at = position(mut g, opt)?
+        for i in 0..real.to_u64() {
+            nodes[i].x = at[i]
+        }
+        for ei in 0..m.to_u64() {
+            let a = edges[ei].tail
+            let b = edges[ei].head
+            if edges[ei].reversed {
+                let next_0 = edges[ei].head
+                let next_1 = edges[ei].tail
+                a = next_0
+                b = next_1
+            }
+            let pts: Vec<f64> = [g.rank[a.to_u64()].to_f64(), at[a.to_u64()]]
+            if cut.direct[ei] == 0 && cut.first_dummy[ei] >= 0 {
+                let d = cut.first_dummy[ei]
+                let end = cut.first_dummy[ei] + cut.span[ei] - 1
+                while d < end {
+                    pts.push(g.rank[d.to_u64()].to_f64())
+                    pts.push(at[d.to_u64()])
+                    d += 1
+                }
+            }
+            pts.push(g.rank[b.to_u64()].to_f64())
+            pts.push(at[b.to_u64()])
+            edges[ei].points = pts
+        }
+        return LayeredResult { crossings, declared }
+    }
+    if cut.spreads { spread(mut g, nodes, cut.leaving, cut.arriving) }
+    let xs = position(mut g, opt)?
+    let empty = empty_ranks(g)
+    if cut.spreads {
+        let free = free_ends(g, cut.leaving, cut.arriving)
+        align_labels(g, nodes, mut xs, free, opt, empty)?
+        settle(mut g, nodes, xs, cut.leaving, cut.arriving, free, empty)?
+        snap(g, mut xs, empty, opt)?
+        for ei in 0..m.to_u64() {
+            if cut.direct[ei] != 0 { continue }
+            let a_dx = g.efd[cut.first_seg[ei].to_u64()]
+            let b_dx = g.etd[cut.last_seg[ei].to_u64()]
+            if edges[ei].reversed {
+                edges[ei].tail_dx = b_dx
+                edges[ei].head_dx = a_dx
+            } else {
+                edges[ei].tail_dx = a_dx
+                edges[ei].head_dx = b_dx
+            }
+        }
+    }
+    // A rank that holds nothing but the bends of edges is only there because some other edge has a
+    // label or a twin. Its bends move onto the straight line between the ends of their edges, and
+    // one that gets there is left out of the route, so that the edge is drawn as a single curve.
+    let on_line: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    if !empty.is_empty() && !opt.tracks {
+        let sep = opt.edge_sep
+        if opt.apart { sep = 0.0 }
+        straighten(g, mut xs, empty, cut.first_dummy, cut.span, sep, mut on_line)?
+    }
+    if !opt.tracks { past_labels(g, mut xs, cut.first_dummy, cut.span, opt.edge_sep, mut on_line)? }
+    // An edge is cut where it passes a rank that holds something, and each piece crosses one gap.
+    // With `tracks`, every piece that does not run straight gets a track to run across on at
+    // right angles. Otherwise, where edges spread along their nodes, a piece gets one only if it
+    // needs a level to turn onto. `pieceStart` gives every edge's run of pieces.
+    let piece_start: Vec<i64> = Vec.filled((m + 1).to_u64(), 0i64)
+    let pc = Pieces {}
+    let in_pieces = opt.tracks || cut.spreads && !opt.straight
+    let track_count: Vec<i64> = Vec.filled((max_rank + 1).to_u64(), 0i64)
+    if in_pieces {
+        for ei in 0..m.to_u64() {
+            piece_start[ei] = pc.from.len().to_i64()
+            if cut.direct[ei] != 0 { continue }
+            let d0 = cut.first_dummy[ei]
+            let end = d0
+            if d0 >= 0 { end = d0 + cut.span[ei] - 1 }
+            // An edge that keeps a bend to stay clear of its twin is drawn through the bend, as it is.
+            let twin = false
+            for d in d0.to_u64()..end.to_u64() {
+                // So is one that has a bend left out in a rank of labels: its curve crosses that rank.
+                let bare = !empty.is_empty() && empty[g.rank[d].to_u64()] == 1
+                if !opt.tracks && bare != (on_line[d] == 1) { twin = true }
+            }
+            if twin { continue }
+            let x = xs[g.ef[cut.first_seg[ei].to_u64()].to_u64()] + g.efd[cut.first_seg[ei].to_u64()]
+            let rank = g.rank[g.ef[cut.first_seg[ei].to_u64()].to_u64()]
+            for d in d0..end {
+                if !empty.is_empty() && empty[g.rank[d.to_u64()].to_u64()] != 0 { continue }
+                pc.from.push(x)
+                pc.to.push(xs[d.to_u64()])
+                pc.rank.push(rank)
+                pc.lower.push(d)
+                x = xs[d.to_u64()]
+                rank = g.rank[d.to_u64()]
+            }
+            pc.from.push(x)
+            pc.to.push(xs[g.et[cut.last_seg[ei].to_u64()].to_u64()] + g.etd[cut.last_seg[ei].to_u64()])
+            pc.rank.push(rank)
+            pc.lower.push(-1)
+        }
+        piece_start[m.to_u64()] = pc.from.len().to_i64()
+    }
+    // Ranks that hold only border ports or their pass-through dummies need little room of their own.
+    let start_ranks: i64 = 0
+    if routed_port_only(0, KIND_START_PORT, g) { start_ranks = cut.step }
+    let end_ranks: i64 = 0
+    if routed_port_only(max_rank, KIND_END_PORT, g) { end_ranks = cut.step }
+    let fstep = cut.step.to_f64()
+    // The longest way across that any edge travels in the gap below each rank.
+    let run: Vec<f64> = Vec.filled((max_rank + 1).to_u64(), 0.0f64)
+    for e in 0..cut.count.to_u64() {
+        let across = (xs[g.ef[e].to_u64()] + g.efd[e] - xs[g.et[e].to_u64()] - g.etd[e]).abs()
+        if across > run[g.rank[g.ef[e].to_u64()].to_u64()] { run[g.rank[g.ef[e].to_u64()].to_u64()] = across }
+    }
+    let band_top: Vec<f64> = Vec.filled((max_rank + 1).to_u64(), 0.0f64)
+    let band_bottom: Vec<f64> = Vec.filled((max_rank + 1).to_u64(), 0.0f64)
+    // The room under each rank. Edges that are not cut into pieces need more where they run far across.
+    let gap_under: Vec<f64> = Vec.filled((max_rank + 1).to_u64(), 0.0f64)
+    for r in 0..max_rank {
+        if in_pieces {
+            gap_under[r.to_u64()] = routed_usual(r, start_ranks, max_rank, end_ranks, opt, fstep)
+        } else {
+            gap_under[r.to_u64()] = routed_usual(r, start_ranks, max_rank, end_ranks, opt, fstep).maximum((MAX_GAP * opt.rank_sep / fstep).minimum(run[r.to_u64()] * MIN_SLOPE))
+        }
+    }
+    // A rank between two ranks of nodes, which holds labels and bends only.
+    let between: Vec<u8> = Vec.filled((max_rank + 1).to_u64(), 0u8)
+    for i in 0..between.len() {
+        between[i] = 1
+    }
+    for i in 0..real.to_u64() {
+        between[g.rank[i].to_u64()] = 0
+    }
+    for r in 1..max_rank {
+        if opt.tracks || between[r.to_u64()] == 0 || cut.heads[r.to_u64()] != 1 && cut.heads[r.to_u64()] != 2 {
+            continue
+        }
+        let under = r
+        if cut.heads[r.to_u64()] == 1 { under = r - 1 }
+        let shift = (opt.head_room / 2.0).minimum(gap_under[under.to_u64()] / 2.0)
+        if cut.heads[r.to_u64()] == 1 {
+            gap_under[(r - 1).to_u64()] += -shift
+            gap_under[r.to_u64()] += shift
+        } else {
+            gap_under[(r - 1).to_u64()] += shift
+            gap_under[r.to_u64()] += -shift
+        }
+    }
+    // The part of its rank that an edge runs straight through at a bend or label. A bare bend
+    // beside labels keeps to the middle half, which leaves the curves either side of it more room
+    // and still keeps them clear of the labels' corners.
+    // The rank that the pieces leaving each rank arrive at, past any that hold only bends, and
+    // the room between the two, which grows to hold the gap's tracks or levels: these keep
+    // `margin` from the ranks, and between `leastPitch` and `mostPitch` from each other.
+    let margin: f64 = 28.0
+    let least_pitch: f64 = 12.0
+    let most_pitch: f64 = 12.0
+    if opt.tracks {
+        margin = TRACK_MARGIN
+        least_pitch = TRACK_PITCH
+        most_pitch = TRACK_SPREAD
+    }
+    let below: Vec<i64> = Vec.filled((max_rank + 1).to_u64(), 0i64)
+    if in_pieces {
+        let room: Vec<f64> = Vec.filled((max_rank + 1).to_u64(), 0.0f64)
+        for r in 0..max_rank {
+            if !empty.is_empty() && empty[r.to_u64()] != 0 { continue }
+            let next = r + 1
+            room[r.to_u64()] = gap_under[r.to_u64()]
+            while next < max_rank && !empty.is_empty() && empty[next.to_u64()] != 0 {
+                room[r.to_u64()] += gap_under[next.to_u64()]
+                next += 1
+            }
+            below[r.to_u64()] = next
+        }
+        for k in 0..pc.from.len() {
+            pc.wide.push(b2u((pc.from[k] - pc.to[k]).abs() > LEVEL_WIDE * room[pc.rank[k].to_u64()]))
+        }
+        let tall: Vec<f64> = Vec.filled((max_rank + 1).to_u64(), 0.0f64)
+        assign_tracks(mut pc, mut track_count, !opt.tracks, room, mut tall)?
+        for r in 0..max_rank.to_u64() {
+            if track_count[r] > 0 {
+                gap_under[r] += (2.0 * margin + (track_count[r] - 1).to_f64() * least_pitch - room[r]).maximum(0.0)
+            } else if tall[r] > 0.0 {
+                gap_under[r] += ((MAX_GAP * opt.rank_sep).minimum(tall[r]) - room[r]).maximum(0.0)
+            }
+        }
+    }
+    let y: f64 = 0.0
+    for r in 0..=max_rank {
+        let h: f64 = 0.0
+        for i in g.layer_start[r.to_u64()].to_u64()..g.layer_start[(r + 1).to_u64()].to_u64() {
+            if cut.heights[g.order[i].to_u64()] > h { h = cut.heights[g.order[i].to_u64()] }
+        }
+        band_top[r.to_u64()] = y
+        band_bottom[r.to_u64()] = y + h
+        y += h + gap_under[r.to_u64()]
+    }
+    let height = y
+    // Where a piece runs across its gap, or would on another track of its group: its tracks sit
+    // in the middle of the gap, the first at the top.
+    let min_x = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    for i in 0..n.to_u64() {
+        let half = g.w[i] / 2.0
+        if xs[i] - half < min_x { min_x = xs[i] - half }
+        if xs[i] + half > max_x { max_x = xs[i] + half }
+    }
+    // Where edges spread along their nodes, a rank whose nodes only send edges on stands on one
+    // line, and a rank whose nodes only receive them hangs from one, so that the edges of nodes of
+    // different heights set out from, or arrive at, the same level. In any other rank the nodes
+    // are centered.
+    let arrives: Vec<u8> = Vec.filled((max_rank + 1).to_u64(), 0u8)
+    let leaves: Vec<u8> = Vec.filled((max_rank + 1).to_u64(), 0u8)
+    for i in 0..real {
+        if g.kind[i.to_u64()] != 0 || !cut.spreads { continue }
+        if g.pred_start[(i + 1).to_u64()] > g.pred_start[i.to_u64()] {
+            arrives[g.rank[i.to_u64()].to_u64()] = 1
+        }
+        if g.succ_start[(i + 1).to_u64()] > g.succ_start[i.to_u64()] { leaves[g.rank[i.to_u64()].to_u64()] = 1 }
+    }
+    for i in 0..real.to_u64() {
+        let r = nodes[i].rank
+        nodes[i].x = xs[i] - min_x
+        if g.kind[i] == 0 && leaves[r.to_u64()] != 0 && arrives[r.to_u64()] == 0 {
+            nodes[i].y = band_bottom[r.to_u64()] - nodes[i].h / 2.0
+        } else if g.kind[i] == 0 && arrives[r.to_u64()] != 0 && leaves[r.to_u64()] == 0 {
+            nodes[i].y = band_top[r.to_u64()] + nodes[i].h / 2.0
+        } else {
+            nodes[i].y = (band_top[r.to_u64()] + band_bottom[r.to_u64()]) / 2.0
+        }
+    }
+    for ei in 0..m {
+        let first = nodes[edges[ei.to_u64()].tail.to_u64()]
+        let last = nodes[edges[ei.to_u64()].head.to_u64()]
+        let first_dx = edges[ei.to_u64()].tail_dx
+        let last_dx = edges[ei.to_u64()].head_dx
+        if edges[ei.to_u64()].reversed {
+            first = nodes[edges[ei.to_u64()].head.to_u64()]
+            last = nodes[edges[ei.to_u64()].tail.to_u64()]
+            first_dx = edges[ei.to_u64()].head_dx
+            last_dx = edges[ei.to_u64()].tail_dx
+        }
+        let pts: Vec<f64> = [first.x + first_dx, first.y + first.h / 2.0]
+        let d0 = cut.first_dummy[ei.to_u64()]
+        if in_pieces && piece_start[(ei + 1).to_u64()] > piece_start[ei.to_u64()] {
+            for k in piece_start[ei.to_u64()]..piece_start[(ei + 1).to_u64()] {
+                if pc.track[k.to_u64()] >= 0 && (opt.tracks || pc.wide[k.to_u64()] == 1) {
+                    let across = routed_track_y(k, pc.track[k.to_u64()], pc, band_bottom, band_top, below, opt, track_count, most_pitch, margin)
+                    pts.push(pc.from[k.to_u64()] - min_x)
+                    pts.push(across)
+                    pts.push(pc.to[k.to_u64()] - min_x)
+                    pts.push(across)
+                } else if pc.track[k.to_u64()] > 0 {
+                    // A short piece among levels runs straight until it is past the level before its
+                    // own, and turns in one S from there, so that it crosses none of them.
+                    pts.push(pc.from[k.to_u64()] - min_x)
+                    pts.push(routed_track_y(k, pc.track[k.to_u64()] - 1, pc, band_bottom, band_top, below, opt, track_count, most_pitch, margin))
+                }
+                let d = pc.lower[k.to_u64()]
+                if d < 0 { continue }
+                pts.push(xs[d.to_u64()] - min_x)
+                pts.push(band_top[g.rank[d.to_u64()].to_u64()] + routed_inset(d, g, between, opt, band_bottom, band_top))
+                if band_bottom[g.rank[d.to_u64()].to_u64()] > band_top[g.rank[d.to_u64()].to_u64()] {
+                    pts.push(xs[d.to_u64()] - min_x)
+                    pts.push(band_bottom[g.rank[d.to_u64()].to_u64()] - routed_inset(d, g, between, opt, band_bottom, band_top))
+                }
+            }
+        } else if d0 >= 0 {
+            let d = d0
+            let end = d0 + cut.span[ei.to_u64()] - 1
+            while d < end {
+                if on_line[d.to_u64()] != 0 {
+                    d += 1
+                    continue
+                }
+                let x = xs[d.to_u64()] - min_x
+                let top = band_top[g.rank[d.to_u64()].to_u64()]
+                let bottom = band_bottom[g.rank[d.to_u64()].to_u64()]
+                pts.push(x)
+                pts.push(top + routed_inset(d, g, between, opt, band_bottom, band_top))
+                if bottom > top {
+                    pts.push(x)
+                    pts.push(bottom - routed_inset(d, g, between, opt, band_bottom, band_top))
+                }
+                d += 1
+            }
+        }
+        pts.push(last.x + last_dx)
+        pts.push(last.y - last.h / 2.0)
+        if edges[ei.to_u64()].reversed {
+            let i: i64 = 0
+            let j = pts.len().to_i64() - 2
+            while i < j {
+                let next_0 = pts[j.to_u64()]
+                let next_1 = pts[i.to_u64()]
+                pts[i.to_u64()] = next_0
+                pts[j.to_u64()] = next_1
+                let next_0 = pts[(j + 1).to_u64()]
+                let next_1 = pts[(i + 1).to_u64()]
+                pts[(i + 1).to_u64()] = next_0
+                pts[(j + 1).to_u64()] = next_1
+                i = i + 2
+                j = j - 2
+            }
+        }
+        edges[ei.to_u64()].points = pts.clone()
+        let ln = cut.label_node[ei.to_u64()]
+        if ln >= 0 {
+            edges[ei.to_u64()].label_x = xs[ln.to_u64()] - min_x
+            edges[ei.to_u64()].label_y = (band_top[g.rank[ln.to_u64()].to_u64()] + band_bottom[g.rank[ln.to_u64()].to_u64()]) / 2.0
+        } else if edges[ei.to_u64()].label_w > 0.0 {
+            edges[ei.to_u64()].label_x = (pts[0] + pts[(pts.len().to_i64() - 2).to_u64()]) / 2.0
+            edges[ei.to_u64()].label_y = (pts[1] + pts[(pts.len().to_i64() - 1).to_u64()]) / 2.0
+        }
+    }
+    LayeredResult { width: max_x - min_x, height }
+}
+
+priv fn routed_port_only(r: i64, kind: u8, g: Graph) -> bool {
+    let found = false
+    for i in g.layer_start[r.to_u64()].to_u64()..g.layer_start[(r + 1).to_u64()].to_u64() {
+        let k = g.kind[g.order[i].to_u64()]
+        if k == kind {
+            found = true
+        } else if k != 1 {
+            return false
+        }
+    }
+    found
+}
+
+priv fn routed_usual(r: i64, start_ranks: i64, max_rank: i64, end_ranks: i64, opt: LayeredOptions, fstep: f64) -> f64 {
+    if r < start_ranks || r >= max_rank - end_ranks { return opt.port_sep / fstep }
+    opt.rank_sep / fstep
+}
+
+priv fn routed_inset(d: i64, g: Graph, between: [u8], opt: LayeredOptions, band_bottom: [f64], band_top: [f64]) -> f64 {
+    if g.kind[d.to_u64()] == 1 && between[g.rank[d.to_u64()].to_u64()] != 0 && !opt.tracks {
+        return (band_bottom[g.rank[d.to_u64()].to_u64()] - band_top[g.rank[d.to_u64()].to_u64()]) / 4.0
+    }
+    0.0
+}
+
+priv fn routed_track_y(piece: i64, on_track: i64, pc: Pieces, band_bottom: [f64], band_top: [f64], below: [i64], opt: LayeredOptions, track_count: [i64], most_pitch: f64, margin: f64) -> f64 {
+    let r = pc.rank[piece.to_u64()]
+    let top = band_bottom[r.to_u64()]
+    let bottom = band_top[below[r.to_u64()].to_u64()]
+    let count = pc.levels[piece.to_u64()]
+    if opt.tracks { count = track_count[r.to_u64()] }
+    let pitch: f64 = 0.0
+    if count > 1 { pitch = most_pitch.minimum((bottom - top - 2.0 * margin) / (count - 1).to_f64()) }
+    (top + bottom) / 2.0 + (on_track.to_f64() - (count - 1).to_f64() / 2.0) * pitch
+}
+
+/// pieces are the pieces of edges that each cross one gap: where they leave the rank above and
+/// reach the one below, the rank above, the bend they end at (or -1 at the edge's last node), and
+/// the track they run across on (or -1 when they have none). Where only some pieces are given a
+/// level to turn onto, `wide` marks those that run far across, `levels` is how many tracks the
+/// group a piece belongs to takes, or 0 for a piece that needs none, and each piece's track
+/// counts from its group's first. A piece that is not `wide` curves from the level above its own.
+priv struct Pieces {
+    pub from: Vec<f64> = []
+    pub to: Vec<f64> = []
+    pub rank: Vec<i64> = []
+    pub lower: Vec<i64> = []
+    pub track: Vec<i64> = []
+    pub levels: Vec<i64> = []
+    pub wide: Vec<u8> = []
+}
+
+priv struct Graph {
+    pub n: i64 = 0
+    pub real: i64 = 0
+    pub max_rank: i64 = 0
+    pub w: Vec<f64> = []
+    pub kind: Vec<u8> = []
+    pub rank: Vec<i64> = []
+    /// Segment endpoints, and where each segment attaches on them.
+    pub ef: Vec<i64> = []
+    pub et: Vec<i64> = []
+    pub efd: Vec<f64> = []
+    pub etd: Vec<f64> = []
+    pub succ_start: Vec<i64> = []
+    pub succ_e: Vec<i64> = []
+    pub pred_start: Vec<i64> = []
+    pub pred_e: Vec<i64> = []
+    pub layer_start: Vec<i64> = []
+    pub order: Vec<i64> = []
+    pub pos: Vec<i64> = []
+    pub offsets: bool = false
+    /// Ranks whose order must remain fixed.
+    pub fixed: Vec<u8> = []
+    pub grp: Vec<i64> = []
+    pub group_parent: Vec<i64> = []
+}
+
+/// orient reverses the edges that close a cycle, found by depth-first search in declaration order.
+priv fn orient(nodes: [LNode], mut edges: [LEdge]) fails { nova.pele.Error } {
+    let n = nodes.len().to_i64()
+    let m = edges.len().to_i64()
+    let start: Vec<i64> = Vec.filled((n + 1).to_u64(), 0i64)
+    for i in 0..m.to_u64() {
+        edges[i].reversed = nodes[edges[i].head.to_u64()].kind == KIND_START_PORT || nodes[edges[i].tail.to_u64()].kind == KIND_END_PORT
+        if !edges[i].reversed { start[(edges[i].tail + 1).to_u64()] += 1 }
+    }
+    for i in 0..n {
+        start[(i + 1).to_u64()] += start[i.to_u64()]
+    }
+    let out: Vec<i64> = Vec.filled(start[n.to_u64()].to_u64(), 0i64)
+    {
+        let fill = start[..n.to_u64()].to_vec()
+        for i in 0..m {
+            if !edges[i.to_u64()].reversed {
+                out[fill[edges[i.to_u64()].tail.to_u64()].to_u64()] = i
+                fill[edges[i.to_u64()].tail.to_u64()] += 1
+            }
+        }
+    }
+    let state: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    let cursor = start[..n.to_u64()].to_vec()
+    let stack: Vec<i64> = []
+    for root in 0..n {
+        nova.pele.check_canceled()?
+        if state[root.to_u64()] != 0 { continue }
+        stack.push(root)
+        state[root.to_u64()] = 1
+        while !stack.is_empty() {
+            let v = stack[(stack.len().to_i64() - 1).to_u64()]
+            if cursor[v.to_u64()] < start[(v + 1).to_u64()] {
+                let e_at = out[cursor[v.to_u64()].to_u64()].to_u64()
+                cursor[v.to_u64()] += 1
+                let w = edges[e_at].head
+                if state[w.to_u64()] == 1 {
+                    edges[e_at].reversed = true
+                } else if state[w.to_u64()] == 0 {
+                    state[w.to_u64()] = 1
+                    stack.push(w)
+                }
+            } else {
+                state[v.to_u64()] = 2
+                stack.truncate((stack.len().to_i64() - 1).to_u64())
+            }
+        }
+    }
+}
+
+priv fn rank(mut nodes: [LNode], edges: [LEdge], step: i64) fails { nova.pele.Error } {
+    let n = nodes.len().to_i64()
+    let m = edges.len().to_i64()
+    let from: Vec<i64> = Vec.filled(m.to_u64(), 0i64)
+    let to: Vec<i64> = Vec.filled(m.to_u64(), 0i64)
+    let length: Vec<i64> = Vec.filled(m.to_u64(), 0i64)
+    let out_start: Vec<i64> = Vec.filled((n + 1).to_u64(), 0i64)
+    let in_start: Vec<i64> = Vec.filled((n + 1).to_u64(), 0i64)
+    for i in 0..m.to_u64() {
+        let a = edges[i].tail
+        let b = edges[i].head
+        if edges[i].reversed {
+            let next_0 = edges[i].head
+            let next_1 = edges[i].tail
+            a = next_0
+            b = next_1
+        }
+        from[i] = a
+        to[i] = b
+        length[i] = to_int32(edges[i].minlen.maximum(1.0) * step.to_f64())
+        out_start[(a + 1).to_u64()] += 1
+        in_start[(b + 1).to_u64()] += 1
+    }
+    for i in 0..n {
+        out_start[(i + 1).to_u64()] += out_start[i.to_u64()]
+        in_start[(i + 1).to_u64()] += in_start[i.to_u64()]
+    }
+    let out_e: Vec<i64> = Vec.filled(m.to_u64(), 0i64)
+    let in_e: Vec<i64> = Vec.filled(m.to_u64(), 0i64)
+    {
+        let of = out_start[..n.to_u64()].to_vec()
+        let inf = in_start[..n.to_u64()].to_vec()
+        for i in 0..m {
+            out_e[of[from[i.to_u64()].to_u64()].to_u64()] = i
+            of[from[i.to_u64()].to_u64()] += 1
+            in_e[inf[to[i.to_u64()].to_u64()].to_u64()] = i
+            inf[to[i.to_u64()].to_u64()] += 1
+        }
+    }
+    let r: Vec<i64> = Vec.filled(n.to_u64(), 0i64)
+    let indeg: Vec<i64> = Vec.filled(n.to_u64(), 0i64)
+    for i in 0..n {
+        indeg[i.to_u64()] = in_start[(i + 1).to_u64()] - in_start[i.to_u64()]
+    }
+    let topo: Vec<i64> = Vec.filled(n.to_u64(), 0i64)
+    let count: i64 = 0
+    for i in 0..n {
+        if indeg[i.to_u64()] == 0 {
+            topo[count.to_u64()] = i
+            count += 1
+        }
+    }
+    let q: i64 = 0
+    while q < count {
+        nova.pele.check_canceled()?
+        let v = topo[q.to_u64()]
+        for k in out_start[v.to_u64()].to_u64()..out_start[(v + 1).to_u64()].to_u64() {
+            let ei = out_e[k]
+            let w = to[ei.to_u64()]
+            if r[v.to_u64()] + length[ei.to_u64()] > r[w.to_u64()] {
+                r[w.to_u64()] = r[v.to_u64()] + length[ei.to_u64()]
+            }
+            indeg[w.to_u64()] -= 1
+            if indeg[w.to_u64()] == 0 {
+                topo[count.to_u64()] = w
+                count += 1
+            }
+        }
+        q += 1
+    }
+    // Longest-path ranking leaves loosely attached nodes far from their neighbours.
+    // Move each node toward the side that has more edges.
+    for pass in 0..8 {
+        nova.pele.check_canceled()?
+        let changed = false
+        let q = count - 1
+        while q >= 0 {
+            let v = topo[q.to_u64()]
+            let ins = in_start[(v + 1).to_u64()] - in_start[v.to_u64()]
+            let outs = out_start[(v + 1).to_u64()] - out_start[v.to_u64()]
+            if ins == 0 && outs == 0 {
+                q -= 1
+                continue
+            }
+            let lo = std.f64.NEG_INFINITY
+            let hi = std.f64.INFINITY
+            for k in in_start[v.to_u64()].to_u64()..in_start[(v + 1).to_u64()].to_u64() {
+                let ei = in_e[k]
+                lo = lo.maximum((r[from[ei.to_u64()].to_u64()] + length[ei.to_u64()]).to_f64())
+            }
+            for k in out_start[v.to_u64()].to_u64()..out_start[(v + 1).to_u64()].to_u64() {
+                let ei = out_e[k]
+                hi = hi.minimum((r[to[ei.to_u64()].to_u64()] - length[ei.to_u64()]).to_f64())
+            }
+            let next = r[v.to_u64()]
+            if outs > ins && !(hi == std.f64.INFINITY) {
+                next = hi.to_i64()
+            } else if ins > outs && !(lo == std.f64.NEG_INFINITY) {
+                next = lo.to_i64()
+            }
+            if next != r[v.to_u64()] {
+                r[v.to_u64()] = next
+                changed = true
+            }
+            q -= 1
+        }
+        if !changed { break }
+    }
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    let start_ports = false
+    for i in 0..n.to_u64() {
+        let kind = nodes[i].kind
+        if kind == KIND_START_PORT { start_ports = true }
+        if kind == KIND_START_PORT || kind == KIND_END_PORT { continue }
+        if r[i].to_f64() < lo { lo = r[i].to_f64() }
+        if r[i].to_f64() > hi { hi = r[i].to_f64() }
+    }
+    if lo == std.f64.INFINITY {
+        lo = 0.0
+        hi = 0.0
+    }
+    let least = lo.to_i64()
+    let most = hi.to_i64()
+    for i in 0..n.to_u64() {
+        if nodes[i].kind == KIND_START_PORT {
+            r[i] = least - step
+        } else if nodes[i].kind == KIND_END_PORT {
+            r[i] = most + step
+        }
+    }
+    if start_ports { least -= step }
+    for i in 0..n.to_u64() {
+        nodes[i].rank = r[i] - least
+    }
+}
+
+/// side_ends lists the ends of edges that may move along one side of a node (0 the side its edges
+/// arrive at, 1 the other), ordered by their opposite nodes to avoid crossings. `ids` and `room`
+/// must start empty. `ids` receives the ends; `room` receives their minimum gaps. Returns the sum
+/// of the gaps. When there is too little room for a full pitch between each pair, the edges that
+/// leave side by side move closer together, since they have no arrowheads to keep apart. With
+/// less room still, neighbours that run the same way share a place, which keeps an arrowhead
+/// apart from an edge that leaves beside it.
+priv fn side_ends(g: Graph, v: i64, side: i64, span: f64, kinds: [u8], mut ids: Vec<i64>, mut room: Vec<f64>) -> f64 {
+    let start = if side == 0 { g.pred_start[..] } else { g.succ_start[..] }
+    let list = if side == 0 { g.pred_e[..] } else { g.succ_e[..] }
+    let other = if side == 0 { g.ef[..] } else { g.et[..] }
+    let pos = g.pos
+    for k in start[v.to_u64()].to_u64()..start[(v + 1).to_u64()].to_u64() {
+        if kinds[list[k].to_u64()] != END_HELD { ids.push(list[k]) }
+    }
+    if ids.len().to_i64() < 2 { return 0.0 }
+    ids.sort_by { a, b =>
+        let d = pos[other[a.to_u64()].to_u64()] - pos[other[b.to_u64()].to_u64()]
+        if d != 0 { return nova.pele.ordering(d) }
+        nova.pele.ordering(a - b)
+    }
+    // share 0 gives every pair a full pitch, 1 half of one to edges that leave side by side, and
+    // 2 none to neighbours that run the same way.
+    let total = side_ends_fill(0, mut room, ids, kinds)
+    if span / total < MIN_PITCH { total = side_ends_fill(1, mut room, ids, kinds) }
+    if span / total < MIN_PITCH { total = side_ends_fill(2, mut room, ids, kinds) }
+    if total == 0.0 { return 0.0 }
+    let pitch = (span / total).minimum(PORT_PITCH)
+    for k in 1..ids.len() {
+        room[k] *= pitch
+    }
+    total * pitch
+}
+
+priv fn side_ends_fill(share: i64, mut room: Vec<f64>, ends: [i64], kinds: [u8]) -> f64 {
+    let total: f64 = 0.0
+    let r = room[..0].to_vec()
+    r.push(0.0)
+    for k in 1..ends.len().to_i64() {
+        let same = kinds[ends[k.to_u64()].to_u64()] == kinds[ends[(k - 1).to_u64()].to_u64()]
+        let leaves = same && kinds[ends[k.to_u64()].to_u64()] == END_LEAVES
+        let v: f64 = 1.0
+        if share == 1 && leaves || share == 2 && same {
+            v = 0.0
+            if share == 1 { v = 0.5 }
+        }
+        r.push(v)
+        total += v
+    }
+    room = r
+    total
+}
+
+/// end_dx is how far from the middle of its node the end of segment e on a side is: side 0 is the
+/// one its edges arrive at, 1 the other.
+pub fn Graph.end_dx(g: Graph, side: i64, e: i64) -> f64 {
+    if side == 0 { return g.etd[e.to_u64()] }
+    g.efd[e.to_u64()]
+}
+
+pub fn Graph.set_end_dx(mut g: Graph, side: i64, e: i64, dx: f64) {
+    if side == 0 {
+        g.etd[e.to_u64()] = dx
+    } else {
+        g.efd[e.to_u64()] = dx
+    }
+}
+
+/// spread gives the edges that meet one side of a node places of their own along it, around its middle.
+priv fn spread(mut g: Graph, nodes: [LNode], efk: [u8], etk: [u8]) {
+    let real = g.real
+    let w = g.w
+    for v in 0..real {
+        let span = nodes[v.to_u64()].span.minimum(w[v.to_u64()])
+        if span <= 0.0 || nodes[v.to_u64()].kind != KIND_NODE { continue }
+        for side in 0i64..2 {
+            let kinds = if side == 0 { etk } else { efk }
+            let ids: Vec<i64> = []
+            let room: Vec<f64> = []
+            let total = side_ends(g, v, side, span, kinds, mut ids, mut room)
+            if total == 0.0 { continue }
+            let at = -(total / 2.0)
+            for k in 0..ids.len() {
+                at += room[k]
+                g.set_end_dx(side, ids[k], at)
+            }
+        }
+    }
+}
+
+/// follow finds the segment of an edge that reaches the next point held in place, on the way up
+/// from segment `e` (side 0) or down: past the bends in ranks that hold nothing else.
+priv fn follow(g: Graph, empty: [u8], e: i64, side: i64) -> i64 {
+    let e = e
+    if empty.is_empty() { return e }
+    let kind = g.kind
+    let rank = g.rank
+    let ef = g.ef
+    let et = g.et
+    let succ_start = g.succ_start
+    let succ_e = g.succ_e
+    let pred_start = g.pred_start
+    let pred_e = g.pred_e
+    for hops in 0..100000 {
+        let u = et[e.to_u64()]
+        if side == 0 { u = ef[e.to_u64()] }
+        if kind[u.to_u64()] != 1 || empty[rank[u.to_u64()].to_u64()] == 0 { break }
+        if side == 0 {
+            e = pred_e[pred_start[u.to_u64()].to_u64()]
+        } else {
+            e = succ_e[succ_start[u.to_u64()].to_u64()]
+        }
+    }
+    e
+}
+
+/// free_ends counts how many ends that may move along it each node has on the side its edges
+/// arrive at, and on the other. An end that has a side to itself keeps to the middle; ends that
+/// share one cannot all be there, so those may move.
+priv fn free_ends(g: Graph, efk: [u8], etk: [u8]) -> [Vec<i64>; 2] {
+    let free: [Vec<i64>; 2] = [Vec.filled(g.n.to_u64(), 0i64), Vec.filled(g.n.to_u64(), 0i64)]
+    for e in 0..g.ef.len() {
+        if etk[e] != END_HELD { free[0][g.et[e].to_u64()] += 1 }
+        if efk[e] != END_HELD { free[1][g.ef[e].to_u64()] += 1 }
+    }
+    free
+}
+
+/// ease is how far along the flow the handles of a plain S reach, as a share of the way it
+/// travels along it. Half gives an even S. One that runs more than eight times as far across as
+/// along turns sooner and crosses in a straighter line, down to a quarter at sixteen times. The
+/// layout uses this to tell how near two curves will pass, and the drawing to draw them.
+pub fn ease(across: f64, along: f64) -> f64 {
+    let a = across.abs()
+    if a == 0.0 || a.is_nan() { a = 1.0 }
+    (4.0 * along.abs() / a).minimum(0.5).maximum(0.25)
+}
+
+/// align_labels brings the labels and bends of each edge into line with an end of the edge, so
+/// that it runs straight from that end and turns once, at the other: with the end that has fewer
+/// edges beside it on its node, which is the one nearer the middle of its side, or else with the
+/// other, and as near to that as what is beside them in their ranks leaves room. The other end
+/// may then move along its node to meet the line. Bends in ranks that hold nothing else are left
+/// to `straighten`. An edge with no one line that all of its labels and bends have room on has
+/// each brought into line with the nearest point above or below that is held in place.
+priv fn align_labels(g: Graph, nodes: [LNode], mut xs: [f64], free: [Vec<i64>; 2], opt: LayeredOptions, empty: [u8]) fails { nova.pele.Error } {
+    let sep = opt.edge_sep
+    let n = g.n
+    let real = g.real
+    let max_rank = g.max_rank
+    let kind = g.kind
+    let rank = g.rank
+    let w = g.w
+    let ef = g.ef
+    let et = g.et
+    let efd = g.efd
+    let etd = g.etd
+    let succ_start = g.succ_start
+    let succ_e = g.succ_e
+    let pred_start = g.pred_start
+    let pred_e = g.pred_e
+    let layer_start = g.layer_start
+    let order = g.order
+    let pos = g.pos
+    // Where segment `e` ends on the way up (side 0) or down, and how many ends share that side of
+    // the node there: none for a point that is not on a node.
+    // The room the neighbours in its rank leave a label or bend: a full gap from a node or between
+    // two labels, half of one between a label and a line that passes it.
+    // The place between `lo` and `hi` that is in line with one of two ends, or else nearest the first choice.
+    let done: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    let chain: Vec<i64> = []
+    for r in 1..max_rank {
+        nova.pele.check_canceled()?
+        for i in layer_start[r.to_u64()].to_u64()..layer_start[(r + 1).to_u64()].to_u64() {
+            if !align_labels_placed(order[i], kind, empty, rank) || done[order[i].to_u64()] != 0 { continue }
+            // The edge's labels and bends from its first node to its last, and the room they share.
+            let top = order[i]
+            while is_dummy(kind[ef[pred_e[pred_start[top.to_u64()].to_u64()].to_u64()].to_u64()]) {
+                top = ef[pred_e[pred_start[top.to_u64()].to_u64()].to_u64()]
+            }
+            let bottom = top
+            let lo = std.f64.NEG_INFINITY
+            let hi = std.f64.INFINITY
+            chain.truncate(0)
+            let d = top
+            while is_dummy(kind[d.to_u64()]) {
+                bottom = d
+                if !align_labels_placed(d, kind, empty, rank) {
+                    d = et[succ_e[succ_start[d.to_u64()].to_u64()].to_u64()]
+                    continue
+                }
+                done[d.to_u64()] = 1
+                chain.push(d)
+                let (least, most) = align_labels_room(d, layer_start, rank, pos, kind, opt, sep, w, xs, order)
+                if least > lo { lo = least }
+                if most < hi { hi = most }
+                d = et[succ_e[succ_start[d.to_u64()].to_u64()].to_u64()]
+            }
+            if lo <= hi {
+                let x = align_labels_choose(xs[chain[0].to_u64()], align_labels_end(pred_e[pred_start[top.to_u64()].to_u64()], 0, et, xs, etd, ef, efd, real, nodes, free), align_labels_end(succ_e[succ_start[bottom.to_u64()].to_u64()], 1, et, xs, etd, ef, efd, real, nodes, free), lo, hi)
+                for d in chain {
+                    xs[d.to_u64()] = x
+                }
+                continue
+            }
+            for d in chain {
+                let (least, most) = align_labels_room(d, layer_start, rank, pos, kind, opt, sep, w, xs, order)
+                if least > most { continue }
+                xs[d.to_u64()] = align_labels_choose(xs[d.to_u64()], align_labels_end(follow(g, empty, pred_e[pred_start[d.to_u64()].to_u64()], 0), 0, et, xs, etd, ef, efd, real, nodes, free), align_labels_end(follow(g, empty, succ_e[succ_start[d.to_u64()].to_u64()], 1), 1, et, xs, etd, ef, efd, real, nodes, free), least, most)
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Point {
+    pub x: f64 = 0.0
+    pub count: i64 = 0
+}
+
+priv fn align_labels_placed(v: i64, kind: [u8], empty: [u8], rank: [i64]) -> bool {
+    kind[v.to_u64()] == 2 || kind[v.to_u64()] == 1 && !(!empty.is_empty() && empty[rank[v.to_u64()].to_u64()] == 1)
+}
+
+priv fn align_labels_end(e: i64, side: i64, et: [i64], xs: [f64], etd: [f64], ef: [i64], efd: [f64], real: i64, nodes: [LNode], free: [Vec<i64>; 2]) -> Point {
+    let u = et[e.to_u64()]
+    let x = xs[u.to_u64()] + etd[e.to_u64()]
+    if side == 0 {
+        u = ef[e.to_u64()]
+        x = xs[u.to_u64()] + efd[e.to_u64()]
+    }
+    if u < real && nodes[u.to_u64()].kind == KIND_NODE {
+        return Point { x, count: free[(1 - side).to_u64()][u.to_u64()] }
+    }
+    Point { x, count: 0 }
+}
+
+priv fn align_labels_room(v: i64, layer_start: [i64], rank: [i64], pos: [i64], kind: [u8], opt: LayeredOptions, sep: f64, w: [f64], xs: [f64], order: [i64]) -> (f64, f64) {
+    let s = layer_start[rank[v.to_u64()].to_u64()]
+    let i = s + pos[v.to_u64()]
+    let least = std.f64.NEG_INFINITY
+    let most = std.f64.INFINITY
+    if i > s {
+        least = xs[order[(i - 1).to_u64()].to_u64()] + align_labels_clear(order[(i - 1).to_u64()], kind, opt, sep, v, w)
+    }
+    if i + 1 < layer_start[(rank[v.to_u64()] + 1).to_u64()] {
+        most = xs[order[(i + 1).to_u64()].to_u64()] - align_labels_clear(order[(i + 1).to_u64()], kind, opt, sep, v, w)
+    }
+    (least, most)
+}
+
+priv fn align_labels_clear(other: i64, kind: [u8], opt: LayeredOptions, sep: f64, v: i64, w: [f64]) -> f64 {
+    let extra: f64 = 0.0
+    if kind[other.to_u64()] == 0 {
+        extra = opt.node_sep / 2.0 + sep / 2.0
+    } else if kind[other.to_u64()] == kind[v.to_u64()] {
+        extra = sep
+    } else {
+        extra = sep / 2.0
+    }
+    w[other.to_u64()] / 2.0 + w[v.to_u64()] / 2.0 + extra
+}
+
+priv fn align_labels_choose(x: f64, up: Point, down: Point, lo: f64, hi: f64) -> f64 {
+    let up_first: bool = false
+    if up.count != down.count {
+        up_first = up.count < down.count
+    } else {
+        up_first = (up.x - x).abs() <= (down.x - x).abs()
+    }
+    let choices: [f64; 2] = [down.x, up.x]
+    if up_first { choices = [up.x, down.x] }
+    for choice in choices {
+        if choice >= lo && choice <= hi { return choice }
+    }
+    lo.maximum(hi.minimum(choices[0]))
+}
+
+/// settle moves an end along its side, once the nodes have their places, when that lets its edge
+/// run straight: when the point the edge runs to, or some part of the side it runs to, is in line
+/// with the end's own side. Any other end leans towards the point its edge runs to, where its
+/// side is long enough, and an end with a side to itself stays in the middle. On a group, the
+/// ends keep clear of the points where other edges pass through its border.
+priv fn settle(mut g: Graph, nodes: [LNode], xs: [f64], efk: [u8], etk: [u8], free: [Vec<i64>; 2], empty: [u8]) fails { nova.pele.Error } {
+    let real = g.real
+    let w = g.w
+    let ef = g.ef
+    let pred_start = g.pred_start
+    let pred_e = g.pred_e
+    let pos = g.pos
+    // Where the end of segment `e` on node `v` should be, from the middle of its side. The edge is
+    // followed up from the segment (side 0) or down, past the bends in ranks that hold nothing
+    // else, to where it next comes to a point that is held in place or to another node's side.
+    // Once the other end has its place, this one comes into line with it if it can.
+    // The part of the other side that its end may move along, if it may move.
+    // Two sides with no part in line: the end leans towards the other, if its side is long enough.
+    // Both ends settle on one place in the part the two sides share: nearer the middle of the narrower.
+    // End order and spacing stay fixed across passes; held ends divide free ends into runs.
+    let sides: Vec<SideList> = []
+    for v in 0..real {
+        let span = nodes[v.to_u64()].span.minimum(w[v.to_u64()])
+        if span <= 0.0 || nodes[v.to_u64()].kind != KIND_NODE { continue }
+        for side in 0i64..2 {
+            let kinds = if side == 0 { etk } else { efk }
+            let other = if side == 0 { ef[..] } else { g.et[..] }
+            let start = if side == 0 { pred_start[..] } else { g.succ_start[..] }
+            let list = if side == 0 { pred_e[..] } else { g.succ_e[..] }
+            let ids: Vec<i64> = []
+            let room: Vec<f64> = []
+            let _ = side_ends(g, v, side, span, kinds, mut ids, mut room)
+            if ids.is_empty() { continue }
+            if ids.len().to_i64() == 1 { room = [0.0] }
+            let every: Vec<i64> = []
+            for k in start[v.to_u64()].to_u64()..start[(v + 1).to_u64()].to_u64() {
+                every.push(list[k])
+            }
+            every.sort_by { a, b =>
+                let d = pos[other[a.to_u64()].to_u64()] - pos[other[b.to_u64()].to_u64()]
+                if d != 0 { return nova.pele.ordering(d) }
+                nova.pele.ordering(a - b)
+            }
+            sides.push(SideList { v, side, span, ids, room, every })
+        }
+    }
+    // The ends of an edge follow each other, so the nodes are gone over until none moves: a few
+    // times at most, in practice.
+    let pass: i64 = 0
+    let moved = true
+    while moved && pass < 6 {
+        nova.pele.check_canceled()?
+        moved = false
+        for sl in sides {
+            let v = sl.v
+            let side = sl.side
+            let span = sl.span
+            let ids = sl.ids
+            let room = sl.room
+            let every = sl.every
+            let kinds = if side == 0 { etk } else { efk }
+            let k: i64 = 0
+            let lo = -(span / 2.0)
+            for i in 0..=every.len().to_i64() {
+                let held = i < every.len().to_i64() && kinds[every[i.to_u64()].to_u64()] == END_HELD
+                if i < every.len().to_i64() && !held { continue }
+                // Free ends since the last held end occupy ids[k..k + size).
+                let size: i64 = 0
+                let j = i - 1
+                while j >= 0 && kinds[every[j.to_u64()].to_u64()] != END_HELD {
+                    size += 1
+                    j -= 1
+                }
+                let hi = span / 2.0
+                if held { hi = g.end_dx(side, every[i.to_u64()]) - PORT_PITCH }
+                if size > 0 {
+                    // Isotonic fitting preserves order and spacing by pooling neighbours that are too close.
+                    let sum: Vec<f64> = []
+                    let count: Vec<i64> = []
+                    let before: f64 = 0.0
+                    for j in 0..size {
+                        if j > 0 { before += room[(k + j).to_u64()] }
+                        sum.push(settle_wanted(ids[(k + j).to_u64()], side, v, span, pass > 0, free, g, empty, g.et, xs, etk, ef, efk, real, nodes, w) - before)
+                        count.push(1)
+                        // Keep ends together when spacing forced them to share a place.
+                        let together = j > 0 && room[(k + j).to_u64()] == 0.0
+                        while sum.len().to_i64() > 1 && (together || sum[(sum.len().to_i64() - 2).to_u64()] / count[(count.len().to_i64() - 2).to_u64()].to_f64() > sum[(sum.len().to_i64() - 1).to_u64()] / count[(count.len().to_i64() - 1).to_u64()].to_f64()) {
+                            together = false
+                            let top = sum[(sum.len().to_i64() - 1).to_u64()]
+                            sum.truncate((sum.len().to_i64() - 1).to_u64())
+                            let pooled = count[(count.len().to_i64() - 1).to_u64()]
+                            count.truncate((count.len().to_i64() - 1).to_u64())
+                            sum[(sum.len().to_i64() - 1).to_u64()] += top
+                            count[(count.len().to_i64() - 1).to_u64()] += pooled
+                        }
+                    }
+                    let total = before
+                    let j: i64 = 0
+                    before = 0.0
+                    for b in 0..sum.len() {
+                        // Center the run if it cannot fit between held ends.
+                        let level: f64 = 0.0
+                        if hi - total < lo {
+                            level = (lo + hi - total) / 2.0
+                        } else {
+                            level = lo.maximum((hi - total).minimum(sum[b] / count[b].to_f64()))
+                        }
+                        let c: i64 = 0
+                        while c < count[b] {
+                            if j > 0 { before += room[(k + j).to_u64()] }
+                            if (g.end_dx(side, ids[(k + j).to_u64()]) - level - before).abs() > 0.01 {
+                                moved = true
+                            }
+                            g.set_end_dx(side, ids[(k + j).to_u64()], level + before)
+                            c = c + 1
+                            j = j + 1
+                        }
+                    }
+                    k += size
+                }
+                if held { lo = g.end_dx(side, every[i.to_u64()]) + PORT_PITCH }
+            }
+        }
+        pass += 1
+    }
+}
+
+priv struct SideList {
+    pub v: i64 = 0
+    pub side: i64 = 0
+    pub span: f64 = 0.0
+    pub ids: Vec<i64> = []
+    pub room: Vec<f64> = []
+    pub every: Vec<i64> = []
+}
+
+priv fn settle_wanted(e: i64, side: i64, v: i64, span: f64, again: bool, free: [Vec<i64>; 2], g: Graph, empty: [u8], et: [i64], xs: [f64], etk: [u8], ef: [i64], efk: [u8], real: i64, nodes: [LNode], w: [f64]) -> f64 {
+    let e = e
+    if free[side.to_u64()][v.to_u64()] < 2 { return 0.0 }
+    e = follow(g, empty, e, side)
+    let u = if side == 0 { ef[e.to_u64()] } else { et[e.to_u64()] }
+    let point = if side == 0 { xs[u.to_u64()] + g.efd[e.to_u64()] } else { xs[u.to_u64()] + g.etd[e.to_u64()] }
+    let kinds = if side == 0 { efk[..] } else { etk[..] }
+    // Once the other end has its place, this one comes into line with it if it can.
+    if again && (point - xs[v.to_u64()]).abs() <= span / 2.0 + IN_LINE {
+        return (-(span / 2.0)).maximum((span / 2.0).minimum(point - xs[v.to_u64()]))
+    }
+    // The part of the other side that its end may move along, if it may move.
+    let middle = point
+    let width: f64 = 0.0
+    if u < real && nodes[u.to_u64()].kind == KIND_NODE && kinds[e.to_u64()] != END_HELD && free[(1 - side).to_u64()][u.to_u64()] >= 2 {
+        width = nodes[u.to_u64()].span.minimum(w[u.to_u64()]).maximum(0.0)
+        if width > 0.0 { middle = xs[u.to_u64()] }
+    }
+    let lo = (xs[v.to_u64()] - span / 2.0).maximum(middle - width / 2.0)
+    let hi = (xs[v.to_u64()] + span / 2.0).minimum(middle + width / 2.0)
+    // Two sides with no part in line: the end leans towards the other, if its side is long enough.
+    if lo > hi + IN_LINE {
+        let lean = (span / 2.0 - LEAN_CLEAR).maximum(0.0)
+        return (-lean).maximum(lean.minimum(point - xs[v.to_u64()]))
+    }
+    // Both ends settle on one place in the part the two sides share: nearer the middle of the narrower.
+    let place = (xs[v.to_u64()] * width + middle * span) / (width + span)
+    lo.maximum(hi.minimum(place)) - xs[v.to_u64()]
+}
+
+/// snap brings edges that are nearly straight into line, by moving a node a little across the
+/// flow along with everything it is in line with already, where the nodes beside them leave room.
+/// What is in line stays in line, so each move leaves one more edge straight.
+priv fn snap(g: Graph, mut xs: [f64], empty: [u8], opt: LayeredOptions) fails { nova.pele.Error } {
+    let n = g.n
+    let kind = g.kind
+    let rank = g.rank
+    let ef = g.ef
+    let et = g.et
+    let efd = g.efd
+    let etd = g.etd
+    let layer_start = g.layer_start
+    let order = g.order
+    let pos = g.pos
+    // Each edge from one point that is held in place to the next, past the bends in ranks that hold nothing else.
+    let a: Vec<i64> = []
+    let b: Vec<i64> = []
+    let da: Vec<f64> = []
+    let db: Vec<f64> = []
+    for e in 0..ef.len().to_i64() {
+        if snap_passed(ef[e.to_u64()], empty, kind, rank) { continue }
+        let f = follow(g, empty, e, 1)
+        a.push(ef[e.to_u64()])
+        b.push(et[f.to_u64()])
+        da.push(efd[e.to_u64()])
+        db.push(etd[f.to_u64()])
+    }
+    // The nodes in line with each other move as one.
+    let block: Vec<i64> = Vec.filled(n.to_u64(), 0i64)
+    let members: Vec<Vec<i64>> = []
+    for i in 0..n {
+        block[i.to_u64()] = i
+        members.push([i])
+    }
+    let near: Vec<i64> = []
+    for k in 0..a.len().to_i64() {
+        let d = snap_off(k, xs, b, db, a, da).abs()
+        if d < 0.01 {
+            snap_join(a[k.to_u64()], b[k.to_u64()], mut block, mut members)
+        } else if d <= SNAP_REACH {
+            near.push(k)
+        }
+    }
+    if near.is_empty() { return }
+    near.sort_by { x, y =>
+        let c = sign(snap_off(x, xs, b, db, a, da).abs() - snap_off(y, xs, b, db, a, da).abs())
+        if c != 0 { return nova.pele.ordering(c) }
+        nova.pele.ordering(x - y)
+    }
+    // Whether every node of a block can move by `shift` and keep its room from those beside it.
+    for k in near {
+        nova.pele.check_canceled()?
+        let d = snap_off(k, xs, b, db, a, da)
+        if d.abs() < 0.01 {
+            snap_join(a[k.to_u64()], b[k.to_u64()], mut block, mut members)
+            continue
+        }
+        if d.abs() > SNAP_REACH || block[a[k.to_u64()].to_u64()] == block[b[k.to_u64()].to_u64()] { continue }
+        // The smaller of the two blocks moves, if it can; else the other.
+        let upper = block[a[k.to_u64()].to_u64()]
+        let lower = block[b[k.to_u64()].to_u64()]
+        let first = lower
+        let second = upper
+        if members[upper.to_u64()].len().to_i64() <= members[lower.to_u64()].len().to_i64() {
+            first = upper
+            second = lower
+        }
+        for id in [first, second] {
+            let shift = -d
+            if id == upper { shift = d }
+            if !snap_free(id, shift, members, layer_start, rank, pos, block, order, xs, g, opt) { continue }
+            for v in members[id.to_u64()] {
+                xs[v.to_u64()] += shift
+            }
+            snap_join(a[k.to_u64()], b[k.to_u64()], mut block, mut members)
+            break
+        }
+    }
+}
+
+priv fn snap_passed(u: i64, empty: [u8], kind: [u8], rank: [i64]) -> bool {
+    !empty.is_empty() && kind[u.to_u64()] == 1 && empty[rank[u.to_u64()].to_u64()] == 1
+}
+
+priv fn snap_off(k: i64, xs: [f64], b: [i64], db: [f64], a: [i64], da: [f64]) -> f64 {
+    xs[b[k.to_u64()].to_u64()] + db[k.to_u64()] - xs[a[k.to_u64()].to_u64()] - da[k.to_u64()]
+}
+
+priv fn snap_join(x: i64, y: i64, mut block: [i64], mut members: [Vec<i64>]) {
+    let keep = block[x.to_u64()]
+    let drop = block[y.to_u64()]
+    if keep == drop { return }
+    if members[keep.to_u64()].len().to_i64() < members[drop.to_u64()].len().to_i64() {
+        let next_0 = drop
+        let next_1 = keep
+        keep = next_0
+        drop = next_1
+    }
+    for v in members[drop.to_u64()].clone() {
+        block[v.to_u64()] = keep
+        members[keep.to_u64()].push(v)
+    }
+    members[drop.to_u64()] = []
+}
+
+priv fn snap_gap(v: i64, g: Graph, opt: LayeredOptions) -> f64 { half_room(g, opt, v) }
+
+priv fn snap_free(id: i64, shift: f64, members: [Vec<i64>], layer_start: [i64], rank: [i64], pos: [i64], block: [i64], order: [i64], xs: [f64], g: Graph, opt: LayeredOptions) -> bool {
+    for v in members[id.to_u64()] {
+        let s = layer_start[rank[v.to_u64()].to_u64()]
+        let end = layer_start[(rank[v.to_u64()] + 1).to_u64()]
+        let i = s + pos[v.to_u64()]
+        if i > s && block[order[(i - 1).to_u64()].to_u64()] != id && xs[v.to_u64()] + shift - xs[order[(i - 1).to_u64()].to_u64()] < snap_gap(v, g, opt) + snap_gap(order[(i - 1).to_u64()], g, opt) - 0.01 {
+            return false
+        }
+        if i + 1 < end && block[order[(i + 1).to_u64()].to_u64()] != id && xs[order[(i + 1).to_u64()].to_u64()] - xs[v.to_u64()] - shift < snap_gap(v, g, opt) + snap_gap(order[(i + 1).to_u64()], g, opt) - 0.01 {
+            return false
+        }
+    }
+    true
+}
+
+/// empty_ranks marks the ranks that hold nothing but the bends of edges, if there are any.
+priv fn empty_ranks(g: Graph) -> Vec<u8> {
+    let max_rank = g.max_rank
+    let kind = g.kind
+    let layer_start = g.layer_start
+    let order = g.order
+    let empty: Vec<u8> = Vec.filled((max_rank + 1).to_u64(), 0u8)
+    let any = false
+    for r in 1..max_rank {
+        let only = layer_start[(r + 1).to_u64()] > layer_start[r.to_u64()]
+        let i = layer_start[r.to_u64()]
+        while only && i < layer_start[(r + 1).to_u64()] {
+            if kind[order[i.to_u64()].to_u64()] != 1 { only = false }
+            i += 1
+        }
+        if only {
+            empty[r.to_u64()] = 1
+            any = true
+        }
+    }
+    if !any { return [] }
+    empty
+}
+
+/// assign_tracks gives every piece that does not run straight down a track across its gap, and
+/// counts the tracks of each gap. Two pieces in one gap share a track only where they cannot be
+/// mistaken for each other: where they do not overlap, or where they leave from or arrive at the
+/// same point, as the branches of a tree do. Which of two goes above the other is whichever makes
+/// them cross less. With `curved`, the tracks are levels for curves to turn onto, and only the
+/// pieces that would run along or too near another get one: each group of those counts its
+/// tracks from its own first. `room` is the height of the gap under each rank, and `tall`
+/// receives the height that a gap whose curves mostly cross each other should have instead of levels.
+priv fn assign_tracks(mut pc: Pieces, mut track_count: [i64], curved: bool, room: [f64], mut tall: [f64]) fails { nova.pele.Error } {
+    let from = pc.from
+    let to = pc.to
+    let rank = pc.rank
+    let wide = pc.wide
+    let total = from.len().to_i64()
+    let by_rank: Map<i64, Vec<i64>> = []
+    for k in 0..total {
+        pc.track.push(-1)
+        pc.levels.push(0)
+        if (from[k.to_u64()] - to[k.to_u64()]).abs() < IN_LINE { continue }
+        by_rank.push_entry(rank[k.to_u64()], k)
+    }
+    if by_rank.len().to_i64() == 0 { return }
+    // The pieces are compared pair by pair, so where each begins and ends across the flow is worked out once.
+    let lo: Vec<f64> = Vec.filled(total.to_u64(), 0.0f64)
+    let hi: Vec<f64> = Vec.filled(total.to_u64(), 0.0f64)
+    for k in 0..total.to_u64() {
+        lo[k] = from[k].minimum(to[k])
+        hi[k] = from[k].maximum(to[k])
+    }
+    // Whether a and b need tracks of their own.
+    // Whether one of a and b could cross the other, depending on which is above.
+    // How often a and b cross with a on the higher track: a's way down through b, and b's way down to itself through a.
+    // Returns pairs of list indices, smaller first. Omitted pairs cannot meet or clash.
+    // lay gives the pieces of one gap in `list` their tracks, and each the number of tracks that
+    // the pieces it has to do with take between them, counting its own from the first of those.
+    // Returns the number of tracks. The pieces come without tracks.
+    // A plain order to start from, and to keep where nothing says otherwise: the pieces that
+    // reach furthest go first, so that those of one fan nest.
+    // Avoid storing quadratically many pairs in dense gaps.
+    // above[j] lists the pieces that should be above list[j]. The order follows as many of
+    // these as it can: a piece is placed once all that should be above it are, and when
+    // none is free, the one with the fewest still waiting.
+    let line_a: Vec<f64> = Vec.filled((2 * SAMPLES + 2).to_u64(), 0.0f64)
+    let line_b: Vec<f64> = Vec.filled((2 * SAMPLES + 2).to_u64(), 0.0f64)
+    // Allow rounding error in the cheap distance check before calling Math.hypot.
+    for at in 0..by_rank.len() {
+        let r = by_rank.keys_view()[at]
+        let every = by_rank.values_view()[at]
+        let every = every.clone()
+        nova.pele.check_canceled()?
+        if !curved {
+            track_count[r.to_u64()] = assign_tracks_lay(mut every, hi, lo, from, to, mut pc.track, mut pc.levels, curved)?
+            continue
+        }
+        if every.len().to_i64() > MAX_WEIGHED { continue }
+        // The pieces that turn onto levels: first those that run far across and have another such
+        // piece to be told apart from, then any two that would pass too near each other as plain
+        // curves.
+        let far: Vec<i64> = []
+        for k in every {
+            if wide[k.to_u64()] == 1 { far.push(k) }
+        }
+        let _ = assign_tracks_lay(mut far, hi, lo, from, to, mut pc.track, mut pc.levels, curved)?
+        let level: Set<i64> = []
+        for k in far {
+            if pc.levels[k.to_u64()] > 1 { let _ = level.insert(k) }
+        }
+        let pairs = assign_tracks_near_pairs(every, lo, hi)?
+        let p: i64 = 0
+        while p < pairs.len().to_i64() {
+            let a = every[pairs[p.to_u64()].to_u64()]
+            let b = every[pairs[(p + 1).to_u64()].to_u64()]
+            if level.contains(a) && level.contains(b) || !assign_tracks_clash(a, b, lo, hi, from, to) || from[a.to_u64()] < to[a.to_u64()] != from[b.to_u64()] < to[b.to_u64()] {
+                p += 2
+                continue
+            }
+            let limit: f64 = 4.0
+            if wide[a.to_u64()] == 1 || wide[b.to_u64()] == 1 { limit = LEVEL_CLEAR }
+            if assign_tracks_near(a, b, room[r.to_u64()], limit, to, from, mut line_a, mut line_b) {
+                let _ = level.insert(a)
+                let _ = level.insert(b)
+            }
+            p += 2
+        }
+        for k in far {
+            pc.track[k.to_u64()] = -1
+            pc.levels[k.to_u64()] = 0
+        }
+        if level.len().to_i64() == 0 { continue }
+        let crossing: i64 = 0
+        let alongside: i64 = 0
+        let beside: Set<i64> = []
+        let p: i64 = 0
+        while p < pairs.len().to_i64() {
+            let a = every[pairs[p.to_u64()].to_u64()]
+            let b = every[pairs[(p + 1).to_u64()].to_u64()]
+            if level.contains(a) && level.contains(b) {
+                if !assign_tracks_overlap(a, b, lo, hi) {
+                    p += 2
+                    continue
+                }
+                if from[a.to_u64()] < to[a.to_u64()] != from[b.to_u64()] < to[b.to_u64()] {
+                    crossing += 1
+                } else if !assign_tracks_mates(a, b, from, to) {
+                    alongside += 1
+                }
+            } else if (level.contains(a) || level.contains(b)) && assign_tracks_meet(a, b, lo, hi, to, from) {
+                let _ = beside.insert(a)
+                let _ = beside.insert(b)
+            }
+            p += 2
+        }
+        if crossing > alongside {
+            for k in every {
+                if (hi[k.to_u64()] - lo[k.to_u64()]) * CROSSED_SLOPE > tall[r.to_u64()] {
+                    tall[r.to_u64()] = (hi[k.to_u64()] - lo[k.to_u64()]) * CROSSED_SLOPE
+                }
+            }
+            continue
+        }
+        // With them go the short pieces that could cross one of them, so that each has its place
+        // among the levels and crosses none.
+        let members: Vec<i64> = []
+        for k in every {
+            if level.contains(k) || wide[k.to_u64()] != 1 && beside.contains(k) { members.push(k) }
+        }
+        let _ = assign_tracks_lay(mut members, hi, lo, from, to, mut pc.track, mut pc.levels, curved)?
+        let most: i64 = 0
+        for k in members {
+            if pc.levels[k.to_u64()] > most { most = pc.levels[k.to_u64()] }
+        }
+        track_count[r.to_u64()] = most
+    }
+}
+
+priv fn assign_tracks_within(x: f64, k: i64, lo: [f64], hi: [f64]) -> i64 {
+    if x >= lo[k.to_u64()] - IN_LINE && x <= hi[k.to_u64()] + IN_LINE { return 1 }
+    0
+}
+
+priv fn assign_tracks_mates(a: i64, b: i64, from: [f64], to: [f64]) -> bool {
+    (from[a.to_u64()] - from[b.to_u64()]).abs() < IN_LINE || (to[a.to_u64()] - to[b.to_u64()]).abs() < IN_LINE
+}
+
+priv fn assign_tracks_overlap(a: i64, b: i64, lo: [f64], hi: [f64]) -> bool {
+    lo[a.to_u64()] < hi[b.to_u64()] - IN_LINE && lo[b.to_u64()] < hi[a.to_u64()] - IN_LINE
+}
+
+priv fn assign_tracks_clash(a: i64, b: i64, lo: [f64], hi: [f64], from: [f64], to: [f64]) -> bool {
+    assign_tracks_overlap(a, b, lo, hi) && !assign_tracks_mates(a, b, from, to)
+}
+
+priv fn assign_tracks_meet(a: i64, b: i64, lo: [f64], hi: [f64], to: [f64], from: [f64]) -> bool {
+    assign_tracks_overlap(a, b, lo, hi) || assign_tracks_within(to[a.to_u64()], b, lo, hi) + assign_tracks_within(from[b.to_u64()], a, lo, hi) + assign_tracks_within(to[b.to_u64()], a, lo, hi) + assign_tracks_within(from[a.to_u64()], b, lo, hi) > 0
+}
+
+priv fn assign_tracks_crossings(a: i64, b: i64, lo: [f64], hi: [f64], to: [f64], from: [f64]) -> i64 {
+    assign_tracks_within(to[a.to_u64()], b, lo, hi) + assign_tracks_within(from[b.to_u64()], a, lo, hi)
+}
+
+priv fn assign_tracks_near_pairs(list: [i64], lo: [f64], hi: [f64]) -> Vec<i64> fails { nova.pele.Error } {
+    let by_lo: Vec<i64> = Vec.filled(list.len().to_i64().to_u64(), 0i64)
+    for i in 0..by_lo.len().to_i64() {
+        by_lo[i.to_u64()] = i
+    }
+    by_lo.sort_by { a, b => nova.pele.ordering(sign(lo[list[a.to_u64()].to_u64()] - lo[list[b.to_u64()].to_u64()])) }
+    let pairs: Vec<i64> = []
+    for x in 0..by_lo.len().to_i64() {
+        nova.pele.check_canceled()?
+        let i = by_lo[x.to_u64()]
+        let reach = hi[list[i.to_u64()].to_u64()] + 2.0
+        let y = x + 1
+        while y < by_lo.len().to_i64() && lo[list[by_lo[y.to_u64()].to_u64()].to_u64()] <= reach {
+            let j = by_lo[y.to_u64()]
+            pairs.push(std.num.min<i64>(i, j))
+            pairs.push(std.num.max<i64>(i, j))
+            y += 1
+        }
+    }
+    pairs
+}
+
+priv fn assign_tracks_lay(mut list: [i64], hi: [f64], lo: [f64], from: [f64], to: [f64], mut track: [i64], mut levels: [i64], curved: bool) -> i64 fails { nova.pele.Error } {
+    // A plain order to start from, and to keep where nothing says otherwise: the pieces that
+    // reach furthest go first, so that those of one fan nest.
+    list.sort_by { a, b =>
+        let c = sign(hi[b.to_u64()] - lo[b.to_u64()] - (hi[a.to_u64()] - lo[a.to_u64()]))
+        if c != 0 { return nova.pele.ordering(c) }
+        let c = sign(lo[a.to_u64()] - lo[b.to_u64()])
+        if c != 0 { return nova.pele.ordering(c) }
+        nova.pele.ordering(a - b)
+    }
+    let count = list.len().to_i64()
+    let above: Vec<Vec<i64>> = []
+    let group: Vec<i64> = Vec.filled(count.to_u64(), 0i64)
+    for i in 0..group.len().to_i64() {
+        group[i.to_u64()] = i
+    }
+    let weighed = count <= MAX_WEIGHED
+    // Avoid storing quadratically many pairs in dense gaps.
+    let pairs: Vec<i64> = []
+    let clashes: Vec<Vec<i64>> = []
+    if weighed {
+        pairs = assign_tracks_near_pairs(list, lo, hi)?
+        clashes = Vec.filled(count.to_u64(), Vec.new<i64>())
+    }
+    let p: i64 = 0
+    while p < pairs.len().to_i64() {
+        let i = pairs[p.to_u64()]
+        let j = pairs[(p + 1).to_u64()]
+        if !assign_tracks_clash(list[i.to_u64()], list[j.to_u64()], lo, hi, from, to) {
+            p += 2
+            continue
+        }
+        clashes[i.to_u64()].push(j)
+        clashes[j.to_u64()].push(i)
+        p += 2
+    }
+    let sequence: Vec<i64> = Vec.filled(count.to_u64(), 0i64)
+    for i in 0..sequence.len().to_i64() {
+        sequence[i.to_u64()] = i
+    }
+    if weighed {
+        // above[j] lists the pieces that should be above list[j]. The order follows as many of
+        // these as it can: a piece is placed once all that should be above it are, and when
+        // none is free, the one with the fewest still waiting.
+        let waiting: Vec<i64> = Vec.filled(count.to_u64(), 0i64)
+        let after: Vec<Vec<i64>> = Vec.filled(count.to_u64(), Vec.new<i64>())
+        above = Vec.filled(count.to_u64(), Vec.new<i64>())
+        let p: i64 = 0
+        while p < pairs.len().to_i64() {
+            let i = pairs[p.to_u64()]
+            let j = pairs[(p + 1).to_u64()]
+            let a = list[i.to_u64()]
+            let b = list[j.to_u64()]
+            if !assign_tracks_meet(a, b, lo, hi, to, from) {
+                p += 2
+                continue
+            }
+            let ri = assign_tracks_find(i, mut group)
+            let rj = assign_tracks_find(j, mut group)
+            group[ri.to_u64()] = rj
+            let ab = assign_tracks_crossings(a, b, lo, hi, to, from)
+            let ba = assign_tracks_crossings(b, a, lo, hi, to, from)
+            if ab == ba {
+                p += 2
+                continue
+            }
+            let first = j
+            let second = i
+            if ab < ba {
+                first = i
+                second = j
+            }
+            above[second.to_u64()].push(first)
+            after[first.to_u64()].push(second)
+            waiting[second.to_u64()] += 1
+            p += 2
+        }
+        let placed: Vec<u8> = Vec.filled(count.to_u64(), 0u8)
+        sequence.truncate(0)
+        for done in 0..count.to_u64() {
+            nova.pele.check_canceled()?
+            let pick: i64 = -1
+            for i in 0..count {
+                if placed[i.to_u64()] != 0 { continue }
+                if pick < 0 || waiting[i.to_u64()] < waiting[pick.to_u64()] { pick = i }
+                if waiting[i.to_u64()] == 0 { break }
+            }
+            placed[pick.to_u64()] = 1
+            sequence.push(pick)
+            for j in after[pick.to_u64()] {
+                waiting[j.to_u64()] -= 1
+            }
+        }
+    }
+    let taken: Set<i64> = []
+    let on_track: Vec<Vec<i64>> = []
+    let rows: i64 = 0
+    for at in sequence {
+        let k = list[at.to_u64()]
+        let t: i64 = 0
+        if at < above.len().to_i64() {
+            for i in above[at.to_u64()] {
+                if track[list[i.to_u64()].to_u64()] >= t { t = track[list[i.to_u64()].to_u64()] + 1 }
+            }
+        }
+        if weighed {
+            taken.clear()
+            for i in clashes[at.to_u64()] {
+                let _ = taken.insert(track[list[i.to_u64()].to_u64()])
+            }
+            loop {
+                if !taken.contains(t) { break }
+                t += 1
+            }
+        } else {
+            while t < on_track.len().to_i64() && on_track[t.to_u64()].any({ other => assign_tracks_clash(k, other, lo, hi, from, to) }) {
+                t += 1
+            }
+            while on_track.len().to_i64() <= t {
+                on_track.push([])
+            }
+            on_track[t.to_u64()].push(k)
+        }
+        track[k.to_u64()] = t
+        if t >= rows { rows = t + 1 }
+    }
+    let first = fill_int(count, rows)
+    let last = fill_int(count, -1)
+    for i in 0..count {
+        let root = assign_tracks_find(i, mut group)
+        first[root.to_u64()] = std.num.min<i64>(first[root.to_u64()], track[list[i.to_u64()].to_u64()])
+        last[root.to_u64()] = std.num.max<i64>(last[root.to_u64()], track[list[i.to_u64()].to_u64()])
+    }
+    for i in 0..count {
+        let root = assign_tracks_find(i, mut group)
+        levels[list[i.to_u64()].to_u64()] = last[root.to_u64()] - first[root.to_u64()] + 1
+        if curved { track[list[i.to_u64()].to_u64()] -= first[root.to_u64()] }
+    }
+    rows
+}
+
+priv fn assign_tracks_find(i: i64, mut group: [i64]) -> i64 {
+    let i = i
+    while group[i.to_u64()] != i {
+        group[i.to_u64()] = group[group[i.to_u64()].to_u64()]
+        i = group[i.to_u64()]
+    }
+    i
+}
+
+priv fn assign_tracks_sample(k: i64, h: f64, mut out: [f64], to: [f64], from: [f64]) {
+    let c = ease(to[k.to_u64()] - from[k.to_u64()], h)
+    for i in 0i64..=SAMPLES {
+        let t = i.to_f64() / SAMPLES.to_f64()
+        let u = 1.0 - t
+        out[(2 * i).to_u64()] = from[k.to_u64()] + (to[k.to_u64()] - from[k.to_u64()]) * t * t * (3.0 - 2.0 * t)
+        out[(2 * i + 1).to_u64()] = h * (3.0 * c * t * u * u + 3.0 * (1.0 - c) * t * t * u + t * t * t)
+    }
+}
+
+priv fn assign_tracks_reaches(points: [f64], line: [f64], limit: f64) -> bool {
+    // Allow rounding error in the cheap distance check before calling Math.hypot.
+    let bound = limit * limit * 1.000000001
+    for i in 0i64..=SAMPLES {
+        let px = points[(2 * i).to_u64()]
+        let py = points[(2 * i + 1).to_u64()]
+        for j in 0i64..SAMPLES {
+            let dx = line[(2 * j + 2).to_u64()] - line[(2 * j).to_u64()]
+            let dy = line[(2 * j + 3).to_u64()] - line[(2 * j + 1).to_u64()]
+            let den = dx * dx + dy * dy
+            if den == 0.0 || den.is_nan() { den = 1.0 }
+            let t = (((px - line[(2 * j).to_u64()]) * dx + (py - line[(2 * j + 1).to_u64()]) * dy) / den).minimum(1.0).maximum(0.0)
+            let ex = px - line[(2 * j).to_u64()] - t * dx
+            let ey = py - line[(2 * j + 1).to_u64()] - t * dy
+            if ex * ex + ey * ey < bound && nova.pele.hypot([ex, ey]) < limit { return true }
+        }
+    }
+    false
+}
+
+priv fn assign_tracks_near(a: i64, b: i64, height: f64, limit: f64, to: [f64], from: [f64], mut line_a: [f64], mut line_b: [f64]) -> bool {
+    let h = (height / 2.0).maximum(height - 2.0 * LEVEL_LEAD)
+    assign_tracks_sample(a, h, mut line_a, to, from)
+    assign_tracks_sample(b, h, mut line_b, to, from)
+    assign_tracks_reaches(line_a, line_b, limit) || assign_tracks_reaches(line_b, line_a, limit)
+}
+
+/// straighten moves the bends in ranks that hold only bends onto the straight line between the
+/// nearest points of their edges that are held in place, and marks the ones that can be left out
+/// of the route. `firstDummy` and `span` give each edge's run of bends, one in every rank. `sep`
+/// is the room kept between the bends of twin edges, or 0 to leave those out as well.
+priv fn straighten(g: Graph, mut xs: [f64], empty: [u8], first_dummy: [i64], span: [i64], sep: f64, mut on_line: [u8]) fails { nova.pele.Error } {
+    let max_rank = g.max_rank
+    let ef = g.ef
+    let et = g.et
+    let efd = g.efd
+    let etd = g.etd
+    let succ_start = g.succ_start
+    let succ_e = g.succ_e
+    let pred_start = g.pred_start
+    let pred_e = g.pred_e
+    let layer_start = g.layer_start
+    let order = g.order
+    let want: Vec<f64> = Vec.filled(xs.len().to_i64().to_u64(), 0.0f64)
+    // The points that each bend's edge runs between, across the ranks that hold only bends.
+    let from: Vec<f64> = Vec.filled(xs.len().to_i64().to_u64(), 0.0f64)
+    let to: Vec<f64> = Vec.filled(xs.len().to_i64().to_u64(), 0.0f64)
+    for ei in 0..first_dummy.len() {
+        let d0 = first_dummy[ei]
+        if d0 < 0 { continue }
+        let end = d0 + span[ei] - 1
+        // A bend's rank is its place in the run, counted from the rank after the edge's first node.
+        let base = g.rank[d0.to_u64()]
+        let d = d0
+        while d < end {
+            if empty[(base + d - d0).to_u64()] == 0 {
+                d += 1
+                continue
+            }
+            let last = d
+            while last + 1 < end && empty[(base + last + 1 - d0).to_u64()] != 0 {
+                last += 1
+            }
+            let above = pred_e[pred_start[d.to_u64()].to_u64()]
+            let below = succ_e[succ_start[last.to_u64()].to_u64()]
+            let x0 = xs[ef[above.to_u64()].to_u64()] + efd[above.to_u64()]
+            let x1 = xs[et[below.to_u64()].to_u64()] + etd[below.to_u64()]
+            let steps = (last - d + 2).to_f64()
+            for k in d..=last {
+                want[k.to_u64()] = x0 + (x1 - x0) * (k - d + 1).to_f64() / steps
+                from[k.to_u64()] = x0
+                to[k.to_u64()] = x1
+            }
+            d = last
+            d += 1
+        }
+    }
+    // Nothing in such a rank is in a bend's way, so each one goes onto its line and out of the
+    // route. Only twins stay: bends of edges that run between the same two points, which would
+    // otherwise be drawn as one. They take places a little apart, around the line.
+    let twins: Vec<i64> = []
+    for r in 1..max_rank {
+        nova.pele.check_canceled()?
+        if empty[r.to_u64()] == 0 { continue }
+        let s = layer_start[r.to_u64()]
+        let end = layer_start[(r + 1).to_u64()]
+        let row = order[s.to_u64()..end.to_u64()].to_vec()
+        row.sort_by { a, b =>
+            let c = sign(from[a.to_u64()] - from[b.to_u64()])
+            if c != 0 { return nova.pele.ordering(c) }
+            let c = sign(to[a.to_u64()] - to[b.to_u64()])
+            if c != 0 { return nova.pele.ordering(c) }
+            nova.pele.ordering(a - b)
+        }
+        let i: i64 = 0
+        while i < row.len().to_i64() {
+            twins.truncate(0)
+            let j = i
+            while j < row.len().to_i64() && (from[row[j.to_u64()].to_u64()] - from[row[i.to_u64()].to_u64()]).abs() < 1.0 && (to[row[j.to_u64()].to_u64()] - to[row[i.to_u64()].to_u64()]).abs() < 1.0 {
+                twins.push(row[j.to_u64()])
+                j += 1
+            }
+            // The twins keep the order the rank gave them, so that two edges do not swap sides on the way.
+            twins.sort_by { a, b => nova.pele.ordering(g.pos[a.to_u64()] - g.pos[b.to_u64()]) }
+            for k in 0..twins.len().to_i64() {
+                let d = twins[k.to_u64()]
+                xs[d.to_u64()] = want[d.to_u64()] + (k.to_f64() - (twins.len().to_i64() - 1).to_f64() / 2.0) * sep
+                if twins.len().to_i64() == 1 || sep == 0.0 { on_line[d.to_u64()] = 1 }
+            }
+            i = j
+        }
+    }
+}
+
+/// past_labels leaves out a bend in a rank that holds labels and bends but no nodes, where the
+/// edge would pass clear of every label anyway. Such a bend is there to take its edge straight
+/// through between the labels; without it the edge turns in the whole height between the ranks
+/// on either side.
+priv fn past_labels(g: Graph, mut xs: [f64], first_dummy: [i64], span: [i64], clear: f64, mut on_line: [u8]) fails { nova.pele.Error } {
+    let max_rank = g.max_rank
+    let w = g.w
+    let all_kind = g.kind
+    let rank = g.rank
+    let ef = g.ef
+    let et = g.et
+    let efd = g.efd
+    let etd = g.etd
+    let succ_start = g.succ_start
+    let succ_e = g.succ_e
+    let pred_start = g.pred_start
+    let pred_e = g.pred_e
+    let layer_start = g.layer_start
+    let order = g.order
+    let labelled: Vec<u8> = Vec.filled((max_rank + 1).to_u64(), 0u8)
+    let any = false
+    for r in 1..max_rank {
+        let labels = false
+        let others = false
+        for i in layer_start[r.to_u64()].to_u64()..layer_start[(r + 1).to_u64()].to_u64() {
+            let kind = all_kind[order[i].to_u64()]
+            if kind == 2 {
+                labels = true
+            } else if kind != 1 {
+                others = true
+            }
+        }
+        if labels && !others {
+            labelled[r.to_u64()] = 1
+            any = true
+        }
+    }
+    if !any { return }
+    for ei in 0..first_dummy.len() {
+        nova.pele.check_canceled()?
+        let d0 = first_dummy[ei]
+        if d0 < 0 { continue }
+        let d = d0
+        let end = d0 + span[ei] - 1
+        while d < end {
+            if all_kind[d.to_u64()] != 1 || labelled[rank[d.to_u64()].to_u64()] == 0 {
+                d += 1
+                continue
+            }
+            // The points on either side that the edge is held at, past any bends already left out.
+            let first = d
+            let last = d
+            while first > d0 && on_line[(first - 1).to_u64()] != 0 {
+                first -= 1
+            }
+            while last + 1 < end && on_line[(last + 1).to_u64()] != 0 {
+                last += 1
+            }
+            let above = pred_e[pred_start[first.to_u64()].to_u64()]
+            let below = succ_e[succ_start[last.to_u64()].to_u64()]
+            let from = xs[ef[above.to_u64()].to_u64()] + efd[above.to_u64()]
+            let to = xs[et[below.to_u64()].to_u64()] + etd[below.to_u64()]
+            let lo = from.minimum(to) - clear
+            let hi = from.maximum(to) + clear
+            let free = true
+            let r = rank[d.to_u64()]
+            let i = layer_start[r.to_u64()]
+            while free && i < layer_start[(r + 1).to_u64()] {
+                let label = order[i.to_u64()]
+                if all_kind[label.to_u64()] == 2 && xs[label.to_u64()] + w[label.to_u64()] / 2.0 > lo && xs[label.to_u64()] - w[label.to_u64()] / 2.0 < hi {
+                    free = false
+                }
+                i += 1
+            }
+            if !free {
+                d += 1
+                continue
+            }
+            on_line[d.to_u64()] = 1
+            // The bends left out between the two points lie on the line between them.
+            let steps = (last - first + 2).to_f64()
+            for k in first..=last {
+                xs[k.to_u64()] = from + (to - from) * (k - first + 1).to_f64() / steps
+            }
+            d += 1
+        }
+    }
+}
+
+/// reduce_crossings returns the final crossings and the crossings before grouping or reordering.
+priv fn reduce_crossings(mut g: Graph, nodes: [LNode]) -> (i64, i64) fails { nova.pele.Error } {
+    let n = g.n
+    let real = g.real
+    let max_rank = g.max_rank
+    let w = g.w
+    let ef = g.ef
+    let efd = g.efd
+    let pred_start = g.pred_start
+    let pred_e = g.pred_e
+    let layer_start = g.layer_start
+    let offsets = g.offsets
+    let fixed = g.fixed
+    let grp = g.grp
+    let group_parent = g.group_parent
+    let widest: i64 = 0
+    for r in 0..=max_rank {
+        widest = std.num.max<i64>(widest, layer_start[(r + 1).to_u64()] - layer_start[r.to_u64()])
+    }
+    if widest < 2 { return (0, 0) }
+    // With offsets, edges that reach one node at different offsets take separate places along it.
+    let place: Vec<i64> = []
+    if offsets { place = Vec.filled(ef.len().to_i64().to_u64(), 0i64) }
+    // Local offset indices and counts do not depend on node order.
+    let place_in: Vec<i64> = []
+    let places: Vec<i64> = []
+    let mixed: Vec<u8> = []
+    let leaving = g.succ_e.clone()
+    if !place.is_empty() {
+        place_in = Vec.filled(ef.len().to_i64().to_u64(), 0i64)
+        places = Vec.filled(n.to_u64(), 0i64)
+        mixed = Vec.filled(n.to_u64(), 0u8)
+        leaving = g.succ_e.clone()
+        let arriving = pred_e.clone()
+        for v in 0..n {
+            places[v.to_u64()] = 1
+            if reduce_crossings_by_offset(mut arriving, pred_start[v.to_u64()], pred_start[(v + 1).to_u64()], g.etd) {
+                for k in pred_start[v.to_u64()] + 1..pred_start[(v + 1).to_u64()] {
+                    if g.etd[arriving[k.to_u64()].to_u64()] != g.etd[arriving[(k - 1).to_u64()].to_u64()] {
+                        places[v.to_u64()] += 1
+                    }
+                    place_in[arriving[k.to_u64()].to_u64()] = places[v.to_u64()] - 1
+                }
+            }
+            if reduce_crossings_by_offset(mut leaving, g.succ_start[v.to_u64()], g.succ_start[(v + 1).to_u64()], efd) {
+                mixed[v.to_u64()] = 1
+            }
+        }
+    }
+    let size: i64 = 1
+    let limit = widest
+    if !place.is_empty() { limit = widest + ef.len().to_i64() }
+    while size < limit {
+        size <<= 1
+    }
+    let tree: Vec<i64> = Vec.filled((2 * size).to_u64(), 0i64)
+    let targets: Vec<i64> = Vec.filled(ef.len().to_i64().to_u64(), 0i64)
+    // Sort equal-offset edges by destination to avoid counting shared endpoints as crossings.
+    let declared = reduce_crossings_count(max_rank, layer_start, mut place, g.order, pred_start, pred_e, place_in, places, g.succ_start, mut targets, leaving, g.pos, g.et, g.succ_e, mixed, efd, mut tree)
+    let bary: Vec<f64> = Vec.filled(n.to_u64(), 0.0f64)
+    let moving: Vec<i64> = Vec.filled(widest.to_u64(), 0i64)
+    let spare: Vec<i64> = Vec.filled(widest.to_u64(), 0i64)
+    // Keep groups contiguous, ordering each by its mean key.
+    let groups = group_parent.len().to_i64()
+    let depth: Vec<i64> = Vec.filled(groups.to_u64(), 0i64)
+    for gr in 0..groups {
+        let p = gr
+        while p >= 0 {
+            depth[gr.to_u64()] += 1
+            p = group_parent[p.to_u64()]
+        }
+    }
+    let group_sum: Vec<f64> = Vec.filled(groups.to_u64(), 0.0f64)
+    let group_count: Vec<i64> = Vec.filled(groups.to_u64(), 0i64)
+    let group_first: Vec<i64> = Vec.filled(groups.to_u64(), 0i64)
+    // Compare siblings in their nearest common group; group items use n + group ID.
+    if !grp.is_empty() {
+        let at: Vec<f64> = Vec.filled(n.to_u64(), 0.0f64)
+        for r in 0..=max_rank {
+            for i in layer_start[r.to_u64()]..layer_start[(r + 1).to_u64()] {
+                at[g.order[i.to_u64()].to_u64()] = (i - layer_start[r.to_u64()]).to_f64()
+            }
+            reduce_crossings_arrange(r, at, layer_start, grp, mut g.order, group_parent, mut group_sum, mut group_count, mut group_first, n, mut g.pos, depth)
+        }
+    }
+    let best = declared
+    if !grp.is_empty() {
+        best = reduce_crossings_count(max_rank, layer_start, mut place, g.order, pred_start, pred_e, place_in, places, g.succ_start, mut targets, leaving, g.pos, g.et, g.succ_e, mixed, efd, mut tree)
+    }
+    if best == 0 { return (0, declared) }
+    let best_order = g.order.clone()
+    // Require improvements over both the grouped and ungrouped starting orders.
+    let start = std.num.min<i64>(best, declared)
+    // Preserve relative position when there are no neighbours in the adjacent rank.
+    // How many pairs of nodes in one rank are not in the order they were given.
+    // Adjacent swaps can remove crossings missed by barycenter sweeps.
+    // Crossings between a and b, assuming a is left of b.
+    // The sweeps are run twice from the same start, going down first and going up first. They
+    // often end with as few crossings either way but a different order, and then the one that
+    // keeps more of the nodes in the order they were given is the less surprising.
+    // Only for graphs small enough to be read node by node: a second run costs as much as the first.
+    let initial = g.order.clone()
+    let small = n <= 600
+    let chosen = best_order.clone()
+    let chosen_out: i64 = std.i64.MAX
+    let attempts: i64 = 1
+    if small { attempts = 2 }
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            nova.pele.copy_into(mut g.order, 0, initial)
+            reduce_crossings_settle_positions(max_rank, layer_start, mut g.pos, g.order)
+        }
+        let found = start
+        let found_order = initial.clone()
+        let i: i64 = 0
+        let stale: i64 = 0
+        while stale < 4 && i < MAX_SWEEPS {
+            nova.pele.check_canceled()?
+            reduce_crossings_sweep((i + attempt) % 2 == 0, i % 4 >= 2, g.succ_start, g.succ_e, g.et, g.etd, pred_start, pred_e, ef, efd, max_rank, fixed, layer_start, mut g.order, real, nodes, mut bary, mut moving, grp, mut g.pos, offsets, w, group_parent, mut group_sum, mut group_count, mut group_first, n, depth, mut spare)
+            let c = reduce_crossings_count(max_rank, layer_start, mut place, g.order, pred_start, pred_e, place_in, places, g.succ_start, mut targets, leaving, g.pos, g.et, g.succ_e, mixed, efd, mut tree)
+            if c < found {
+                found = c
+                nova.pele.copy_into(mut found_order, 0, g.order)
+                stale = 0
+                if c == 0 { break }
+            }
+            i = i + 1
+            stale = stale + 1
+        }
+        nova.pele.copy_into(mut g.order, 0, found_order)
+        if small && found > 0 {
+            reduce_crossings_settle_positions(max_rank, layer_start, mut g.pos, g.order)
+            reduce_crossings_transpose(max_rank, fixed, layer_start, mut g.order, real, nodes, grp, pred_start, g.et, g.etd, ef, efd, offsets, w, mut g.pos, pred_e, g.succ_start, g.succ_e)?
+            let c = reduce_crossings_count(max_rank, layer_start, mut place, g.order, pred_start, pred_e, place_in, places, g.succ_start, mut targets, leaving, g.pos, g.et, g.succ_e, mixed, efd, mut tree)
+            if c < found {
+                found = c
+                nova.pele.copy_into(mut found_order, 0, g.order)
+            }
+        }
+        let out: i64 = 0
+        if small { out = reduce_crossings_out_of_order(max_rank, layer_start, g.order, real) }
+        if attempt == 0 || found < best || found == best && out < chosen_out {
+            best = found
+            chosen = found_order
+            chosen_out = out
+        }
+    }
+    nova.pele.copy_into(mut g.order, 0, chosen)
+    reduce_crossings_settle_positions(max_rank, layer_start, mut g.pos, g.order)
+    nova.pele.copy_into(mut best_order, 0, chosen)
+    // The retained grouped order may exceed the ungrouped threshold; recount it.
+    if !grp.is_empty() {
+        best = reduce_crossings_count(max_rank, layer_start, mut place, g.order, pred_start, pred_e, place_in, places, g.succ_start, mut targets, leaving, g.pos, g.et, g.succ_e, mixed, efd, mut tree)
+    }
+    // A drawing and its mirror image cross as often too. Of those two, likewise.
+    if !small { return (best, declared) }
+    for i in 0..real.to_u64() {
+        if nodes[i].pin != 0.0 { return (best, declared) }
+    }
+    if chosen_out == 0 || fixed[0] != 0 || fixed[max_rank.to_u64()] != 0 { return (best, declared) }
+    for r in 0..=max_rank {
+        let part = g.order.slice_mut(layer_start[r.to_u64()].to_u64(), layer_start[(r + 1).to_u64()].to_u64())
+        nova.pele.reverse(mut part)
+    }
+    reduce_crossings_settle_positions(max_rank, layer_start, mut g.pos, g.order)
+    if reduce_crossings_count(max_rank, layer_start, mut place, g.order, pred_start, pred_e, place_in, places, g.succ_start, mut targets, leaving, g.pos, g.et, g.succ_e, mixed, efd, mut tree) > best || reduce_crossings_out_of_order(max_rank, layer_start, g.order, real) >= chosen_out {
+        nova.pele.copy_into(mut g.order, 0, best_order)
+    }
+    (best, declared)
+}
+
+priv fn reduce_crossings_by_offset(mut list: Vec<i64>, from: i64, to: i64, dx: [f64]) -> bool {
+    for k in (from + 1).to_u64()..to.to_u64() {
+        if dx[list[k].to_u64()] == dx[list[from.to_u64()].to_u64()] { continue }
+        let part = list.slice_mut(from.to_u64(), to.to_u64())
+        part.sort_by { a, b => nova.pele.ordering(sign(dx[a.to_u64()] - dx[b.to_u64()])) }
+        return true
+    }
+    false
+}
+
+priv fn reduce_crossings_count(max_rank: i64, layer_start: [i64], mut place: [i64], order: [i64], pred_start: [i64], pred_e: [i64], place_in: [i64], places: [i64], succ_start: [i64], mut targets: Vec<i64>, leaving: [i64], pos: [i64], et: [i64], succ_e: [i64], mixed: [u8], efd: [f64], mut tree: [i64]) -> i64 {
+    let total: i64 = 0
+    for r in 0..max_rank {
+        let south_len = layer_start[(r + 2).to_u64()] - layer_start[(r + 1).to_u64()]
+        if !place.is_empty() {
+            let next: i64 = 0
+            for i in layer_start[(r + 1).to_u64()].to_u64()..layer_start[(r + 2).to_u64()].to_u64() {
+                let v = order[i]
+                for k in pred_start[v.to_u64()].to_u64()..pred_start[(v + 1).to_u64()].to_u64() {
+                    place[pred_e[k].to_u64()] = next + place_in[pred_e[k].to_u64()]
+                }
+                next += places[v.to_u64()]
+            }
+            south_len = next
+        }
+        if south_len < 2 { continue }
+        let t: i64 = 0
+        for i in layer_start[r.to_u64()].to_u64()..layer_start[(r + 1).to_u64()].to_u64() {
+            let v = order[i]
+            let from = succ_start[v.to_u64()]
+            let to = succ_start[(v + 1).to_u64()]
+            let t0 = t
+            for k in from.to_u64()..to.to_u64() {
+                if !place.is_empty() {
+                    targets[t.to_u64()] = place[leaving[k].to_u64()]
+                } else {
+                    targets[t.to_u64()] = pos[et[succ_e[k].to_u64()].to_u64()]
+                }
+                t += 1
+            }
+            let d = t - t0
+            if d < 2 { continue }
+            if !place.is_empty() && mixed[v.to_u64()] != 0 {
+                // Sort equal-offset edges by destination to avoid counting shared endpoints as crossings.
+                for a in t0 + 1..t {
+                    let item = targets[a.to_u64()]
+                    let dx = efd[leaving[(from + a - t0).to_u64()].to_u64()]
+                    let b = a - 1
+                    while b >= t0 && efd[leaving[(from + b - t0).to_u64()].to_u64()] == dx && targets[b.to_u64()] > item {
+                        targets[(b + 1).to_u64()] = targets[b.to_u64()]
+                        b -= 1
+                    }
+                    targets[(b + 1).to_u64()] = item
+                }
+            } else if d <= 12 {
+                for a in t0 + 1..t {
+                    let item = targets[a.to_u64()]
+                    let b = a - 1
+                    while b >= t0 && targets[b.to_u64()] > item {
+                        targets[(b + 1).to_u64()] = targets[b.to_u64()]
+                        b -= 1
+                    }
+                    targets[(b + 1).to_u64()] = item
+                }
+            } else {
+                let part = targets.slice_mut(t0.to_u64(), t.to_u64())
+                part.sort()
+            }
+        }
+        if t < 2 { continue }
+        let leaves: i64 = 1
+        while leaves < south_len {
+            leaves <<= 1
+        }
+        for i in 0..(2 * leaves).to_u64() { tree[i] = 0 }
+        for k in 0..t.to_u64() {
+            let i = targets[k] + leaves
+            tree[i.to_u64()] += 1
+            while i > 1 {
+                if i & 1 == 0 { total += tree[(i + 1).to_u64()] }
+                i >>= 1
+                tree[i.to_u64()] += 1
+            }
+        }
+    }
+    total
+}
+
+priv fn reduce_crossings_arrange(r: i64, key: [f64], layer_start: [i64], grp: [i64], mut order: [i64], group_parent: [i64], mut group_sum: [f64], mut group_count: [i64], mut group_first: [i64], n: i64, mut pos: [i64], depth: [i64]) {
+    let s = layer_start[r.to_u64()]
+    let e = layer_start[(r + 1).to_u64()]
+    for i in s.to_u64()..e.to_u64() {
+        let gr = grp[order[i].to_u64()]
+        while gr >= 0 {
+            group_sum[gr.to_u64()] = 0.0
+            group_count[gr.to_u64()] = 0
+            gr = group_parent[gr.to_u64()]
+        }
+    }
+    for i in s..e {
+        let v = order[i.to_u64()]
+        let gr = grp[v.to_u64()]
+        while gr >= 0 {
+            if group_count[gr.to_u64()] == 0 { group_first[gr.to_u64()] = i }
+            group_sum[gr.to_u64()] += key[v.to_u64()]
+            group_count[gr.to_u64()] += 1
+            gr = group_parent[gr.to_u64()]
+        }
+    }
+    // Compare siblings in their nearest common group; group items use n + group ID.
+    let row = order[s.to_u64()..e.to_u64()].to_vec()
+    row.sort_by { a, b => nova.pele.ordering(reduce_crossings_compare(a, b, grp, depth, n, group_parent, group_sum, group_count, key, group_first, s, pos)) }
+    nova.pele.copy_into(mut order, s.to_u64(), row)
+    for i in s..e {
+        pos[order[i.to_u64()].to_u64()] = i - s
+    }
+}
+
+priv fn reduce_crossings_value(item: i64, n: i64, group_sum: [f64], group_count: [i64], key: [f64]) -> f64 {
+    if item >= n { return group_sum[(item - n).to_u64()] / group_count[(item - n).to_u64()].to_f64() }
+    key[item.to_u64()]
+}
+
+priv fn reduce_crossings_first(item: i64, n: i64, group_first: [i64], s: i64, pos: [i64]) -> i64 {
+    if item >= n { return group_first[(item - n).to_u64()] }
+    s + pos[item.to_u64()]
+}
+
+priv fn reduce_crossings_compare(a: i64, b: i64, grp: [i64], depth: [i64], n: i64, group_parent: [i64], group_sum: [f64], group_count: [i64], key: [f64], group_first: [i64], s: i64, pos: [i64]) -> i64 {
+    let ia = a
+    let ib = b
+    let ca = grp[a.to_u64()]
+    let cb = grp[b.to_u64()]
+    let da: i64 = 0
+    if ca >= 0 { da = depth[ca.to_u64()] }
+    let db: i64 = 0
+    if cb >= 0 { db = depth[cb.to_u64()] }
+    while da > db {
+        ia = n + ca
+        ca = group_parent[ca.to_u64()]
+        da -= 1
+    }
+    while db > da {
+        ib = n + cb
+        cb = group_parent[cb.to_u64()]
+        db -= 1
+    }
+    while ca != cb {
+        ia = n + ca
+        ca = group_parent[ca.to_u64()]
+        ib = n + cb
+        cb = group_parent[cb.to_u64()]
+    }
+    let c = sign(reduce_crossings_value(ia, n, group_sum, group_count, key) - reduce_crossings_value(ib, n, group_sum, group_count, key))
+    if c != 0 { return c }
+    reduce_crossings_first(ia, n, group_first, s, pos) - reduce_crossings_first(ib, n, group_first, s, pos)
+}
+
+priv fn reduce_crossings_sweep(down: bool, bias_right: bool, succ_start: [i64], succ_e: [i64], et: [i64], etd: [f64], pred_start: [i64], pred_e: [i64], ef: [i64], efd: [f64], max_rank: i64, fixed: [u8], layer_start: [i64], mut order: [i64], real: i64, nodes: [LNode], mut bary: [f64], mut moving: [i64], grp: [i64], mut pos: [i64], offsets: bool, w: [f64], group_parent: [i64], mut group_sum: [f64], mut group_count: [i64], mut group_first: [i64], n: i64, depth: [i64], mut spare: [i64]) {
+    let start = if down { pred_start[..] } else { succ_start[..] }
+    let list = if down { pred_e[..] } else { succ_e[..] }
+    let other = if down { ef[..] } else { et[..] }
+    let other_dx = if down { efd[..] } else { etd[..] }
+    for step in 1..=max_rank {
+        let r = max_rank - step
+        if down { r = step }
+        if fixed[r.to_u64()] != 0 { continue }
+        let s = layer_start[r.to_u64()]
+        let e = layer_start[(r + 1).to_u64()]
+        let movable: i64 = 0
+        for i in s..e {
+            let v = order[i.to_u64()]
+            let pin: f64 = 0.0
+            if v < real { pin = nodes[v.to_u64()].pin }
+            if pin != 0.0 {
+                bary[v.to_u64()] = pin * 1000000000.0
+                moving[movable.to_u64()] = v
+                movable += 1
+                continue
+            }
+            let from = start[v.to_u64()]
+            let to = start[(v + 1).to_u64()]
+            if from == to {
+                if !grp.is_empty() {
+                    // Preserve relative position when there are no neighbours in the adjacent rank.
+                    let across = layer_start[(r + 2).to_u64()] - layer_start[(r + 1).to_u64()]
+                    if down { across = layer_start[r.to_u64()] - layer_start[(r - 1).to_u64()] }
+                    bary[v.to_u64()] = ((i - s) * across).to_f64() / (e - s).to_f64()
+                    continue
+                }
+                bary[v.to_u64()] = -1.0
+                continue
+            }
+            let sum: f64 = 0.0
+            for k in from.to_u64()..to.to_u64() {
+                let u = other[list[k].to_u64()]
+                sum += pos[u.to_u64()].to_f64()
+                if offsets && w[u.to_u64()] > 0.0 { sum += other_dx[list[k].to_u64()] / w[u.to_u64()] }
+            }
+            bary[v.to_u64()] = sum / (to - from).to_f64()
+            moving[movable.to_u64()] = v
+            movable += 1
+        }
+        if !grp.is_empty() {
+            reduce_crossings_arrange(r, bary, layer_start, grp, mut order, group_parent, mut group_sum, mut group_count, mut group_first, n, mut pos, depth)
+            continue
+        }
+        if movable < 2 { continue }
+        sort_by_bary(mut moving, movable, bary, pos, bias_right, mut spare)
+        let k: i64 = 0
+        for i in s.to_u64()..e.to_u64() {
+            if bary[order[i].to_u64()] != -1.0 {
+                order[i] = moving[k.to_u64()]
+                k += 1
+            }
+        }
+        for i in s..e {
+            pos[order[i.to_u64()].to_u64()] = i - s
+        }
+    }
+}
+
+priv fn reduce_crossings_out_of_order(max_rank: i64, layer_start: [i64], order: [i64], real: i64) -> i64 {
+    let total: i64 = 0
+    for r in 0..=max_rank {
+        for i in layer_start[r.to_u64()]..layer_start[(r + 1).to_u64()] {
+            if order[i.to_u64()] >= real { continue }
+            for j in (i + 1).to_u64()..layer_start[(r + 1).to_u64()].to_u64() {
+                if order[j] < order[i.to_u64()] { total += 1 }
+            }
+        }
+    }
+    total
+}
+
+priv fn reduce_crossings_settle_positions(max_rank: i64, layer_start: [i64], mut pos: [i64], order: [i64]) {
+    for r in 0..=max_rank {
+        for i in layer_start[r.to_u64()]..layer_start[(r + 1).to_u64()] {
+            pos[order[i.to_u64()].to_u64()] = i - layer_start[r.to_u64()]
+        }
+    }
+}
+
+priv fn reduce_crossings_pin_of(v: i64, real: i64, nodes: [LNode]) -> f64 {
+    if v < real { return nodes[v.to_u64()].pin }
+    0.0
+}
+
+priv fn reduce_crossings_at(e: i64, up: bool, et: [i64], etd: [f64], ef: [i64], efd: [f64], offsets: bool, w: [f64], pos: [i64]) -> f64 {
+    let u = et[e.to_u64()]
+    let dx = etd[e.to_u64()]
+    if up {
+        u = ef[e.to_u64()]
+        dx = efd[e.to_u64()]
+    }
+    if offsets && w[u.to_u64()] > 0.0 { return pos[u.to_u64()].to_f64() + dx / w[u.to_u64()] }
+    pos[u.to_u64()].to_f64()
+}
+
+priv fn reduce_crossings_between(a: i64, b: i64, pred_start: [i64], et: [i64], etd: [f64], ef: [i64], efd: [f64], offsets: bool, w: [f64], pos: [i64], pred_e: [i64], succ_start: [i64], succ_e: [i64]) -> i64 {
+    let c: i64 = 0
+    for k in pred_start[a.to_u64()].to_u64()..pred_start[(a + 1).to_u64()].to_u64() {
+        let x = reduce_crossings_at(pred_e[k], true, et, etd, ef, efd, offsets, w, pos)
+        for j in pred_start[b.to_u64()].to_u64()..pred_start[(b + 1).to_u64()].to_u64() {
+            if x > reduce_crossings_at(pred_e[j], true, et, etd, ef, efd, offsets, w, pos) { c += 1 }
+        }
+    }
+    for k in succ_start[a.to_u64()].to_u64()..succ_start[(a + 1).to_u64()].to_u64() {
+        let x = reduce_crossings_at(succ_e[k], false, et, etd, ef, efd, offsets, w, pos)
+        for j in succ_start[b.to_u64()].to_u64()..succ_start[(b + 1).to_u64()].to_u64() {
+            if x > reduce_crossings_at(succ_e[j], false, et, etd, ef, efd, offsets, w, pos) { c += 1 }
+        }
+    }
+    c
+}
+
+priv fn reduce_crossings_transpose(max_rank: i64, fixed: [u8], layer_start: [i64], mut order: [i64], real: i64, nodes: [LNode], grp: [i64], pred_start: [i64], et: [i64], etd: [f64], ef: [i64], efd: [f64], offsets: bool, w: [f64], mut pos: [i64], pred_e: [i64], succ_start: [i64], succ_e: [i64]) fails { nova.pele.Error } {
+    for pass in 0..8 {
+        nova.pele.check_canceled()?
+        let improved = false
+        for r in 0..=max_rank {
+            if fixed[r.to_u64()] != 0 { continue }
+            let s = layer_start[r.to_u64()]
+            let i = s
+            while i + 1 < layer_start[(r + 1).to_u64()] {
+                let a = order[i.to_u64()]
+                let b = order[(i + 1).to_u64()]
+                if reduce_crossings_pin_of(a, real, nodes) != reduce_crossings_pin_of(b, real, nodes) || !grp.is_empty() && grp[a.to_u64()] != grp[b.to_u64()] {
+                    i += 1
+                    continue
+                }
+                if reduce_crossings_between(b, a, pred_start, et, etd, ef, efd, offsets, w, pos, pred_e, succ_start, succ_e) >= reduce_crossings_between(a, b, pred_start, et, etd, ef, efd, offsets, w, pos, pred_e, succ_start, succ_e) {
+                    i += 1
+                    continue
+                }
+                order[i.to_u64()] = b
+                order[(i + 1).to_u64()] = a
+                pos[b.to_u64()] = i - s
+                pos[a.to_u64()] = i + 1 - s
+                improved = true
+                i += 1
+            }
+        }
+        if !improved { break }
+    }
+}
+
+/// half_room is half the room a node, bend or port takes across the flow, with its share of the
+/// gap beside it. A port on a group's border is a point that an edge passes through, and needs no
+/// more than a bend.
+priv fn half_room(g: Graph, opt: LayeredOptions, v: i64) -> f64 {
+    let sep = opt.edge_sep
+    if g.kind[v.to_u64()] == 0 { sep = opt.node_sep }
+    g.w[v.to_u64()] / 2.0 + sep / 2.0
+}
+
+/// position is Brandes-Köpf horizontal coordinate assignment: four aligned layouts, balanced.
+priv fn position(mut g: Graph, opt: LayeredOptions) -> Vec<f64> fails { nova.pele.Error } {
+    let n = g.n
+    let max_rank = g.max_rank
+    let all_w = g.w
+    let kind = g.kind
+    let ef = g.ef
+    let pred_start = g.pred_start
+    let layer_start = g.layer_start
+    let order = g.order
+    let pos = g.pos
+    let segments = ef.len().to_i64()
+    let gap: Vec<f64> = Vec.filled(n.to_u64(), 0.0f64)
+    for i in 0..n {
+        gap[i.to_u64()] = half_room(g, opt, i)
+    }
+    // Neighbours in left-to-right order, so the medians can be read off directly.
+    let key: Vec<i64> = Vec.filled(segments.to_u64(), 0i64)
+    for e in 0..segments.to_u64() {
+        key[e] = pos[g.et[e].to_u64()]
+    }
+    for v in 0..n {
+        if g.succ_start[(v + 1).to_u64()] - g.succ_start[v.to_u64()] > 1 {
+            sort_range_int(mut g.succ_e, g.succ_start[v.to_u64()], g.succ_start[(v + 1).to_u64()], key)
+        }
+    }
+    for e in 0..segments.to_u64() {
+        key[e] = pos[ef[e].to_u64()]
+    }
+    for v in 0..n {
+        if pred_start[(v + 1).to_u64()] - pred_start[v.to_u64()] > 1 {
+            sort_range_int(mut g.pred_e, pred_start[v.to_u64()], pred_start[(v + 1).to_u64()], key)
+        }
+    }
+    // An edge between two real nodes may not cross a dummy-to-dummy segment; mark those that would.
+    let conflict: Vec<u8> = Vec.filled(segments.to_u64(), 0u8)
+    for r in 1..=max_rank {
+        nova.pele.check_canceled()?
+        let prev_len = layer_start[r.to_u64()] - layer_start[(r - 1).to_u64()]
+        let s = layer_start[r.to_u64()]
+        let end = layer_start[(r + 1).to_u64()]
+        let k0: i64 = 0
+        let scan = s
+        for i in s..end {
+            let v = order[i.to_u64()]
+            let inner: i64 = -1
+            if is_dummy(kind[v.to_u64()]) {
+                let u = ef[g.pred_e[pred_start[v.to_u64()].to_u64()].to_u64()]
+                if is_dummy(kind[u.to_u64()]) { inner = u }
+            }
+            let k1 = prev_len
+            if inner >= 0 { k1 = pos[inner.to_u64()] }
+            if inner >= 0 || i == end - 1 {
+                for j in scan.to_u64()..=i.to_u64() {
+                    let w = order[j]
+                    let w_dummy = is_dummy(kind[w.to_u64()])
+                    for k in pred_start[w.to_u64()].to_u64()..pred_start[(w + 1).to_u64()].to_u64() {
+                        let e = g.pred_e[k]
+                        let up = pos[ef[e.to_u64()].to_u64()]
+                        if (up < k0 || k1 < up) && !(w_dummy && is_dummy(kind[ef[e.to_u64()].to_u64()])) {
+                            conflict[e.to_u64()] = 1
+                        }
+                    }
+                }
+                scan = i + 1
+                k0 = k1
+            }
+        }
+    }
+    let results: Vec<Vec<f64>> = []
+    let root: Vec<i64> = Vec.filled(n.to_u64(), 0i64)
+    let align: Vec<i64> = Vec.filled(n.to_u64(), 0i64)
+    // Offset of each node from its block's root, so that aligned edges meet at their attachment points.
+    let shift: Vec<f64> = Vec.filled(n.to_u64(), 0.0f64)
+    let e_from: Vec<i64> = Vec.filled(n.to_u64(), 0i64)
+    let e_to: Vec<i64> = Vec.filled(n.to_u64(), 0i64)
+    let e_w: Vec<f64> = Vec.filled(n.to_u64(), 0.0f64)
+    let indeg: Vec<i64> = Vec.filled(n.to_u64(), 0i64)
+    let out_start: Vec<i64> = Vec.filled((n + 1).to_u64(), 0i64)
+    let out_e: Vec<i64> = Vec.filled(n.to_u64(), 0i64)
+    let fill: Vec<i64> = Vec.filled(n.to_u64(), 0i64)
+    let topo: Vec<i64> = Vec.filled(n.to_u64(), 0i64)
+    for variant in 0i64..4 {
+        nova.pele.check_canceled()?
+        let up = variant < 2
+        let right = variant & 1 == 1
+        let start = if up { pred_start[..] } else { g.succ_start[..] }
+        let list = if up { g.pred_e[..] } else { g.succ_e[..] }
+        let other = if up { ef[..] } else { g.et[..] }
+        let own_dx = if up { g.etd[..] } else { g.efd[..] }
+        let other_dx = if up { g.efd[..] } else { g.etd[..] }
+        for i in 0..n {
+            root[i.to_u64()] = i
+            align[i.to_u64()] = i
+            shift[i.to_u64()] = 0.0
+        }
+        for step in 0..=max_rank {
+            let r = max_rank - step
+            if up { r = step }
+            let s = layer_start[r.to_u64()]
+            let end = layer_start[(r + 1).to_u64()]
+            let adjacent = r + 1
+            if up { adjacent = r - 1 }
+            let adjacent_last: i64 = 0
+            if adjacent >= 0 && adjacent <= max_rank {
+                adjacent_last = layer_start[(adjacent + 1).to_u64()] - layer_start[adjacent.to_u64()] - 1
+            }
+            let prev_idx: i64 = -1
+            let i = s
+            let last = end
+            let inc: i64 = 1
+            if right {
+                i = end - 1
+                last = s - 1
+                inc = -1
+            }
+            while i != last {
+                let v = order[i.to_u64()]
+                let from = start[v.to_u64()]
+                let d = start[(v + 1).to_u64()] - from
+                if d == 0 {
+                    i += inc
+                    continue
+                }
+                let lo = from + (d - 1 >> 1)
+                let hi = from + (d >> 1)
+                for pass in 0i64..2 {
+                    if pass == 1 && lo == hi { break }
+                    let at = hi
+                    if (pass == 0) != right { at = lo }
+                    let e = list[at.to_u64()]
+                    let w = other[e.to_u64()]
+                    let idx = pos[w.to_u64()]
+                    if right { idx = adjacent_last - pos[w.to_u64()] }
+                    if align[v.to_u64()] == v && prev_idx < idx && conflict[e.to_u64()] == 0 {
+                        align[w.to_u64()] = v
+                        root[v.to_u64()] = root[w.to_u64()]
+                        align[v.to_u64()] = root[v.to_u64()]
+                        shift[v.to_u64()] = shift[w.to_u64()] + other_dx[e.to_u64()] - own_dx[e.to_u64()]
+                        prev_idx = idx
+                    }
+                }
+                i += inc
+            }
+        }
+        let block_edges: i64 = 0
+        std.slice.fill(mut indeg, 0)
+        std.slice.fill(mut out_start, 0)
+        for r in 0..=max_rank {
+            let s = layer_start[r.to_u64()]
+            let end = layer_start[(r + 1).to_u64()]
+            for i in s + 1..end {
+                let a = order[(i - 1).to_u64()]
+                let b = order[i.to_u64()]
+                if right {
+                    a = order[i.to_u64()]
+                    b = order[(i - 1).to_u64()]
+                }
+                let sep = gap[a.to_u64()] + gap[b.to_u64()]
+                e_from[block_edges.to_u64()] = root[a.to_u64()]
+                e_to[block_edges.to_u64()] = root[b.to_u64()]
+                if right {
+                    e_w[block_edges.to_u64()] = sep - shift[a.to_u64()] + shift[b.to_u64()]
+                } else {
+                    e_w[block_edges.to_u64()] = sep + shift[a.to_u64()] - shift[b.to_u64()]
+                }
+                indeg[root[b.to_u64()].to_u64()] += 1
+                out_start[(root[a.to_u64()] + 1).to_u64()] += 1
+                block_edges += 1
+            }
+        }
+        for i in 0..n {
+            out_start[(i + 1).to_u64()] += out_start[i.to_u64()]
+        }
+        nova.pele.copy_into(mut fill, 0, out_start[..n.to_u64()])
+        for e in 0..block_edges {
+            out_e[fill[e_from[e.to_u64()].to_u64()].to_u64()] = e
+            fill[e_from[e.to_u64()].to_u64()] += 1
+        }
+        let x: Vec<f64> = Vec.filled(n.to_u64(), 0.0f64)
+        let count: i64 = 0
+        for i in 0..n {
+            if root[i.to_u64()] == i && indeg[i.to_u64()] == 0 {
+                topo[count.to_u64()] = i
+                count += 1
+            }
+        }
+        let q: i64 = 0
+        while q < count {
+            let v = topo[q.to_u64()]
+            for k in out_start[v.to_u64()].to_u64()..out_start[(v + 1).to_u64()].to_u64() {
+                let e = out_e[k]
+                let w = e_to[e.to_u64()]
+                if x[v.to_u64()] + e_w[e.to_u64()] > x[w.to_u64()] {
+                    x[w.to_u64()] = x[v.to_u64()] + e_w[e.to_u64()]
+                }
+                indeg[w.to_u64()] -= 1
+                if indeg[w.to_u64()] == 0 {
+                    topo[count.to_u64()] = w
+                    count += 1
+                }
+            }
+            q += 1
+        }
+        let q = count - 1
+        while q >= 0 {
+            let v = topo[q.to_u64()]
+            let least = std.f64.INFINITY
+            for k in out_start[v.to_u64()].to_u64()..out_start[(v + 1).to_u64()].to_u64() {
+                let e = out_e[k]
+                let cand = x[e_to[e.to_u64()].to_u64()] - e_w[e.to_u64()]
+                if cand < least { least = cand }
+            }
+            if !(least == std.f64.INFINITY) && least > x[v.to_u64()] { x[v.to_u64()] = least }
+            q -= 1
+        }
+        let xs: Vec<f64> = Vec.filled(n.to_u64(), 0.0f64)
+        for i in 0..n.to_u64() {
+            if right {
+                xs[i] = -x[root[i].to_u64()] + shift[i]
+            } else {
+                xs[i] = x[root[i].to_u64()] + shift[i]
+            }
+        }
+        results.push(xs)
+    }
+    let narrowest: i64 = 0
+    let best_width = std.f64.INFINITY
+    let mins: [f64; 4] = [0.0; 4]
+    let maxs: [f64; 4] = [0.0; 4]
+    for k in 0i64..4 {
+        let lo = std.f64.INFINITY
+        let hi = std.f64.NEG_INFINITY
+        let xs = results[k.to_u64()]
+        for i in 0..n.to_u64() {
+            let half = all_w[i] / 2.0
+            if xs[i] - half < lo { lo = xs[i] - half }
+            if xs[i] + half > hi { hi = xs[i] + half }
+        }
+        mins[k.to_u64()] = lo
+        maxs[k.to_u64()] = hi
+        if hi - lo < best_width {
+            best_width = hi - lo
+            narrowest = k
+        }
+    }
+    for k in 0i64..4 {
+        let delta = maxs[narrowest.to_u64()] - maxs[k.to_u64()]
+        if k & 1 == 0 { delta = mins[narrowest.to_u64()] - mins[k.to_u64()] }
+        if delta != 0.0 {
+            for i in 0..n.to_u64() {
+                results[k.to_u64()][i] += delta
+            }
+        }
+    }
+    let out: Vec<f64> = Vec.filled(n.to_u64(), 0.0f64)
+    for i in 0..n.to_u64() {
+        let a = results[0][i]
+        let b = results[1][i]
+        let c = results[2][i]
+        let d = results[3][i]
+        if a > b {
+            let next_0 = b
+            let next_1 = a
+            a = next_0
+            b = next_1
+        }
+        if c > d {
+            let next_0 = d
+            let next_1 = c
+            c = next_0
+            d = next_1
+        }
+        if a > c {
+            let next_0 = c
+            let next_1 = a
+            a = next_0
+            c = next_1
+        }
+        if b > d {
+            let next_0 = d
+            let next_1 = b
+            b = next_0
+            d = next_1
+        }
+        if b > c {
+            let next_0 = c
+            let next_1 = b
+            b = next_0
+            c = next_1
+        }
+        out[i] = (b + c) / 2.0
+    }
+    out
+}

@@ -1,0 +1,1037 @@
+namespace nova.pele.layout
+
+/// LANE_PAD is the room a lane keeps around its items unless the caller asks for another.
+pub const LANE_PAD: f64 = 24.0
+
+priv const LANE_HEAD: f64 = 34.0
+priv const LANE_SWEEPS: i64 = 8
+priv const LANE_DUMMIES: i64 = 20000
+priv const MAX_HOPS: i64 = 10000
+priv const ROUTE_BUDGET: i64 = 2000000
+priv const LANE_NEAR: f64 = 4.0
+// Parallel lines closer than this are drawn as one.
+priv const ROUNDS: i64 = 3
+priv const RELAY: i64 = 8
+priv const TURN: f64 = 20.0
+priv const LANE_MARGIN: f64 = 20.0
+// The room a lane keeps beside a handoff along its margin,
+priv const LANE_LEG: f64 = 14.0
+// and how much of it is between the handoff and the lane's items.
+priv const LANE_CLOSE_RANK: f64 = 3.0
+
+priv struct Placement {
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub routed: Vec<u8> = []
+    pub margins: Vec<u8> = []
+    pub work: i64 = 0
+}
+
+/// lane_layout lays out a swimlane diagram: every top-level group is a lane. lanePad is the room
+/// a lane keeps around its items; upstream's default is LANE_PAD.
+pub fn lane_layout(mut nodes: [CNode], mut edges: [CEdge], dir: str, opt: LayeredOptions, lane_pad: f64) -> CompoundResult fails { nova.pele.Error } {
+    let n = nodes.len().to_i64()
+    if n == 0 { return CompoundResult {} }
+    let sideways = dir == LR || dir == RL
+    let flipped = dir == BT || dir == RL
+    // Lanes in the order they were written. The graph lists groups last-declared first.
+    let lanes: Vec<i64> = []
+    let i = n - 1
+    while i >= 0 {
+        if nodes[i.to_u64()].parent < 0 && nodes[i.to_u64()].is_group { lanes.push(i) }
+        i -= 1
+    }
+    let lane_count = std.num.max<i64>(1, lanes.len().to_i64())
+    let lane_slot = fill_int(n, -1)
+    for k in 0..lanes.len().to_i64() {
+        let id = lanes[k.to_u64()]
+        lane_slot[id.to_u64()] = k
+    }
+    let has_child: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    for i in 0..n.to_u64() {
+        if nodes[i].parent >= 0 { has_child[nodes[i].parent.to_u64()] = 1 }
+    }
+    // Room a lane keeps around its items, so that the groups drawn around them stay inside it.
+    let lane_pads: Vec<f64> = Vec.filled(lane_count.to_u64(), 0.0f64)
+    for i in 0..lane_pads.len() {
+        lane_pads[i] = lane_pad
+    }
+    let end_pad = lane_pad
+    // What gets ranked and placed: nodes, and groups that are empty and so act as nodes.
+    let item_of = fill_int(n, -1)
+    let real: Vec<i64> = []
+    for i in 0..n {
+        if lane_slot[i.to_u64()] >= 0 { continue }
+        if !nodes[i.to_u64()].is_group || has_child[i.to_u64()] == 0 {
+            item_of[i.to_u64()] = real.len().to_i64()
+            real.push(i)
+        }
+    }
+    let lnodes: Vec<LNode> = Vec.filled(real.len().to_i64().to_u64(), LNode {})
+    for k in 0..real.len() {
+        let i = real[k]
+        lnodes[k] = new_l_node(lane_layout_cross(nodes[i.to_u64()], sideways), lane_layout_along(nodes[i.to_u64()], sideways), KIND_NODE)
+    }
+    let ledges: Vec<LEdge> = []
+    let edge_of: Vec<i64> = []
+    let step: i64 = 1
+    {
+        let seen: Set<i64> = []
+        for ei in 0..edges.len().to_i64() {
+            let a = item_of[edges[ei.to_u64()].src.to_u64()]
+            let b = item_of[edges[ei.to_u64()].dst.to_u64()]
+            if a < 0 || b < 0 || a == b { continue }
+            let key = std.num.min<i64>(a, b) * real.len().to_i64() + std.num.max<i64>(a, b)
+            let ok = seen.contains(key)
+            if edges[ei.to_u64()].label_w > 0.0 || ok { step = 2 }
+            let _ = seen.insert(key)
+            if sideways {
+                ledges.push(new_l_edge(a, b, edges[ei.to_u64()].minlen, edges[ei.to_u64()].label_h, edges[ei.to_u64()].label_w))
+            } else {
+                ledges.push(new_l_edge(a, b, edges[ei.to_u64()].minlen, edges[ei.to_u64()].label_w, edges[ei.to_u64()].label_h))
+            }
+            edge_of.push(ei)
+        }
+    }
+    orient(lnodes, mut ledges)?
+    rank(mut lnodes, ledges, step)?
+    let m = ledges.len().to_i64()
+    let item_lane: Vec<i64> = Vec.filled(real.len().to_i64().to_u64(), 0i64)
+    for k in 0..real.len() {
+        let i = real[k]
+        item_lane[k] = lane_layout_lane_of(i, lane_pad, nodes, lane_slot, mut lane_pads, mut end_pad)
+    }
+    let fstep = step.to_f64()
+    // Lays the ranked items out and routes the relations. A plain relation is a handoff that takes
+    // a simple route of its own, and so keeps no room through the ranks it passes.
+    // Items: the real ones, then a dummy for every rank an edge passes through.
+    // The edge crosses from its first lane to its last one evenly along the way.
+    // Order within each rank: by lane first, then by where the item's neighbours sit.
+    // The items of one rank that share a lane sit side by side as a run.
+    // Lane breadth: enough for its fullest rank, and for its title.
+    // Across the flow: each lane's items start centered, then line up with their neighbours in
+    // the same lane as far as the lane and the items beside them allow.
+    // Along the flow: one band per rank, after the lane titles.
+    // The room after a rank is for the relations that turn there or are only as long as they
+    // were asked to be. Where just plain handoffs and straight lines pass, the ranks close up,
+    // as far as the label of a handoff between them leaves it a line to sit on.
+    // Groups inside a lane are drawn around their members, deepest first.
+    // An edge that starts or ends at a lane or a group runs straight to its border.
+    // A handoff can leave towards the other lane, then arrive along the flow (or vice versa).
+    // In particular, a decision's return branch must not leave through its incoming side and
+    // retrace the path past the preceding step. Try the two single-corner routes, keeping the
+    // ranked route when a node or another label blocks them.
+    // A step's own loop keeps its label inside the step's box, and has no place here.
+    // How many other relations have a stretch inside a box. A stretch's whole box counts,
+    // including its curve.
+    // Two relations drawn along one line read as a single path. Those that leave the same step
+    // or arrive at the same step may share a trunk; any other pair must not.
+    // Include the ends here: the label must clear both shapes it connects.
+    // A label moved onto a handoff must not cover a return path that keeps its
+    // ranked route. A segment's whole box is kept clear, including its curve.
+    // A point short of each corner and one past it keep the turn close to the corner, so
+    // that the line stays under its label and the handoff takes little room.
+    // With both corners blocked, as for a return past the steps between, the handoff goes
+    // around: out to the margin of a lane, along it, and back in level with its end. It
+    // takes the margin that crosses the fewest other relations and shares the fewest ends
+    // with them, then the shortest way.
+    // A lane that keeps no margin yet has less room there, and the handoff stays inside it.
+    let plain: Vec<u8> = Vec.filled(m.to_u64(), 0u8)
+    let margins: Vec<u8> = Vec.filled(lane_count.to_u64(), 0u8)
+    let placed = lane_layout_place(plain, margins, lane_count, lane_pads, m, lnodes, ledges, real, item_lane, step, opt, lanes, mut nodes, fstep, end_pad, flipped, sideways, n, lane_slot, item_of, mut edges, edge_of)?
+    // A handoff that was given a simple route needs no room kept for it through the ranks it
+    // passes, so the lanes are laid out again without it. A handoff that then loses its route
+    // goes back to the ranked one. Routing is most of the work, so a large graph is laid out once.
+    let round: i64 = 0
+    while round < ROUNDS && placed.work <= 250000 {
+        nova.pele.check_canceled()?
+        let next = placed.routed.clone()
+        if round > 0 {
+            next = Vec.filled(m.to_u64(), 0u8)
+            for k in 0..plain.len() {
+                let on = plain[k]
+                next[k] = on & placed.routed[k]
+            }
+        }
+        if next == plain && placed.margins == margins { break }
+        plain = next
+        margins = placed.margins.clone()
+        placed = lane_layout_place(plain, margins, lane_count, lane_pads, m, lnodes, ledges, real, item_lane, step, opt, lanes, mut nodes, fstep, end_pad, flipped, sideways, n, lane_slot, item_of, mut edges, edge_of)?
+        round += 1
+    }
+    for k in 0..plain.len() {
+        let on = plain[k]
+        if on != 0 && placed.routed[k] == 0 {
+            placed = lane_layout_place(Vec.filled(m.to_u64(), 0u8), Vec.filled(lane_count.to_u64(), 0u8), lane_count, lane_pads, m, lnodes, ledges, real, item_lane, step, opt, lanes, mut nodes, fstep, end_pad, flipped, sideways, n, lane_slot, item_of, mut edges, edge_of)?
+            break
+        }
+    }
+    CompoundResult { width: placed.width, height: placed.height }
+}
+
+priv fn lane_layout_lane_of(i: i64, lane_pad: f64, nodes: [CNode], lane_slot: [i64], mut lane_pads: [f64], mut end_pad: f64) -> i64 {
+    let t = i
+    let room = lane_pad
+    let hops: i64 = 0
+    while nodes[t.to_u64()].parent >= 0 && hops < MAX_HOPS {
+        t = nodes[t.to_u64()].parent
+        if lane_slot[t.to_u64()] < 0 {
+            room += nodes[t.to_u64()].pad_x.maximum(nodes[t.to_u64()].pad_top).maximum(nodes[t.to_u64()].pad_bottom)
+        }
+        hops += 1
+    }
+    let lane = std.num.max<i64>(0, lane_slot[t.to_u64()])
+    if room > lane_pads[lane.to_u64()] { lane_pads[lane.to_u64()] = room }
+    if room > end_pad { end_pad = room }
+    lane
+}
+
+priv fn lane_layout_along(c: CNode, sideways: bool) -> f64 {
+    if sideways { return c.w }
+    c.h
+}
+
+priv fn lane_layout_cross(c: CNode, sideways: bool) -> f64 {
+    if sideways { return c.h }
+    c.w
+}
+
+priv fn lane_layout_place(plain: [u8], margins: [u8], lane_count: i64, lane_pads: [f64], m: i64, lnodes: [LNode], ledges: [LEdge], real: [i64], item_lane: [i64], step: i64, opt: LayeredOptions, lanes: [i64], mut nodes: [CNode], fstep: f64, end_pad: f64, flipped: bool, sideways: bool, n: i64, lane_slot: [i64], item_of: [i64], mut edges: [CEdge], edge_of: [i64]) -> Placement fails { nova.pele.Error } {
+    let pad: Vec<f64> = Vec.filled(lane_count.to_u64(), 0.0f64)
+    for lane in 0..lane_pads.len() {
+        let room = lane_pads[lane]
+        if margins[lane] != 0 {
+            pad[lane] = room.maximum(LANE_MARGIN)
+        } else {
+            pad[lane] = room
+        }
+    }
+    let used: Vec<u8> = Vec.filled(lane_count.to_u64(), 0u8)
+    // Items: the real ones, then a dummy for every rank an edge passes through.
+    let dummies: i64 = 0
+    let span: Vec<i64> = Vec.filled(m.to_u64(), 0i64)
+    for k in 0..m.to_u64() {
+        span[k] = to_int32((lnodes[ledges[k].head.to_u64()].rank - lnodes[ledges[k].tail.to_u64()].rank).to_f64().abs())
+        if plain[k] == 0 { dummies += span[k] - 1 }
+    }
+    let direct = dummies > LANE_DUMMIES
+    let total = real.len().to_i64()
+    if !direct { total += dummies }
+    let rank: Vec<i64> = Vec.filled(total.to_u64(), 0i64)
+    let all_lane: Vec<i64> = Vec.filled(total.to_u64(), 0i64)
+    let all_size: Vec<f64> = Vec.filled(total.to_u64(), 0.0f64)
+    let all_depth: Vec<f64> = Vec.filled(total.to_u64(), 0.0f64)
+    let dummy: Vec<u8> = Vec.filled(total.to_u64(), 0u8)
+    let max_rank: i64 = 0
+    for k in 0..real.len() {
+        rank[k] = lnodes[k].rank
+        all_lane[k] = item_lane[k]
+        all_size[k] = lnodes[k].w
+        all_depth[k] = lnodes[k].h
+        if rank[k] > max_rank { max_rank = rank[k] }
+    }
+    let first_dummy = fill_int(m, -1)
+    let label_item = fill_int(m, -1)
+    let links: Vec<i64> = []
+    {
+        let next = real.len().to_i64()
+        for k in 0..m.to_u64() {
+            let a = ledges[k].tail
+            let b = ledges[k].head
+            if ledges[k].reversed {
+                let next_0 = ledges[k].head
+                let next_1 = ledges[k].tail
+                a = next_0
+                b = next_1
+            }
+            if direct || span[k] < 2 || plain[k] != 0 {
+                links.push(a)
+                links.push(b)
+                continue
+            }
+            let ra = rank[a.to_u64()]
+            let rb = rank[b.to_u64()]
+            let label_rank: i64 = -1
+            if ledges[k].label_w > 0.0 {
+                label_rank = ra + (rb - ra >> 1)
+                if step == 2 && label_rank & 1 == 0 { label_rank -= 1 }
+            }
+            first_dummy[k] = next
+            let prev = a
+            for r in ra + 1..rb {
+                let d = next
+                next += 1
+                rank[d.to_u64()] = r
+                // The edge crosses from its first lane to its last one evenly along the way.
+                all_lane[d.to_u64()] = all_lane[a.to_u64()] + ((all_lane[b.to_u64()] - all_lane[a.to_u64()]).to_f64() * (r - ra).to_f64() / (rb - ra).to_f64()).js_round().to_i64()
+                dummy[d.to_u64()] = 1
+                if r == label_rank {
+                    all_size[d.to_u64()] = ledges[k].label_w
+                    all_depth[d.to_u64()] = ledges[k].label_h
+                    label_item[k] = d
+                }
+                links.push(prev)
+                links.push(d)
+                prev = d
+            }
+            links.push(prev)
+            links.push(b)
+        }
+    }
+    let up_start: Vec<i64> = Vec.filled((total + 1).to_u64(), 0i64)
+    let down_start: Vec<i64> = Vec.filled((total + 1).to_u64(), 0i64)
+    let k: i64 = 0
+    while k < links.len().to_i64() {
+        down_start[(links[k.to_u64()] + 1).to_u64()] += 1
+        up_start[(links[(k + 1).to_u64()] + 1).to_u64()] += 1
+        k += 2
+    }
+    for i in 0..total {
+        up_start[(i + 1).to_u64()] += up_start[i.to_u64()]
+        down_start[(i + 1).to_u64()] += down_start[i.to_u64()]
+    }
+    let up: Vec<i64> = Vec.filled((links.len().to_i64() / 2).to_u64(), 0i64)
+    let down: Vec<i64> = Vec.filled((links.len().to_i64() / 2).to_u64(), 0i64)
+    {
+        let uf = up_start[..total.to_u64()].to_vec()
+        let df = down_start[..total.to_u64()].to_vec()
+        let k: i64 = 0
+        while k < links.len().to_i64() {
+            down[df[links[k.to_u64()].to_u64()].to_u64()] = links[(k + 1).to_u64()]
+            df[links[k.to_u64()].to_u64()] += 1
+            up[uf[links[(k + 1).to_u64()].to_u64()].to_u64()] = links[k.to_u64()]
+            uf[links[(k + 1).to_u64()].to_u64()] += 1
+            k += 2
+        }
+    }
+    // Order within each rank: by lane first, then by where the item's neighbours sit.
+    let rows: Vec<Vec<i64>> = Vec.filled((max_rank + 1).to_u64(), Vec.new<i64>())
+    for i in 0..total {
+        rows[rank[i.to_u64()].to_u64()].push(i)
+    }
+    let pos: Vec<f64> = Vec.filled(total.to_u64(), 0.0f64)
+    let key: Vec<f64> = Vec.filled(total.to_u64(), 0.0f64)
+    for row in mut rows {
+        for k in 0..row.len().to_i64() {
+            let i = row[k.to_u64()]
+            key[i.to_u64()] = k.to_f64()
+        }
+        lane_layout_settle_row(mut row, all_lane, key, mut pos)
+    }
+    let sweep: i64 = 0
+    while sweep < LANE_SWEEPS && max_rank > 0 {
+        nova.pele.check_canceled()?
+        let downward = sweep & 1 == 0
+        for s in 1..=max_rank {
+            let r = if downward { s } else { max_rank - s }
+            let start = if downward { up_start[..] } else { down_start[..] }
+            let list = if downward { up[..] } else { down[..] }
+            let row_at = r.to_u64()
+            for i in rows[row_at] {
+                let sum: f64 = 0.0
+                let count = start[(i + 1).to_u64()] - start[i.to_u64()]
+                for k in start[i.to_u64()].to_u64()..start[(i + 1).to_u64()].to_u64() {
+                    sum += pos[list[k].to_u64()]
+                }
+                if count > 0 {
+                    key[i.to_u64()] = sum / count.to_f64()
+                } else {
+                    key[i.to_u64()] = pos[i.to_u64()]
+                }
+            }
+            lane_layout_settle_row(mut rows[row_at], all_lane, key, mut pos)
+        }
+        sweep += 1
+    }
+    // The items of one rank that share a lane sit side by side as a run.
+    // Lane breadth: enough for its fullest rank, and for its title.
+    let breadth: Vec<f64> = Vec.filled(lane_count.to_u64(), 0.0f64)
+    let head: f64 = 0.0
+    if !lanes.is_empty() { head = LANE_HEAD }
+    for k in 0..lanes.len() {
+        let lane_at = lanes[k].to_u64()
+        breadth[k] = (nodes[lane_at].min_w - 2.0 * pad[k]).maximum(0.0)
+        if nodes[lane_at].pad_top > head { head = nodes[lane_at].pad_top }
+    }
+    for row in rows {
+        lane_layout_each_run(row, { _, from, to =>
+            let size = lane_layout_run_size(row, from, to, all_size, dummy, opt)
+            if size > breadth[all_lane[row[from.to_u64()].to_u64()].to_u64()] {
+                breadth[all_lane[row[from.to_u64()].to_u64()].to_u64()] = size
+            }
+        }, all_lane)
+    }
+    let lane_start: Vec<f64> = Vec.filled((lane_count + 1).to_u64(), 0.0f64)
+    for k in 0..lane_count {
+        lane_start[(k + 1).to_u64()] = lane_start[k.to_u64()] + breadth[k.to_u64()] + 2.0 * pad[k.to_u64()]
+    }
+    // Across the flow: each lane's items start centered, then line up with their neighbours in
+    // the same lane as far as the lane and the items beside them allow.
+    let all_c: Vec<f64> = Vec.filled(total.to_u64(), 0.0f64)
+    let want: Vec<f64> = Vec.filled(total.to_u64(), 0.0f64)
+    for row in rows {
+        lane_layout_each_run(row, { a, b, c => lane_layout_center(a, b, c, all_lane, lane_start, pad, all_size, dummy, opt, mut all_c) }, all_lane)
+    }
+    let pass: i64 = 0
+    while pass < 4 && max_rank > 0 {
+        nova.pele.check_canceled()?
+        let downward = pass & 1 == 0
+        for s in 1..=max_rank {
+            let r = if downward { s } else { max_rank - s }
+            let start = if downward { up_start[..] } else { down_start[..] }
+            let list = if downward { up[..] } else { down[..] }
+            let row = rows[r.to_u64()]
+            for i in row {
+                let sum: f64 = 0.0
+                let count: i64 = 0
+                for k in start[i.to_u64()].to_u64()..start[(i + 1).to_u64()].to_u64() {
+                    if all_lane[list[k].to_u64()] != all_lane[i.to_u64()] { continue }
+                    sum += all_c[list[k].to_u64()]
+                    count += 1
+                }
+                if count > 0 {
+                    want[i.to_u64()] = sum / count.to_f64()
+                } else {
+                    want[i.to_u64()] = all_c[i.to_u64()]
+                }
+            }
+            lane_layout_each_run(row, { a, b, c => lane_layout_align(a, b, c, all_lane, lane_start, pad, mut all_c, want, all_size, dummy, opt) }, all_lane)
+        }
+        pass += 1
+    }
+    // Along the flow: one band per rank, after the lane titles.
+    let band_start: Vec<f64> = Vec.filled((max_rank + 1).to_u64(), 0.0f64)
+    let band_end: Vec<f64> = Vec.filled((max_rank + 1).to_u64(), 0.0f64)
+    // The room after a rank is for the relations that turn there or are only as long as they
+    // were asked to be. Where just plain handoffs and straight lines pass, the ranks close up,
+    // as far as the label of a handoff between them leaves it a line to sit on.
+    let sep: Vec<f64> = Vec.filled((max_rank + 1).to_u64(), 0.0f64)
+    for i in 0..sep.len() {
+        sep[i] = opt.rank_sep / fstep
+    }
+    if plain.any({ x => x == 1 }) {
+        let full = opt.rank_sep / fstep
+        for i in 0..sep.len() {
+            sep[i] = full / LANE_CLOSE_RANK
+        }
+        for k in 0..m.to_u64() {
+            let a = ledges[k].tail
+            let b = ledges[k].head
+            if ledges[k].reversed {
+                let next_0 = ledges[k].head
+                let next_1 = ledges[k].tail
+                a = next_0
+                b = next_1
+            }
+            if plain[k] != 0 {
+                if ledges[k].label_h <= 0.0 || span[k] > step { continue }
+                let room = full.minimum((ledges[k].label_h + 2.0 * TURN - all_depth[a.to_u64()].minimum(all_depth[b.to_u64()]) / 2.0) / span[k].to_f64())
+                for r in rank[a.to_u64()].to_u64()..rank[b.to_u64()].to_u64() {
+                    if room > sep[r] { sep[r] = room }
+                }
+                continue
+            }
+            let d0 = first_dummy[k]
+            if d0 < 0 || span[k].to_f64() <= fstep * ledges[k].minlen {
+                for r in rank[a.to_u64()].to_u64()..rank[b.to_u64()].to_u64() {
+                    sep[r] = full
+                }
+                continue
+            }
+            for d in d0 - 1..d0 + span[k] - 1 {
+                let u = d
+                if d < d0 { u = a }
+                let v = b
+                if d + 1 < d0 + span[k] - 1 { v = d + 1 }
+                if all_lane[u.to_u64()] != all_lane[v.to_u64()] || (all_c[u.to_u64()] - all_c[v.to_u64()]).abs() >= 0.5 {
+                    sep[rank[u.to_u64()].to_u64()] = full
+                }
+            }
+        }
+    }
+    let at = head + end_pad
+    for r in 0..=max_rank {
+        let depth: f64 = 0.0
+        for i in rows[r.to_u64()] {
+            if all_depth[i.to_u64()] > depth { depth = all_depth[i.to_u64()] }
+        }
+        band_start[r.to_u64()] = at
+        band_end[r.to_u64()] = at + depth
+        if r == max_rank {
+            at += depth + 0.0
+        } else {
+            at += depth + sep[r.to_u64()]
+        }
+    }
+    let length = at + end_pad
+    let breadth_total = lane_start[lane_count.to_u64()]
+    let axis: f64 = 0.0
+    if sideways { axis = 1.0 }
+    for k in 0..real.len() {
+        let node_at = real[k].to_u64()
+        let a = (band_start[rank[k].to_u64()] + band_end[rank[k].to_u64()]) / 2.0
+        nodes[node_at].x = lane_layout_px(all_c[k], a, sideways, flipped, head, length)
+        nodes[node_at].y = lane_layout_py(all_c[k], a, sideways, flipped, head, length)
+    }
+    for k in 0..lanes.len().to_i64() {
+        let lane_at = lanes[k.to_u64()].to_u64()
+        let c = (lane_start[k.to_u64()] + lane_start[(k + 1).to_u64()]) / 2.0
+        let size = lane_start[(k + 1).to_u64()] - lane_start[k.to_u64()]
+        if sideways {
+            nodes[lane_at].x = length / 2.0
+            nodes[lane_at].y = c
+            nodes[lane_at].w = length
+            nodes[lane_at].h = size
+        } else {
+            nodes[lane_at].x = c
+            nodes[lane_at].y = length / 2.0
+            nodes[lane_at].w = size
+            nodes[lane_at].h = length
+        }
+        nodes[lane_at].pad_top = head
+    }
+    // Groups inside a lane are drawn around their members, deepest first.
+    let depth_of: Vec<i64> = Vec.filled(n.to_u64(), 0i64)
+    let inner: Vec<i64> = []
+    for i in 0..n {
+        if !nodes[i.to_u64()].is_group || lane_slot[i.to_u64()] >= 0 || item_of[i.to_u64()] >= 0 { continue }
+        let d: i64 = 0
+        let p = nodes[i.to_u64()].parent
+        while p >= 0 && d < MAX_HOPS {
+            d += 1
+            p = nodes[p.to_u64()].parent
+        }
+        depth_of[i.to_u64()] = d
+        inner.push(i)
+    }
+    inner.sort_by { a, b =>
+        let d = depth_of[b.to_u64()] - depth_of[a.to_u64()]
+        if d != 0 { return nova.pele.ordering(d) }
+        nova.pele.ordering(a - b)
+    }
+    let box: Vec<f64> = Vec.filled((n * 4).to_u64(), 0.0f64)
+    for i in 0..n {
+        box[(i * 4).to_u64()] = std.f64.INFINITY
+        box[(i * 4 + 1).to_u64()] = std.f64.INFINITY
+        box[(i * 4 + 2).to_u64()] = std.f64.NEG_INFINITY
+        box[(i * 4 + 3).to_u64()] = std.f64.NEG_INFINITY
+    }
+    for i in real {
+        if nodes[i.to_u64()].parent >= 0 && lane_slot[nodes[i.to_u64()].parent.to_u64()] < 0 {
+            lane_layout_grow(nodes[i.to_u64()].parent, nodes[i.to_u64()], mut box)
+        }
+    }
+    for g in inner {
+        if box[(g * 4).to_u64()] == std.f64.INFINITY { continue }
+        let w = (box[(g * 4 + 2).to_u64()] - box[(g * 4).to_u64()] + 2.0 * nodes[g.to_u64()].pad_x).maximum(nodes[g.to_u64()].min_w)
+        nodes[g.to_u64()].x = (box[(g * 4).to_u64()] + box[(g * 4 + 2).to_u64()]) / 2.0
+        nodes[g.to_u64()].w = w
+        nodes[g.to_u64()].y = (box[(g * 4 + 1).to_u64()] - nodes[g.to_u64()].pad_top + box[(g * 4 + 3).to_u64()] + nodes[g.to_u64()].pad_bottom) / 2.0
+        nodes[g.to_u64()].h = box[(g * 4 + 3).to_u64()] - box[(g * 4 + 1).to_u64()] + nodes[g.to_u64()].pad_top + nodes[g.to_u64()].pad_bottom
+        if nodes[g.to_u64()].parent >= 0 && lane_slot[nodes[g.to_u64()].parent.to_u64()] < 0 {
+            lane_layout_grow(nodes[g.to_u64()].parent, nodes[g.to_u64()], mut box)
+        }
+    }
+    for i in 0..edges.len() {
+        edges[i].route = []
+    }
+    for k in 0..m.to_u64() {
+        let out_at = edge_of[k].to_u64()
+        let a = ledges[k].tail
+        let b = ledges[k].head
+        if ledges[k].reversed {
+            let next_0 = ledges[k].head
+            let next_1 = ledges[k].tail
+            a = next_0
+            b = next_1
+        }
+        let pts: Vec<f64> = [all_c[a.to_u64()], band_end[rank[a.to_u64()].to_u64()] - (band_end[rank[a.to_u64()].to_u64()] - band_start[rank[a.to_u64()].to_u64()] - all_depth[a.to_u64()]) / 2.0]
+        let d0 = first_dummy[k]
+        if d0 >= 0 {
+            for d in d0.to_u64()..(d0 + span[k] - 1).to_u64() {
+                pts.push(all_c[d])
+                pts.push(band_start[rank[d].to_u64()])
+                if band_end[rank[d].to_u64()] > band_start[rank[d].to_u64()] {
+                    pts.push(all_c[d])
+                    pts.push(band_end[rank[d].to_u64()])
+                }
+            }
+        }
+        pts.push(all_c[b.to_u64()])
+        pts.push(band_start[rank[b.to_u64()].to_u64()] + (band_end[rank[b.to_u64()].to_u64()] - band_start[rank[b.to_u64()].to_u64()] - all_depth[b.to_u64()]) / 2.0)
+        let route: Vec<f64> = []
+        let p: i64 = 0
+        while p < pts.len().to_i64() {
+            route.push(lane_layout_px(pts[p.to_u64()], pts[(p + 1).to_u64()], sideways, flipped, head, length))
+            route.push(lane_layout_py(pts[p.to_u64()], pts[(p + 1).to_u64()], sideways, flipped, head, length))
+            route.push(axis)
+            p += 2
+        }
+        if ledges[k].reversed {
+            let i: i64 = 0
+            let j = route.len().to_i64() - 3
+            while i < j {
+                for t in 0i64..2 {
+                    let next_0 = route[(j + t).to_u64()]
+                    let next_1 = route[(i + t).to_u64()]
+                    route[(i + t).to_u64()] = next_0
+                    route[(j + t).to_u64()] = next_1
+                }
+                i = i + 3
+                j = j - 3
+            }
+        }
+        edges[out_at].route = route.clone()
+        let label = label_item[k]
+        if label >= 0 {
+            let mid = (band_start[rank[label.to_u64()].to_u64()] + band_end[rank[label.to_u64()].to_u64()]) / 2.0
+            edges[out_at].label_x = lane_layout_px(all_c[label.to_u64()], mid, sideways, flipped, head, length)
+            edges[out_at].label_y = lane_layout_py(all_c[label.to_u64()], mid, sideways, flipped, head, length)
+        } else {
+            edges[out_at].label_x = (route[0] + route[(route.len().to_i64() - 3).to_u64()]) / 2.0
+            edges[out_at].label_y = (route[1] + route[(route.len().to_i64() - 2).to_u64()]) / 2.0
+        }
+    }
+    // An edge that starts or ends at a lane or a group runs straight to its border.
+    for i in 0..edges.len() {
+        if !edges[i].route.is_empty() || edges[i].src == edges[i].dst { continue }
+        let a = nodes[edges[i].src.to_u64()]
+        let b = nodes[edges[i].dst.to_u64()]
+        let (ax, ay) = border(a, b)
+        let (bx, by) = border(b, a)
+        let flat: f64 = 0.0
+        if (bx - ax).abs() > (by - ay).abs() { flat = 1.0 }
+        edges[i].route = [ax, ay, flat, bx, by, flat]
+        edges[i].label_x = (ax + bx) / 2.0
+        edges[i].label_y = (ay + by) / 2.0
+    }
+    // A handoff can leave towards the other lane, then arrive along the flow (or vice versa).
+    // In particular, a decision's return branch must not leave through its incoming side and
+    // retrace the path past the preceding step. Try the two single-corner routes, keeping the
+    // ranked route when a node or another label blocks them.
+    let routed: Vec<u8> = Vec.filled(m.to_u64(), 0u8)
+    let route_points: i64 = 0
+    for i in 0..edges.len() {
+        route_points += edges[i].route.len().to_i64() / 3
+    }
+    let work = m * (real.len().to_i64() + edges.len().to_i64() + route_points)
+    if work <= ROUTE_BUDGET {
+        let labels: Vec<[f64; 2]> = Vec.filled(edges.len().to_i64().to_u64(), [0.0; 2])
+        for i in 0..edges.len() {
+            if sideways {
+                labels[i] = [edges[i].label_y, lane_layout_flip(edges[i].label_x, flipped, head, length)]
+            } else {
+                labels[i] = [edges[i].label_x, lane_layout_flip(edges[i].label_y, flipped, head, length)]
+            }
+        }
+        // A step's own loop keeps its label inside the step's box, and has no place here.
+        // How many other relations have a stretch inside a box. A stretch's whole box counts,
+        // including its curve.
+        // Two relations drawn along one line read as a single path. Those that leave the same step
+        // or arrive at the same step may share a trunk; any other pair must not.
+        for k in 0..m {
+            nova.pele.check_canceled()?
+            let ei = edge_of[k.to_u64()]
+            let a = ledges[k.to_u64()].tail
+            let b = ledges[k.to_u64()].head
+            if all_lane[a.to_u64()] == all_lane[b.to_u64()] || (all_c[b.to_u64()] - all_c[a.to_u64()]).abs() < 1.0 {
+                continue
+            }
+            let ac = all_c[a.to_u64()]
+            let bc = all_c[b.to_u64()]
+            let aa = lane_layout_amid(a, band_start, rank, band_end)
+            let ba = lane_layout_amid(b, band_start, rank, band_end)
+            let dc = math_sign(bc - ac)
+            let da = math_sign(ba - aa)
+            // Include the ends here: the label must clear both shapes it connects.
+            // A label moved onto a handoff must not cover a return path that keeps its
+            // ranked route. A segment's whole box is kept clear, including its curve.
+            // A point short of each corner and one past it keep the turn close to the corner, so
+            // that the line stays under its label and the handoff takes little room.
+            if lane_layout_attempt([ac + dc * all_size[a.to_u64()] / 2.0, aa, bc, aa, bc, ba - da * all_depth[b.to_u64()] / 2.0], 2.0, real, all_c, band_start, rank, band_end, all_size, all_depth, mut edges, sideways, mut labels, a, b, ei, flipped, head, length, ledges[k.to_u64()], breadth_total, axis, mut routed, k) {
+                continue
+            }
+            if lane_layout_attempt([ac, aa + da * all_depth[a.to_u64()] / 2.0, ac, ba, bc - dc * all_size[b.to_u64()] / 2.0, ba], 2.0, real, all_c, band_start, rank, band_end, all_size, all_depth, mut edges, sideways, mut labels, a, b, ei, flipped, head, length, ledges[k.to_u64()], breadth_total, axis, mut routed, k) {
+                continue
+            }
+            // With both corners blocked, as for a return past the steps between, the handoff goes
+            // around: out to the margin of a lane, along it, and back in level with its end. It
+            // takes the margin that crosses the fewest other relations and shares the fewest ends
+            // with them, then the shortest way.
+            if work > 250000 { continue }
+            let around: Vec<Way> = []
+            let pair: [i64; 2] = [all_lane[a.to_u64()], all_lane[b.to_u64()]]
+            if all_lane[a.to_u64()] < all_lane[b.to_u64()] {
+                pair = [all_lane[b.to_u64()], all_lane[a.to_u64()]]
+            }
+            for lane in pair {
+                // A lane that keeps no margin yet has less room there, and the handoff stays inside it.
+                let inset = (pad[lane.to_u64()] - LANE_LEG).maximum((pad[lane.to_u64()] / 2.0).minimum(LANE_MARGIN - LANE_LEG))
+                for ch in [lane_start[lane.to_u64()] + inset, lane_start[(lane + 1).to_u64()] - inset] {
+                    if (ch - ac).abs() < all_size[a.to_u64()] / 2.0 + 4.0 || (ch - bc).abs() < all_size[b.to_u64()] / 2.0 + 4.0 {
+                        continue
+                    }
+                    let pts: Vec<f64> = [ac + math_sign(ch - ac) * all_size[a.to_u64()] / 2.0, aa, ch, aa, ch, ba, bc + math_sign(ch - bc) * all_size[b.to_u64()] / 2.0, ba]
+                    let cost = (lane_layout_meets(lane_layout_px(pts[0], pts[1], sideways, flipped, head, length), lane_layout_py(pts[0], pts[1], sideways, flipped, head, length), ei, edges) + lane_layout_meets(lane_layout_px(pts[6], pts[7], sideways, flipped, head, length), lane_layout_py(pts[6], pts[7], sideways, flipped, head, length), ei, edges)).to_f64() * 1000000.0
+                    let p: i64 = 2
+                    while p < pts.len().to_i64() {
+                        let x0 = lane_layout_px(pts[(p - 2).to_u64()], pts[(p - 1).to_u64()], sideways, flipped, head, length)
+                        let y0 = lane_layout_py(pts[(p - 2).to_u64()], pts[(p - 1).to_u64()], sideways, flipped, head, length)
+                        let x1 = lane_layout_px(pts[p.to_u64()], pts[(p + 1).to_u64()], sideways, flipped, head, length)
+                        let y1 = lane_layout_py(pts[p.to_u64()], pts[(p + 1).to_u64()], sideways, flipped, head, length)
+                        cost += lane_layout_crossings(x0.minimum(x1), y0.minimum(y1), x0.maximum(x1), y0.maximum(y1), ei, edges).to_f64() * 1000000.0 + (x1 - x0).abs() + (y1 - y0).abs()
+                        p += 2
+                    }
+                    around.push(Way { pts, cost, lane })
+                }
+            }
+            around.sort_by { p, q => nova.pele.ordering(sign(p.cost - q.cost)) }
+            for w in around {
+                if !lane_layout_attempt(w.pts, 1.0, real, all_c, band_start, rank, band_end, all_size, all_depth, mut edges, sideways, mut labels, a, b, ei, flipped, head, length, ledges[k.to_u64()], breadth_total, axis, mut routed, k) {
+                    continue
+                }
+                used[w.lane.to_u64()] = 1
+                break
+            }
+        }
+    }
+    let width = breadth_total
+    let height = length
+    if sideways {
+        width = length
+        height = breadth_total
+    }
+    Placement { width, height, routed, margins: used, work }
+}
+
+priv struct Way {
+    pub pts: Vec<f64> = []
+    pub cost: f64 = 0.0
+    pub lane: i64 = 0
+}
+
+priv fn lane_layout_settle_row(mut row: [i64], all_lane: [i64], key: [f64], mut pos: [f64]) {
+    row.sort_by { a, b =>
+        let d = all_lane[a.to_u64()] - all_lane[b.to_u64()]
+        if d != 0 { return nova.pele.ordering(d) }
+        let c = sign(key[a.to_u64()] - key[b.to_u64()])
+        if c != 0 { return nova.pele.ordering(c) }
+        nova.pele.ordering(a - b)
+    }
+    for k in 0..row.len().to_i64() {
+        let i = row[k.to_u64()]
+        pos[i.to_u64()] = k.to_f64()
+    }
+}
+
+priv fn lane_layout_gap(a: i64, b: i64, dummy: [u8], opt: LayeredOptions) -> f64 {
+    if dummy[a.to_u64()] != 0 || dummy[b.to_u64()] != 0 { return opt.edge_sep }
+    opt.node_sep
+}
+
+priv fn lane_layout_each_run(row: [i64], visit: ([i64], i64, i64) -> (), all_lane: [i64]) {
+    let from: i64 = 0
+    while from < row.len().to_i64() {
+        let to = from
+        while to + 1 < row.len().to_i64() && all_lane[row[(to + 1).to_u64()].to_u64()] == all_lane[row[from.to_u64()].to_u64()] {
+            to += 1
+        }
+        visit(row, from, to)
+        from = to + 1
+    }
+}
+
+priv fn lane_layout_run_size(row: [i64], from: i64, to: i64, all_size: [f64], dummy: [u8], opt: LayeredOptions) -> f64 {
+    let size = all_size[row[from.to_u64()].to_u64()]
+    for k in from..to {
+        size += lane_layout_gap(row[k.to_u64()], row[(k + 1).to_u64()], dummy, opt) + all_size[row[(k + 1).to_u64()].to_u64()]
+    }
+    size
+}
+
+priv fn lane_layout_center(row: [i64], from: i64, to: i64, all_lane: [i64], lane_start: [f64], pad: [f64], all_size: [f64], dummy: [u8], opt: LayeredOptions, mut all_c: [f64]) {
+    let lane = all_lane[row[from.to_u64()].to_u64()]
+    let at = (lane_start[lane.to_u64()] + pad[lane.to_u64()] + (lane_start[(lane + 1).to_u64()] - pad[lane.to_u64()]) - lane_layout_run_size(row, from, to, all_size, dummy, opt)) / 2.0
+    for k in from..=to {
+        all_c[row[k.to_u64()].to_u64()] = at + all_size[row[k.to_u64()].to_u64()] / 2.0
+        if k < to {
+            at += all_size[row[k.to_u64()].to_u64()] + lane_layout_gap(row[k.to_u64()], row[(k + 1).to_u64()], dummy, opt)
+        }
+    }
+}
+
+priv fn lane_layout_align(row: [i64], from: i64, to: i64, all_lane: [i64], lane_start: [f64], pad: [f64], mut all_c: [f64], want: [f64], all_size: [f64], dummy: [u8], opt: LayeredOptions) {
+    let lane = all_lane[row[from.to_u64()].to_u64()]
+    let floor = lane_start[lane.to_u64()] + pad[lane.to_u64()]
+    for k in from..=to {
+        let i = row[k.to_u64()]
+        all_c[i.to_u64()] = want[i.to_u64()].maximum(floor + all_size[i.to_u64()] / 2.0)
+        if k < to {
+            floor = all_c[i.to_u64()] + all_size[i.to_u64()] / 2.0 + lane_layout_gap(i, row[(k + 1).to_u64()], dummy, opt)
+        }
+    }
+    let ceil = lane_start[(lane + 1).to_u64()] - pad[lane.to_u64()]
+    let k = to
+    while k >= from {
+        let i = row[k.to_u64()]
+        all_c[i.to_u64()] = all_c[i.to_u64()].minimum(ceil - all_size[i.to_u64()] / 2.0)
+        if k > from {
+            ceil = all_c[i.to_u64()] - all_size[i.to_u64()] / 2.0 - lane_layout_gap(row[(k - 1).to_u64()], i, dummy, opt)
+        }
+        k -= 1
+    }
+}
+
+priv fn lane_layout_flip(a: f64, flipped: bool, head: f64, length: f64) -> f64 {
+    if flipped { return head + length - a }
+    a
+}
+
+priv fn lane_layout_px(c: f64, a: f64, sideways: bool, flipped: bool, head: f64, length: f64) -> f64 {
+    if sideways { return lane_layout_flip(a, flipped, head, length) }
+    c
+}
+
+priv fn lane_layout_py(c: f64, a: f64, sideways: bool, flipped: bool, head: f64, length: f64) -> f64 {
+    if sideways { return c }
+    lane_layout_flip(a, flipped, head, length)
+}
+
+priv fn lane_layout_grow(g: i64, c: CNode, mut box: [f64]) {
+    if c.x - c.w / 2.0 < box[(g * 4).to_u64()] { box[(g * 4).to_u64()] = c.x - c.w / 2.0 }
+    if c.y - c.h / 2.0 < box[(g * 4 + 1).to_u64()] { box[(g * 4 + 1).to_u64()] = c.y - c.h / 2.0 }
+    if c.x + c.w / 2.0 > box[(g * 4 + 2).to_u64()] { box[(g * 4 + 2).to_u64()] = c.x + c.w / 2.0 }
+    if c.y + c.h / 2.0 > box[(g * 4 + 3).to_u64()] { box[(g * 4 + 3).to_u64()] = c.y + c.h / 2.0 }
+}
+
+priv fn lane_layout_amid(i: i64, band_start: [f64], rank: [i64], band_end: [f64]) -> f64 {
+    (band_start[rank[i.to_u64()].to_u64()] + band_end[rank[i.to_u64()].to_u64()]) / 2.0
+}
+
+priv fn lane_layout_overlaps(c0: f64, a0: f64, c1: f64, a1: f64, lc: f64, la: f64, cw: f64, ah: f64) -> bool {
+    c1 > lc - cw / 2.0 && c0 < lc + cw / 2.0 && a1 > la - ah / 2.0 && a0 < la + ah / 2.0
+}
+
+priv fn lane_layout_clear_of(c0: f64, a0: f64, c1: f64, a1: f64, src: i64, dst: i64, ei: i64, real: [i64], all_c: [f64], band_start: [f64], rank: [i64], band_end: [f64], all_size: [f64], all_depth: [f64], edges: [CEdge], sideways: bool, labels: [[f64; 2]]) -> bool {
+    for i in 0..real.len().to_i64() {
+        if i != src && i != dst && lane_layout_overlaps(c0, a0, c1, a1, all_c[i.to_u64()], lane_layout_amid(i, band_start, rank, band_end), all_size[i.to_u64()] + 8.0, all_depth[i.to_u64()] + 8.0) {
+            return false
+        }
+    }
+    for i in 0..edges.len().to_i64() {
+        let cw = edges[i.to_u64()].label_w
+        let ah = edges[i.to_u64()].label_h
+        if sideways {
+            cw = edges[i.to_u64()].label_h
+            ah = edges[i.to_u64()].label_w
+        }
+        // A step's own loop keeps its label inside the step's box, and has no place here.
+        if i != ei && edges[i.to_u64()].label_w > 0.0 && edges[i.to_u64()].src != edges[i.to_u64()].dst && lane_layout_overlaps(c0, a0, c1, a1, labels[i.to_u64()][0], labels[i.to_u64()][1], cw, ah) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lane_layout_crossings(x0: f64, y0: f64, x1: f64, y1: f64, ei: i64, edges: [CEdge]) -> i64 {
+    let count: i64 = 0
+    for i in 0..edges.len().to_i64() {
+        if i == ei { continue }
+        let route = edges[i.to_u64()].route
+        let j: i64 = 3
+        while j < route.len().to_i64() {
+            if route[(j - 3).to_u64()].maximum(route[j.to_u64()]) > x0 && route[(j - 3).to_u64()].minimum(route[j.to_u64()]) < x1 && route[(j - 2).to_u64()].maximum(route[(j + 1).to_u64()]) > y0 && route[(j - 2).to_u64()].minimum(route[(j + 1).to_u64()]) < y1 {
+                count += 1
+                break
+            }
+            j += 3
+        }
+    }
+    count
+}
+
+priv fn lane_layout_meets(x: f64, y: f64, ei: i64, edges: [CEdge]) -> i64 {
+    let count: i64 = 0
+    for i in 0..edges.len().to_i64() {
+        let route = edges[i.to_u64()].route
+        if i == ei || route.is_empty() { continue }
+        let last = route.len().to_i64() - 3
+        if (route[0] - x).abs() < 1.0 && (route[1] - y).abs() < 1.0 || (route[last.to_u64()] - x).abs() < 1.0 && (route[(last + 1).to_u64()] - y).abs() < 1.0 {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn lane_layout_retraces(x0: f64, y0: f64, x1: f64, y1: f64, ei: i64, edges: [CEdge]) -> bool {
+    let upright = (x1 - x0).abs() < 0.5
+    let lo = x0.minimum(x1)
+    let hi = x0.maximum(x1)
+    let line = y0
+    let along: i64 = 1
+    let across: i64 = 0
+    if upright {
+        lo = y0.minimum(y1)
+        hi = y0.maximum(y1)
+        line = x0
+        along = 0
+        across = 1
+    }
+    for i in 0..edges.len().to_i64() {
+        if i == ei || edges[i.to_u64()].src == edges[ei.to_u64()].src || edges[i.to_u64()].dst == edges[ei.to_u64()].dst {
+            continue
+        }
+        let route = edges[i.to_u64()].route
+        let j: i64 = 3
+        while j < route.len().to_i64() {
+            let u0 = route[(j - 3 + along).to_u64()]
+            let u1 = route[(j + along).to_u64()]
+            if (u0 - line).abs() >= LANE_NEAR || (u1 - line).abs() >= LANE_NEAR {
+                j += 3
+                continue
+            }
+            let v0 = route[(j - 3 + across).to_u64()]
+            let v1 = route[(j + across).to_u64()]
+            if hi.minimum(v0.maximum(v1)) - lo.maximum(v0.minimum(v1)) > 1.0 { return true }
+            j += 3
+        }
+    }
+    false
+}
+
+priv fn lane_layout_attempt(pts: [f64], margin: f64, real: [i64], all_c: [f64], band_start: [f64], rank: [i64], band_end: [f64], all_size: [f64], all_depth: [f64], mut edges: [CEdge], sideways: bool, mut labels: [[f64; 2]], a: i64, b: i64, ei: i64, flipped: bool, head: f64, length: f64, e: LEdge, breadth_total: f64, axis: f64, mut routed: [u8], k: i64) -> bool {
+    let p: i64 = 2
+    while p < pts.len().to_i64() {
+        if !lane_layout_clear_of(pts[(p - 2).to_u64()].minimum(pts[p.to_u64()]) - margin, pts[(p - 1).to_u64()].minimum(pts[(p + 1).to_u64()]) - margin, pts[(p - 2).to_u64()].maximum(pts[p.to_u64()]) + margin, pts[(p - 1).to_u64()].maximum(pts[(p + 1).to_u64()]) + margin, a, b, ei, real, all_c, band_start, rank, band_end, all_size, all_depth, edges, sideways, labels) {
+            return false
+        }
+        if lane_layout_retraces(lane_layout_px(pts[(p - 2).to_u64()], pts[(p - 1).to_u64()], sideways, flipped, head, length), lane_layout_py(pts[(p - 2).to_u64()], pts[(p - 1).to_u64()], sideways, flipped, head, length), lane_layout_px(pts[p.to_u64()], pts[(p + 1).to_u64()], sideways, flipped, head, length), lane_layout_py(pts[p.to_u64()], pts[(p + 1).to_u64()], sideways, flipped, head, length), ei, edges) {
+            return false
+        }
+        p += 2
+    }
+    let lc: f64 = 0.0
+    let la: f64 = 0.0
+    let longest: f64 = -1.0
+    if edges[ei.to_u64()].label_w > 0.0 {
+        let cw = e.label_w
+        let ah = e.label_h
+        let p: i64 = 2
+        while p < pts.len().to_i64() {
+            let cc = (pts[(p - 2).to_u64()] + pts[p.to_u64()]) / 2.0
+            let ca = (pts[(p - 1).to_u64()] + pts[(p + 1).to_u64()]) / 2.0
+            let across = (pts[p.to_u64()] - pts[(p - 2).to_u64()]).abs()
+            let along = (pts[(p + 1).to_u64()] - pts[(p - 1).to_u64()]).abs()
+            let run = across + along
+            let short = along < ah + 8.0
+            if across > 0.0 { short = across < cw + 8.0 }
+            if run <= longest || short {
+                p += 2
+                continue
+            }
+            if cc - cw / 2.0 < 0.0 || cc + cw / 2.0 > breadth_total || ca - ah / 2.0 < 0.0 || ca + ah / 2.0 > length {
+                p += 2
+                continue
+            }
+            // Include the ends here: the label must clear both shapes it connects.
+            if !lane_layout_clear_of(cc - cw / 2.0, ca - ah / 2.0, cc + cw / 2.0, ca + ah / 2.0, -1, -1, ei, real, all_c, band_start, rank, band_end, all_size, all_depth, edges, sideways, labels) {
+                p += 2
+                continue
+            }
+            // A label moved onto a handoff must not cover a return path that keeps its
+            // ranked route. A segment's whole box is kept clear, including its curve.
+            let lx = lane_layout_px(cc, ca, sideways, flipped, head, length)
+            let ly = lane_layout_py(cc, ca, sideways, flipped, head, length)
+            if lane_layout_crossings(lx - edges[ei.to_u64()].label_w / 2.0, ly - edges[ei.to_u64()].label_h / 2.0, lx + edges[ei.to_u64()].label_w / 2.0, ly + edges[ei.to_u64()].label_h / 2.0, ei, edges) > 0 {
+                p += 2
+                continue
+            }
+            lc = cc
+            la = ca
+            longest = run
+            p += 2
+        }
+        if longest < 0.0 { return false }
+    }
+    // A point short of each corner and one past it keep the turn close to the corner, so
+    // that the line stays under its label and the handoff takes little room.
+    let way: Vec<f64> = [pts[0], pts[1]]
+    let p: i64 = 2
+    while p < pts.len().to_i64() {
+        let dx = pts[p.to_u64()] - pts[(p - 2).to_u64()]
+        let dy = pts[(p + 1).to_u64()] - pts[(p - 1).to_u64()]
+        let run = dx.abs() + dy.abs()
+        let first: f64 = 0.0
+        let last: f64 = 0.0
+        if p > 2 { first = TURN }
+        if p + 2 < pts.len().to_i64() { last = TURN }
+        if run > first + last + 1.0 {
+            if first != 0.0 {
+                way.push(pts[(p - 2).to_u64()] + dx / run * first)
+                way.push(pts[(p - 1).to_u64()] + dy / run * first)
+            }
+            if last != 0.0 {
+                way.push(pts[p.to_u64()] - dx / run * last)
+                way.push(pts[(p + 1).to_u64()] - dy / run * last)
+            }
+        }
+        way.push(pts[p.to_u64()])
+        way.push(pts[(p + 1).to_u64()])
+        p += 2
+    }
+    edges[ei.to_u64()].route = []
+    let p: i64 = 0
+    while p < way.len().to_i64() {
+        let crosswise: bool = false
+        if p == 0 {
+            crosswise = way[0] != way[2]
+        } else {
+            crosswise = way[p.to_u64()] != way[(p - 2).to_u64()]
+        }
+        let ax = axis
+        if crosswise { ax = 1.0 - axis }
+        edges[ei.to_u64()].route.push(lane_layout_px(way[p.to_u64()], way[(p + 1).to_u64()], sideways, flipped, head, length))
+        edges[ei.to_u64()].route.push(lane_layout_py(way[p.to_u64()], way[(p + 1).to_u64()], sideways, flipped, head, length))
+        edges[ei.to_u64()].route.push(ax)
+        p += 2
+    }
+    if edges[ei.to_u64()].label_w > 0.0 {
+        edges[ei.to_u64()].label_x = lane_layout_px(lc, la, sideways, flipped, head, length)
+        edges[ei.to_u64()].label_y = lane_layout_py(lc, la, sideways, flipped, head, length)
+        labels[ei.to_u64()] = [lc, la]
+    }
+    routed[k.to_u64()] = 1
+    true
+}
+
+/// math_sign is Math.sign: it keeps -0 and NaN.
+priv fn math_sign(v: f64) -> f64 {
+    if v > 0.0 { return 1.0 }
+    if v < 0.0 { return -1.0 }
+    v
+}
+
+/// border is the point where the line from one box's center to another's leaves the first box.
+/// When the other center is inside the box, the point is on the nearest side instead.
+priv fn border(from: CNode, to: CNode) -> (f64, f64) {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let hw = (from.w / 2.0).maximum(0.5)
+    let hh = (from.h / 2.0).maximum(0.5)
+    if dx.abs() < hw && dy.abs() < hh {
+        let to_side = hw - dx.abs()
+        let to_end = hh - dy.abs()
+        if to_side < to_end {
+            if dx < 0.0 { return (from.x - hw, to.y) }
+            return (from.x + hw, to.y)
+        }
+        if dy < 0.0 { return (to.x, from.y - hh) }
+        return (to.x, from.y + hh)
+    }
+    let sx = std.f64.INFINITY
+    let sy = std.f64.INFINITY
+    if dx != 0.0 { sx = hw / dx.abs() }
+    if dy != 0.0 { sy = hh / dy.abs() }
+    let scale = sx.minimum(sy)
+    (from.x + dx * scale, from.y + dy * scale)
+}
