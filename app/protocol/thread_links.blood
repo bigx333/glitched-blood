@@ -1,3 +1,4 @@
+/// Markdown links to threads and reply actions inside messages.
 namespace nova.protocol
 
 /// LinkedThreadRef is a thread the user linked to a message. On the wire it
@@ -11,5 +12,332 @@ pub struct LinkedThreadRef {
     pub is_captain: bool = false,
 }
 
-/// threadLinkPrefix is the destination prefix of a linked-thread link.
-pub const THREAD_LINK_PREFIX: str = "](thread:"
+/// The destination prefix of a linked-thread link.
+priv const THREAD_LINK_PREFIX: str = "](thread:"
+
+/// Whether `id` can sit inside a thread:<id> link destination without escaping.
+priv fn valid_link_id(id: str) -> bool {
+    if id == "" { return false }
+    for c in id.chars() {
+        if is_space(c) || is_control(c) { return false }
+        match c { '(' | ')' | '[' | ']' | '<' | '>' | '\\' | '`' => return false, _ => {} }
+    }
+    true
+}
+
+/// `\`, `[` and `]` escaped for a link's text.
+priv fn escape_link_text(s: str) -> str { s.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]") }
+
+/// Renders `ref` as [Title](thread:<id>), or `""` when its thread_id cannot form a link.
+pub fn format_thread_link_markdown(link: LinkedThreadRef) -> str {
+    if !valid_link_id(link.thread_id) { return "" }
+    // Runs of white space and control characters are one space.
+    let title: str = ""
+    let gap: bool = false
+    for c in link.title.chars() {
+        if is_space(c) || is_control(c) { gap = true; continue }
+        if gap && title != "" { title.push(" ") }
+        gap = false
+        std.text.push_scalar(mut title, c)
+    }
+    if title == "" { title = if link.is_captain { "Captain" } else { "Thread" } }
+    "[${escape_link_text(title)}$THREAD_LINK_PREFIX${link.thread_id})"
+}
+
+/// Puts the links for `refs`, deduplicated by thread_id, on the first line of `text`. Returns
+/// `text` unchanged when no ref forms a link.
+pub fn compose_message_with_linked_threads(text: str, refs: [LinkedThreadRef]) -> str {
+    let seen: Vec<str> = []
+    let links: Vec<str> = []
+    for r in refs {
+        if seen.contains(r.thread_id) { continue }
+        let link: str = format_thread_link_markdown(r)
+        if link != "" {
+            seen.push(r.thread_id.clone())
+            links.push(link)
+        }
+    }
+    if links.len() == 0 { return text.clone() }
+    let line: str = std.text.join(links, " ")
+    let trimmed: view str = trim_space(text)
+    if trimmed == "" { line } else { "$line\n\n$trimmed" }
+}
+
+/// Undoes [[compose_message_with_linked_threads]]. When the first line of `text` holds only thread
+/// links, returns them and the rest of the text without its leading blank lines. Otherwise
+/// returns `([], text)`.
+pub fn split_message_linked_threads(text: str) -> (Vec<LinkedThreadRef>, str) {
+    let b: [u8] = text
+    let line_end: u64 = index_byte(b, '\n', 0) ?? b.len()
+    let end: u64 = line_end
+    while end > 0 && (b[end - 1] == ' ' || b[end - 1] == '\t' || b[end - 1] == '\r') { end -= 1 }
+    let refs: Vec<LinkedThreadRef> = []
+    let at: u64 = 0
+    loop {
+        while at < end && (b[at] == ' ' || b[at] == '\t') { at += 1 }
+        if at >= end { break }
+        let .Some((link, next)) = parse_leading_thread_link(text, at, end) else { return ([], text.clone()) }
+        refs.push(link)
+        at = next
+        if at < end && b[at] != ' ' && b[at] != '\t' { return ([], text.clone()) }
+    }
+    if refs.len() == 0 { return ([], text.clone()) }
+    let from: u64 = if line_end < b.len() { line_end + 1 } else { b.len() }
+    while from < b.len() {
+        let stop: u64 = index_byte(b, '\n', from) ?? b.len()
+        if trim_space(text[from..stop]) != "" { break }
+        from = if stop < b.len() { stop + 1 } else { stop }
+    }
+    (refs, text[from..].clone())
+}
+
+/// Parses one [Title](thread:<id>) at `at`, before `end`, and returns it with the offset after it.
+priv fn parse_leading_thread_link(s: str, at: u64, end: u64) -> Option<(LinkedThreadRef, u64)> {
+    let b: [u8] = s
+    if b[at] != '[' { return .None }
+    let title = std.bytes.Bytes.new()
+    let i: u64 = at + 1
+    while i < end && b[i] != ']' {
+        if b[i] == '[' { return .None }
+        if b[i] == '\\' && i + 1 < end && (b[i + 1] == '\\' || b[i + 1] == '[' || b[i + 1] == ']') { i += 1 }
+        title.push_byte(b[i])
+        i += 1
+    }
+    if !std.text.matches_at(s, i, THREAD_LINK_PREFIX) { return .None }
+    let id_from: u64 = i + THREAD_LINK_PREFIX.len()
+    if id_from > end { return .None }
+    let .Some(id_to) = index_byte(b[0..end], ')', id_from) else { return .None }
+    let id: str = s[id_from..id_to].clone()
+    if !valid_link_id(id) { return .None }
+    .Some((LinkedThreadRef { thread_id: id, title: title.to_str() ?? "" }, id_to + 1))
+}
+
+/// Returns the IDs of the threads `text` links to, in order of first appearance: Markdown links
+/// whose destination [[parse_thread_link]] takes, and @thread:<id> mentions. Fenced code blocks
+/// and inline code spans are skipped so literal examples do not become links.
+pub fn extract_thread_link_ids(text: str) -> Vec<str> { extract_link_ids(text, .Thread, "@thread:") }
+
+priv fn add_id(mut ids: Vec<str>, move id: str) {
+    if id != "" && !ids.contains(id) { ids.push(id) }
+}
+
+/// Which links [[extract_link_ids]] looks for.
+@derive(Copy)
+priv enum LinkKind { Thread, Action }
+
+/// The unique IDs that `kind` takes from the Markdown link destinations in `text`, and from
+/// `mention` (when set) followed by an ID, in order of first appearance, skipping fenced code
+/// blocks and inline code spans.
+priv fn extract_link_ids(text: str, kind: LinkKind, mention: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    let b: [u8] = text
+    let fence: u8 = 0
+    let fence_len: u64 = 0
+    let para: str = ""
+    let start: u64 = 0
+    while start < b.len() {
+        let stop: u64 = index_byte(b, '\n', start) ?? b.len()
+        let end: u64 = stop
+        while end > start && b[end - 1] == '\r' { end -= 1 }
+        let line: view str = text[start..end]
+        let mark: Fence = parse_fence_marker(line)
+        if fence_len > 0 {
+            if mark.ch == fence && mark.len >= fence_len && trim_space(line[mark.rest..]) == "" { fence_len = 0 }
+        } else if mark.len > 0 {
+            scan_inline_links(para, kind, mention, mut ids)
+            para = ""
+            fence = mark.ch
+            fence_len = mark.len
+        } else if trim_space(line) == "" {
+            scan_inline_links(para, kind, mention, mut ids)
+            para = ""
+        } else {
+            if para != "" { para.push("\n") }
+            para.push(line)
+        }
+        start = stop + 1
+    }
+    scan_inline_links(para, kind, mention, mut ids)
+    ids
+}
+
+/// A fence marker: its character, how many there are (0 for none), and where the rest starts.
+@derive(Copy)
+priv struct Fence { ch: u8 = 0, len: u64 = 0, rest: u64 = 0 }
+
+priv fn parse_fence_marker(line: str) -> Fence {
+    let b: [u8] = line
+    let i: u64 = 0
+    while i < 3 && i < b.len() && b[i] == ' ' { i += 1 }
+    if i >= b.len() || (b[i] != '`' && b[i] != '~') { return Fence {} }
+    let ch: u8 = b[i]
+    let j: u64 = i
+    while j < b.len() && b[j] == ch { j += 1 }
+    if j - i < 3 { return Fence {} }
+    if ch == '`' && index_byte(b, '`', j) is .Some(_) { return Fence {} }
+    Fence { ch, len: j - i, rest: j }
+}
+
+priv fn scan_inline_links(line: str, kind: LinkKind, mention: str, mut ids: Vec<str>) {
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = b[i]
+        if c == '\\' && i + 1 < n {
+            i += 2
+        } else if c == '`' {
+            i = skip_backticks(b, i)
+        } else if c == '!' && i + 1 < n && b[i + 1] == '[' {
+            // An image shows its target instead of linking to it.
+            i = match parse_markdown_link(line, i + 1, kind) { .Some((_, next)) => next, .None => i + 2 }
+        } else if c == '[' {
+            if parse_markdown_link(line, i, kind) is .Some((id, next)) {
+                add_id(mut ids, id.clone())
+                i = next
+            } else {
+                i += 1
+            }
+        } else if mention != "" && c == '@' && std.text.matches_at(line, i, mention) && (i == 0 || !is_mention_byte(b[i - 1])) {
+            let from: u64 = i + mention.len()
+            let end: u64 = from
+            while end < n && is_mention_byte(b[end]) { end += 1 }
+            i = end
+            while end > from && b[end - 1] == '.' { end -= 1 }
+            add_id(mut ids, line[from..end].clone())
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// The offset after the code span that opens at `from`, or after its backticks when it never closes.
+priv fn skip_backticks(b: [u8], from: u64) -> u64 {
+    let j: u64 = from
+    while j < b.len() && b[j] == '`' { j += 1 }
+    let want: u64 = j - from
+    let i: u64 = j
+    while i < b.len() {
+        if b[i] != '`' { i += 1; continue }
+        let k: u64 = i
+        while k < b.len() && b[k] == '`' { k += 1 }
+        if k - i == want { return k }
+        i = k
+    }
+    j
+}
+
+/// Parses the link whose `[` is at `open`: the ID its destination names and the offset after it.
+priv fn parse_markdown_link(s: str, open: u64, kind: LinkKind) -> Option<(str, u64)> {
+    let b: [u8] = s
+    let depth: u64 = 0
+    let i: u64 = open + 1
+    while i < b.len() {
+        match b[i] {
+            '\\' => { i += 2; continue },
+            '`' => { i = skip_backticks(b, i); continue },
+            '[' => { depth += 1 },
+            ']' => {
+                if depth == 0 {
+                    if i + 1 >= b.len() || b[i + 1] != '(' { return .None }
+                    let .Some(end) = index_byte(b, ')', i + 2) else { return .None }
+                    let dest: view str = s[i + 2..end]
+                    let .Some(id) = (match kind { .Thread => parse_thread_link(dest), .Action => parse_reply_action_link(dest) }) else { return .None }
+                    return .Some((id, end + 1))
+                }
+                depth -= 1
+            },
+            _ => {},
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_mention_byte(c: u8) -> bool { c == '-' || c == '_' || c == '.' || std.text.is_ascii_alnum(c) }
+
+/// A thread link's target: the thread's ID or code, and the message it points at, or `""`.
+@derive(Eq, Show)
+pub struct ThreadLinkTarget {
+    pub thread: str,
+    pub message_id: str = "",
+}
+
+/// Parses an explicit thread link destination and returns the thread ID or code.
+///
+/// Recognized forms (case-insensitive scheme and host):
+///   - nova://thread/<id>
+///   - glitched-nova://thread/<id>
+///   - nova://captain/<id>
+///   - glitched-nova://captain/<id>
+///   - thread:<id>
+///   - thread://<id>
+///   - conversation://<id>
+///
+/// Query parameters, fragments, and trailing slashes are stripped cleanly.
+/// Empty or whitespace-containing IDs are rejected.
+pub fn parse_thread_link(dest: str) -> Option<str> {
+    match parse_thread_link_target(dest) { .Some(t) => .Some(t.thread.clone()), .None => .None }
+}
+
+/// Parses an explicit thread link destination and returns the thread ID or code plus an optional
+/// message ID from a `#<messageId>` fragment (or `?message=<messageId>` query parameter).
+pub fn parse_thread_link_target(dest: str) -> Option<ThreadLinkTarget> {
+    let raw: view str = trim_space(dest)
+    let found: Option<str> = if has_fold_prefix(raw, "nova://") { parse_nova_host_ref(raw[7..]) }
+        else if has_fold_prefix(raw, "glitched-nova://") { parse_nova_host_ref(raw[16..]) }
+        else if has_fold_prefix(raw, "thread://") { parse_direct_ref(raw[9..]) }
+        else if has_fold_prefix(raw, "thread:") { parse_direct_ref(raw[7..]) }
+        else if has_fold_prefix(raw, "conversation://") { parse_direct_ref(raw[15..]) }
+        else { .None }
+    match found { .Some(thread) => .Some(ThreadLinkTarget { thread: thread.clone(), message_id: link_message_id(raw) }), .None => .None }
+}
+
+priv fn link_message_id(raw: str) -> str {
+    let b: [u8] = raw
+    if index_byte(b, '#', 0) is .Some(at) {
+        let frag: str = trim_space(raw[at + 1..]).to_owned()
+        if valid_link_id(frag) { return frag }
+    }
+    if index_byte(b, '?', 0) is .Some(at) {
+        let end: u64 = index_byte(b, '#', at + 1) ?? b.len()
+        let query: str = raw[at + 1..end].clone()
+        for pair in query.split("&") {
+            let .Ok(eq) = try { pair.find("=")? } else { continue }
+            if !std.text.eq_ignore_ascii_case(trim_space(pair[0..eq]), "message") { continue }
+            let v: str = trim_space(pair[eq + 1..]).to_owned()
+            if valid_link_id(v) { return v }
+        }
+    }
+    ""
+}
+
+priv fn parse_nova_host_ref(rest: str) -> Option<str> {
+    let path: view str = strip_query_and_fragment(rest)
+    let .Some(slash) = index_byte(path, '/', 0) else { return .None }
+    let host: view str = trim_space(path[0..slash])
+    if !std.text.eq_ignore_ascii_case(host, "thread") && !std.text.eq_ignore_ascii_case(host, "captain") { return .None }
+    parse_direct_ref(path[slash + 1..])
+}
+
+priv fn parse_direct_ref(rest: str) -> Option<str> {
+    let path: view str = strip_query_and_fragment(rest)
+    let b: [u8] = path
+    let from: u64 = 0
+    while from < b.len() && b[from] == '/' { from += 1 }
+    // The first path segment, if more follow (e.g. thread/th-1/messages).
+    let to: u64 = index_byte(b, '/', from) ?? b.len()
+    let id: str = trim_space(path[from..to]).to_owned()
+    if id == "" { return .None }
+    let ib: [u8] = id
+    for c in ib { if c == ' ' || c == '\t' || c == '\r' || c == '\n' { return .None } }
+    .Some(id)
+}
+
+priv fn strip_query_and_fragment(s: str) -> view str {
+    let b: [u8] = s
+    let end: u64 = b.len()
+    for i in 0..b.len() { if b[i] == '?' || b[i] == '#' { end = i; break } }
+    let kept: view str = s[0..end]
+    kept
+}

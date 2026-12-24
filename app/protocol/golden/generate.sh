@@ -12,6 +12,7 @@ mkdir "$tmp/protocol" "$tmp/registry"
 cp "$src"/*.go "$tmp/protocol/"
 rm -f "$tmp"/protocol/*_test.go
 cp "$here/gen/main.go.txt" "$tmp/main.go"
+cp "$here/gen/behaviour.go.txt" "$tmp/behaviour.go"
 cp "$here/gen/registry.go.txt" "$tmp/registry/main.go"
 printf 'module glitched-nova-golden\n\ngo 1.27\n' > "$tmp/go.mod"
 cd "$tmp"

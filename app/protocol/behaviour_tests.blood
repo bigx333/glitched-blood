@@ -1,0 +1,341 @@
+/// The original's own tests of the package's functions. Its JSON round trips and scope lists are
+/// covered by `golden_tests.blood` and `calls_tests.blood`.
+namespace nova.protocol
+
+// --- accountpool_test.go ---
+
+/// Whether `T` takes each of `good` as a constant, and neither "", another word nor other case.
+priv fn check_values<T: WireText>(good: Vec<str>, valid: T -> bool) -> bool {
+    for v in good { if !valid(T.from_text(v)) { return false } }
+    for v in ["", "from-the-future", std.text.upper(good[0])] { if valid(T.from_text(v)) { return false } }
+    true
+}
+
+test "pool enums reject unknown values" {
+    assert check_values<PoolProvider>(["claude", "codex"], { x => x.valid() })
+    assert check_values<PoolAccountKind>(["oauth", "api-key"], { x => x.valid() })
+    assert check_values<PoolRoutingMode>(["sequential", "weekly-reset", "load-balance"], { x => x.valid() })
+    assert check_values<PoolParentMode>(["proxy", "isolate"], { x => x.valid() })
+    assert check_values<PoolAccountStatus>(["disabled", "ready", "held", "exhausted", "error"], { x => x.valid() })
+    assert check_values<PoolModelFamily>(["fable", "sonnet", "opus", "haiku", "other"], { x => x.valid() })
+    assert check_values<PoolLimitWindowSlot>(["primary", "secondary"], { x => x.valid() })
+    assert check_values<PoolQuotaSource>(["header", "usage"], { x => x.valid() })
+    assert check_values<PoolAccountSourceKind>(["api-key"], { x => x.valid() })
+    assert check_values<PoolLoginPollStatus>(["pending", "complete", "error"], { x => x.valid() })
+    assert check_values<ReplyActionTarget>(["thread", "subagent"], { x => x.valid() })
+    assert check_values<ReplyActionState>(["ready", "started", "failed"], { x => x.valid() })
+    assert check_values<VisualKind>(["html", "widget", "image"], { x => x.valid() })
+    assert PermissionMode.from_text("").valid() && PermissionMode.from_text("plan").valid()
+    assert !PermissionMode.from_text("root").valid()
+}
+
+test "PoolFamilyWeekly.get reads what set stored for each family" {
+    let w: PoolFamilyWeekly = PoolFamilyWeekly {}
+    let families: Vec<PoolModelFamily> = all_pool_model_families()
+    for i in 0..families.len() { w.set(families[i], .Some(PoolFamilyQuota { observed_at: i.to_i64() + 1 })) }
+    for i in 0..families.len() {
+        let .Some(q) = w.get(families[i]) else { assert false; return }
+        assert q.observed_at == i.to_i64() + 1
+    }
+    assert w.opus is .Some(q) && q.observed_at == 3
+    w.set(.Unknown("gpt"), .Some(PoolFamilyQuota { observed_at: 99 }))
+    assert w.get(.Unknown("gpt")) is .None
+    w.set(.Opus, .None)
+    assert w.get(.Opus) is .None
+}
+
+test "PoolConfig.apply only changes the fields the update sets" {
+    let def: PoolConfig = default_pool_config()
+    def.validate()?
+    let url: str = "http://127.0.0.1:9000"
+    let got: PoolConfig = def.apply(PoolConfigUpdate { codex_upstream_base_url: .Some(url.clone()), parent_mode: .Some(.Isolate) })
+    assert got == PoolConfig { codex_upstream_base_url: url, parent_mode: .Isolate, ..def.clone() }
+    assert def.apply(PoolConfigUpdate {}) == def
+    def.apply(PoolConfigUpdate { switch_threshold: .Some(1.0) }).validate()?
+}
+
+priv fn refusal(c: PoolConfig) -> str { try { c.validate()?; "" } catch { Invalid { message } => message } }
+
+test "PoolConfig.validate names the first field that is wrong" {
+    let def: PoolConfig = default_pool_config()
+    assert refusal(PoolConfig { switch_threshold: 0.0, ..def.clone() }) == "switchThreshold: must be greater than 0 and at most 1, got 0"
+    assert refusal(PoolConfig { switch_threshold: 1.01, ..def.clone() }) == "switchThreshold: must be greater than 0 and at most 1, got 1.01"
+    assert refusal(PoolConfig { anthropic_upstream_base_url: "/v1", ..def.clone() }).starts_with("anthropicUpstreamBaseUrl: ")
+    assert refusal(PoolConfig { codex_upstream_base_url: "wss://x", ..def.clone() }).starts_with("codexUpstreamBaseUrl: ")
+    assert refusal(PoolConfig { routing_mode: .Unknown("round-robin"), ..def.clone() }) == "routingMode: unknown mode \"round-robin\""
+    assert refusal(PoolConfig { parent_mode: .Unknown(""), ..def.clone() }) == "parentMode: unknown mode \"\""
+}
+
+test "an availability only serves providers that are on" {
+    let a: PoolAvailability = PoolAvailability { claude: true, codex: false }
+    assert a.serves(.Claude) && !a.serves(.Codex) && !a.serves(.Unknown("gemini"))
+}
+
+// --- ratelimits_test.go ---
+
+test "a window is rejected by its status, not by its percentage" {
+    assert !RateLimitWindow { used_percent: .Some(100.0), status: RATE_LIMIT_STATUS_ALLOWED }.rejected()
+    assert !RateLimitWindow { used_percent: .Some(100.0) }.rejected()
+    assert RateLimitWindow { used_percent: .Some(40.0), status: "Rejected" }.rejected()
+}
+
+priv fn applies(scope: str, model: str) -> bool { RateLimitWindow { scope: scope.clone() }.applies_to_model(model) }
+
+test "a model scope limits only that model" {
+    assert applies("", "") && applies("", "claude-sonnet-5-5")
+    assert applies("Opus", "claude-opus-5-5") && applies("Opus", "opus")
+    assert !applies("Opus", "claude-sonnet-5-5") && !applies("Opus", "")
+    assert applies("Claude Opus 4", "claude-opus-4-1") && !applies("Claude Opus 4", "claude-sonnet-4")
+    assert applies("Sonnet", "Claude-Sonnet-5-5")
+}
+
+priv const SECOND: i64 = 1_000_000_000
+
+priv fn window_id(w: Option<RateLimitWindow>) -> str { match w { .Some(x) => x.id.clone(), .None => "none" } }
+
+test "rejected_window picks the applicable window that resets last" {
+    let now: Time = Time.parse("2026-12-05T12:00:00Z")?
+    let later: Time = now.add_nanos(48 * 3600 * SECOND)
+    let rl: ProviderRateLimits = ProviderRateLimits {
+        updated_at: .Some(now.add_nanos(-30 * SECOND)),
+        windows: [
+            RateLimitWindow { id: "past", status: RATE_LIMIT_STATUS_REJECTED, resets_at: .Some(now.add_nanos(-60 * SECOND)) },
+            RateLimitWindow { id: "soon", status: RATE_LIMIT_STATUS_REJECTED, resets_at: .Some(now.add_nanos(3600 * SECOND)) },
+            RateLimitWindow { id: "full", used_percent: .Some(100.0), resets_at: .Some(later) },
+            RateLimitWindow { id: "seven_day_opus", scope: "Opus", status: RATE_LIMIT_STATUS_REJECTED, resets_at: .Some(later) },
+        ],
+    }
+    assert window_id(rl.rejected_window(now, "claude-sonnet-5-5")) == "soon"
+    assert window_id(rl.rejected_window(now, "claude-opus-5-5")) == "seven_day_opus"
+    let opus_only: ProviderRateLimits = ProviderRateLimits { windows: [rl.windows[3].clone()], ..rl.clone() }
+    assert window_id(opus_only.rejected_window(now, "claude-sonnet-5-5")) == "none"
+    assert window_id(rl.window("full")) == "full" && window_id(rl.window("x")) == "none"
+    rl.stale = true
+    assert window_id(rl.rejected_window(now, "claude-opus-5-5")) == "none"
+}
+
+test "a rejection without a reset expires" {
+    let now: Time = Time.parse("2026-12-05T12:00:00Z")?
+    let rl: ProviderRateLimits = ProviderRateLimits {
+        updated_at: .Some(now.add_nanos(-60 * SECOND)),
+        windows: [RateLimitWindow { id: "five_hour", status: RATE_LIMIT_STATUS_REJECTED }],
+    }
+    assert window_id(rl.rejected_window(now, "")) == "five_hour"
+    assert window_id(rl.rejected_window(now.add_nanos(RATE_LIMIT_REJECTED_NO_RESET_TTL), "")) == "none"
+    rl.updated_at = .None
+    assert window_id(rl.rejected_window(now, "")) == "none"
+}
+
+test "only usage and rate limits read as usage limit errors" {
+    for msg in ["Claude AI usage limit reached|1765000000", "You've hit your limit · resets 3pm", "You've hit your session limit", "codex: usageLimitExceeded", "usage_limit_exceeded", "429 rate limit exceeded", "rate_limit_error"] {
+        assert is_usage_limit_error(msg)
+    }
+    for msg in ["tool crashed: exit status 2", "context limit exceeded", "output token limit reached", "failed to generate: limit exceeded", "operation limit reached", "prompt is too long: context limit", ""] {
+        assert !is_usage_limit_error(msg)
+    }
+}
+
+// --- subagent_test.go ---
+
+test "subagent paths" {
+    assert subagent_label("1.2") == "Subagent 1.2" && subagent_label("") == "Subagent"
+    assert subagent_depth("") == 0 && subagent_depth("1.2") == 2
+    assert child_subagent_path("1", 12) == "1.12" && child_subagent_path("", 1) == "1" && child_subagent_path("1", 0) == ""
+    assert resolve_subagent_path("", "1") == "1" && resolve_subagent_path("1", "2") == "1.2"
+    assert resolve_subagent_path("1", "Subagent 1.2") == "1.2" && resolve_subagent_path("1", "1.2.3") == "1.2.3"
+    for (parent, child) in [("1", "2.2"), ("1.2.3", "4"), ("", "0"), ("", "01"), ("", "1..2"), ("", "thr_x")] {
+        assert resolve_subagent_path(parent, child) == ""
+    }
+}
+
+// --- thread_links_test.go ---
+
+priv fn linked(id: str, title: str) -> LinkedThreadRef { LinkedThreadRef { thread_id: id.clone(), title: title.clone() } }
+
+test "a thread link escapes its title and refuses an id that needs escaping" {
+    assert format_thread_link_markdown(linked("thr_1", "Fix login")) == "[Fix login](thread:thr_1)"
+    assert format_thread_link_markdown(linked("thr_1", "a [b] \\c")) == "[a \\[b\\] \\\\c](thread:thr_1)"
+    assert format_thread_link_markdown(linked("thr_1", "one\n two\t\0three")) == "[one two three](thread:thr_1)"
+    assert format_thread_link_markdown(linked("thr_1", "  ")) == "[Thread](thread:thr_1)"
+    assert format_thread_link_markdown(LinkedThreadRef { thread_id: "cap_1", is_captain: true }) == "[Captain](thread:cap_1)"
+    for id in ["", "thr 1", "thr)1", "thr]1"] { assert format_thread_link_markdown(linked(id, "x")) == "" }
+}
+
+test "composing puts each link once on the first line" {
+    let a: LinkedThreadRef = linked("thr_a", "Alpha")
+    let b: LinkedThreadRef = LinkedThreadRef { thread_id: "cap_b", title: "Beta", is_captain: true }
+    assert compose_message_with_linked_threads("  hello  ", []) == "  hello  "
+    assert compose_message_with_linked_threads("hello", [linked("bad id", "")]) == "hello"
+    assert compose_message_with_linked_threads("  look at these\n", [a.clone(), b.clone()]) == "[Alpha](thread:thr_a) [Beta](thread:cap_b)\n\nlook at these"
+    assert compose_message_with_linked_threads("   ", [a.clone()]) == "[Alpha](thread:thr_a)"
+    assert compose_message_with_linked_threads("x", [b, a, linked("cap_b", "Other")]) == "[Beta](thread:cap_b) [Alpha](thread:thr_a)\n\nx"
+}
+
+test "splitting takes back only a first line of links" {
+    assert split_message_linked_threads("[Alpha](thread:thr_a) [Beta](thread:cap_b)\n\n  indented body\nmore") == ([linked("thr_a", "Alpha"), linked("cap_b", "Beta")], "  indented body\nmore")
+    assert split_message_linked_threads("[Alpha](thread:thr_a)") == ([linked("thr_a", "Alpha")], "")
+    assert split_message_linked_threads("[a \\[b\\] \\\\c](thread:thr_1)\n\nx") == ([linked("thr_1", "a [b] \\c")], "x")
+    assert split_message_linked_threads("[A](thread:t1)\r\n\r\nbody") == ([linked("t1", "A")], "body")
+    for text in ["hello\nworld", "[A](thread:t1) please read", "[A](https://x.dev)\n\nbody", "[A](thread:t1)[B](thread:t2)", "see\n[A](thread:t1)", ""] {
+        let (refs, body) = split_message_linked_threads(text)
+        assert refs.len() == 0 && body == text
+    }
+    let refs: Vec<LinkedThreadRef> = [linked("thr_a", "Odd ] [ \\ title"), linked("thr_b", "Two")]
+    assert split_message_linked_threads(compose_message_with_linked_threads("body\n\ntext", refs)) == (refs, "body\n\ntext")
+}
+
+test "thread links are found in every form, once, in order" {
+    let text: str = "[A](thread:t1) [B](thread://t2) see [C](nova://thread/t3) and [D](glitched-nova://thread/t4)\n[E](nova://captain/c5) [F](glitched-nova://captain/c6), ping @thread:t7. Again [A2](thread:t1) and @thread:t2\n[web](https://example.com) [file](file:///tmp/x) [bad](thread:)"
+    assert extract_thread_link_ids(text) == ["t1", "t2", "t3", "t4", "c5", "c6", "t7"]
+    assert extract_thread_link_ids("no links here").len() == 0
+}
+
+test "thread links in code, mid-word mentions and escaped links don't count" {
+    let text: str = std.text.join([
+        "Inline `[Code](thread:t-inline)` and `@thread:t-inline-m` stay literal.",
+        "Multiline `example",
+        "@thread:t-multiline and [Wrap](thread:t-multiline-link)` stays literal.",
+        "Mid-word foo@thread:t-mid and escaped \\[Esc](thread:t-esc) stay literal.",
+        "```markdown",
+        "[Fenced](thread:t-fence)",
+        "@thread:t-fence-m",
+        "```",
+        "~~~",
+        "[Tilde](nova://thread/t-tilde)",
+        "~~~",
+        "Real [Live](thread:t-real) and (@thread:t-real-m).",
+    ], "\n")
+    assert extract_thread_link_ids(text) == ["t-real", "t-real-m"]
+}
+
+test "a thread link target can name a message" {
+    for dest in ["thread:thr_1#msg_9", "nova://thread/thr_1#msg_9", "thread:thr_1?message=msg_9"] {
+        assert parse_thread_link_target(dest) == .Some(ThreadLinkTarget { thread: "thr_1", message_id: "msg_9" })
+    }
+    assert parse_thread_link_target("thread:thr_1") == .Some(ThreadLinkTarget { thread: "thr_1" })
+    assert parse_thread_link_target("https://example.com#msg_9") is .None
+}
+
+// --- reply_actions_test.go ---
+
+priv fn action(id: str, ordinal: i64, created: Time, updated: Time, state: ReplyActionState, started: str) -> ReplyAction {
+    ReplyAction { id: id.clone(), ordinal, created_at: created, updated_at: updated, state: state.clone(), started_thread_id: started.clone() }
+}
+
+test "a started reply action never goes back" {
+    let t0: Time = Time.parse("2026-12-08T10:00:00Z")?
+    let hour: Time = t0.add_nanos(3600 * SECOND)
+    let ready: ReplyAction = action("act_1", 0, t0, t0, .Ready, "")
+    let failed: ReplyAction = action("act_1", 0, t0, t0.add_nanos(SECOND), .Failed, "")
+    let started: ReplyAction = action("act_1", 0, t0, t0.add_nanos(2 * SECOND), .Started, "thr_child")
+    assert reply_action_supersedes(failed, ready) && !reply_action_supersedes(ready, failed)
+    assert !reply_action_supersedes(ready, ready)
+    assert reply_action_supersedes(started, ready)
+    assert reply_action_supersedes(action("act_1", 0, t0, t0, .Started, "thr_child"), failed)
+    assert !reply_action_supersedes(action("act_1", 0, t0, hour, .Failed, ""), started)
+    assert !reply_action_supersedes(action("act_1", 0, t0, hour, .Ready, ""), started)
+    assert reply_action_supersedes(action("act_1", 0, t0, hour, .Started, "thr_child"), started)
+}
+
+test "merging reply actions is ordered and only moves forward" {
+    let t0: Time = Time.parse("2026-12-08T10:00:00Z")?
+    let t1: Time = t0.add_nanos(60 * SECOND)
+    let existing: Vec<ReplyAction> = [action("act_b", 1, t0, t0, .Started, "thr_b"), action("act_a", 0, t0, t0, .Ready, "")]
+    let got: Vec<ReplyAction> = merge_reply_actions(existing, [
+        action("act_b", 1, t0, t1, .Failed, ""),
+        action("act_a", 0, t0, t1, .Failed, ""),
+        action("act_c", 0, t1, t1, .Ready, ""),
+        action("act_0", 1, t0, t0, .Ready, ""),
+    ])
+    assert got.map({ a => a.id.clone() }) == ["act_a", "act_0", "act_b", "act_c"]
+    assert got[2].state == .Started && got[2].started_thread_id == "thr_b"
+    assert got[0].state == .Failed
+    assert merge_reply_actions(got, existing) == got
+}
+
+test "reply action links round-trip and skip code, images and threads" {
+    assert format_reply_action_markdown(ReplyAction { id: "act_2", label: "Run [all] \\ tests" }) == "[Run \\[all\\] \\\\ tests](action:act_2)"
+    for id in ["", "bad id", "bad)id"] { assert format_reply_action_markdown(ReplyAction { id: id.clone(), label: "x" }) == "" }
+    assert parse_reply_action_link("  ACTION:act_2  ") == .Some("act_2") && parse_reply_action_link("Action: act_3") == .Some("act_3")
+    for dest in ["action:", "action:a b", "action:a<b", "thread:act_1", "https://example.com", "act"] { assert parse_reply_action_link(dest) is .None }
+    let text: str = "Morning brief:\n\n- Pebble sent a replacement link. [Fill in the form](action:act_b)\n- Exports are stale. [Clear](action:act_a) and [again](action:act_b)\n- See [the thread](thread:th_1) and [docs](https://example.com)\n- Literal `[x](action:act_code)` stays code.\n\n```md\n[y](action:act_fence)\n```\n\n~~~\n[z](action:act_tilde)\n~~~\n\nLast: [Go](ACTION:act_c) \\[not](action:act_escaped) ![Preview](action:act_image)\n"
+    assert extract_reply_action_link_ids(text) == ["act_b", "act_a", "act_c"]
+    assert extract_thread_link_ids(text) == ["th_1"]
+}
+
+// --- protocol_test.go ---
+
+test "preferences that are on unless set to false" {
+    let unset: AppPreferences = AppPreferences {}
+    assert unset.prompt_suggestions_enabled() && unset.auto_resume_after_limit_enabled() && unset.sandbox_git_credentials_enabled()
+    assert unset.compact_before_expire_enabled() && unset.check_cli_updates_enabled() && unset.auto_show_floating_browser_enabled()
+    let off: AppPreferences = decode("{\"promptSuggestions\":false,\"autoResumeAfterLimit\":false,\"sandboxGitCredentials\":false,\"compactBeforeExpire\":false,\"checkCliUpdates\":false,\"autoShowFloatingBrowser\":false}")?
+    assert !off.prompt_suggestions_enabled() && !off.auto_resume_after_limit_enabled() && !off.sandbox_git_credentials_enabled()
+    assert !off.compact_before_expire_enabled() && !off.check_cli_updates_enabled() && !off.auto_show_floating_browser_enabled()
+    assert !encode(unset).contains("sandboxGitCredentials")
+}
+
+test "docker auto-sleep: 15 minutes unless set, and off at zero or less" {
+    assert AppPreferences {}.effective_docker_auto_sleep_minutes() == 15 && AppPreferences {}.effective_docker_auto_sleep_idle_ms() == 900000
+    for off in [0i64, -5] {
+        let p: AppPreferences = AppPreferences { docker_auto_sleep_minutes: .Some(off) }
+        assert p.effective_docker_auto_sleep_minutes() == 0 && p.effective_docker_auto_sleep_idle_ms() == 0
+        assert decode<AppPreferences>(encode(p))? == p
+    }
+    assert AppPreferences { docker_auto_sleep_minutes: .Some(30) }.effective_docker_auto_sleep_idle_ms() == 1800000
+}
+
+test "message delivery and background opacity" {
+    assert AppPreferences {}.message_delivery() == "auto" && AppPreferences { busy_delivery: "queue" }.message_delivery() == "queue"
+    assert AppPreferences {}.effective_background_image_opacity() == 0.35
+    assert AppPreferences { background_image_opacity: 0.5 }.effective_background_image_opacity() == 0.5
+}
+
+test "a project's clone URL comes from its repos first" {
+    let p: Project = Project { repo_identity: "remote:acme/fallback", repos: [ProjectRepo { repo_full_name: "/local" }, ProjectRepo { repo_full_name: "acme/widget" }] }
+    assert project_clone_url(p) == "https://github.com/acme/widget.git"
+    assert project_clone_url(Project { repo_identity: "remote:acme/fallback" }) == "https://github.com/acme/fallback.git"
+    assert project_clone_url(Project { repo_identity: "root:abc" }) == ""
+}
+
+// --- The codec and Time, beyond what Go's tables can hold ---
+
+test "ill-formed UTF-8 is replaced, as in Go" {
+    let bytes: Vec<u8> = b"{\"id\":\"bad\xffutf\"}"
+    assert decode_bytes<IDParams>(bytes)?.id == "bad\u{fffd}utf"
+}
+
+test "a list is null until it's made or has items" {
+    assert encode(PoolAccountReorderParams {}) == "{\"provider\":\"\",\"accountIds\":null}"
+    assert encode(PoolAccountReorderParams { account_ids: List.made([]) }) == "{\"provider\":\"\",\"accountIds\":[]}"
+    assert encode(PoolAccountReorderParams { account_ids: List { items: ["a"] } }) == "{\"provider\":\"\",\"accountIds\":[\"a\"]}"
+}
+
+test "raw JSON must be one value, and is written compact" {
+    assert encode(RawJson.parse(" { \"a\" : [ 1 , \"x y\" ] } ")?) == "{\"a\":[1,\"x y\"]}"
+    assert (try RawJson.parse("{} x")) is .Err(_) && (try RawJson.parse("{")) is .Err(_) && (try RawJson.parse("")) is .Err(_)
+    assert RawJson.of(IDParams { id: "a" }).decode<IDParams>()?.id == "a"
+    assert RawJson {}.is_none() && encode(RawJson {}) == "null"
+}
+
+test "an error names the path of the field it's in" {
+    let r: Result<PoolStatus, std.json.Bad> = try decode<PoolStatus>("{\"config\":{\"routingMode\":3}}")
+    let .Err(e) = r else { assert false; return }
+    assert e.field == .Some("config.routingMode")
+}
+
+test "NaN and infinities are null" {
+    assert encode(0.0f64 / 0.0) == "null" && encode(1.0f64 / 0.0) == "null"
+}
+
+test "Time keeps its offset and compares by instant" {
+    let a: Time = Time.parse("2026-12-24T10:00:00.5+02:00")?
+    assert a.text() == "2026-12-24T10:00:00.5+02:00" && a.utc().text() == "2026-12-24T08:00:00.5Z"
+    assert a == a.utc() && a.add_nanos(1) > a && a.before(a.add_nanos(1)) && a.add_nanos(1).after(a)
+    assert Time {}.is_zero() && Time {}.text() == "0001-01-01T00:00:00Z" && !a.is_zero()
+    assert Time.from_unix_nanos(a.unix_nanos()) == a && Time.from_unix_millis(a.unix_millis()) == a
+    assert Time.from_unix_nanos(-1).text() == "1969-12-31T23:59:59.999999999Z" && Time.from_unix_millis(-1).unix_millis() == -1
+    assert a.add_nanos(-1_500_000_001).sub(a) == -1_500_000_001
+    assert a.sub(Time {}) == std.i64.MAX && Time {}.sub(a) == std.i64.MIN
+    assert Time {}.unix_nanos() == std.i64.MIN
+}
