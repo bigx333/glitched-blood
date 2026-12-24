@@ -1,0 +1,315 @@
+/// Effects drawn by the shaders in `shaders.blood`: shimmering text, lit surfaces, the speed and
+/// effort borders, and the workspace backgrounds. An effect with no `time` follows the window's
+/// clock by itself; reduced motion and a frozen look hold it still.
+namespace nova.theme
+
+priv const TAU_64: f64 = 6.283185307179586
+
+fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
+    let k = ui.clamp01((x - lo) / (hi - lo))
+    k * k * (3.0 - 2.0 * k)
+}
+
+priv fn unit(v: u8) -> f32 { v.to_f32() / 255.0 }
+
+priv fn push_color(mut u: ui.Uniforms, c: Color) { u.vec4(unit(c.r), unit(c.g), unit(c.b), unit(c.a)) }
+
+priv fn seconds(ns: u64) -> f64 { ns.to_f64() / 1.0e9 }
+
+/// One line of text with a highlight sweeping across it: an agent is thinking. The references
+/// were drawn without a GPU and show it plain, as reduced motion does.
+pub fn Look.shimmer<Msg>(t: Look, mut v: ui.View<Msg>, key: str, text: str, size: f32, base: Color = Color {}, shine: Color = Color {}) {
+    let from = if base.is_none() { t.p.text_muted } else { base }
+    let to = if shine.is_none() { t.p.text } else { shine }
+    let font = ui.Font.sized(size, ui.FACE_REGULAR)
+    let g = v.open_row(key, ui.Box { h: fixed(size * 1.4), align: .Center })
+    let still = t.frozen || t.reduce_motion
+    // The text itself, clear under the shader, names the row.
+    let st = v.style(ui.Style { font, color: .Some(if still { t.fill(from) } else { ui.Color.clear() }) })
+    if still { v.text_box("text", text, .Fill, .Hug, st) } else {
+        let s = v.open_stack("both", ui.Box { h: .Fill })
+        v.text_box("text", text, .Fill, .Fill, st)
+        let u = ui.Uniforms.new()
+        push_color(mut u, from)
+        push_color(mut u, to)
+        v.shader("light", .Fill, .Fill, ui.ShaderDraw { shader: SHIMMER, uniforms: move u, text: .Some(ui.ShaderText { text: text.clone(), font }) })
+        v.decorative()
+        v.end(move s)
+    }
+    v.end(move g)
+}
+
+// ---- Edits ----
+
+/// How long the ripple of an edit runs.
+pub const RIPPLE_NS: u64 = 680_000_000
+
+/// The ripples a draft's edits send out. Keep one per draft and call `edit` when its text changes;
+/// redraw for `RIPPLE_NS` after it returns true.
+@derive(Copy)
+pub struct EditPulse { last_ns: u64 = 0, starts: [u64; 2] = [0; 2], strengths: [f32; 2] = [0.0; 2] }
+
+pub fn EditPulse.edit(mut p: EditPulse, now_ns: u64) -> bool {
+    let gap = now_ns.saturating_sub(p.last_ns)
+    p.last_ns = now_ns
+    if p.starts[0] > 0 && now_ns.saturating_sub(p.starts[0]) < RIPPLE_NS / 2 { return false }
+    p.starts[1] = p.starts[0]
+    p.strengths[1] = p.strengths[0]
+    // A new phrase gets a clear accent; steady typing gets softer echoes.
+    p.starts[0] = now_ns
+    p.strengths[0] = 0.5 + 0.5 * smoothstep(0.12, 0.36, seconds(gap).to_f32())
+    true
+}
+
+pub fn EditPulse.active(p: EditPulse, now_ns: u64) -> bool { p.starts[0] > 0 && now_ns.saturating_sub(p.starts[0]) < RIPPLE_NS }
+
+/// Each ripple's radius and amplitude now: radius, amplitude, radius, amplitude.
+fn EditPulse.at(p: EditPulse, now_ns: u64) -> [f32; 4] {
+    let out: [f32; 4] = [0.0; 4]
+    for i in 0..2u64 {
+        let age = now_ns.saturating_sub(p.starts[i])
+        if p.starts[i] == 0 || age >= RIPPLE_NS { break }
+        let k = age.to_f32() / RIPPLE_NS.to_f32()
+        out[i * 2] = k * (0.66 - 0.12 * k)
+        out[i * 2 + 1] = p.strengths[i] * smoothstep(0.0, 0.09, k) * (1.0 - smoothstep(0.09, 1.0, k))
+    }
+    out
+}
+
+fn ripple_light(f: [f32; 4], distance: f32, width2: f32) -> f32 {
+    let light: f32 = 0.0
+    for i in 0..2u64 {
+        let d = distance - f[i * 2]
+        light += (1.0 - light) * f[i * 2 + 1] * (1.0 - smoothstep(0.0, width2, d * d))
+    }
+    light
+}
+
+// ---- Surfaces along an outline ----
+
+/// A piece cut out of a surface's bottom right corner, for a control that sits there. `radius`
+/// rounds the cut's inner corner. A surface too small for the cut stays whole.
+@derive(Copy)
+pub struct Notch { w: f32 = 0.0, h: f32 = 0.0, radius: f32 = 0.0 }
+
+/// How a surface's edge is lit by the spectrum.
+@derive(Copy)
+pub struct SpectralEdge {
+    /// 1 keeps the edge lit; 0 lights it only by `running` and by edits.
+    lit: f32 = 0.0
+    /// How far a run has faded in, 0 to 1: it lights the edge and a reflection along the base.
+    running: f32 = 0.0
+    /// 0 to 1 as the surface takes the focus, which thickens the edge.
+    focus: f32 = 0.0
+    /// Where the light is along the edge: `edge_phase`.
+    phase: f32 = 0.0
+    pulse: EditPulse = EditPulse {}
+    /// The quiet light along the top of a surface that holds a draft.
+    draft: bool = false
+}
+
+/// The light's place after moving for `ns`: it crosses the edge in 4.2 s.
+pub fn edge_phase(ns: u64) -> f32 { ((ns % 4_200_000_000).to_f64() / 4.2e9 * TAU_64).to_f32() }
+
+pub struct Contour {
+    radius: f32 = MODAL_RADIUS
+    notch: Notch = Notch {}
+    /// Unset draws no surface, only the light: the glow over a surface of its own.
+    fill: Color = Color {}
+    border: Color = Color {}
+    /// The light along the inside of the top edge.
+    highlight: Color = Color {}
+    edge: SpectralEdge = SpectralEdge {}
+}
+
+/// Paints a surface that need not be a rounded box. Put it first in a `v.stack`, under the content.
+pub fn Look.contour<Msg>(t: Look, mut v: ui.View<Msg>, key: str, c: Contour) {
+    let u = ui.Uniforms.new()
+    for x in [c.fill, c.border, c.highlight, t.p.accent] { push_color(mut u, x) }
+    for x in spectrum(t.p.dark, t.p.accent) { push_color(mut u, x) }
+    u.vec4(c.notch.w, c.notch.h, c.notch.radius, 0.0)
+    let e = c.edge
+    let pulse = if t.reduce_motion { EditPulse {} } else { e.pulse }
+    let f = pulse.at(t.now_ns)
+    u.vec4(f[0], f[1], f[2], f[3])
+    for x in [c.radius, if t.reduce_motion { 0.0 } else { e.phase }, std.f32.max(e.lit, e.running), e.running, 1.3 + 0.7 * e.focus, if e.draft { 1.0 } else { 0.0 }, if t.p.dark { 1.0 } else { 0.0 }] { u.float(x) }
+    v.shader(key, .Fill, .Fill, ui.ShaderDraw { shader: CONTOUR, uniforms: move u, time: .Some(0.0) })
+    v.decorative()
+}
+
+// ---- Borders around a control ----
+
+/// Opens a slot of the control's size whose child is `margin` larger on every side.
+priv fn open_around<Msg>(mut v: ui.View<Msg>, key: str, w: f32, h: f32) -> ui.Group {
+    let g = v.open_row(key, ui.Box { w: fixed(w), h: fixed(h), align: .Center, justify: .Center })
+    v.decorative()
+    g
+}
+
+/// The conic border of a model control at high effort. `strength` is `effort_glow_strength`, faded
+/// by the caller; `spin` turns it, for max effort. Put it over the control in a `v.stack`.
+pub fn Look.effort_glow<Msg>(t: Look, mut v: ui.View<Msg>, key: str, w: f32, h: f32, radius: f32, strength: f32, spin: bool) {
+    if strength < 0.01 { return }
+    let u = ui.Uniforms.new()
+    for x in [0x7c3aedu32, 0xdb2777u32, 0xef4444u32, 0x7c3aedu32] { push_color(mut u, Color.hex(x)) }
+    let turning = spin && !t.reduce_motion
+    let turn = if turning { ((t.now_ns % 4_000_000_000).to_f64() / 4.0e9 * TAU_64).to_f32() } else { 0.0 }
+    for x in [20.0f32, radius, strength, turn] { u.float(x) }
+    let g = open_around(mut v, key, w, h)
+    v.shader("ring", fixed(w + 40.0), fixed(h + 40.0), ui.ShaderDraw { shader: RING, uniforms: move u, time: .Some(0.0) })
+    v.end(move g)
+}
+
+priv const EL_MARGIN: f32 = 14.0
+priv const EL_POINTS: u64 = 128
+priv const EL_SPARKS: u64 = 5
+priv const EL_WALK: u64 = 8
+
+/// Gradient noise at (x, y), repeating every `per` cells across when `per` is not 0.
+fn el_noise(x: f64, y: f64, per: i64, seed: u32) -> f32 {
+    let ix = std.f64.floor(x).to_i64()
+    let iy = std.f64.floor(y).to_i64()
+    let fx = (x - std.f64.floor(x)).to_f32()
+    let fy = (y - std.f64.floor(y)).to_f32()
+    let x0 = ix
+    let x1 = ix + 1
+    if per > 0 {
+        x0 = (ix % per + per) % per
+        x1 = (x0 + 1) % per
+    }
+    let ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
+    let uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0)
+    let a = el_dot(x0, iy, seed, fx, fy)
+    let b = el_dot(x1, iy, seed, fx - 1.0, fy)
+    let c = el_dot(x0, iy + 1, seed, fx, fy - 1.0)
+    let d = el_dot(x1, iy + 1, seed, fx - 1.0, fy - 1.0)
+    let lo = a + (b - a) * ux
+    let hi = c + (d - c) * ux
+    (lo + (hi - lo) * uy) * 1.41421
+}
+
+priv fn el_dot(cx: i64, cy: i64, seed: u32, dx: f32, dy: f32) -> f32 {
+    let a = fx_hash(cx.to_u32(), cy.to_u32(), seed).to_f64() * TAU_64
+    std.f64.cos(a).to_f32() * dx + std.f64.sin(a).to_f32() * dy
+}
+
+priv fn el_wander(x: f64, t: f64, cells: i64) -> f32 {
+    let sum: f32 = 0.0
+    let norm: f32 = 0.0
+    let a: f32 = 1.0
+    let px = x
+    let pt = t
+    let pc = cells
+    for o in 0..3u32 {
+        sum += a * el_noise(px, pt, pc, 60 + o * 101)
+        norm += a
+        px = px * 2.0
+        pt = pt * 1.55
+        pc = pc * 2
+        a = a / 2.0
+    }
+    sum / norm * 1.6
+}
+
+/// The line, glow and sparks of one frame, as the shader's `Points`, `SparkAt`, `SparkLife` and
+/// `SparkWalk`, and how far its beads have run.
+priv struct Electricity { points: Vec<f32>, spark_at: Vec<f32>, spark_life: Vec<f32>, spark_walk: Vec<f32>, beads: f32 }
+
+fn electricity(total: f32, seconds: f64, still: bool) -> Electricity {
+    let t = if still { 0.0 } else { seconds }
+    let cells = std.num.max((total * 3.0 / 100.0 + 0.5).to_i64(), 3)
+    let sp: f64 = 3.5 * 0.35
+    let line: Vec<f32> = []
+    for i in 0..EL_POINTS { line.push(el_wander(i.to_f64() / EL_POINTS.to_f64() * cells.to_f64(), t * sp, cells) * 1.6) }
+    let halo = line.clone()
+    for _ in 0..3u64 {
+        let blur: Vec<f32> = []
+        for i in 0..EL_POINTS { blur.push((halo[(i + EL_POINTS - 1) % EL_POINTS] + halo[i] + halo[(i + 1) % EL_POINTS]) / 3.0) }
+        halo = move blur
+    }
+    let cc = std.num.max(cells / 3, 2)
+    let points: Vec<f32> = []
+    for i in 0..EL_POINTS {
+        let x = i.to_f64() / EL_POINTS.to_f64() * cc.to_f64()
+        let c = 0.5 + 0.5 * el_noise(x - t * sp * 0.08 * cc.to_f64(), t * 0.35, cc, 44)
+        points.push(line[i])
+        points.push(halo[i])
+        points.push(0.35 + 0.65 * smoothstep(0.2, 0.8, c))
+        points.push(0.0)
+    }
+    let e = Electricity {
+        points, spark_at: Vec.filled(EL_SPARKS * 4, 0.0f32), spark_life: Vec.filled(EL_SPARKS * 4, 0.0f32), spark_walk: Vec.filled(EL_SPARKS * EL_WALK, 0.0f32)
+        beads: std.f64.fract(t * 0.07 * sp).to_f32()
+    }
+    if still { return e }
+    for j in 0..EL_SPARKS {
+        let s = j.to_u32()
+        let period = 0.3 + 0.25 * fx_hash(s, 0, 70).to_f64()
+        let tau = t / period + fx_hash(s, 1, 70).to_f64()
+        let round = std.f64.floor(tau).to_u32()
+        let age = (tau - std.f64.floor(tau)) * period
+        if fx_hash(s, round, 71) > 0.35 { continue }
+        let life = 0.15 + 0.1 * fx_hash(s, round, 72).to_f64()
+        if age > life { continue }
+        let length = 7.2 * (0.6 + 0.6 * fx_hash(s, round, 73))
+        let grow = 1.0 - std.f64.pow(1.0 - std.f64.min(age / 0.035, 1.0), 3.0)
+        let lit = smoothstep(0.0, 0.01, age.to_f32()).to_f64() * std.f64.exp(0.0 - age / (life * 0.4)) * (1.0 - smoothstep((0.75 * life).to_f32(), life.to_f32(), age.to_f32()).to_f64())
+        e.spark_at[j * 4] = fx_hash(s, round, 74) * total
+        e.spark_at[j * 4 + 1] = length
+        e.spark_at[j * 4 + 2] = grow.to_f32()
+        e.spark_life[j * 4] = lit.to_f32()
+        e.spark_life[j * 4 + 1] = (1.0 - age / life).to_f32()
+        let acc: f32 = 0.0
+        for i in 1..EL_WALK {
+            let n = i.to_u32()
+            let seed = s * 7919 + round
+            let g = (fx_hash(seed, n, 75) + fx_hash(seed, n, 175) + fx_hash(seed, n, 275) - 1.5) * 2.0
+            acc = std.f32.clamp(acc + g * length * 0.1, 0.0 - length * 0.3, length * 0.3)
+            e.spark_walk[j * EL_WALK + i] = acc
+        }
+    }
+    e
+}
+
+/// Fast mode's live electricity around a `w` by `h` control, or ultrafast's plasma. `since_ns` is
+/// when the speed was chosen, 0 for before the control appeared; redraw every frame while it
+/// shows. The references show the still, flat border.
+pub fn Look.electric_border<Msg>(t: Look, mut v: ui.View<Msg>, key: str, w: f32, h: f32, radius: f32, ultra: bool, since_ns: u64) {
+    let dark = t.p.dark
+    if t.frozen {
+        let glow = if ultra { ULTRAFAST } else { BOLT_GLOW }
+        let core = if ultra { if dark { ULTRAFAST } else { ULTRA_COOL } } else if dark { ELECTRIC_BLUE } else { Color.hex(0x1d6fe0) }
+        let g = open_around(mut v, key, w, h)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, h), fill: ui.Color.clear(), radius: radius + 1.0, border_w: 3.0, border_color: t.fill(glow.alpha(0.28)) })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, h), fill: ui.Color.clear(), radius, border_w: 1.25, border_color: t.fill(core.alpha(0.92)) })
+        v.end(move g)
+        return
+    }
+    let age = t.now_ns.saturating_sub(since_ns)
+    let k: f32 = 1.0
+    if since_ns > 0 && age < ZAP_NS { k += 0.6 * fx_strobe(age.to_f32() / ZAP_NS.to_f32()) }
+    let secs = seconds(age % 4_096_000_000_000)
+    if ultra {
+        secs = secs * 1.7
+        k = k * 1.15
+    }
+    // The original's shader rect is 13 points out on each side and its line 14 in from there.
+    let iw = w - 2.0
+    let ih = h - 2.0
+    let rad = std.f32.min(radius, std.f32.min(iw / 2.0, ih / 2.0))
+    let e = electricity(2.0 * (iw + ih - 4.0 * rad) + 6.2831855 * rad, secs, t.reduce_motion)
+    let u = ui.Uniforms.new()
+    for x in [EL_MARGIN, radius, 0.5f32, 0.5f32, 4.0f32] { u.float(x) }
+    u.int(EL_POINTS.to_i32())
+    u.floats(e.points, 4)
+    for x in [e.beads, k * 0.9, if dark { 0.0 } else { 1.0 }] { u.float(x) }
+    u.floats(e.spark_at, 4)
+    u.floats(e.spark_life, 4)
+    u.floats(e.spark_walk, 4)
+    push_color(mut u, if ultra { ULTRAFAST } else { BOLT_GLOW })
+    push_color(mut u, if ultra { if dark { ULTRA_HOT } else { ULTRA_COOL } } else if dark { BOLT_CORE } else { Color.hex(0x1d6fe0) })
+    push_color(mut u, if ultra { ULTRA_COOL } else { BOLT_COOL })
+    let g = open_around(mut v, key, w, h)
+    v.shader("line", fixed(w + 26.0), fixed(h + 26.0), ui.ShaderDraw { shader: ELECTRIC, uniforms: move u, time: .Some(0.0) })
+    v.end(move g)
+}
