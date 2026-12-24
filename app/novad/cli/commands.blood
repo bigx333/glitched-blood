@@ -1,0 +1,270 @@
+/// `daemon`, `status`, `stop`, `pair`, `mcp`, `browser-mcp` and `pool`.
+namespace nova.daemoncli
+
+/// The program whose command line this is.
+pub struct Program {
+    /// How it calls itself in messages.
+    pub name: str,
+    pub version: str,
+    pub build_id: str,
+}
+
+priv const DATA_DIR: str = "Override daemon data directory"
+
+/// All a command may use besides the C calls.
+pub bundle Machine = {
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio,
+    std.sys.TlsRoots, std.tasks.Tasks,
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(s) }
+priv fn say_err(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes(s) }
+
+priv fn failed(message: str) -> Exit { Exit { message: message.clone() } }
+
+/// `port` is -1 when it wasn't given.
+priv fn resolve(data_dir: str, port: i64, dev: bool) -> nova.lifecycle.Paths needs { std.sys.Env, std.sys.Fs } fails { Exit } {
+    let named = !data_dir.trim().is_empty() || !(std.sys.Env.var(nova.lifecycle.ENV_DATA_DIR) ?? "").trim().is_empty()
+    nova.lifecycle.resolve_paths(nova.lifecycle.PathConfig {
+        mode: if dev { .Dev } else { .Prod },
+        data_dir: data_dir.clone(),
+        port: std.num.max<i64>(port, 0),
+        ephemeral_port: port == 0 || (port < 0 && named),
+    }) catch { e => fail failed(e.message) }
+}
+
+// --- daemon ---
+
+priv fn daemon_flags() -> Vec<Flag> {
+    [
+        Flag { name: "data-dir", usage: DATA_DIR },
+        Flag { name: "listen", usage: "Listen address (default 127.0.0.1:<port>)" },
+        Flag { name: "port", kind: .Int, usage: "Listen port (0 for ephemeral)", default: "-1" },
+        Flag { name: "remote-token-file", usage: "Path to 0600 file containing static remote bearer token" },
+        Flag { name: "remote-token-env", usage: "Env var containing static remote bearer token", default: nova.lifecycle.ENV_REMOTE_TOKEN },
+        Flag { name: "dev", kind: .Bool, usage: "Run in isolated development mode (~/.glitched-nova-dev, port 28481)" },
+    ]
+}
+
+/// The environment for what the daemon starts, without the token it was given.
+priv fn daemon_env(token_env: str) -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    for kv in std.sys.Env.vars() { if kv.0 != nova.lifecycle.ENV_REMOTE_TOKEN && kv.0 != token_env { out.push(kv.clone()) } }
+    out
+}
+
+priv fn fixed_tokens(paths: nova.lifecycle.Paths, remote: str) -> nova.lifecycle.TokenPair needs { std.sys.Fs, std.sys.Random } fails { nova.lifecycle.Error } {
+    let pair = nova.lifecycle.TokenPair { full: remote.clone(), agent: nova.lifecycle.generate_token()? }
+    // So that commands on this machine work against this directory.
+    nova.lifecycle.write_token(paths.token_file, pair.full)?
+    nova.lifecycle.write_token(paths.agent_token_file, pair.agent)?
+    pair
+}
+
+pub fn run_daemon_command(p: Program, args: [str]) needs { Machine, nova.store.sqlite.LibSqlite, nova.ptyhost.System } fails { Exit } {
+    let f = parse_flags("daemon", daemon_flags(), args)?
+    let port = f.int("port")
+    let paths = resolve(f.text("data-dir"), port, f.is_set("dev"))?
+    let asked = f.text("listen").trim()
+    let listen = if asked.is_empty() { "127.0.0.1:${paths.port}" } else { asked.clone() }
+    let token_env = f.text("remote-token-env")
+    let remote = match try nova.lifecycle.read_remote_token_with_env(f.text("remote-token-file"), token_env) {
+        .Ok(t) => t.clone(),
+        .Err(e) => if e.kind is .NotFound { "" } else { fail failed("read remote token: ${e.message}") },
+    }
+    if remote.is_empty() && !nova.lifecycle.is_loopback_listen_addr(listen) {
+        fail failed("refusing to bind non-loopback listen address ${nova.protocol.go_quoted(listen)} without remote auth (provide --remote-token-file or $token_env)")
+    }
+    let tokens: Option<nova.lifecycle.TokenPair> = try {
+        nova.lifecycle.ensure_data_dir(paths)?
+        if remote.is_empty() { Option<nova.lifecycle.TokenPair>.None } else { .Some(fixed_tokens(paths, remote)?) }
+    } catch { e => fail failed(e.message) }
+
+    try {
+        nova.server.run_daemon(nova.server.DaemonConfig {
+            data_dir: paths.data_dir.clone(),
+            listen,
+            version: p.version.clone(),
+            build_id: nova.lifecycle.executable_build_id(p.build_id),
+            socket_path: paths.socket_file.clone(),
+            tokens,
+            fall_back: asked.is_empty() && (port < 0 || port == nova.lifecycle.default_port(paths.mode)),
+            env: daemon_env(token_env.trim()),
+            hostname: std.sys.Env.hostname() ?? "",
+        })?
+    } catch {
+        nova.server.StartError.Owned(m) => fail Exit { code: nova.lifecycle.EXIT_CODE_ALREADY_OWNED, message: m },
+        nova.server.StartError.Failed(m) => fail failed(m),
+    }
+}
+
+// --- status and stop ---
+
+@derive(nova.protocol.Wire)
+priv struct StatusOutput {
+    running: bool = false,
+    ready: bool = false,
+    @nova.protocol.Wire(omitempty: true) host_id: str = "",
+    @nova.protocol.Wire(omitempty: true) pid: i64 = 0,
+    @nova.protocol.Wire(omitempty: true) port: i64 = 0,
+    @nova.protocol.Wire(omitempty: true) http_url: str = "",
+    @nova.protocol.Wire(omitempty: true) ws_url: str = "",
+    data_dir: str = "",
+    @nova.protocol.Wire(omitempty: true) version: str = "",
+    protocol_version: i64 = nova.lifecycle.PROTOCOL_VERSION,
+    active_runs: i64 = 0,
+    active_terminals: i64 = 0,
+    @nova.protocol.Wire(omitempty: true) uptime_seconds: i64 = 0,
+    @nova.protocol.Wire(omitempty: true) error: str = "",
+}
+
+priv fn say_json<T: nova.protocol.Wire>(x: T) needs { std.sys.Stdio } {
+    let text = nova.protocol.encode(x)
+    say("${std.json.format_pretty(text) ?? text}\n")
+}
+
+pub fn run_status(args: [str]) needs { Machine } fails { Exit } {
+    let f = parse_flags("status", [
+        Flag { name: "data-dir", usage: DATA_DIR },
+        Flag { name: "dev", kind: .Bool, usage: "Probe isolated development daemon" },
+        Flag { name: "json", kind: .Bool, usage: "Emit structured JSON output" },
+    ], args)?
+    let paths = resolve(f.text("data-dir"), -1, f.is_set("dev"))?
+    let dir = paths.data_dir.clone()
+    let out = StatusOutput { data_dir: dir.clone(), host_id: nova.lifecycle.read_host_id(dir) ?? "", port: paths.port }
+    if (try nova.lifecycle.read_daemon_info(dir)) is .Ok(info) {
+        if info.port != 0 { out.port = info.port }
+        out.http_url = info.daemon.http_url.clone()
+        out.ws_url = info.daemon.ws_url.clone()
+        out.pid = info.daemon.pid
+    }
+    let m = nova.lifecycle.DaemonManager.new(nova.lifecycle.ManagerOptions { paths, http_timeout_ms: 3_000 })
+    let probed = provide { http.DnsLookup, http.ClientFetch(nova.lifecycle.MANAGER_HTTP) } { try m.probe() }
+    m.close()
+    match probed {
+        .Ok(found) => {
+            let h = found.status
+            out.running = true
+            out.ready = h.ready
+            if !h.host_id.is_empty() { out.host_id = h.host_id.clone() }
+            if h.pid != 0 { out.pid = h.pid }
+            out.version = h.version.clone()
+            if h.protocol_version > 0 { out.protocol_version = h.protocol_version }
+            out.active_runs = h.active_runs
+            out.active_terminals = h.active_terminals
+            out.uptime_seconds = h.uptime_seconds
+        },
+        .Err(e) => {
+            out.pid = 0
+            out.error = e.message.clone()
+        },
+    }
+    if f.is_set("json") {
+        say_json(out)
+    } else if out.running {
+        say("novad running (pid=${out.pid}, port=${out.port}, version=${out.version}, protocol=v${out.protocol_version}, ready=${out.ready}, activeRuns=${out.active_runs}, activeTerminals=${out.active_terminals}, dataDir=${out.data_dir})\n")
+    } else {
+        say("novad not running (dataDir=${out.data_dir}, port=${out.port}): ${out.error}\n")
+    }
+    if !out.running { fail Exit {} }
+}
+
+pub fn run_stop(args: [str]) needs { Machine } fails { Exit } {
+    let f = parse_flags("stop", [
+        Flag { name: "data-dir", usage: DATA_DIR },
+        Flag { name: "dev", kind: .Bool, usage: "Stop isolated development daemon" },
+    ], args)?
+    let paths = resolve(f.text("data-dir"), -1, f.is_set("dev"))?
+    let dir = paths.data_dir.clone()
+    let m = nova.lifecycle.DaemonManager.new(nova.lifecycle.ManagerOptions { paths })
+    let stopped = provide { http.DnsLookup, http.ClientFetch(nova.lifecycle.MANAGER_HTTP) } { try m.stop() }
+    m.close()
+    if stopped is .Err(e) { fail failed(e.message) }
+    say("novad stopped (dataDir=$dir)\n")
+}
+
+// --- pair ---
+
+@derive(nova.protocol.Wire)
+priv struct PairOutput {
+    code: str = "",
+    host_id: str = "",
+    expires_at: nova.protocol.Time = nova.protocol.Time {},
+    @nova.protocol.Wire(omitempty: true) local_address: str = "",
+    @nova.protocol.Wire(omitempty: true) tailscale_address: str = "",
+}
+
+/// A code from the daemon at `endpoint`, and the addresses a device can reach it at.
+priv fn ask_for_code(c: nova.rpc.Client, dir: str, label: str, ttl_seconds: i64, port: i64) -> PairOutput needs { std.sys.Clock } fails { Exit } {
+    if (try c.wait_connected(10_000)) is .Err(e) { fail failed("connect to novad ($dir): $e") }
+    let params = nova.protocol.encode(nova.protocol.HostPairCreateParams { label: label.trim(), ttl_seconds })
+    let json = c.call("host.pairCreate", params, 10_000) catch { e => fail failed("create pairing code: $e") }
+    let pc = nova.protocol.decode<nova.protocol.HostPairCode>(json) catch { e => fail failed("create pairing code: ${e.format()}") }
+    let out = PairOutput { code: pc.code, host_id: pc.host_id, expires_at: pc.expires_at, local_address: pc.http_url.trim() }
+    // Tailscale is a bonus: without it the local address is enough.
+    if (try c.call("host.discoverTailscale", "{}", 2_000)) is .Ok(found) {
+        let ts = nova.protocol.decode<nova.protocol.HostDiscoverTailscaleResult>(found) ?? .{}
+        let name = ts.self_dns_name.trim()
+        if !name.is_empty() {
+            let colon = std.text.rfind(out.local_address, ":") ?? 0
+            let shown = std.num.parse_i64(out.local_address[colon + 1..]) ?? port
+            out.tailscale_address = if shown > 0 { "http://$name:$shown" } else { "http://$name" }
+        }
+    }
+    out
+}
+
+pub fn run_pair(args: [str]) needs { Machine } fails { Exit } {
+    let f = parse_flags("pair", [
+        Flag { name: "data-dir", usage: DATA_DIR },
+        Flag { name: "dev", kind: .Bool, usage: "Connect to isolated development daemon (~/.glitched-nova-dev)" },
+        Flag { name: "ttl", kind: .Duration, usage: "Pairing code validity duration (e.g. 10m)", default: "${nova.lifecycle.DEFAULT_PAIRING_CODE_TTL_MS * 1_000_000}" },
+        Flag { name: "label", usage: "Optional label for the paired client" },
+        Flag { name: "json", kind: .Bool, usage: "Emit structured JSON output" },
+    ], args)?
+    let ttl = f.int("ttl")
+    if ttl <= 0 { ttl = nova.lifecycle.DEFAULT_PAIRING_CODE_TTL_MS * 1_000_000 }
+    let paths = resolve(f.text("data-dir"), -1, f.is_set("dev"))?
+    let dir = paths.data_dir.clone()
+    let info = nova.lifecycle.read_daemon_info(dir) catch { e => fail failed("read daemon info ($dir): ${e.message} (is novad running?)") }
+    let token = nova.lifecycle.read_token(paths.token_file) catch { e => fail failed("read daemon token (${paths.token_file}): ${e.message}") }
+    let endpoint = nova.rpc.Endpoint { http_url: info.daemon.http_url.clone(), ws_url: info.daemon.ws_url.clone(), token }
+    let asked: Result<PairOutput, Exit> = provide { http.DnsLookup, nova.rpc.Bootstrap.Static(endpoint), nova.rpc.ClientEvents.None } {
+        let c = nova.rpc.Client.new(nova.rpc.ClientConfig {})
+        let got = scope {
+            let running = fork { let _ = try c.run() }
+            let got = try ask_for_code(c, dir, f.text("label"), ttl / NS_PER_SECOND, paths.port)
+            c.close()
+            running.join_ok()
+            got
+        }
+        c.release()
+        got
+    }
+    let out = match move asked { .Ok(o) => o, .Err(e) => fail e }
+    if f.is_set("json") { say_json(out); return }
+    let shown = nova.protocol.Time { nanos: 0, ..out.expires_at }
+    let rounded = (ttl + NS_PER_SECOND / 2) / NS_PER_SECOND * NS_PER_SECOND
+    say("Pairing code: ${out.code}\nExpires at:   ${shown.text()} (${duration_text(rounded)})\n")
+    if !out.host_id.is_empty() { say("Host ID:      ${out.host_id}\n") }
+    if !out.local_address.is_empty() { say("Local addr:   ${out.local_address}\n") }
+    if !out.tailscale_address.is_empty() { say("Tailscale:    ${out.tailscale_address}\n") }
+}
+
+// --- MCP and the account pool ---
+
+pub fn run_browser_mcp(args: Vec<str>) needs { Machine, std.os.Libc } fails { Exit } {
+    let thread = std.sys.Env.var("NOVA_THREAD") ?? ""
+    let o = nova.browsermcp.parse_args(args, thread) catch {
+        e => {
+            if e.with_help { say_err("${e.message}\n${nova.browsermcp.usage(thread)}") }
+            fail failed(e.message)
+        },
+    }
+    provide { nova.browsermcp.Browser.App(o.dir) } {
+        nova.browsermcp.serve(0, 1, o.thread) catch { e => fail failed("${e.kind.message()}") }
+    }
+}
+
+/// A command whose package isn't ported yet.
+pub fn run_missing(what: str) fails { Exit } { fail failed("$what is not implemented in this build yet") }
