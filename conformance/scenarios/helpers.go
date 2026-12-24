@@ -1,0 +1,100 @@
+package scenarios
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"nova-conformance/internal/harness"
+)
+
+const (
+	second = time.Second
+	ms     = time.Millisecond
+)
+
+func b64(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+
+// pngPixel is a 1x1 PNG.
+var pngPixel = func() []byte {
+	raw, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+	return raw
+}()
+
+// repoProject creates a repository and registers it as a project.
+func repoProject(w *World, d *harness.Daemon, name string) (dir string, project *harness.Res) {
+	dir = w.Repo(name)
+	return dir, d.Call("project.create", M{"name": name, "rootPath": dir})
+}
+
+// say sends a prompt and waits until the turn is over.
+func say(d *harness.Daemon, thread, text string) *harness.Res {
+	r := d.Full().CallAs(strings.TrimSpace(strings.SplitN(text, "\n", 2)[0]), "message.send", M{"threadId": thread, "text": text})
+	settle(d, thread)
+	return r
+}
+
+// settle waits until nothing runs. The thread is named for the reader: the
+// wait covers every thread, because one turn's end can start another.
+func settle(d *harness.Daemon, thread string) bool {
+	_ = thread
+	return d.WaitQuiet()
+}
+
+// messages records a thread's conversation.
+func messages(d *harness.Daemon, thread, label string) *harness.Res {
+	return d.Full().CallAs(label, "message.list", M{"threadId": thread})
+}
+
+func providerThread(d *harness.Daemon, provider, model, title string, extra M) *harness.Res {
+	p := M{"title": title, "providerId": provider, "modelId": model}
+	for k, v := range extra {
+		p[k] = v
+	}
+	return d.Call("thread.create", p)
+}
+
+// recorder is an HTTP handler that remembers requests.
+type recorder struct {
+	mux  *http.ServeMux
+	seen []any
+}
+
+func newRecorder() *recorder { return &recorder{mux: http.NewServeMux()} }
+
+func (r *recorder) on(pattern string, status int, header M, body any) {
+	r.mux.HandleFunc(pattern, func(w http.ResponseWriter, _ *http.Request) {
+		for k, v := range header {
+			w.Header().Set(k, v.(string))
+		}
+		if s, ok := body.(string); ok {
+			if w.Header().Get("Content-Type") == "" {
+				w.Header().Set("Content-Type", "text/plain")
+			}
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(s))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(body)
+	})
+}
+
+func readFile(p string) string {
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return "(missing)"
+	}
+	return string(raw)
+}
+
+func exists(p string) bool { _, err := os.Lstat(p); return err == nil }
+
+func unb64(s string) string {
+	raw, _ := base64.StdEncoding.DecodeString(s)
+	return string(raw)
+}
