@@ -113,6 +113,11 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - Hook, `ui/mac/shell_mac.m`: `viewWillStartLiveResize`, the first branch of the mouse dispatch and the end of its loop in `blood_ui_poll_impl`.
 - `nova_smoke --resize [ms]`, by hand, shows a window behind the app in use and drags its edges with events of its own.
 
+### ui: memos inside scopes
+
+- New: `ui/slab/scope_memo.blood`, `ui/scope_memo_tests.blood`. Upstream runs a memo inside `View.scope` uncached, as a view's memo book is typed by its messages. `ScopeMemos` holds a book for each type of message and depth of scopes, in typed boxes.
+- Hook: `scope_enter`, `scope_restore_buffers` and `View.begin` in `ui/view.blood`, whose `View.scope` now needs `Child: std.Storable`; `take_memo` and `reset_memo` in `ui/slab/memo.blood`. Two tests in `ui/scope_tests.blood` that stated the old limit.
+
 ### ui.app: other packages may depend on it
 
 - Hook: `ffi: Ffi {}` in `ui/app/package.blood`, without which its tests are refused as soon as a package depends on it (a dependent then needs `allow_ffi: true`), and `main` in `ui/app/guide_tests.blood` needs `ui.WindowHost` instead of providing it.
