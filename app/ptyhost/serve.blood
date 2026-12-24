@@ -1,0 +1,562 @@
+/// The task that owns every pseudo-terminal: it reads output, feeds input, answers requests and ends
+/// sessions, all without blocking on any one of them.
+namespace nova.ptyhost
+
+/// Pending output goes out early once it's this long.
+priv const FLUSH_BYTES: u64 = 65_536
+/// The most output read from one session before the others get a turn.
+priv const READ_TURN_BYTES: u64 = 262_144
+/// How long a process group has between SIGTERM and SIGKILL.
+priv const TERM_GRACE_NS: u64 = 300_000_000
+/// How often a dying process is looked at.
+priv const REAP_POLL_NS: u64 = 10_000_000
+/// How often blocked input is tried again if the terminal never reports room.
+priv const WRITE_RETRY_NS: u64 = 20_000_000
+/// Clients whose last input number is remembered per session.
+priv const MAX_INPUT_CLIENTS: u64 = 16
+priv const SIGTERM: i32 = 15
+priv const SIGKILL: i32 = 9
+
+@derive(Copy, Eq)
+priv enum Phase {
+    Running
+    /// The terminal closed. The process may still be ending.
+    Hungup
+    /// SIGTERM is out; SIGKILL follows at `deadline`.
+    Terminating { deadline: u64 }
+    /// The group is gone or was sent SIGKILL.
+    Killed
+    /// Since monotonic time `at`.
+    Exited { at: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum Watch { Nothing, Output, Both }
+
+/// Input or a resize waiting its turn.
+priv linear enum Job {
+    Write { client_id: str, input_seq: u64, data: Vec<u8>, sent: u64, reply: std.sync.Sink<Answer> }
+    Resize { viewer_id: str, cols: i64, rows: i64, reply: std.sync.Sink<Answer> }
+}
+
+priv linear struct Session {
+    meta: nova.protocol.TerminalSession
+    /// The poller's name for the terminal.
+    key: u64
+    /// The terminal, or nothing once the process was reaped.
+    handle: Vec<pty.Pty>
+    phase: Phase = .Running
+    /// Input is waiting for the terminal to take more.
+    wants_write: bool = false
+    /// What the poller watches the terminal for: nothing, output, or output and room to write.
+    watched: Watch = .Nothing
+    ring: ReplayRing
+    viewers: Vec<Viewer>
+    /// Output not yet sent out, and when it goes.
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    flush_at: u64 = 0
+    jobs: Vec<Job>
+    /// The last input number of each client, oldest client first.
+    input_seqs: std.OrderedMap<str, u64> = std.OrderedMap.new()
+    /// Callers waiting for the session to end.
+    kill_waiters: Vec<std.sync.Sink<Answer>>
+}
+
+priv linear struct Host {
+    options: Options
+    poller: std.sys.Poller
+    sessions: Vec<Session>
+    next_key: u64 = 1
+    /// `close_all` callers. Once there is one, nothing new starts.
+    closing: Vec<std.sync.Sink<Answer>>
+    is_closing: bool = false
+}
+
+/// Runs the sessions until `close_all`. When its scope is cancelled instead, every session is killed
+/// before this returns.
+pub fn Terminals.serve() needs { Terminals, pty.PtySys, std.os.Libc, std.sys.ProcSys, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    Terminals.listen(.Some(poller.waker(std.sys.WAKE_TOKEN)?))
+    let host = Host {
+        options: Terminals.options(), poller, sessions: Vec.new_linear<Session>(), closing: Vec.new_linear<std.sync.Sink<Answer>>(),
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() {
+        while Terminals.take() is .Some(r) { handle_request(mut host, move r) }
+        let now = std.sys.Clock.now()
+        for i in 0..host.sessions.len() { step(mut host.sessions[i], host.options, now) }
+        update_watches(mut host)
+        drop_expired(mut host, now)
+        if host.is_closing && all_exited(host) { break }
+        let wait = next_wait(host, std.sys.Clock.now())
+        // A failed wait still lets every session be looked at.
+        let _ = try std.sys.Poll.wait(mut host.poller, mut events, .Some(wait))
+        read_ready(mut host, events)
+    }
+    shut_down(move host)
+}
+
+/// How long the next poll may sleep: until output, a dying process or an old session needs attention.
+priv fn next_wait(h: Host, now: u64) -> u64 {
+    let at = now + 60_000_000_000
+    for i in 0..h.sessions.len() {
+        let s = h.sessions[i]
+        if !s.pending.is_empty() { at = std.num.min(at, s.flush_at) }
+        if !s.jobs.is_empty() { at = std.num.min(at, now + WRITE_RETRY_NS) }
+        match s.phase {
+            .Running => (),
+            .Exited { at: since } => at = std.num.min(at, since + h.options.exited_ttl.ns.to_u64()),
+            _ => at = std.num.min(at, now + REAP_POLL_NS),
+        }
+    }
+    if at > now { at - now } else { 0 }
+}
+
+priv fn read_ready(mut h: Host, events: Vec<std.sys.PollEvent>) needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    for e in events {
+        if !(e.readable || e.hangup || e.error) { continue }
+        for i in 0..h.sessions.len() {
+            if h.sessions[i].key == e.token.raw { read_output(mut h.sessions[i], h.options) }
+        }
+    }
+}
+
+/// Moves what the terminal has into `pending`.
+priv fn read_output(mut s: Session, options: Options) needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    let before = s.pending.len()
+    if s.handle.is_empty() { return }
+    let taken: u64 = 0
+    let open = loop {
+        match (try s.handle[0].read_some(mut s.pending)) {
+            .Ok(0) => break false,
+            .Ok(n) => { taken += n; if taken >= READ_TURN_BYTES { break true } },
+            .Err(e) => break e.kind is .WouldBlock,
+        }
+    }
+    if before == 0 && !s.pending.is_empty() { s.flush_at = std.sys.Clock.now() + options.batch_window.ns.to_u64() }
+    if s.pending.len() >= FLUSH_BYTES { flush(mut s, options) }
+    if !open && s.phase == .Running { s.phase = .Hungup }
+}
+
+/// Does what's due for one session.
+priv fn step(mut s: Session, options: Options, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.ProcSys } {
+    if !s.pending.is_empty() && now >= s.flush_at { flush(mut s, options) }
+    run_jobs(mut s, options)
+    if s.phase is .Terminating { deadline } {
+        let gone = signal_group(s.meta.pid, 0) != 0
+        if gone || now >= deadline {
+            if !gone { let _ = signal_group(s.meta.pid, SIGKILL) }
+            s.phase = .Killed
+        }
+    }
+    if s.phase is .Hungup | .Killed { try_finish(mut s, options, now) }
+}
+
+/// Signals the shell's process group. The shell leads it, and isn't reaped before `finish`, so the
+/// number can't name another group.
+priv fn signal_group(pid: i64, sig: i32) -> i32 needs { std.sys.ProcSys } {
+    if pid <= 1 { return -1 }
+    std.sys.ProcSys.kill((0 - pid).to_i32(), sig)
+}
+
+/// Reaps the process if it ended, and records the exit.
+priv fn try_finish(mut s: Session, options: Options, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    if s.handle.is_empty() { return }
+    let ended = match s.handle[0].try_wait() { .Some(st) => st, .None => return }
+    // What it printed last may still be in the terminal.
+    read_output(mut s, options)
+    flush(mut s, options)
+    let code: i64 = match ended.code() { .Some(c) => c.to_i64(), .None => -1 }
+    let at = nova.protocol.Time.now()
+    s.meta.running = false
+    s.meta.exit_code = .Some(code)
+    s.meta.exited_at = .Some(at)
+    s.phase = .Exited { at: now }
+    publish(mut s, options, .Exit(code), at)
+    refuse_jobs(mut s)
+    while s.kill_waiters.try_pop() is .Some(w) { answer(move w, .Done) }
+}
+
+/// Sends pending output to the ring and the viewers.
+priv fn flush(mut s: Session, options: Options) needs { std.sys.Clock } {
+    if s.pending.is_empty() { return }
+    let data = std.mem.replace(mut s.pending, std.bytes.Bytes.new()).into_vec()
+    publish(mut s, options, .Data(data), nova.protocol.Time.now())
+}
+
+priv fn publish(mut s: Session, options: Options, move piece: Piece, at: nova.protocol.Time) needs { std.sys.Clock } {
+    let bytes = piece_len(piece)
+    let is_exit = piece is .Exit(_)
+    let event = event_of(s.meta.id, s.ring.next_seq, at, piece)
+    let _ = ring_push(mut s.ring, move piece, at)
+    s.meta.last_seq = last_seq(s.ring)
+    for i in 0..s.viewers.len() {
+        if offer_event(mut s.viewers[i], event, bytes, options.max_queued_output) { continue }
+        restart_viewer(mut s.viewers[i], resync_event(s))
+        if is_exit { send_event(mut s.viewers[i], event, 0) }
+    }
+}
+
+/// All kept output as one event that replaces what the viewer has.
+priv fn resync_event(s: Session) -> nova.protocol.TerminalEvent needs { std.sys.Clock } {
+    nova.protocol.TerminalEvent {
+        terminal_id: s.meta.id.clone(),
+        seq: last_seq(s.ring),
+        kind: .Resync,
+        data_base64: std.enc.base64_str(all_output(s.ring), .Standard),
+        timestamp: nova.protocol.Time.now(),
+    }
+}
+
+// --- Input and size ---
+
+/// Runs waiting jobs in order until one has to wait for the terminal.
+priv fn run_jobs(mut s: Session, options: Options) needs { pty.PtySys, std.os.Libc } {
+    if s.phase != .Running && s.phase != .Hungup { refuse_jobs(mut s) }
+    s.wants_write = false
+    while !s.jobs.is_empty() {
+        let job = match move s.jobs.try_remove(0) { .Some(j) => j, .None => return }
+        match move job {
+            .Resize { viewer_id, cols, rows, reply } => {
+                let done = try resize_for(mut s, viewer_id, cols, rows)
+                answer(move reply, match done { .Ok(_) => .Done, .Err(e) => .Failed(e.clone()) })
+            },
+            .Write { client_id, input_seq, data, sent, reply } => {
+                if sent == 0 && is_repeat(mut s, client_id, input_seq) { answer(move reply, .Done); continue }
+                match (try write_part(mut s, data, sent)) {
+                    .Ok(n) if n >= data.len() => answer(move reply, .Done),
+                    .Ok(n) => {
+                        // The number is already recorded, so the rest goes in without one.
+                        let rest: Job = .Write { client_id: "", input_seq: 0, data, sent: n, reply: move reply }
+                        s.jobs.push(move rest)
+                        rotate_last_to_front(mut s.jobs)
+                        s.wants_write = true
+                        return
+                    },
+                    .Err(e) => answer(move reply, .Failed(.Write { reason: reason_text(e.kind) })),
+                }
+            },
+        }
+    }
+}
+
+priv fn rotate_last_to_front(mut jobs: Vec<Job>) {
+    let i = jobs.len() - 1
+    while i > 0 {
+        jobs.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+/// Writes from `sent` on until everything is in or the terminal is full, and returns how far it got.
+priv fn write_part(mut s: Session, data: Vec<u8>, sent: u64) -> u64 needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    if s.handle.is_empty() { fail std.sys.io(.BrokenPipe, "") }
+    let at = sent
+    while at < data.len() {
+        match (try s.handle[0].write_some(data.view_of()[at..])) {
+            .Ok(n) => at += n,
+            .Err(e) => { if e.kind is .WouldBlock { break } else { fail e.clone() } },
+        }
+    }
+    at
+}
+
+/// Whether this client already sent `seq`. Remembers it if not.
+priv fn is_repeat(mut s: Session, client_id: str, seq: u64) -> bool {
+    if client_id.is_empty() || seq == 0 { return false }
+    match s.input_seqs.get_cloned(client_id) {
+        .Some(last) => { if seq <= last { return true } },
+        .None => {
+            if s.input_seqs.len() >= MAX_INPUT_CLIENTS {
+                let oldest = s.input_seqs.key_at(0) ?? ""
+                let _ = s.input_seqs.remove(oldest)
+            }
+        },
+    }
+    s.input_seqs.insert(client_id.clone(), seq)
+    false
+}
+
+priv fn resize_for(mut s: Session, viewer_id: str, cols: i64, rows: i64) needs { pty.PtySys } fails { Error } {
+    let sized = false
+    for i in 0..s.viewers.len() {
+        if !viewer_id.is_empty() && s.viewers[i].id == viewer_id {
+            s.viewers[i].cols = cols
+            s.viewers[i].rows = rows
+            return fit_viewers(mut s)?
+        }
+        if s.viewers[i].cols > 0 && s.viewers[i].rows > 0 { sized = true }
+    }
+    // An unknown viewer only sets the size when nobody attached has one.
+    if sized { fit_viewers(mut s)? } else { set_size(mut s, cols, rows)? }
+}
+
+/// Makes the terminal as large as its smallest viewer allows.
+priv fn fit_viewers(mut s: Session) needs { pty.PtySys } fails { Error } {
+    let cols: i64 = 0
+    let rows: i64 = 0
+    for i in 0..s.viewers.len() {
+        let (c, r) = (s.viewers[i].cols, s.viewers[i].rows)
+        if c <= 0 || r <= 0 { continue }
+        cols = if cols == 0 { c } else { std.num.min(cols, c) }
+        rows = if rows == 0 { r } else { std.num.min(rows, r) }
+    }
+    if cols > 0 && rows > 0 { set_size(mut s, cols, rows)? }
+}
+
+priv fn set_size(mut s: Session, cols: i64, rows: i64) needs { pty.PtySys } fails { Error } {
+    if s.handle.is_empty() || (cols == s.meta.cols && rows == s.meta.rows) { return }
+    try { s.handle[0].resize(win_size(cols, rows))? } catch { e => fail Error.Resize { reason: reason_text(e.kind) } }
+    s.meta.cols = cols
+    s.meta.rows = rows
+}
+
+// --- Requests ---
+
+priv fn answer(move to: std.sync.Sink<Answer>, move a: Answer) {
+    let _ = to.try_send(move a)
+    std.sync.Sink.release(move to)
+}
+
+priv fn find(h: Host, id: str) -> Option<u64> {
+    for i in 0..h.sessions.len() {
+        if h.sessions[i].meta.id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn room_for(h: Host, id: str) -> Option<Error> {
+    if h.is_closing { return .Some(.SessionClosed) }
+    if find(h, id) is .Some(_) { return .Some(.SessionExists { id: id.clone() }) }
+    if h.sessions.len() >= h.options.max_terminals { return .Some(.TooManyTerminals) }
+    .None
+}
+
+priv fn handle_request(mut h: Host, move r: Request)
+    needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.ProcSys }
+{
+    let Request { ask, reply } = move r
+    match move ask {
+        .Check { id } => {
+            drop_expired(mut h, std.sys.Clock.now())
+            answer(move reply, match room_for(h, id) { .Some(e) => .Failed(e), .None => .Done })
+        },
+        .Adopt { meta, handle } => match room_for(h, meta.id) {
+            .Some(e) => {
+                let _ = signal_group(meta.pid, SIGKILL)
+                let _ = handle.kill_and_close()
+                answer(move reply, .Failed(e))
+            },
+            .None => {
+                adopt(mut h, meta, move handle)
+                answer(move reply, .Session(meta))
+            },
+        },
+        .List { thread_id } => {
+            let out: Vec<nova.protocol.TerminalSession> = []
+            for i in 0..h.sessions.len() {
+                if thread_id.is_empty() || h.sessions[i].meta.thread_id == thread_id { out.push(h.sessions[i].meta.clone()) }
+            }
+            out.sort_by { a, b => match a.created_at.cmp(b.created_at) { .Equal => a.id.cmp(b.id), o => o } }
+            answer(move reply, .Sessions(out))
+        },
+        .Get { id } => answer(move reply, match find(h, id) {
+            .Some(i) => .Session(h.sessions[i].meta.clone()),
+            .None => .Failed(.SessionNotFound),
+        }),
+        .Attach { id, viewer_id, token, after_seq, cols, rows, sink, queue } => {
+            let fits = is_valid_size(cols, rows)
+            let viewer = Viewer {
+                id: viewer_id, token, cols: if fits { cols } else { 0 }, rows: if fits { rows } else { 0 }, sink: move sink, queue: move queue,
+            }
+            match find(h, id) {
+                .Some(i) => {
+                    attach(mut h.sessions[i], h.options, move viewer, after_seq)
+                    answer(move reply, .Session(h.sessions[i].meta.clone()))
+                },
+                .None => {
+                    close_viewer(move viewer)
+                    answer(move reply, .Failed(.SessionNotFound))
+                },
+            }
+        },
+        .Detach { id, viewer_id, token } => {
+            if find(h, id) is .Some(i) && detach(mut h.sessions[i], viewer_id, token) { let _ = try fit_viewers(mut h.sessions[i]) }
+            answer(move reply, .Done)
+        },
+        .Write { id, client_id, input_seq, data } =>
+            queue_job(mut h, id, .Write { client_id, input_seq, data, sent: 0, reply: move reply }),
+        .Resize { id, viewer_id, cols, rows } => queue_job(mut h, id, .Resize { viewer_id, cols, rows, reply: move reply }),
+        .Kill { id } => match find(h, id) {
+            .Some(i) => {
+                if h.sessions[i].phase is .Exited { .. } {
+                    answer(move reply, .Done)
+                } else {
+                    h.sessions[i].kill_waiters.push(move reply)
+                    terminate(mut h.sessions[i])
+                }
+            },
+            .None => answer(move reply, .Failed(.SessionNotFound)),
+        },
+        .CloseAll => {
+            h.is_closing = true
+            h.closing.push(move reply)
+            for i in 0..h.sessions.len() { terminate(mut h.sessions[i]) }
+        },
+    }
+}
+
+/// Starts watching a new terminal. Without a working poller the retry timers still serve it.
+priv fn adopt(mut h: Host, meta: nova.protocol.TerminalSession, move handle: pty.Pty) needs { std.os.Libc } {
+    if handle.wait_handle().as_raw_fd() is .Some(fd) {
+        try { std.os.fcntl_nonblocking(fd, true)? } catch { std.os.Errno { .. } => () }
+    }
+    let key = h.next_key
+    h.next_key += 1
+    let held = Vec.new_linear<pty.Pty>()
+    held.push(move handle)
+    h.sessions.push(Session {
+        meta: meta.clone(),
+        key,
+        handle: move held,
+        ring: ReplayRing { max_bytes: h.options.replay_bytes },
+        viewers: Vec.new_linear<Viewer>(),
+        jobs: Vec.new_linear<Job>(),
+        kill_waiters: Vec.new_linear<std.sync.Sink<Answer>>(),
+    })
+}
+
+/// Adds a viewer in place of one with the same ID, and queues what it missed.
+priv fn attach(mut s: Session, options: Options, move viewer: Viewer, after_seq: i64) needs { pty.PtySys, std.sys.Clock } {
+    let _ = detach(mut s, viewer.id, 0)
+    let v = move viewer
+    let complete = !has_gap(s.ring, after_seq)
+    if complete {
+        for i in 0..s.ring.entries.len() {
+            if s.ring.entries.get(i) is .Some(e) && e.seq > after_seq {
+                let event = event_of(s.meta.id, e.seq, e.at, e.piece)
+                if !offer_event(mut v, event, piece_len(e.piece), options.max_queued_output) { complete = false; break }
+            }
+        }
+    }
+    if !complete {
+        restart_viewer(mut v, resync_event(s))
+        if s.meta.exit_code is .Some(code) && !s.meta.running {
+            send_event(mut v, event_of(s.meta.id, last_seq(s.ring), nova.protocol.Time.now(), .Exit(code)), 0)
+        }
+    }
+    s.viewers.push(move v)
+    // The viewer is attached even if the terminal won't take its size.
+    let _ = try fit_viewers(mut s)
+}
+
+/// Removes a viewer; with a `token`, only that attachment of it.
+priv fn detach(mut s: Session, viewer_id: str, token: u64) -> bool {
+    for i in 0..s.viewers.len() {
+        if s.viewers[i].id != viewer_id || (token != 0 && s.viewers[i].token != token) { continue }
+        match move s.viewers.try_remove(i) {
+            .Some(v) => { close_viewer(move v); return true },
+            .None => return false,
+        }
+    }
+    false
+}
+
+priv fn queue_job(mut h: Host, id: str, move job: Job) {
+    match find(h, id) {
+        .Some(i) if h.sessions[i].meta.running => h.sessions[i].jobs.push(move job),
+        .Some(_) => refuse_job(move job, .SessionClosed),
+        .None => refuse_job(move job, .SessionNotFound),
+    }
+}
+
+priv fn refuse_job(move job: Job, e: Error) {
+    match move job {
+        .Write { client_id: _, input_seq: _, data: _, sent: _, reply } => answer(move reply, .Failed(e.clone())),
+        .Resize { viewer_id: _, cols: _, rows: _, reply } => answer(move reply, .Failed(e.clone())),
+    }
+}
+
+priv fn refuse_jobs(mut s: Session) {
+    while s.jobs.try_pop() is .Some(job) { refuse_job(move job, .SessionClosed) }
+}
+
+// --- Ending ---
+
+/// Asks the shell's process group to end. It counts as stopped from here on.
+priv fn terminate(mut s: Session) needs { std.sys.Clock, std.sys.ProcSys } {
+    if s.phase != .Running && s.phase != .Hungup { return }
+    s.meta.running = false
+    refuse_jobs(mut s)
+    let _ = signal_group(s.meta.pid, SIGTERM)
+    s.phase = .Terminating { deadline: std.sys.Clock.now() + TERM_GRACE_NS }
+}
+
+/// Keeps the poller in step with the sessions, and closes the terminals of finished ones.
+priv fn update_watches(mut h: Host) needs { pty.PtySys, std.os.Libc, std.sys.Poll } {
+    for i in 0..h.sessions.len() {
+        if h.sessions[i].handle.is_empty() { continue }
+        let fd = match h.sessions[i].handle[0].wait_handle().as_raw_fd() { .Some(fd) => fd, .None => continue }
+        let done = h.sessions[i].phase is .Exited { .. }
+        // A closed terminal is always readable, so watching on would spin.
+        let ended = done || h.sessions[i].phase == .Hungup || h.sessions[i].handle[0].is_eof()
+        let want: Watch = if ended { .Nothing } else if h.sessions[i].wants_write { .Both } else { .Output }
+        let have = h.sessions[i].watched
+        if want != have {
+            let token = std.sys.Token { raw: h.sessions[i].key }
+            let interest = std.sys.Interest.of(.Readable)
+            if want == .Both { interest = interest.with(.Writable) }
+            let changed = if want == .Nothing {
+                try std.sys.Poll.deregister(mut h.poller, fd)
+            } else if have == .Nothing {
+                try std.sys.Poll.register(mut h.poller, fd, token, interest)
+            } else {
+                try std.sys.Poll.modify(mut h.poller, fd, token, interest)
+            }
+            if changed is .Ok(_) || want == .Nothing { h.sessions[i].watched = want }
+        }
+        if done { close_handle(mut h.sessions[i]) }
+    }
+}
+
+priv fn close_handle(mut s: Session) needs { pty.PtySys, std.os.Libc } {
+    while s.handle.try_pop() is .Some(p) { let _ = p.close() }
+}
+
+/// Forgets sessions that exited long enough ago.
+priv fn drop_expired(mut h: Host, now: u64) needs { pty.PtySys, std.os.Libc } {
+    let i: u64 = 0
+    while i < h.sessions.len() {
+        let old = h.sessions[i].phase is .Exited { at } && now - at >= h.options.exited_ttl.ns.to_u64() && h.sessions[i].handle.is_empty()
+        if !old { i += 1; continue }
+        match move h.sessions.try_remove(i) { .Some(s) => drop_session(move s), .None => return }
+    }
+}
+
+priv fn all_exited(h: Host) -> bool {
+    for i in 0..h.sessions.len() {
+        if !(h.sessions[i].phase is .Exited { .. }) { return false }
+    }
+    true
+}
+
+/// Frees a session, killing whatever still runs in it.
+priv fn drop_session(move s: Session) needs { pty.PtySys, std.os.Libc } {
+    let Session {
+        meta: _, key: _, handle, phase: _, watched: _, wants_write: _, ring: _, viewers, pending: _, flush_at: _, jobs, input_seqs: _, kill_waiters,
+    } = move s
+    handle.drain_with { move p => { let _ = p.kill_and_close() } }
+    viewers.drain_with { move v => close_viewer(move v) }
+    jobs.drain_with { move j => refuse_job(move j, .SessionClosed) }
+    kill_waiters.drain_with { move w => answer(move w, .Done) }
+}
+
+priv fn shut_down(move h: Host) needs { Terminals, pty.PtySys, std.os.Libc, std.sys.Poll } {
+    // From here on requests are refused instead of queued.
+    Terminals.listen(.None)
+    while Terminals.take() is .Some(r) { refuse_request(move r) }
+    let Host { options: _, poller, sessions, next_key: _, closing, is_closing: _ } = move h
+    sessions.drain_with { move s => drop_session(move s) }
+    let _ = try std.sys.Poll.close(mut poller)
+    closing.drain_with { move c => answer(move c, .Done) }
+}

@@ -1,0 +1,256 @@
+namespace nova.ptyhost
+
+priv fn test_options() -> Options needs { std.sys.Env } { Options { env: std.sys.Env.vars() } }
+
+priv fn failed_with<T>(r: Result<T, Error>, e: Error) -> bool {
+    match r { .Err(got) => got == e, .Ok(_) => false }
+}
+
+/// What a viewer read.
+priv struct Seen {
+    text: str = ""
+    kinds: Vec<nova.protocol.TerminalEventKind> = []
+    last_seq: i64 = 0
+    exit_code: Option<i64> = .None
+}
+
+/// Reads events until `want` is in the output, or an exit when it's "", for at most `seconds`.
+priv fn read_until(sub: Subscription, want: str, seconds: i64) -> Seen needs { std.sys.Clock } {
+    let seen = Seen {}
+    let bytes: Vec<u8> = []
+    let deadline = std.sys.Clock.now() + std.time.seconds(seconds).ns.to_u64()
+    while std.sys.Clock.now() < deadline {
+        let e = match sub.events.recv_timeout(50_000_000) { .Ok(e) => e, .Err(.Timeout) => continue, .Err(.Closed) => break }
+        seen.kinds.push(e.kind.clone())
+        seen.last_seq = e.seq
+        if e.exit_code is .Some(c) { seen.exit_code = .Some(c) }
+        bytes.push_bytes(std.enc.base64_decode_vec(e.data_base64, .Standard) ?? [])
+        seen.text = std.text.from_utf8_lossy(bytes)
+        let done = if want.is_empty() { seen.exit_code is .Some(_) } else { seen.text.contains(want) }
+        if done { break }
+    }
+    seen
+}
+
+priv fn script(cwd: str, body: str) -> CreateParams {
+    CreateParams { cwd: cwd.clone(), shell: "/bin/sh", args: ["-c", body.clone()] }
+}
+
+/// Waits for a session to stop running.
+priv fn wait_exit(id: str) -> nova.protocol.TerminalSession needs { Terminals, std.sys.Clock } fails { Error } {
+    for _ in 0..500 {
+        let s = Terminals.get(id)?
+        if !s.running && s.exit_code is .Some(_) { return s }
+        std.time.sleep(std.time.millis(10))
+    }
+    Terminals.get(id)?
+}
+
+test "echo, input, shared sizes, detaching and replay" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        provide { Terminals.Live(test_options()) } {
+            scope {
+                let serving = fork { Terminals.serve() ?? () }
+                defer std.tasks.Task.cancel(move serving)
+                let s = Terminals.create(CreateParams {
+                    thread_id: "thread-1", cwd: "/tmp", shell: "/bin/sh", args: ["-i"], cols: 100, rows: 40,
+                    env: [("PS1", "$$ "), ("NOVA_TAG", "hello-pty")],
+                })?
+                assert s.running && s.pid > 0 && s.title == "sh" && s.id.starts_with("term_") && s.cols == 100
+                assert Terminals.active_pids("thread-1")? == [s.pid] && Terminals.active_pids("other")?.is_empty()
+
+                let seen = Seen {}
+                {
+                    let one = Terminals.subscribe(s.id, "viewer-1", 0, 120, 40)?
+                    defer Subscription.close(move one)
+                    {
+                        let two = Terminals.subscribe(s.id, "viewer-2", 0, 80, 24)?
+                        defer Subscription.close(move two)
+                        let small = Terminals.get(s.id)?
+                        assert small.cols == 80 && small.rows == 24
+                        Terminals.resize(s.id, "viewer-2", 90, 30)?
+                        Terminals.write(s.id, "echo MARKER_$$NOVA_TAG && stty size\n")?
+                        seen = read_until(one, "30 90", 5)
+                        assert seen.text.contains("MARKER_hello-pty") && seen.text.contains("30 90")
+                    }
+                    let wide = Terminals.get(s.id)?
+                    assert wide.cols == 120 && wide.rows == 40
+                }
+                assert Terminals.get(s.id)?.running
+                {
+                    let late = Terminals.subscribe(s.id, "viewer-3", 0, 100, 30)?
+                    defer Subscription.close(move late)
+                    assert read_until(late, "MARKER_hello-pty", 3).text.contains("MARKER_hello-pty")
+                }
+                {
+                    let next = Terminals.subscribe(s.id, "viewer-4", seen.last_seq, 100, 30)?
+                    defer Subscription.close(move next)
+                    Terminals.write(s.id, "echo AFTER_$$((40+2))\n")?
+                    let after = read_until(next, "AFTER_42", 5).text
+                    assert after.contains("AFTER_42") && !after.contains("MARKER_hello-pty")
+                }
+
+                Terminals.kill(s.id)?
+                let dead = Terminals.get(s.id)?
+                assert !dead.running && dead.exit_code is .Some(_) && dead.exited_at is .Some(_)
+                assert failed_with(try Terminals.write(s.id, "x"), .SessionClosed)
+                assert failed_with(try Terminals.get("nope"), .SessionNotFound)
+                assert failed_with(try Terminals.resize(s.id, "", 0, 5), .InvalidSize)
+                Terminals.close_all()?
+                assert failed_with(try Terminals.list(""), .SessionClosed)
+            }
+        }
+    }
+}
+
+test "limits, repeated input and an ID in use" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        provide { Terminals.Live(Options { max_terminals: 2, ..test_options() }) } {
+            scope {
+                let serving = fork { Terminals.serve() ?? () }
+                defer std.tasks.Task.cancel(move serving)
+                let s = Terminals.create(CreateParams { id: "one", ..script("/tmp", "cat") })?
+                assert failed_with(try Terminals.create(CreateParams { id: "one", ..script("/tmp", "cat") }), .SessionExists { id: "one" })
+                let _ = Terminals.create(script("/tmp", "cat"))?
+                assert failed_with(try Terminals.create(script("/tmp", "cat")), .TooManyTerminals)
+                assert Terminals.list("")?.len() == 2
+                assert failed_with(try Terminals.write(s.id, Vec.filled(65_537, 97u8)), .InputTooLarge)
+
+                let sub = Terminals.subscribe(s.id, "v1", 0, 80, 24)?
+                defer Subscription.close(move sub)
+                Terminals.write(s.id, "DEDUP_ONCE\n", "client-A", 1)?
+                Terminals.write(s.id, "DEDUP_DUP\n", "client-A", 1)?
+                Terminals.write(s.id, "DEDUP_DONE\n", "client-A", 2)?
+                let text = read_until(sub, "DEDUP_DONE", 5).text
+                assert text.contains("DEDUP_ONCE") && !text.contains("DEDUP_DUP")
+
+                // More than the terminal's own buffer: it goes in as cat takes it.
+                let big: Vec<u8> = []
+                for _ in 0..1000 { big.push_str("0123456789012345678901234567890123456789012345678901234567890\n") }
+                big.push_str("BIG_END\n")
+                Terminals.write(s.id, big)?
+                assert read_until(sub, "BIG_END", 10).text.contains("BIG_END")
+                Terminals.close_all()?
+            }
+        }
+    }
+}
+
+test "failures to start say why" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        provide { Terminals.Live(test_options()) } {
+            scope {
+                let serving = fork { Terminals.serve() ?? () }
+                defer std.tasks.Task.cancel(move serving)
+                let shell = try Terminals.create(CreateParams { cwd: "/tmp", shell: "/nonexistent/shell" })
+                assert shell is .Err(e) && "$e" == "pty: start /nonexistent/shell: fork/exec /nonexistent/shell: no such file or directory"
+                let cwd = try Terminals.create(CreateParams { cwd: "/nonexistent", shell: "/bin/sh" })
+                assert cwd is .Err(e) && "$e" == "pty: invalid cwd \"/nonexistent\": stat /nonexistent: no such file or directory"
+                assert Terminals.list("")?.is_empty()
+                Terminals.close_all()?
+            }
+        }
+    }
+}
+
+test "a stalled viewer gets a snapshot, the last output and the exit; then the session expires" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        let options = Options { replay_bytes: 16_384, max_queued_output: 4096, exited_ttl: std.time.millis(700), ..test_options() }
+        provide { Terminals.Live(options) } {
+            scope {
+                let serving = fork { Terminals.serve() ?? () }
+                defer std.tasks.Task.cancel(move serving)
+                let s = Terminals.create(script("/tmp", "sleep 0.05; i=0; while [ $$i -lt 500 ]; do printf 'LINE_%04d_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\\n' $$i; i=$$((i+1)); done; printf 'FINAL_MARKER_END\\n'; exit 7"))?
+                let sub = Terminals.subscribe(s.id, "slow", 0, 80, 24)?
+                defer Subscription.close(move sub)
+                let done = wait_exit(s.id)?
+                assert done.exit_code == .Some(7)
+                // A viewer far behind also starts from a snapshot.
+                let behind = Terminals.subscribe(s.id, "behind", 1, 0, 0)?
+                defer Subscription.close(move behind)
+                let caught_up = read_until(behind, "", 2)
+                assert caught_up.kinds[0] is .Resync && caught_up.exit_code == .Some(7)
+
+                let seen = read_until(sub, "", 3)
+                assert seen.exit_code == .Some(7) && seen.last_seq == done.last_seq
+                assert seen.kinds[0] is .Resync
+                assert seen.text.contains("FINAL_MARKER_END")
+                // Expiry ends the stream too.
+                assert sub.events.recv_timeout(3_000_000_000) is .Err(.Closed)
+                assert failed_with(try Terminals.get(s.id), .SessionNotFound)
+                Terminals.close_all()?
+            }
+        }
+    }
+}
+
+test "a new attachment replaces the old one, whose close then changes nothing" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        provide { Terminals.Live(test_options()) } {
+            scope {
+                let serving = fork { Terminals.serve() ?? () }
+                defer std.tasks.Task.cancel(move serving)
+                let s = Terminals.create(script("/tmp", "cat"))?
+                let old = Terminals.subscribe(s.id, "tab", 0, 50, 20)?
+                let replaced = try Terminals.subscribe(s.id, "tab", 0, 60, 20)
+                let ended = old.events.recv_timeout(2_000_000_000) is .Err(.Closed)
+                Subscription.close(move old)
+                assert ended
+                match move replaced {
+                    .Ok(new) => {
+                        defer Subscription.close(move new)
+                        Terminals.write(s.id, "still here\n")?
+                        assert read_until(new, "still here", 5).text.contains("still here")
+                        assert Terminals.get(s.id)?.cols == 60
+                    },
+                    .Err(e) => fail e.clone(),
+                }
+                Terminals.close_all()?
+            }
+        }
+    }
+}
+
+test "cancelling the serving scope ends every shell" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        provide { Terminals.Live(test_options()) } {
+            let pid: i64 = 0
+            scope {
+                let serving = fork { Terminals.serve() ?? () }
+                defer std.tasks.Task.cancel(move serving)
+                // Ignores the polite signal.
+                pid = Terminals.create(script("/tmp", "trap '' TERM HUP; while :; do sleep 0.2; done"))?.pid
+                std.time.sleep(std.time.millis(200))
+            }
+            assert (try std.sys.Process.kill(pid.to_u64(), 0)) is .Err(_)
+            assert failed_with(try Terminals.list(""), .SessionClosed)
+        }
+    }
+}
+
+test "shell environments" {
+    let base: Vec<(str, str)> = [
+        ("PATH", "/usr/bin:/bin"), ("TMUX", "x"), ("TMUX_PANE", "%1"), ("STY", "1"), ("WINDOW", "2"), ("ZELLIJ", "0"),
+        ("ZELLIJ_SESSION_NAME", "foo"), ("PORT", "3000"), ("ELECTRON_RUN_AS_NODE", "1"), ("MYGO_GENERATE", "1"),
+        ("NOVA_REMOTE_TOKEN", "t"), ("NOVA_HUB_TOKEN", "t"), ("TERM", "dumb"), ("KEEP", "1"),
+    ]
+    let env = build_clean_env(base, [("KEEP", "2"), ("PORT", "4")])
+    assert env == [("COLORTERM", "truecolor"), ("KEEP", "2"), ("PATH", "/usr/bin:/bin"), ("PORT", "4"), ("TERM", "xterm-256color")]
+    assert resolve_shell([("SHELL", "/opt/bin/fish")], " ", []) == ("/opt/bin/fish", ["-l"])
+    assert resolve_shell([], "/bin/sh", []) == ("/bin/sh", [])
+    assert resolve_shell([], "bash", ["-c", "x"]) == ("bash", ["-c", "x"])
+}
+
+test "the ring drops the oldest output and knows what's missing" {
+    let ring = ReplayRing { max_bytes: 10 }
+    let at = nova.protocol.Time {}
+    for text in ["aaaa", "bbbb", "cccc"] { let _ = ring_push(mut ring, .Data(std.bytes.of_str(text)), at) }
+    assert last_seq(ring) == 3 && ring.entries.len() == 2 && ring.dropped_through == 1
+    assert !has_gap(ring, 0) && !has_gap(ring, 1) && lossy_output(ring) == "bbbbcccc"
+    let _ = ring_push(mut ring, .Data(std.bytes.of_str("0123456789ABCDEF")), at)
+    assert lossy_output(ring) == "6789ABCDEF" && has_gap(ring, 2) && !has_gap(ring, 3)
+    assert ring_push(mut ring, .Exit(0), at) == 5
+    assert ring.entries.len() == 2
+}
+
+priv fn lossy_output(r: ReplayRing) -> str { std.text.from_utf8_lossy(all_output(r)) }

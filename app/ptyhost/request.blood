@@ -1,0 +1,191 @@
+/// Requests to the serving task, from the caller's side.
+namespace nova.ptyhost
+
+/// Frees a request nobody will answer. Its caller sees the reply channel close.
+priv fn refuse_request(move r: Request) needs { pty.PtySys, std.os.Libc } {
+    let Request { ask, reply } = move r
+    std.sync.Sink.release(move reply)
+    match move ask {
+        .Attach { id: _, viewer_id: _, token: _, after_seq: _, cols: _, rows: _, sink, queue } => {
+            std.sync.Sink.release(move sink)
+            std.sync.Receiver.release(move queue)
+        },
+        .Adopt { meta: _, handle } => { let _ = handle.kill_and_close() },
+        .Check { .. } | .List { .. } | .Get { .. } | .Detach { .. } | .Write { .. } | .Resize { .. } | .Kill { .. } | .CloseAll => (),
+    }
+}
+
+/// Sends a request and waits for its answer.
+priv fn request(move ask: Ask) -> Answer needs { Terminals } fails { Error } {
+    let inbox: std.sync.Channel<Answer> = std.sync.Channel.new<Answer>(1)
+    let refused = Terminals.post(Request { ask, reply: inbox.sink() })
+    match move refused {
+        .Some(r) => {
+            Terminals.refuse(move r)
+            std.sync.Channel.release(move inbox)
+            fail .SessionClosed
+        },
+        .None => (),
+    }
+    // The serving task drops the reply without an answer when it ends.
+    let answer: Option<Answer> = (try inbox.recv()).ok()
+    std.sync.Channel.release(move inbox)
+    match answer {
+        .Some(.Failed(e)) => fail e.clone(),
+        .Some(a) => a.clone(),
+        .None => fail if std.tasks.scope_cancelled() { Error.Cancelled } else { Error.SessionClosed },
+    }
+}
+
+priv fn request_session(move ask: Ask) -> nova.protocol.TerminalSession needs { Terminals } fails { Error } {
+    match request(move ask)? { .Session(s) => s.clone(), _ => fail .SessionClosed }
+}
+
+/// Starts a shell in a new session.
+pub fn Terminals.create(params: CreateParams) -> nova.protocol.TerminalSession
+    needs { Terminals, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    let options = Terminals.options()
+    let (cols, rows) = normal_size(params.cols, params.rows)
+    let cwd = params.cwd.trim()
+    if cwd.is_empty() { cwd = env_value(options.env, "HOME") }
+    if cwd.is_empty() { cwd = "/" }
+    check_cwd(cwd)?
+    let (shell, args) = resolve_shell(options.env, params.shell, params.args)
+    let id = params.id.trim()
+    if id.is_empty() { id = "term_${new_id()?}" }
+    let _ = request(.Check { id: id.clone() })?
+
+    let spawn = pty.SpawnOptions {
+        cwd: cwd.clone(),
+        env: .Clear(build_clean_env(options.env, params.env)),
+        size: win_size(cols, rows),
+    }
+    let handle = Terminals.spawn(shell, args, spawn) catch {
+        e => fail Error.Start { shell, reason: "fork/exec $shell: ${reason_text(e.kind)}" },
+    }
+    let title = params.title.trim()
+    let meta = nova.protocol.TerminalSession {
+        id,
+        thread_id: params.thread_id.clone(),
+        title: if title.is_empty() { base_name(shell) } else { title },
+        cwd,
+        shell,
+        cols,
+        rows,
+        pid: handle.process_id().raw().to_i64(),
+        running: true,
+        created_at: nova.protocol.Time.now(),
+    }
+    request_session(.Adopt { meta, handle: move handle })?
+}
+
+priv fn check_cwd(cwd: str) needs { std.sys.Fs } fails { Error } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cwd)) catch {
+        e => fail Error.InvalidCwd { cwd: cwd.clone(), reason: "stat $cwd: ${reason_text(e.kind)}" },
+    }
+    if !(st.kind is .Dir) { fail .InvalidCwd { cwd: cwd.clone(), reason: "not a directory" } }
+}
+
+priv fn new_id() -> str needs { std.sys.Random } fails { Error } {
+    try { std.Uuid.v4()?.text() } catch {
+        std.os.Errno { code } => fail Error.Start { shell: "", reason: "random: errno $code" },
+    }
+}
+
+/// Every session, or those of one thread when `thread_id` isn't blank. Oldest first.
+pub fn Terminals.list(thread_id: str) -> Vec<nova.protocol.TerminalSession> needs { Terminals } fails { Error } {
+    match request(.List { thread_id: thread_id.clone() })? { .Sessions(all) => all.clone(), _ => [] }
+}
+
+pub fn Terminals.get(id: str) -> nova.protocol.TerminalSession needs { Terminals } fails { Error } {
+    request_session(.Get { id: id.clone() })?
+}
+
+/// Process IDs of the running shells, for one thread or all.
+pub fn Terminals.active_pids(thread_id: str) -> Vec<i64> needs { Terminals } fails { Error } {
+    let out: Vec<i64> = []
+    for s in Terminals.list(thread_id)? {
+        if s.running && s.pid > 0 { out.push(s.pid) }
+    }
+    out
+}
+
+/// A viewer's stream of a session. Read `events` until it closes, then `close` this.
+pub linear struct Subscription {
+    pub viewer_id: str
+    /// The session when the viewer attached.
+    pub session: nova.protocol.TerminalSession
+    /// Output in order, `resync` events that replace everything before them, and the exit.
+    pub events: std.sync.Channel<nova.protocol.TerminalEvent>
+    priv token: u64
+}
+
+/// Attaches a viewer: replays what came after `after_seq` (0 for all that's kept), then streams.
+/// A shared terminal is as wide and as tall as its smallest viewer; sizes of 0 don't count.
+/// Attaching again with the same `viewer_id` ends the earlier stream.
+pub fn Terminals.subscribe(id: str, viewer_id: str, after_seq: i64, cols: i64, rows: i64) -> Subscription
+    needs { Terminals, std.sys.Random } fails { Error }
+{
+    let viewer = if viewer_id.trim().is_empty() { "viewer_${new_id()?}" } else { viewer_id.clone() }
+    let token = Terminals.next_token()
+    let stream: std.sync.Channel<nova.protocol.TerminalEvent> = std.sync.Channel.unbounded<nova.protocol.TerminalEvent>()
+    let ask: Ask = .Attach {
+        id: id.clone(),
+        viewer_id: viewer.clone(),
+        token,
+        after_seq,
+        cols,
+        rows,
+        sink: stream.sink(),
+        queue: std.sync.Channel.with_receiver(stream) { r => r.share() },
+    }
+    match (try request_session(move ask)) {
+        .Ok(session) => Subscription { viewer_id: viewer, session: session.clone(), events: move stream, token },
+        .Err(e) => {
+            std.sync.Channel.release(move stream)
+            fail e.clone()
+        },
+    }
+}
+
+/// Detaches the viewer. The session keeps running.
+pub fn Subscription.close(move s: Subscription) needs { Terminals } {
+    let Subscription { viewer_id, session, events, token } = move s
+    std.sync.Channel.release(move events)
+    // A session that's already gone has no viewer to detach.
+    let _ = try request(.Detach { id: session.id.clone(), viewer_id, token })
+}
+
+/// Detaches a viewer by name.
+pub fn Terminals.unsubscribe(id: str, viewer_id: str) needs { Terminals } fails { Error } {
+    let _ = request(.Detach { id: id.clone(), viewer_id: viewer_id.clone(), token: 0 })?
+}
+
+/// Types `data` into the session and returns once the terminal took it. With a `client_id` and an
+/// `input_seq` above 0, input that client already sent is ignored.
+pub fn Terminals.write(id: str, data: [u8], client_id: str = "", input_seq: u64 = 0) needs { Terminals } fails { Error } {
+    if data.len() > MAX_INPUT_BYTES { fail .InputTooLarge }
+    let _ = request(.Write { id: id.clone(), client_id: client_id.clone(), input_seq, data: data.to_vec() })?
+}
+
+/// Sets a viewer's size, and the terminal's to the smallest across viewers. Takes its turn after
+/// earlier writes.
+pub fn Terminals.resize(id: str, viewer_id: str, cols: i64, rows: i64) needs { Terminals } fails { Error } {
+    if !is_valid_size(cols, rows) { fail .InvalidSize }
+    let _ = request(.Resize { id: id.clone(), viewer_id: viewer_id.clone(), cols, rows })?
+}
+
+/// Ends the shell's process group and returns once it's gone. The exited session stays listed.
+pub fn Terminals.kill(id: str) needs { Terminals } fails { Error } {
+    let _ = request(.Kill { id: id.clone() })?
+}
+
+/// Ends every session and the serving task. Later calls fail with `SessionClosed`.
+pub fn Terminals.close_all() needs { Terminals } fails { Error } {
+    let _ = request(.CloseAll) catch {
+        Error.SessionClosed => Answer.Done,
+        _ => ?,
+    }
+}

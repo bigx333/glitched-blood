@@ -1,0 +1,143 @@
+/// The daemon's shell sessions. One task, `Terminals.serve`, owns every pseudo-terminal; the other
+/// functions send it requests and wait for the answer, so nothing here needs a lock.
+///
+///     provide { ptyhost.System, ptyhost.Terminals.Live(ptyhost.Options { env }) } {
+///         scope {
+///             fork { ptyhost.Terminals.serve() }
+///             ...
+///             ptyhost.Terminals.close_all()?
+///         }
+///     }
+namespace nova.ptyhost
+
+/// Sessions kept at once, exited ones included.
+pub const MAX_TERMINALS: u64 = 32
+/// The most one write may hold (64 KiB).
+pub const MAX_INPUT_BYTES: u64 = 65_536
+/// Unread output that makes a stalled viewer start over from a snapshot (8 MiB).
+pub const MAX_QUEUED_OUTPUT_BYTES: u64 = 8_388_608
+
+pub struct Options {
+    /// What shells inherit, before `build_clean_env`.
+    pub env: Vec<(str, str)>
+    pub max_terminals: u64 = MAX_TERMINALS
+    pub replay_bytes: u64 = MAX_REPLAY_BYTES
+    pub max_queued_output: u64 = MAX_QUEUED_OUTPUT_BYTES
+    /// Output arriving within this time of the first byte goes out as one event.
+    pub batch_window: std.time.Duration = std.time.Duration { ns: 2_000_000 }
+    /// How long an exited session and its output are kept.
+    pub exited_ttl: std.time.Duration = std.time.Duration { ns: 1_800_000_000_000 }
+}
+
+pub struct CreateParams {
+    /// Generated when blank.
+    pub id: str = ""
+    pub thread_id: str = ""
+    /// The shell's name when blank.
+    pub title: str = ""
+    /// The home directory when blank.
+    pub cwd: str = ""
+    /// `$SHELL` when blank.
+    pub shell: str = ""
+    /// Interactive shells get `-l` when this is empty.
+    pub args: Vec<str> = []
+    pub cols: i64 = 0
+    pub rows: i64 = 0
+    pub env: Vec<(str, str)> = []
+}
+
+/// What a request asks of the serving task.
+priv linear enum Ask {
+    /// Whether a session called `id` could be added.
+    Check { id: str }
+    Adopt { meta: nova.protocol.TerminalSession, handle: pty.Pty }
+    /// Every session, or those of one thread.
+    List { thread_id: str }
+    Get { id: str }
+    Attach {
+        id: str
+        viewer_id: str
+        token: u64
+        after_seq: i64
+        cols: i64
+        rows: i64
+        sink: std.sync.Sink<nova.protocol.TerminalEvent>
+        queue: std.sync.Receiver<nova.protocol.TerminalEvent>
+    }
+    /// `token` 0 detaches the viewer whichever attachment it is.
+    Detach { id: str, viewer_id: str, token: u64 }
+    Write { id: str, client_id: str, input_seq: u64, data: Vec<u8> }
+    Resize { id: str, viewer_id: str, cols: i64, rows: i64 }
+    Kill { id: str }
+    CloseAll
+}
+
+priv enum Answer {
+    Done
+    Session(nova.protocol.TerminalSession)
+    Sessions(Vec<nova.protocol.TerminalSession>)
+    Failed(Error)
+}
+
+priv linear struct Request {
+    ask: Ask
+    reply: std.sync.Sink<Answer>
+}
+
+/// The C calls behind `Terminals`.
+pub bundle System = { pty.PtySys, std.os.Libc, std.sys.ProcSys }
+
+pub shareable service Terminals {
+    fn options() -> Options;
+    /// A number no other attachment has.
+    fn next_token() -> u64;
+    priv fn spawn(shell: str, args: Vec<str>, how: pty.SpawnOptions) -> pty.Pty from {} fails { std.sys.IoError };
+    /// Hands a request to the serving task, or back when it's gone.
+    priv fn post(move r: Request) -> Option<Request>;
+    priv fn take() -> Option<Request>;
+    /// Frees a request `post` handed back, ending the shell of an `Adopt`.
+    priv fn refuse(move r: Request);
+    /// Where `post` announces requests. `.None` when serving ends, which also refuses later requests.
+    priv fn listen(move waker: Option<std.sys.Waker>);
+}
+
+pub layer Terminals.Live(move options: Options): Terminals needs { pty.PtySys, std.os.Libc } {
+    let requests: std.sync.Channel<Request> = std.sync.Channel.new<Request>(0)
+    defer drop_requests(move requests)
+    let waker: std.sync.Mutex<Option<std.sys.Waker>> = no_waker()
+    defer drop_waker(move waker)
+    let tokens: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+
+    fn options() -> Options { options.clone() }
+    fn next_token() -> u64 { tokens.fetch_add(1, .Relaxed) }
+    fn spawn(shell: str, args: Vec<str>, how: pty.SpawnOptions) -> pty.Pty fails { std.sys.IoError } { pty.Pty.spawn(shell, args, how)? }
+    fn post(move r: Request) -> Option<Request> {
+        match move requests.try_send(move r) {
+            .Ok(_) => {
+                std.sync.Mutex.with(waker) { mut w => if w is .Some(live) { live.wake() } }
+                .None
+            },
+            .Err(.Full { item }) => .Some(item),
+            .Err(.Closed { item }) => .Some(item),
+        }
+    }
+    fn take() -> Option<Request> {
+        match move requests.try_recv() { .Ok(r) => .Some(r), .Err(_) => .None }
+    }
+    fn refuse(move r: Request) { refuse_request(move r) }
+    fn listen(move next: Option<std.sys.Waker>) {
+        if next is .None { std.sync.Channel.close(requests) }
+        let old = std.sync.Mutex.with(waker) { mut w => std.mem.replace(mut w, move next) }
+        match move old { .Some(w) => std.sys.Waker.release(move w), .None => () }
+    }
+}
+
+priv fn no_waker() -> std.sync.Mutex<Option<std.sys.Waker>> { std.sync.Mutex.new(Option<std.sys.Waker>.None) }
+
+priv fn drop_waker(move waker: std.sync.Mutex<Option<std.sys.Waker>>) {
+    match move std.sync.Mutex.into_inner(move waker) { .Some(w) => std.sys.Waker.release(move w), .None => () }
+}
+
+priv fn drop_requests(move requests: std.sync.Channel<Request>) needs { pty.PtySys, std.os.Libc } {
+    std.sync.Channel.close_drain(move requests) { move r => refuse_request(move r) }
+}

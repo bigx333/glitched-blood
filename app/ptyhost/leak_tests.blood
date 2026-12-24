@@ -1,0 +1,130 @@
+/// Many sessions, ended in every way, leave no process and no descriptor behind.
+namespace nova.ptyhost
+
+priv fn open_descriptors() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list("/dev/fd")?.len() }
+
+/// Lines of `ps` that name `tag` or a child of this process, other than `ps` itself.
+priv fn leftovers(tag: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let me = "${std.sys.Process.pid()}"
+    let cmd = std.sys.command("/bin/ps")
+    cmd.args = ["-axww", "-o", "ppid=,pid=,command="]
+    let out: Vec<str> = []
+    for line in std.sys.Process.run(cmd)?.stdout.lines() {
+        let f = line.split_whitespace()
+        if f.len() < 3 || f[2].ends_with("ps") { continue }
+        if f[0] == me || line.contains(tag) { out.push(line.clone()) }
+    }
+    out
+}
+
+/// Opens one session and ends it in the way `i` picks. `tag` is an unusual sleep time.
+priv fn churn(i: u64, tag: str) needs { Terminals, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let how = i % 4
+    let body = match how {
+        0 => "echo done; exit 3",
+        1 => "sleep $tag & cat",
+        2 => "trap '' TERM; sleep $tag & while :; do sleep $tag; done",
+        _ => "sleep $tag | cat",
+    }
+    let s = Terminals.create(script("/tmp", body))?
+    let sub = Terminals.subscribe(s.id, "v$i", 0, 80, 24)?
+    defer Subscription.close(move sub)
+    if how == 0 {
+        assert read_until(sub, "", 10).exit_code == .Some(3)
+        return
+    }
+    Terminals.resize(s.id, "v$i", 70, 20)?
+    if how == 1 { Terminals.write(s.id, "typed\n")? }
+    // The third kind stays for close_all.
+    if how != 3 { Terminals.kill(s.id)? }
+}
+
+test "sessions leave no process or descriptor behind" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        let tag = "98765.${std.sys.Process.pid()}"
+        let before = leftovers(tag)?
+        // Threads the pool starts later would look like leaks, so it warms up first.
+        run_rounds(tag, 8)?
+        let settled = open_descriptors()?
+        run_rounds(tag, 48)?
+        std.r#test.assert_eq("descriptors", open_descriptors()?, settled)
+        std.r#test.assert_eq("processes", leftovers(tag)?.len(), before.len())
+    }
+}
+
+/// Runs one host with `count` sessions, eight at a time, and closes it.
+priv fn run_rounds(tag: str, count: u64)
+    needs { pty.PtySys, std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.tasks.Tasks }
+    fails { Error }
+{
+    provide { Terminals.Live(Options { max_terminals: 100, ..test_options() }) } {
+        scope {
+            let serving = fork { Terminals.serve() ?? () }
+            defer std.tasks.Task.cancel(move serving)
+            let failures = std.sync.Atomic.new<u64>(0)
+            for round in 0..count / 8 {
+                std.tasks.for_n_bounded(8, 8) { i => count_failure(failures, try churn(round * 8 + i, tag)) }
+            }
+            assert failures.load(.SeqCst) == 0
+            assert Terminals.list("")?.len() == count
+            assert Terminals.active_pids("")?.len() == count / 4
+            // The check below can see what it looks for.
+            let live = leftovers(tag) ?? []
+            assert live.len() >= count / 4
+            Terminals.close_all()?
+        }
+    }
+}
+
+test "writes, resizes and exits at the same time" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        provide { Terminals.Live(test_options()) } {
+            scope {
+                let serving = fork { Terminals.serve() ?? () }
+                defer std.tasks.Task.cancel(move serving)
+                let failures = std.sync.Atomic.new<u64>(0)
+                for iter in 0..20 {
+                    let killed = iter % 2 == 1
+                    let s = Terminals.create(script("/tmp", if killed { "cat" } else { "sleep 0.015" }))?
+                    std.tasks.for_n_bounded(9, 9) { who =>
+                        count_failure(failures, if who == 8 { try finish(s.id, killed) } else { try hammer(s.id, who) })
+                    }
+                    Terminals.kill(s.id)?
+                    assert !Terminals.get(s.id)?.running
+                }
+                assert failures.load(.SeqCst) == 0
+                Terminals.close_all()?
+            }
+        }
+    }
+}
+
+priv fn count_failure(failures: std.sync.Atomic<u64>, r: Result<(), Error>) {
+    if r is .Err(e) {
+        dbg("$e")
+        let _ = failures.fetch_add(1, .SeqCst)
+    }
+}
+
+/// Kills the session shortly, or waits for it to end by itself.
+priv fn finish(id: str, killed: bool) needs { Terminals, std.sys.Clock } fails { Error } {
+    if !killed { let _ = wait_exit(id)?; return }
+    std.time.sleep(std.time.millis(5))
+    Terminals.kill(id)?
+}
+
+/// Writes or resizes until the session ends, failing on anything but the errors an exit causes.
+priv fn hammer(id: str, who: u64) needs { Terminals } fails { Error } {
+    for i in 0..100_000 {
+        let r = if who < 4 { try Terminals.write(id, "a") } else {
+            try Terminals.resize(id, "viewer-race", 80 + ((who + i) % 20).to_i64(), 24 + ((who + i) % 10).to_i64())
+        }
+        match r {
+            .Ok(_) => continue,
+            .Err(.SessionClosed) => return,
+            .Err(.Write { .. }) => continue,
+            .Err(.Resize { .. }) => continue,
+            .Err(e) => fail e.clone(),
+        }
+    }
+}
