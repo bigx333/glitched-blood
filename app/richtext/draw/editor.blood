@@ -25,13 +25,24 @@ pub struct EditorLook {
     pub muted: nova.theme.Color
     pub hover: nova.theme.Color
     pub dark: bool
+    /// Plain text in the font of code.
+    pub mono: bool = false
+    /// The thumb of a plain text's scroll bar.
+    pub scrollbar: nova.theme.Color = nova.theme.Color {}
 }
 
 pub fn EditorLook.new(p: nova.theme.Palette) -> EditorLook {
     EditorLook {
         text: p.text, placeholder: p.text_muted, caret: p.text, selection: p.selection, selection_idle: p.active, quote: p.text_muted, quote_bar: p.border
         card: p.code_bg, card_border: if p.dark { p.code_bg } else { p.hairline }, card_rule: p.hairline, muted: p.text_muted, hover: p.hover, dark: p.dark
+        scrollbar: p.text.alpha(0.16)
     }
+}
+
+/// A text area's: a plain text in the size of the app's fields, its lines as high as the font's. It is
+/// as high as its lines as they are written unless `max_lines` is set.
+pub fn EditorLook.area(p: nova.theme.Palette, mono: bool = false) -> EditorLook {
+    EditorLook { font_size: 13.0, line_height: NATURAL, min_lines: 0.0, max_lines: 0.0, mono, ..EditorLook.new(p) }
 }
 
 /// A color, and a weight, of some of the draft's text (`Draft.text`), as the composer gives the
@@ -50,8 +61,12 @@ const CARD_MARGIN: f32 = 6.0
 const CARD_GAP: f32 = 8.0
 /// How far a quote goes in, in ems.
 const QUOTE_INDENT: f32 = 1.275
-/// Tabs go to every multiple of this, Core Text's own stops.
-const TAB_STOP: f32 = 28.0
+/// Tabs go to multiples of this, Core Text's own stops, of which there are twelve.
+priv const TAB_STOP: f32 = 28.0
+priv const TAB_LAST: f32 = 336.0
+
+/// Where a tab at `x` ends. Past the last stop it has no width.
+fn tab_from(x: f32) -> f32 { if x < TAB_LAST { TAB_STOP * (std.f32.floor(x / TAB_STOP) + 1.0) } else { x } }
 /// Blocks longer than this are not colored.
 priv const HIGHLIGHT_MAX: u64 = 20_000
 
@@ -73,12 +88,19 @@ pub struct Spread {
     pub places: Vec<ParagraphPlace> = []
     /// The paragraphs' texts, with the composition in the caret's.
     pub texts: Vec<str> = []
+    /// Of a plain text in the font of code.
+    priv mono: bool = false
+    /// The lines of the layout before this one that it replaced.
+    priv changed_from: u64 = 0
+    priv changed_to: u64 = 0
     priv version: u64 = NIL
     priv compose_rev: u64 = 0
 }
 
 pub struct Editor {
     pub draft: nova.richtext.Draft
+    /// Of a plain text: it can be selected and copied, but not changed.
+    pub read_only: bool = false
     pub spread: Spread
     priv composing: str = ""
     /// The caret in the composition, a byte of it.
@@ -87,25 +109,46 @@ pub struct Editor {
     priv compose_rev: u64 = 0
     priv focused: bool = false
     priv selecting: bool = false
+    /// Where a drag holds the pointer past an edge, and when it last scrolled the text along.
+    priv pull: Option<Pull> = .None
+    priv pulled: u64 = 0
+    /// The scroll bar's thumb is held.
+    priv grip: Option<Grip> = .None
+    /// The focus came, and nothing since.
+    priv fresh: bool = false
     priv grain: Grain = .Character
     /// What the press took.
     priv from: (u64, u64)
     /// Where Up and Down go along lines, from their first press on.
     priv goal: Option<f32> = .None
+    /// The caret, where a line wraps, is at the end of the line above, not the start of the one below.
+    priv upstream: bool = false
     priv scroll: f32 = 0.0
     /// The caret moved: show it, scrolling as little as it takes.
     priv follow: bool = true
     /// The caret blinks from here on, in the clock of `on`.
     priv since: u64 = 0
     priv now: u64 = 0
-    /// Where the editor was in its window at the last input.
+    /// Where the editor was in its window at the last input, and how high its text lets it be.
     priv rect: ui.Rect
+    priv room: f32 = 0.0
     priv inks: Vec<TextInk> = []
     priv highlighter: nova.richtext.Highlighter
     /// The tokens of the code paragraphs, by paragraph, and the version of the draft they are of.
     priv tokens: Vec<Vec<nova.richtext.Token>> = []
     priv tokens_of: u64 = NIL
 }
+
+/// A point past an edge of a view `height` high, from its top left.
+@derive(Copy, Eq)
+pub struct Pull { x: f32, y: f32, height: f32 }
+
+/// Where the pointer took the thumb, and how far the text was scrolled.
+@derive(Copy)
+priv struct Grip { y: f32, scroll: f32 }
+
+/// How often a drag past an edge scrolls.
+priv const PULL_EVERY: u64 = 16_000_000
 
 /// The caret shows and hides this long, for so long after it moved.
 priv const BLINK: u64 = 530_000_000
@@ -135,11 +178,17 @@ pub enum EditorInput {
     /// The caret goes to an offset, taking the selection's end along with `extend`. `goal` is where
     /// along the line it wants to be, which going up and down keeps.
     MoveTo { at: u64, extend: bool, goal: Option<f32> }
+    /// The caret goes to an offset where a line wraps, and shows at the end of the line before it.
+    EndOf { at: u64, extend: bool }
     /// Up on the first row and Down at the end of the text: a line is added past a code block there.
     Up
     Down
     Press { at: u64, clicks: u32, extend: bool }
-    Drag { at: u64, dy: f32 }
+    Drag { at: u64, dy: f32, pull: Pull }
+    /// The thumb of the scroll bar was pressed, at a height of the view.
+    Grip(f32)
+    /// Tab brought the focus.
+    TabIn
     Release
     /// A right click, at a point of the window.
     Context { at: u64, x: f32, y: f32 }
@@ -177,11 +226,26 @@ pub fn Editor.new(markdown: str) -> Editor {
     e
 }
 
-/// Replaces the draft with no history, as after a send.
+/// An editor of plain text, as a script or a prompt: it shows the characters as they are, Enter always
+/// breaks the line, and `draft.text()` is `text` byte for byte but for what is edited. Draw it with
+/// `EditorLook.area`.
+pub fn Editor.plain(text: str) -> Editor {
+    // It shows its start until the caret moves, which is at its end.
+    Editor {
+        draft: nova.richtext.Draft.plain(text), spread: Spread {}, from: (0, 0), rect: ui.Rect.zero(), highlighter: nova.richtext.Highlighter.new(), follow: false
+    }
+}
+
+/// Replaces the draft with no history, as after a send. A plain text keeps its caret and its scroll.
 pub fn Editor.reset(mut e: Editor, markdown: str) {
+    let (anchor, caret) = e.draft.selection()
     e.draft.reset(markdown)
     e.compose("", 0)
     e.settle()
+    if e.draft.is_plain() {
+        e.draft.select(anchor, caret)
+        e.follow = false
+    }
 }
 
 /// Replaces the draft as a step of undo, as when a suggestion is taken.
@@ -238,12 +302,13 @@ priv fn Editor.settle(mut e: Editor) {
     e.follow = true
     e.since = e.now
     e.goal = .None
+    e.upstream = false
     e.refresh()
 }
 
 /// Colors the code blocks that changed.
 priv fn Editor.refresh(mut e: Editor) {
-    if e.tokens_of == e.draft.version() { return }
+    if e.draft.is_plain() || e.tokens_of == e.draft.version() { return }
     e.tokens_of = e.draft.version()
     let out: Vec<Vec<nova.richtext.Token>> = []
     for b in e.draft.blocks() {
@@ -257,13 +322,14 @@ priv fn Editor.refresh(mut e: Editor) {
 
 /// How long from now the editor wants a `Tick`, in nanoseconds, or 0. Ask after each `on`.
 pub fn Editor.tick_in(e: Editor) -> u64 {
-    if !e.focused || e.now - e.since >= BLINK_FOR { return 0 }
+    if e.pull.is_some() { return PULL_EVERY }
+    if e.read_only || !e.focused || e.now - e.since >= BLINK_FOR { return 0 }
     BLINK - (e.now - e.since) % BLINK
 }
 
 /// Whether the caret shows now.
 fn Editor.caret_shows(e: Editor) -> bool {
-    e.focused && (e.selecting || e.now - e.since >= BLINK_FOR || ((e.now - e.since) / BLINK) % 2 == 0)
+    e.focused && !e.read_only && (e.selecting || e.now - e.since >= BLINK_FOR || ((e.now - e.since) / BLINK) % 2 == 0)
 }
 
 /// Handles `ev` at time `now`, a steady clock in nanoseconds.
@@ -272,11 +338,14 @@ pub fn Editor.on(mut e: Editor, ev: EditorEvent, now: u64) -> Option<EditorAsk> 
     e.rect = ev.seen.rect
     e.scroll = ev.seen.scroll
     let version = e.draft.version()
+    let plain = e.draft.is_plain()
+    if !(ev.kind is .Tick) { e.fresh = ev.kind is .Focus }
+    let (follow, goal) = (e.follow, e.goal)
     // A key that is the editor's own ends a composition as it stands.
     if !(ev.kind is .Compose { .. } | .Type(_) | .Tick | .Focus | .Scroll(_)) && e.is_composing() {
         let text = e.composing.clone()
         e.compose("", 0)
-        e.draft.type_text(text, e.now)
+        if plain { e.draft.compose_done(text, e.now) } else { e.draft.type_text(text, e.now) }
     }
     match ev.kind {
         .Focus => {
@@ -285,17 +354,18 @@ pub fn Editor.on(mut e: Editor, ev: EditorEvent, now: u64) -> Option<EditorAsk> 
         },
         .Blur => {
             e.focused = false
-            e.selecting = false
+            e.let_go()
         },
         .Type(text) => {
+            let composed = e.is_composing()
             e.compose("", 0)
-            e.draft.type_text(text, e.now)
+            if plain && composed { e.draft.compose_done(text, e.now) } else { e.draft.type_text(text, e.now) }
             e.settle()
         },
         .Compose { text, caret } => {
             let (a, z) = e.draft.selection()
             // What is selected goes as composing starts.
-            if !text.is_empty() && a != z { e.draft.type_text("", e.now) }
+            if !text.is_empty() && a != z { if plain { e.draft.compose_over() } else { e.draft.type_text("", e.now) } }
             e.compose(text, caret)
             e.settle()
         },
@@ -316,9 +386,15 @@ pub fn Editor.on(mut e: Editor, ev: EditorEvent, now: u64) -> Option<EditorAsk> 
             e.settle()
         },
         .DeleteTo(at) => {
-            let (_, caret) = e.draft.selection()
-            e.draft.select(at, caret)
-            e.draft.type_text("", 0)
+            let (anchor, caret) = e.draft.selection()
+            if plain {
+                // From the caret, whatever is selected.
+                if anchor != caret && at != caret { e.draft.select(caret, caret) }
+                if at != caret { e.draft.delete_to(at, e.now) }
+            } else {
+                e.draft.select(at, caret)
+                e.draft.type_text("", 0)
+            }
             e.settle()
         },
         .MoveTo { at, extend, goal } => {
@@ -326,6 +402,12 @@ pub fn Editor.on(mut e: Editor, ev: EditorEvent, now: u64) -> Option<EditorAsk> 
             e.draft.select(if extend { anchor } else { at }, at)
             e.settle()
             e.goal = goal
+        },
+        .EndOf { at, extend } => {
+            let (anchor, _) = e.draft.selection()
+            e.draft.select(if extend { anchor } else { at }, at)
+            e.settle()
+            e.upstream = true
         },
         .Up => {
             let _ = e.draft.up(true)
@@ -343,28 +425,37 @@ pub fn Editor.on(mut e: Editor, ev: EditorEvent, now: u64) -> Option<EditorAsk> 
                 e.grain = .Character
                 e.draft.select(anchor, at)
             } else {
-                e.grain = if clicks % 3 == 2 { .Word } else if clicks % 3 == 0 { .Part } else { .Character }
+                e.grain = if plain && clicks > 3 { .Part } else if clicks % 3 == 2 { .Word } else if clicks % 3 == 0 { .Part } else { .Character }
                 e.from = e.around(at)
                 e.draft.select(e.from.0, e.from.1)
             }
             e.settle()
         },
-        .Drag { at, dy } => {
+        .Drag { at, dy, pull } => {
             if !e.selecting { return .None }
-            let (a, z) = e.around(at)
-            if a < e.from.0 { e.draft.select(e.from.1, a) } else { e.draft.select(e.from.0, std.num.max<u64>(z, e.from.1)) }
-            e.scroll += dy
-            e.follow = false
-            e.since = e.now
+            e.drag_to(at, e.scroll + dy)
+            let past = pull.y < 0.0 || pull.y > pull.height
+            if past && e.pull.is_none() { e.pulled = e.now }
+            e.pull = if past { .Some(pull) } else { .None }
+        },
+        .Grip(y) => e.grip = .Some(Grip { y, scroll: e.scroll }),
+        .TabIn => {
+            e.draft.select_all()
+            e.settle()
         },
         .Release => {
-            e.selecting = false
+            e.let_go()
             e.since = e.now
         },
         .Context { at, x, y } => {
             let (a, z) = e.draft.selection()
             // A right click outside the selection takes the word it is on, as the system's editors do.
-            if at < std.num.min<u64>(a, z) || at > std.num.max<u64>(a, z) || a == z {
+            // In plain text, as the toolkit's: the caret goes there.
+            let outside = at < std.num.min<u64>(a, z) || at > std.num.max<u64>(a, z) || a == z
+            if outside && plain {
+                e.draft.select(at, at)
+                e.settle()
+            } else if outside {
                 let (from, to) = e.draft.word_at(at)
                 e.draft.select(from, to)
                 e.settle()
@@ -378,7 +469,7 @@ pub fn Editor.on(mut e: Editor, ev: EditorEvent, now: u64) -> Option<EditorAsk> 
         },
         .SelectAll => {
             e.draft.select_all()
-            e.follow = false
+            e.follow = plain
         },
         .Undo => {
             e.draft.undo()
@@ -394,14 +485,58 @@ pub fn Editor.on(mut e: Editor, ev: EditorEvent, now: u64) -> Option<EditorAsk> 
         },
         .Cut => {
             let text = e.draft.cut()
+            if text.is_empty() { return .None }
             e.settle()
-            return if text.is_empty() { .None } else { .Some(.Copy(text)) }
+            return .Some(.Copy(text))
         },
         .Paste => return .Some(.Paste),
         .Language { block, x, y } => return .Some(.PickLanguage { block, x, y }),
-        .Tick => return .None,
+        .Tick => {
+            e.pull_along()
+            return .None
+        },
     }
-    if e.draft.version() != version { .Some(.Changed) } else { .None }
+    if e.draft.version() != version { return .Some(.Changed) }
+    if plain && ev.kind is .Backspace(_) | .Delete(_) | .DeleteTo(_) | .Undo | .Redo {
+        // Nothing to take: the text stays where it is.
+        e.follow = follow
+        e.goal = goal
+    }
+    .None
+}
+
+priv fn Editor.let_go(mut e: Editor) {
+    e.selecting = false
+    e.pull = .None
+    e.grip = .None
+}
+
+/// Takes the selection from what was pressed to `at`, the text scrolled to `scroll`.
+priv fn Editor.drag_to(mut e: Editor, at: u64, scroll: f32) {
+    let (a, z) = e.around(at)
+    if a < e.from.0 { e.draft.select(e.from.1, a) } else { e.draft.select(e.from.0, std.num.max<u64>(z, e.from.1)) }
+    e.scroll = scroll
+    e.goal = .None
+    e.upstream = false
+    e.follow = e.draft.is_plain()
+    e.since = e.now
+}
+
+/// Scrolls the text along while a drag holds the pointer past an edge, faster the further out it is, and
+/// the selection with it. It needs the layout `lay_out` keeps.
+priv fn Editor.pull_along(mut e: Editor) {
+    let .Some(p) = e.pull else { return }
+    if e.now < e.pulled + PULL_EVERY || !e.is_laid_out(e.spread.width) { return }
+    let time = std.f32.min((e.now - e.pulled).to_f32() / 1_000_000_000.0, 0.1)
+    e.pulled = e.now
+    let past = if p.y < 0.0 { p.y } else { p.y - p.height }
+    let plain = e.draft.is_plain()
+    let speed = std.f32.clamp(std.f32.abs(past) * 30.0, 120.0, 3600.0) * time
+    let step = if plain { plain_step(p.y, p.height) } else if past < 0.0 { 0.0 - speed } else { speed }
+    let was = e.scrolled(e.spread, p.height)
+    let to = std.f32.max(0.0, std.f32.min(was + step, e.spread.height - p.height))
+    if to == was { return }
+    e.drag_to(if plain { e.hit_plain(e.spread, p.x, p.y + to) } else { e.hit(e.spread, p.x, p.y + to) }, to)
 }
 
 /// What a press at `at` takes.
@@ -412,7 +547,9 @@ priv fn Editor.around(e: Editor, at: u64) -> (u64, u64) {
         .Part => {
             let p = e.draft.paragraph_at(at)
             let start = e.draft.start_of(p)
-            (start, start + e.draft.paragraphs()[p].text.len())
+            let end = start + e.draft.paragraphs()[p].text.len()
+            // A line of plain text goes with its newline.
+            (start, if e.draft.is_plain() { std.num.min<u64>(end + 1, e.draft.len()) } else { end })
         },
     }
 }
@@ -422,6 +559,12 @@ pub struct EditorItem { pub label: str, pub keys: str, pub event: EditorInput, p
 
 pub fn Editor.menu(e: Editor) -> Vec<EditorItem> {
     let (a, z) = e.draft.selection()
+    if e.draft.is_plain() {
+        let copy = EditorItem { label: "Copy", keys: "⌘C", event: .Copy, enabled: a != z }
+        let all = EditorItem { label: "Select All", keys: "⌘A", event: .SelectAll, enabled: e.draft.len() > 0 }
+        if e.read_only { return [move copy, move all] }
+        return [EditorItem { label: "Cut", keys: "⌘X", event: .Cut, enabled: a != z }, move copy, EditorItem { label: "Paste", keys: "⌘V", event: .Paste, enabled: true }, move all]
+    }
     [
         EditorItem { label: "Undo", keys: "⌘Z", event: .Undo, enabled: e.draft.can_undo() },
         EditorItem { label: "Redo", keys: "⇧⌘Z", event: .Redo, enabled: e.draft.can_redo() },
@@ -441,14 +584,39 @@ pub fn Editor.event(e: Editor, kind: EditorInput) -> EditorEvent { EditorEvent {
 /// to; call it from the window's loop, with `host_width` for `measure`.
 pub fn Editor.lay_out(mut e: Editor, look: EditorLook, width: f32, measure: |[u8], ui.Font| -> f32) {
     if e.is_laid_out(width) { return }
+    if e.draft.is_plain() {
+        // The view stays with the line at its top, wherever what changed puts it.
+        let old = std.mem.replace(mut e.spread, Spread {})
+        let count = old.places.len()
+        let top = std.slice.partition_point(old.places, { p => p.y <= e.scroll })
+        top = if top == 0 { 0 } else { top - 1 }
+        let off = if count > 0 { e.scroll - old.places[top].y } else { 0.0 }
+        e.spread = e.spread_plain(look, width, move old, measure)
+        if count > 0 {
+            let n = e.spread.places.len()
+            // Text put in goes into the line it is put at.
+            if top >= std.num.max<u64>(e.spread.changed_to, e.spread.changed_from + 1) { top = top + n - count } else if top > e.spread.changed_from {
+                top = e.spread.changed_from
+                off = 0.0
+            }
+            e.scroll = e.spread.places[std.num.min<u64>(top, n - 1)].y + off
+        }
+        e.scroll = e.scroll_offset()
+        return
+    }
     e.spread = e.spread_out(look, width, measure)
+    e.room = look.height_of(e.spread.height)
 }
+
+/// How far the text is scrolled, laid out as it is.
+pub fn Editor.scroll_offset(e: Editor) -> f32 { if e.spread.places.is_empty() { 0.0 } else { e.scrolled(e.spread, std.f32.max(e.rect.h, e.room)) } }
 
 pub fn Editor.is_laid_out(e: Editor, width: f32) -> bool {
     e.spread.width == width && e.spread.version == e.draft.version() && e.spread.compose_rev == e.compose_rev
 }
 
 fn Editor.spread_out(e: Editor, look: EditorLook, width: f32, measure: |[u8], ui.Font| -> f32) -> Spread {
+    if e.draft.is_plain() { return e.spread_plain(look, width, Spread {}, measure) }
     let out = Spread { width, version: e.draft.version(), compose_rev: e.compose_rev }
     let ps = e.draft.paragraphs()
     let (_, caret) = e.draft.selection()
@@ -532,7 +700,7 @@ priv fn break_code(text: str, width: f32, size: f32, measure: |[u8], ui.Font| ->
     let i: u64 = 0
     while i < b.len {
         if b[i] == '\t' {
-            let w = TAB_STOP - (x - TAB_STOP * std.f32.floor(x / TAB_STOP))
+            let w = tab_from(x) - x
             pieces.push(Piece { end: i + 1, font, object: w })
             x += w
             i += 1
@@ -561,11 +729,11 @@ fn Editor.caret_at(e: Editor, s: Spread) -> CaretAt {
     let (_, caret) = e.draft.selection()
     let p = e.draft.paragraph_at(caret)
     let at = caret - e.draft.start_of(p) + e.compose_caret
-    CaretAt { p, at, line: s.places[p].lines.line_at(at, true) }
+    CaretAt { p, at, line: s.places[p].lines.line_at(at, !e.upstream) }
 }
 
 /// The offset in the draft of byte `at` of paragraph `p` as shown: what is composed has none of its own.
-priv fn Editor.offset_of(e: Editor, p: u64, at: u64) -> u64 {
+fn Editor.offset_of(e: Editor, p: u64, at: u64) -> u64 {
     let start = e.draft.start_of(p)
     if !e.is_composing() { return start + at }
     let (_, caret) = e.draft.selection()
@@ -632,9 +800,9 @@ pub fn Editor.ime_cursor(e: Editor, measure: |[u8], ui.Font| -> f32) -> ui.ImeCu
     if !e.focused || e.spread.places.is_empty() { return ui.ImeCursor.inactive() }
     let c = e.caret_at(e.spread)
     let at = e.spread.places[c.p]
-    let x = at.left + at.lines.x_at(e.spread.texts[c.p], c.line, c.at, at.size, e.draft.paragraphs()[c.p].style.code, measure)
+    let x = at.left + at.lines.x_at(e.spread.texts[c.p], c.line, c.at, at.size, e.spread.mono || e.draft.paragraphs()[c.p].style.code, measure)
     let (a, z) = e.draft.selection()
-    ui.ImeCursor.at(ui.Rect.new(e.rect.x + x, e.rect.y + at.y + c.line.to_f32() * at.pitch - e.scroll, 1.0, at.pitch), std.num.min<u64>(a, z).to_u32(), std.num.max<u64>(a, z).to_u32())
+    ui.ImeCursor.at(ui.Rect.new(e.rect.x + x, e.rect.y + at.y + c.line.to_f32() * at.pitch - e.scroll_offset(), 1.0, at.pitch), std.num.min<u64>(a, z).to_u32(), std.num.max<u64>(a, z).to_u32())
 }
 
 /// Where byte `at` is along line `k`, its text measured. `mono` text is in the code font.
@@ -645,7 +813,13 @@ fn Lines.x_at(l: Lines, text: str, k: u64, at: u64, size: f32, mono: bool, measu
     for f in line.from..line.to {
         let frag = l.frags[f]
         if at <= frag.start { return frag.x }
-        if at < frag.end { return if text.byte(frag.start) == '\t' { frag.x } else { frag.x + measure(text[frag.start..at], ui.Font.sized(size, if mono { ui.FACE_MONO } else { ui.FACE_REGULAR })) } }
+        if at < frag.end {
+            if text.byte(frag.start) == '\t' { return frag.x }
+            // With the character after it, which may be set closer.
+            let font = ui.Font.sized(size, if mono { ui.FACE_MONO } else { ui.FACE_REGULAR })
+            let next = ui.next_utf8_cluster(text, at, frag.end)
+            return frag.x + measure(text[frag.start..next], font) - measure(text[at..next], font)
+        }
         end = frag.x + frag.w
     }
     // Past the ink: spaces that hang, or that are still being typed.

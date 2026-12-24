@@ -56,6 +56,24 @@ editor.draw(mut v, "editor", "Message", "Ask anything", EditorLook.new(palette),
 
 It is as high as its text, from 2 to 10 lines, then scrolls. `on` returns `Submit`, `Copy`, `Paste` (read the clipboard, then call `paste`), `Menu`, `PickLanguage` (list `code_languages`, then call `set_language`) or `Changed`. `tick_in` works as above, with `editor.event(.Tick)`. Keys it has no use for go on to the app's shortcuts. `set_inks` colors the text typed.
 
+### Plain text
+
+For scripts, prompts and other text that isn't Markdown, as the original's `ui.TextArea`:
+
+```
+let script = Editor.plain(text)
+let o = EditorView { width: 520.0, height: 72.0, field: true }
+script.lay_out(EditorLook.area(palette, true), o.text_width()) { b, f => host_width(host, b, f) }
+script.draw(mut v, "script", "Install script", "npm ci", EditorLook.area(palette, true), look, o) { ev => .Script(ev.clone()) }
+```
+
+- `script.draft.text()` is the text byte for byte, line ends and trailing blanks included. What is typed or pasted has `\n`. `reset` sets another text, without history.
+- `EditorLook.area(palette, mono)` is the size of the app's fields; `mono` is the font of code.
+- `field: true` draws the frame, its edge in the accent while focused. The view is **80 points high at least**, whatever `height` says, as MyGo's minimum wins there too: Settings' boxes of 72 and 60 points are 80 high. Without a `height` it has room for its lines as they are written, three at least, or from `min_lines` to `max_lines` as they wrap.
+- Enter always breaks the line, Tab moves on, and ⌘Enter goes to the app. `read_only` on the editor keeps the text selectable; `disabled` on the view takes no input and shows it at half strength.
+- Focus it with `cmds.focus` of its key's child `"text"`.
+- `on`, `tick_in`, `menu`, `paste` and `ime_cursor` are as above. Without `tick_in` a drag held past an edge doesn't scroll.
+
 **Input methods on the Mac:** keys reach them, dead keys included, only while the window has an IME cursor, and `pkg/ui` sets one for its own fields alone. From the window's loop, after `editor.lay_out(…)`, pass `editor.ime_cursor(…)` to `ui.WindowHost.set_ime_cursor`.
 
 ### How it works
