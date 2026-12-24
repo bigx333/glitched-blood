@@ -92,6 +92,13 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - New: `ui/size.blood` (`View.on_size`, `Scene.settle_sizes`, `SizeDriver`), `ui/size_tests.blood`, `ui/app/size_tests.blood`.
 - Hook: `SizeDriver` between the step and the present in `ui/window/run.blood` and `ui/app/runner.blood`, each with a `Sizing` stage; `InputDriver.begin_size` in `ui/step.blood`, an input probe under a key of its own; `Mark.known` in `ui/view.blood` and `ui/slab/memo.blood`.
 
+### ui: popovers drawn beside their button
+
+- New: `ui/popover_tests.blood`.
+- `Style.unclipped`: a box, its children and their hits ignore the clips around it. Hooks: the field and `Decl.is_unclipped` in `ui/slab/slab.blood`; the branch before `p_clip` is used in `ui/routing/projection.blood`; `push_scroll` for such a node in both walks of `ui/a11y.blood`, and the stop in `a11y_local_area`.
+- `Reply.Note(msg)` on a `Down`: the app hears of the press, and it is routed again past what the app then took away. Hooks: the variant and `INPUT_REPLY_NOTE` in `ui/view.blood`; `press_again`, `InputDriver.noted` and the two `Down` arms of `AfterInputProbe` in `ui/step.blood`; `Routing.past_retired`, read by `Scene.pick` and `pick_input_below` in `ui/routing/routes.blood` and cleared in `step_begin`.
+- A node marked `View.decorative` is no Tab stop: `has_decorative_mark` in `ui/routing/projection.blood`, asked in `push_region`.
+
 ### ui.app: other packages may depend on it
 
 - Hook: `ffi: Ffi {}` in `ui/app/package.blood`, without which its tests are refused as soon as a package depends on it (a dependent then needs `allow_ffi: true`), and `main` in `ui/app/guide_tests.blood` needs `ui.WindowHost` instead of providing it.
