@@ -1,0 +1,264 @@
+/// Visuals that agents publish: HTML pages, widgets and images.
+namespace nova.server
+
+pub bundle VisualTools = { Facts, Locks, nova.server.engine.Realtime, nova.store.Db, std.sys.Fs, std.sys.Random }
+
+priv const MAX_VISUAL_ID: u64 = 96
+
+priv enum BlobError {
+    Missing,
+    /// The path leads out of the directory of visuals, or isn't a file.
+    Escapes(str),
+    Failed(str),
+}
+
+/// A name from `title`: ASCII letters, digits and single dashes, up to `max` bytes.
+priv fn title_slug(title: str, max: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let dash = false
+    for c in std.text.lower(trimmed(title)).chars() {
+        if std.text.is_alphanumeric(c) {
+            if c < '\u{80}' {
+                out.push_byte(c.to_u8())
+                dash = false
+            }
+        } else if !dash && out.len() > 0 {
+            out.push_byte('-')
+            dash = true
+        }
+        if out.len() >= max { break }
+    }
+    let slug = std.text.trim_matches(out.to_str() ?? "", "-")
+    if slug.is_empty() { "visual" } else { slug }
+}
+
+priv fn is_visual_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_VISUAL_ID { return false }
+    for b in std.bytes.of_str(id) {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+/// What clients see, with where to load it from.
+priv fn shown_visual(r: nova.store.VisualRecord) -> nova.protocol.VisualArtifact {
+    let v = r.to_protocol()
+    v.api_url = "/api/visuals/${path_escape(v.id)}?v=${v.version}"
+    if !r.storage_path.is_empty() { v.file_url = "file://${r.storage_path}" }
+    v
+}
+
+/// Reads a published file, following no link out of the directory of visuals.
+priv fn read_visual(path: str) -> Vec<u8> needs { Facts, std.sys.Fs } fails { BlobError } {
+    if trimmed(path).is_empty() { fail .Missing }
+    let base = visuals_dir()
+    base = std.sys.Fs.resolve(base) ?? base
+    let real = std.sys.Fs.resolve(path) catch { e => fail if e.kind is .NotFound { BlobError.Missing } else { BlobError.Failed("lstat $path: ${os_reason(e.kind)}") } }
+    if real == base || !is_within(real, base) { fail BlobError.Escapes("workspace fs: path escapes workspace root: visual path ${nova.protocol.go_quoted(path)} escapes visuals root") }
+    if !is_file(real) { fail BlobError.Escapes("workspace fs: path escapes workspace root: visual path is not a regular file") }
+    let data = std.sys.Fs.read(real) catch { e => fail if e.kind is .NotFound { BlobError.Missing } else { BlobError.Failed("open $real: ${os_reason(e.kind)}") } }
+    if data.len().to_i64() > nova.visual.MAX_IMAGE_BYTES { fail BlobError.Failed("visual blob exceeds maximum readable size") }
+    data
+}
+
+/// A checked visual, ready to be stored.
+priv struct NewVisual { record: nova.store.VisualRecord, ext: str, data: Vec<u8> }
+
+priv fn check_visual(p: nova.protocol.VisualPublishParams) -> NewVisual needs { nova.store.Db, std.sys.Random } fails { nova.store.Error, nova.rpc.Error } {
+    let thread_id = trimmed(p.thread_id)
+    if thread_id.is_empty() { fail invalid_request("threadId is required") }
+    let _ = nova.store.get_thread(thread_id)?
+    if !p.kind.valid() { fail invalid_request("invalid visual kind ${nova.protocol.go_quoted(p.kind.text())}") }
+    let encoded = trimmed(p.content_base64)
+    if encoded.is_empty() { fail invalid_request("contentBase64 is required") }
+    let data = decode_base64(encoded) catch { e => fail invalid_request("invalid contentBase64: illegal base64 data at input byte ${e.at}") }
+    let title = first_text([trimmed(p.title), "Visual"])
+    let state = trimmed(p.ui_state_json)
+    if p.ui_state_json.len().to_i64() > nova.visual.MAX_UI_STATE_BYTES { fail invalid_request("uiStateJson exceeds limit of ${nova.visual.MAX_UI_STATE_BYTES} bytes") }
+    if !state.is_empty() && !((try nova.protocol.decode<std.json.Value>(state)) is .Ok(.Object { .. })) { fail invalid_request("uiStateJson must be a valid JSON object") }
+    let r = nova.store.VisualRecord {
+        id: trimmed(p.id), thread_id, run_id: trimmed(p.run_id), turn_item_id: trimmed(p.turn_item_id), kind: p.kind.clone(), title: title.clone(),
+        description: trimmed(p.description), width: p.width, height: p.height, bytes: data.len().to_i64(),
+        sha256: std.enc.hex_str(std.crypto.sha256(data)), ui_state_json: state,
+    }
+    let ext = ""
+    match p.kind {
+        .HTML => {
+            if nova.protocol.trim_space(std.text.from_utf8_lossy(data)).is_empty() { fail invalid_request("html content is empty") }
+            if r.bytes > nova.visual.MAX_HTML_BYTES { fail invalid_request("html content size ${r.bytes} exceeds limit of ${nova.visual.MAX_HTML_BYTES} bytes") }
+            r.content_type = "text/html; charset=utf-8"
+            ext = ".html"
+        },
+        .Widget => {
+            let _ = nova.visual.validate_widget_raw(data) catch { e => fail invalid_request("$e") }
+            r.content_type = "application/json; charset=utf-8"
+            ext = ".json"
+        },
+        _ => {
+            let meta = nova.visual.validate_image_bytes(data) catch { e => fail invalid_request("$e") }
+            r.width = meta.width
+            r.height = meta.height
+            r.content_type = meta.mime_type.clone()
+            ext = meta.ext.clone()
+        },
+    }
+    if r.id.is_empty() {
+        r.id = "vis_${p.kind.text()}_${title_slug(title, 32)}_${std.enc.hex_str(std.sys.Random.bytes(4) ?? [0, 0, 0, 0])}"
+    } else if !is_visual_id(r.id) { fail invalid_request("invalid visual id ${nova.protocol.go_quoted(r.id)}") }
+    NewVisual { record: r, ext, data }
+}
+
+/// Writes the file of the next version, records it, and removes the version before.
+priv fn store_visual(v: NewVisual) -> nova.protocol.VisualArtifact needs { VisualTools } fails { nova.store.Error, nova.rpc.Error } {
+    let r = v.record.clone()
+    let old: Option<nova.store.VisualRecord> = match try nova.store.get_visual_artifact(r.id) {
+        .Ok(rec) => .Some(rec.clone()),
+        .Err(e) => if e is .NotFound(_) { .None } else { fail e.clone() },
+    }
+    let version: i64 = 1
+    let old_path = ""
+    if old is .Some(rec) {
+        if rec.thread_id != r.thread_id { fail nova.rpc.Error.new(nova.rpc.CODE_CONFLICT, "visual ${nova.protocol.go_quoted(r.id)} belongs to another thread") }
+        version = rec.version + 1
+        old_path = rec.storage_path.clone()
+    }
+    let segment = safe_segment(r.thread_id)
+    if segment.is_empty() { fail invalid_request("invalid threadId") }
+    let dir = join_path(visuals_dir(), segment)
+    nova.lifecycle.make_dirs(dir, 0o700) catch { e => fail internal_error("create visuals dir: ${e.message}") }
+    r.storage_path = join_path(dir, "${r.id}.v$version${v.ext}")
+    nova.lifecycle.write_file_atomic(r.storage_path, v.data, 0o600) catch { e => fail internal_error("write visual blob: ${e.message}") }
+    let saved = nova.store.upsert_visual_artifact(r) catch {
+        e => {
+            let _ = try std.sys.Fs.remove(r.storage_path)
+            fail e
+        },
+    }
+    if !old_path.is_empty() && old_path != r.storage_path { let _ = try std.sys.Fs.remove(old_path) }
+    let shown = shown_visual(saved)
+    hint(nova.protocol.TABLE_VISUAL_ARTIFACTS, if shown.version > 1 { .Update } else { .Insert }, shown.id, .{ thread_id: shown.thread_id.clone(), run_id: shown.run_id.clone() })
+    shown
+}
+
+priv fn publish_visual(p: nova.protocol.VisualPublishParams) -> nova.protocol.VisualArtifact needs { VisualTools } fails { nova.store.Error, nova.rpc.Error } {
+    let v = check_visual(p)?
+    let out: Option<Result<nova.protocol.VisualArtifact, nova.rpc.Error>> = .None
+    // Two versions of one visual must not take the same number.
+    Locks.hold("visual:${v.record.id}") { => out = .Some(try store_checked(v)) }
+    match out ?? .Err(internal_error("not published")) { .Ok(a) => a.clone(), .Err(e) => fail e.clone() }
+}
+
+priv fn store_checked(v: NewVisual) -> nova.protocol.VisualArtifact needs { VisualTools } fails { nova.rpc.Error } {
+    try { store_visual(v)? } catch {
+        nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+        e => fail store_error(e),
+    }
+}
+
+priv fn visual_id(raw: str) -> str fails { nova.rpc.Error } {
+    let id = trimmed(raw)
+    if id.is_empty() { fail invalid_request("id is required") }
+    id
+}
+
+priv fn visual_call(method: str, params: str) -> str needs { VisualTools } fails { nova.store.Error, nova.rpc.Error } {
+    match method {
+        "visual.publish" => nova.protocol.encode(nova.protocol.VisualPublishResult { artifact: publish_visual(nova.rpc.decode_params<nova.protocol.VisualPublishParams>(params)?)? }),
+        "visual.get" => {
+            let p = nova.rpc.decode_params<nova.protocol.VisualGetParams>(params)?
+            let r = nova.store.get_visual_artifact(visual_id(p.id)?)?
+            let res = nova.protocol.VisualGetResult { artifact: shown_visual(r) }
+            if p.include_content {
+                let data = read_visual(r.storage_path) catch {
+                    e => fail match e {
+                        .Missing => nova.rpc.Error.new(nova.rpc.CODE_NOT_FOUND, if r.storage_path.is_empty() { "file does not exist" } else { "lstat ${r.storage_path}: no such file or directory" }),
+                        .Escapes(m) => fs_error(m),
+                        .Failed(m) => internal_error(m),
+                    },
+                }
+                res.content_base64 = std.enc.base64_str(data, .Standard)
+            }
+            nova.protocol.encode(res)
+        },
+        "visual.list" => {
+            let id = trimmed(nova.rpc.decode_params<nova.protocol.VisualListParams>(params)?.thread_id)
+            if id.is_empty() { fail invalid_request("threadId is required") }
+            nova.protocol.encode(nova.protocol.VisualListResult { visuals: nova.protocol.List.made([shown_visual(r) for r in nova.store.list_visual_artifacts(id)?]) })
+        },
+        "visual.updateState" => {
+            let p = nova.rpc.decode_params<nova.protocol.VisualUpdateStateParams>(params)?
+            let r = nova.store.get_visual_artifact(visual_id(p.id)?)?
+            let updated_at = nova.store.update_visual_ui_state(r.id, p.ui_state_json)?
+            hint(nova.protocol.TABLE_VISUAL_ARTIFACTS, .Update, r.id, .{ thread_id: r.thread_id.clone() })
+            nova.protocol.encode(nova.protocol.VisualUpdateStateResult { ok: true, updated_at })
+        },
+        _ => fail unknown_method(method),
+    }
+}
+
+/// A version number from a query, as Go's `Atoi` reads it.
+priv fn asked_version(raw: str) -> i64 {
+    let digits = trimmed(raw)
+    if digits.starts_with("+") { digits = digits[1..].clone() }
+    std.num.parse_i64(digits) ?? 0
+}
+
+priv fn send_visual(req: nova.rpc.HttpRequest, reply: nova.rpc.Reply) needs { Facts, nova.rpc.Server, nova.store.Db, std.sys.Clock, std.sys.Fs } {
+    let id = trimmed(req.param("id"))
+    if id.is_empty() { reply.error(400, "missing visual id"); return }
+    let versioned = req.query.split("&").any({ part => part == "v" || part.starts_with("v=") })
+    let version = asked_version(req.query_param("v"))
+    if versioned && version <= 0 { reply.error(400, "invalid visual version"); return }
+    let r = nova.store.get_visual_artifact(id) catch {
+        e => {
+            if e is .NotFound(_) { reply.error(404, "visual not found") } else { reply.error(500, e.text()) }
+            return
+        },
+    }
+    if versioned && version != r.version { reply.error(404, "visual version not found"); return }
+    let data = read_visual(r.storage_path) catch {
+        e => {
+            match e {
+                .Missing => reply.error(404, "visual blob not found"),
+                .Escapes(_) => reply.error(403, "forbidden visual path"),
+                .Failed(m) => reply.error(500, "read visual blob: $m"),
+            }
+            return
+        },
+    }
+    let headers: Vec<(str, str)> = [
+        ("Content-Type", first_text([trimmed(r.content_type), "application/octet-stream"])),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Cache-Control", if versioned { "private, max-age=3600, immutable" } else { "private, no-cache" }),
+        ("Content-Security-Policy", if r.kind is .HTML { nova.visual.csp_header(false) } else { "default-src 'none'; sandbox" }),
+    ]
+    if !versioned && !r.sha256.is_empty() { headers.push(("ETag", "\"${r.sha256}\"")) }
+    reply.send(200, headers, data)
+}
+
+/// `GET /api/visuals/{id}`.
+pub layer VisualRoutes: nova.rpc.Routes needs { nova.rpc.Routes, Facts, nova.rpc.Server, nova.store.Db, std.sys.Clock, std.sys.Fs } {
+    fn register(mut t: nova.rpc.RouteTable) {
+        t.add(nova.rpc.Route { method: "GET", path: "/api/visuals/{id}", guard: .Full, max_body: 0 })
+        nova.rpc.Routes.register(mut t)
+    }
+    fn handle(req: nova.rpc.HttpRequest, reply: nova.rpc.Reply) {
+        if req.route == "/api/visuals/{id}" { send_visual(req, reply) } else { nova.rpc.Routes.handle(req, reply) }
+    }
+}
+
+/// `visual.*`.
+pub layer VisualRpc: nova.rpc.Methods needs { nova.rpc.Methods, VisualTools } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_calls(mut r, ["visual.get", "visual.list"], ["visual.publish", "visual.updateState"])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        if !ctx.method.starts_with("visual.") { return nova.rpc.Methods.call(ctx, params)? }
+        try { visual_call(ctx.method, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            e => fail store_error(e),
+        }
+    }
+    ..
+}
