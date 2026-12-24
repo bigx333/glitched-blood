@@ -1,0 +1,321 @@
+/// The saved hosts: listing, adding, changing, testing and pairing.
+namespace nova.hosts
+
+priv fn list_all(k: Core, p: nova.protocol.HostListParams) -> Vec<nova.protocol.Host> needs { nova.store.Db, HostHooks } fails { Error } {
+    let any = p.kind.text().len() == 0
+    let saved = nova.store.list_hosts(p.include_disabled) catch { e => fail store_error(e) }
+    let out: Vec<nova.protocol.Host> = []
+    if any || p.kind is .Local { out.push(local_host(k)) }
+    for h in saved {
+        if !h.is_local && h.id != LOCAL_HOST && (any || h.kind == p.kind) { out.push(enriched(k, h)) }
+    }
+    out
+}
+
+priv fn get_one(k: Core, p: nova.protocol.HostGetParams) -> nova.protocol.Host needs { nova.store.Db, HostHooks } fails { Error } {
+    let id = p.id.trim()
+    if id.len() > 0 { return if is_local(k, id) { local_host(k) } else { enriched(k, load_host(id)?) } }
+    let name = std.text.lower(p.name.trim())
+    let me = local_host(k)
+    if name.len() == 0 || name == LOCAL_HOST || name == std.text.lower(me.name) || name == std.text.lower(me.hostname) { return me }
+    for h in nova.store.list_hosts(true) catch { e => fail store_error(e) } {
+        if std.text.lower(h.name.trim()) == name || std.text.lower(h.id.trim()) == name { return enriched(k, h) }
+    }
+    fail .NotFound(nova.protocol.go_quoted(p.name.trim()))
+}
+
+priv fn save_host(h: nova.protocol.Host) -> nova.protocol.Host needs { nova.store.Db } fails { Error } { nova.store.upsert_host(h) catch { e => fail store_error(e) } }
+
+/// A checked SSH config for saving.
+priv fn checked_ssh(c: Option<nova.protocol.HostSSHConfig>) -> nova.protocol.HostSSHConfig fails { Error } {
+    let c = c.clone() ?? fail Error.Other("hosts: ssh.target is required for ssh transport")
+    validate_ssh(c)?
+    nova.protocol.HostSSHConfig { target: c.target.trim(), identity_file: c.identity_file.trim(), ..c }
+}
+
+priv fn add_host(k: Core, p: nova.protocol.HostAddParams) -> nova.protocol.Host needs { nova.store.Db, HostHooks, HostSecrets, http.Client } fails { Error } {
+    if p.pair_code.trim().len() > 0 && p.token.trim().len() == 0 {
+        let address = first_of([p.http_url.clone(), p.address.clone()])
+        if address.len() == 0 { fail .Other("hosts: address or httpUrl is required when redeeming a pairCode") }
+        let (h, _token) = redeem_code(k, address, p.pair_code, p.name)?
+        if p.transport.text().len() == 0 || p.transport == h.transport { return h }
+        return match try save_host(nova.protocol.Host { transport: p.transport.clone(), ..h.clone() }) { .Ok(saved) => enriched(k, saved), .Err(_) => h }
+    }
+    let name = p.name.trim()
+    if name.len() == 0 { fail .Other("hosts: name is required") }
+    let transport: nova.protocol.HostTransport = if p.transport.text().len() > 0 { p.transport.clone() }
+        else if p.sandbox is .Some(_) { .Sandbox }
+        else if p.ssh is .Some(c) && c.target.trim().len() > 0 { .SSH }
+        else { .Direct }
+    let kind: nova.protocol.HostKind = if p.kind.text().len() > 0 { p.kind.clone() } else if p.sandbox is .Some(_) || transport is .Sandbox { .Sandbox } else { .Machine }
+    let h = nova.protocol.Host {
+        id: p.id.trim(), name, kind, transport, status: .Offline, address: p.address.trim(), http_url: p.http_url.trim(), ws_url: p.ws_url.trim(),
+        tls_required: p.tls_required, token_header: p.token_header.trim(), extra_headers: p.extra_headers.clone(), ssh: p.ssh.clone(), sandbox: p.sandbox.clone(),
+        enabled: p.enabled ?? true, has_token: p.token.trim().len() > 0,
+    }
+    if h.sandbox is .Some(sb) && sb.sandbox_state.eq_ignore_ascii_case("stopped") { h.status = .Stopped }
+    match h.transport {
+        .SSH => {
+            let c = checked_ssh(h.ssh)?
+            if c.remote_port <= 0 { c.remote_port = DEFAULT_REMOTE_PORT }
+            h.ssh = .Some(c)
+        },
+        .Direct | .Tailscale | .Sandbox => {
+            if h.http_url.len() > 0 || h.address.len() > 0 {
+                let at = resolve_endpoints(h)?
+                if has_scheme(at.http, "https://") { h.tls_required = true }
+                h.http_url = at.http.clone()
+                h.ws_url = at.ws.clone()
+            } else if !(h.transport is .Sandbox) { fail .Other("hosts: address or httpUrl is required") }
+        },
+        other => fail .Other("hosts: unsupported transport ${nova.protocol.go_quoted(other.text())}"),
+    }
+    let made_up = false
+    if h.id.len() == 0 {
+        // A daemon that answers says who it is.
+        if h.http_url.len() > 0 && !(h.transport is .SSH) {
+            if (try probe_healthz(h.http_url, h.tls_required, Map.new(), 2_000)) is .Ok(found) {
+                h = with_health(h, Probed { health: found.health.clone() })
+                h.id = found.health.host_id.trim()
+            }
+        }
+        if h.id.len() == 0 {
+            h.id = nova.store.new_id("host_") catch { e => fail store_error(e) }
+            made_up = true
+        }
+    }
+    if is_local(k, h.id) { fail .Other("hosts: cannot register host with reserved local ID") }
+    let saved = save_host(h)?
+    if made_up { k.state.with { mut s => s.made_up.insert(saved.id.clone(), true) } }
+    if p.token.trim().len() > 0 || p.extra_headers.len() > 0 || h.token_header.len() > 0 {
+        keep_secret(k, saved.id, HostSecret { token: p.token.clone(), extra_headers: p.extra_headers.clone(), token_header: h.token_header.clone() }, "hosts: save secret")?
+    }
+    hint_host(.Insert, saved.id)
+    enriched(k, saved)
+}
+
+priv fn update_host(k: Core, p: nova.protocol.HostUpdateParams) -> nova.protocol.Host needs { nova.store.Db, HostHooks, HostSecrets, Tunnels } fails { Error } {
+    let id = p.id.trim()
+    if is_local(k, id) { fail .Other("hosts: cannot update local host") }
+    let h = load_host(id)?
+    if p.name is .Some(name) {
+        h.name = name.trim()
+        if h.name.len() == 0 { fail .Other("hosts: name cannot be empty") }
+    }
+    if p.address is .Some(x) { h.address = x.trim() }
+    if p.http_url is .Some(x) { h.http_url = x.trim() }
+    if p.ws_url is .Some(x) { h.ws_url = x.trim() }
+    if p.tls_required is .Some(x) { h.tls_required = x }
+    if p.token_header is .Some(x) { h.token_header = x.trim() }
+    if p.extra_headers.len() > 0 { h.extra_headers = p.extra_headers.clone() }
+    if p.ssh is .Some(c) { h.ssh = .Some(c.clone()) }
+    if p.enabled is .Some(x) { h.enabled = x }
+    if h.transport is .SSH {
+        if p.ssh is .Some(_) || h.enabled { h.ssh = .Some(checked_ssh(h.ssh)?) }
+    } else if h.http_url.len() > 0 || h.address.len() > 0 {
+        let at = resolve_endpoints(h)?
+        h.http_url = at.http.clone()
+        h.ws_url = at.ws.clone()
+    }
+    if p.token is .Some(t) {
+        h.has_token = t.trim().len() > 0
+        keep_secret(k, h.id, HostSecret { token: t.clone(), extra_headers: h.extra_headers.clone(), token_header: h.token_header.clone() }, "hosts: save secret")?
+    }
+    let saved = save_host(h)?
+    if !saved.enabled { let _ = try disconnect_host(k, saved.id) }
+    hint_host(.Update, saved.id)
+    enriched(k, saved)
+}
+
+priv fn remove_host(k: Core, id: str) needs { nova.store.Db, HostHooks, HostSecrets, Tunnels } fails { Error } {
+    if is_local(k, id) { fail .Other("hosts: cannot remove local host") }
+    let _ = try disconnect_host(k, id)
+    HostSecrets.delete(id)
+    k.state.with { mut s =>
+        let _ = s.secrets.remove(id)
+        let _ = s.pinned.remove(id)
+        let _ = s.made_up.remove(id)
+    }
+    nova.store.delete_host(id) catch { e => fail host_error(e, id) }
+    hint_host(.Delete, id)
+}
+
+priv fn failed_test(r: nova.protocol.HostTestResult, e: Error) -> Tested {
+    Tested { result: nova.protocol.HostTestResult { ok: false, error: e.text(), ..r.clone() }, error: .Some(e.clone()) }
+}
+
+priv fn test_host(k: Core, p: nova.protocol.HostTestParams) -> Tested needs { Work } {
+    let until = std.sys.Clock.now() + k.config.probe_timeout_ms * 1_000_000
+    let id = p.id.trim()
+    let h = nova.protocol.Host {}
+    let secret = HostSecret {}
+    if id.len() > 0 {
+        if is_local(k, id) {
+            let me = local_host(k)
+            return Tested {
+                result: nova.protocol.HostTestResult {
+                    ok: true, host_id: first_of([k.config.local_id.clone(), LOCAL_HOST.clone()]), name: me.name.clone(), platform: me.platform.clone(),
+                    arch: me.arch.clone(), version: me.version.clone(), protocol_version: me.protocol_version, capabilities: me.capabilities.clone(),
+                },
+            }
+        }
+        h = match try load_host(id) { .Ok(h) => h, .Err(e) => return failed_test(.{}, e) }
+        secret = secret_of(k, h)
+    }
+    // What the caller gives goes over what is saved.
+    if p.transport.text().len() > 0 { h.transport = p.transport.clone() }
+    h.address = first_of([p.address.clone(), h.address.clone()])
+    h.http_url = first_of([p.http_url.clone(), h.http_url.clone()])
+    h.ws_url = first_of([p.ws_url.clone(), h.ws_url.clone()])
+    if p.tls_required { h.tls_required = true }
+    if p.ssh is .Some(c) { h.ssh = .Some(c.clone()) }
+    secret.token = first_of([p.token.clone(), secret.token.clone()])
+    secret.token_header = first_of([p.token_header.clone(), secret.token_header.clone()])
+    for name in p.extra_headers.keys() { secret.extra_headers.insert(name.clone(), p.extra_headers.lookup(name) ?? "") }
+    if h.transport.text().len() == 0 { h.transport = if h.ssh is .Some(c) && c.target.trim().len() > 0 { .SSH } else { .Direct } }
+    if !(h.transport is .SSH) {
+        return match try resolve_endpoints(h) { .Ok(at) => try_endpoints(k, h, at, secret, until), .Err(e) => failed_test(.{}, e) }
+    }
+    let config = h.ssh.clone() ?? { return failed_test(.{}, .Other("hosts: ssh.target is required for ssh test")) }
+    if (try validate_ssh(config)) is .Err(e) { return failed_test(.{}, e) }
+    if h.id.len() > 0 {
+        if Tunnels.get(h.id) is .Some(t) { return try_endpoints(k, h, Endpoints { http: t.http_url.clone(), ws: t.ws_url.clone() }, secret, until) }
+    }
+    // A tunnel only for this test.
+    let probe_id = nova.store.new_id("probe_") ?? "probe"
+    let t = match try Tunnels.open(probe_id, config) { .Ok(t) => t, .Err(e) => return failed_test(.{}, e) }
+    let out = try_endpoints(k, h, Endpoints { http: t.http_url.clone(), ws: t.ws_url.clone() }, secret, until)
+    Tunnels.close(probe_id)
+    out
+}
+
+priv fn ms_until(until: u64) -> u64 needs { std.sys.Clock } { std.num.max<u64>(std.u64.saturating_sub(until, std.sys.Clock.now()) / 1_000_000, 1) }
+
+/// Checks who answers, then signs in and asks the daemon about itself.
+priv fn try_endpoints(k: Core, h: nova.protocol.Host, at: Endpoints, secret: HostSecret, until: u64) -> Tested needs { http.Client, Dialing } {
+    let checked = check_identity(k, h, at.http, secret.extra_headers, ms_until(until))
+    let health = checked.probed.health.clone()
+    let r = nova.protocol.HostTestResult { host_id: health.host_id.clone(), latency_ms: checked.probed.latency_ms }
+    if checked.error is .Some(e) { return failed_test(r, e) }
+    r = nova.protocol.HostTestResult {
+        ok: true, host_id: first_of([health.host_id.clone(), h.id.clone()]), name: h.name.clone(), platform: health.platform.clone(), arch: health.arch.clone(),
+        version: health.version.clone(), protocol_version: health.protocol_version, capabilities: health.capabilities.clone(), latency_ms: checked.probed.latency_ms,
+    }
+    let c = nova.rpc.Client.new(nova.rpc.ClientConfig { dial_timeout_ms: k.config.probe_timeout_ms })
+    let asked = provide { nova.rpc.Bootstrap.Static(endpoint_at(at, secret)), nova.rpc.ClientEvents.None } {
+        scope {
+            let run = fork { let _ = try c.run() }
+            let asked = try ask_about(c, r, until)
+            c.close()
+            run.join_ok()
+            asked
+        }
+    }
+    c.release()
+    match asked {
+        .Ok(full) => Tested { result: full },
+        .Err(e) => {
+            let bad = failed_test(r, peer_error("", e))
+            bad.result.error = "authentication or websocket handshake failed: $e"
+            bad
+        },
+    }
+}
+
+priv fn ask_about(c: nova.rpc.Client, r: nova.protocol.HostTestResult, until: u64) -> nova.protocol.HostTestResult needs { std.sys.Clock } fails { nova.rpc.ClientError } {
+    c.wait_connected(ms_until(until))?
+    let out = r.clone()
+    if (try nova.client.daemon_info(c, ms_until(until))) is .Ok(info) {
+        out.host_id = first_of([info.host_id.clone(), r.host_id.clone()])
+        out.platform = first_of([info.platform.clone(), r.platform.clone()])
+        out.arch = first_of([info.arch.clone(), r.arch.clone()])
+        out.version = first_of([info.version.clone(), r.version.clone()])
+        if info.protocol_version > 0 { out.protocol_version = info.protocol_version }
+        if !info.capabilities.is_empty() { out.capabilities = info.capabilities.clone() }
+    }
+    if (try nova.client.provider_list(c, ms_until(until))) is .Ok(all) {
+        out.providers = [nova.protocol.ProviderInfo { host_id: out.host_id.clone(), ..x.clone() } for x in all.providers.items]
+    }
+    out
+}
+
+priv fn probe_host(k: Core, id: str) -> nova.protocol.HealthStatus needs { nova.store.Db, HostHooks, HostSecrets, Tunnels, http.Client } fails { Error } {
+    if is_local(k, id) {
+        let me = local_host(k)
+        return nova.protocol.HealthStatus {
+            ready: true, host_id: first_of([k.config.local_id.clone(), LOCAL_HOST.clone()]), platform: me.platform.clone(), arch: me.arch.clone(),
+            version: me.version.clone(), build_id: me.build_id.clone(), protocol_version: me.protocol_version, capabilities: me.capabilities.clone(),
+            active_runs: me.active_runs, active_terminals: me.active_terminals, checked_at: nova.protocol.Time.now(),
+        }
+    }
+    let h = load_host(id)?
+    if is_stopped(h) { fail .Other("hosts: sandbox host is stopped") }
+    let known = ""
+    let peer = find_peer(k, h.id)
+    if move peer is .Some(p) {
+        known = p.with { p => p.endpoint.http_url.clone() }
+        peer_release(move p)
+    }
+    let base = if known.len() > 0 { known } else if h.transport is .SSH {
+        match Tunnels.get(h.id) { .Some(t) => t.http_url.clone(), .None => fail .Other("hosts: ssh tunnel not connected") }
+    } else { resolve_endpoints(h)?.http }
+    let headers = if h.kind is .Sandbox { secret_of(k, h).extra_headers.clone() } else { Map.new() }
+    let got = probe_healthz(base, h.tls_required, headers, k.config.probe_timeout_ms)?
+    let still = find_peer(k, h.id)
+    if move still is .Some(p) {
+        p.with { p => note_health(p, got) }
+        peer_release(move p)
+    }
+    got.health
+}
+
+priv fn note_health(p: Peer, got: Probed) needs { std.sys.Clock } {
+    let now = nova.protocol.Time.now()
+    p.standing.with { mut at =>
+        at.latency_ms = got.latency_ms
+        at.last_seen = .Some(now)
+        at.active_runs = got.health.active_runs
+        at.active_terminals = got.health.active_terminals
+    }
+}
+
+/// Trades a pairing code for a token at the daemon that answers at `address`, and saves the host.
+priv fn redeem_code(k: Core, address: str, code: str, name: str) -> (nova.protocol.Host, str)
+    needs { nova.store.Db, HostHooks, HostSecrets, http.Client } fails { Error } {
+    let clean = nova.lifecycle.normalize_pairing_code(code)
+    if clean.len() == 0 { fail .Other("hosts: pairing code is required") }
+    let at = resolve_address(address, false)?
+    let tls = has_scheme(at.http, "https://")
+    let probed = probe_healthz(at.http, tls, Map.new(), STEP_MS) catch { e => fail doing("hosts: probe remote before pairing", e) }
+    let health = probed.health.clone()
+
+    let body = nova.protocol.encode(nova.protocol.HostPairRedeemParams { code: clean, label: local_host(k).name })
+    let url = with_path(at.http, "/api/pair/redeem") ?? fail Error.Other("hosts: invalid URL ${nova.protocol.go_quoted(at.http)}")
+    let resp = send_guarded(http.ClientRequest.post(url).with_json_body(body), STEP_MS) catch { e => fail doing("hosts: pair redeem request", e) }
+    if resp.status < 200 || resp.status >= 300 { fail .Other("hosts: pair redeem failed (HTTP ${resp.status}): ${excerpt(resp.body, 2_048)}") }
+    let got = nova.protocol.decode<nova.protocol.HostPairRedeemResult>(std.text.from_utf8_lossy(resp.body)) catch { bad => fail Error.Other("hosts: decode pair redeem response: $bad") }
+    if got.token.trim().len() == 0 { fail .Other("hosts: pair redeem returned empty token") }
+    if health.host_id.len() > 0 && got.host_id.len() > 0 && health.host_id != got.host_id {
+        fail .IdentityMismatch("/healthz reported ${nova.protocol.go_quoted(health.host_id)} but pair redeem reported ${nova.protocol.go_quoted(got.host_id)}")
+    }
+    let known = first_of([got.host_id.clone(), health.host_id.clone()])
+    let id = if known.len() > 0 { known.clone() } else { nova.store.new_id("host_") catch { e => fail store_error(e) } }
+    // A daemon may know a better address for itself, but not one that drops TLS.
+    if got.http_url.len() > 0 {
+        if (try resolve_address(got.http_url, tls)) is .Ok(better) { at = Endpoints { http: better.http.clone(), ws: first_of([got.ws_url.clone(), better.ws.clone()]) } }
+    } else if got.ws_url.trim().len() > 0 { at.ws = got.ws_url.trim() }
+    let h = nova.protocol.Host {
+        id: id.clone(), name: first_of([name.clone(), got.name.clone(), id]), kind: .Machine, transport: .Direct, status: .Offline, address: address.trim(),
+        http_url: at.http.clone(), ws_url: at.ws.clone(), tls_required: tls, enabled: true, has_token: true,
+        platform: first_of([got.platform.clone(), health.platform.clone()]), arch: first_of([got.arch.clone(), health.arch.clone()]),
+        version: first_of([got.version.clone(), health.version.clone()]), build_id: health.build_id.clone(),
+        protocol_version: if got.protocol_version > 0 { got.protocol_version } else { health.protocol_version },
+        capabilities: if got.capabilities.is_empty() { health.capabilities.clone() } else { got.capabilities.clone() }, latency_ms: probed.latency_ms,
+        last_seen_at: .Some(nova.protocol.Time.now()),
+    }
+    let saved = save_host(h)?
+    pin(k, saved.id, known)
+    keep_secret(k, saved.id, HostSecret { token: got.token.clone() }, "hosts: save paired token")?
+    hint_host(.Insert, saved.id)
+    (enriched(k, saved), got.token.clone())
+}

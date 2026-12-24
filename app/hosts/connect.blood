@@ -1,0 +1,300 @@
+/// Connecting to a host and disconnecting from it.
+namespace nova.hosts
+
+priv fn save_status(id: str, status: nova.protocol.HostStatus, why: str) needs { nova.store.Db } {
+    let _ = try nova.store.update_host_status(id, status, why, 0, .None)
+}
+
+/// [[save_status]] and a hint even if the calling task was cancelled: in a `defer` that doesn't show.
+priv fn save_failure(id: str, why: str) needs { nova.store.Db, HostHooks } {
+    defer {
+        save_status(id, .Error, why)
+        hint_host(.Update, id)
+    }
+}
+
+priv fn load_host(id: str) -> nova.protocol.Host needs { nova.store.Db } fails { Error } {
+    nova.store.get_host(id) catch { e => fail host_error(e, id) }
+}
+
+/// The host with what is known from its connection.
+priv fn enriched(k: Core, h: nova.protocol.Host) -> nova.protocol.Host {
+    let out = h.clone()
+    if k.state.with({ mut s => s.secrets.contains(h.id) }) { out.has_token = true }
+    let peer = find_peer(k, h.id)
+    if move peer is .Some(p) {
+        let at = p.with { p => standing_of(p) }
+        peer_release(move p)
+        out.status = at.status
+        out.latency_ms = at.latency_ms
+        out.last_error = at.last_error
+        if at.last_seen is .Some(t) { out.last_seen_at = .Some(t) }
+        out.active_runs = at.active_runs
+        out.active_terminals = at.active_terminals
+    }
+    out
+}
+
+priv fn standing_of(p: Peer) -> Standing { p.standing.with { mut at => at.clone() } }
+
+/// Whether a sandbox's daemon can't answer because the sandbox is stopped.
+priv fn is_stopped(h: nova.protocol.Host) -> bool {
+    if !(h.kind is .Sandbox) && !(h.transport is .Sandbox) { return false }
+    if h.status is .Stopped { return true }
+    match h.sandbox { .Some(sb) => sb.sandbox_state.trim().eq_ignore_ascii_case("stopped"), .None => false }
+}
+
+/// Whether a Boat machine has to be woken first, or waited for while it stops or starts.
+pub fn boat_needs_wake(h: nova.protocol.Host) -> bool {
+    match h.sandbox {
+        .Some(sb) => sb.provider_id is .Boat && (is_stopped(h) || sb.needs_bootstrap || sb.sandbox_state == "stopping" || sb.sandbox_state == "starting"),
+        .None => false,
+    }
+}
+
+/// Whether a call is a mere refresh, which shouldn't wake a sleeping machine or keep it awake.
+pub fn is_passive_method(name: str) -> bool {
+    let method = name.trim()
+    if method.len() == 0 || method.starts_with("host.") || method.starts_with("sandbox.") { return true }
+    for m in PASSIVE { if m == method { return true } }
+    false
+}
+
+priv const PASSIVE: [str; 25] = [
+    nova.protocol.METHOD_THREAD_LIST, nova.protocol.METHOD_THREAD_CHILDREN, nova.protocol.METHOD_ARTIFACT_LIST, nova.protocol.METHOD_CAPTAIN_LIST,
+    nova.protocol.METHOD_CAPTAIN_CREW_LIST, nova.protocol.METHOD_MESSAGE_LIST, nova.protocol.METHOD_MESSAGE_QUEUE_LIST,
+    nova.protocol.METHOD_THREAD_PROMPT_SUGGESTION, nova.protocol.METHOD_GIT_BRANCHES, nova.protocol.METHOD_GIT_STATUS, nova.protocol.METHOD_DAEMON_INFO,
+    nova.protocol.METHOD_DAEMON_HEALTH, nova.protocol.METHOD_PROJECT_LIST, nova.protocol.METHOD_WORKTREE_LIST, nova.protocol.METHOD_DRIVE_VOLUME_LIST,
+    nova.protocol.METHOD_TERMINAL_LIST, nova.protocol.METHOD_REQUEST_LIST, nova.protocol.METHOD_PROVIDER_LIST, nova.protocol.METHOD_PROVIDER_MODELS,
+    nova.protocol.METHOD_PROVIDER_CAPABILITIES, nova.protocol.METHOD_PROVIDER_CHECK_UPDATES, nova.protocol.METHOD_PROVIDER_RATE_LIMITS,
+    nova.protocol.METHOD_PORTS_LIST, nova.protocol.METHOD_SUBSCRIBE_EVENTS, "cli.updates",
+]
+
+/// How to sign in to `h`: what is saved with it, under what is kept as its secret.
+priv fn secret_of(k: Core, h: nova.protocol.Host) -> HostSecret needs { HostSecrets } {
+    let out = HostSecret { extra_headers: h.extra_headers.clone(), token_header: h.token_header.trim() }
+    let kept = HostSecrets.lookup(h.id)
+    if kept is .None { kept = k.state.with { mut s => s.secrets.lookup(h.id) } }
+    if kept is .Some(s) {
+        out.token = s.token.trim()
+        for name in s.extra_headers.keys() { out.extra_headers.insert(name.clone(), s.extra_headers.lookup(name) ?? "") }
+        if s.token_header.trim().len() > 0 { out.token_header = s.token_header.trim() }
+    }
+    out
+}
+
+/// `what` is for the error.
+priv fn keep_secret(k: Core, id: str, secret: HostSecret, what: str) needs { HostSecrets } fails { Error } {
+    let clean = HostSecret { token: secret.token.trim(), token_header: secret.token_header.trim(), extra_headers: secret.extra_headers.clone() }
+    k.state.with { mut s => s.secrets.insert(id.clone(), clean.clone()) }
+    HostSecrets.save(id, clean) catch { e => fail doing(what, e) }
+}
+
+priv fn endpoint_at(at: Endpoints, s: HostSecret) -> nova.rpc.Endpoint {
+    let headers: Vec<(str, str)> = [(name.clone(), s.extra_headers.lookup(name) ?? "") for name in s.extra_headers.keys()]
+    nova.rpc.Endpoint { http_url: at.http.clone(), ws_url: at.ws.clone(), token: s.token.clone(), token_header: s.token_header.clone(), extra_headers: headers }
+}
+
+priv fn pin(k: Core, id: str, remote_id: str) {
+    if id.len() == 0 || remote_id.len() == 0 { return }
+    k.state.with { mut s =>
+        s.pinned.insert(id.clone(), remote_id.clone())
+        let _ = s.made_up.remove(id)
+    }
+}
+
+/// What checking a host's identity gave: its health even if it is the wrong host.
+priv struct Checked { probed: Probed, error: Option<Error> = .None }
+
+/// Asks who answers at `http`, without the token, and compares that with who should.
+priv fn check_identity(k: Core, h: nova.protocol.Host, http: str, headers: Map<str, str>, timeout_ms: u64) -> Checked needs { http.Client, std.sys.Clock } {
+    // Only what is in front of a sandbox may need headers to let the probe through.
+    let shown = if h.kind is .Sandbox { headers.clone() } else { Map.new() }
+    let probed = match try probe_healthz(http, h.tls_required, shown, timeout_ms) { .Ok(p) => p, .Err(e) => return Checked { probed: Probed {}, error: .Some(e.clone()) } }
+    if !probed.health.ready { return Checked { probed, error: .Some(.Other("hosts: remote daemon /healthz reported ready=false")) } }
+    let remote = probed.health.host_id.trim()
+    let (pinned, made_up) = k.state.with { mut s => (s.pinned.lookup(h.id) ?? "", s.made_up.contains(h.id)) }
+    let expected = pinned.clone()
+    if expected.len() == 0 && !(h.kind is .Sandbox) && !is_local(k, h.id) && !made_up { expected = h.id.clone() }
+    let q = nova.protocol.go_quoted(expected)
+    if expected.len() > 0 && remote.len() > 0 && remote != expected {
+        return Checked { probed, error: .Some(.IdentityMismatch("expected $q, remote /healthz returned ${nova.protocol.go_quoted(remote)}")) }
+    }
+    if pinned.len() > 0 && remote.len() == 0 {
+        return Checked { probed, error: .Some(.IdentityMismatch("expected pinned $q, remote /healthz returned empty hostId")) }
+    }
+    pin(k, h.id, remote)
+    Checked { probed }
+}
+
+/// What a daemon's health says about its host.
+priv fn with_health(h: nova.protocol.Host, p: Probed) -> nova.protocol.Host {
+    let out = h.clone()
+    let from = p.health
+    out.platform = first_of([from.platform.clone(), h.platform.clone()])
+    out.arch = first_of([from.arch.clone(), h.arch.clone()])
+    out.version = first_of([from.version.clone(), h.version.clone()])
+    out.build_id = first_of([from.build_id.clone(), h.build_id.clone()])
+    if from.protocol_version > 0 { out.protocol_version = from.protocol_version }
+    if !from.capabilities.is_empty() { out.capabilities = from.capabilities.clone() }
+    out.active_runs = from.active_runs
+    out.active_terminals = from.active_terminals
+    if p.latency_ms > 0 { out.latency_ms = p.latency_ms }
+    out
+}
+
+/// `e` with what was being done in front.
+priv fn doing(what: str, e: Error) -> Error {
+    match e {
+        .Canceled => .Canceled,
+        .Peer { doing, error } => .Peer { doing: if doing.len() == 0 { what.clone() } else { "$what: $doing" }, error: error.clone() },
+        other => .Other("$what: ${other.text()}"),
+    }
+}
+
+priv fn connect_host(k: Core, id: str, may_wake: bool) -> nova.protocol.Host needs { Work } fails { Error } {
+    if is_local(k, id) { return local_host(k) }
+    if is_closed(k) { fail .Closed }
+    lock_host(k, id)?
+    defer unlock_host(k, id)
+    connect_locked(k, id, may_wake)?
+}
+
+priv fn connect_locked(k: Core, id: str, may_wake: bool) -> nova.protocol.Host needs { Work } fails { Error } {
+    let host = load_host(id)?
+    if !host.enabled { fail .Disabled(id.clone()) }
+    if host.sandbox is .Some(sb) && sb.provider_id is .Boat && sb.sandbox_state == "deleted" { fail .Other("hosts: Boat machine was deleted") }
+    // A stop can finish while a background read waits for the lock.
+    if !may_wake && boat_needs_wake(host) {
+        let asleep = nova.rpc.Error { code: nova.rpc.CODE_UNAVAILABLE, message: "Boat machine is asleep or changing state. Wake it or send a message to continue.", retryable: true }
+        fail .Peer { doing: "", error: .Rpc(asleep) }
+    }
+    let wake = is_stopped(host) || boat_needs_wake(host)
+    let live = live_client(k, id)
+    if move live is .Some(c) {
+        c.release()
+        if !wake { return enriched(k, host) }
+    }
+    // Before any news: a dead connection's status would hide it.
+    stop_peer(k, id)
+    save_status(id, .Connecting, "")
+    hint_host(.Update, id)
+    if wake { host = woken(host)? }
+    match try reach(k, host) {
+        .Ok(h) => {
+            hint_host(.Update, id)
+            enriched(k, h)
+        },
+        .Err(e) => {
+            if !(e is .Closed) { save_failure(id, e.text()) }
+            fail e.clone()
+        },
+    }
+}
+
+/// Starts a stopped sandbox and saves what became of it.
+priv fn woken(host: nova.protocol.Host) -> nova.protocol.Host needs { nova.store.Db, HostHooks } fails { Error } {
+    let up = HostHooks.wake_sandbox(host) catch {
+        e => {
+            save_failure(host.id, e.text())
+            fail doing("hosts: wake sandbox ${host.id}", e)
+        },
+    }
+    let out = nova.protocol.Host {
+        id: first_of([up.id.clone(), host.id.clone()]), name: first_of([up.name.clone(), host.name.clone()]),
+        kind: if up.kind.text().len() == 0 { host.kind.clone() } else { up.kind.clone() },
+        transport: if up.transport.text().len() == 0 { host.transport.clone() } else { up.transport.clone() }, enabled: host.enabled, last_error: "", ..up.clone()
+    }
+    nova.store.upsert_host(out) ?? out
+}
+
+/// Finds the way to a host's daemon and connects. A tunnel it opened doesn't outlive a failure.
+priv fn reach(k: Core, host: nova.protocol.Host) -> nova.protocol.Host needs { Work } fails { Error } {
+    if !(host.transport is .SSH) { return attach(k, host, resolve_endpoints(host)?)? }
+    let config = host.ssh.clone() ?? nova.protocol.HostSSHConfig {}
+    if config.target.trim().len() == 0 { fail .Other("hosts: ssh configuration missing") }
+    let t = Tunnels.open(host.id, config)?
+    let r = try attach(k, host, Endpoints { http: t.http_url.clone(), ws: t.ws_url.clone() })
+    if r is .Err(_) { Tunnels.close(host.id) }
+    r?
+}
+
+priv fn attach(k: Core, host: nova.protocol.Host, at: Endpoints) -> nova.protocol.Host needs { Work } fails { Error } {
+    let secret = secret_of(k, host)
+    let checked = check_identity(k, host, at.http, secret.extra_headers, STEP_MS)
+    if checked.error is .Some(e) { fail e.clone() }
+    let peer = peer_new(host, endpoint_at(at, secret), checked.probed.latency_ms)
+    let begun = try start_peer(k, peer.share())
+    let r: Result<nova.protocol.Host, Error> = match begun {
+        .Err(e) => .Err(e.clone()),
+        .Ok(_) => {
+            let r = peer.with { p => try bring_up(p, host, checked.probed) }
+            if r is .Ok(_) && !publish(k, host.id, peer) { r = .Err(.Closed) }
+            if r is .Err(_) { peer.with { p => peer_stop(p) } }
+            r
+        },
+    }
+    peer_release(move peer)
+    r?
+}
+
+/// Lists a connection as the host's, unless everything is closing.
+priv fn publish(k: Core, id: str, peer: std.sync.Shared<Peer>) -> bool {
+    k.state.with { mut s =>
+        if !s.closed { s.peers.push_linear(PeerRow { id: id.clone(), peer: peer.share() }) }
+        !s.closed
+    }
+}
+
+/// Waits for the connection, subscribes to the peer's events, saves what the peer says about itself,
+/// and waits until its session is ready.
+priv fn bring_up(p: Peer, host: nova.protocol.Host, probed: Probed) -> nova.protocol.Host needs { nova.store.Db } fails { Error } {
+    // The client gives up by itself after its own limits.
+    p.client.wait_connected(60_000) catch { e => fail peer_error("hosts: connect ${host.id}", e) }
+    let stream = nova.client.subscribe_events(p.client, nova.protocol.SubscribeEventsParams {}) catch { e => fail peer_error("hosts: subscribe events on ${host.id}", e) }
+    drop_stream(p.events.with { mut s => std.mem.replace<Option<nova.rpc.ClientStream>>(mut s, .Some(move stream)) })
+    let now = nova.protocol.Time.now()
+    let out = with_health(host, probed)
+    if (try nova.client.daemon_info(p.client, STEP_MS)) is .Ok(info) {
+        out.platform = first_of([info.platform.clone(), out.platform.clone()])
+        out.arch = first_of([info.arch.clone(), out.arch.clone()])
+        out.version = first_of([info.version.clone(), out.version.clone()])
+        out.build_id = first_of([info.build_id.clone(), out.build_id.clone()])
+        if info.protocol_version > 0 { out.protocol_version = info.protocol_version }
+        if !info.capabilities.is_empty() { out.capabilities = info.capabilities.clone() }
+    }
+    out.status = .Online
+    out.last_error = ""
+    out.last_seen_at = .Some(now)
+    out.latency_ms = probed.latency_ms
+    if out.sandbox is .Some(sb) { out.sandbox = .Some(nova.protocol.HostSandboxMeta { cached_threads: [], needs_bootstrap: false, ..sb.clone() }) }
+    if p.endpoint.token.len() > 0 { out.has_token = true }
+    let saved = nova.store.upsert_host(out) ?? out
+    if std.tasks.scope_cancelled() { fail .Canceled }
+    p.standing.with { mut at =>
+        at = Standing {
+            status: .Online, latency_ms: probed.latency_ms, last_seen: .Some(now), active_runs: probed.health.active_runs,
+            active_terminals: probed.health.active_terminals,
+        }
+    }
+    p.host.with { mut h => h = saved.clone() }
+    p.connected.notify_all()
+    let _ = p.ready.wait_cancel(.Some(SESSION_READY_NS))
+    saved
+}
+
+/// Ends a host's connection and tunnel, for whoever holds its lock.
+priv fn drop_connection(k: Core, id: str) needs { nova.store.Db, HostHooks, Tunnels } {
+    stop_peer(k, id)
+    Tunnels.close(id)
+    save_status(id, .Offline, "")
+    hint_host(.Update, id)
+}
+
+priv fn disconnect_host(k: Core, id: str) -> nova.protocol.Host needs { nova.store.Db, HostHooks, Tunnels } fails { Error } {
+    if is_local(k, id) { return local_host(k) }
+    lock_host(k, id)?
+    defer unlock_host(k, id)
+    drop_connection(k, id)
+    enriched(k, load_host(id)?)
+}

@@ -1,0 +1,533 @@
+/// Hosts against a peer in the same process: `nova.rpc`'s server with a few methods of a daemon. That
+/// they work with the original daemon is checked by `parity/`.
+namespace nova.hosts
+
+priv const PEER_ID: str = "peer-1"
+
+priv shareable service Notes {
+    fn add(line: str)
+    fn list() -> Vec<str>
+    fn count(prefix: str) -> u64
+    /// A number a test sets, such as which answer a stand-in gives.
+    fn set(name: str, value: i64)
+    fn get(name: str) -> i64
+}
+
+priv fn notes_new() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new<Vec<str>>([]) }
+priv fn numbers_new() -> std.sync.Mutex<Map<str, i64>> { std.sync.Mutex.new<Map<str, i64>>(Map.new()) }
+
+priv layer Notes.InMemory: Notes {
+    let lines: std.sync.Mutex<Vec<str>> = notes_new()
+    let numbers: std.sync.Mutex<Map<str, i64>> = numbers_new()
+    fn add(line: str) { lines.with { mut l => l.push(line.clone()) } }
+    fn list() -> Vec<str> { lines.with { mut l => l.clone() } }
+    fn count(prefix: str) -> u64 { lines.with { mut l => l.filter({ x => x.starts_with(prefix) }).len() } }
+    fn set(name: str, value: i64) { numbers.with { mut n => n.insert(name.clone(), value) } }
+    fn get(name: str) -> i64 { numbers.with { mut n => n.lookup(name) ?? 0 } }
+}
+
+priv fn expect(ok: bool, what: str) needs { Notes } { if !ok { Notes.add("WRONG $what") } }
+
+priv fn wrong() -> str needs { Notes } { std.text.join(Notes.list().filter({ l => l.starts_with("WRONG") }), "\n") }
+
+/// Waits up to three seconds for `n` notes that start with `prefix`.
+priv fn noted(prefix: str, n: u64) -> bool needs { Notes, std.sys.Clock } {
+    for _ in 0..300u64 {
+        if Notes.count(prefix) >= n { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv layer PeerAuth: nova.rpc.Auth needs { Notes } {
+    fn validate(token: str) -> Option<nova.protocol.Scope> {
+        Notes.add("token $token")
+        if token == "tok" { .Some(.Full) } else { .None }
+    }
+    fn remote_enabled() -> bool { false }
+}
+
+priv layer PeerDaemon: nova.rpc.Daemon needs { Notes } {
+    fn health() -> nova.rpc.Health {
+        Notes.add("healthz")
+        let id = match Notes.get("identity") { 1 => "someone-else", 2 => "", _ => PEER_ID }
+        let h = nova.protocol.HealthStatus { ready: Notes.get("unready") == 0, host_id: id, platform: "linux", arch: "amd64", version: "1.0", protocol_version: 1, active_runs: 2 }
+        nova.rpc.Health { ready: true, json: nova.protocol.encode(h) }
+    }
+    fn redeem(body: str) -> nova.rpc.Redeemed {
+        Notes.add("redeem $body")
+        if !body.contains("ABCD") { return .NotFound }
+        let id = if Notes.get("other-pair") == 1 { "third" } else { PEER_ID }
+        .Ok("{\"hostId\":\"$id\",\"name\":\"Linux Worker\",\"token\":\"tok\",\"platform\":\"linux\"}")
+    }
+    fn revoke_pairing() -> bool { true }
+    fn shutdown() {}
+}
+
+/// What a peer answers. Its event streams send what a test notes as `emit`.
+priv layer PeerMethods: nova.rpc.Methods needs { nova.rpc.Methods, nova.rpc.Server, Notes, std.sys.Clock } {
+    fn register(mut r: nova.rpc.Registry) {
+        r.unary(nova.protocol.METHOD_DAEMON_INFO)
+        r.unary(nova.protocol.METHOD_PROVIDER_LIST)
+        r.unary(nova.protocol.METHOD_THREAD_LIST)
+        r.unary("t.echo")
+        r.unary("t.fail")
+        r.stream(nova.protocol.METHOD_SUBSCRIBE_EVENTS)
+        r.stream("t.count")
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        match ctx.method {
+            "daemon.info" => nova.protocol.encode(nova.protocol.DaemonInfo { host_id: PEER_ID.clone(), version: "2.0", build_id: "b7", capabilities: ["pty"] }),
+            "provider.list" => r#"{"providers":[{"id":"mock"}]}"#,
+            "thread.list" => r#"{"threads":[]}"#,
+            "t.echo" => params.clone(),
+            "t.fail" => fail nova.rpc.Error { code: nova.rpc.CODE_CONFLICT, message: "taken", retryable: true },
+            _ => nova.rpc.Methods.call(ctx, params)?,
+        }
+    }
+    fn open(ctx: nova.rpc.Ctx, params: str) -> nova.rpc.Opened fails { nova.rpc.Error } {
+        match ctx.method {
+            "subscribe.events" => {
+                Notes.add("subscribed $params")
+                let seq = Notes.get("seq") + 1
+                Notes.set("seq", seq)
+                let _ = nova.rpc.Server.send(ctx.stream, "{\"type\":\"hint\",\"hint\":{\"seq\":$seq,\"table\":\"threads\",\"op\":\"insert\",\"entityId\":\"t$seq\",\"scopes\":{\"hostId\":\"local\"}}}")
+                let _ = nova.rpc.Server.send(ctx.stream, "{\"type\":\"delta\",\"delta\":{\"seq\":0,\"kind\":\"text\",\"threadId\":\"t$seq\"}}")
+                .Live
+            },
+            "t.count" => {
+                for i in 0..3u64 { let _ = nova.rpc.Server.send(ctx.stream, "$i") }
+                .Done
+            },
+            _ => nova.rpc.Methods.open(ctx, params)?,
+        }
+    }
+    fn ready(s: nova.rpc.Stream) { nova.rpc.Methods.ready(s) }
+    fn closed(s: nova.rpc.Stream) { nova.rpc.Methods.closed(s) }
+}
+
+/// Notes what happens. `wake_sandbox` brings a sandbox up at the address noted as `up`.
+priv layer TestHooks: HostHooks needs { Notes, std.sys.Clock } {
+    fn event(ev: nova.protocol.RealtimeEvent) {
+        if ev.hint is .Some(h) { Notes.add("hint ${h.table} ${h.op.text()} ${h.entity_id} ${h.scopes.host_id}") }
+        if ev.delta is .Some(d) { Notes.add("delta ${d.thread_id} ${d.host_id}") }
+    }
+    fn wake_sandbox(host: nova.protocol.Host) -> nova.protocol.Host fails { Error } {
+        Notes.add("wake ${host.id}")
+        if Notes.get("no-wake") == 1 { fail .Peer { doing: "", error: .Rpc(nova.rpc.Error.new(nova.rpc.CODE_UNAVAILABLE, "no machine")) } }
+        let up = Notes.list().filter { l => l.starts_with("up ") }
+        let sandbox = nova.protocol.HostSandboxMeta { sandbox_state: "running", ..host.sandbox.clone() ?? .{} }
+        nova.protocol.Host { http_url: up[0][3..].clone(), status: .Online, sandbox: .Some(sandbox), ..host.clone() }
+    }
+    fn proxy_activity(id: str, method: str) { Notes.add("activity $id $method") }
+    fn local_status() -> LocalStatus { LocalStatus { active_runs: 1, active_terminals: 2, capabilities: ["hosts"] } }
+    fn peer_session(host: nova.protocol.Host, peer: nova.rpc.Client, ready: std.sync.WaitFlag) {
+        Notes.add("session ${host.id} ${host.status.text()}${if peer.state() is .Connected { " connected" } else { "" }}")
+        while Notes.get("hold-session") == 1 {
+            if std.tasks.scope_cancelled() { return }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        ready.notify_all()
+        let never = std.sync.WaitFlag.new()
+        let _ = never.wait_cancel(.None)
+        never.close()
+        Notes.add("session over")
+    }
+}
+
+priv layer TestSecrets: HostSecrets needs { Notes } {
+    fn lookup(id: str) -> Option<HostSecret> { if id == "sbx" { .Some(HostSecret { token: "tok" }) } else { .None } }
+    fn save(id: str, s: HostSecret) fails { Error } { Notes.add("secret $id ${s.token} ${s.token_header}") }
+    fn delete(id: str) { Notes.add("no secret $id") }
+}
+
+priv bundle Around = {
+    Notes, HostHooks, HostSecrets, Hosts, Tunnels, nova.store.Db, nova.rpc.Server, nova.rpc.Methods, nova.rpc.Routes, nova.rpc.Auth, nova.rpc.Daemon, Dialing,
+    std.os.Libc, std.sys.Fs, std.sys.Process, http.Client,
+}
+
+/// What a test does with a peer at `addr`. The services are only there inside [[with_hosts]], where a
+/// test can't pass a closure that uses them.
+@derive(Copy)
+priv enum Story { Use, Impostor, Try, Wake, Pair, Add, Ssh, Lose, Turns, GiveUp }
+
+priv fn tell(story: Story, addr: str) needs { Around } fails { Error } {
+    match story {
+        .Use => use_peer(addr)?,
+        .Impostor => meet_impostor(addr)?,
+        .Try => try_hosts(addr)?,
+        .Wake => wake_it(addr)?,
+        .Pair => pair_up(addr)?,
+        .Add => add_hosts(addr)?,
+        .Ssh => use_ssh(addr)?,
+        .Lose => lose_it()?,
+        .Turns => wait_turns(addr)?,
+        .GiveUp => give_up(addr)?,
+    }
+}
+
+/// Runs a peer and the connections to it beside a story, and gives what went wrong.
+priv fn beside_peer(story: Story) -> str needs { Around } {
+    let l = nova.rpc.listen("127.0.0.1:0") catch { e => return "$e" }
+    scope {
+        let server = fork { let _ = try nova.rpc.serve() }
+        let hosts = fork { Hosts.serve() }
+        if (try tell(story, l.addr)) is .Err(e) { expect(false, e.text()) }
+        Hosts.stop()
+        hosts.join_ok()
+        nova.rpc.Server.stop()
+        server.join_ok()
+    }
+    wrong()
+}
+
+priv fn direct(addr: str) -> nova.protocol.HostAddParams {
+    nova.protocol.HostAddParams { id: PEER_ID.clone(), name: "Peer", transport: .Direct, http_url: "http://$addr", token: "tok" }
+}
+
+priv fn test_config(dir: str) -> HostsConfig { HostsConfig { local_id: "hub-1", local_name: "Hub", hostname: "hub-box", version: "0.2", env: test_env(dir), probe_timeout_ms: 3_000 } }
+
+/// Everything a story needs, with files in `dir`.
+priv fn with_hosts(dir: str, story: Story) -> str
+    needs { nova.store.sqlite.LibSqlite, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc, Notes }
+    fails { std.sys.IoError, nova.store.Error, nova.store.sqlite.Failure } {
+    provide {
+        nova.store.sqlite.Open(":memory:", .{}), nova.store.Store.Live(dir),
+        http.LiteralLookup, http.Client.Reactor(nova.rpc.hub_http_config()),
+        PeerAuth, nova.rpc.Server.Live(nova.rpc.ServerConfig {}), PeerDaemon, nova.rpc.Methods.None, PeerMethods, nova.rpc.Routes.None,
+        Tunnels.Live(TunnelOptions { env: test_env(dir), dir: dir.clone(), ready_timeout_ms: 5_000 }), TestSecrets, TestHooks, Hosts.Live(test_config(dir)),
+    } {
+        beside_peer(story)
+    }
+}
+
+priv fn is_connected() -> bool needs { Hosts } {
+    let c = Hosts.connected_peer(PEER_ID)
+    match move c { .Some(x) => { x.release(); true }, .None => false }
+}
+
+priv fn text_of<T>(r: Result<T, Error>) -> str { match r { .Ok(_) => "ok", .Err(e) => e.text() } }
+
+test "a host is connected once, relays calls and events, and is let go" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, Notes.InMemory } {
+        let dir = std.test.TempDir.with_prefix("hosts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert with_hosts(dir.path(), .Use)? == ""
+    }
+}
+
+priv fn use_peer(addr: str) needs { Around } fails { Error } {
+    let added = Hosts.add(direct(addr))?
+    expect(added.status is .Offline && added.has_token && added.ws_url == "ws://$addr/ws", "added")
+    expect(!is_connected(), "not connected yet")
+    let h = Hosts.connect(" $PEER_ID ")?
+    expect(h.status is .Online && h.version == "2.0" && h.build_id == "b7" && h.platform == "linux" && h.active_runs == 2 && h.last_seen_at is .Some(_), "connected: $h")
+    let saved = nova.store.get_host(PEER_ID) ?? .{}
+    expect(saved.status is .Online && saved.version == "2.0" && saved.capabilities == ["pty"], "saved")
+    expect(Notes.count("session peer-1 online connected") == 1, "its session began")
+    // Connecting again changes nothing.
+    let _ = Hosts.connect(PEER_ID)?
+    expect(Notes.count("subscribed") == 1, "one connection")
+    expect(noted("hint threads insert t1 peer-1", 1) && noted("delta t1 peer-1", 1), "events name their host")
+
+    expect(Hosts.relay(PEER_ID, "t.echo", "{\"a\": 1}")? == "{\"a\": 1}", "relayed as it is")
+    expect(Notes.count("activity peer-1 t.echo") == 2, "before and after")
+    match try Hosts.relay(PEER_ID, "t.fail", "") {
+        .Err(e) => expect(e.rpc() == .Some(nova.rpc.Error { code: nova.rpc.CODE_CONFLICT, message: "taken", retryable: true }), "the peer's error: ${e.text()}"),
+        .Ok(_) => expect(false, "t.fail fails"),
+    }
+    expect((try Hosts.relay("local", "t.echo", "")) is .Err(.LocalHost) && (try Hosts.relay("hub-1", "t.echo", "")) is .Err(.LocalHost), "not to itself")
+    let s = Hosts.relay_stream(PEER_ID, "t.count", "")?
+    let n: u64 = 0
+    while (try s.next(2_000)) is .Ok(.Some(_)) { n += 1 }
+    s.close()
+    expect(n == 3, "a stream is relayed")
+
+    let all = Hosts.list(.{})?
+    expect(all.len() == 2 && all[0].is_local && all[0].id == "local" && all[0].name == "Hub" && all[0].active_terminals == 2 && all[1].status is .Online, "listed")
+    expect(Hosts.list(.{ kind: .Machine })?.len() == 1 && Hosts.get(.{ name: "PEER" })?.id == PEER_ID && Hosts.get(.{ name: "HUB-BOX" })?.is_local, "found")
+    expect(text_of(try Hosts.get(.{ name: "nobody" })) == "hosts: host not found: \"nobody\"", "not found")
+    expect(Hosts.probe(PEER_ID)?.active_runs == 2 && Hosts.probe("")?.host_id == "hub-1", "probed")
+
+    let gone = Hosts.disconnect(PEER_ID)?
+    expect(gone.status is .Offline && Notes.count("session over") == 1 && !is_connected(), "disconnected")
+    // A call connects again, and a disabled host stays away.
+    let _ = Hosts.relay(PEER_ID, "t.echo", "1")?
+    let off = Hosts.update(.{ id: PEER_ID.clone(), enabled: .Some(false), name: .Some(" Box ") })?
+    expect(off.name == "Box" && Hosts.get(.{ id: PEER_ID.clone() })?.status is .Offline && text_of(try Hosts.connect(PEER_ID)) == "hosts: host is disabled: peer-1", "disabled")
+    Hosts.remove(PEER_ID)?
+    expect(Notes.count("no secret peer-1") == 1 && Notes.count("hint hosts delete peer-1 peer-1") == 1, "removed")
+    expect(text_of(try Hosts.connect(PEER_ID)) == "hosts: host not found: peer-1", "forgotten")
+}
+
+test "the token stays here if another host answers, or TLS would be dropped" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, Notes.InMemory } {
+        let dir = std.test.TempDir.with_prefix("hosts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert with_hosts(dir.path(), .Impostor)? == ""
+    }
+}
+
+priv fn meet_impostor(addr: str) needs { Around } fails { Error } {
+    Notes.set("identity", 1)
+    let _ = Hosts.add(direct(addr))?
+    let why = "hosts: remote host identity mismatch: expected \"peer-1\", remote /healthz returned \"someone-else\""
+    let t = Hosts.try_host(.{ id: PEER_ID.clone() })
+    expect(t.error is .Some(.IdentityMismatch(_)) && !t.result.ok && t.result.error == why && t.result.host_id == "someone-else", "tested: ${t.result.error}")
+    expect((try Hosts.connect(PEER_ID)) is .Err(.IdentityMismatch(_)), "connecting fails too")
+    let h = Hosts.get(.{ id: PEER_ID.clone() })?
+    expect(h.status is .Error && h.last_error == why, "the reason is saved")
+    expect(Notes.count("healthz") == 2 && Notes.count("token") == 0, "no token was shown")
+    expect(Hosts.try_host(.{ transport: .Direct, http_url: "http://$addr", tls_required: true, token: "tls-secret" }).error is .Some(.TlsDowngrade), "TLS")
+    expect(Notes.count("healthz") == 2, "nothing was sent")
+    // Once a host was met, a daemon that won't say who it is isn't it.
+    Notes.set("identity", 0)
+    let _ = Hosts.connect(PEER_ID)?
+    let _ = Hosts.disconnect(PEER_ID)?
+    Notes.set("identity", 2)
+    expect(text_of(try Hosts.connect(PEER_ID)).contains("expected pinned \"peer-1\", remote /healthz returned empty hostId"), "pinned")
+    Notes.set("identity", 0)
+    Notes.set("unready", 1)
+    expect(text_of(try Hosts.connect(PEER_ID)) == "hosts: remote daemon /healthz reported ready=false", "not ready")
+}
+
+test "trying a host checks the token and keeps nothing" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, Notes.InMemory } {
+        let dir = std.test.TempDir.with_prefix("hosts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert with_hosts(dir.path(), .Try)? == ""
+    }
+}
+
+priv fn try_hosts(addr: str) needs { Around } fails { Error } {
+    let bad = Hosts.try_host(.{ transport: .Direct, http_url: "http://$addr", token: "invalid" })
+    expect(!bad.result.ok && bad.result.error.starts_with("authentication or websocket handshake failed: ") && bad.result.host_id == PEER_ID, "a bad token: ${bad.result.error}")
+    let ok = Hosts.try_host(.{ address: addr.clone(), token: "tok" }).result
+    expect(ok.ok && ok.version == "2.0" && ok.platform == "linux" && ok.providers.len() == 1 && ok.providers[0].host_id == PEER_ID, "good: $ok")
+    let me = Hosts.try_host(.{ id: "local" }).result
+    expect(me.ok && me.host_id == "hub-1" && me.capabilities == ["hosts"], "itself")
+    expect(Hosts.try_host(.{ id: "nobody" }).error is .Some(.NotFound(_)) && Hosts.try_host(.{}).result.error == "hosts: no httpUrl, wsUrl, or address configured", "nothing to try")
+    expect(Hosts.list(.{ include_disabled: true })?.len() == 1, "nothing is saved")
+}
+
+test "a stopped sandbox is woken to be used, but not by a mere refresh" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, Notes.InMemory } {
+        let dir = std.test.TempDir.with_prefix("hosts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert with_hosts(dir.path(), .Wake)? == ""
+    }
+}
+
+priv fn wake_it(addr: str) needs { Around } fails { Error } {
+    Notes.add("up http://$addr")
+    let meta = nova.protocol.HostSandboxMeta { provider_id: .Boat, sandbox_id: "sbx-123", sandbox_state: "stopped" }
+    let h = Hosts.add(.{ id: "sbx", name: "Boat", sandbox: .Some(meta) })?
+    expect(h.kind is .Sandbox && h.transport is .Sandbox && h.status is .Stopped && boat_needs_wake(h), "stopped")
+    expect(text_of(try Hosts.probe("sbx")) == "hosts: sandbox host is stopped", "not probed")
+    match try Hosts.relay("sbx", nova.protocol.METHOD_THREAD_LIST, "") {
+        .Err(e) => expect((e.rpc() ?? nova.rpc.Error.new("", "")).code == nova.rpc.CODE_UNAVAILABLE && Notes.count("wake") == 0, "left asleep"),
+        .Ok(_) => expect(false, "a refresh doesn't wake it"),
+    }
+    Notes.set("no-wake", 1)
+    match try Hosts.connect("sbx") {
+        .Err(e) => expect(e.text() == "hosts: wake sandbox sbx: unavailable: no machine" && e.rpc() is .Some(_), "why not: ${e.text()}"),
+        .Ok(_) => expect(false, "it can't be woken"),
+    }
+    expect(Hosts.get(.{ id: "sbx" })?.status is .Error, "that is saved")
+    Notes.set("no-wake", 0)
+    let c = Hosts.peer("sbx")?
+    if move c is .Some(x) { x.release() } else { expect(false, "a client") }
+    let now = Hosts.get(.{ id: "sbx" })?
+    expect(now.status is .Online && (now.sandbox ?? .{}).sandbox_state == "running" && Notes.count("wake") == 2, "woken once more: $now")
+    expect(Hosts.relay("sbx", nova.protocol.METHOD_THREAD_LIST, "")? == r#"{"threads":[]}"#, "awake, it answers refreshes")
+}
+
+test "pairing trades a code for a token at the host that answers" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, Notes.InMemory } {
+        let dir = std.test.TempDir.with_prefix("hosts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert with_hosts(dir.path(), .Pair)? == ""
+    }
+}
+
+priv fn pair_up(addr: str) needs { Around } fails { Error } {
+    expect(text_of(try Hosts.redeem(addr, " ", "")) == "hosts: pairing code is required", "a code")
+    expect(text_of(try Hosts.redeem(addr, "wxyz", "")) == "hosts: pair redeem failed (HTTP 404): pairing code not found", "a wrong code")
+    Notes.set("other-pair", 1)
+    expect((try Hosts.redeem(addr, "abcd", "")) is .Err(.IdentityMismatch(_)), "two hosts")
+    Notes.set("other-pair", 0)
+    let (h, token) = Hosts.redeem(addr, " abcd-1 ", "My Linux Box")?
+    expect(h.id == PEER_ID && h.name == "My Linux Box" && h.has_token && h.http_url == "http://$addr" && token == "tok", "paired: $h")
+    expect(Notes.list().contains("redeem {\"code\":\"ABCD-1\",\"label\":\"Hub\"}") && Notes.count("secret peer-1 tok") == 1, "what was sent and kept")
+    let ts = Hosts.add(.{ transport: .Tailscale, address: addr.clone(), pair_code: "ABCD" })?
+    expect(ts.transport is .Tailscale && ts.name == "Linux Worker" && ts.has_token, "added with a code")
+    expect(Hosts.connect(PEER_ID)?.status is .Online, "and connected")
+}
+
+test "bad hosts are refused, and a daemon that answers gives its host the id" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, Notes.InMemory } {
+        let dir = std.test.TempDir.with_prefix("hosts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        put_script(dir.path(), "ssh", FAKE_SSH)?
+        assert with_hosts(dir.path(), .Add)? == ""
+        assert !std.sys.Fs.exists("${dir.path()}/ssh-calls")?
+    }
+}
+
+priv fn add_hosts(addr: str) needs { Around } fails { Error } {
+    expect(text_of(try Hosts.add(.{})) == "hosts: name is required", "a name")
+    expect(text_of(try Hosts.add(.{ name: "x" })) == "hosts: address or httpUrl is required", "an address")
+    expect(text_of(try Hosts.add(.{ name: "x", id: "hub-1", address: "a" })) == "hosts: cannot register host with reserved local ID", "an id of its own")
+    expect(text_of(try Hosts.add(.{ name: "x", transport: .Unknown("pigeon") })) == "hosts: unsupported transport \"pigeon\"", "a transport")
+    expect(text_of(try Hosts.add(.{ name: "x", transport: .SSH })) == "hosts: ssh.target is required for ssh transport", "a target")
+    let good = Hosts.add(.{ name: "vps", transport: .SSH, ssh: .Some(.{ target: " my-vps " }) })?
+    expect(good.id.starts_with("host_") && (good.ssh ?? .{}) == nova.protocol.HostSSHConfig { target: "my-vps", remote_port: 28_480 }, "ssh: $good")
+    for (c, _why) in bad_configs() {
+        expect((try Hosts.add(.{ name: "bad", transport: .SSH, ssh: .Some(c.clone()) })) is .Err(.InvalidSsh(_)), "add $c")
+        expect(Hosts.try_host(.{ transport: .SSH, ssh: .Some(c.clone()) }).error is .Some(.InvalidSsh(_)), "try $c")
+        expect((try Hosts.update(.{ id: good.id.clone(), ssh: .Some(c.clone()) })) is .Err(.InvalidSsh(_)), "update $c")
+    }
+    let found = Hosts.add(.{ name: "found", address: addr.clone() })?
+    expect(found.id == PEER_ID && found.platform == "linux" && found.active_runs == 2, "it said who it is")
+    // One that didn't answer gets an id, which says nothing about who may answer later.
+    let late = Hosts.add(.{ name: "late", address: "127.0.0.1:1", token: "tok" })?
+    let _ = Hosts.update(.{ id: late.id.clone(), http_url: .Some("http://$addr"), ws_url: .Some("ws://$addr/ws") })?
+    expect(late.id.starts_with("host_") && Hosts.connect(late.id)?.status is .Online, "any daemon will do the first time")
+    expect(text_of(try Hosts.update(.{ id: "local" })) == "hosts: cannot update local host" && text_of(try Hosts.remove("")) == "hosts: cannot remove local host", "not itself")
+}
+
+test "over ssh the tunnel comes and goes with the connection" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, Notes.InMemory } {
+        let dir = std.test.TempDir.with_prefix("hosts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        put_script(dir.path(), "ssh", FAKE_SSH)?
+        assert with_hosts(dir.path(), .Ssh)? == ""
+    }
+}
+
+priv fn use_ssh(addr: str) needs { Around } fails { Error } {
+    let port = std.num.parse_u16(addr[addr.find(":") ?? 0..][1..]) ?? 0
+    let ssh = config_for("dev@peer-b", port)
+    expect(Hosts.try_host(.{ transport: .SSH, ssh: .Some(ssh.clone()), token: "tok" }).result.ok && Tunnels.count() == 0, "tried, and the tunnel closed")
+    let _ = Hosts.add(.{ id: PEER_ID.clone(), name: "Peer B", transport: .SSH, ssh: .Some(ssh), token: "tok" })?
+    expect(text_of(try Hosts.probe(PEER_ID)) == "hosts: ssh tunnel not connected", "no tunnel yet")
+    expect(Hosts.connect(PEER_ID)?.status is .Online && Tunnels.count() == 1, "one tunnel")
+    expect(Hosts.relay(PEER_ID, "t.echo", "5")? == "5" && Hosts.probe(PEER_ID)?.ready, "through it")
+    // The tunnel dies; the next call opens another.
+    let t = Tunnels.get(PEER_ID) ?? .{}
+    let _ = try std.sys.Process.kill(t.pid.to_u64(), 9)
+    for _ in 0..300u64 {
+        if !is_connected() { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    expect(Hosts.relay(PEER_ID, "t.echo", "6")? == "6" && (Tunnels.get(PEER_ID) ?? .{}).pid != t.pid, "a new tunnel")
+    let _ = Hosts.disconnect(PEER_ID)?
+    expect(Tunnels.count() == 0, "closed with the connection")
+    // A connection that fails leaves none behind.
+    Notes.set("identity", 1)
+    expect((try Hosts.connect(PEER_ID)) is .Err(.IdentityMismatch(_)) && Tunnels.count() == 0, "nor after a failure")
+}
+
+test "after a lost connection events go on from the last one seen" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, Notes.InMemory } {
+        let dir = std.test.TempDir.with_prefix("hosts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        put_script(dir.path(), "ssh", FAKE_SSH)?
+        assert with_hosts(dir.path(), .Lose)? == ""
+    }
+}
+
+/// The peer's listener closes, with the connection, and another opens on the same port.
+priv fn lose_it() needs { Around } fails { Error } {
+    let second = nova.rpc.listen("127.0.0.1:0") catch { e => fail Error.Other("$e") }
+    let _ = Hosts.add(direct(second.addr))?
+    let _ = Hosts.connect(PEER_ID)?
+    expect(noted("hint threads insert t1 peer-1", 1), "the first event")
+    nova.rpc.Server.unlisten(second.id)
+    expect(noted("hint hosts update peer-1 peer-1", 4), "clients hear of it: ${std.text.join(Notes.list(), "|")}")
+    expect(Hosts.get(.{ id: PEER_ID.clone() })?.status is .Connecting, "it reconnects")
+    let _ = nova.rpc.listen(second.addr) catch { e => fail Error.Other("$e") }
+    expect(noted("hint threads insert t2 peer-1", 1), "events go on")
+    expect(Notes.count("subscribed {\"afterSeq\":1}") == 1 && noted("hint threads update  peer-1", 1), "after the last, and threads are read again")
+    expect(Notes.count("session peer-1") == 1 && Hosts.get(.{ id: PEER_ID.clone() })?.status is .Online, "it is the same connection")
+}
+
+test "whoever wants a peer waits for its session, and for whoever holds its lock" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, Notes.InMemory } {
+        let dir = std.test.TempDir.with_prefix("hosts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert with_hosts(dir.path(), .Turns)? == ""
+    }
+}
+
+priv fn note_peer(what: str) needs { Notes, Hosts } {
+    let c = try Hosts.peer(PEER_ID)
+    match move c {
+        .Ok(.Some(x)) => { x.release(); Notes.add("$what got it") },
+        .Ok(.None) => Notes.add("$what got none"),
+        .Err(e) => Notes.add("$what: ${e.text()}"),
+    }
+}
+
+priv fn wait_turns(addr: str) needs { Around } fails { Error } {
+    let _ = Hosts.add(direct(addr))?
+    Notes.set("hold-session", 1)
+    scope {
+        let first = fork { note_peer("first") }
+        expect(noted("session", 1), "the session starts")
+        let second = fork { note_peer("second") }
+        std.sys.Clock.sleep(std.time.millis(100))
+        expect(Notes.count("first") + Notes.count("second") == 0, "both wait")
+        Notes.set("hold-session", 0)
+        first.join_ok()
+        second.join_ok()
+    }
+    expect(Notes.count("first got it") == 1 && Notes.count("second got it") == 1 && Notes.count("session") == 1, "both have the same")
+    // Nobody connects while a sandbox is being stopped, and one who gives up leaves the queue.
+    disconnect_and_run(PEER_ID) { => hold_off() }?
+    expect(noted("late got it", 1) || Notes.count("late: context canceled") == 1, "someone came after")
+    Hosts.lock(PEER_ID)?
+    Hosts.unlock(PEER_ID)
+}
+
+priv fn hold_off() needs { Notes, Hosts, std.sys.Clock, std.tasks.Tasks } {
+    expect(!is_connected(), "disconnected first")
+    scope {
+        let me = std.tasks.scope_token()
+        let late = fork { note_peer("late") }
+        std.sys.Clock.sleep(std.time.millis(100))
+        expect(Notes.count("late") == 0, "it waits")
+        me.cancel()
+        late.join_ok()
+    }
+    expect(Notes.count("late: context canceled") == 1, "it gave up")
+}
+
+test "a cancelled connect is recorded, and closing ends everything" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, Notes.InMemory } {
+        let dir = std.test.TempDir.with_prefix("hosts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        put_script(dir.path(), "ssh", FAKE_SSH)?
+        assert with_hosts(dir.path(), .GiveUp)? == ""
+    }
+}
+
+priv fn give_up(addr: str) needs { Around } fails { Error } {
+    let _ = Hosts.add(.{ id: "deaf", name: "Deaf", transport: .SSH, ssh: .Some(.{ target: "deaf@box" }) })?
+    scope {
+        let me = std.tasks.scope_token()
+        let call = fork { Notes.add("gave up: ${text_of(try Hosts.connect("deaf"))}") }
+        expect(noted("hint hosts update deaf", 1), "connecting")
+        std.sys.Clock.sleep(std.time.millis(200))
+        me.cancel()
+        call.join_ok()
+    }
+    expect(Notes.count("gave up: context canceled") == 1, "cancelled")
+    let h = Hosts.get(.{ id: "deaf" })?
+    expect(h.status is .Error && h.last_error == "context canceled" && Tunnels.count() == 0, "recorded: ${h.status.text()} ${h.last_error}")
+    let _ = Hosts.add(direct(addr))?
+    let _ = Hosts.connect(PEER_ID)?
+    Hosts.stop()
+    expect(Notes.count("session over") == 1 && text_of(try Hosts.connect(PEER_ID)) == "hosts: manager closed", "closed")
+}

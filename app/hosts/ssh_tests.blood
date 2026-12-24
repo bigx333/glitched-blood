@@ -1,0 +1,152 @@
+/// Tunnels with a stand-in for `ssh`, first on a `PATH` of the test's own.
+namespace nova.hosts
+
+/// Forwards the port its `-L` names, as `ssh` would, and notes how it was called. A target of `die@…`
+/// makes it fail, and one of `deaf@…` never listens and ignores SIGTERM.
+priv const FAKE_SSH: str = """
+    #!/usr/bin/perl
+    use strict; use IO::Socket::INET; use IO::Select;
+    open(my $$log, '>>', "$$ENV{HOME}/ssh-calls"); print $$log join(' ', @ARGV), "\\n"; close $$log;
+    if ($$ARGV[-1] =~ /^die/) { print STDERR "dev\\@box: Permission denied (publickey).\\n"; exit 255; }
+    if ($$ARGV[-1] =~ /^deaf/) { $$SIG{TERM} = 'IGNORE'; print STDERR "still thinking\\n"; sleep 60; exit 1; }
+    my ($$i) = grep { $$ARGV[$$_] eq '-L' } 0..$$#ARGV;
+    my ($$l, $$r) = $$ARGV[$$i + 1] =~ /^127\\.0\\.0\\.1:(\\d+):127\\.0\\.0\\.1:(\\d+)$$/ or exit 2;
+    my $$ln = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $$l, Listen => 16, ReuseAddr => 1) or exit 3;
+    my $$sel = IO::Select->new($$ln); my %peer;
+    while (1) {
+      for my $$s ($$sel->can_read) {
+        if ($$s == $$ln) {
+          my $$c = $$ln->accept or next;
+          my $$d = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $$r);
+          if (!$$d) { close $$c; next; }
+          $$peer{$$c} = $$d; $$peer{$$d} = $$c; $$sel->add($$c, $$d);
+        } else {
+          my $$o = $$peer{$$s} or next;
+          my $$n = sysread($$s, my $$buf, 65536);
+          if (!$$n) { $$sel->remove($$s, $$o); delete $$peer{$$s}; delete $$peer{$$o}; close $$s; close $$o; next; }
+          my $$at = 0; while ($$at < $$n) { my $$w = syswrite($$o, $$buf, $$n - $$at, $$at); last unless defined $$w; $$at += $$w; }
+        }
+      }
+    }
+
+    """
+
+priv fn put_script(dir: str, name: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { nova.lifecycle.Error } {
+    nova.lifecycle.write_file_atomic("$dir/$name", text, 0o755)?
+}
+
+/// An environment with nothing of the user's: `dir` is `HOME` and comes first on `PATH`.
+priv fn test_env(dir: str) -> nova.git.HostEnv {
+    nova.git.HostEnv { vars: [("PATH", "$dir:/usr/bin:/bin"), ("HOME", dir.clone())] }
+}
+
+priv fn config_for(target: str, port: u16) -> nova.protocol.HostSSHConfig {
+    nova.protocol.HostSSHConfig { target: target.clone(), remote_port: port.to_i64() }
+}
+
+priv fn why<T>(r: Result<T, Error>) -> str { match r { .Ok(_) => "", .Err(e) => e.text() } }
+
+test "ssh gets the arguments that forward one port and nothing it could misread" {
+    let c = nova.protocol.HostSSHConfig { target: "dev@gpu-box", port: 2222, identity_file: "/tmp/id_ed25519", remote_port: 27_480, keep_remote_alive: true }
+    assert std.text.join(ssh_args(34_567, c), " ")
+        == "-N -T -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -p 2222 -i /tmp/id_ed25519 -L 127.0.0.1:34567:127.0.0.1:27480 -- dev@gpu-box"
+    assert std.text.join(ssh_args(1, nova.protocol.HostSSHConfig { target: " box " }), " ").ends_with("CountMax=3 -L 127.0.0.1:1:127.0.0.1:28480 -- box")
+    validate_ssh(nova.protocol.HostSSHConfig { target: "user@host.example.com" })?
+    validate_ssh(nova.protocol.HostSSHConfig { target: "my-vps", port: 2222, remote_port: 28_480, identity_file: "/Users/alice/.ssh/id_ed25519" })?
+}
+
+/// What `validate_ssh` refuses, and why.
+priv fn bad_configs() -> Vec<(nova.protocol.HostSSHConfig, str)> {
+    let ok = nova.protocol.HostSSHConfig { target: "my-vps" }
+    [
+        (nova.protocol.HostSSHConfig { target: "   " }, "target is required"),
+        (nova.protocol.HostSSHConfig { target: "-oProxyCommand=id" }, "target must not start with '-'"),
+        (nova.protocol.HostSSHConfig { target: "  -Jjump" }, "target must not start with '-'"),
+        (nova.protocol.HostSSHConfig { target: "user@host -oProxyCommand=id" }, "target must not contain whitespace"),
+        (nova.protocol.HostSSHConfig { target: "user@host\n" }, "target contains control characters"),
+        (nova.protocol.HostSSHConfig { target: "user@host\0" }, "target contains control characters"),
+        (nova.protocol.HostSSHConfig { identity_file: "-oProxyCommand=id", ..ok.clone() }, "identityFile must not start with '-'"),
+        (nova.protocol.HostSSHConfig { identity_file: "/tmp/key\n", ..ok.clone() }, "identityFile contains control characters"),
+        (nova.protocol.HostSSHConfig { port: -1, ..ok.clone() }, "port -1 out of range"),
+        (nova.protocol.HostSSHConfig { port: 65_536, ..ok.clone() }, "port 65536 out of range"),
+        (nova.protocol.HostSSHConfig { remote_port: -1, ..ok.clone() }, "remotePort -1 out of range"),
+        (nova.protocol.HostSSHConfig { remote_port: 70_000, ..ok.clone() }, "remotePort 70000 out of range"),
+    ]
+}
+
+test "a bad ssh config never starts ssh" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ssh")?
+        defer std.test.TempDir.close_quiet(move dir)
+        put_script(dir.path(), "ssh", FAKE_SSH)?
+        provide { Tunnels.Live(TunnelOptions { env: test_env(dir.path()), dir: dir.path() }) } {
+            for (c, reason) in bad_configs() { assert why(try Tunnels.open("h", c)) == "hosts: invalid ssh config: $reason" }
+            assert !std.sys.Fs.exists("${dir.path()}/ssh-calls")?
+        }
+    }
+}
+
+test "a tunnel carries traffic, is used again, and ends without the daemon behind it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("ssh")?
+        defer std.test.TempDir.close_quiet(move dir)
+        put_script(dir.path(), "ssh", FAKE_SSH)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let pid: i64 = 0
+        provide { Tunnels.Live(TunnelOptions { env: test_env(dir.path()), dir: dir.path(), ready_timeout_ms: 5_000 }) } {
+            let info = Tunnels.open(" h1 ", config_for("dev@mock-box", port))?
+            pid = info.pid
+            assert info.local_port > 0 && info.host_id == "h1" && info.http_url == "http://127.0.0.1:${info.local_port}" && Tunnels.count() == 1
+            // The readiness check connected first, through the tunnel.
+            let early = std.sys.Net.accept(listener)?
+            std.sys.Net.close_quiet(move early)
+            let near = std.sys.Net.connect(std.sys.SocketAddr.localhost(info.local_port.to_u16()), .None)?
+            defer std.sys.Net.close_quiet(move near)
+            std.sys.Net.send(near, "ping")?
+            let far = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move far)
+            let got = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(far, mut got, 16)?
+            assert std.text.from_utf8_lossy(got) == "ping"
+            assert Tunnels.open("h1", config_for("dev@mock-box", port))?.local_port == info.local_port
+            // Other settings need another tunnel.
+            let other = Tunnels.open("h1", config_for("dev@other-box", port))?
+            assert other.pid != info.pid && Tunnels.count() == 1 && (try std.sys.Process.kill(info.pid.to_u64(), 0)) is .Err(_)
+            Tunnels.close("h1")
+            Tunnels.close("h1")
+            assert Tunnels.count() == 0 && Tunnels.get("h1") is .None
+            // One that dies is found out.
+            pid = Tunnels.open("h2", config_for("dev@mock-box", port))?.pid
+            std.sys.Process.kill(pid.to_u64(), 9)?
+            std.sys.Clock.sleep(std.time.millis(100))
+            assert Tunnels.get("h2") is .None && Tunnels.count() == 0
+            pid = Tunnels.open("h2", config_for("dev@mock-box", port))?.pid
+        }
+        // The layer ends what is left, and leaves no files.
+        assert (try std.sys.Process.kill(pid.to_u64(), 0)) is .Err(_)
+        for entry in std.sys.Fs.list(dir.path())? { assert !entry.name.contains("stderr") }
+    }
+}
+
+test "a tunnel that doesn't come up says why" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ssh")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let o = TunnelOptions { env: test_env(dir.path()), dir: dir.path(), ready_timeout_ms: 5_000 }
+        provide { Tunnels.Live(TunnelOptions { ssh: "${dir.path()}/none", ..o.clone() }) } {
+            assert why(try Tunnels.open("h", config_for("box", 1))) == "ssh tunnel: start ${dir.path()}/none: executable file not found"
+        }
+        put_script(dir.path(), "ssh", FAKE_SSH)?
+        provide { Tunnels.Live(o) } {
+            assert why(try Tunnels.open("h", config_for("die@box", 1)))
+                == "ssh tunnel to die@box failed: ssh exited before forward became ready: dev@box: Permission denied (publickey)."
+        }
+        provide { Tunnels.Live(TunnelOptions { ready_timeout_ms: 1_500, ..o }) } {
+            let late = why(try Tunnels.open("h", config_for("deaf@box", 1)))
+            assert late.starts_with("ssh tunnel to deaf@box failed: timed out waiting for local forward on 127.0.0.1:") && late.ends_with("(still thinking): context deadline exceeded")
+            assert Tunnels.count() == 0
+        }
+    }
+}

@@ -1,0 +1,178 @@
+/// One connection to a peer daemon: its client, its events, and the session beside it. A worker of
+/// [[Hosts.serve]] runs it from [[run_peer]] until the client is closed.
+namespace nova.hosts
+
+/// How a peer is doing, over what the database says.
+priv struct Standing {
+    status: nova.protocol.HostStatus = .Connecting,
+    latency_ms: i64 = 0,
+    last_error: str = "",
+    last_seen: Option<nova.protocol.Time> = .None,
+    active_runs: i64 = 0,
+    active_terminals: i64 = 0,
+}
+
+priv struct Peer {
+    id: str,
+    endpoint: nova.rpc.Endpoint,
+    client: nova.rpc.Client,
+    standing: std.sync.Mutex<Standing>,
+    /// The host as it was saved once connected.
+    host: std.sync.Mutex<nova.protocol.Host>,
+    /// The first subscription to the peer's events, for [[fan_in]] to take.
+    events: std.sync.Mutex<Option<nova.rpc.ClientStream>>,
+    /// Holds an item after a reconnect.
+    again: std.sync.Channel<u8>,
+    /// Set once `host` and `events` are.
+    connected: std.sync.WaitFlag,
+    /// Set once the session is ready.
+    ready: std.sync.WaitFlag,
+    /// Set once nothing of it runs any more.
+    ended: std.sync.WaitFlag,
+}
+
+priv fn peer_new(host: nova.protocol.Host, endpoint: nova.rpc.Endpoint, latency_ms: i64) -> std.sync.Shared<Peer> {
+    std.sync.Shared.new<Peer>(Peer {
+        id: host.id.clone(),
+        endpoint: endpoint.clone(),
+        client: nova.rpc.Client.new(nova.rpc.ClientConfig {}),
+        standing: std.sync.Mutex.new(Standing { latency_ms }),
+        host: std.sync.Mutex.new(host.clone()),
+        events: std.sync.Mutex.new<Option<nova.rpc.ClientStream>>(.None),
+        again: std.sync.Channel.new<u8>(1),
+        connected: std.sync.WaitFlag.new(),
+        ready: std.sync.WaitFlag.new(),
+        ended: std.sync.WaitFlag.new(),
+    })
+}
+
+priv fn peer_release(move p: std.sync.Shared<Peer>) { std.sync.Shared.release_with<Peer>(move p) { move p => peer_end(move p) } }
+
+priv fn peer_end(move p: Peer) {
+    let Peer { id: _, endpoint: _, client, standing, host, events, again, connected, ready, ended } = move p
+    let _ = std.sync.Mutex.into_inner(move standing)
+    let _ = std.sync.Mutex.into_inner(move host)
+    drop_stream(std.sync.Mutex.into_inner(move events))
+    client.release()
+    std.sync.Channel.release(move again)
+    connected.close()
+    ready.close()
+    ended.close()
+}
+
+/// Closes the connection and waits until nothing of it runs, whatever happens to the calling task.
+priv fn peer_stop(p: Peer) {
+    p.client.close()
+    while !p.ended.wait_timeout(1_000_000_000) {}
+}
+
+/// Keeps a peer's standing up to date and tells clients when it changes.
+priv layer PeerWatch(p: Peer): nova.rpc.ClientEvents needs { HostHooks, std.sys.Clock } {
+    fn state_changed(s: nova.rpc.ClientState) {
+        let status: nova.protocol.HostStatus = match s { .Connected => .Online, .Connecting | .Reconnecting => .Connecting, .Disconnected => .Offline }
+        let now = nova.protocol.Time.now()
+        let changed = p.standing.with { mut at =>
+            let changed = at.status != status
+            at.status = status.clone()
+            if status is .Online {
+                at.last_seen = .Some(now)
+                at.last_error = ""
+            }
+            changed
+        }
+        if changed { hint_host(.Update, p.id) }
+    }
+    fn reconnected() { let _ = p.again.try_send(0) }
+}
+
+priv bundle Dialing = { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+
+/// Connects and stays connected until the client is closed or the task cancelled.
+priv fn run_peer(p: Peer) needs { HostHooks, Dialing } {
+    provide { nova.rpc.Bootstrap.Static(p.endpoint.clone()), PeerWatch(p) } {
+        scope {
+            let all = std.tasks.scope_token()
+            let events = fork { fan_in(p) }
+            let session = fork { hold_session(p) }
+            let _ = try p.client.run()
+            all.cancel()
+            events.join_ok()
+            session.join_ok()
+        }
+    }
+    p.ready.notify_all()
+    p.ended.notify_all()
+}
+
+priv fn hold_session(p: Peer) needs { HostHooks } {
+    if !p.connected.wait_cancel(.None) { return }
+    let host = p.host.with { mut h => h.clone() }
+    HostHooks.peer_session(host, p.client, p.ready)
+    p.ready.notify_all()
+}
+
+/// Passes the peer's events on, each with its host's id. After a reconnect it asks for what it missed.
+priv fn fan_in(p: Peer) needs { HostHooks, std.sys.Clock } {
+    if !p.connected.wait_cancel(.None) { return }
+    let last: i64 = 0
+    let stream = p.events.with { mut s => std.mem.replace<Option<nova.rpc.ClientStream>>(mut s, .None) }
+    loop {
+        if move std.mem.replace<Option<nova.rpc.ClientStream>>(mut stream, .None) is .Some(s) {
+            while (try nova.client.next_item<nova.protocol.RealtimeEvent>(s)) is .Ok(.Some(ev)) {
+                last = std.num.max<i64>(last, event_seq(ev))
+                HostHooks.event(from_host(ev, p.id))
+            }
+            s.close()
+        }
+        loop {
+            let _ = p.again.recv_timeout(1_000_000_000)
+            if std.tasks.scope_cancelled() || p.client.state() is .Connected { break }
+        }
+        if std.tasks.scope_cancelled() { break }
+        match move (try nova.client.subscribe_events(p.client, nova.protocol.SubscribeEventsParams { after_seq: last })) {
+            .Err(_) => (),
+            .Ok(s) => {
+                drop_stream(std.mem.replace<Option<nova.rpc.ClientStream>>(mut stream, .Some(move s)))
+                // The peer replays only so many missed events, so clients read its threads again too.
+                hint(nova.protocol.TABLE_THREADS, .Update, "", p.id)
+            },
+        }
+    }
+    drop_stream(move stream)
+}
+
+priv fn drop_stream(move s: Option<nova.rpc.ClientStream>) { if move s is .Some(old) { old.close() } }
+
+priv fn event_seq(ev: nova.protocol.RealtimeEvent) -> i64 {
+    let a = match ev.hint { .Some(h) => h.seq, .None => 0 }
+    let b = match ev.delta { .Some(d) => d.seq, .None => 0 }
+    std.num.max<i64>(a, b)
+}
+
+priv fn from_host(ev: nova.protocol.RealtimeEvent, id: str) -> nova.protocol.RealtimeEvent {
+    let out = ev.clone()
+    if ev.hint is .Some(h) {
+        let mine = h.clone()
+        mine.scopes.host_id = id.clone()
+        out.hint = .Some(mine)
+    }
+    if ev.delta is .Some(d) {
+        let mine = d.clone()
+        mine.host_id = id.clone()
+        out.delta = .Some(mine)
+    }
+    out
+}
+
+/// Tells clients that something of a host changed.
+priv fn hint(table: str, op: nova.protocol.HintOp, entity_id: str, host_id: str) needs { HostHooks, std.sys.Clock } {
+    HostHooks.event(nova.protocol.RealtimeEvent {
+        r#type: .Hint,
+        hint: .Some(nova.protocol.HintEvent {
+            table: table.clone(), op: op.clone(), entity_id: entity_id.clone(), scopes: nova.protocol.HintScopes { host_id: host_id.clone() },
+            timestamp: nova.protocol.Time.now(),
+        }),
+    })
+}
+
+priv fn hint_host(op: nova.protocol.HintOp, id: str) needs { HostHooks, std.sys.Clock } { hint(nova.protocol.TABLE_HOSTS, op, id, id) }

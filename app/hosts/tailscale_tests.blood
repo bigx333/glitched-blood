@@ -1,0 +1,135 @@
+namespace nova.hosts
+
+priv const SAMPLE: str = r#"{
+    "BackendState": "Running",
+    "Self": {"ID":"self-node","HostName":"macbook-pro","DNSName":"macbook-pro.tail1234.ts.net.","TailscaleIPs":["100.64.0.1"],"OS":"macos","Online":true},
+    "Peer": {
+        "peer-gpu": {"ID":"node-gpu","HostName":"gpu-box","DNSName":"gpu-box.tail1234.ts.net.","TailscaleIPs":["100.64.0.10","fd7a:115c:a1e0::10"],"OS":"linux","Online":true},
+        "peer-offline": {"ID":"node-off","HostName":"sleepy-laptop","DNSName":"sleepy-laptop.tail1234.ts.net.","TailscaleIPs":["100.64.0.11"],"OS":"macos","Online":false},
+        "peer-alpha": {"HostName":"","DNSName":"alpha-dev.tail1234.ts.net.","TailscaleIPs":["100.64.0.5"," "],"OS":"linux","Online":true}
+    }
+}"#
+
+test "tailscale's status gives the peers online by name, and a warning when it is off" {
+    let s = parse_tailscale_status(SAMPLE)?
+    assert s.warning == "" && s.self_dns_name == "macbook-pro.tail1234.ts.net" && s.self_ips == ["100.64.0.1"] && s.peers.len() == 2
+    assert s.peers[0] == nova.protocol.TailscalePeer { id: "peer-alpha", host_name: "alpha-dev", dns_name: "alpha-dev.tail1234.ts.net", tailscale_ips: ["100.64.0.5"], os: "linux", online: true }
+    assert s.peers[1].id == "node-gpu" && s.peers[1].tailscale_ips.len() == 2
+    assert parse_tailscale_status(r#"{"BackendState":"NeedsLogin","Peer":{}}"#)?.warning == "tailscale is not logged in"
+    assert parse_tailscale_status(r#"{"BackendState":"Stopped","Peer":null}"#)?.warning == "tailscale is stopped"
+    assert parse_tailscale_status(r#"{"BackendState":"Starting"}"#)?.warning == "tailscale state: Starting"
+    assert parse_tailscale_status(" ")?.warning == "tailscale returned empty status"
+    assert (try parse_tailscale_status("{")) is .Err(_)
+}
+
+test "tailscale is looked for in the usual places" {
+    assert tailscale_candidates("darwin", "/Users/alice") == [
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/Users/alice/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale",
+    ]
+    assert tailscale_candidates("darwin", "").len() == 3 && tailscale_candidates("linux", "/home/alice") == ["/usr/bin/tailscale", "/usr/local/bin/tailscale"]
+    assert tailscale_candidates("windows", "").is_empty()
+}
+
+/// Options that find only what is in `dir`.
+priv fn only_in(dir: str, move candidates: Vec<str>) -> TailscaleOptions {
+    TailscaleOptions { env: nova.git.HostEnv { vars: [("PATH", "$dir/bin:/usr/bin:/bin"), ("HOME", dir.clone())] }, candidates: .Some(candidates) }
+}
+
+test "the program given comes first, then PATH, then a candidate that can run" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        std.sys.Fs.make_dir_all("$d/a-directory")?
+        std.sys.Fs.make_dir_all("$d/bin")?
+        nova.lifecycle.write_file_atomic("$d/plain", "#!/bin/sh\n", 0o644)?
+        put_script(d, "app", "#!/bin/sh\n")?
+        std.sys.Fs.symlink("$d/app", "$d/link")?
+        let o = only_in(d, ["$d/missing", "$d/plain", "$d/a-directory", "$d/link", "$d/app"])
+        assert find_tailscale(o) == .Some("$d/link")
+        put_script(d, "bin/tailscale", "#!/bin/sh\n")?
+        assert find_tailscale(o) == .Some("$d/bin/tailscale")
+        assert find_tailscale(TailscaleOptions { binary: " /custom/tailscale ", ..o.clone() }) == .Some("/custom/tailscale")
+    }
+}
+
+/// A `tailscale` that runs `body`, found through the candidates.
+priv fn with_tailscale(dir: str, body: str) -> TailscaleOptions needs { std.sys.Fs, std.sys.Random } fails { nova.lifecycle.Error } {
+    put_script(dir, "Tailscale", "#!/bin/sh\n[ \"$$1 $$2\" = 'status --json' ] || exit 2\n$body\n")?
+    only_in(dir, ["$dir/Tailscale"])
+}
+
+test "a missing, failing or slow tailscale is a warning that leaks nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.test.TempDir.with_prefix("ts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let none = discover_tailscale(only_in(d, []))?
+        assert none.peers.items.is_empty() && !none.peers.is_nil && none.warning == "Tailscale not installed (checked PATH and Tailscale.app)"
+        assert discover_tailscale(TailscaleOptions { binary: "/nonexistent/tailscale", ..only_in(d, []) })?.warning == NOT_INSTALLED
+        let cases = [
+            ("echo 'Logged out. Log in at https://login.example/secret' >&2; exit 1", "tailscale is not logged in"),
+            ("echo 'failed to connect to local tailscaled' >&2; exit 1", "tailscale daemon is not running"),
+            ("echo 'Permission denied' >&2; exit 1", "tailscale permission denied"),
+            ("echo 'secret trouble' >&2; exit 1", "tailscale unavailable"),
+            ("echo '{\"BackendState\":\"Stopped\"}'; exit 1", "tailscale is stopped"),
+        ]
+        for (body, warning) in cases { assert discover_tailscale(with_tailscale(d, body)?)?.warning == warning }
+        assert discover_tailscale(TailscaleOptions { timeout_ms: 200, ..with_tailscale(d, "sleep 5")? })?.warning == "tailscale status timed out"
+        assert (try discover_tailscale(with_tailscale(d, "echo '{'")?)) is .Err(_)
+        let ok = discover_tailscale(with_tailscale(d, "cat <<'JSON'\n$SAMPLE\nJSON")?)?
+        assert ok.warning == "" && ok.total_online_peers == 2 && ok.peers.items.len() == 2 && ok.nova_peers_count == 0 && http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+priv fn peer_json(name: str, ip: str) -> str {
+    "\"$name\":{\"ID\":\"$name\",\"HostName\":\"$name\",\"DNSName\":\"$name.tail1234.ts.net.\",\"TailscaleIPs\":[\"$ip\"],\"OS\":\"linux\",\"Online\":true}"
+}
+
+priv fn answers(url: str, health: nova.protocol.HealthStatus) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on(.Get, .Url { url: "$url/healthz" }, 200, nova.protocol.encode(health))
+}
+
+priv fn names(r: nova.protocol.HostDiscoverTailscaleResult) -> str { std.text.join([p.host_name.clone() for p in r.peers.items], " ") }
+
+test "peers ready to pair come first, then other daemons, and the counts are of all" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.test.TempDir.with_prefix("ts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let peers: Vec<str> = [
+            peer_json("zeta-nas", "100.64.0.10"), peer_json("beta-nova", "100.64.0.11"), peer_json("zulu-pair", "100.64.0.12"),
+            peer_json("alpha-pair", "100.64.0.13"), peer_json("alpha-nova", "100.64.0.14"),
+        ]
+        let o = with_tailscale(dir.path(), "cat <<'JSON'\n{\"BackendState\":\"Running\",\"Peer\":{${std.text.join(peers, ",")}}}\nJSON")?
+        let until = nova.protocol.Time.parse("2030-01-02T03:04:05Z")?
+        answers("http://100.64.0.11:28480", .{ ready: true, host_id: "host-beta", version: "0.3.0" })
+        answers("http://100.64.0.14:28480", .{ ready: true, host_id: "host-alpha" })
+        answers("http://100.64.0.12:28480", .{ ready: true, host_id: "host-zulu", pairing_mode: true })
+        answers("http://100.64.0.13:28480", .{ ready: true, host_id: "host-alpha-pair", pairing_mode: true, pairing_expires_at: .Some(until) })
+        let pairing = discover_tailscale(TailscaleOptions { pairing_only: true, ..o.clone() })?
+        assert pairing.total_online_peers == 5 && pairing.nova_peers_count == 4 && pairing.pairing_peers_count == 2 && names(pairing) == "alpha-pair zulu-pair"
+        assert pairing.peers.items[0].pairing_expires_at == .Some(until) && pairing.peers.items[0].nova_host_id == "host-alpha-pair"
+        assert names(discover_tailscale(TailscaleOptions { nova_only: true, ..o.clone() })?) == "alpha-pair zulu-pair alpha-nova beta-nova"
+        let all = discover_tailscale(TailscaleOptions { probe_nova: true, ..o })?
+        assert names(all) == "alpha-pair zulu-pair alpha-nova beta-nova zeta-nas" && !all.peers.items[4].nova_detected
+    }
+}
+
+test "a daemon is also found on port 3773 and behind the machine's https name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.test.TempDir.with_prefix("ts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let peers = "${peer_json("praetor", "100.64.0.21")},${peer_json("vps-serve", "fd7a::22")}"
+        let o = with_tailscale(dir.path(), "cat <<'JSON'\n{\"BackendState\":\"Running\",\"Peer\":{$peers}}\nJSON")?
+        answers("http://100.64.0.21:3773", .{ ready: true, host_id: "host-praetor", pairing_mode: true })
+        answers("https://praetor.tail1234.ts.net", .{ ready: true, host_id: "host-praetor" })
+        answers("https://vps-serve.tail1234.ts.net", .{ ready: true, host_id: "host-vps" })
+        answers("http://[fd7a::22]:28480", .{ ready: false })
+        let r = discover_tailscale(TailscaleOptions { nova_only: true, ..o.clone() })?
+        assert names(r) == "praetor vps-serve" && r.peers.items[0].http_url == "http://100.64.0.21:3773" && r.peers.items[0].pairing_mode
+        assert r.peers.items[1].http_url == "https://vps-serve.tail1234.ts.net" && r.peers.items[1].ws_url == "wss://vps-serve.tail1234.ts.net/ws"
+        // A given port is the only one.
+        assert discover_tailscale(TailscaleOptions { nova_only: true, port: 9, ..o })?.peers.items.is_empty()
+    }
+}

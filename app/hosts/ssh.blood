@@ -1,0 +1,314 @@
+/// SSH tunnels: one `ssh -N -L` for each host, from a port on this machine to the daemon's on the
+/// other. They use the user's own SSH configuration and agent. Closing a tunnel ends only the local
+/// `ssh`, never the daemon it leads to.
+namespace nova.hosts
+
+priv const MAX_SSH_STDERR: u64 = 8_192
+/// How often a starting tunnel is tried.
+priv const POLL_NS: u64 = 25_000_000
+/// How long `ssh` gets to end by itself.
+priv const GRACE_NS: u64 = 1_500_000_000
+
+@derive(Eq, Show)
+pub struct TunnelInfo {
+    pub host_id: str = "",
+    pub target: str = "",
+    pub local_port: i64 = 0,
+    pub remote_port: i64 = 0,
+    pub http_url: str = "",
+    pub ws_url: str = "",
+    pub pid: i64 = 0,
+    pub started_at: nova.protocol.Time = nova.protocol.Time {},
+}
+
+pub struct TunnelOptions {
+    /// What `ssh` inherits, and whose `PATH` it is found on.
+    pub env: nova.git.HostEnv,
+    /// Where what `ssh` prints is kept while it runs: the daemon's data directory.
+    pub dir: str,
+    pub ssh: str = "ssh",
+    pub ready_timeout_ms: u64 = 10_000,
+}
+
+/// Fails for a target or file that `ssh` could take for an option, for control characters, and for
+/// ports out of range.
+pub fn validate_ssh(c: nova.protocol.HostSSHConfig) fails { Error } {
+    if has_control(c.target) { fail .InvalidSsh("target contains control characters") }
+    let target = c.target.trim()
+    if target.len() == 0 { fail .InvalidSsh("target is required") }
+    if target.starts_with("-") { fail .InvalidSsh("target must not start with '-'") }
+    if target.contains(" ") || target.contains("\t") { fail .InvalidSsh("target must not contain whitespace") }
+    if has_control(c.identity_file) { fail .InvalidSsh("identityFile contains control characters") }
+    if c.identity_file.trim().starts_with("-") { fail .InvalidSsh("identityFile must not start with '-'") }
+    if c.port < 0 || c.port > 65_535 { fail .InvalidSsh("port ${c.port} out of range") }
+    if c.remote_port < 0 || c.remote_port > 65_535 { fail .InvalidSsh("remotePort ${c.remote_port} out of range") }
+}
+
+priv fn has_control(s: str) -> bool { s.contains("\r") || s.contains("\n") || s.contains("\0") }
+
+/// `c` with its texts trimmed and the port filled in.
+priv fn tidy_ssh(c: nova.protocol.HostSSHConfig) -> nova.protocol.HostSSHConfig {
+    nova.protocol.HostSSHConfig {
+        target: c.target.trim(),
+        identity_file: c.identity_file.trim(),
+        remote_port: if c.remote_port <= 0 { DEFAULT_REMOTE_PORT } else { c.remote_port },
+        ..c.clone()
+    }
+}
+
+/// The arguments that forward `127.0.0.1:local_port` to the daemon on the other machine.
+pub fn ssh_args(local_port: i64, config: nova.protocol.HostSSHConfig) -> Vec<str> {
+    let c = tidy_ssh(config)
+    let args: Vec<str> = [
+        "-N", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+    ]
+    if c.port > 0 {
+        args.push("-p")
+        args.push("${c.port}")
+    }
+    if c.identity_file.len() > 0 {
+        args.push("-i")
+        args.push(c.identity_file.clone())
+    }
+    args.push("-L")
+    args.push("127.0.0.1:$local_port:127.0.0.1:${c.remote_port}")
+    args.push("--")
+    args.push(c.target.clone())
+    args
+}
+
+priv fn same_route(a: nova.protocol.HostSSHConfig, b: nova.protocol.HostSSHConfig) -> bool {
+    a.target == b.target && a.port == b.port && a.identity_file == b.identity_file && a.remote_port == b.remote_port
+}
+
+priv linear struct Tunnel {
+    info: TunnelInfo,
+    config: nova.protocol.HostSSHConfig,
+    child: std.sys.IoChild,
+    /// Where `ssh` writes its errors. The file has no name any more.
+    log: std.os.Fd,
+}
+
+priv struct TunnelTable { rows: Vec<Tunnel> }
+
+pub shareable service Tunnels {
+    /// The host's tunnel. One that runs with the same settings is used again.
+    fn open(host_id: str, config: nova.protocol.HostSSHConfig) -> TunnelInfo fails { Error }
+    /// The host's tunnel, if it runs.
+    fn get(host_id: str) -> Option<TunnelInfo>
+    /// How many tunnels run.
+    fn count() -> u64
+    /// Ends the host's `ssh`, if there is one.
+    fn close(host_id: str)
+}
+
+/// Runs the real `ssh`. Its tunnels end with the layer.
+pub layer Tunnels.Live(options: TunnelOptions): Tunnels
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let table: std.sync.Mutex<TunnelTable> = new_table()
+    defer end_table(move table)
+
+    fn open(host_id: str, config: nova.protocol.HostSSHConfig) -> TunnelInfo fails { Error } { open_tunnel(table, options, host_id.trim(), config)? }
+    fn get(host_id: str) -> Option<TunnelInfo> { table.with { mut t => running(mut t, host_id.trim()) } }
+    fn count() -> u64 { table.with { mut t => count_running(mut t) } }
+    fn close(host_id: str) { if move table.with({ mut t => take_tunnel(mut t, host_id.trim()) }) is .Some(old) { end_tunnel(move old) } }
+}
+
+priv fn new_table() -> std.sync.Mutex<TunnelTable> { std.sync.Mutex.new(TunnelTable { rows: Vec.new_linear<Tunnel>() }) }
+
+priv fn end_table(move table: std.sync.Mutex<TunnelTable>) needs { std.sys.Process, std.sys.Fs } {
+    let TunnelTable { rows } = std.sync.Mutex.into_inner(move table)
+    for t in move rows { end_tunnel(move t) }
+}
+
+priv fn tunnel_index(t: TunnelTable, host_id: str) -> Option<u64> {
+    for i in 0..t.rows.len() { if t.rows[i].info.host_id == host_id { return .Some(i) } }
+    .None
+}
+
+priv fn take_tunnel(mut t: TunnelTable, host_id: str) -> Option<Tunnel> {
+    let i = tunnel_index(t, host_id) ?? return .None
+    (try t.rows.remove(i)).ok()
+}
+
+priv fn is_running(mut t: Tunnel) -> bool needs { std.sys.Fs } {
+    // Nobody reads what a tunnel says once it is up.
+    if (std.sys.Fs.size(t.log) ?? 0) > 65_536 { let _ = try std.sys.Fs.truncate(t.log, 0) }
+    (try t.child.try_wait()) is .Ok(.None)
+}
+
+priv fn running(mut t: TunnelTable, host_id: str) -> Option<TunnelInfo> needs { std.sys.Fs } {
+    let i = tunnel_index(t, host_id) ?? return .None
+    if is_running(mut t.rows[i]) { .Some(t.rows[i].info.clone()) } else { .None }
+}
+
+priv fn count_running(mut t: TunnelTable) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for i in 0..t.rows.len() { if is_running(mut t.rows[i]) { n += 1 } }
+    n
+}
+
+/// Asks `ssh` to end, then makes it.
+priv fn end_tunnel(move t: Tunnel) needs { std.sys.Process, std.sys.Fs } {
+    let Tunnel { info: _, config: _, child, log } = move t
+    end_child(move child)
+    std.sys.close_quiet(move log)
+}
+
+priv fn end_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    if (try child.try_wait()) is .Ok(.None) {
+        let _ = try std.sys.Process.kill(child.pid().to_u64(), 15)
+        let _ = try child.wait_within(GRACE_NS)
+    }
+    std.sys.IoChild.abort(move child)
+}
+
+/// A free port on this machine. Nothing holds it, so `ssh` has to be quick.
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    let port = try std.sys.Net.local_port(fd)
+    std.sys.Net.close_quiet(move fd)
+    port?
+}
+
+/// The file `program` names on `env`'s `PATH`, or itself if it has a directory.
+priv fn find_program(env: nova.git.HostEnv, program: str) -> Option<str> needs { std.sys.Fs } {
+    if program.contains("/") { return if is_program(program) { .Some(program.clone()) } else { .None } }
+    for dir in env.get("PATH").split(":") {
+        let path = std.path.join(dir, program)
+        if dir.starts_with("/") && is_program(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// Whether `path` leads to a file that may be run.
+priv fn is_program(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(st) => st.kind is .File && st.mode & 0o111 != 0,
+        .Err(_) => false,
+    }
+}
+
+priv fn env_list(env: nova.git.HostEnv) -> Vec<str> {
+    let out: Vec<str> = []
+    for (name, value) in env.vars { out.push("$name=$value") }
+    out
+}
+
+priv linear enum Found { Use(TunnelInfo), Replace(Tunnel), Nothing }
+
+priv fn look_up(mut t: TunnelTable, host_id: str, config: nova.protocol.HostSSHConfig) -> Found needs { std.sys.Fs } {
+    if tunnel_index(t, host_id) is .Some(i) {
+        if is_running(mut t.rows[i]) && same_route(t.rows[i].config, config) { return .Use(t.rows[i].info.clone()) }
+    }
+    match move take_tunnel(mut t, host_id) { .Some(old) => .Replace(move old), .None => .Nothing }
+}
+
+priv fn open_tunnel(table: std.sync.Mutex<TunnelTable>, o: TunnelOptions, host_id: str, config: nova.protocol.HostSSHConfig) -> TunnelInfo
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    if host_id.len() == 0 { fail .Other("ssh tunnel: hostID is required") }
+    validate_ssh(config)?
+    let c = tidy_ssh(config)
+    match move table.with({ mut t => look_up(mut t, host_id, c) }) {
+        .Use(info) => return info,
+        .Replace(old) => end_tunnel(move old),
+        .Nothing => (),
+    }
+    let t = start_tunnel(o, host_id, c)?
+    let info = t.info.clone()
+    // Two callers may have opened one at once.
+    let other = table.with { mut all =>
+        let other = take_tunnel(mut all, host_id)
+        all.rows.push_linear(move t)
+        other
+    }
+    if move other is .Some(old) { end_tunnel(move old) }
+    info
+}
+
+priv fn start_tunnel(o: TunnelOptions, host_id: str, c: nova.protocol.HostSSHConfig) -> Tunnel
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    let port = free_port() catch { e => fail Error.Other("ssh tunnel: allocate local port: ${e.kind.message()}") }
+    let program = find_program(o.env, o.ssh) ?? fail Error.Other("ssh tunnel: start ${o.ssh}: executable file not found")
+    let log_path = std.path.join(o.dir, ".ssh-stderr.tmp-${std.enc.hex_str(std.sys.Random.bytes(8) ?? [])}")
+    let log = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(log_path), .CreateNew, 0o600) catch { e => fail Error.Other("ssh tunnel: open $log_path: ${e.kind.message()}") }
+    std.sys.close_quiet(move log)
+    let cmd = std.sys.command(program)
+    cmd.args = ssh_args(port.to_i64(), c)
+    cmd.env = .Some(env_list(o.env))
+    let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .File { path: log_path.clone(), append: true }, own_group: true, reset_sigpipe: true,
+    })
+    let reading = try std.sys.Fs.open(log_path, .ReadWrite)
+    let _ = try std.sys.Fs.remove(log_path)
+    let child = match move started {
+        .Ok(child) => child,
+        .Err(e) => {
+            if move reading is .Ok(fd) { std.sys.close_quiet(move fd) }
+            fail .Other("ssh tunnel: start ${o.ssh}: ${e.kind.message()}")
+        },
+    }
+    let file = match move reading {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            fail .Other("ssh tunnel: open $log_path: ${e.kind.message()}")
+        },
+    }
+    let info = TunnelInfo {
+        host_id: host_id.clone(), target: c.target.clone(), local_port: port.to_i64(), remote_port: c.remote_port, http_url: "http://127.0.0.1:$port",
+        ws_url: "ws://127.0.0.1:$port/ws", pid: child.pid().to_i64(), started_at: nova.protocol.Time.now(),
+    }
+    let t = Tunnel { info, config: c.clone(), child: move child, log: move file }
+    if (try wait_ready(mut t, port, o.ready_timeout_ms)) is .Err(e) {
+        end_tunnel(move t)
+        fail if e is .Canceled { Error.Canceled } else { Error.Other("ssh tunnel to ${c.target} failed: ${e.text()}") }
+    }
+    t
+}
+
+/// What `ssh` has said so far.
+priv fn said(t: Tunnel) -> str needs { std.sys.Fs } {
+    let text = std.bytes.Bytes.new()
+    let _ = try std.sys.Fs.read_at(t.log, 0, MAX_SSH_STDERR, mut text)
+    std.text.from_utf8_lossy(text).trim()
+}
+
+/// Waits until something answers on the local port.
+priv fn wait_ready(mut t: Tunnel, port: u16, timeout_ms: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Error } {
+    let until = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    loop {
+        let exit = try t.child.wait_within(POLL_NS)
+        if std.tasks.scope_cancelled() { fail .Canceled }
+        let why = said(t)
+        match exit {
+            .Ok(.None) => (),
+            .Ok(.Some(how)) => {
+                if why.len() == 0 { why = exit_text(how) }
+                fail .Other(if why.len() > 0 { "ssh exited before forward became ready: $why" } else { "ssh exited before forward became ready" })
+            },
+            .Err(e) => fail .Other("wait for ssh: ${e.kind.message()}"),
+        }
+        match move (try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0, nsec: 150_000_000 }))) {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return
+            },
+            .Err(_) => (),
+        }
+        if std.sys.Clock.now() >= until {
+            let more = if why.len() > 0 { " ($why)" } else { "" }
+            fail .Other("timed out waiting for local forward on 127.0.0.1:$port$more: context deadline exceeded")
+        }
+    }
+}
+
+/// How a process ended, in Go's words, or `""` if it ended well.
+priv fn exit_text(e: std.sys.Exit) -> str {
+    match e {
+        .Code { code } => if code == 0 { "" } else { "exit status $code" },
+        .Signal { number } => "signal $number",
+        .Unknown => "exit status unknown",
+    }
+}

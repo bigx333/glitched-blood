@@ -1,0 +1,416 @@
+/// The hosts this daemon knows, and its connections to them.
+namespace nova.hosts
+
+/// The id of this daemon's own entry.
+pub const LOCAL_HOST: str = "local"
+/// How long a connect waits for [[HostHooks.peer_session]].
+priv const SESSION_READY_NS: u64 = 5_000_000_000
+/// The longest wait for an answer on the way to a connection, where the original has none or its
+/// HTTP client's.
+priv const STEP_MS: u64 = 15_000
+
+pub struct HostsConfig {
+    /// This daemon's persistent id. Empty is `local`.
+    pub local_id: str = "",
+    /// What this machine is called. Empty is its hostname.
+    pub local_name: str = "",
+    pub hostname: str = "",
+    pub version: str = "",
+    pub build_id: str = "",
+    /// How long [[Hosts.try_host]] and [[Hosts.probe]] may take.
+    pub probe_timeout_ms: u64 = 8_000,
+    /// What `tailscale` is run with.
+    pub env: nova.git.HostEnv,
+}
+
+/// What [[Hosts.try_host]] found. With an `error`, `result.ok` is false and `result.error` its text.
+pub struct Tested {
+    pub result: nova.protocol.HostTestResult,
+    pub error: Option<Error> = .None,
+}
+
+pub shareable service Hosts {
+    /// Whether `id` means this daemon: empty, `local` or its own id.
+    fn is_local(id: str) -> bool
+    fn local_host() -> nova.protocol.Host
+    /// This daemon first, then the saved hosts with their live status.
+    fn list(p: nova.protocol.HostListParams) -> Vec<nova.protocol.Host> fails { Error }
+    /// By id, or else by name in any case.
+    fn get(p: nova.protocol.HostGetParams) -> nova.protocol.Host fails { Error }
+    /// Saves a host, after redeeming its pairing code if it has one.
+    fn add(p: nova.protocol.HostAddParams) -> nova.protocol.Host fails { Error }
+    fn update(p: nova.protocol.HostUpdateParams) -> nova.protocol.Host fails { Error }
+    /// Disconnects and forgets a host. Nothing on it changes.
+    fn remove(id: str) fails { Error }
+    /// Tries a saved host, or the one `p` describes, without keeping a connection.
+    fn try_host(p: nova.protocol.HostTestParams) -> Tested
+    /// Asks a host for its health without connecting to it or waking it.
+    fn probe(id: str) -> nova.protocol.HealthStatus fails { Error }
+    /// Pairs with the daemon at `address`, and gives the saved host and its new token.
+    fn redeem(address: str, code: str, name: str) -> (nova.protocol.Host, str) fails { Error }
+    fn discover_tailscale(p: nova.protocol.HostDiscoverTailscaleParams) -> nova.protocol.HostDiscoverTailscaleResult fails { Error }
+
+    /// Connects to a host unless it is connected: wakes a stopped sandbox, opens an SSH tunnel, and
+    /// checks who answers before it sends the token.
+    fn connect(id: str) -> nova.protocol.Host fails { Error }
+    /// Closes the connection and the tunnel. The remote daemon runs on.
+    fn disconnect(id: str) -> nova.protocol.Host fails { Error }
+    /// A handle to the host's client, connecting first if needed; `None` for this daemon. Release it.
+    fn peer(id: str) -> Option<nova.rpc.Client> fails { Error }
+    /// A handle to the host's client if it is connected right now. Release it.
+    fn connected_peer(id: str) -> Option<nova.rpc.Client>
+    /// Relays a call, connecting first if needed, and gives the raw JSON result. A mere refresh
+    /// ([[is_passive_method]]) doesn't wake a sleeping machine.
+    fn relay(id: str, method: str, params: str) -> str fails { Error }
+    /// Relays a streaming call. Close the stream.
+    fn relay_stream(id: str, method: str, params: str) -> nova.rpc.ClientStream fails { Error }
+
+    /// Holds connects to a host off. Use [[with_host_lock]].
+    fn lock(id: str) fails { Error }
+    fn unlock(id: str)
+    /// [[Hosts.disconnect]] for whoever holds the lock.
+    fn disconnect_held(id: str)
+
+    /// Runs the connections until [[Hosts.stop]]. Fork it once, before anything connects.
+    fn serve()
+    /// Closes every connection for good.
+    fn stop()
+}
+
+/// Runs `body` while nobody else connects to or disconnects from a host. In it, only
+/// [[Hosts.disconnect_held]] may do so: `body` can check a state first, disconnect, and then save
+/// the final one.
+@inline
+pub fn with_host_lock<T>(id: str, body: || -> T from { body } fails E) -> T needs { Hosts } fails { Error, E } {
+    Hosts.lock(id)?
+    defer Hosts.unlock(id)
+    body()?
+}
+
+/// Disconnects from a host and runs `body` before anyone can connect again, so that stopping a
+/// sandbox isn't undone halfway.
+@inline
+pub fn disconnect_and_run<T>(id: str, body: || -> T from { body } fails E) -> T needs { Hosts } fails { Error, E } {
+    Hosts.lock(id)?
+    defer Hosts.unlock(id)
+    Hosts.disconnect_held(id)
+    body()?
+}
+
+priv linear struct PeerRow { id: str, peer: std.sync.Shared<Peer> }
+
+priv linear struct LockRow {
+    id: str,
+    /// Those who wait, in turn, by ticket.
+    waiting: Vec<LockWaiter>,
+}
+
+priv linear struct LockWaiter { ticket: u64, turn: std.sync.Sink<u8> }
+
+priv struct State {
+    closed: bool = false,
+    peers: Vec<PeerRow>,
+    /// Hosts whose lock is held.
+    locks: Vec<LockRow>,
+    tickets: u64 = 0,
+    secrets: Map<str, HostSecret> = Map.new(),
+    /// The daemon each host turned out to be.
+    pinned: Map<str, str> = Map.new(),
+    /// Hosts that were given a made-up id, so theirs says nothing about who should answer.
+    made_up: Map<str, bool> = Map.new(),
+    /// Workers there are, and connections that need one.
+    workers: u64 = 0,
+    busy: u64 = 0,
+}
+
+priv struct Core {
+    config: HostsConfig,
+    state: std.sync.Mutex<State>,
+    /// Connections for the workers to run.
+    jobs: std.sync.Channel<std.sync.Shared<Peer>>,
+    /// An item for each worker to hire.
+    hire: std.sync.Channel<u8>,
+    serving: std.sync.WaitFlag,
+}
+
+priv fn core_new(config: HostsConfig) -> Core {
+    Core {
+        config: config.clone(),
+        state: std.sync.Mutex.new(State { peers: Vec.new_linear<PeerRow>(), locks: Vec.new_linear<LockRow>() }),
+        jobs: std.sync.Channel.new<std.sync.Shared<Peer>>(0),
+        hire: std.sync.Channel.new<u8>(0),
+        serving: std.sync.WaitFlag.new(),
+    }
+}
+
+priv fn core_end(move k: Core) {
+    let Core { config: _, state, jobs, hire, serving } = move k
+    let State { peers, locks, .. } = std.sync.Mutex.into_inner(move state)
+    for row in move peers {
+        let PeerRow { id: _, peer } = move row
+        peer_release(move peer)
+    }
+    for row in move locks { lock_row_end(move row) }
+    std.sync.Channel.close_drain(move jobs) { move p => peer_release(move p) }
+    std.sync.Channel.release(move hire)
+    serving.close()
+}
+
+priv fn lock_row_end(move row: LockRow) {
+    let LockRow { id: _, waiting } = move row
+    for w in move waiting {
+        let LockWaiter { ticket: _, turn } = move w
+        turn.release()
+    }
+}
+
+priv bundle Work = { nova.store.Db, HostHooks, HostSecrets, Tunnels, http.Client, Dialing }
+
+pub layer Hosts.Live(config: HostsConfig): Hosts needs { Work, std.sys.Process, std.sys.Fs } {
+    let k: Core = core_new(config)
+    defer core_end(move k)
+
+    fn is_local(id: str) -> bool { is_local(k, id) }
+    fn local_host() -> nova.protocol.Host { local_host(k) }
+    fn list(p: nova.protocol.HostListParams) -> Vec<nova.protocol.Host> fails { Error } { list_all(k, p)? }
+    fn get(p: nova.protocol.HostGetParams) -> nova.protocol.Host fails { Error } { get_one(k, p)? }
+    fn add(p: nova.protocol.HostAddParams) -> nova.protocol.Host fails { Error } { add_host(k, p)? }
+    fn update(p: nova.protocol.HostUpdateParams) -> nova.protocol.Host fails { Error } { update_host(k, p)? }
+    fn remove(id: str) fails { Error } { remove_host(k, id.trim())? }
+    fn try_host(p: nova.protocol.HostTestParams) -> Tested { test_host(k, p) }
+    fn probe(id: str) -> nova.protocol.HealthStatus fails { Error } { probe_host(k, id.trim())? }
+    fn redeem(address: str, code: str, name: str) -> (nova.protocol.Host, str) fails { Error } { redeem_code(k, address, code, name)? }
+    fn discover_tailscale(p: nova.protocol.HostDiscoverTailscaleParams) -> nova.protocol.HostDiscoverTailscaleResult fails { Error } {
+        nova.hosts.discover_tailscale(TailscaleOptions { env: k.config.env.clone(), probe_nova: p.probe_nova, pairing_only: p.pairing_only, nova_only: p.nova_only, port: p.port })?
+    }
+
+    fn connect(id: str) -> nova.protocol.Host fails { Error } { connect_host(k, id.trim(), true)? }
+    fn disconnect(id: str) -> nova.protocol.Host fails { Error } { disconnect_host(k, id.trim())? }
+    fn peer(id: str) -> Option<nova.rpc.Client> fails { Error } { peer_client(k, id.trim(), true)? }
+    fn connected_peer(id: str) -> Option<nova.rpc.Client> { live_client(k, id.trim()) }
+    fn relay(id: str, method: str, params: str) -> str fails { Error } { relay_call(k, id.trim(), method, params)? }
+    fn relay_stream(id: str, method: str, params: str) -> nova.rpc.ClientStream fails { Error } {
+        let c = peer_client(k, id.trim(), !is_passive_method(method))? ?? fail Error.LocalHost
+        HostHooks.proxy_activity(id.trim(), method)
+        let s = try c.subscribe(method, params)
+        c.release()
+        match move s { .Ok(s) => s, .Err(e) => fail peer_error("", e) }
+    }
+
+    fn lock(id: str) fails { Error } { lock_host(k, id.trim())? }
+    fn unlock(id: str) { unlock_host(k, id.trim()) }
+    fn disconnect_held(id: str) { if !is_local(k, id) { drop_connection(k, id.trim()) } }
+
+    fn serve() { serve_peers(k) }
+    fn stop() { stop_peers(k) }
+}
+
+priv fn is_local(k: Core, id: str) -> bool {
+    let at = id.trim()
+    at.len() == 0 || at == LOCAL_HOST || at == k.config.local_id.trim()
+}
+
+priv fn local_host(k: Core) -> nova.protocol.Host needs { HostHooks, std.sys.Clock } {
+    let now = nova.protocol.Time.now()
+    let s = HostHooks.local_status()
+    let c = k.config
+    nova.protocol.Host {
+        id: LOCAL_HOST.clone(), name: first_of([c.local_name.clone(), c.hostname.clone(), "This Machine"]), kind: .Local, transport: .Local, status: .Online,
+        is_local: true, enabled: true, platform: nova.git.host_os(), arch: nova.git.host_arch(), hostname: c.hostname.clone(), version: c.version.clone(),
+        build_id: c.build_id.clone(), protocol_version: nova.lifecycle.PROTOCOL_VERSION, capabilities: s.capabilities.clone(), active_runs: s.active_runs,
+        active_terminals: s.active_terminals, last_seen_at: .Some(now), created_at: now, updated_at: now,
+    }
+}
+
+// The lock of each host
+
+priv enum Turn { Mine, Wait(u64) }
+
+/// Waits for the host's lock. Who came first gets it first.
+priv fn lock_host(k: Core, id: str) fails { Error } {
+    let turn = std.sync.Channel.new<u8>(1)
+    let got = k.state.with { mut s =>
+        match lock_index(s, id) {
+            .None => {
+                s.locks.push_linear(LockRow { id: id.clone(), waiting: Vec.new_linear<LockWaiter>() })
+                Turn.Mine
+            },
+            .Some(i) => {
+                s.tickets += 1
+                s.locks[i].waiting.push_linear(LockWaiter { ticket: s.tickets, turn: turn.sink() })
+                Turn.Wait(s.tickets)
+            },
+        }
+    }
+    let mine = match got {
+        .Mine => true,
+        .Wait(ticket) => (try turn.recv()) is .Ok(_) || !k.state.with({ mut s => give_up_turn(mut s, id, ticket) }),
+    }
+    turn.release()
+    if !mine { fail .Canceled }
+}
+
+priv fn lock_index(s: State, id: str) -> Option<u64> {
+    for i in 0..s.locks.len() { if s.locks[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Leaves the queue. `false` if the lock was already handed over.
+priv fn give_up_turn(mut s: State, id: str, ticket: u64) -> bool {
+    let i = lock_index(s, id) ?? return false
+    for j in 0..s.locks[i].waiting.len() {
+        if s.locks[i].waiting[j].ticket == ticket {
+            if move (try s.locks[i].waiting.remove(j)).ok() is .Some(w) {
+                let LockWaiter { ticket: _, turn } = move w
+                turn.release()
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn unlock_host(k: Core, id: str) {
+    k.state.with { mut s =>
+        if lock_index(s, id) is .Some(i) {
+            if s.locks[i].waiting.len() > 0 {
+                if move (try s.locks[i].waiting.remove(0)).ok() is .Some(w) {
+                    let LockWaiter { ticket: _, turn } = move w
+                    let _ = turn.try_send(0)
+                    turn.release()
+                }
+            } else {
+                if move (try s.locks.remove(i)).ok() is .Some(row) { lock_row_end(move row) }
+            }
+        }
+    }
+}
+
+// The connections
+
+priv fn row_index(s: State, id: str) -> Option<u64> {
+    for i in 0..s.peers.len() { if s.peers[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Another handle to a host's connection.
+priv fn find_peer(k: Core, id: str) -> Option<std.sync.Shared<Peer>> {
+    k.state.with { mut s =>
+        match row_index(s, id) { .Some(i) => Option.Some(s.peers[i].peer.share()), .None => .None }
+    }
+}
+
+/// Takes a connection off the list, stops it and waits for its end.
+priv fn stop_peer(k: Core, id: str) {
+    let old = k.state.with { mut s =>
+        match row_index(s, id) { .Some(i) => (try s.peers.remove(i)).ok(), .None => Option.None }
+    }
+    if move old is .Some(row) {
+        let PeerRow { id: _, peer } = move row
+        peer.with { p => peer_stop(p) }
+        peer_release(move peer)
+    }
+}
+
+/// A handle to the client of a host that is connected right now.
+priv fn live_client(k: Core, id: str) -> Option<nova.rpc.Client> {
+    if is_local(k, id) { return .None }
+    let peer = find_peer(k, id)
+    match move peer {
+        .None => .None,
+        .Some(h) => {
+            let c = h.with { p => if p.client.state() is .Connected { Option.Some(p.client.share()) } else { .None } }
+            peer_release(move h)
+            c
+        },
+    }
+}
+
+priv fn is_closed(k: Core) -> bool { k.state.with { mut s => s.closed } }
+
+priv fn peer_client(k: Core, id: str, may_wake: bool) -> Option<nova.rpc.Client> needs { Work } fails { Error } {
+    if is_local(k, id) { return .None }
+    if is_closed(k) { fail .Closed }
+    if move live_client(k, id) is .Some(c) { return .Some(c) }
+    let _ = connect_host(k, id, may_wake)?
+    let peer = find_peer(k, id)
+    match move peer {
+        .Some(h) => {
+            let c = h.with { p => p.client.share() }
+            peer_release(move h)
+            .Some(c)
+        },
+        .None => fail .Other("hosts: peer $id unavailable after connect"),
+    }
+}
+
+priv fn relay_call(k: Core, id: str, method: str, params: str) -> str needs { Work } fails { Error } {
+    let c = peer_client(k, id, !is_passive_method(method))? ?? fail Error.LocalHost
+    HostHooks.proxy_activity(id, method)
+    let answer = try c.call(method, params, 0)
+    c.release()
+    match answer {
+        .Ok(json) => {
+            HostHooks.proxy_activity(id, method)
+            json.clone()
+        },
+        .Err(e) => fail peer_error("", e),
+    }
+}
+
+/// Runs one connection after another.
+priv fn work(k: Core) needs { HostHooks, Dialing } {
+    while move (try k.jobs.recv()) is .Ok(peer) {
+        peer.with { p => run_peer(p) }
+        peer_release(move peer)
+        k.state.with { mut s => s.busy -= 1 }
+    }
+}
+
+priv fn serve_peers(k: Core) needs { HostHooks, Dialing } {
+    k.serving.notify_all()
+    scope {
+        let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while (try k.hire.recv()) is .Ok(_) { hands.push_linear(fork { work(k) }) }
+        for h in move hands { h.join_ok() }
+    }
+}
+
+/// Hands a connection to a worker, hiring one if all are busy.
+priv fn start_peer(k: Core, move peer: std.sync.Shared<Peer>) fails { Error } {
+    if !k.serving.wait_cancel(.Some(2_000_000_000)) {
+        peer_release(move peer)
+        fail .Other("hosts: connections aren't being served")
+    }
+    k.state.with { mut s =>
+        s.busy += 1
+        if s.busy > s.workers {
+            s.workers += 1
+            let _ = k.hire.try_send(0)
+        }
+    }
+    match move k.jobs.try_send(move peer) {
+        .Ok(_) => (),
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            peer_release(move item)
+            k.state.with { mut s => s.busy -= 1 }
+            fail .Closed
+        },
+    }
+}
+
+priv fn stop_peers(k: Core) {
+    let rows = k.state.with { mut s =>
+        s.closed = true
+        std.mem.replace<Vec<PeerRow>>(mut s.peers, Vec.new_linear<PeerRow>())
+    }
+    // All are told first, so that they end together.
+    for i in 0..rows.len() { rows[i].peer.with { p => p.client.close() } }
+    for row in move rows {
+        let PeerRow { id: _, peer } = move row
+        peer.with { p => peer_stop(p) }
+        peer_release(move peer)
+    }
+    k.jobs.close()
+    k.hire.close()
+}

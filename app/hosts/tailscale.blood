@@ -1,0 +1,222 @@
+/// The machines on this device's Tailscale network, and which of them run a daemon.
+///
+/// It asks the `tailscale` program. Without it, or logged out, there are no peers and a warning,
+/// which never repeats what the program printed: that can hold a sign-in link.
+namespace nova.hosts
+
+priv const NOT_INSTALLED: str = "Tailscale not installed (checked PATH and Tailscale.app)"
+priv const PROBE_MS: u64 = 1_500
+priv const MAX_STATUS: u64 = 16_777_216
+
+pub struct TailscaleOptions {
+    pub env: nova.git.HostEnv,
+    /// The program, instead of looking for it.
+    pub binary: str = "",
+    /// Where to look when it isn't on `PATH`, instead of the usual places.
+    pub candidates: Option<Vec<str>> = .None,
+    pub timeout_ms: u64 = 5_000,
+    /// How long all probes may take together.
+    pub budget_ms: u64 = 2_200,
+    /// Ask each peer for its daemon. `pairing_only` and `nova_only` do too.
+    pub probe_nova: bool = false,
+    pub pairing_only: bool = false,
+    pub nova_only: bool = false,
+    /// Probe only this port.
+    pub port: i64 = 0,
+}
+
+@derive(nova.protocol.Wire)
+priv struct StatusPeer {
+    @nova.protocol.Wire(name: "ID") id: str = "",
+    @nova.protocol.Wire(name: "HostName") host_name: str = "",
+    @nova.protocol.Wire(name: "DNSName") dns_name: str = "",
+    @nova.protocol.Wire(name: "TailscaleIPs") ips: Vec<str> = [],
+    @nova.protocol.Wire(name: "OS") os: str = "",
+    @nova.protocol.Wire(name: "Online") online: bool = false,
+}
+
+@derive(nova.protocol.Wire)
+priv struct StatusAnswer {
+    @nova.protocol.Wire(name: "BackendState") state: str = "",
+    @nova.protocol.Wire(name: "Self") me: Option<StatusPeer> = .None,
+    @nova.protocol.Wire(name: "Peer") peers: Map<str, StatusPeer> = Map.new(),
+}
+
+/// What `tailscale status --json` says.
+pub struct TailscaleStatus {
+    /// Those online, by name.
+    pub peers: Vec<nova.protocol.TailscalePeer> = [],
+    pub self_dns_name: str = "",
+    pub self_ips: Vec<str> = [],
+    pub warning: str = "",
+}
+
+/// Where the program is when it isn't on `PATH`.
+pub fn tailscale_candidates(os: str, home: str) -> Vec<str> {
+    match os {
+        "darwin" => {
+            let out: Vec<str> = ["/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
+            if home.trim().len() > 0 { out.push(std.path.join(home, "Applications/Tailscale.app/Contents/MacOS/Tailscale")) }
+            out.push("/opt/homebrew/bin/tailscale")
+            out.push("/usr/local/bin/tailscale")
+            out
+        },
+        "linux" => ["/usr/bin/tailscale", "/usr/local/bin/tailscale"],
+        _ => [],
+    }
+}
+
+priv fn find_tailscale(o: TailscaleOptions) -> Option<str> needs { std.sys.Fs } {
+    if o.binary.trim().len() > 0 { return .Some(o.binary.trim()) }
+    if find_program(o.env, "tailscale") is .Some(path) { return .Some(path) }
+    for path in o.candidates.clone() ?? tailscale_candidates(nova.git.host_os(), o.env.get("HOME")) {
+        if is_program(path) { return .Some(path.clone()) }
+    }
+    .None
+}
+
+priv fn undotted(name: str) -> str {
+    let s = name.trim()
+    if s.ends_with(".") { s[0..s.len() - 1].clone() } else { s }
+}
+
+priv fn present(texts: Vec<str>) -> Vec<str> { [t.trim() for t in texts if t.trim().len() > 0] }
+
+/// Reads the output of `tailscale status --json`.
+pub fn parse_tailscale_status(text: str) -> TailscaleStatus fails { Error } {
+    let body = text.trim()
+    if body.len() == 0 { return TailscaleStatus { warning: "tailscale returned empty status" } }
+    let answer = nova.protocol.decode<StatusAnswer>(body) catch { bad => fail Error.Other("parse tailscale status: $bad") }
+    let state = answer.state.trim()
+    let me = answer.me.clone() ?? StatusPeer {}
+    let out = TailscaleStatus { self_dns_name: undotted(me.dns_name) }
+    if state.eq_ignore_ascii_case("Running") { out.self_ips = present(me.ips) } else if state.len() > 0 {
+        out.warning = match std.text.lower(state) {
+            "needslogin" | "needsmachineauth" => "tailscale is not logged in",
+            "stopped" => "tailscale is stopped",
+            "nostate" => "tailscale daemon is not initialized",
+            _ => "tailscale state: $state",
+        }
+        return out
+    }
+    for key in answer.peers.keys() {
+        let p = answer.peers.lookup(key) ?? continue
+        let id = first_of([p.id.clone(), key.clone()])
+        if !p.online || (me.id.trim().len() > 0 && id == me.id.trim()) { continue }
+        let dns_name = undotted(p.dns_name)
+        let short: str = dns_name[0..dns_name.find(".") ?? dns_name.len()].clone()
+        out.peers.push(nova.protocol.TailscalePeer {
+            id, host_name: first_of([p.host_name.clone(), short]), dns_name, tailscale_ips: present(p.ips), os: p.os.trim(), online: true,
+        })
+    }
+    out.peers.sort_by { a, b => by_name(a, b) }
+    out
+}
+
+priv fn by_name(a: nova.protocol.TailscalePeer, b: nova.protocol.TailscalePeer) -> std.Ordering {
+    let host = std.text.lower(a.host_name).cmp(std.text.lower(b.host_name))
+    if !(host is .Equal) { return host }
+    let dns = std.text.lower(a.dns_name).cmp(std.text.lower(b.dns_name))
+    if dns is .Equal { a.id.cmp(b.id) } else { dns }
+}
+
+/// What the program's complaint means, if it is one that isn't a fault.
+priv fn known_complaint(stderr: str) -> Option<str> {
+    let s = std.text.lower(stderr)
+    if s.contains("logged out") || s.contains("needs login") || s.contains("not logged in") { return .Some("tailscale is not logged in") }
+    if s.contains("failed to connect to local tailscaled") || s.contains("is tailscaled running") || s.contains("tailscale is stopped") {
+        return .Some("tailscale daemon is not running")
+    }
+    if s.contains("permission denied") || s.contains("access denied") { return .Some("tailscale permission denied") }
+    .None
+}
+
+/// Runs `tailscale status --json` and reads it. The flag says whether the peers may be probed.
+priv fn read_status(o: TailscaleOptions) -> (TailscaleStatus, bool) needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let program = find_tailscale(o) ?? return (TailscaleStatus { warning: NOT_INSTALLED }, false)
+    let cmd = std.sys.command(program)
+    cmd.args = ["status", "--json"]
+    cmd.env = .Some(env_list(o.env))
+    cmd.stderr = .Capture
+    cmd.timeout_ns = o.timeout_ms * 1_000_000
+    let ran = std.sys.run_bytes(cmd, MAX_STATUS) catch {
+        e => return (TailscaleStatus {
+            warning: match e.kind { .NotFound => NOT_INSTALLED, .TimedOut => "tailscale status timed out", .Denied => "tailscale permission denied", _ => "tailscale unavailable" },
+        }, false),
+    }
+    if std.tasks.scope_cancelled() { fail .Canceled }
+    let text = std.text.from_utf8_lossy(ran.stdout)
+    if exit_text(ran.status).len() == 0 && !ran.timed_out { return (parse_tailscale_status(text)?, true) }
+    let warning = known_complaint(std.text.from_utf8_lossy(ran.stderr)) ?? ""
+    if warning.len() == 0 && ran.timed_out { warning = "tailscale status timed out" }
+    if warning.len() == 0 {
+        // Some versions print the status and fail all the same.
+        if text.trim().starts_with("{") && (try parse_tailscale_status(text)) is .Ok(s) { return (s, false) }
+        warning = "tailscale unavailable"
+    }
+    (TailscaleStatus { warning }, false)
+}
+
+/// One place a peer's daemon may be.
+priv struct Target { peer: u64, http: str, ws: str }
+
+priv fn targets_of(peers: Vec<nova.protocol.TailscalePeer>, port: i64) -> Vec<Target> {
+    let out: Vec<Target> = []
+    for i in 0..peers.len() {
+        let p = peers[i]
+        let addr = p.tailscale_ips.get_cloned(0) ?? p.dns_name.clone()
+        if addr.len() == 0 { continue }
+        let host = if addr.contains(":") && !addr.starts_with("[") { "[$addr]" } else { addr }
+        let ports: Vec<i64> = if port > 0 { [port] } else { [DEFAULT_REMOTE_PORT, 3_773] }
+        for at in ports {
+            out.push(Target { peer: i, http: "http://$host:$at", ws: "ws://$host:$at/ws" })
+        }
+        if port <= 0 && p.dns_name.len() > 0 { out.push(Target { peer: i, http: "https://${p.dns_name}", ws: "wss://${p.dns_name}/ws" }) }
+    }
+    out
+}
+
+priv fn probe_target(t: Target, until: u64) -> Option<nova.protocol.HealthStatus> needs { http.Client, std.sys.Clock } {
+    let left = std.u64.saturating_sub(until, std.sys.Clock.now()) / 1_000_000
+    if left == 0 { return .None }
+    let got = probe_healthz(t.http, false, Map.new(), std.num.min<u64>(left, PROBE_MS)) ?? return .None
+    if got.health.ready { .Some(got.health) } else { .None }
+}
+
+/// Finds the peers' daemons, all at once, so that one that never answers costs the others nothing.
+priv fn probe_peers(mut peers: Vec<nova.protocol.TailscalePeer>, o: TailscaleOptions) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let until = std.sys.Clock.now() + o.budget_ms * 1_000_000
+    let targets = targets_of(peers, o.port)
+    let answers = std.tasks.for_n_bounded(targets.len(), 16) { i => probe_target(targets[i], until) }
+    for i in 0..targets.len() {
+        let h = answers[i].clone() ?? continue
+        let at = targets[i].peer
+        // The first target that answers is the best one.
+        if peers[at].nova_detected { continue }
+        peers[at] = nova.protocol.TailscalePeer {
+            nova_detected: true, nova_host_id: h.host_id.clone(), http_url: targets[i].http.clone(), ws_url: targets[i].ws.clone(), version: h.version.clone(),
+            pairing_mode: h.pairing_mode, pairing_expires_at: h.pairing_expires_at.clone(), ..peers[at].clone()
+        }
+    }
+}
+
+priv fn tier(p: nova.protocol.TailscalePeer) -> u64 { if !p.nova_detected { 2 } else if p.pairing_mode { 0 } else { 1 } }
+
+/// The peers online: those ready to pair first, then other daemons, then the rest. The counts are of
+/// all peers, also with a filter.
+pub fn discover_tailscale(o: TailscaleOptions) -> nova.protocol.HostDiscoverTailscaleResult
+    needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let (status, live) = read_status(o)?
+    let peers = status.peers.clone()
+    let out = nova.protocol.HostDiscoverTailscaleResult { self_dns_name: status.self_dns_name.clone(), self_ips: status.self_ips.clone(), warning: status.warning.clone() }
+    if live {
+        out.total_online_peers = peers.len().to_i64()
+        if (o.probe_nova || o.pairing_only || o.nova_only) && !peers.is_empty() { probe_peers(mut peers, o) }
+        out.nova_peers_count = peers.filter({ p => p.nova_detected }).len().to_i64()
+        out.pairing_peers_count = peers.filter({ p => tier(p) == 0 }).len().to_i64()
+        peers.sort_by { a, b => if tier(a) == tier(b) { by_name(a, b) } else { tier(a).cmp(tier(b)) } }
+        if o.pairing_only { peers = peers.filter { p => tier(p) == 0 } } else if o.nova_only { peers = peers.filter { p => p.nova_detected } }
+    }
+    out.peers = nova.protocol.List { items: peers, is_nil: false }
+    out
+}
