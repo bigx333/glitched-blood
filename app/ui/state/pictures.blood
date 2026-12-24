@@ -1,0 +1,314 @@
+/// Pictures in views. An area asks for what it shows in `sync`, and draws what `picture` gives:
+///
+/// ```blood
+/// // in `sync`, for each picture in view; asking again costs a look-up
+/// let key = app.want_picture(.Attachment { id: a.id.clone(), path: "" }, nova.ui.state.THUMBNAIL)
+/// // in a view
+/// match app.picture(key) {
+///     .Ready { image, .. } => v.image("thumb", ui.Size { w: 56.0, h: 56.0 }, image),
+///     .Loading | .None => t.spinner(mut v, "busy", 18.0, t.p.accent),
+///     .Failed(why) => t.text(mut v, "why", why, .{ style: .Small }),
+/// }
+/// ```
+///
+/// A job fetches and decodes; the window uploads the pixels before the next frame. Never keep an
+/// `ImageId`: once a picture has gone, its number is another's.
+namespace nova.ui.state
+
+/// Where a picture comes from.
+@derive(Eq)
+pub enum PictureSource {
+    /// Of a message. `path` is its file when the hub is this Mac, else `""`.
+    Attachment { id: str, path: str },
+    /// A capture of a thread, checked against its size and digest
+    Artifact { thread_id: str, sha256: str, size: i64 },
+    Visual { id: str, version: i64 },
+    /// A file of this Mac, by its full path. It outlives a change of hub.
+    File(str),
+}
+
+/// The longest side of an attachment's preview, in pixels.
+pub const THUMBNAIL: u32 = 256
+/// The longest side of a background.
+pub const WALLPAPER: u32 = 2560
+
+/// What to draw for a picture.
+@derive(Eq)
+pub enum PictureView {
+    /// Nobody asked for it, or it has made room for others: `want_picture` brings it back.
+    None,
+    Loading,
+    /// Its size is what it would show at, in points.
+    Ready { image: ui.ImageId, w: f32, h: f32 },
+    Failed(str),
+}
+
+/// How many large pictures stay, as in the original's cache of visuals, and how many in all. The
+/// window has 256 places for images, and the theme uses some.
+priv const MAX_LARGE: u64 = 32
+priv const MAX_KEPT: u64 = 160
+priv const MAX_BYTES: u64 = 512 * 1_048_576
+/// More than this is large: twice a thumbnail's bytes.
+priv const LARGE: u64 = 524_288
+/// With this many places in use, nothing more shows until something has gone.
+priv const MAX_PLACES: u64 = 240
+
+/// How many load at once, so that few whole files are in memory together.
+priv const LOADING: u64 = 4
+/// How many of those may be attachments, which can be 64 MiB each.
+priv const LOADING_ATTACHMENTS: u64 = 2
+/// How often a load that failed is tried, the first try after this long, then twice as long each.
+priv const MAX_TRIES: u64 = 5
+priv const RETRY_AFTER: i64 = 30
+
+priv enum Shown { Waiting, Pixels(nova.ui.pictures.Pixels), Placed(ui.ImageId), Failed(str) }
+
+priv struct Kept {
+    shown: Shown = .Waiting
+    source: PictureSource
+    side: u32 = 0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    bytes: u64 = 0
+    /// When it was last asked for, by `Pictures.round`
+    used: u64 = 0
+    loading: bool = false
+    tries: u64 = 0
+    /// When it may load again; `.None` for never
+    again: Option<nova.protocol.Time> = .None
+}
+
+pub struct Pictures {
+    priv kept: Map<str, Kept> = Map.new()
+    /// Keys that wait for their turn to load, first come first served
+    priv waiting: Vec<str> = []
+    /// Images whose places the window has to free
+    priv gone: Vec<ui.ImageId> = []
+    /// Grows with every frame that is prepared. What was asked for since the last is in view.
+    priv round: u64 = 1
+}
+
+/// The key of a picture: its source and size.
+pub fn picture_key(source: PictureSource, side: u32) -> str {
+    let name = match source {
+        .Attachment { id, .. } => "attachment:$id",
+        .Artifact { sha256, .. } => "artifact:$sha256",
+        .Visual { id, version } => "visual:$id:$version",
+        .File(path) => "file:$path",
+    }
+    "$name@$side"
+}
+
+/// Asks for a picture and returns its key. Its longest side gets at most `side` pixels, or stays as
+/// it is for 0. One that failed for a reason that can pass is tried again after a while.
+pub fn AppState.want_picture(mut app: AppState, source: PictureSource, side: u32) -> str {
+    let key = picture_key(source, side)
+    let round = app.pictures.round
+    let now = app.now
+    let load = false
+    if app.pictures.kept.index_of_str_opt(key) is .Some(i) {
+        app.pictures.kept.with_value_mut(i) { mut k =>
+            k.used = round
+            load = !k.loading && k.shown is .Failed(_) && k.again is .Some(at) && at <= now
+            if load { k.loading = true }
+        }
+    } else {
+        app.pictures.kept.insert(key.clone(), Kept { source: source.clone(), side, used: round, loading: true })
+        load = true
+    }
+    if load {
+        app.pictures.waiting.push(key.clone())
+        load_waiting(mut app)
+    }
+    key
+}
+
+pub fn AppState.picture(app: AppState, key: str) -> PictureView {
+    match app.pictures.kept.get_view_str(key) {
+        .Some(k) => match k.shown {
+            .Placed(image) => .Ready { image, w: k.w, h: k.h },
+            .Failed(why) => .Failed(why.clone()),
+            .Waiting | .Pixels(_) => .Loading,
+        },
+        .None => .None,
+    }
+}
+
+/// Keeps a picture that an area decoded itself (`nova.ui.pictures.decode`, in a job) under a key
+/// of its own.
+pub fn AppState.put_picture(mut app: AppState, key: str, move result: Result<nova.ui.pictures.Pixels, nova.ui.pictures.Problem>) {
+    app.forget_picture(key)
+    app.pictures.kept.insert(key.clone(), Kept { source: .File(""), used: app.pictures.round })
+    settle_picture(mut app, key, move result)
+}
+
+/// Drops a picture, so that asking for it loads it anew: its file has changed, say.
+pub fn AppState.forget_picture(mut app: AppState, key: str) {
+    app.pictures.waiting.retain({ k => k != key })
+    if app.pictures.kept.remove(key) is .Some(k) {
+        if k.shown is .Placed(image) { app.pictures.gone.push(image) }
+        app.touch(.Pictures)
+    }
+}
+
+/// Gives a picture another key: a file's preview becomes the attachment's once it has been sent.
+pub fn AppState.rename_picture(mut app: AppState, from: str, to: str) {
+    if from == to { return }
+    let .Some(k) = app.pictures.kept.remove(from) else { return }
+    app.forget_picture(to)
+    app.pictures.kept.insert(to.clone(), k)
+    app.touch(.Pictures)
+}
+
+priv fn load_waiting(mut app: AppState) {
+    let (all, attachments): (u64, u64) = (0, 0)
+    for k in app.pictures.kept.values_view() {
+        if k.loading { all += 1; if k.source is .Attachment { .. } { attachments += 1 } }
+    }
+    // Those that wait count as loading in `kept`, but not here.
+    for key in app.pictures.waiting {
+        all -= 1
+        if app.pictures.kept.get_view_str(key) is .Some(k) { if k.source is .Attachment { .. } { attachments -= 1 } }
+    }
+    let i: u64 = 0
+    while i < app.pictures.waiting.len() && all < LOADING {
+        let key = app.pictures.waiting[i].clone()
+        let next: Option<(PictureSource, u32)> = match app.pictures.kept.get_view_str(key) { .Some(k) => .Some((k.source.clone(), k.side)), .None => .None }
+        let .Some((source, side)) = next else { let _ = app.pictures.waiting.try_remove(i); continue }
+        let heavy = source is .Attachment { .. }
+        if heavy && attachments >= LOADING_ATTACHMENTS { i += 1; continue }
+        let _ = app.pictures.waiting.try_remove(i)
+        all += 1
+        if heavy { attachments += 1 }
+        app.order(.Picture { key, source, side })
+    }
+}
+
+/// Applies what `Job.Picture` returned.
+fn picture_loaded(mut app: AppState, key: str, move result: Result<nova.ui.pictures.Pixels, nova.ui.pictures.Problem>) {
+    settle_picture(mut app, key, move result)
+    load_waiting(mut app)
+}
+
+priv fn settle_picture(mut app: AppState, key: str, move result: Result<nova.ui.pictures.Pixels, nova.ui.pictures.Problem>) {
+    // Forgotten meanwhile.
+    let .Some(k) = app.pictures.kept.remove(key) else { return }
+    k.loading = false
+    match move result {
+        .Ok(p) => {
+            k.w = p.width
+            k.h = p.height
+            k.bytes = p.rgba.len()
+            k.shown = .Pixels(p)
+        },
+        .Err(e) => {
+            k.tries += 1
+            k.again = if e.lasting || k.tries >= MAX_TRIES { .None } else { .Some(app.now.add_nanos((RETRY_AFTER << (k.tries - 1).to_i64()) * 1_000_000_000)) }
+            k.shown = .Failed(e.message)
+        },
+    }
+    app.pictures.kept.insert(key.clone(), move k)
+    app.touch(.Pictures)
+}
+
+/// Fetches and decodes a picture. Runs off the UI thread.
+priv fn fetch_picture(source: PictureSource, side: u32) -> nova.ui.pictures.Pixels needs { nova.ui.backend.Backend, nova.ui.backend.Desk } fails { nova.ui.pictures.Problem } {
+    let bytes = match source {
+        .Attachment { id, path } => attachment_bytes(id, path)?,
+        .Visual { id, version } => {
+            let d = nova.ui.backend.Backend.download_visual(id, version) catch { e => fail unreachable_picture(e) }
+            d.bytes
+        },
+        .Artifact { thread_id, sha256, size } => {
+            let d = nova.ui.backend.Backend.download_artifact(thread_id, sha256) catch { e => fail unreachable_picture(e) }
+            if d.bytes.len().to_i64() != size || std.enc.hex_32(std.crypto.sha256(d.bytes)) != sha256 { fail nova.ui.pictures.Problem { message: "artifact download failed integrity check" } }
+            d.bytes
+        },
+        .File(path) => nova.ui.backend.Desk.read_file(path, MAX_FILE) catch { e => fail nova.ui.pictures.Problem { message: "$e" } },
+    }
+    nova.ui.pictures.decode(bytes, side)?
+}
+
+priv const MAX_FILE: u64 = nova.protocol.MAX_ATTACHMENT_BYTES.to_u64()
+
+/// Reads the file when the hub is this Mac, and else, or when that fails, asks the hub.
+priv fn attachment_bytes(id: str, path: str) -> Vec<u8> needs { nova.ui.backend.Backend, nova.ui.backend.Desk } fails { nova.ui.pictures.Problem } {
+    if path != "" { if (try nova.ui.backend.Desk.read_file(path, MAX_FILE)) is .Ok(bytes) { return bytes.clone() } }
+    let d = nova.ui.backend.Backend.download_attachment(id) catch { e => fail unreachable_picture(e) }
+    d.bytes
+}
+
+priv fn unreachable_picture(e: nova.ui.backend.CallError) -> nova.ui.pictures.Problem { nova.ui.pictures.Problem { message: "$e", lasting: e.is_permanent() } }
+
+/// What `Job.Picture` does.
+fn picture_job(key: str, source: PictureSource, side: u32) -> Done needs { nova.ui.backend.Backend, nova.ui.backend.Desk } {
+    .Picture { key: key.clone(), result: try fetch_picture(source, side) }
+}
+
+/// Hands decoded pictures to the window, which `place`s each and gives its number (none when it
+/// can't), and `free`s those that have gone. Call it before each frame, with the window at hand.
+/// Returns whether a picture made room that may still be in view: then the areas have to look again.
+pub fn AppState.place_pictures(mut app: AppState, place: |[u8], u32, u32| -> ui.ImageId, free: |ui.ImageId| -> ()) -> bool {
+    for image in std.mem.replace(mut app.pictures.gone, []) { free(image) }
+    let removed = false
+    for key in app.pictures.kept.keys() {
+        let ready = match app.pictures.kept.get_view_str(key) { .Some(k) => k.shown is .Pixels(_), .None => false }
+        if !ready { continue }
+        let .Some(k) = app.pictures.kept.remove(key) else { continue }
+        loop {
+            let .Some(image) = make_room(mut app, k.bytes) else { break }
+            removed = true
+            free(image)
+        }
+        let image = ui.ImageId.none()
+        if places(app) < MAX_PLACES { if k.shown is .Pixels(p) { image = place(p.rgba, p.w, p.h) } }
+        k.shown = if image.is_none() { .Failed("There is no room for this picture") } else { .Placed(image) }
+        app.pictures.kept.insert(key.clone(), move k)
+        app.touch(.Pictures)
+    }
+    app.pictures.round += 1
+    removed
+}
+
+priv fn places(app: AppState) -> u64 {
+    let n: u64 = 0
+    for k in app.pictures.kept.values_view() { if k.shown is .Placed(_) { n += 1 } }
+    n
+}
+
+/// Drops the picture that was asked for longest ago if one of `bytes` would be too much, and gives
+/// its image. What is in view stays, even over the limits.
+priv fn make_room(mut app: AppState, bytes: u64) -> Option<ui.ImageId> {
+    let (large, count, total): (u64, u64, u64) = (0, 0, 0)
+    let round = app.pictures.round
+    let oldest: Option<(str, u64)> = .None
+    let oldest_large: Option<(str, u64)> = .None
+    for key in app.pictures.kept.keys() {
+        let .Some(k) = app.pictures.kept.get_view_str(key) else { continue }
+        if !(k.shown is .Placed(_)) { continue }
+        count += 1
+        total += k.bytes
+        if k.bytes > LARGE { large += 1 }
+        if k.used >= round { continue }
+        if oldest is .None || (oldest is .Some((_, used)) && k.used < used) { oldest = .Some((key.clone(), k.used)) }
+        if k.bytes > LARGE && (oldest_large is .None || (oldest_large is .Some((_, used)) && k.used < used)) { oldest_large = .Some((key.clone(), k.used)) }
+    }
+    let crowded = bytes > LARGE && large >= MAX_LARGE || total + bytes > MAX_BYTES
+    let victim: Option<(str, u64)> = if crowded && oldest_large is .Some(_) { oldest_large } else if crowded || count >= MAX_KEPT { oldest } else { .None }
+    let .Some((key, _)) = victim else { return .None }
+    match app.pictures.kept.remove(key) {
+        .Some(k) => if k.shown is .Placed(image) { .Some(image) } else { .None },
+        .None => .None,
+    }
+}
+
+/// What stays when another hub takes over: the pictures of this Mac's files.
+fn Pictures.after_hub(move p: Pictures) -> Pictures {
+    let next = Pictures { gone: std.mem.replace(mut p.gone, []), round: p.round }
+    for key in p.kept.keys() {
+        let .Some(k) = p.kept.remove(key) else { continue }
+        if key.starts_with("file:") && !k.loading { next.kept.insert(key.clone(), k) }
+        else if k.shown is .Placed(image) { next.gone.push(image) }
+    }
+    next
+}
