@@ -1,0 +1,364 @@
+/// Threads and captains that are being set up. A launch belongs to the daemon, not to the client that
+/// asked for it: a phone that sleeps finds its thread when it comes back.
+namespace nova.server
+
+/// A first launch may pull an image or build a base snapshot.
+priv const SANDBOX_LAUNCH_TIMEOUT_S: u64 = 900
+priv const LAUNCH_TIMEOUT_S: u64 = 300
+
+priv const HOUR_NS: i64 = 3_600_000_000_000
+/// Launches stay listed after their end, so that a client that was away can replace its placeholder.
+priv const KEEP_DONE_NS: i64 = 24 * HOUR_NS
+priv const KEEP_FAILED_NS: i64 = 168 * HOUR_NS
+/// Dismissed ones are remembered so that a late `launch.start` doesn't start one again.
+priv const KEEP_DISMISSED_NS: i64 = HOUR_NS
+
+priv const LAUNCH_CUT_OFF: str = "The hub restarted during setup. Retry to start again."
+
+priv struct LaunchItem {
+    record: nova.store.LaunchRecord,
+    /// Tells this attempt from an earlier one with the same id.
+    attempt: u64,
+    /// Its work is over, though perhaps not recorded yet.
+    settled: bool = false,
+}
+
+priv struct LaunchState {
+    items: Map<str, LaunchItem>,
+    attempts: u64 = 0,
+    closed: bool = false,
+}
+
+/// An attempt to do.
+pub struct LaunchJob { pub id: str, pub attempt: u64, pub params: nova.protocol.LaunchStartParams }
+
+/// How an attempt ended.
+pub enum Launched { Done(nova.protocol.Thread), Failed(str), TimedOut(str) }
+
+/// Why an attempt's work ends.
+@derive(Copy, Eq)
+pub enum LaunchEnd { Settled, Dismissed, Late }
+
+/// How many launches can be stopped at once without delay.
+priv const LAUNCH_BELLS: u64 = 64
+
+/// The records. Each change is stored and sent to clients in the order of its number.
+pub shareable service Launches {
+    /// Reads the stored launches. Those that were running ended with the process that ran them.
+    fn load()
+    fn list() -> Vec<nova.protocol.Launch>
+    /// Accepts a launch, or gives the one that has its id already.
+    fn start(p: nova.protocol.LaunchStartParams) -> nova.protocol.Launch fails { nova.store.Error }
+    /// Tries a failed launch again.
+    fn retry(id: str) -> nova.protocol.Launch fails { nova.store.Error }
+    /// Hides a launch and stops its work. One that hasn't been asked for yet won't start.
+    fn dismiss(id: str)
+    /// Records a step. `false` if there is no launch `id`.
+    fn set_step(id: str, d: nova.protocol.SetupProgressDelta) -> bool
+    /// The next attempt to do; `None` once the daemon stops.
+    fn next() -> Option<u64>
+    fn job(attempt: u64) -> Option<LaunchJob>
+    /// Waits until the attempt's work ends or has to: it was dismissed, the daemon stops, or it takes
+    /// longer than `timeout_ns`.
+    fn watch(job: LaunchJob, timeout_ns: u64) -> LaunchEnd
+    fn settle(job: LaunchJob)
+    fn finish(job: LaunchJob, how: Launched)
+    fn stop()
+}
+
+priv fn launch_state() -> std.sync.Mutex<LaunchState> { std.sync.Mutex.new<LaunchState>(LaunchState { items: Map.new() }) }
+priv fn drop_launch_queue(move q: std.sync.Channel<u64>) { std.sync.Channel.release(move q) }
+
+priv bundle LaunchStore = { nova.server.engine.Realtime, nova.store.Db }
+
+/// Stores a changed launch and tells clients.
+priv fn save_launch(mut it: LaunchItem) needs { LaunchStore } {
+    it.record.launch.rev += 1
+    nova.store.save_launch(it.record) ?? ()
+    announce_launch(it.record.launch)
+}
+
+priv fn announce_launch(l: nova.protocol.Launch) needs { LaunchStore } {
+    nova.server.engine.publish_delta(.{ kind: .Launch, launch: .Some(l.clone()) })
+    // Unlike the delta, a hint also reaches clients that are away now.
+    if !(l.status is .Running) { hint(nova.protocol.TABLE_LAUNCHES, .Update, l.id, .{}) }
+}
+
+priv fn prune_launches(mut st: LaunchState, now: nova.protocol.Time) needs { LaunchStore } {
+    for id in st.items.keys() {
+        let .Some(it) = st.items.get_view(id) else { continue }
+        let age = now.sub(it.record.launch.updated_at)
+        let over = match it.record.launch.status { .Done => age > KEEP_DONE_NS, .Failed => age > KEEP_FAILED_NS, .Dismissed => age > KEEP_DISMISSED_NS, _ => false }
+        if over {
+            let _ = st.items.remove(id)
+            nova.store.delete_launch(id) ?? ()
+        }
+    }
+}
+
+/// Remembers a launch and queues its work. Nothing changes when it can't be stored.
+priv fn accept_launch(mut st: LaunchState, queue: std.sync.Channel<u64>, p: nova.protocol.LaunchStartParams, rev: i64) -> nova.protocol.Launch
+    needs { LaunchStore } fails { nova.store.Error } {
+    let l = nova.protocol.new_launch(p, nova.protocol.Time.now())
+    l.rev = rev
+    let record = nova.store.LaunchRecord { launch: l.clone(), params: p.clone() }
+    nova.store.save_launch(record)?
+    st.attempts += 1
+    st.items.insert(p.id.clone(), LaunchItem { record, attempt: st.attempts })
+    announce_launch(l)
+    let _ = queue.try_send(st.attempts)
+    l
+}
+
+priv fn load_launches(mut st: LaunchState) needs { LaunchStore } {
+    let now = nova.protocol.Time.now()
+    for rec in nova.store.list_launches() ?? [] {
+        let it = LaunchItem { record: rec.clone(), attempt: 0 }
+        if it.record.launch.status is .Running {
+            it.record.launch.fail_with(LAUNCH_CUT_OFF, now)
+            it.record.launch.rev += 1
+            nova.store.save_launch(it.record) ?? ()
+        }
+        st.items.insert(rec.launch.id.clone(), it)
+    }
+    prune_launches(mut st, now)
+}
+
+priv fn listed_launches(mut st: LaunchState) -> Vec<nova.protocol.Launch> needs { LaunchStore } {
+    prune_launches(mut st, nova.protocol.Time.now())
+    let out: Vec<nova.protocol.Launch> = []
+    for it in st.items.values_view() { if !(it.record.launch.status is .Dismissed) { out.push(it.record.launch.clone()) } }
+    out.sort_by { a, b => a.started_at.unix_nanos().cmp(b.started_at.unix_nanos()) }
+    out
+}
+
+priv fn retry_launch(mut st: LaunchState, queue: std.sync.Channel<u64>, id: str) -> nova.protocol.Launch needs { LaunchStore } fails { nova.store.Error } {
+    let .Some(it) = st.items.lookup_str(id) else { fail nova.store.Error.NotFound("launch") }
+    if !(it.record.launch.status is .Failed) { return it.record.launch }
+    accept_launch(mut st, queue, it.record.params, it.record.launch.rev + 1)?
+}
+
+/// Changes launch `id`, if there is one.
+priv fn with_launch(mut st: LaunchState, id: str, change: (mut LaunchItem) -> ()) -> bool {
+    let .Some(i) = st.items.index_of_str_opt(id) else { return false }
+    st.items.with_value_mut(i, change)
+    true
+}
+
+priv fn dismiss_launch(mut it: LaunchItem) needs { LaunchStore } {
+    it.record.launch.status = .Dismissed
+    it.record.launch.updated_at = nova.protocol.Time.now()
+    save_launch(mut it)
+}
+
+priv fn step_launch(mut it: LaunchItem, d: nova.protocol.SetupProgressDelta) needs { LaunchStore } {
+    if !(it.record.launch.status is .Running) || nova.protocol.trim_space(d.step).is_empty() { return }
+    let status: nova.protocol.LaunchStepStatus = match d.phase { "done" => .Done, "error" => .Error, _ => .Running }
+    it.record.launch.set_step(d.step, d.label, d.detail, status, d.error, nova.protocol.Time.now())
+    save_launch(mut it)
+}
+
+priv fn finish_launch(mut it: LaunchItem, how: Launched, closed: bool) needs { LaunchStore } {
+    if !(it.record.launch.status is .Running) { return }
+    let now = nova.protocol.Time.now()
+    match how {
+        .Done(th) => {
+            it.record.launch.set_step(nova.protocol.LAUNCH_STEP_THREAD, "", "", .Done, "", now)
+            it.record.launch.status = .Done
+            it.record.launch.thread = .Some(th.clone())
+        },
+        .TimedOut(why) => it.record.launch.fail_with(if closed { LAUNCH_CUT_OFF } else { "Setup took too long: $why" }, now),
+        .Failed(why) => it.record.launch.fail_with(if closed { LAUNCH_CUT_OFF } else { why }, now),
+    }
+    save_launch(mut it)
+}
+
+priv fn find_launch(st: LaunchState, attempt: u64) -> Option<LaunchJob> {
+    for it in st.items.values_view() { if it.attempt == attempt { return .Some(LaunchJob { id: it.record.launch.id.clone(), attempt, params: it.record.params.clone() }) } }
+    .None
+}
+
+/// How the attempt stands; `None` while its work goes on.
+priv fn launch_end(st: LaunchState, job: LaunchJob) -> Option<LaunchEnd> {
+    let .Some(it) = st.items.get_view(job.id) else { return .Some(.Dismissed) }
+    if it.attempt == job.attempt && it.settled { return .Some(.Settled) }
+    if st.closed || it.attempt != job.attempt || !(it.record.launch.status is .Running) { .Some(.Dismissed) } else { .None }
+}
+
+priv fn launch_bells() -> std.sync.Shared<Vec<std.sync.Channel<u8>>> {
+    let bells: Vec<std.sync.Channel<u8>> = Vec.new_linear<std.sync.Channel<u8>>()
+    for _ in 0..LAUNCH_BELLS { bells.push_linear(std.sync.Channel.new<u8>(1)) }
+    std.sync.Shared.new<Vec<std.sync.Channel<u8>>>(move bells)
+}
+
+priv fn drop_launch_bells(move all_: std.sync.Shared<Vec<std.sync.Channel<u8>>>) {
+    std.sync.Shared.release_with(move all_) { move bells => bells.drain_with { move b => std.sync.Channel.release(move b) } }
+}
+
+priv fn ring_launch(all_: std.sync.Shared<Vec<std.sync.Channel<u8>>>, attempt: u64) {
+    all_.with { bells => { let _ = bells[attempt % LAUNCH_BELLS].try_send(0) } }
+}
+
+priv fn wait_launch(all_: std.sync.Shared<Vec<std.sync.Channel<u8>>>, attempt: u64, timeout_ns: u64) {
+    all_.with { bells => { let _ = bells[attempt % LAUNCH_BELLS].recv_timeout(timeout_ns) } }
+}
+
+pub layer Launches.Live: Launches needs { LaunchStore } {
+    let state: std.sync.Mutex<LaunchState> = launch_state()
+    let queue: std.sync.Channel<u64> = std.sync.Channel.unbounded<u64>()
+    defer drop_launch_queue(move queue)
+    let bells: std.sync.Shared<Vec<std.sync.Channel<u8>>> = launch_bells()
+    defer drop_launch_bells(move bells)
+
+    fn load() { state.with { mut st => load_launches(mut st) } }
+    fn list() -> Vec<nova.protocol.Launch> { state.with { mut st => listed_launches(mut st) } }
+    fn start(p: nova.protocol.LaunchStartParams) -> nova.protocol.Launch fails { nova.store.Error } {
+        let r: Result<nova.protocol.Launch, nova.store.Error> = state.with { mut st =>
+            match st.items.get_view(p.id) {
+                .Some(it) => .Ok(it.record.launch.clone()),
+                .None => try accept_launch(mut st, queue, p, 1),
+            }
+        }
+        match r { .Ok(l) => l.clone(), .Err(e) => fail e.clone() }
+    }
+    fn retry(id: str) -> nova.protocol.Launch fails { nova.store.Error } {
+        let r: Result<nova.protocol.Launch, nova.store.Error> = state.with { mut st => try retry_launch(mut st, queue, id) }
+        match r { .Ok(l) => l.clone(), .Err(e) => fail e.clone() }
+    }
+    fn dismiss(id: str) {
+        let attempt = state.with { mut st =>
+            if !st.items.contains_str(id) { st.items.insert(id.clone(), LaunchItem { record: .{ launch: .{ id: id.clone() } }, attempt: 0 }) }
+            let attempt: u64 = 0
+            let _ = with_launch(mut st, id) { mut it =>
+                dismiss_launch(mut it)
+                attempt = it.attempt
+            }
+            attempt
+        }
+        ring_launch(bells, attempt)
+    }
+    fn set_step(id: str, d: nova.protocol.SetupProgressDelta) -> bool { state.with { mut st => with_launch(mut st, id) { mut it => step_launch(mut it, d) } } }
+    fn next() -> Option<u64> { (try queue.recv()).ok() }
+    fn job(attempt: u64) -> Option<LaunchJob> { state.with { mut st => find_launch(st, attempt) } }
+    fn watch(job: LaunchJob, timeout_ns: u64) -> LaunchEnd {
+        let until = std.sys.Clock.now() + timeout_ns
+        loop {
+            if state.with({ mut st => launch_end(st, job) }) is .Some(end) { return end }
+            let left = std.u64.saturating_sub(until, std.sys.Clock.now())
+            if left == 0 { return .Late }
+            // Attempts far apart share a bell, so a ring may go to the other one.
+            wait_launch(bells, job.attempt, std.num.min<u64>(left, 5_000_000_000))
+        }
+    }
+    fn settle(job: LaunchJob) {
+        state.with { mut st => let _ = with_launch(mut st, job.id) { mut it => if it.attempt == job.attempt { it.settled = true } } }
+        ring_launch(bells, job.attempt)
+    }
+    fn finish(job: LaunchJob, how: Launched) {
+        state.with { mut st =>
+            let closed = st.closed
+            let _ = with_launch(mut st, job.id) { mut it => if it.attempt == job.attempt { finish_launch(mut it, how, closed) } }
+        }
+    }
+    fn stop() {
+        state.with { mut st => st.closed = true }
+        queue.close()
+        bells.with { all_ => for b in all_ { let _ = b.try_send(0) } }
+    }
+}
+
+/// Tells whoever waits for launch `id` how a step goes: in the launch's record, or for a client that
+/// sets something up on its own, as a passing delta. Without an id nobody waits.
+priv fn setup_progress(id: str, d: nova.protocol.SetupProgressDelta) needs { Launches, nova.server.engine.Realtime, std.sys.Clock } {
+    if id.is_empty() || Launches.set_step(id, d) { return }
+    nova.server.engine.publish_delta(.{ kind: .SetupProgress, setup_progress: .Some(nova.protocol.SetupProgressDelta { launch_id: id.clone(), ..d.clone() }) })
+}
+
+/// Does launches, each in a task of its own, until [[Launches.stop]].
+pub fn run_launches() needs { Threads, std.tasks.Tasks } {
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while Launches.next() is .Some(attempt) { tasks.push_linear(fork { do_launch(attempt) }) }
+        for t in move tasks { t.join_ok() }
+    }
+}
+
+priv fn do_launch(attempt: u64) needs { Threads, std.tasks.Tasks } {
+    let .Some(job) = Launches.job(attempt) else { return }
+    let host = if job.params.captain is .Some(c) { c.host_id.clone() } else if job.params.thread is .Some(t) { t.host_id.clone() } else { "" }
+    let sandboxed = nova.protocol.parse_cloud_provider_host_id(host) is .Some(_)
+    let late = std.sync.Atomic.new<bool>(false)
+    // What the launch asks for ends with this scope. Its record is written after it, since a
+    // cancelled task can't store anything.
+    let made: Result<nova.protocol.Thread, str> = scope {
+        let token = std.tasks.scope_token()
+        let watch = fork {
+            let end = Launches.watch(job, 1_000_000_000 * if sandboxed { SANDBOX_LAUNCH_TIMEOUT_S } else { LAUNCH_TIMEOUT_S })
+            if end is .Late { late.store(true, .Release) }
+            if !(end is .Settled) { token.cancel() }
+        }
+        let r = launch_thread(job.params, sandboxed)
+        Launches.settle(job)
+        watch.join_ok()
+        r
+    }
+    Launches.finish(job, match made { .Ok(th) => .Done(th.clone()), .Err(why) => if late.load(.Acquire) { .TimedOut(why.clone()) } else { .Failed(why.clone()) } })
+}
+
+priv fn launch_thread(p: nova.protocol.LaunchStartParams, sandboxed: bool) -> Result<nova.protocol.Thread, str> needs { Threads } {
+    if sandboxed { return .Err("not implemented: launches in a sandbox") }
+    let made: Result<nova.protocol.Thread, nova.rpc.Error> = try start_launched(p)
+    match made {
+        .Ok(th) => {
+            let out = th.clone()
+            if out.title.is_empty() { out.title = p.title.clone() }
+            .Ok(out)
+        },
+        .Err(e) => .Err(e.message.clone()),
+    }
+}
+
+priv fn start_launched(p: nova.protocol.LaunchStartParams) -> nova.protocol.Thread needs { Threads } fails { nova.rpc.Error } {
+    try {
+        if p.captain is .Some(c) { create_captain(Caller {}, .{ launch_id: p.id.clone(), ..c.clone() })? } else { create_thread(Caller {}, .{ launch_id: p.id.clone(), ..(p.thread ?? .{}) })? }
+    } catch {
+        nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+        e => fail store_error(e),
+    }
+}
+
+priv fn launch_call(method: str, params: str) -> str needs { Launches } fails { nova.store.Error, nova.rpc.Error } {
+    match method {
+        "launch.list" => nova.protocol.encode(nova.protocol.LaunchListResult { launches: nova.protocol.List.made(Launches.list()) }),
+        "launch.start" => {
+            let p = nova.rpc.decode_params<nova.protocol.LaunchStartParams>(params)?
+            if trimmed(p.id).is_empty() || (p.thread is .None) == (p.captain is .None) { fail invalid_request("a launch needs an id and either a thread or a captain") }
+            nova.protocol.encode(Launches.start(p)?)
+        },
+        "launch.retry" => match try Launches.retry(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id) {
+            .Ok(l) => nova.protocol.encode(l),
+            .Err(e) => if e is .NotFound(_) { fail nova.rpc.Error.new(nova.rpc.CODE_NOT_FOUND, "this launch no longer exists") } else { fail e.clone() },
+        },
+        "launch.dismiss" => {
+            Launches.dismiss(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)
+            ok_result()
+        },
+        _ => fail unknown_method(method),
+    }
+}
+
+/// `launch.*`.
+pub layer LaunchRpc: nova.rpc.Methods needs { nova.rpc.Methods, Launches } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_calls(mut r, ["launch.list"], ["launch.start", "launch.retry", "launch.dismiss"])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        if !ctx.method.starts_with("launch.") { return nova.rpc.Methods.call(ctx, params)? }
+        try { launch_call(ctx.method, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            e => fail store_error(e),
+        }
+    }
+    ..
+}

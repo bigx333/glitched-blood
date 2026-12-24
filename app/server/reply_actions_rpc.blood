@@ -1,0 +1,191 @@
+/// Buttons that an agent attached to its reply. Pressing one starts a thread or a subagent.
+namespace nova.server
+
+priv fn bad_store_input(message: str) -> nova.store.Error { .InvalidInput(message.clone()) }
+
+/// Refuses directories inside the daemon's own, but for those where threads work.
+priv fn check_outside_data_dir(target: str, raw: str) needs { Facts, std.sys.Fs } fails { nova.store.Error } {
+    let data_dir = Facts.config().data_dir
+    data_dir = real_path(data_dir) ?? data_dir
+    if !data_dir.is_empty() && is_within(folded(target), folded(data_dir)) && !is_open_data_path(target, data_dir) {
+        fail bad_store_input("cwd ${nova.protocol.go_quoted(raw)} inside daemon data directory is forbidden")
+    }
+}
+
+/// The real path of where a button's thread should work, or "". An agent may only name directories of
+/// its thread's workspace or project.
+priv fn action_dir(raw: str, src: nova.protocol.Thread, agent: bool) -> str needs { Facts, nova.store.Db, std.sys.Fs } fails { nova.store.Error } {
+    let asked = trimmed(raw)
+    if asked.is_empty() { return "" }
+    let quoted = nova.protocol.go_quoted(asked)
+    let dir = std.path.normalize(asked)
+    if !is_dir(dir) { fail bad_store_input("cwd $quoted is not an existing directory") }
+    let .Some(target) = real_path(dir) else { fail bad_store_input("cwd $quoted is not an existing directory") }
+    check_outside_data_dir(target, asked)?
+    if !agent { return target }
+    if real_path(src.worktree_path) is .Some(root) { if is_within(target, root) { return target } }
+    if !src.project_id.is_empty() {
+        if (try nova.store.get_project(src.project_id)) is .Ok(proj) {
+            if real_path(proj.root_path) is .Some(root) { if is_within(target, root) { return target } }
+        }
+    }
+    fail bad_store_input("cwd $quoted is outside this thread's workspace")
+}
+
+priv fn publish_action(a: nova.protocol.ReplyAction, op: nova.protocol.HintOp) needs { nova.server.engine.Realtime, nova.store.Db } {
+    hint(nova.protocol.TABLE_REPLY_ACTIONS, op, a.id, .{ thread_id: a.thread_id.clone(), run_id: a.run_id.clone() })
+    nova.server.engine.publish_delta(.{
+        kind: .ReplyAction,
+        thread_id: a.thread_id.clone(),
+        run_id: a.run_id.clone(),
+        timestamp: a.updated_at,
+        reply_action: .Some(nova.protocol.ReplyActionDelta { action: a.clone() }),
+    })
+}
+
+priv fn create_actions(p: nova.protocol.ReplyActionCreateParams, agent: bool) -> Vec<nova.protocol.ReplyAction> needs { Threads } fails { nova.store.Error } {
+    let thread_id = trimmed(p.thread_id)
+    if thread_id.is_empty() { fail bad_store_input("threadId is required") }
+    let src = nova.store.get_thread(thread_id)?
+    let run_id = trimmed(p.run_id)
+    let message_id = trimmed(p.message_id)
+    if run_id.is_empty() || message_id.is_empty() {
+        let turn = nova.server.engine.Engine.active_turn(thread_id)
+        run_id = first_text([run_id, turn.run_id])
+        message_id = first_text([message_id, turn.message_id])
+    }
+    if message_id.is_empty() {
+        for m in nova.store.list_messages(.{ thread_id: thread_id.clone(), limit: 20 })?.messages.items {
+            // The last one counts.
+            if m.role is .Assistant {
+                message_id = m.id.clone()
+                run_id = first_text([trimmed(p.run_id), m.run_id.clone()])
+            }
+        }
+    }
+    let inputs: Vec<nova.protocol.ReplyActionInput> = []
+    for a in p.actions.items { inputs.push(.{ cwd: action_dir(a.cwd, src, agent)?, ..a.clone() }) }
+    let made = nova.store.create_reply_actions(thread_id, message_id, run_id, inputs)?
+    for a in made { publish_action(a, .Insert) }
+    made
+}
+
+/// The provider and model for an action's thread. Until the daemon has its providers, a model of the
+/// action goes with the provider of the thread it came from.
+priv fn action_model(src: nova.protocol.Thread, asked: str) -> (str, str) {
+    (src.provider_id.clone(), if asked.is_empty() { src.model_id.clone() } else { asked.clone() })
+}
+
+/// Starts the action's thread like any other.
+priv fn start_action(by: Caller, a: nova.protocol.ReplyAction, src: nova.protocol.Thread) -> nova.protocol.Thread needs { Threads } fails { nova.store.Error, nova.rpc.Error } {
+    let (provider_id, model_id) = action_model(src, a.model_id)
+    let p = nova.protocol.ThreadCreateParams {
+        host_id: src.host_id.clone(), project_id: src.project_id.clone(), title: a.label.clone(), provider_id, model_id,
+        effort: src.effort.clone(), speed: src.speed.clone(), permission_mode: src.permission_mode.clone(),
+    }
+    if !a.cwd.is_empty() {
+        let .Some(target) = real_path(a.cwd) else { fail bad_store_input("cwd ${nova.protocol.go_quoted(a.cwd)}: no such file or directory") }
+        check_outside_data_dir(target, a.cwd)?
+        p.worktree_mode = "existing_worktree"
+        p.worktree_path = target
+    }
+    match a.target {
+        .Subagent => {
+            p.kind = .Subagent
+            p.parent_thread_id = src.id.clone()
+            // The subagent of a crew member reports to that member, not to the captain.
+            if src.kind is .Captain { p.captain_id = src.id.clone() }
+            if a.cwd.is_empty() && !src.worktree_path.is_empty() && src.host_id.is_empty() {
+                p.worktree_mode = src.worktree_mode.clone()
+                p.worktree_path = src.worktree_path.clone()
+            }
+            p.initial_prompt = a.prompt.clone()
+        },
+        .Thread => {
+            p.kind = .Thread
+            let ref = nova.protocol.LinkedThreadRef { thread_id: src.id.clone(), title: src.title.clone(), code: src.code.clone(), is_captain: src.kind is .Captain }
+            let body = a.prompt.clone()
+            if !a.message_id.is_empty() {
+                body = "Started from [this reply](thread:${src.id}#${a.message_id}) in ${nova.protocol.format_thread_link_markdown(ref)} (message `${a.message_id}`).\n\n${a.prompt}"
+            }
+            p.initial_prompt = nova.protocol.compose_message_with_linked_threads(body, [ref])
+        },
+        _ => fail bad_store_input("invalid reply action target ${nova.protocol.go_quoted(a.target.text())}"),
+    }
+    create_thread(by, p)?
+}
+
+priv fn press_action(by: Caller, p: nova.protocol.ReplyActionPressParams) -> nova.protocol.ReplyActionPressResult needs { Threads } fails { nova.store.Error, nova.rpc.Error } {
+    let a = nova.store.get_reply_action(p.action_id)?
+    if !p.thread_id.is_empty() && a.thread_id != p.thread_id { fail bad_store_input("action ${a.id} does not belong to thread ${p.thread_id}") }
+    if a.state is .Started && !a.started_thread_id.is_empty() {
+        return .{ thread: (try nova.store.get_thread(a.started_thread_id)).ok(), action: a, already_started: true }
+    }
+    let src = nova.store.get_thread(a.thread_id)?
+    let started = try { start_action(by, a, src)? } catch {
+        nova.rpc.Error { code, message, retryable, details } => fail action_failed(a, nova.rpc.Error { code, message, retryable, details }),
+        e => fail action_failed(a, store_error(e)),
+    }
+    let now = nova.protocol.Time.now()
+    match try nova.store.mark_reply_action_started(a.id, started.id, now) {
+        .Ok(done) => {
+            publish_action(done, .Update)
+            .{ action: done.clone(), thread: .Some(started) }
+        },
+        // The thread runs, so say so.
+        .Err(_) => .{ action: .{ state: .Started, started_thread_id: started.id.clone(), ..a }, thread: .Some(started) },
+    }
+}
+
+/// Records why pressing failed.
+priv fn action_failed(a: nova.protocol.ReplyAction, e: nova.rpc.Error) -> nova.rpc.Error needs { nova.server.engine.Realtime, nova.store.Db } {
+    if (try nova.store.mark_reply_action_failed(a.id, e.message)) is .Ok(failed) { publish_action(failed, .Update) }
+    e.clone()
+}
+
+/// [[press_action]] with one kind of failure.
+priv fn press_once(by: Caller, p: nova.protocol.ReplyActionPressParams) -> nova.protocol.ReplyActionPressResult needs { Threads } fails { nova.rpc.Error } {
+    try { press_action(by, p)? } catch {
+        nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+        e => fail store_error(e),
+    }
+}
+
+priv fn reply_action_call(ctx: nova.rpc.Ctx, params: str) -> str needs { Threads, Locks } fails { nova.store.Error, nova.rpc.Error } {
+    match ctx.method {
+        "reply_action.create" => {
+            let p = nova.rpc.decode_params<nova.protocol.ReplyActionCreateParams>(params)?
+            nova.protocol.encode(nova.protocol.ReplyActionCreateResult { actions: nova.protocol.List.made(create_actions(p, ctx.scope is .Agent)?) })
+        },
+        "reply_action.list" => {
+            let p = nova.rpc.decode_params<nova.protocol.ReplyActionListParams>(params)?
+            if trimmed(p.thread_id).is_empty() { fail bad_store_input("threadId is required") }
+            nova.protocol.encode(nova.protocol.ReplyActionListResult { actions: nova.protocol.List.made(nova.store.list_reply_actions(p.thread_id, p.message_id)?) })
+        },
+        "reply_action.press" => {
+            let p = nova.rpc.decode_params<nova.protocol.ReplyActionPressParams>(params)?
+            if trimmed(p.action_id).is_empty() { fail bad_store_input("actionId is required") }
+            let out: Option<Result<nova.protocol.ReplyActionPressResult, nova.rpc.Error>> = .None
+            // Two clients that press at once start one thread.
+            Locks.hold("reply-action:${p.action_id}") { => out = .Some(try press_once(caller(ctx), p)) }
+            match out ?? .Err(internal_error("not pressed")) { .Ok(r) => nova.protocol.encode(r), .Err(e) => fail e.clone() }
+        },
+        _ => fail unknown_method(ctx.method),
+    }
+}
+
+/// `reply_action.*`.
+pub layer ReplyActionRpc: nova.rpc.Methods needs { nova.rpc.Methods, Threads, Locks } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_calls(mut r, ["reply_action.list"], ["reply_action.create", "reply_action.press"])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        if !ctx.method.starts_with("reply_action.") { return nova.rpc.Methods.call(ctx, params)? }
+        try { reply_action_call(ctx, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            e => fail store_error(e),
+        }
+    }
+    ..
+}
