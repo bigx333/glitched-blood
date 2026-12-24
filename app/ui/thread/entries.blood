@@ -1,0 +1,310 @@
+/// The rows of a timeline: messages, the tool calls of their turns, and cards. Rows name their
+/// messages and tool calls by index, so making them again after every change stays cheap.
+namespace nova.ui.thread
+
+@derive(Eq, Show)
+pub enum EntryKind {
+    /// Show the message at `message`
+    User,
+    Bootstrap,
+    Reply,
+    /// Context compacted
+    Summary,
+    Error,
+    /// Tool calls behind one line
+    Tools,
+    Notification,
+    /// A page or widget
+    Visual,
+    /// Images, side by side
+    Gallery,
+    VisualError,
+    /// The files of `paths`
+    Diffs,
+    /// A subagent at work, or with no item the thread itself
+    Waiting,
+    /// The steps of a launch
+    Setup,
+    /// Reply actions whose reply isn't loaded
+    Actions,
+}
+
+pub const NO_MESSAGE: u64 = 0xffff_ffff_ffff_ffff
+
+@derive(Eq, Show)
+pub struct Entry {
+    /// Stays the same while the row shows the same thing
+    pub key: str
+    pub kind: EntryKind
+    /// Its index in the thread's messages, or `NO_MESSAGE`
+    pub message: u64 = NO_MESSAGE
+    /// Indexes in the thread's turn items
+    pub items: Vec<u64> = []
+    pub paths: Vec<str> = []
+    /// The visual shown, once more than one row shows it
+    priv visual: str = ""
+}
+
+pub fn is_compaction(m: nova.protocol.Message) -> bool { m.role == .System || has_part(m, "compact") }
+pub fn is_error(m: nova.protocol.Message) -> bool { m.status == "error" || has_part(m, "error") }
+
+priv fn has_part(m: nova.protocol.Message, kind: str) -> bool {
+    for p in m.parts { if p.r#type == kind { return true } }
+    false
+}
+
+pub fn error_detail(m: nova.protocol.Message) -> str {
+    let text = nova.ui.state.trimmed(m.text)
+    if text != "" { return text }
+    for p in m.parts { if p.r#type == "error" && nova.ui.state.trimmed(p.text) != "" { return nova.ui.state.trimmed(p.text) } }
+    for p in m.parts { if nova.ui.state.trimmed(p.text) != "" { return nova.ui.state.trimmed(p.text) } }
+    ""
+}
+
+pub fn is_live(it: nova.protocol.TurnItem) -> bool { it.phase == .Forming || it.phase == .Running }
+
+/// Whether an item that points at a message or run that isn't loaded is part of the work at hand,
+/// not of history beyond the loaded page.
+priv fn is_current(it: nova.protocol.TurnItem, active_run: str, oldest: nova.protocol.Time) -> bool {
+    is_live(it) || (active_run != "" && it.run_id == active_run) || !(it.created_at < oldest)
+}
+
+/// What the rows are made from.
+pub struct Source {
+    pub thread_id: str
+    pub messages: [nova.protocol.Message]
+    pub items: [nova.protocol.TurnItem]
+    pub active_run: str = ""
+    pub working: bool = false
+    pub launching: bool = false
+    pub loose_actions: bool = false
+}
+
+/// The visual a tool call shows, and the output it was read from. Reading one parses JSON, so the
+/// timeline keeps them between changes.
+pub struct Cards {
+    priv by_item: Map<str, CardAt> = Map.new()
+}
+
+/// `card` holds one card, or none.
+priv struct CardAt { stamp: u64, card: Vec<nova.ui.state.VisualCard> }
+
+/// The visual a tool call made, read again only when the call changed.
+pub fn Cards.of(mut c: Cards, it: nova.protocol.TurnItem, live: str) -> Option<nova.ui.state.VisualCard> {
+    if !may_show(it, live) { return .None }
+    if it.id == "" { return nova.ui.state.visual_card(it, live) }
+    let stamp = item_stamp(it, live)
+    if c.by_item.get_view_str(it.id) is .Some(known) && known.stamp == stamp { return known.card.get_cloned(0) }
+    let card = nova.ui.state.visual_card(it, live)
+    c.by_item.insert(it.id.clone(), CardAt { stamp, card: match card { .Some(x) => [x.clone()], .None => [] } })
+    card
+}
+
+/// The visual of a call that `Cards.of` has read.
+pub fn Cards.known(c: Cards, id: str) -> Option<view nova.ui.state.VisualCard> from { c } {
+    let .Some(at) = c.by_item.get_view_str(id) else { return .None }
+    at.card.get_view(0)
+}
+
+/// Whether a tool call can have made a visual at all: most only name a command or a file.
+priv fn may_show(it: nova.protocol.TurnItem, live: str) -> bool {
+    nova.ui.state.visual_tool(it.tool_name) is .Some(_) || live.contains("{") || it.output_preview.contains("{") || it.input_summary.contains("{") || !it.meta.is_none()
+}
+
+priv fn item_stamp(it: nova.protocol.TurnItem, live: str) -> u64 {
+    let phase: u64 = match it.phase { .Forming => 1, .Running => 2, .Done => 3, .Failed => 4, _ => 5 }
+    let sum = ui.stamp_mix(phase, live.len())
+    for n in [it.output_preview.len(), it.input_summary.len(), it.meta.text().len(), it.error.len(), it.title.len()] { sum = ui.stamp_mix(sum, n) }
+    ui.stamp_mix(sum, it.updated_at.unix_nanos().to_u64())
+}
+
+/// Merges messages, tool calls and cards into rows, oldest first.
+pub fn build_entries(src: Source, outputs: Map<str, str>, mut cards: Cards) -> Vec<Entry> {
+    let at_message: Map<str, u64> = Map.new()
+    let last_of_run: Map<str, u64> = Map.new()
+    let oldest = nova.protocol.Time {}
+    for i in 0..src.messages.len() {
+        let m = src.messages[i]
+        at_message.insert(m.id.clone(), i)
+        if i == 0 || m.created_at < oldest { oldest = m.created_at }
+        if m.role == .Assistant && m.run_id != "" { last_of_run.insert(m.run_id.clone(), i) }
+    }
+
+    // Items go before the message they belong to. `loose` ones name neither message nor run, such as
+    // a crew's notification queued while the thread was busy; `dangling` ones name what isn't loaded.
+    let by_message: Map<u64, Vec<u64>> = Map.new()
+    let by_run: Map<u64, Vec<u64>> = Map.new()
+    let loose: Vec<u64> = []
+    let dangling: Vec<u64> = []
+    for i in 0..src.items.len() {
+        let it = src.items[i]
+        let own: Option<u64> = if it.message_id != "" { at_message.get_cloned_str(it.message_id) } else { .None }
+        let of_run: Option<u64> = if it.run_id != "" { last_of_run.get_cloned_str(it.run_id) } else { .None }
+        if own is .Some(m) { by_message.push_entry(m, i) }
+        // A card steered into a run sits where it arrived; output after it is in a new message.
+        else if it.kind == .Notification && it.message_id == "" && of_run is .Some(_) { loose.push(i) }
+        else if of_run is .Some(m) { by_run.push_entry(m, i) }
+        else if it.message_id == "" && it.run_id == "" { loose.push(i) }
+        else if is_current(it, src.active_run, oldest) { dangling.push(i) }
+    }
+
+    let b = Builder { entries: Vec.with_capacity(src.messages.len() + 8), hidden: hidden_retries(src.items, outputs, mut cards) }
+    // Loose items go where they happened, so they don't stay at the bottom; those without a time,
+    // and dangling ones, whose time could be far above the loaded page, go at the end.
+    loose.sort_by { a, z =>
+        let (ta, tz) = (src.items[a].created_at, src.items[z].created_at)
+        if ta.is_zero() || tz.is_zero() { if ta.is_zero() == tz.is_zero() { Ordering.Equal } else if ta.is_zero() { Ordering.Greater } else { Ordering.Less } }
+        else { ta.cmp(tz) }
+    }
+    let next: u64 = 0
+    let streaming = false
+    for i in 0..src.messages.len() {
+        let m = src.messages[i]
+        if m.role == .Assistant && m.status == "streaming" { streaming = true }
+        let from = next
+        while next < loose.len() && !src.items[loose[next]].created_at.is_zero() && src.items[loose[next]].created_at < m.created_at { next += 1 }
+        if next > from { b.group("orphan-${m.id}", src.items, loose.view_of()[from..next], outputs, mut cards) }
+
+        let attached = by_message.get_cloned(i) ?? []
+        attached.append_copy(by_run.get_cloned(i) ?? [])
+        b.group(m.id, src.items, attached, outputs, mut cards)
+
+        if is_error(m) { b.entries.push(Entry { key: "err-${m.id}", kind: .Error, message: i }) }
+        else if is_compaction(m) { b.entries.push(Entry { key: "summary-${m.id}", kind: .Summary, message: i }) }
+        else if nova.ui.state.is_captain_bootstrap(m) { b.entries.push(Entry { key: "bootstrap-${m.id}", kind: .Bootstrap, message: i }) }
+        else if m.role == .User { b.entries.push(Entry { key: "user-${m.id}", kind: .User, message: i }) }
+        else {
+            b.entries.push(Entry { key: "agent-${m.id}", kind: .Reply, message: i })
+            let paths = [p.path.clone() for p in m.parts if p.r#type == "diff_ref" && p.path != ""]
+            if !paths.is_empty() { b.entries.push(Entry { key: "partdiff-${m.id}", kind: .Diffs, message: i, paths }) }
+        }
+    }
+    let tail = loose.slice(next, loose.len())
+    tail.append_copy(dangling)
+    b.group("orphan", src.items, tail, outputs, mut cards)
+
+    let Builder { entries: made, .. } = move b
+    let entries = latest_visuals(move made)
+    if src.loose_actions { entries.push(Entry { key: "reply-actions-${src.thread_id}", kind: .Actions }) }
+    if src.launching { entries.push(Entry { key: "setup-progress-${src.thread_id}", kind: .Setup }) }
+    else if src.working && !streaming { entries.push(Entry { key: "wait-active-${src.thread_id}", kind: .Waiting }) }
+    entries
+}
+
+priv struct Builder {
+    entries: Vec<Entry>
+    /// The failed visuals a later call made up for, by index of the call
+    hidden: Set<u64>
+}
+
+/// Adds the rows of the tool calls of one turn.
+priv fn Builder.group(mut b: Builder, suffix: str, items: [nova.protocol.TurnItem], group: [u64], outputs: Map<str, str>, mut cards: Cards) {
+    if group.len() == 0 { return }
+    let tools = Run { name: "cluster", suffix: suffix.clone() }
+    let images = Run { name: "gallery", suffix: suffix.clone() }
+    for k in 0..group.len() {
+        let i = group[k]
+        let it = items[i]
+        let key = if it.id != "" { it.id.clone() } else { "$suffix-$k" }
+        if it.kind == .Notification {
+            b.flush(mut tools, items)
+            b.flush(mut images, items)
+            b.entries.push(Entry { key: "notif-$key", kind: .Notification, items: [i] })
+            continue
+        }
+        let card = cards.of(it, output_of(outputs, it.id))
+        let .Some(card) = card else {
+            b.flush(mut images, items)
+            tools.items.push(i)
+            continue
+        }
+        if b.hidden.contains(i) || made_up_for(items, group, k, outputs, mut cards) { continue }
+        if is_live(it) {
+            b.flush(mut images, items)
+            tools.items.push(i)
+            continue
+        }
+        b.flush(mut tools, items)
+        if card.error == "" && card.kind == .Image {
+            images.items.push(i)
+            continue
+        }
+        b.flush(mut images, items)
+        if card.error != "" { b.entries.push(Entry { key: "viserr-$key", kind: .VisualError, items: [i] }) }
+        else { b.entries.push(Entry { key: "visual-$key", kind: .Visual, items: [i], visual: card.id.clone() }) }
+    }
+    b.flush(mut tools, items)
+    b.flush(mut images, items)
+
+    let paths: Vec<str> = []
+    for i in group {
+        let it = items[i]
+        if it.kind != .FileEdit { continue }
+        for p in it.touched_paths { if p != "" && !paths.contains(p) { paths.push(p.clone()) } }
+        if it.touched_paths.is_empty() && it.title != "" { paths.push(it.title.clone()) }
+    }
+    if !paths.is_empty() { b.entries.push(Entry { key: "diffcard-$suffix", kind: .Diffs, paths }) }
+    for i in group { if items[i].kind == .Subagent && is_live(items[i]) { b.entries.push(Entry { key: "wait-${items[i].id}", kind: .Waiting, items: [i] }) } }
+}
+
+pub fn output_of(outputs: Map<str, str>, id: str) -> str { outputs.get_cloned_str(id) ?? "" }
+
+/// Calls gathered for one row.
+priv struct Run { name: str, suffix: str, items: Vec<u64> = [], count: u64 = 0 }
+
+priv fn Builder.flush(mut b: Builder, mut r: Run, items: [nova.protocol.TurnItem]) {
+    if r.items.is_empty() { return }
+    let id = items[r.items[0]].id
+    let key = if id != "" { "${r.name}-$id" } else if r.count > 0 { "${r.name}-${r.suffix}-${r.count}" } else { "${r.name}-${r.suffix}" }
+    r.count += 1
+    let taken = std.mem.replace(mut r.items, [])
+    b.entries.push(Entry { key, kind: if r.name == "gallery" { .Gallery } else { .Tools }, items: move taken })
+}
+
+/// The failed visuals that a later call of the same kind in the same run made up for.
+priv fn hidden_retries(items: [nova.protocol.TurnItem], outputs: Map<str, str>, mut cards: Cards) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let made: Set<str> = Set.new()
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        let it = items[i]
+        if it.run_id == "" { continue }
+        let .Some(card) = cards.of(it, output_of(outputs, it.id)) else { continue }
+        let kind = "${it.run_id}|${card.kind}"
+        if card.error != "" { if made.contains(kind) { let _ = out.insert(i) } }
+        else if !is_live(it) { let _ = made.insert(kind) }
+    }
+    out
+}
+
+/// The same for calls that name no run: only the calls right after count.
+priv fn made_up_for(items: [nova.protocol.TurnItem], group: [u64], k: u64, outputs: Map<str, str>, mut cards: Cards) -> bool {
+    let it = items[group[k]]
+    if it.run_id != "" { return false }
+    let .Some(failed) = cards.of(it, output_of(outputs, it.id)) else { return false }
+    if failed.error == "" { return false }
+    for j in k + 1..group.len() {
+        let next = items[group[j]]
+        if next.run_id != "" { return false }
+        if nova.ui.state.visual_tool(next.tool_name) == .Some(.HtmlPreview) { continue }
+        let .Some(card) = cards.of(next, output_of(outputs, next.id)) else { return false }
+        if card.kind != failed.kind { return false }
+        if !is_live(next) && card.error == "" { return true }
+    }
+    false
+}
+
+/// Keeps only the last row of each page or widget, so refining one doesn't leave its old versions.
+priv fn latest_visuals(move entries: Vec<Entry>) -> Vec<Entry> {
+    let last: Map<str, u64> = Map.new()
+    for i in 0..entries.len() { if entries[i].visual != "" { last.insert(entries[i].visual.clone(), i) } }
+    if last.is_empty() { return entries }
+    let out: Vec<Entry> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.visual == "" { out.push(e.clone()) }
+        else if last.get_cloned_str(e.visual) == .Some(i) { out.push(Entry { key: "visual-id-${e.visual}", ..e.clone() }) }
+    }
+    out
+}

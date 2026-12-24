@@ -1,0 +1,248 @@
+/// What a chat asks of the hub, and what becomes of the answers. Changes show at once and are taken
+/// back when the hub refuses them.
+namespace nova.ui.thread
+
+/// Work off the UI thread. `run` turns each into a message.
+@derive(Eq)
+pub enum Job {
+    /// A page of messages: the newest, or those before one
+    Load { thread_id: str, before: str },
+    Fork { thread_id: str, from: str },
+    Rollback(str),
+    Retry { thread_id: str, message: str, was: nova.protocol.ThreadStatus, limit: std.time.Duration },
+    Edit { thread_id: str, was: nova.protocol.Message, text: str, limit: std.time.Duration },
+    Version { thread_id: str, was: nova.protocol.Message, to: i64 },
+    Interrupt { thread_id: str, message: str },
+    Stop(str),
+    Output { thread_id: str, item: str },
+    OpenUrl(str),
+    CopyText(str),
+    Visual(nova.ui.visuals.Job),
+}
+
+/// What came of a call about a thread.
+@derive(Eq)
+pub enum Did {
+    Loaded { before: str, reply: Result<nova.protocol.MessageListResult, nova.ui.backend.CallError> },
+    Forked(Result<nova.protocol.Thread, nova.ui.backend.CallError>),
+    /// The checkpoint it went back to, or `""` when there is none
+    RolledBack(Result<str, nova.ui.backend.CallError>),
+    Retried { was: nova.protocol.ThreadStatus, error: nova.ui.backend.CallError },
+    /// The hub refused a change to a message, which goes back to what it was
+    Refused { what: str, was: nova.protocol.Message, error: nova.ui.backend.CallError },
+    Interrupted { message: str, reply: Result<nova.protocol.MessageInterruptSteerResult, nova.ui.backend.CallError> },
+    Output { item: str, reply: Result<nova.protocol.ThreadReadToolOutputResult, nova.ui.backend.CallError> },
+}
+
+/// How many messages come at a time.
+priv const PAGE: i64 = 200
+priv const MAX_FAILURES: u64 = 3
+priv const SECOND: i64 = 1_000_000_000
+
+/// Loads a thread's messages when it first shows, and again after the link to the hub broke.
+priv fn load(app: nova.ui.state.AppState, mut c: Chat, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let id = c.thread_id
+    if app.connection != .Connected {
+        c.history.loaded = false
+        c.history.failures = 0
+        c.history.retry_at = nova.protocol.Time {}
+        return
+    }
+    let h = c.history
+    if id == "" || nova.ui.state.is_pending_id(id) || h.loaded || h.loading || h.failures >= MAX_FAILURES || app.now < h.retry_at { return }
+    if app.thread_boat_status(id) is .Some(b) && b.defer_reads { return }
+    c.history.loading = true
+    cx.run(.Load { thread_id: id.clone(), before: "" })
+}
+
+/// Loads the page before the oldest message there is.
+priv fn load_older(app: nova.ui.state.AppState, mut c: Chat, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let list = app.thread_messages(c.thread_id)
+    if c.history.loading_older || !c.history.has_more || list.len() == 0 { return }
+    c.history.loading_older = true
+    cx.run(.Load { thread_id: c.thread_id.clone(), before: list[0].id.clone() })
+}
+
+/// Changes a loaded message.
+priv fn edit_message(mut app: nova.ui.state.AppState, thread_id: str, id: str, change: |mut nova.protocol.Message| -> ()) {
+    let .Some(i) = message_at(app, thread_id, id) else { return }
+    app.messages.edit(thread_id) { mut list => change(mut list[i]) }
+    app.touch(.Messages)
+}
+
+priv fn set_steer_pending(mut app: nova.ui.state.AppState, thread_id: str, id: str, pending: bool) { edit_message(mut app, thread_id, id) { mut m => m.steer_pending = pending } }
+
+/// Shows another version of a message.
+priv fn switch_version(mut app: nova.ui.state.AppState, thread_id: str, id: str, to: i64, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let .Some(i) = message_at(app, thread_id, id) else { return }
+    let was = app.thread_messages(thread_id)[i].clone()
+    let (_, total) = version_info(was)
+    if to < 1 || to > total { return }
+    let now = app.now
+    edit_message(mut app, thread_id, id) { mut m =>
+        m.active_version = to
+        // Older hubs didn't number versions from 1.
+        let at = (to - 1).to_u64()
+        for k in 0..m.versions.len() { if m.versions[k].index == to { at = k; break } }
+        if at < m.versions.len() { m.text = m.versions[at].text.clone() }
+        m.updated_at = now
+    }
+    cx.run(.Version { thread_id: thread_id.clone(), was, to })
+}
+
+/// Saves an edited message as a new version.
+priv fn save_edit(mut app: nova.ui.state.AppState, thread_id: str, id: str, text: str, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if text == "" { return }
+    let .Some(i) = message_at(app, thread_id, id) else { return }
+    let was = app.thread_messages(thread_id)[i].clone()
+    let now = app.now
+    edit_message(mut app, thread_id, id) { mut m =>
+        if m.versions.is_empty() { m.versions.push(nova.protocol.MessageVersion { version_id: "v1", index: 1, text: m.text.clone(), created_at: m.created_at }) }
+        let n = m.versions.len().to_i64() + 1
+        m.versions.push(nova.protocol.MessageVersion { version_id: "v$n", index: n, text: text.clone(), created_at: now })
+        m.version_count = n
+        m.active_version = n
+        m.text = text.clone()
+        m.updated_at = now
+    }
+    let limit = app.message_limit(thread_id, nova.ui.backend.default_limit())
+    cx.run(.Edit { thread_id: thread_id.clone(), was, text: text.clone(), limit })
+}
+
+/// Asks for a reply to a message again.
+priv fn retry(mut app: nova.ui.state.AppState, thread_id: str, id: str, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let was: nova.protocol.ThreadStatus = match app.find_thread(thread_id) { .Some(t) => t.status.clone(), .None => .Idle }
+    let _ = app.thread_errors.remove(thread_id)
+    app.touch(.Data)
+    app.set_thread_status(thread_id, .Working)
+    let _ = app.toast(.Info, "Retrying turn", "Regenerating assistant response.")
+    let limit = app.message_limit(thread_id, nova.ui.backend.default_limit())
+    cx.run(.Retry { thread_id: thread_id.clone(), message: id.clone(), was, limit })
+}
+
+priv fn done(mut app: nova.ui.state.AppState, mut c: Chat, did: Did) {
+    let id = c.thread_id.clone()
+    match did {
+        .Loaded { before, reply } => if before == "" { loaded(mut app, mut c, reply) } else {
+            c.history.loading_older = false
+            if reply is .Ok(list) {
+                c.history.has_more = list.has_more
+                app.merge_older_messages(id, list.messages.items)
+            }
+        },
+        .Forked(.Ok(th)) => {
+            if nova.ui.state.trimmed(th.id) == "" { let _ = app.toast(.Error, "Fork failed", "daemon returned empty forked thread ID"); return }
+            app.upsert_thread(th)
+            app.open_thread(th.id)
+            let _ = app.toast(.Success, "Thread forked", if th.title != "" { th.title } else { th.id })
+        },
+        .Forked(.Err(e)) => { let _ = app.toast(.Error, "Fork failed", "$e") },
+        .RolledBack(.Ok(checkpoint)) => {
+            if checkpoint == "" { let _ = app.toast(.Info, "No checkpoints available", "No turn checkpoints exist for this thread yet."); return }
+            let _ = app.toast(.Success, "Rolled back", "Restored workspace to checkpoint $checkpoint")
+            c.history = History { has_more: c.history.has_more }
+        },
+        .RolledBack(.Err(e)) => { let _ = app.toast(.Error, "Rollback failed", "$e") },
+        .Retried { was, error } => {
+            if error is .Unavailable { return }
+            if app.find_thread(id) is .Some(t) && t.status == .Working && t.active_run_id == "" { app.set_thread_status(id, was.clone()) }
+            app.thread_errors.insert(id, "$error")
+            app.touch(.Data)
+            let _ = app.toast(.Error, "Retry failed", "$error")
+        },
+        .Refused { what, was, error } => {
+            if error is .Unavailable { return }
+            edit_message(mut app, id, was.id) { mut m => m = was.clone() }
+            let _ = app.toast(.Error, "Failed to $what", "$error")
+        },
+        .Interrupted { message, reply } => match reply {
+            .Ok(r) => if r.still_pending { set_steer_pending(mut app, id, message, true) },
+            .Err(e) => {
+                set_steer_pending(mut app, id, message, true)
+                let _ = app.toast(.Error, "Interrupt failed", "$e")
+            },
+        },
+        .Output { item, reply } => {
+            if reply is .Ok(r) && r.content != "" {
+                app.command_outputs.insert(item.clone(), r.content.clone())
+                app.touch(.Data)
+            }
+            c.outputs.insert(item.clone(), true)
+        },
+    }
+}
+
+priv fn loaded(mut app: nova.ui.state.AppState, mut c: Chat, reply: Result<nova.protocol.MessageListResult, nova.ui.backend.CallError>) {
+    c.history.loading = false
+    match reply {
+        .Ok(list) => {
+            c.history = History { loaded: true, has_more: list.has_more }
+            app.apply_message_list(c.thread_id, list)
+            app.load_visuals(c.thread_id)
+        },
+        .Err(e) => {
+            if e is .Unavailable { c.history.loaded = true; return }
+            c.history.failures += 1
+            if c.history.failures >= MAX_FAILURES { c.history.loaded = true }
+            // 2 s, then 4 s.
+            c.history.retry_at = app.now.add_nanos(2 * SECOND * c.history.failures.to_i64())
+        },
+    }
+}
+
+/// Does the job, off the UI thread.
+pub fn run(move job: Job) -> Msg needs { nova.ui.backend.Backend, nova.ui.backend.Desk, nova.ui.backend.Hubs } {
+    match move job {
+        .Load { thread_id, before } => {
+            let reply: Result<nova.protocol.MessageListResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_MESSAGE_LIST, nova.protocol.MessageListParams { thread_id: thread_id.clone(), before_id: before.clone(), limit: PAGE }, nova.ui.backend.default_limit())
+            .Did { thread_id, did: .Loaded { before, reply } }
+        },
+        .Fork { thread_id, from } => {
+            let reply: Result<nova.protocol.Thread, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_THREAD_FORK, nova.protocol.ThreadForkParams { thread_id: thread_id.clone(), from_message_id: from }, nova.ui.backend.default_limit())
+            .Did { thread_id, did: .Forked(reply) }
+        },
+        .Rollback(thread_id) => {
+            let reply: Result<str, nova.ui.backend.CallError> = try roll_back(thread_id)
+            .Did { thread_id, did: .RolledBack(reply) }
+        },
+        .Retry { thread_id, message, was, limit } => match try nova.ui.backend.run(nova.protocol.METHOD_MESSAGE_RETRY, nova.protocol.MessageRetryParams { thread_id: thread_id.clone(), message_id: message }, limit) {
+            .Ok(_) => .Nothing,
+            .Err(error) => .Did { thread_id, did: .Retried { was, error } },
+        },
+        .Edit { thread_id, was, text, limit } => match try nova.ui.backend.run(nova.protocol.METHOD_MESSAGE_EDIT, nova.protocol.MessageEditParams { thread_id: thread_id.clone(), message_id: was.id.clone(), text }, limit) {
+            .Ok(_) => .Nothing,
+            .Err(error) => .Did { thread_id, did: .Refused { what: "edit message", was, error } },
+        },
+        .Version { thread_id, was, to } => match try nova.ui.backend.run(nova.protocol.METHOD_MESSAGE_SWITCH_VER, nova.protocol.MessageSwitchVersionParams { thread_id: thread_id.clone(), message_id: was.id.clone(), version: to }, nova.ui.backend.default_limit()) {
+            .Ok(_) => .Nothing,
+            .Err(error) => .Did { thread_id, did: .Refused { what: "switch version", was, error } },
+        },
+        .Interrupt { thread_id, message } => {
+            let reply: Result<nova.protocol.MessageInterruptSteerResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_MESSAGE_INTERRUPT_STEER, nova.protocol.MessageInterruptSteerParams { thread_id: thread_id.clone(), message_id: message.clone() }, nova.ui.backend.default_limit())
+            .Did { thread_id, did: .Interrupted { message, reply } }
+        },
+        .Stop(thread_id) => {
+            // The hub's events say what came of it.
+            let _ = try nova.ui.backend.run(nova.protocol.METHOD_THREAD_STOP, nova.protocol.ThreadStopParams { thread_id }, nova.ui.backend.default_limit())
+            .Nothing
+        },
+        .Output { thread_id, item } => {
+            let reply: Result<nova.protocol.ThreadReadToolOutputResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_THREAD_READ_TOOL_OUTPUT, nova.protocol.ThreadReadToolOutputParams { thread_id: thread_id.clone(), item_id: item.clone() }, nova.ui.backend.default_limit())
+            .Did { thread_id, did: .Output { item, reply } }
+        },
+        .OpenUrl(url) => { nova.ui.backend.Desk.open_url(url); .Nothing },
+        .CopyText(text) => { nova.ui.backend.Desk.copy_text(text); .Nothing },
+        .Visual(j) => .Visual(nova.ui.visuals.run(move j)),
+    }
+}
+
+/// Goes back to the thread's newest checkpoint and returns its ID, or `""` when there is none.
+priv fn roll_back(thread_id: str) -> str needs { nova.ui.backend.Backend } fails { nova.ui.backend.CallError } {
+    let list: nova.protocol.GitCheckpointsResult = nova.ui.backend.call(nova.protocol.METHOD_GIT_CHECKPOINTS, nova.protocol.IDParams { id: thread_id.clone() }, nova.ui.backend.default_limit())?
+    let all = list.checkpoints.items
+    if all.is_empty() { return "" }
+    let last = all[all.len() - 1].clone()
+    for x in all { if x.turn_index > last.turn_index { last = x.clone() } }
+    nova.ui.backend.run(nova.protocol.METHOD_THREAD_ROLLBACK, nova.protocol.ThreadRollbackParams { thread_id: thread_id.clone(), checkpoint_id: last.id.clone() }, nova.ui.backend.default_limit())?
+    last.id.clone()
+}

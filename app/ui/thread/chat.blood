@@ -1,0 +1,194 @@
+/// What one thread's timeline remembers: its rows, where it is scrolled, what is open in it, and the
+/// laid out text of the messages near what shows.
+namespace nova.ui.thread
+
+/// Where a timeline is scrolled to.
+@derive(Eq, Show)
+pub enum Pos {
+    /// At the end, and it stays there as rows come in
+    End,
+    /// The row `key` starts `top` points below the top of the view, or above it when negative
+    At { key: str, top: f32 },
+}
+
+/// The room around the rows, and between them.
+priv const PAD_TOP: f32 = nova.theme.SPACE_16
+priv const PAD_SIDE: f32 = nova.theme.SPACE_24
+priv const PAD_BOTTOM: f32 = 48.0
+priv const ROW_GAP: f32 = nova.theme.SPACE_16
+
+/// Visuals may be wider than text.
+priv const VISUAL_WIDTH: f32 = 880.0
+
+pub struct Chat {
+    pub thread_id: str
+    pub entries: Vec<Entry> = []
+    pub cards: Cards = Cards {}
+    /// What the rows were made from
+    priv seen: u64 = 0
+    pub pos: Pos = .End
+    /// The size the view was last laid out at
+    pub view: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    /// What the user opened, by name (`opened_*`)
+    pub open: Set<str> = Set.new()
+    /// The text of rows near what shows, by row
+    pub texts: Map<str, nova.richtext.draw.Reader> = Map.new()
+    /// Text still comes in or fades, so frames must follow
+    pub moving: bool = false
+    /// The row the pointer is over, and whether it's over the timeline at all
+    pub hovered: str = ""
+    pub pointed: bool = false
+    pub copied: str = ""
+    pub edit: Edit = Edit {}
+    /// The full output of tool calls: false while it loads
+    pub outputs: Map<str, bool> = Map.new()
+    pub history: History = History {}
+    pub toc: Toc = Toc {}
+}
+
+/// A message being edited.
+pub struct Edit { pub message_id: str = "", pub text: str = "" }
+
+/// How far the thread's messages have loaded.
+pub struct History {
+    pub loaded: bool = false
+    pub loading: bool = false
+    pub has_more: bool = false
+    pub loading_older: bool = false
+    priv failures: u64 = 0
+    priv retry_at: nova.protocol.Time = nova.protocol.Time {}
+}
+
+pub fn Chat.new(thread_id: str) -> Chat { Chat { thread_id: thread_id.clone() } }
+
+pub fn Chat.is_open(c: Chat, what: str) -> bool { c.open.contains(what) }
+
+pub fn Chat.toggle(mut c: Chat, what: str) { if !c.open.remove(what) { let _ = c.open.insert(what.clone()) } }
+
+/// The row at `key`, if it's still there.
+pub fn Chat.index_of(c: Chat, key: str) -> Option<u64> { c.entries.find_index({ e => e.key == key }) }
+
+/// The row that shows a message.
+pub fn Chat.row_of(c: Chat, messages: [nova.protocol.Message], message_id: str) -> Option<u64> {
+    c.entries.find_index({ e => e.message < messages.len() && e.kind != .Diffs && messages[e.message].id == message_id })
+}
+
+/// Scrolls a message to the top of the view; false when it isn't loaded.
+pub fn Chat.jump(mut c: Chat, app: nova.ui.state.AppState, message_id: str) -> bool {
+    let .Some(i) = c.row_of(app.thread_messages(c.thread_id), message_id) else { return false }
+    c.pos = .At { key: c.entries[i].key.clone(), top: PAD_TOP }
+    true
+}
+
+/// Makes the rows again when what they show changed.
+pub fn Chat.refresh(mut c: Chat, app: nova.ui.state.AppState) {
+    let now = app.rev([.Messages, .Threads, .Data])
+    if c.seen == now { return }
+    c.seen = now
+    let id = c.thread_id.clone()
+    let (active_run, working): (str, bool) = match app.find_thread(id) { .Some(t) => (t.active_run_id.clone(), t.status == .Working), .None => ("", false) }
+    let src = Source {
+        thread_id: id.clone(), messages: app.thread_messages(id), items: app.thread_items(id), active_run, working
+        launching: app.pending_launch(id) is .Some(_), loose_actions: !app.loose_actions(id).is_empty()
+    }
+    let was = std.mem.replace(mut c.entries, [])
+    c.entries = build_entries(src, app.command_outputs, mut c.cards)
+    c.toc.items = make_toc(c.entries, app.thread_messages(id))
+    // The row the view hangs on may have gone, or been renamed: the nearest one that stayed takes over.
+    if c.pos is .At { key, top } && c.index_of(key) is .None {
+        let from = was.find_index({ e => e.key == key }) ?? 0
+        c.pos = .End
+        for i in from..was.len() {
+            if c.index_of(was[i].key) is .Some(_) {
+                c.pos = .At { key: was[i].key.clone(), top }
+                break
+            }
+        }
+    }
+}
+
+/// The Markdown a row shows, or `""` for a row without any.
+pub fn row_source(app: nova.ui.state.AppState, c: Chat, e: Entry) -> str {
+    match e.kind {
+        .Reply => app.thread_messages(c.thread_id)[e.message].text.clone(),
+        .User => {
+            let (_, body) = nova.protocol.split_message_linked_threads(app.thread_messages(c.thread_id)[e.message].text)
+            if nova.ui.state.trimmed(body) == "" { "" } else { nova.ui.state.user_markdown(body) }
+        },
+        .Notification => if c.is_open(e.key) { nova.ui.state.notification_card(app.thread_items(c.thread_id)[e.items[0]]).body } else { "" },
+        _ => "",
+    }
+}
+
+fn chat_options() -> nova.richtext.Options { nova.richtext.Options { look: nova.richtext.draw.chat_look() } }
+
+/// How far beyond the row the view hangs on texts are kept ready, in points and in rows.
+priv const READY: f32 = 2400.0
+priv const READY_ROWS: u64 = 60
+
+/// Readies the text of the rows near what shows, and lets go of that far away. Drawing makes what is
+/// missing on the spot, which is right but slow.
+pub fn Chat.ready_texts(mut c: Chat, app: nova.ui.state.AppState, mut h: nova.richtext.Highlighter) {
+    c.moving = false
+    let n = c.entries.len()
+    if n == 0 { c.texts.clear(); return }
+    let at = match c.pos { .End => n - 1, .At { key, .. } => c.index_of(key) ?? n - 1 }
+    let keep: Set<str> = Set.new()
+    let links = Links { app, thread_id: c.thread_id.clone() }
+    let u = nova.richtext.Update { now: app.motion_ns, reduce_motion: app.reduce_motion, resolver_revision: app.rev([.Threads]) }
+    let ready: f32 = 0.0
+    let i = at
+    while i < n && i - at < READY_ROWS && ready < READY {
+        ready += ready_text(mut c, app, i, links, u, mut h, mut keep)
+        i += 1
+    }
+    ready = 0.0
+    i = at
+    while i > 0 && at - i < READY_ROWS && ready < READY {
+        i -= 1
+        ready += ready_text(mut c, app, i, links, u, mut h, mut keep)
+    }
+    if c.texts.len() > keep.len() + 40 { c.texts.retain({ k, _ => keep.contains(k) }) }
+}
+
+/// Lays out the kept texts with the window's widths, in a pane of `size`. Those laid out already cost
+/// next to nothing.
+pub fn Chat.lay_out(mut c: Chat, media: nova.richtext.draw.Media, reply: nova.richtext.draw.Skin, user: nova.richtext.draw.Skin, size: ui.Size, measure: |[u8], ui.Font| -> f32) {
+    let w = list_width(c, size)
+    for i in 0..c.entries.len() {
+        let e = c.entries[i]
+        let .Some(at) = c.texts.index_of_str_opt(e.key) else { continue }
+        let row = row_width(e, w)
+        let mine = e.kind == .User
+        let room = if mine { bubble_room(row) } else if e.kind == .Notification { card_room(row) } else { row }
+        c.texts.with_value_mut(at) { mut r => if !r.is_laid_out(media, room) { r.lay_out(if mine { user } else { reply }, media, room, measure) } }
+    }
+}
+
+/// How wide the list of rows is in a pane: the rail takes some.
+priv fn list_width(c: Chat, size: ui.Size) -> f32 { size.w - (if toc_shows(c.toc.items, size.w) { TOC_RAIL } else { 0.0 }) }
+
+/// Readies one row, and says about how high it is.
+priv fn ready_text(mut c: Chat, app: nova.ui.state.AppState, i: u64, links: Links, u: nova.richtext.Update, mut h: nova.richtext.Highlighter, mut keep: Set<str>) -> f32 {
+    let e = c.entries[i].clone()
+    let src = row_source(app, c, e)
+    if src == "" { return 60.0 }
+    let streaming = e.kind == .Reply && app.thread_messages(c.thread_id)[e.message].status == "streaming"
+    let _ = keep.insert(e.key.clone())
+    let moving = false
+    match c.texts.index_of_str_opt(e.key) {
+        .Some(at) => c.texts.with_value_mut(at) { mut r =>
+            r.text.set(src)
+            r.text.set_streaming(streaming)
+            moving = r.text.update(mut h, links, u)
+        },
+        .None => {
+            // What is there as a message comes into view shows at once; only what comes after is revealed.
+            let r = nova.richtext.draw.Reader.of(chat_options(), mut h, links, src)
+            r.text.set_streaming(streaming)
+            c.texts.insert(e.key.clone(), move r)
+        },
+    }
+    if moving { c.moving = true }
+    60.0 + (src.len() / 100).to_f32() * 22.0
+}
