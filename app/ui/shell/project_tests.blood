@@ -1,0 +1,207 @@
+/// The Add project dialog against a scripted hub. Ports the behaviour in
+/// `internal/ui/shell/add_project_modal_test.go`.
+namespace nova.ui.shell
+
+/// A dialog without a window: `work` runs its jobs as the loop's workers do.
+priv struct Dialog { app: nova.ui.state.AppState, form: ProjectForm, jobs: Vec<ProjectJob> = [] }
+
+priv fn dialog_on(host: str, tab: str) -> Dialog {
+    let app = nova.ui.state.AppState.new(nova.protocol.Time.from_unix(1_796_000_000))
+    app.hosts = [nova.protocol.Host { id: "vps", name: "Box", kind: .Machine }]
+    app.projects = [nova.protocol.Project { id: "p1", name: "Nova", root_path: "/src/nova", repo_identity: "remote:github.com/acme/nova" }]
+    app.preferences.clone_folder = "/src"
+    app.open_add_project(host, tab, .NewCaptain)
+    let d = Dialog { form: ProjectForm.new(app), app: move app }
+    d.sync()
+    d
+}
+
+priv fn Dialog.take(mut d: Dialog, move cx: nova.ui.state.Cx<ProjectMsg, ProjectJob>) {
+    let nova.ui.state.Cx { jobs, .. } = move cx
+    for j in jobs { d.jobs.push(j.job.clone()) }
+}
+
+priv fn Dialog.sync(mut d: Dialog) {
+    let cx = nova.ui.state.Cx<ProjectMsg, ProjectJob> {}
+    d.form.sync(mut cx)
+    d.take(move cx)
+}
+
+priv fn Dialog.send(mut d: Dialog, move m: ProjectMsg) {
+    let cx = nova.ui.state.Cx<ProjectMsg, ProjectJob> {}
+    d.form.on(mut d.app, move m, mut cx)
+    d.take(move cx)
+    if d.app.add_project.open { d.sync() }
+}
+
+priv fn Dialog.work(mut d: Dialog) needs { nova.ui.backend.Backend, nova.ui.backend.Desk } {
+    for j in std.mem.replace(mut d.jobs, []) { d.send(ProjectJob.run(j.clone())) }
+}
+
+priv fn repos(names: [str]) -> nova.protocol.ProjectSearchGitHubResult {
+    nova.protocol.ProjectSearchGitHubResult { repos: nova.protocol.List.made([nova.protocol.GitHubRepo { full_name: n.clone(), name: repo_name(n, ""), clone_url: "https://github.com/$n.git", default_branch: "main" } for n in names]), gh_available: true, gh_authenticated: true, account: "ada" }
+}
+
+test "each kind of machine starts at the source that suits it" {
+    for (host, tab, want, call) in [("", "", ProjectSource.Folder, ""), ("local", "github", .GitHub, ""), ("vps", "", .Folder, "vps"), ("cloud:boat", "", .GitHub, ""), ("cloud:boat", "folder", .GitHub, ""), ("cloud:boat", "url", .Url, "")] {
+        let d = dialog_on(host, tab)
+        assert d.form.tab == want && d.form.call_host == call
+    }
+}
+
+test "texts that name a repository, and its URL and name" {
+    for (s, yes) in [("acme/nova", true), ("https://github.com/acme/nova", true), ("git@github.com:acme/nova.git", true), ("acme", false), ("a/b/c", false), ("/src/nova", false), ("~/nova", false), ("./nova", false), ("acme/no va", false), ("", false)] { assert is_repo_ref(s) == yes }
+    assert clone_url_of("acme/nova") == "https://github.com/acme/nova.git" && clone_url_of("git@x:y.git") == "git@x:y.git"
+    for (repo, path, name) in [("acme/nova", "", "nova"), ("https://github.com/acme/nova.git", "", "nova"), ("git@host:nova.git", "", "nova"), ("acme/nova", "/src/other/", "other"), ("", "", "project")] { assert repo_name(repo, path) == name }
+}
+
+test "GitHub's repositories load at once, filter while typing, and clone into the folder" {
+    provide { nova.ui.backend.Backend.Memory } {
+        nova.ui.backend.answer(nova.protocol.METHOD_PROJECT_SEARCH_GITHUB, repos(["acme/nova", "acme/tools"]))
+        let d = dialog_on("", "github")
+        assert d.form.searching
+        d.work()
+        assert !d.form.searching && d.form.account == "ada" && d.form.shown_repos().len() == 2
+        d.send(.Query("tool"))
+        assert d.form.shown_repos().len() == 1
+        assert d.form.existing(d.app, "", "acme/nova") is .Some(p) && p.id == "p1"
+        let r = d.form.repos[1].clone()
+        nova.ui.backend.answer(nova.protocol.METHOD_PROJECT_CLONE, nova.protocol.ProjectCloneResult { path: "/src/tools", project: .Some(nova.protocol.Project { id: "p2", name: "tools" }) })
+        nova.ui.backend.answer(nova.protocol.METHOD_PROJECT_INSPECT_DIR, nova.protocol.ProjectInspectDirResult { path: "/src/tools", suggested_install_script: "go mod download" })
+        nova.ui.backend.answer(nova.protocol.METHOD_PROJECT_SETUP_UPDATE, nova.protocol.ProjectSetup {})
+        d.send(.AddRepo(r.clone()))
+        assert d.form.busy == .Some(.Repo("acme/tools"))
+        // One at a time.
+        d.send(.AddQuery)
+        assert d.jobs.len() == 1
+        d.work()
+        let asked = (try nova.ui.backend.asked<nova.protocol.ProjectCloneParams>(nova.protocol.METHOD_PROJECT_CLONE)).ok() ?? []
+        assert asked.len() == 1 && asked[0].remote_url == "https://github.com/acme/tools.git" && asked[0].base_dir == "/src" && asked[0].branch == "main"
+        assert !d.app.add_project.open && d.app.toasts[0].title == "Project cloned · Setup configured"
+        assert d.app.project("p2") is .Some(p) && p.setup is .Some(s) && s.install_script == "go mod download"
+        assert d.app.events.any({ e => e is .ProjectCreated { project, into: .NewCaptain } && project.id == "p2" })
+    }
+}
+
+test "only the answer to the last search counts" {
+    let d = dialog_on("", "github")
+    d.send(.Query("a"))
+    d.send(.Search)
+    d.send(.Repos { opened: d.form.opened, turn: 1, query: "", reply: .Ok(repos(["old/old"])) })
+    assert d.form.repos.is_empty() && d.form.searching
+    d.send(.Repos { opened: d.form.opened, turn: 2, query: "a", reply: .Ok(repos(["new/new"])) })
+    assert d.form.repos.len() == 1 && !d.form.searching
+    d.send(.Repos { opened: 99, turn: 2, query: "a", reply: .Ok(repos([])) })
+    assert d.form.repos.len() == 1
+}
+
+test "without GitHub's tool a typed repository moves to the URL tab" {
+    let d = dialog_on("", "github")
+    d.send(.Repos { opened: d.form.opened, turn: 1, query: "", reply: .Ok(nova.protocol.ProjectSearchGitHubResult {}) })
+    assert !d.form.gh_installed && !d.form.gh_signed_in
+    d.send(.Query("acme/other"))
+    d.send(.UseUrl)
+    assert d.form.tab == .Url && d.form.url == "acme/other"
+}
+
+test "a sandbox's project is only noted, with the URL to clone" {
+    provide { nova.ui.backend.Backend.Memory } {
+        nova.ui.backend.answer(nova.protocol.METHOD_PROJECT_CREATE, nova.protocol.Project { id: "p3", name: "other" })
+        let d = dialog_on("cloud:boat", "url")
+        d.send(.AddUrl)
+        assert d.form.url_error == "Enter a Git URL or owner/repo."
+        d.send(.Url(" acme/other "))
+        d.send(.AddUrl)
+        d.work()
+        let asked = (try nova.ui.backend.asked<nova.protocol.ProjectCreateParams>(nova.protocol.METHOD_PROJECT_CREATE)).ok() ?? []
+        assert asked.len() == 1 && asked[0].name == "other" && asked[0].repo_url == "https://github.com/acme/other.git" && asked[0].root_path == ""
+        assert d.app.project("p3") is .Some(p) && p.repo_identity == "https://github.com/acme/other.git"
+    }
+}
+
+test "a folder is looked into, and its suggestions are used unless turned off" {
+    provide { nova.ui.backend.Backend.Memory } {
+        let look = nova.protocol.ProjectInspectDirResult { path: "/src/web", exists: true, is_dir: true, is_git_repo: true, suggested_name: "Web", branch: "dev", remote_url: "git@x:web.git", suggested_run_script: "npm start" }
+        nova.ui.backend.answer(nova.protocol.METHOD_PROJECT_INSPECT_DIR, look)
+        nova.ui.backend.answer(nova.protocol.METHOD_PROJECT_CREATE, nova.protocol.Project { id: "p4", name: "Web" })
+        nova.ui.backend.refuse(nova.protocol.METHOD_PROJECT_SETUP_UPDATE, .Rpc { code: "bad", message: "no" })
+        let d = dialog_on("", "")
+        d.jobs.clear()
+        d.send(.InitGit)
+        d.send(.Path("/src/web"))
+        assert d.jobs.is_empty()
+        d.send(.PathRested(1))
+        d.work()
+        assert d.form.found is .Some(_) && d.form.use_setup && !d.form.init_git
+        // Looking again keeps what the user chose.
+        d.send(.UseSetup)
+        d.send(.CheckPath)
+        d.work()
+        assert !d.form.use_setup
+        d.send(.UseSetup)
+        d.send(.AddFolder)
+        d.work()
+        let asked = (try nova.ui.backend.asked<nova.protocol.ProjectCreateParams>(nova.protocol.METHOD_PROJECT_CREATE)).ok() ?? []
+        assert asked.len() == 1 && asked[0].name == "Web" && asked[0].root_path == "/src/web" && asked[0].default_branch == "dev" && asked[0].repo_url == "git@x:web.git" && !asked[0].init_git
+        // The project is there even if its scripts didn't take.
+        assert d.app.project("p4") is .Some(_) && d.app.toasts[0].kind == .Warning && d.app.toasts[0].body.contains("auto-setup skipped")
+    }
+}
+
+test "a new path drops what was known of the old one" {
+    let d = dialog_on("", "")
+    d.send(.Path("/a"))
+    d.send(.CheckPath)
+    d.send(.Inspected { opened: d.form.opened, turn: 1, fresh: true, reply: .Ok(nova.protocol.ProjectInspectDirResult { path: "/a", suggested_install_script: "x" }) })
+    assert d.form.found is .Some(_) && d.form.use_setup
+    d.send(.Path("/ab"))
+    assert d.form.found is .None && !d.form.use_setup
+    d.send(.Path(""))
+    assert d.form.inspect_error == "" && d.form.found is .None
+    d.send(.AddFolder)
+    assert d.form.folder_error == "Enter or choose a folder path."
+}
+
+test "another machine's folders are walked, and one is taken" {
+    provide { nova.ui.backend.Backend.Memory } {
+        nova.ui.backend.answer(nova.protocol.METHOD_PROJECT_BROWSE_DIRS, nova.protocol.ProjectBrowseDirsResult { path: "/srv", parent_path: "/", entries: nova.protocol.List.made([nova.protocol.ProjectDirEntry { name: "app", path: "/srv/app", is_git_repo: true }]) })
+        let d = dialog_on("vps", "")
+        d.work()
+        assert d.form.dirs.path == "/srv" && d.form.dirs.entries.items.len() == 1
+        let asked = (try nova.ui.backend.asked<nova.protocol.ProjectBrowseDirsParams>(nova.protocol.METHOD_PROJECT_BROWSE_DIRS)).ok() ?? []
+        assert asked[0].host_id == "vps"
+        d.send(.Enter("/srv/app"))
+        assert d.form.path == "/srv/app" && d.form.browsing && d.form.inspecting
+        d.send(.EditCloneDir)
+        d.send(.BrowseCloneDir)
+        d.send(.UseCloneDir)
+        assert d.form.clone_dir == "/srv" && !d.form.editing_dir
+    }
+}
+
+test "a clone that fails says so and leaves the dialog open" {
+    provide { nova.ui.backend.Backend.Memory } {
+        nova.ui.backend.refuse(nova.protocol.METHOD_PROJECT_CLONE, .Rpc { code: "git", message: "no access" })
+        let d = dialog_on("", "url")
+        d.send(.Url("acme/secret"))
+        d.send(.AddUrl)
+        d.work()
+        assert d.app.add_project.open && d.form.busy is .None && d.form.url_error.contains("no access")
+        assert d.app.toasts[0].title == "Clone failed" && d.app.toasts[0].kind == .Error
+    }
+}
+
+test "a hub that only clones gets the project made after" {
+    provide { nova.ui.backend.Backend.Memory } {
+        nova.ui.backend.answer(nova.protocol.METHOD_PROJECT_CLONE, nova.protocol.ProjectCloneResult { path: "/srv/tools", checkout: nova.protocol.CheckoutInfo { branch: "trunk" } })
+        nova.ui.backend.answer(nova.protocol.METHOD_PROJECT_CREATE, nova.protocol.Project { id: "p5", name: "tools" })
+        let d = dialog_on("vps", "url")
+        d.jobs.clear()
+        d.send(.Url("acme/tools"))
+        d.send(.AddUrl)
+        d.work()
+        let asked = (try nova.ui.backend.asked<nova.protocol.ProjectCreateParams>(nova.protocol.METHOD_PROJECT_CREATE)).ok() ?? []
+        assert asked.len() == 1 && asked[0].root_path == "/srv/tools" && asked[0].default_branch == "trunk" && asked[0].repo_url == "https://github.com/acme/tools.git" && asked[0].host_id == "vps"
+        assert d.app.project("p5") is .Some(p) && p.host_id == "vps" && d.app.toasts[0].title == "Repository cloned"
+    }
+}
