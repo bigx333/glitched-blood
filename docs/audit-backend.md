@@ -27,7 +27,7 @@ Ported with this audit: what is wrong with a corrupt journal line, and with a wi
 ## How far to trust it
 
 - The comparison of the two daemons (`conformance/`) covers all 285 methods, 19 routes, 41 CLI commands and 85 MCP tools. In the run for this audit 2 of its entries differed, both only in the words of an error: an invalid regular expression without `rg`, and a request to the pool's relay that is no WebSocket. The 12 CLI commands of `nova` itself weren't part of that run, and the event of an available CLI update isn't covered by any.
-- The lists below were gone through entry by entry. For most entries that means finding where a text or function went, not reading both sides line by line.
+- Of the list that `tools/audit` makes, every missing text was looked at. The functions with neither a text nor a namesake, some 1,300, were skimmed, those of `internal/daemon/server` and `cmd/nova` with more care. For most that means finding where a function went, not reading both sides line by line.
 - Read against each other in full: `internal/daemon/orchestrator`, half of `internal/daemon/store`, and in `internal/daemon/server` sandboxes, calls to other hosts, launches, CLI updates and going on after a limit. A fault in the logic of the rest, with every text in place, would only show in the comparison or the tests.
 
 ## How to repeat it
