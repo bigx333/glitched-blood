@@ -1,0 +1,164 @@
+/// The pool on the daemon's real server, with a provider on the same server, over loopback.
+namespace nova.accountpool
+
+layer NoTokens: nova.rpc.Auth {
+    fn validate(_token: str) -> Option<nova.protocol.Scope> { .None }
+    fn remote_enabled() -> bool { false }
+}
+
+layer QuietDaemon: nova.rpc.Daemon {
+    fn health() -> nova.rpc.Health { nova.rpc.Health { ready: true, json: "{}" } }
+    fn redeem(_body: str) -> nova.rpc.Redeemed { .NotFound }
+    fn revoke_pairing() -> bool { true }
+    fn shutdown() {}
+}
+
+/// What the provider has seen, and the gate its streams wait at.
+shareable service Upstairs {
+    fn note(line: str)
+    fn count(line: str) -> u64
+    fn wait_open() -> bool
+    fn open()
+}
+
+fn no_lines() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new<Vec<str>>([]) }
+
+layer Provider: Upstairs {
+    let lines: std.sync.Mutex<Vec<str>> = no_lines()
+    let gate: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    fn note(line: str) { lines.with { mut l => l.push(line.clone()) } }
+    fn count(line: str) -> u64 { lines.with { mut l => l.filter({ x => x == line }).len() } }
+    fn wait_open() -> bool { gate.wait_cancel(.Some(10_000_000_000)) }
+    fn open() { gate.notify_all() }
+}
+
+/// A provider at `/up`, which does what the request's model says.
+layer ProviderRoutes: nova.rpc.Routes needs { nova.rpc.Routes, nova.rpc.Server, Upstairs, std.sys.Clock } {
+    fn register(mut t: nova.rpc.RouteTable) {
+        t.add(nova.rpc.Route { method: "POST", path: "/up/v1/messages", guard: .Public, max_body: 1 << 24, slow: true })
+        nova.rpc.Routes.register(mut t)
+    }
+    fn handle(req: nova.rpc.HttpRequest, reply: nova.rpc.Reply) {
+        if req.route != "/up/v1/messages" {
+            nova.rpc.Routes.handle(req, reply)
+            return
+        }
+        let model = text_member(json_object(std.text.from_utf8_lossy(req.body)), "model")
+        Upstairs.note(model)
+        let kind = if model.starts_with("plain") { "application/json" } else { "text/event-stream; charset=utf-8" }
+        if !reply.begin(200, [("Content-Type", kind), ("X-Request-Id", "r1")], .None) { return }
+        let _ = reply.write("data: started\n\n")
+        let opened = Upstairs.wait_open()
+        if model.ends_with("broken") {
+            reply.abort()
+            return
+        }
+        let _ = reply.write("data: done\n\n")
+        Upstairs.note(if opened && reply.is_open() { "finished" } else { "left" })
+    }
+}
+
+/// Reads a stream until it has `text`, or ends.
+fn read_until(mut up: Upstream, text: str) -> str needs { http.Client } {
+    let got = ""
+    while !got.contains(text) {
+        match (try next_piece(mut up)) {
+            .Ok(.Some(piece)) => { got = "$got${std.text.from_utf8_lossy(piece)}" },
+            .Ok(.None) => return got,
+            .Err(_) => return "$got<broken>",
+        }
+    }
+    got
+}
+
+fn live_post(base: str, token: str, model: str) -> Outgoing {
+    Outgoing { url: "$base/api/pool/v1/messages", headers: [(HUB_TOKEN_HEADER, token.clone()), ("Content-Type", "application/json")], body: std.bytes.of_str("{\"model\":\"$model\"}") }
+}
+
+fn eventually(n: u64, line: str) -> bool needs { Upstairs, std.sys.Clock } {
+    for _ in 0..2500 {
+        if Upstairs.count(line) >= n { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+/// Opens a stream and leaves after its first event.
+fn leave_early(base: str, token: str) -> bool needs { http.Client } {
+    match move (try open_call(live_post(base, token, "stream-left"))) {
+        .Ok(up) => {
+            let got = read_until(mut up, "started")
+            close_call(move up)
+            got.contains("started")
+        },
+        .Err(_) => false,
+    }
+}
+
+/// What goes wrong, one line each; an `assert` can't end the server beside it.
+fn check_streams(base: str, token: str) -> str needs { http.Client, Upstairs, Pool, Deps } fails { CallError } {
+    let wrong = ""
+    // The first event arrives while the provider still has more to say.
+    let s = open_call(live_post(base, token, "stream"))?
+    if s.status != 200 || header_value(s.headers, "x-request-id") != .Some("r1") { wrong = "$wrong head ${s.status}" }
+    let first = read_until(mut s, "started")
+    if first != "data: started\n\n" || (Pool.status() ?? nova.protocol.PoolStatus {}).in_flight != 1 { wrong = "$wrong first $first" }
+
+    if !leave_early(base, token) { wrong = "$wrong no second stream" }
+
+    Upstairs.open()
+    let rest = read_until(mut s, "never")
+    close_call(move s)
+    if rest != "data: done\n\n" || !eventually(1, "finished") { wrong = "$wrong rest $rest" }
+
+    // The client that left ended its request to the provider too, at the latest with the next event.
+    for _ in 0..2500 { if (Pool.status() ?? nova.protocol.PoolStatus {}).in_flight == 0 { break } else { std.sys.Clock.sleep(std.time.millis(2)) } }
+    if (Pool.status() ?? nova.protocol.PoolStatus {}).in_flight != 0 { wrong = "$wrong still in flight" }
+
+    // An event stream that breaks off says so; anything else breaks off too.
+    let events = open_call(live_post(base, token, "stream-broken"))?
+    let told = read_until(mut events, "never")
+    close_call(move events)
+    if !told.starts_with("data: started\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"") || told.contains("<broken>") { wrong = "$wrong told $told" }
+    let plain = open_call(live_post(base, token, "plain-broken"))?
+    let cut = read_until(mut plain, "never")
+    close_call(move plain)
+    if cut != "data: started\n\n<broken>" { wrong = "$wrong cut $cut" }
+
+    let whole = call(live_post(base, token, "plain"), MIB)?
+    if std.text.from_utf8_lossy(whole.body) != "data: started\n\ndata: done\n\n" { wrong = "$wrong whole" }
+    let denied = call(live_post(base, "nope", "plain"), MIB)?
+    if denied.status != 401 { wrong = "$wrong denied ${denied.status}" }
+    let hello = call(Outgoing { method: "HEAD", url: "$base/api/pool/api/hello" }, MIB)?
+    if hello.status != 200 { wrong = "$wrong hello ${hello.status}" }
+    let who = call(Outgoing { method: "GET", url: "$base/api/pool/availability", headers: [("Authorization", "Bearer $token")] }, MIB)?
+    if std.text.from_utf8_lossy(who.body) != "{\"claude\":true,\"codex\":false}\n" { wrong = "$wrong who" }
+    wrong
+}
+
+test "live: answers stream through the daemon's server, and broken ones look broken" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks, std.os.Libc, http.DnsLookup } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-pool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide {
+            nova.store.sqlite.Open(tmp.join("s.sqlite")?, .{}), nova.store.Store.Live(tmp.path()), http.Client.Reactor(pool_http_config()), PoolTime.Wall, PoolHost.None, Pool.Live(tmp.path(), fake_options()),
+            Provider, NoTokens, nova.rpc.Server.Live(nova.rpc.ServerConfig {}), QuietDaemon, nova.rpc.Methods.None, nova.rpc.Routes.None, ProviderRoutes, PoolRoutes,
+        } {
+            let l = nova.rpc.listen("127.0.0.1:0")?
+            let base = "http://${l.addr}"
+            let _ = Pool.update_config(nova.protocol.PoolConfigUpdate { anthropic_upstream_base_url: .Some("$base/up/") })?
+            Pool.start()?
+            let _ = add(.Claude, "sk-first")?
+            let token = token_of(TEST_HOST)
+            let wrong = "didn't run"
+            scope {
+                let server = fork { try nova.rpc.serve() }
+                wrong = check_streams(base, token) catch { e => call_error_text(e) }
+                nova.rpc.Server.stop()
+                let _ = server.join_ok()
+            }
+            assert wrong == ""
+            Pool.stop()
+        }
+    }
+}
