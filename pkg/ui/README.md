@@ -232,6 +232,10 @@ ui.set_app_menu([.Role { role: .App }, .Submenu { label: "File", items: [.Item {
 
 In `draw`, `v.window_drag()` makes a box move the window except where a control lies over it, and `v.drop_files(tag)` lets files be dropped on one. `ui.next_app_event()` tells picked menu items, opened links, a second launch, coming to the front, frames to save and dropped files: declare `sh.fd(ui.app_event_fd(), .AppEvents)` and read until it has none. `ui.set_tray` puts an icon and menu in the menu bar.
 
+## Tooltips
+
+`v.tip("Save the note (⌘S)")` gives the preceding node, or the open container, a tooltip's text. Any node can have one, also a disabled control or a text. The toolkit draws none. After each turn, `runner.tips(id)` (`scene.tips()` for a scene stepped by hand) says which node with a tip is under the pointer, and where; which one Tab brought the focus to; and counts presses, scrolls and moves, so that the app can decide when to show and hide one.
+
 ## Clicks and keys
 
 `v.on_click(msg)` makes the preceding leaf or container clickable, by pointer and by keyboard. Call it either first inside a container or immediately after the container closes to make the whole container clickable. `v.key(key, mods, msg)` adds a shortcut.
