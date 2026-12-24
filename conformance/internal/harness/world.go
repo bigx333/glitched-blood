@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -608,7 +609,8 @@ func (d *Daemon) WaitThread(id string, states ...string) bool {
 
 // WaitQuiet waits until no thread works and nothing is left in the outbox, and
 // that stays so for a moment: one turn's end can start another thread's turn.
-func (d *Daemon) WaitQuiet() bool {
+// Threads in except may keep working.
+func (d *Daemon) WaitQuiet(except ...string) bool {
 	calm := 0
 	return d.Poll(10*time.Second, func() bool {
 		r := d.Peek("thread.list", M{"includeArchived": true, "includeSubagents": true, "hostId": "local"})
@@ -616,6 +618,9 @@ func (d *Daemon) WaitQuiet() bool {
 			return true
 		}
 		for i := range r.Len("threads") {
+			if id, _ := r.Get(fmt.Sprintf("threads.%d.id", i)).(string); slices.Contains(except, id) {
+				continue
+			}
 			switch r.Get(fmt.Sprintf("threads.%d.status", i)) {
 			case "idle", "error", "waiting":
 			default:

@@ -152,6 +152,7 @@ func (c *codexCLI) request(method string, params obj) any {
 
 func (c *codexCLI) run(turn string, n int, prompt string) {
 	drain(c.stop)
+	wake()
 	item := fmt.Sprintf("item-%d", n)
 	live := func() bool {
 		c.mu.Lock()

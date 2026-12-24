@@ -4,6 +4,7 @@
 //
 //	[tool]     run a command and edit notes.txt in the working directory
 //	[think]    stream reasoning before the answer
+//	[usage]    report a changed quota (claude; codex does so in every turn)
 //	[ask]      ask for permission to run a command
 //	[clarify]  ask a multiple choice question
 //	[plan]     report a plan (agy only)
@@ -159,6 +160,11 @@ func drain(ch chan struct{}) {
 		}
 	}
 }
+
+// wake is the time a CLI needs before it reacts to a prompt. Drivers announce
+// the turn right after writing the prompt; an instant reaction could overtake
+// that.
+func wake() { time.Sleep(40 * time.Millisecond) }
 
 // think pauses after an answer. A turn that ends at once makes the original
 // send the answer a second time, as a message.

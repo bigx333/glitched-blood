@@ -522,6 +522,9 @@ func (s *Stream) RecordUnordered() *Res {
 	})
 }
 
+// Canonical is the summary Record stores, for scenarios that filter first.
+func Canonical(items []any) any { return canonicalEvents(items) }
+
 // RecordWith stores a custom view of the items.
 func (s *Stream) RecordWith(view func(items []any) any) *Res { return s.record(view) }
 

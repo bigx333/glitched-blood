@@ -196,6 +196,16 @@ func init() {
 		d.Agent().CallAs("agent", "provider.list", nil)
 		w.MustWrite("claude-logged-out", "")
 		c.CallAs("logged out", "provider.probe", M{"providerId": "claude"})
+		// The probes at start may report limits before anyone listens, so make
+		// both providers report a change.
+		w.Remove("claude-logged-out")
+		for _, p := range providers[:2] {
+			t := providerThread(d, p.id, p.model, "Spends", nil)
+			say(d, t.Str("id"), "[usage] report it")
+		}
+		for _, p := range providers[:2] {
+			ev.Until(5*second, func(items []any) bool { return harness.HasRateLimits(items, p.id) })
+		}
 		w.Record("files", "caches", d.Files("provider-models-cache.json", "provider-rate-limits.json"))
 		ev.Quiet(100 * ms).RecordWith(func(items []any) any { return harness.ProviderEvents(items) })
 	})

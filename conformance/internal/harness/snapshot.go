@@ -59,7 +59,7 @@ func (w *World) Finish() *Transcript {
 			t.Databases[d.Name+".(error)"] = []any{err.Error()}
 		}
 		w.orderRows(d.Name, tables, t)
-		w.listFiles(d, t)
+		w.listFiles(d, t, len(tables["checkpoints"]) > 0)
 	}
 	return t
 }
@@ -223,11 +223,18 @@ func (w *World) orderRows(daemon string, tables map[string][]map[string]any, t *
 		s = shaRE.ReplaceAllString(s, "<?>")
 		return hex64RE.ReplaceAllString(s, "<?>")
 	}
+	live := map[any]bool{}
+	for _, r := range tables["threads"] {
+		live[r["id"]] = true
+	}
 	for _, n := range names {
 		var rows []row
 		for _, r := range tables[n] {
 			switch n {
 			case "effect_outbox":
+				if r["kind"] == "checkpoint.capture" && r["status"] != "completed" && !live[r["thread_id"]] {
+					continue // retried for a while after its thread is gone
+				}
 				r["id"] = "<n>" // effects of different threads interleave
 			case "settings":
 				if l, ok := parseJSONText(fmt.Sprint(r["value_json"])).([]any); ok && r["key"] == "imported_sessions" {
@@ -270,7 +277,7 @@ func (w *World) orderRows(daemon string, tables map[string][]map[string]any, t *
 
 // listFiles records the modes of everything in the data directory. File names
 // that hold identifiers are normalised.
-func (w *World) listFiles(d *Daemon, t *Transcript) {
+func (w *World) listFiles(d *Daemon, t *Transcript, checkpoints bool) {
 	_ = filepath.WalkDir(d.DataDir, func(p string, e fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -282,6 +289,9 @@ func (w *World) listFiles(d *Daemon, t *Transcript) {
 				return filepath.SkipDir
 			}
 			return nil
+		}
+		if rel == "snapshots" && !checkpoints {
+			return filepath.SkipDir // left by a capture that found no thread
 		}
 		// Written when the provider probes finish, which may be after the scenario.
 		if base == "provider-rate-limits.json" || base == "provider-models-cache.json" || base == "cli-updates.json" {

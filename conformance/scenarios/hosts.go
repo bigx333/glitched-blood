@@ -201,7 +201,16 @@ func init() {
 		d.Call("sandbox.delete", M{"providerId": "docker", "sandboxId": id})
 		d.Agent().CallAs("agent", "sandbox.delete", M{"providerId": "docker", "sandboxId": id})
 		c.CallAs("after delete", "sandbox.list", M{"refresh": true})
-		ev.Quiet(150 * ms).Record()
+		ev.Quiet(150 * ms).RecordWith(func(items []any) any {
+			// Updates of hosts also come from the background reconnecting.
+			kept := []any{}
+			for _, it := range items {
+				if h, _ := it.(M)["hint"].(M); h["table"] != "hosts" || h["op"] != "update" {
+					kept = append(kept, it)
+				}
+			}
+			return harness.Canonical(kept)
+		})
 		w.Record("upstream", "requests to the engine", up.log())
 	})
 

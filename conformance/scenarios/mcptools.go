@@ -247,7 +247,7 @@ func init() {
 		for _, title := range []string{"First", "Second"} {
 			s := m.ToolAs(title, "subagent_create", M{"title": title, "prompt": title + " job", "placement": "fresh", "provider_id": "claude", "model_id": "sonnet"})
 			d.WaitThread(s.Str("thread.id"), "idle", "error")
-			d.WaitEffects()
+			d.WaitQuiet(pid)
 		}
 		m.ToolAs("both wait for the parent", "subagent_list", M{})
 		openGate(w, "parent")

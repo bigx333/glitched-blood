@@ -371,7 +371,7 @@ func canonicalEvents(items []any) any {
 			d, _ := m["delta"].(map[string]any)
 			last, ordered = checkSeq(d, last, ordered)
 			c := copyWithout(d, "seq", "timestamp")
-			if asyncDeltas[deltaKind(it)] {
+			if asyncDeltas[deltaKind(it)] || dig(d, "automationRun", "run", "status") == "canceled" {
 				async = append(async, c)
 				continue
 			}
@@ -396,6 +396,8 @@ func canonicalEvents(items []any) any {
 
 // asyncDeltas come from work that runs beside the turn, so their place among
 // the other deltas varies.
+// A canceled automation run is one of them: the cancel call and the end of the
+// turn race.
 var asyncDeltas = map[string]bool{"prompt_suggestion": true, "git_change": true, "notification": true}
 
 // bootNoise reports events caused by the provider probes that run in the
@@ -466,6 +468,16 @@ func mergeText(list []any, d map[string]any) []any {
 func deltaKind(it any) string {
 	s, _ := dig(it, "delta", "kind").(string)
 	return s
+}
+
+// HasRateLimits reports whether a provider's limits arrived on a stream.
+func HasRateLimits(items []any, provider string) bool {
+	for _, it := range items {
+		if deltaKind(it) == "provider_rate_limits" && dig(it, "delta", "rateLimits", "providerId") == provider {
+			return true
+		}
+	}
+	return false
 }
 
 // ProviderEvents summarises the events that canonicalEvents leaves out: which

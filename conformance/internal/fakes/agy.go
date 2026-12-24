@@ -116,8 +116,14 @@ func (c *agyCLI) handle(m obj) {
 
 func (c *agyCLI) run(n int, prompt string) (string, string) {
 	drain(c.stop)
+	wake()
 	say := func(s string) {
 		c.update(obj{"sessionUpdate": "agent_message_chunk", "content": obj{"type": "text", "text": s}})
+	}
+	if strings.HasPrefix(prompt, "Predict the next message") {
+		// This side job quotes the conversation, tags included.
+		say("Run the tests")
+		return "end_turn", ""
 	}
 	if strings.Contains(prompt, "[think]") {
 		c.update(obj{"sessionUpdate": "agent_thought_chunk", "content": obj{"type": "text", "text": "Pondering."}})

@@ -175,6 +175,7 @@ func (c *claudeCLI) result(subtype string, isErr bool, text string) {
 
 func (c *claudeCLI) oneTurn(m obj) {
 	drain(c.stop)
+	wake()
 	prompt := promptText(dig(m, "message", "content"))
 	uid := m["uuid"]
 	if !c.started {
@@ -187,6 +188,9 @@ func (c *claudeCLI) oneTurn(m obj) {
 	}
 	c.turn++
 	c.emit(obj{"type": "message_start", "message": obj{"id": fmt.Sprintf("msg_claude_%d", c.turn), "usage": obj{"input_tokens": 1200, "output_tokens": 1}}})
+	if strings.Contains(prompt, "[usage]") {
+		write(obj{"type": "rate_limit_event", "session_id": c.session, "rate_limit_info": obj{"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.5, "resetsAt": 4070926800}})
+	}
 	if strings.Contains(prompt, "[think]") {
 		c.emit(obj{"type": "content_block_delta", "index": 0, "delta": obj{"type": "thinking_delta", "thinking": "Considering the request. "}})
 		c.emit(obj{"type": "content_block_delta", "index": 0, "delta": obj{"type": "thinking_delta", "thinking": "Done thinking."}})
