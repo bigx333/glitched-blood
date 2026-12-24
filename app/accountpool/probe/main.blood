@@ -1,0 +1,187 @@
+namespace nova.accountpool.probe
+
+layer NoTokens: nova.rpc.Auth {
+    fn validate(_token: str) -> Option<nova.protocol.Scope> { .None }
+    fn remote_enabled() -> bool { false }
+}
+
+layer QuietDaemon: nova.rpc.Daemon {
+    fn health() -> nova.rpc.Health { nova.rpc.Health { ready: true, json: "{}" } }
+    fn redeem(_body: str) -> nova.rpc.Redeemed { .NotFound }
+    fn revoke_pairing() -> bool { true }
+    fn shutdown() {}
+}
+
+layer Laptop: nova.accountpool.PoolHost {
+    fn host_names() -> Option<Map<str, str>> {
+        let m: Map<str, str> = Map.new()
+        m.insert("h1", "laptop")
+        .Some(m)
+    }
+    fn changed() {}
+}
+
+/// A relay over a TCP socket, whose descriptor lives as long as the program.
+layer TcpPipe(fd: i32): nova.accountpool.RelayPipe needs { std.os.Libc } {
+    fn receive() -> Option<Vec<u8>> { tcp_receive(fd) }
+    fn send(bytes: [u8]) -> bool { tcp_send(fd, bytes) }
+    fn close() { tcp_close(fd) }
+}
+
+/// Tells the peer that this end is done; it closes, and a read that waits here ends.
+fn tcp_close(raw: i32) needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw)
+    let _ = (try std.os.shutdown_write(fd)).ok()
+    let _ = std.os.into_raw(move fd)
+}
+
+fn tcp_receive(raw: i32) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw)
+    let b = std.bytes.Bytes.new()
+    let n = b.read_from_fd_upto(fd, 65_536) ?? 0
+    let _ = std.os.into_raw(move fd)
+    if n == 0 { .None } else { .Some(std.bytes.Bytes.into_vec(move b)) }
+}
+
+fn tcp_send(raw: i32, bytes: [u8]) -> bool needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw)
+    let ok = (try std.os.write_all(fd, bytes)) is .Ok(_)
+    let _ = std.os.into_raw(move fd)
+    ok
+}
+
+fn print(line: str) needs { std.sys.Stdio } { let _ = (try std.sys.Stdio.write_out("$line\n")).ok() }
+
+fn say<T: nova.protocol.Wire>(r: Result<T, nova.store.Error>) needs { std.sys.Stdio } {
+    match r {
+        .Ok(v) => print(nova.protocol.encode(v)),
+        .Err(e) => print("{\"error\":${nova.protocol.encode(e.text())}}"),
+    }
+}
+
+fn session(provider: str) -> str needs { nova.accountpool.Pool, nova.accountpool.Deps } {
+    let r = nova.accountpool.Pool.session_routing(provider, "t", "h1", "http://hub/")
+    let env = if r.env.is_empty() { "null" } else { nova.protocol.encode(r.env) }
+    let args = if r.extra_args.is_empty() { "null" } else { nova.protocol.encode(r.extra_args) }
+    "[$env,$args,${nova.protocol.encode(r.signature)},${r.routed}]"
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args = std.os.args()
+    let (dir, up) = (args[0].clone(), args[1].clone())
+    let options = nova.accountpool.PoolOptions {
+        claude_token_url: "$up/oauth/token",
+        claude_usage_url: "$up/usage",
+        claude_profile_url: "$up/profile",
+        codex_usage_url: "$up/codex-usage",
+        codex_auth_base_url: "$up/auth",
+        relay_wait_ms: 5_000,
+    }
+    let code: u8 = 1
+    try {
+        provide { nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.PoolTasks, std.os.Libc, http.DnsLookup } {
+            provide {
+                nova.store.sqlite.Open(nova.store.db_path(dir), .{}), nova.store.Store.Live(dir), http.Client.Reactor(nova.accountpool.pool_http_config()), nova.accountpool.PoolTime.Wall, Laptop,
+                nova.accountpool.Pool.Live(dir, options), NoTokens, nova.rpc.Server.Live(nova.rpc.ServerConfig {}), QuietDaemon, nova.rpc.Methods.None, nova.rpc.Routes.None, nova.accountpool.PoolRoutes,
+            } {
+                nova.accountpool.Pool.start()?
+                let l = nova.rpc.listen("127.0.0.1:0")?
+                scope {
+                    let server = fork { try nova.rpc.serve() }
+                    print(l.addr)
+                    obey()
+                    nova.accountpool.Pool.stop()
+                    nova.rpc.Server.stop()
+                    let _ = server.join_ok()
+                }
+                code = 0
+            }
+        }
+    } catch { _ => { code = 1 } }
+    code
+}
+
+fn port_of(addr: str) -> u16 {
+    let at = addr.find(":") ?? 0
+    (std.num.parse_u64(addr[at + 1..].clone()) ?? 0).to_u16()
+}
+
+/// A connection to the port on this machine, -1 when there's none.
+fn dial(port: u16) -> i32 needs { std.sys.Net } {
+    match move (try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)) { .Ok(fd) => std.os.into_raw(move fd), .Err(_) => -1 }
+}
+
+/// A listener on a free port of this machine.
+fn listen_any() -> (i32, u16) needs { std.sys.Net } {
+    match move (try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})) {
+        .Ok(fd) => {
+            let port = std.sys.Net.local_port(fd) ?? 0
+            (std.os.into_raw(move fd), port)
+        },
+        .Err(_) => (-1, 0),
+    }
+}
+
+fn accept_from(listener: i32) -> i32 needs { std.sys.Net, std.os.Libc } {
+    let l = std.os.from_raw(listener)
+    let got = match move (try std.sys.Net.accept(l)) { .Ok(fd) => std.os.into_raw(move fd), .Err(_) => -1 }
+    let _ = std.os.into_raw(move l)
+    got
+}
+
+fn attach(fd: i32) needs { nova.accountpool.Pool, nova.accountpool.Deps, std.os.Libc } {
+    provide { TcpPipe(fd) } { let _ = (try nova.accountpool.Pool.attach_relay()).ok() }
+}
+
+/// Runs the commands, and relays beside them until the input ends.
+fn obey() needs { nova.accountpool.Pool, nova.accountpool.Deps, std.sys.Stdio, std.sys.Net, std.os.Libc } {
+    let rest = ""
+    let raw = std.bytes.Bytes.new()
+    let open = true
+    scope {
+        let relays: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while open {
+            while rest.contains("\n") {
+                let at = rest.find("\n") ?? 0
+                let f = rest[..at].clone().split("\t")
+                rest = rest[at + 1..].clone()
+                match f[0] {
+                    "serve-relay" => {
+                        let raw_fd = dial(port_of(f[1]))
+                        say(Result<bool, nova.store.Error>.Ok(raw_fd >= 0))
+                        relays.push_linear(fork { provide { TcpPipe(raw_fd) } { nova.accountpool.Pool.serve_relay("sandbox") } })
+                    },
+                    "attach-relay" => {
+                        let (listener, port) = listen_any()
+                        say(Result<str, nova.store.Error>.Ok("127.0.0.1:$port"))
+                        relays.push_linear(fork { attach(accept_from(listener)) })
+                    },
+                    _ => run(f),
+                }
+            }
+            raw.clear()
+            open = (std.sys.Stdio.read_in(mut raw) ?? 0) > 0
+            rest = "$rest${std.text.from_utf8_lossy(raw)}"
+        }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move relays) { move t => t.cancel() }
+    }
+}
+
+fn run(f: Vec<str>) needs { nova.accountpool.Pool, nova.accountpool.Deps, std.sys.Stdio } {
+    match f[0] {
+        "config" => say(try nova.accountpool.Pool.update_config(nova.protocol.decode(f[1]) ?? nova.protocol.PoolConfigUpdate {})),
+        "add" => say(try nova.accountpool.Pool.add_api_key(nova.protocol.decode(f[1]) ?? nova.protocol.PoolAccountAddParams {})),
+        "remove" => say(try nova.accountpool.Pool.remove_account(f[1])),
+        "enable" => say(try nova.accountpool.Pool.set_enabled(f[1], true)),
+        "disable" => say(try nova.accountpool.Pool.set_enabled(f[1], false)),
+        "refresh" => say(try nova.accountpool.Pool.refresh_account(f[1])),
+        "status" => say(try nova.accountpool.Pool.status()),
+        "rotate" => say(try nova.accountpool.Pool.rotate_token(f[1])),
+        "session" => print(session(f[1])),
+        "claude-start" => say(try nova.accountpool.Pool.start_claude_login()),
+        "claude-complete" => say(try nova.accountpool.Pool.complete_claude_login(f[1], f[2])),
+        "codex-start" => say(try nova.accountpool.Pool.start_codex_login()),
+        "codex-poll" => print(nova.protocol.encode(nova.accountpool.Pool.poll_codex_login(f[1]))),
+        _ => print("{\"error\":\"unknown command\"}"),
+    }
+}
