@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
@@ -287,15 +288,41 @@ static _Atomic uint32_t session_ends;
 
 static NovaDeskQuit *quit_events;
 
-// Hears why the system quits the app. Call it once the window is open, as AppKit sets its own answer
-// while it starts.
+static void do_nothing(int s) { (void)s; }
+
+// Quits when `s` comes, as the original does; a second one ends the app at once. One the parent ignores
+// stays ignored. The handler does nothing by itself but keep the signal from ending the app: unlike an
+// ignored signal, it isn't passed on to the programs the app starts.
+static void quit_at(int s) {
+    static dispatch_source_t sources[2];
+    static _Atomic uint32_t came;
+    struct sigaction old;
+    if (sigaction(s, NULL, &old) != 0 || old.sa_handler == SIG_IGN) return;
+    struct sigaction mine = {.sa_handler = do_nothing, .sa_flags = SA_RESTART};
+    sigaction(s, &mine, NULL);
+    // Not on the main queue, so that the second one works while the window hangs.
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)s, 0, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+    dispatch_source_set_event_handler(source, ^{
+        if (atomic_fetch_add(&came, 1) > 0) _exit(128 + s);
+        // Nobody may be there to answer, so the app doesn't ask about its runs.
+        atomic_store(&session_ends, 1);
+        dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
+    });
+    dispatch_resume(source);
+    sources[s == SIGTERM] = source;
+}
+
+// Hears the system and signals quit the app. Call it once the window is open, as AppKit sets its own
+// answer while it starts.
 void nova_desk_hear_quits(void) {
     if (quit_events != nil) return;
+    quit_at(SIGINT);
+    quit_at(SIGTERM);
     quit_events = [[NovaDeskQuit alloc] init];
     [NSAppleEventManager.sharedAppleEventManager setEventHandler:quit_events andSelector:@selector(quit:reply:) forEventClass:kCoreEventClass andEventID:kAEQuitApplication];
 }
 
-// Whether the Mac is logging out, restarting or shutting down.
+// Whether the app is to end without asking: the Mac logs out, restarts or shuts down, or a signal came.
 uint32_t nova_desk_session_ends(void) { return atomic_load(&session_ends); }
 
 // Shows the main window again, also from the Dock.
