@@ -1,0 +1,276 @@
+/// Usage & cost: the subscriptions' limits, what the hub ran, and what it cost.
+namespace nova.ui.settings
+
+/// What Usage loads and shows.
+@derive(Eq)
+pub struct Usage {
+    pub loading: bool = false
+    /// When the hub last answered or failed to
+    pub at: Option<nova.protocol.Time> = .None
+    /// The day picked in the first chart, and whether the keys picked it
+    pub day: Option<u64> = .None
+    pub by_keys: bool = false
+}
+
+@derive(Eq)
+pub enum UsageMsg {
+    Refresh,
+    Loaded(Result<nova.protocol.UsageSummary, nova.ui.backend.CallError>),
+    RefreshLimits,
+    /// The pointer is over a day, or over none
+    Hover(Option<u64>),
+    Key(DayKey),
+    /// A minute or so passed: ages and countdowns change
+    Tick,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DayKey { Left, Right, First, Last, None }
+
+fn load_usage(mut s: State, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if s.usage.loading { return }
+    s.usage.loading = true
+    cx.run(.LoadUsage)
+}
+
+fn on_usage(mut app: nova.ui.state.AppState, mut s: State, m: UsageMsg, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    match m {
+        .Refresh => load_usage(mut s, mut cx),
+        .Loaded(reply) => {
+            s.usage.loading = false
+            s.usage.at = .Some(app.now)
+            // As in the original, a failure keeps what is shown and is tried again later.
+            if reply is .Ok(x) { app.usage = .Some(x.clone()); app.touch(.Data) }
+        },
+        .RefreshLimits => app.poll_rate_limits(true, true),
+        .Hover(day) => if day is .Some(_) || !s.usage.by_keys { s.usage.day = day; s.usage.by_keys = false },
+        .Key(k) => {
+            let n = match app.usage { .Some(u) => u.by_day.len(), .None => 0 }
+            if n == 0 { return }
+            s.usage.by_keys = k != .None
+            s.usage.day = match k {
+                .None => .None, .First => .Some(0), .Last => .Some(n - 1),
+                .Right => .Some(match s.usage.day { .Some(i) => std.num.min<u64>(i + 1, n - 1), .None => 0 }),
+                .Left => .Some(match s.usage.day { .Some(i) => i.saturating_sub(1), .None => n - 1 }),
+            }
+        },
+        .Tick => s.ticking = false,
+    }
+}
+
+/// Loads usage when it comes into view, and again as it gets old, and draws again as ages change.
+fn sync_usage(mut app: nova.ui.state.AppState, mut s: State, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let old = s.usage.at is .Some(at) && app.now.sub(at) >= nova.ui.state.LIMITS_POLL_NS
+    if (app.usage is .None && s.usage.at is .None) || old { load_usage(mut s, mut cx) }
+    app.poll_rate_limits(true, false)
+    if s.ticking { return }
+    let shown: Vec<nova.protocol.ProviderRateLimits> = []
+    for c in limit_cards(app) { if app.limits.of(c.host_id, c.provider_id) is .Some(rl) { shown.push(rl.to_owned()) } }
+    s.ticking = true
+    cx.cmds.after(std.time.Duration { ns: app.rate_limits_redraw_in(shown) }, .Usage(.Tick))
+}
+
+/// A provider account whose limits show.
+@derive(Eq, Show)
+pub struct LimitCard { pub host_id: str = "", pub provider_id: str, pub plan: str = "" }
+
+/// The hub's own Claude and Codex, whether or not usage was seen yet, then any account a machine
+/// reported.
+pub fn limit_cards(app: nova.ui.state.AppState) -> Vec<LimitCard> {
+    let out: Vec<LimitCard> = []
+    let seen: Set<str> = Set.new()
+    for p in app.providers {
+        if !nova.ui.usage.supports_limits(p.id) || !p.available || !seen.insert(nova.ui.state.limits_key(p.host_id, p.id)) { continue }
+        out.push(LimitCard { host_id: p.host_id.clone(), provider_id: p.id.clone(), plan: plan_of(app, p) })
+    }
+    for rl in app.limits.of_host("local") {
+        if seen.insert(nova.ui.state.limits_key("", rl.provider_id)) { out.push(LimitCard { provider_id: rl.provider_id.clone(), plan: rl.plan_label.clone() }) }
+    }
+    for h in app.hosts {
+        if !app.is_remote_host(h.id) { continue }
+        for rl in app.limits.of_host(h.id) {
+            if seen.insert(nova.ui.state.limits_key(h.id, rl.provider_id)) { out.push(LimitCard { host_id: h.id.clone(), provider_id: rl.provider_id.clone(), plan: rl.plan_label.clone() }) }
+        }
+    }
+    out
+}
+
+// Texts.
+
+/// "18.42M", "1.5K" or "87".
+pub fn compact(n: i64) -> str { if n >= 1_000_000 { "${decimals(n.to_f64() / 1.0e6, 2)}M" } else if n >= 1_000 { "${decimals(n.to_f64() / 1.0e3, 1)}K" } else { "$n" } }
+
+/// `x` with `digits` decimals. A tie goes to the even digit, as Go's `%.2f` rounds one.
+pub fn decimals(x: f64, digits: u64) -> str {
+    let unit: u64 = 1
+    for _ in 0..digits { unit *= 10 }
+    let scaled = std.f64.abs(x) * unit.to_f64()
+    let n = std.f64.floor(scaled).to_u64()
+    let rest = scaled - n.to_f64()
+    if rest > 0.5 || (rest == 0.5 && n % 2 == 1) { n += 1 }
+    let part = "${n % unit}"
+    while part.len() < digits { part = "0$part" }
+    "${if x < 0.0 && n > 0 { "-" } else { "" }}${n / unit}${if digits > 0 { ".$part" } else { "" }}"
+}
+
+/// "n/a" when no run has a price, and "+" after a sum that leaves some out.
+pub fn cost_text(cost: f64, runs: i64, unpriced: i64) -> str {
+    if unpriced > 0 && unpriced >= runs { "n/a" } else { "$$${decimals(cost, 2)}${if unpriced > 0 { "+" } else { "" }}" }
+}
+
+priv fn bucket_name(b: nova.protocol.UsageBucket) -> str { if b.label != "" { b.label.clone() } else { b.key.clone() } }
+
+// Views.
+
+priv const LIMIT_MIN: f32 = 260.0
+
+fn draw_usage(app: nova.ui.state.AppState, s: State, t: nova.theme.Look, w: f32, mut v: ui.View<Msg>) {
+    draw_limits(app, s, t, w, mut v)
+    let empty = match app.usage { .Some(u) => u.total_runs == 0 && u.total_tokens == 0 && u.by_day.is_empty(), .None => true }
+    let .Some(u) = app.usage else { no_usage(t, mut v); return }
+    if empty { no_usage(t, mut v); return }
+    plain_title(t, mut v, "activity-title", "Activity")
+    let each = (w - 2.0 * nova.theme.SPACE_12) / 3.0
+    v.row("totals", ui.Box { gap: nova.theme.SPACE_12 }) { mut v =>
+        total(t, mut v, "runs", each, "Total Runs", "${u.total_runs}", "Local CLI turns")
+        total(t, mut v, "tokens", each, "Total Tokens", compact(u.total_tokens), "In ${compact(u.input_tokens)} · Out ${compact(u.output_tokens)}")
+        total(t, mut v, "cost", each, "Estimated Cost", cost_text(u.estimated_cost_usd, u.total_runs, u.unpriced_runs), if u.unpriced_runs > 0 { "Excludes ${u.unpriced_runs} unpriced runs (e.g. Codex)" } else { "Local BYOK / CLI estimate" })
+    }
+    if u.by_day.len() > 0 {
+        tokens_chart(s, t, u.by_day, w - 34.0, mut v)
+        runs_chart(t, u.by_day, w - 34.0, mut v)
+    }
+    if u.by_model.len() > 0 {
+        box(t, mut v, "by-model") { mut v =>
+            box_header(t, mut v, "Breakdown by Model", "") { mut _v => }
+            rows(mut v, "rows") { mut v =>
+                for i in 0..u.by_model.len() {
+                    let m = u.by_model[i]
+                    item(t, mut v, "row-${m.key}", Item { min_h: nova.theme.ROW_HEIGHT, pad: nova.theme.pad(nova.theme.SPACE_4, 0.0), w: w - 34.0, first: i == 0 }) { mut v =>
+                        t.text(mut v, "name", bucket_name(m), .{ style: .BodyStrong, w: .Fill })
+                        v.row("cells", ui.Box { w: .Hug, align: .Center, gap: nova.theme.SPACE_16 }) { mut v =>
+                            cell(t, mut v, "runs", "${m.runs} runs", t.p.text_muted, 72.0)
+                            cell(t, mut v, "tokens", "${compact(m.total_tokens)} tok", t.p.text_secondary, 88.0)
+                            cell(t, mut v, "cost", cost_text(m.estimated_cost_usd, m.runs, m.unpriced_runs), t.p.text, 72.0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn cell(t: nova.theme.Look, mut v: ui.View<Msg>, key: str, text: str, color: nova.theme.Color, w: f32) { t.text(mut v, key, text, .{ style: .Small, color, w: nova.theme.fixed(w), align: .Right, tabular: true }) }
+
+priv fn no_usage(t: nova.theme.Look, mut v: ui.View<Msg>) {
+    t.empty_state(mut v, "empty", .{ icon: "chart.bar", title: "No usage recorded yet", body: "Run a local agent thread or automation to see token consumption, activity trends, and estimated model cost." }) { mut v =>
+        button(t, mut v, "refresh", "arrow.clockwise", "Refresh Usage", .Usage(.Refresh))
+    }
+}
+
+priv fn total(t: nova.theme.Look, mut v: ui.View<Msg>, key: str, w: f32, title: str, value: str, note: str) {
+    v.col(key, ui.Box { w: nova.theme.fixed(w), gap: nova.theme.SPACE_4, pad: nova.theme.edge_pad(nova.theme.SPACE_16, nova.theme.SPACE_16), style: v.style(t.card_style()) }) { mut v =>
+        t.text(mut v, "title", title, .{ style: .Caption, w: .Fill })
+        t.text(mut v, "value", value, .{ style: .Heading, w: .Fill, tabular: true })
+        t.text(mut v, "note", note, .{ style: .Small, w: .Fill })
+    }
+}
+
+priv fn draw_limits(app: nova.ui.state.AppState, s: State, t: nova.theme.Look, w: f32, mut v: ui.View<Msg>) {
+    let cards = limit_cards(app)
+    if cards.is_empty() { return }
+    group_title(t, mut v, "limits-title", "Subscription limits") { mut v => action(t, mut v, "refresh", .Ghost, "arrow.clockwise", "Refresh", "", .Usage(.RefreshLimits)) }
+    // Cards share a line while each has 260 pt.
+    let columns = std.num.max<u64>(((w + nova.theme.SPACE_12) / (LIMIT_MIN + nova.theme.SPACE_12)).to_u64(), 1)
+    v.col("limits", ui.Box { gap: nova.theme.SPACE_12 }) { mut v =>
+        let i: u64 = 0
+        while i < cards.len() {
+            let n = std.num.min<u64>(columns, cards.len() - i)
+            let each = (w - (n - 1).to_f32() * nova.theme.SPACE_12) / n.to_f32()
+            v.row_ix(i, ui.Box { gap: nova.theme.SPACE_12 }) { mut v => for k in i..i + n { limit_card(app, s, t, cards[k], each, mut v) } }
+            i += n
+        }
+    }
+}
+
+priv fn limit_card(app: nova.ui.state.AppState, s: State, t: nova.theme.Look, c: LimitCard, w: f32, mut v: ui.View<Msg>) {
+    let rl: Option<nova.protocol.ProviderRateLimits> = match app.limits.of(c.host_id, c.provider_id) { .Some(x) => .Some(x.to_owned()), .None => .None }
+    v.col(nova.ui.state.limits_key(c.host_id, c.provider_id), ui.Box { w: nova.theme.fixed(w), gap: nova.theme.SPACE_12, pad: nova.theme.edge_pad(nova.theme.SPACE_16, nova.theme.SPACE_16), style: v.style(t.card_style()) }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: nova.theme.SPACE_8 }) { mut v =>
+            let name = nova.ui.usage.provider_name(c.provider_id)
+            t.text(mut v, "name", if app.is_remote_host(c.host_id) { "$name · ${app.host_name(c.host_id)}" } else { name }, .{ style: .BodyStrong, w: .Fill })
+            let plan = if c.plan != "" { c.plan.clone() } else { match rl { .Some(x) => x.plan_label.clone(), .None => "" } }
+            if plan != "" { t.neutral_chip(mut v, "plan", plan) }
+        }
+        if rl is .Some(x) { nova.ui.usage.window_rows(t, mut v, x, w - 34.0, app.now, s.zone) }
+        small(t, mut v, "status", nova.ui.usage.status_line(rl, app.now), t.p.text_muted)
+    }
+}
+
+priv fn tokens_chart(s: State, t: nova.theme.Look, days: [nova.protocol.UsageBucket], w: f32, mut v: ui.View<Msg>) {
+    let p = t.p
+    let top: f64 = 1000.0
+    for d in days { top = std.f64.max(top, d.total_tokens.to_f64()) }
+    let y = Scale.nice(top, 4.0)
+    let bands = Bands { n: days.len(), inner: 0.30, outer: 0.15 }
+    let picked: Option<u64> = if s.usage.day is .Some(i) && i < days.len() { .Some(i) } else { .None }
+    box(t, mut v, "tokens-chart") { mut v =>
+        box_header(t, mut v, "Daily Token Consumption", "") { mut v =>
+            if picked is .Some(i) { t.neutral_chip(mut v, "day", "${bucket_name(days[i])}: ${compact(days[i].total_tokens)} tokens (${cost_text(days[i].estimated_cost_usd, days[i].runs, days[i].unpriced_runs)})") }
+        }
+        let values = [(k.at, compact(k.value.to_i64())) for k in y.ticks(4.0)]
+        let names = [bucket_name(d) for d in days]
+        plot(t, mut v, "plot", w, 190.0, values, bands, names) { mut v, at =>
+            grid(t, mut v, at, values)
+            v.stack("bars", ui.Box { h: .Fill, style: v.style(ui.Style { radius: nova.theme.KBD_RADIUS }) }) { mut v =>
+                v.name(match picked { .Some(i) => "${names[i]}: ${compact(days[i].total_tokens)} tokens", .None => "Daily Token Consumption" })
+                for i in 0..days.len() {
+                    let (lo, wide) = bands.band(i)
+                    let h = y.at(days[i].total_tokens.to_f64()) * at.h
+                    let color = if picked == .Some(i) { p.accent } else { p.accent.alpha(0.85) }
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(lo * at.w, at.h - h, wide * at.w, h), fill: color.to_ui(), radius: nova.theme.KBD_RADIUS })
+                }
+                if picked is .Some(i) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(bands.middle(i) * at.w - 0.5, 0.0, 1.0, at.h), fill: p.border_strong.to_ui() }) }
+            }
+            v.on_input { move e => chart_input(e, bands, picked) }
+        }
+    }
+}
+
+/// What the pointer and the keys do over the chart's days.
+priv fn chart_input(e: ui.InputEvent, bands: Bands, picked: Option<u64>) -> ui.Reply<Msg> {
+    match e.kind {
+        .Move => {
+            let day = bands.nearest(e.x / std.f32.max(e.rect.w, 1.0))
+            if day == picked { .Pass } else { .Send(.Usage(.Hover(day))) }
+        },
+        .Leave => .Send(.Usage(.Hover(.None))),
+        .Key { key, .. } if e.mods == ui.Mods {} => match key {
+            .Left => .Send(.Usage(.Key(.Left))), .Right => .Send(.Usage(.Key(.Right))), .Home => .Send(.Usage(.Key(.First))), .End => .Send(.Usage(.Key(.Last))),
+            .Escape if picked is .Some(_) => .Send(.Usage(.Key(.None))),
+            _ => .Pass,
+        },
+        _ => .Pass,
+    }
+}
+
+priv fn runs_chart(t: nova.theme.Look, days: [nova.protocol.UsageBucket], w: f32, mut v: ui.View<Msg>) {
+    let line = t.p.tone(.Info).solid
+    let top: f64 = 5.0
+    for d in days { top = std.f64.max(top, d.runs.to_f64()) }
+    let y = Scale.nice(top, 4.0)
+    let bands = Bands { n: days.len(), inner: 0.25, outer: 0.15 }
+    box(t, mut v, "runs-chart") { mut v =>
+        box_header(t, mut v, "Agent Run Activity Trend", "") { mut _v => }
+        let values = [(k.at, "${k.value.to_i64()}") for k in y.ticks(4.0)]
+        let names = [bucket_name(d) for d in days]
+        plot(t, mut v, "plot", w, 165.0, values, bands, names) { mut v, at =>
+            let points = [ui.canvas.Pt.new(bands.middle(i) * at.w, (1.0 - y.at(days[i].runs.to_f64())) * at.h) for i in 0..days.len()]
+            draw_curve(t, mut v, points, at, values, line)
+            v.stack("points", ui.Box { h: .Fill }) { mut v =>
+                v.decorative()
+                for q in points { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(q.x - 3.5, q.y - 3.5, 7.0, 7.0), fill: line.to_ui(), radius: 3.5, border_w: 2.0, border_color: t.p.card.to_ui() }) }
+            }
+        }
+    }
+}
