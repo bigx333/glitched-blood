@@ -65,6 +65,15 @@ func mutate(r *rand.Rand, src string) string {
 	return string(b)
 }
 
+// sourcesOf is the corpus's examples of a type, and the ones in the JSON list PELE_EXTRA.
+func sourcesOf(t *testing.T, typ string) []string {
+	sources := append(corpusByType(t)[typ], handInputs[typ]...)
+	extra, _ := os.ReadFile(os.Getenv("PELE_EXTRA"))
+	var more []string
+	_ = json.Unmarshal(extra, &more)
+	return append(sources, more...)
+}
+
 // digest stands for a drawing in the committed cases; an error is kept as it is.
 func digest(want string) string {
 	if strings.HasPrefix(want, "error ") {
@@ -92,7 +101,7 @@ func TestExportGolden(t *testing.T) {
 		_ = enc.Encode(map[string]any{"src": src, "options": js, "want": digest(describe(src, opts))})
 	}
 	r := rand.New(rand.NewPCG(3, 5))
-	for i, src := range append(corpusByType(t)[typ], handInputs[typ]...) {
+	for i, src := range sourcesOf(t, typ) {
 		put(src, map[string]any{}, pele.Options{})
 		set := optionSets[i%len(optionSets)]
 		put(src, set.js, set.options(nil))
@@ -122,11 +131,7 @@ func TestExportDrawings(t *testing.T) {
 		opts.Now = fixedNow
 		_ = enc.Encode(map[string]any{"src": src, "options": js, "want": describe(src, opts)})
 	}
-	sources := append(corpusByType(t)[typ], handInputs[typ]...)
-	extra, _ := os.ReadFile(os.Getenv("PELE_EXTRA"))
-	var more []string
-	_ = json.Unmarshal(extra, &more)
-	sources = append(sources, more...)
+	sources := sourcesOf(t, typ)
 	for _, src := range sources {
 		for _, set := range optionSets {
 			for _, length := range []bool{false, true} {

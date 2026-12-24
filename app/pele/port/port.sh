@@ -73,6 +73,6 @@ compare)
   exit $bad ;;
 golden)
   mkdir -p "$here/../parity/testdata"
-  cd "$scratch/oracle" && PELE_TYPE=$1 PELE_GOLDEN="$here/../parity/testdata/$1.jsonl" go test -count=1 -run 'TestExportGolden$' . ;;
+  cd "$scratch/oracle" && PELE_TYPE=$1 PELE_EXTRA="$scratch/cases/extra-$1.json" PELE_GOLDEN="$here/../parity/testdata/$1.jsonl" go test -count=1 -run 'TestExportGolden$' . ;;
 *) echo "unknown command: $cmd" >&2; exit 2 ;;
 esac
