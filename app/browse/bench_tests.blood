@@ -1,0 +1,342 @@
+/// Real pages for the tests: a hidden window, the system's web views in private stores, and a server
+/// on this machine with the fixtures. A test's body runs in a task of its own, as agents' calls do,
+/// and drives pages through `Bench`, while the main thread keeps the window, the pages and the server
+/// going.
+namespace nova.browse
+
+/// What a page told, as the body looks at it.
+priv struct Told {
+    navigated: Vec<str> = []
+    titles: Vec<str> = []
+    opened: Vec<str> = []
+    failed: Vec<(str, str)> = []
+    changed: u64 = 0
+}
+
+priv enum Drive {
+    Open { url: str }
+    /// Opens a page and closes it at once.
+    OpenAndClose { url: str }
+    Load { url: str }
+    LoadHtml { html: str }
+    Reload, Back, Forward, Close
+    Zoom { factor: f64 }
+    /// Shows it in the window, or takes away what shows.
+    Show, Hide
+    /// Places it as `Tabs.warm` says, 800 by 500.
+    Warm
+    State, Told
+}
+
+priv enum Driven { Done, Opened(PageId), State(PageState), Told(Told), Refused(str) }
+
+priv linear struct Order { page: PageId, what: Drive, reply: std.sync.Sink<Driven> }
+
+priv shareable service Bench {
+    fn drive(page: PageId, move what: Drive) -> Driven;
+    fn take() -> Option<Order>;
+    fn finish();
+    fn has_finished() -> bool;
+}
+
+priv fn drop_order(move o: Order) {
+    let Order { page: _, what: _, reply } = move o
+    std.sync.Sink.release(move reply)
+}
+
+priv fn drop_orders(move c: std.sync.Channel<Order>) { std.sync.Channel.close_drain(move c) { move o => drop_order(move o) } }
+
+priv layer LiveBench: Bench {
+    let orders: std.sync.Channel<Order> = std.sync.Channel.new<Order>(0)
+    defer drop_orders(move orders)
+    let finished: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn drive(page: PageId, move what: Drive) -> Driven {
+        let inbox: std.sync.Channel<Driven> = std.sync.Channel.new<Driven>(1)
+        defer std.sync.Channel.release(move inbox)
+        match move orders.try_send(Order { page, what: move what, reply: inbox.sink() }) {
+            .Ok(_) => (),
+            .Err(.Full { item }) => drop_order(move item),
+            .Err(.Closed { item }) => drop_order(move item),
+        }
+        (try inbox.recv()).ok() ?? .Refused("the bench is gone")
+    }
+    fn take() -> Option<Order> { match move orders.try_recv() { .Ok(o) => .Some(move o), .Err(_) => .None } }
+    fn finish() { finished.store(true, .Release) }
+    fn has_finished() -> bool { finished.load(.Acquire) }
+}
+
+// ---- The main thread ------------------------------------------------------------------------
+
+priv struct Pane { shown: Option<PageId> = .None, warm: Option<PageId> = .None }
+
+@derive(Copy)
+priv enum NoMsg { None }
+
+priv fn draw_pane(p: Pane, mut v: ui.View<NoMsg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if p.shown is .Some(page) { page.show(mut v, "page", .Fill, .Fill) }
+        if p.warm is .Some(page) {
+            v.col("clip", ui.Box { w: .Fixed(1.0), h: .Fixed(1.0), style: v.style(ui.Style { clip_children: true, opacity: 0.0 }) }) { mut v =>
+                page.show(mut v, "warm", .Fixed(800.0), .Fixed(500.0))
+            }
+        }
+    }
+}
+
+priv fn note(mut told: Vec<(PageId, Told)>, page: PageId, e: Event) {
+    let i = told.find_index({ t => t.0 == page }) ?? return
+    match e {
+        .Navigated { url, .. } => told[i].1.navigated.push(url.clone()),
+        .Titled { title, .. } => told[i].1.titles.push(title.clone()),
+        .Opened { url, .. } => told[i].1.opened.push(url.clone()),
+        .Failed { url, why, .. } => told[i].1.failed.push((url.clone(), why.clone())),
+        .Changed { .. } => told[i].1.changed += 1,
+        _ => (),
+    }
+}
+
+priv fn open_told(mut told: Vec<(PageId, Told)>, url: str) -> Driven needs { Pages } {
+    match (try Pages.open(url)) {
+        .Ok(page) => { told.push((page, Told {})); .Opened(page) },
+        .Err(e) => .Refused(e.message.clone()),
+    }
+}
+
+priv fn obey(mut told: Vec<(PageId, Told)>, mut pane: Pane, page: PageId, what: Drive) -> Driven needs { Pages } {
+    match what {
+        .Open { url } => return open_told(mut told, url),
+        .OpenAndClose { url } => {
+            let opened = open_told(mut told, url)
+            if opened is .Opened(p) { Pages.close(p) }
+            return opened
+        },
+        .Load { url } => { if (try Pages.load(page, url)) is .Err(e) { return .Refused(e.message.clone()) } },
+        .LoadHtml { html } => Pages.load_html(page, html),
+        .Reload => Pages.reload(page),
+        .Back => Pages.back(page),
+        .Forward => Pages.forward(page),
+        .Zoom { factor } => Pages.zoom(page, factor),
+        .Close => {
+            if pane.shown == .Some(page) { pane.shown = .None }
+            Pages.close(page)
+        },
+        .Show => pane.shown = .Some(page),
+        .Hide => pane = Pane {},
+        .Warm => pane.warm = .Some(page),
+        .State => return .State(Pages.state(page)),
+        .Told => return match told.find_index({ t => t.0 == page }) { .Some(i) => .Told(told[i].1.clone()), .None => .Refused("no such page") },
+    }
+    .Done
+}
+
+/// Serves the body until it finishes.
+priv fn serve_bench(mut site: Site) needs { Bench, Remote, Pages, ui.WindowHost, ui.webview.WebHost, std.sys.Net } {
+    let sh = ui.Window.open(900.0, 640.0, "Nova engine conformance", .Dark, .Standard { start_hidden: true })
+    let scene = ui.Scene.open<NoMsg>(64, 900.0, 640.0)
+    let pane = Pane {}
+    let told: Vec<(PageId, Told)> = []
+    // The page scripts asked for by other threads go the way the app's do.
+    let tabs = Tabs.new()
+    while !Bench.has_finished() {
+        while Bench.take() is .Some(o) {
+            let Order { page, what, reply } = move o
+            let done = obey(mut told, mut pane, page, what)
+            // What shows is in the window before the body goes on.
+            if what is .Show | .Hide | .Warm | .Close {
+                scene.invalidate()
+                let kind = scene.step_host_text_with(pane, mut sh, sh.host_text(), draw_pane)
+                let _ = sh.present(mut scene, kind, false)
+            }
+            let _ = reply.try_send(done)
+            std.sync.Sink.release(move reply)
+        }
+        while Remote.take() is .Some(r) {
+            match r.ask {
+                .Eval { page, js } => start_call(mut tabs, r.ticket, page, Pages.eval(page, js)),
+                .Capture { page } => start_call(mut tabs, r.ticket, page, Pages.capture(page)),
+                _ => Remote.answer(r.ticket, .Refused("the bench has pages only")),
+            }
+        }
+        while Pages.next() is .Some(e) {
+            match e {
+                .Evaluated { request, answer } => end_call(mut tabs, request, .Evaluated(answer.clone())),
+                .Captured { request, answer } => end_call(mut tabs, request, .Captured(answer.clone())),
+                _ => { if page_of(e) is .Some(page) { note(mut told, page, e) } },
+            }
+        }
+        serve_site(mut site)
+        ui.webview.pump(3)
+    }
+    for (page, _) in told { Pages.close(page) }
+    sh.close()
+}
+
+// ---- The server -----------------------------------------------------------------------------
+
+priv linear struct Conn { fd: std.os.Fd, asked: std.bytes.Bytes }
+
+/// The fixtures, served from the main thread's loop at a free port of this machine.
+priv linear struct Site { listener: std.os.Fd, conns: Vec<Conn>, port: u16 }
+
+priv fn local_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+}
+
+priv fn open_site() -> Site needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = local_listener()?
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let port = std.sys.Net.local_port(listener) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+    Site { listener: move listener, conns: Vec.new_linear<Conn>(), port }
+}
+
+priv fn drop_conn(move c: Conn) needs { std.sys.Net } {
+    let Conn { fd, asked: _ } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_site(move s: Site) needs { std.sys.Net } {
+    let Site { listener, conns, port: _ } = move s
+    std.sys.Net.close_quiet(move listener)
+    conns.drain_with { move c => drop_conn(move c) }
+}
+
+/// Reads what came, and answers each whole request.
+priv fn serve_site(mut s: Site) needs { std.sys.Net } {
+    while (try std.sys.Net.accept_nonblocking(s.listener)) is .Ok(fd) { s.conns.push(Conn { fd: move fd, asked: std.bytes.Bytes.new() }) }
+    let i: u64 = 0
+    while i < s.conns.len() {
+        let more = std.bytes.Bytes.new()
+        let got = try std.sys.Net.recv(s.conns[i].fd, mut more)
+        s.conns[i].asked.push_bytes(more.view_of())
+        let is_over = match got { .Ok(n) => n == 0, .Err(e) => !(e.kind is .WouldBlock) }
+        let head = std.text.from_utf8_lossy(s.conns[i].asked.view_of())
+        // `/slow` never answers, as a frame still loading shows.
+        if !is_over && (!head.contains("\r\n\r\n") || head.starts_with("GET /slow ")) { i += 1; continue }
+        if !is_over {
+            let _ = try std.sys.Net.set_nonblocking(s.conns[i].fd, false)
+            let _ = try std.sys.Net.send(s.conns[i].fd, std.bytes.of_str(answer_to(head)))
+        }
+        if s.conns.try_remove(i) is .Some(c) { drop_conn(move c) }
+    }
+}
+
+priv fn answer_to(head: str) -> str {
+    let target = head.split(" ")[1].clone()
+    let path = target.split("?")[0].clone()
+    let kind = if path == "/xhtml" { "application/xhtml+xml" } else { "text/html" }
+    let (status, body): (str, str) = match fixture(path) { .Some(b) => ("200 OK", b.clone()), .None => ("404 Not Found", "") }
+    "HTTP/1.1 $status\r\nContent-Type: $kind; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn fixture(path: str) -> Option<str> {
+    .Some(match path {
+        "/a" => r#"<!doctype html><title>Page A</title><a href="/b">to b</a> <a id="blank" href="/c" target="_blank">new window</a>"#,
+        "/b" => r#"<!doctype html><title>Page B</title><a href="/a">to a</a>"#,
+        "/c" => "<!doctype html><title>Page C</title>",
+        "/opens" => r#"<!doctype html><title>Opens</title><script>window.open("/b")</script>"#,
+        "/snap" => SNAP,
+        "/act" => ACT,
+        "/act/sent" => "<!doctype html><title>Sent</title>",
+        "/act/modal" => MODAL,
+        "/act/framecover" => FRAME_COVER,
+        "/act/smooth" => SMOOTH,
+        "/scaled" => SCALED,
+        "/scaled/outer" => "${SCALED_HEAD}Scaled</button>$SCALED_NESTED",
+        "/scaled/nested" => "${SCALED_HEAD}Nested</button>",
+        "/scaled/grown" => "${SCALED_HEAD}Grown</button>",
+        "/fractional" => FRACTIONAL,
+        "/fractional/fraction" => thin_page("Fraction", "left:399px;top:10px;width:.5px;height:40px"),
+        "/fractional/percent" => thin_page("Percent", "left:99px;top:10px;width:.5px;height:40px"),
+        "/fractional/scaled" => thin_page("Scaled fraction", "left:9px;top:1px;width:.5px;height:1px"),
+        "/xhtml" => XHTML,
+        _ => return .None,
+    })
+}
+
+/// A button named `name` where `at` places it, with no text to show.
+priv fn thin_page(name: str, at: str) -> str { "$THIN_HEAD$at\">$name</button>" }
+
+/// An address nothing answers at.
+priv fn closed_url() -> str needs { std.sys.Net } fails { Fault } {
+    let fd = local_listener() catch { e => fail Fault.Broken { why: "$e" } }
+    let port = (try std.sys.Net.local_port(fd)).ok()
+    std.sys.Net.close_quiet(move fd)
+    "http://127.0.0.1:${port ?? 1}/"
+}
+
+// ---- The body's side ------------------------------------------------------------------------
+
+/// Why a test failed.
+@derive(Eq, Show)
+priv enum Fault { TimedOut { waiting_for: str }, Broken { why: str } }
+
+priv struct Suite { base: str, scripts: Scripts }
+
+priv fn url_of(s: Suite, path: str) -> str { "${s.base}$path" }
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn soon() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + 10 * SECOND }
+priv fn nap(ms: u64) { let _ = rest(ms * 1_000_000) }
+
+priv fn drive(page: PageId, move what: Drive) needs { Bench } fails { Fault } {
+    if Bench.drive(page, move what) is .Refused(why) { fail .Broken { why: why.clone() } }
+}
+
+priv fn told_by(page: PageId) -> Told needs { Bench } { match Bench.drive(page, .Told) { .Told(t) => t.clone(), _ => Told {} } }
+priv fn state_of(page: PageId) -> PageState needs { Bench } { match Bench.drive(page, .State) { .State(s) => s, _ => PageState {} } }
+
+/// Runs `js` in the page and returns its result as JSON.
+priv fn eval(page: PageId, js: str) -> str needs { Remote, std.sys.Clock } fails { Fault } {
+    provide { PageScripts(page, soon()) } {
+        nova.webtarget.Page.eval(js) catch { nova.webtarget.Error { message } => fail Fault.Broken { why: message.clone() } }
+    }
+}
+
+/// Whether `js` answers `want` now; a script that fails, as one in a page on its way out, doesn't.
+priv fn answers(page: PageId, js: str, want: str) -> bool needs { Remote, std.sys.Clock } { (try eval(page, js)) == .Ok(want.clone()) }
+
+/// Looks for up to 15 seconds.
+priv fn until(what: str, is_so: || -> bool) needs { std.sys.Clock } fails { Fault } {
+    let end = std.sys.Clock.now() + 15 * SECOND
+    while !is_so() {
+        if std.sys.Clock.now() > end { fail .TimedOut { waiting_for: what.clone() } }
+        nap(20)
+    }
+}
+
+priv fn until_js(what: str, page: PageId, js: str, want: str = "true") needs { Remote, std.sys.Clock } fails { Fault } {
+    until(what, { => answers(page, js, want) })?
+}
+
+priv fn last(all: Vec<str>) -> str { if all.is_empty() { "" } else { all[all.len() - 1].clone() } }
+
+priv fn until_at(page: PageId, url: str) needs { Bench, std.sys.Clock } fails { Fault } { until(url, { => last(told_by(page).navigated) == url })? }
+
+priv fn until_ready(page: PageId) needs { Bench, Remote, std.sys.Clock } fails { Fault } {
+    until("the page to load", { => answers(page, "return document.readyState", "\"complete\"") && !state_of(page).loading })?
+}
+
+/// Opens the page at `path`, shows it and waits for it to load.
+priv fn open_at(s: Suite, path: str) -> PageId needs { Bench, Remote, std.sys.Clock } fails { Fault } {
+    let page = match Bench.drive(PageId { id: 0 }, .Open { url: url_of(s, path) }) {
+        .Opened(p) => p,
+        .Refused(why) => fail .Broken { why: why.clone() },
+        _ => fail .Broken { why: "no page" },
+    }
+    drive(page, .Show)?
+    until_at(page, url_of(s, path))?
+    until_ready(page)?
+    if path == "/snap" { until_framed(page)? }
+    page
+}
+
+/// Waits for the frames of the snapshot page.
+priv fn until_framed(page: PageId) needs { Remote, std.sys.Clock } fails { Fault } {
+    until_js("the frames", page, """
+        return ["framed", "hidden-frame"].every((id) => !!document.getElementById(id).contentDocument?.querySelector("button")) &&
+            document.getElementById("editable").contentDocument?.readyState === "complete" &&
+            document.getElementById("editable").contentDocument.body?.hasAttribute("contenteditable") === true
+        """)?
+}
