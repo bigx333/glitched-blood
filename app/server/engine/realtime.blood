@@ -1,0 +1,233 @@
+/// The realtime hub: hints and live deltas for `subscribe.*` streams, sent without a thread per subscriber.
+namespace nova.server.engine
+
+/// How long running text and tool progress are gathered into one event.
+priv const MERGE_WINDOW_NS: u64 = 50_000_000
+priv const MERGE_MAX: u64 = 512
+/// Events kept for a client that is behind. The oldest go first.
+priv const MAX_WAITING: u64 = 1024
+
+priv struct Merging { key: str, event: nova.protocol.RealtimeEvent }
+
+priv struct Subscriber {
+    filter: EventFilter,
+    /// The stored events are still being read, so live ones wait in `early`.
+    loading: bool = true,
+    early: std.VecDeque<nova.protocol.RealtimeEvent> = std.VecDeque.new(),
+    /// Stored events up to here were replayed.
+    high_water: i64 = 0,
+    merging: Vec<Merging> = [],
+    merged: u64 = 0,
+    /// When `merging` goes out, 0 while it's empty.
+    due: u64 = 0,
+    /// Encoded events the client had no room for.
+    waiting: std.VecDeque<str> = std.VecDeque.new(),
+}
+
+priv struct HubState {
+    subscribers: Map<nova.rpc.Stream, Subscriber>,
+    commands: CommandState = CommandState {},
+}
+
+priv fn hub_new() -> std.sync.Mutex<HubState> { std.sync.Mutex.new(HubState { subscribers: Map.new() }) }
+
+priv fn drop_bell(move bell: std.sync.Channel<u8>) { std.sync.Channel.release(move bell) }
+
+priv fn send_or_wait(s: nova.rpc.Stream, mut sub: Subscriber, json: str) needs { nova.rpc.Server } {
+    if sub.waiting.is_empty() && !(nova.rpc.Server.send(s, json) is .Full) { return }
+    if sub.waiting.len() >= MAX_WAITING { let _ = sub.waiting.pop_front() }
+    sub.waiting.push_back(json.clone())
+}
+
+priv fn send_merged(s: nova.rpc.Stream, mut sub: Subscriber) needs { nova.rpc.Server } {
+    for m in sub.merging.clone() { send_or_wait(s, mut sub, nova.protocol.encode(m.event)) }
+    sub.merging.clear()
+    sub.merged = 0
+    sub.due = 0
+}
+
+/// Gives whether the subscriber now waits for a time that nobody may be waiting for yet.
+priv fn deliver(s: nova.rpc.Stream, mut sub: Subscriber, ev: nova.protocol.RealtimeEvent, json: str, now: u64) -> bool needs { nova.rpc.Server } {
+    let seq = event_seq(ev)
+    if seq > 0 && seq <= sub.high_water { return false }
+    let key = merge_key(ev)
+    if key.is_empty() {
+        // What was gathered happened before this.
+        send_merged(s, mut sub)
+        send_or_wait(s, mut sub, json)
+        return false
+    }
+    for m in mut sub.merging {
+        if m.key == key {
+            m.event = merge_events(m.event, ev)
+            key = ""
+            break
+        }
+    }
+    if !key.is_empty() { sub.merging.push(Merging { key, event: ev.clone() }) }
+    sub.merged += 1
+    if sub.merged >= MERGE_MAX { send_merged(s, mut sub); return false }
+    if sub.due > 0 { return false }
+    sub.due = now + MERGE_WINDOW_NS
+    true
+}
+
+priv fn publish_to(mut h: HubState, ev: nova.protocol.RealtimeEvent, now: u64) -> bool needs { nova.rpc.Server } {
+    let json: str = ""
+    let wake = false
+    h.subscribers.for_each_mut { s, mut sub =>
+        if sub.filter.matches(ev) {
+            if sub.loading {
+                if sub.early.len() >= MAX_WAITING { let _ = sub.early.pop_front() }
+                sub.early.push_back(ev.clone())
+            } else {
+                if json.is_empty() { json = nova.protocol.encode(ev) }
+                if deliver(s, mut sub, ev, json, now) { wake = true }
+            }
+        }
+    }
+    wake
+}
+
+priv fn go_live(s: nova.rpc.Stream, mut sub: Subscriber, high_water: i64, replay: [nova.protocol.RealtimeEvent], now: u64) needs { nova.rpc.Server } {
+    sub.high_water = high_water
+    sub.loading = false
+    for ev in replay { send_or_wait(s, mut sub, nova.protocol.encode(ev)) }
+    while sub.early.pop_front() is .Some(ev) { let _ = deliver(s, mut sub, ev, nova.protocol.encode(ev), now) }
+}
+
+/// Sends what is due and gives when the next is, `MAX` for never.
+priv fn flush_due(mut h: HubState, now: u64) -> u64 needs { nova.rpc.Server } {
+    let next = std.u64.MAX
+    h.subscribers.for_each_mut { s, mut sub =>
+        if sub.due > 0 && sub.due <= now { send_merged(s, mut sub) }
+        if sub.due > 0 { next = std.num.min<u64>(next, sub.due) }
+    }
+    flush_commands(mut h.commands, now)
+    next_command_due(h.commands, next)
+}
+
+priv fn drain_waiting(s: nova.rpc.Stream, mut sub: Subscriber) needs { nova.rpc.Server } {
+    while sub.waiting.pop_front() is .Some(json) {
+        if nova.rpc.Server.send(s, json) is .Full {
+            sub.waiting.push_front(json)
+            return
+        }
+    }
+}
+
+/// Everyone who watches the daemon. Publishing never waits for a client.
+pub shareable service Realtime {
+    /// Sends an event to every subscriber it matters to.
+    fn publish(ev: nova.protocol.RealtimeEvent)
+    /// Registers a stream. Events wait until [[Realtime.start]], so read the stored ones in between.
+    fn subscribe(s: nova.rpc.Stream, filter: EventFilter)
+    /// Sends `replay`, then every live event the store hadn't counted in `high_water`.
+    fn start(s: nova.rpc.Stream, high_water: i64, replay: [nova.protocol.RealtimeEvent])
+    /// Adds output of a tool command, for those who watch it. Nothing of it is stored.
+    fn append_command(c: CommandChunk)
+    fn command_tail(thread_id: str, item_id: str) -> Option<CommandTail>
+    /// Sends a command's kept output and what follows, and ends the stream with the command.
+    fn watch_command(s: nova.rpc.Stream, thread_id: str, item_id: str)
+    /// From `Methods.ready` and `Methods.closed`. Streams of others are ignored.
+    fn ready(s: nova.rpc.Stream)
+    fn closed(s: nova.rpc.Stream)
+    /// Sends gathered events when their time comes, until [[Realtime.stop]]. Fork it once.
+    fn serve()
+    fn stop()
+}
+
+pub layer Realtime.Live: Realtime needs { nova.rpc.Server, std.sys.Clock } {
+    let hub: std.sync.Mutex<HubState> = hub_new()
+    // Rung when something became due earlier than `serve` expects.
+    let bell: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1)
+    defer drop_bell(move bell)
+
+    fn publish(ev: nova.protocol.RealtimeEvent) {
+        if hub.with({ mut h => publish_to(mut h, ev, std.sys.Clock.now()) }) { let _ = bell.try_send(0) }
+    }
+    fn subscribe(s: nova.rpc.Stream, filter: EventFilter) { hub.with { mut h => h.subscribers.insert(s, Subscriber { filter: filter.clone() }) } }
+    fn start(s: nova.rpc.Stream, high_water: i64, replay: [nova.protocol.RealtimeEvent]) {
+        hub.with { mut h =>
+            if h.subscribers.index_of_opt(s) is .Some(i) { h.subscribers.with_value_mut(i) { mut sub => go_live(s, mut sub, high_water, replay, std.sys.Clock.now()) } }
+        }
+        let _ = bell.try_send(0)
+    }
+    fn append_command(c: CommandChunk) {
+        hub.with { mut h => append_command(mut h.commands, c, std.sys.Clock.now()) }
+        let _ = bell.try_send(0)
+    }
+    fn command_tail(thread_id: str, item_id: str) -> Option<CommandTail> { hub.with { mut h => command_tail(h.commands, thread_id, item_id) } }
+    fn watch_command(s: nova.rpc.Stream, thread_id: str, item_id: str) {
+        hub.with { mut h => watch_command(mut h.commands, s, thread_id, item_id, std.sys.Clock.now()) }
+        let _ = bell.try_send(0)
+    }
+    fn ready(s: nova.rpc.Stream) {
+        hub.with { mut h =>
+            if h.subscribers.index_of_opt(s) is .Some(i) { h.subscribers.with_value_mut(i) { mut sub => drain_waiting(s, mut sub) } }
+            ready_command(mut h.commands, s, std.sys.Clock.now())
+        }
+    }
+    fn closed(s: nova.rpc.Stream) {
+        hub.with { mut h =>
+            let _ = h.subscribers.remove(s)
+            unwatch_command(mut h.commands, s)
+        }
+    }
+    fn serve() {
+        while !bell.is_closed() {
+            let next = hub.with { mut h => flush_due(mut h, std.sys.Clock.now()) }
+            let now = std.sys.Clock.now()
+            let wait = if next == std.u64.MAX { 3_600_000_000_000 } else { std.u64.saturating_sub(next, now) }
+            if wait > 0 { let _ = bell.recv_timeout(wait) }
+        }
+    }
+    fn stop() { bell.close() }
+}
+
+/// A delta with the time filled in.
+pub fn publish_delta(d: nova.protocol.DeltaEvent) needs { Realtime, std.sys.Clock } {
+    let out = d.clone()
+    if out.timestamp.is_zero() { out.timestamp = nova.protocol.Time.now() }
+    Realtime.publish(nova.protocol.RealtimeEvent { r#type: .Delta, delta: .Some(out) })
+}
+
+/// Tells clients that a row changed: stores the hint, so that a client that was away gets it too, then sends it.
+/// Gives its number in the log, 0 if it couldn't be stored.
+pub fn emit_hint(table: str, op: nova.protocol.HintOp, entity_id: str, scopes: nova.protocol.HintScopes) -> i64 needs { Realtime, nova.store.Db } {
+    let at = nova.protocol.Time.now()
+    let hint = nova.protocol.HintEvent { table: table.clone(), op: op.clone(), entity_id: entity_id.clone(), scopes: scopes.clone(), timestamp: at }
+    let stored = try nova.store.commit_events(nova.store.CommitRequest {
+        thread_id: scopes.thread_id.clone(),
+        events: [nova.store.EventInput {
+            thread_id: scopes.thread_id.clone(),
+            run_id: scopes.run_id.clone(),
+            event_type: "hint",
+            payload: nova.protocol.encode(hint),
+            occurred_at: at,
+        }],
+    })
+    if stored is .Ok(res) { hint.seq = res.events[0].seq }
+    let seq = hint.seq
+    Realtime.publish(nova.protocol.RealtimeEvent { r#type: .Hint, hint: .Some(hint) })
+    seq
+}
+
+/// A stored event as it was sent.
+pub fn stored_event(se: nova.store.StoredEvent) -> Option<nova.protocol.RealtimeEvent> {
+    match se.event_type {
+        "hint" => {
+            let h = se.payload.decode<nova.protocol.HintEvent>() ?? return .None
+            h.seq = se.seq
+            if h.timestamp.is_zero() { h.timestamp = se.occurred_at }
+            .Some(nova.protocol.RealtimeEvent { r#type: .Hint, hint: .Some(h) })
+        },
+        "delta" => {
+            let d = se.payload.decode<nova.protocol.DeltaEvent>() ?? return .None
+            d.seq = se.seq
+            if d.timestamp.is_zero() { d.timestamp = se.occurred_at }
+            .Some(nova.protocol.RealtimeEvent { r#type: .Delta, delta: .Some(d) })
+        },
+        _ => .None,
+    }
+}

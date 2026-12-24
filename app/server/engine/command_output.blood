@@ -1,0 +1,242 @@
+/// The last output of running and recently finished tool commands, kept in memory only.
+namespace nova.server.engine
+
+priv const MAX_LIVE_COMMANDS: u64 = 64
+priv const MAX_FINISHED_COMMANDS: u64 = 16
+/// How long a command's output is gathered into one frame.
+priv const COMMAND_WINDOW_NS: u64 = 100_000_000
+/// A subscriber with more than this unread starts over from the tail.
+priv const TAIL_REPLACE_BYTES: u64 = 16_384
+priv const MAX_TAIL_BYTES: u64 = 65_536
+
+/// Output of a tool command as the provider reports it.
+@derive(Eq, Show)
+pub struct CommandChunk {
+    pub thread_id: str = "",
+    pub item_id: str = "",
+    /// `stdout` or `stderr`; "" is `combined`.
+    pub source: str = "",
+    pub text: str = "",
+    /// Where it starts, if the provider says so.
+    pub offset: i64 = 0,
+    /// The command is over. `exit_code` is only read then.
+    pub finished: bool = false,
+    pub exit_code: Option<i64> = .None,
+}
+
+/// What is kept of a command's output.
+@derive(Eq, Show)
+pub struct CommandTail {
+    pub text: str = "",
+    /// Earlier output was dropped.
+    pub truncated: bool = false,
+    pub finished: bool = false,
+}
+
+/// What one subscriber hasn't been sent.
+priv struct Viewer {
+    stream: nova.rpc.Stream,
+    unsent: std.bytes.Bytes,
+    offset: i64 = 0,
+    has_start: bool = false,
+    replace: bool = false,
+    truncated: bool = false,
+    /// When to send, 0 when there's nothing to send.
+    due: u64 = 0,
+    /// The client had no room. [[Realtime.ready]] sends the frame.
+    blocked: bool = false,
+}
+
+priv struct CommandBuffer {
+    key: str,
+    item_id: str,
+    source: str = "combined",
+    tail: std.bytes.Bytes,
+    /// Bytes dropped from the front.
+    dropped: i64 = 0,
+    total: i64 = 0,
+    /// Counts against [[MAX_LIVE_COMMANDS]], else against [[MAX_FINISHED_COMMANDS]].
+    live: bool = true,
+    finished: bool = false,
+    exit_code: Option<i64> = .None,
+    viewers: Vec<Viewer> = [],
+}
+
+/// Live and finished commands, each in the order they became so.
+priv struct CommandState { all: Vec<CommandBuffer> = [] }
+
+priv fn command_key(thread_id: str, item_id: str) -> str { "$thread_id\n$item_id" }
+
+priv fn last_bytes(b: std.bytes.Bytes, n: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let from = if b.len() > n { b.len() - n } else { 0 }
+    out.push_bytes(b.view_range(from, b.len()))
+    out
+}
+
+/// Makes the end of the tail what `v` gets next.
+priv fn restart_viewer(mut v: Viewer, tail: std.bytes.Bytes, dropped: i64) {
+    v.unsent = last_bytes(tail, TAIL_REPLACE_BYTES)
+    v.offset = dropped + (tail.len() - v.unsent.len()).to_i64()
+}
+
+/// Sends what `v` has unread. Gives whether it is done with the command.
+priv fn send_viewer(mut v: Viewer, b: CommandBuffer) -> bool needs { nova.rpc.Server } {
+    v.due = 0
+    if v.unsent.is_empty() && !b.finished { return false }
+    let frame = nova.protocol.CommandOutputDelta {
+        item_id: b.item_id.clone(),
+        stream: b.source.clone(),
+        chunk: std.text.from_utf8_lossy(v.unsent),
+        offset: v.offset,
+        replace: v.replace,
+        truncated: v.truncated,
+        finished: b.finished,
+        exit_code: b.exit_code,
+    }
+    match nova.rpc.Server.send(v.stream, nova.protocol.encode(frame)) {
+        .Full => { v.blocked = true; return false },
+        .Closed => return true,
+        .Ok => (),
+    }
+    v.blocked = false
+    v.offset += v.unsent.len().to_i64()
+    v.unsent.clear()
+    v.replace = false
+    v.truncated = false
+    if b.finished { nova.rpc.Server.finish(v.stream) }
+    b.finished
+}
+
+/// Sends every viewer of `b` that `now` is due for.
+priv fn send_due_viewers(mut b: CommandBuffer, now: u64) needs { nova.rpc.Server } {
+    let left: Vec<Viewer> = []
+    for v in move std.mem.replace<Vec<Viewer>>(mut b.viewers, []) {
+        let w = move v
+        let done = w.due > 0 && w.due <= now && !w.blocked && send_viewer(mut w, b)
+        if !done { left.push(move w) }
+    }
+    b.viewers = left
+}
+
+priv fn end_viewers(b: CommandBuffer) needs { nova.rpc.Server } { for v in b.viewers { nova.rpc.Server.finish(v.stream) } }
+
+priv fn find_command(st: CommandState, thread_id: str, item_id: str) -> Option<u64> {
+    let key = command_key(thread_id, item_id)
+    for i in 0..st.all.len() { if st.all[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Forgets the oldest live or finished commands beyond `keep`, ending the streams that watch them.
+priv fn forget_commands(mut st: CommandState, live: bool, keep: u64) needs { nova.rpc.Server } {
+    let count: u64 = 0
+    for b in st.all { if b.live == live { count += 1 } }
+    for b in mut st.all {
+        if count <= keep { break }
+        if b.live != live { continue }
+        end_viewers(b)
+        b.key = ""
+        count -= 1
+    }
+    st.all.retain({ b => !b.key.is_empty() })
+}
+
+/// Moves a command to the end of the live or the finished ones.
+priv fn requeue_command(mut st: CommandState, i: u64, live: bool) needs { nova.rpc.Server } fails { std.NotFound } {
+    let b = st.all.remove(i)?
+    b.live = live
+    st.all.push(move b)
+    forget_commands(mut st, live, if live { MAX_LIVE_COMMANDS } else { MAX_FINISHED_COMMANDS })
+}
+
+/// Where the live buffer of a command is, made or taken back from the finished ones if need be.
+priv fn live_command(mut st: CommandState, thread_id: str, item_id: str) -> u64 needs { nova.rpc.Server } {
+    if find_command(st, thread_id, item_id) is .Some(i) {
+        if st.all[i].live { return i }
+        requeue_command(mut st, i, true) ?? ()
+    } else {
+        st.all.push(CommandBuffer { key: command_key(thread_id, item_id), item_id: item_id.clone(), tail: std.bytes.Bytes.new() })
+        forget_commands(mut st, true, MAX_LIVE_COMMANDS)
+    }
+    st.all.len() - 1
+}
+
+priv fn append_output(mut b: CommandBuffer, c: CommandChunk, now: u64) {
+    let chunk: view str = c.text
+    b.source = if c.source.is_empty() { "combined" } else { c.source.clone() }
+    let start = std.num.max<i64>(c.offset, b.total)
+    b.tail.push_str(chunk)
+    b.total += chunk.len().to_i64()
+    if b.tail.len() > MAX_TAIL_BYTES {
+        b.dropped += (b.tail.len() - MAX_TAIL_BYTES).to_i64()
+        b.tail = last_bytes(b.tail, MAX_TAIL_BYTES)
+    }
+    if c.finished {
+        b.finished = true
+        if c.exit_code is .Some(_) { b.exit_code = c.exit_code }
+    }
+    for v in mut b.viewers {
+        if !v.has_start { v.offset = start; v.has_start = true }
+        if v.unsent.len() + chunk.len() > TAIL_REPLACE_BYTES && !chunk.is_empty() {
+            restart_viewer(mut v, b.tail, b.dropped)
+            v.replace = true
+            v.truncated = true
+        } else {
+            v.unsent.push_str(chunk)
+            if b.dropped > 0 && !chunk.is_empty() { v.truncated = true }
+        }
+        if b.finished || v.replace { v.due = now } else if v.due == 0 { v.due = now + COMMAND_WINDOW_NS }
+    }
+}
+
+priv fn append_command(mut st: CommandState, c: CommandChunk, now: u64) needs { nova.rpc.Server } {
+    if c.thread_id.is_empty() || c.item_id.is_empty() { return }
+    let i = live_command(mut st, c.thread_id, c.item_id)
+    append_output(mut st.all[i], c, now)
+    send_due_viewers(mut st.all[i], now)
+    if c.finished { requeue_command(mut st, i, false) ?? () }
+}
+
+priv fn watch_command(mut st: CommandState, s: nova.rpc.Stream, thread_id: str, item_id: str, now: u64) needs { nova.rpc.Server } {
+    let i = find_command(st, thread_id, item_id) ?? live_command(mut st, thread_id, item_id)
+    let v = Viewer { stream: s, unsent: std.bytes.Bytes.new() }
+    seed_viewer(mut v, st.all[i], now)
+    st.all[i].viewers.push(move v)
+    // A finished command's last output is all there is, unless it starts again.
+    send_due_viewers(mut st.all[i], now)
+}
+
+priv fn seed_viewer(mut v: Viewer, b: CommandBuffer, now: u64) {
+    if b.tail.is_empty() && !b.finished { return }
+    restart_viewer(mut v, b.tail, b.dropped)
+    v.has_start = true
+    v.truncated = b.dropped > 0 || b.tail.len() > TAIL_REPLACE_BYTES
+    v.replace = v.truncated
+    v.due = if b.finished || v.replace { now } else { now + COMMAND_WINDOW_NS }
+}
+
+priv fn command_tail(st: CommandState, thread_id: str, item_id: str) -> Option<CommandTail> {
+    let i = find_command(st, thread_id, item_id) ?? return .None
+    let b: view CommandBuffer = st.all[i]
+    .Some(CommandTail { text: std.text.from_utf8_lossy(b.tail), truncated: b.dropped > 0, finished: b.finished })
+}
+
+/// The earliest time a viewer is due, or `best`.
+priv fn next_command_due(st: CommandState, best: u64) -> u64 {
+    let first = best
+    for b in st.all { for v in b.viewers { if v.due > 0 && !v.blocked { first = std.num.min<u64>(first, v.due) } } }
+    first
+}
+
+priv fn flush_commands(mut st: CommandState, now: u64) needs { nova.rpc.Server } { for b in mut st.all { send_due_viewers(mut b, now) } }
+
+/// The client of `s` has room again.
+priv fn ready_command(mut st: CommandState, s: nova.rpc.Stream, now: u64) needs { nova.rpc.Server } {
+    for b in mut st.all {
+        let found = false
+        for v in mut b.viewers { if v.stream == s && v.blocked { v.blocked = false; v.due = now; found = true } }
+        if found { send_due_viewers(mut b, now) }
+    }
+}
+
+priv fn unwatch_command(mut st: CommandState, s: nova.rpc.Stream) { for b in mut st.all { b.viewers.retain({ v => v.stream != s }) } }
