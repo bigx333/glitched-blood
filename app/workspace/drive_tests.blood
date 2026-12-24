@@ -1,0 +1,107 @@
+/// Ports `TestDriveBlobVersioningAndRestore`, and tests the view of both kinds of volumes.
+namespace nova.workspace
+
+priv fn bytes(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+test "blobs and volumes with a manifest" {
+    provide { std.sys.Host, MimeTypes.Builtin } {
+        let t = std.r#test.TempDir.with_prefix("nova-drive")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        provide { DriveFiles.Live(dir) } {
+            let att = DriveFiles.save_attachment("thread-1", "../up/report.txt", " ", bytes("attachment-data"))?
+            assert att.size == 15 && att.filename == "report.txt" && att.mime_type == "text/plain" && att.thread_id == "thread-1" && att.id.starts_with("att_") && att.id.len() == 40
+            assert att.local_path == "$dir/blobs/${att.sha256}" && (stat_of(att.local_path) ?? fail other("missing")).mode & 0o777 == 0o600
+            assert DriveFiles.get_blob(" ${std.text.upper(att.sha256)} ")? == bytes("attachment-data")
+            assert (try DriveFiles.get_blob("../../etc/passwd")) is .Err(e) && e.message == "drive: invalid sha256 digest"
+            put(att.local_path, "changed")?
+            assert (try DriveFiles.get_blob(att.sha256)) is .Err(e2) && e2.message == "drive: blob checksum mismatch"
+
+            let vol = DriveFiles.create_volume(.Project, "proj-1", " Shared Docs ")?
+            assert vol.name == "Shared Docs" && kind_of(try DriveFiles.create_volume(.Project, "", " ")) == .Some(ErrorKind.Other)
+            assert DriveFiles.write(vol.id, "docs/spec.md", bytes("version one"), "initial spec", .None)?.version.version == 1
+            let second = DriveFiles.write(vol.id, "/docs\\spec.md", bytes("version two"), "", .None)?
+            assert second.version.version == 2 && second.version.message == "write docs/spec.md" && second.entry.path == "docs/spec.md"
+            assert DriveFiles.read(vol.id, "docs/spec.md", 1)?.content == "version one" && DriveFiles.read(vol.id, "docs/spec.md", 0)?.content == "version two"
+            let gone = DriveFiles.delete(vol.id, "docs/spec.md", "remove spec", .None)?
+            assert gone.version == 3 && gone.file_count == 0
+            assert kind_of(try DriveFiles.read(vol.id, "docs/spec.md", 0)) == .Some(ErrorKind.EntryNotFound)
+            let back = DriveFiles.restore(vol.id, 1)?
+            assert back.version.version == 4 && back.volume.file_count == 1 && back.volume.total_bytes == 11
+            assert DriveFiles.read(vol.id, "docs/spec.md", 0)?.content == "version one"
+            assert DriveFiles.versions(vol.id)?.len() == 4 && kind_of(try DriveFiles.restore(vol.id, 5)) == .Some(ErrorKind.VersionNotFound)
+            for bad in ["", "/", "../x", "a/../b", "a//b", "a/.", "a\0b"] { assert kind_of(try DriveFiles.read(vol.id, bad, 0)) == .Some(ErrorKind.InvalidDrivePath) }
+            for bad in ["", "..", "../x", "VOL", "vol_missing"] { assert kind_of(try DriveFiles.get_volume(bad)) == .Some(ErrorKind.VolumeNotFound) }
+
+            // The files as Go writes them.
+            let id = vol.id
+            let meta = std.sys.Fs.read_text("$dir/drive/$id/meta.json")?
+            assert meta.starts_with("{\n  \"id\": \"$id\",\n  \"scope\": \"project\",\n  \"scopeId\": \"proj-1\",\n  \"name\": \"Shared Docs\",\n  \"currentVersion\": 4,\n  \"fileCount\": 1,\n  \"totalBytes\": 11,\n") && meta.ends_with("\"\n}")
+            let empty = std.sys.Fs.read_text("$dir/drive/$id/versions/v3.json")?
+            assert empty.starts_with("{\n  \"version\": 3,\n  \"message\": \"remove spec\",\n  \"createdAt\": \"") && empty.ends_with("\",\n  \"files\": {}\n}")
+            assert std.sys.Fs.read_text("$dir/drive/$id/versions/v4.json")?.contains("\"files\": {\n    \"docs/spec.md\": {\n      \"volumeId\": \"$id\",\n      \"path\": \"docs/spec.md\",\n      \"isDir\": false,\n      \"size\": 11,\n")
+        }
+    }
+}
+
+/// The digest that a mount has read isn't the file's any more.
+priv fn conflicts(id: str, path: str, digest: str) -> bool needs { DriveFiles, MimeTypes, nova.store.Db } {
+    let condition = nova.store.DriveCondition { base_sha256: digest.clone() }
+    try {
+        let _ = write_drive(id, path, bytes("mine"), "", .Some(condition))?
+        false
+    } catch {
+        nova.store.Error.Conflict(_) => true,
+        _ => false,
+    }
+}
+
+priv fn is_gone(id: str, path: str) -> bool needs { DriveFiles, nova.store.Db } {
+    try {
+        let _ = delete_drive(id, path, "", .None)?
+        false
+    } catch {
+        nova.store.Error.NotFound(_) => true,
+        _ => false,
+    }
+}
+
+test "both kinds of volumes look the same" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, MimeTypes.Builtin, nova.store.sqlite.Open(":memory:", .{}), nova.store.Store.Live("") } {
+        let t = std.r#test.TempDir.with_prefix("nova-drive")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { DriveFiles.Live(t.path().clone()) } {
+            let old = DriveFiles.create_volume(.Project, "p", "Old")?
+            let new = create_volume(.Project, "p", "New")?
+            assert create_volume(.Unknown(""), "", "Mine")?.scope == .User
+            assert [v.name.clone() for v in list_volumes(.Project, "p")?] == ["Old", "New"] && list_volumes(.Unknown(""), "")?.len() == 3
+            for id in [old.id.clone(), new.id.clone()] {
+                assert get_volume(id)?.id == id
+                let first = write_drive(id, "/a/x.md", bytes("one\ntwo"), "", .None)?
+                assert first.version.version == 1 && first.version.message == "write a/x.md" && first.entry.sha256 == sha256_hex("one\ntwo") && !first.entry.mime_type.is_empty()
+                let read = read_drive(id, "a/x.md", 0)?
+                assert read.kind == "text" && read.total_lines == 2 && read.path == "a/x.md" && read.size == 7
+                assert read_drive_entry(first.entry)? == bytes("one\ntwo")
+                assert drive_tree(id, "a")?.len() == 1 && drive_tree(id, "b")?.is_empty()
+
+                // A mount only replaces what it has read, and stays within its quota.
+                assert conflicts(id, "a/x.md", sha256_hex("other")) && conflicts(id, "a/x.md", "") && conflicts(id, "a/new.md", sha256_hex("one\ntwo"))
+                let same = nova.store.DriveCondition { base_sha256: first.entry.sha256.clone() }
+                assert write_drive(id, "a/x.md", bytes("two"), "m", .Some(same))?.version.version == 2
+                assert delete_drive(id, "a/x.md", "", .None)?.message == "delete a/x.md"
+                assert is_gone(id, "a/x.md")
+                let back = restore_drive(id, 1)?
+                assert back.volume.current_version == 4 && back.version.version == 4 && read_drive(id, "a/x.md", 0)?.content == "one\ntwo"
+                assert [v.version for v in drive_versions(id)?] == [1, 2, 3, 4]
+            }
+            let nowhere: Option<ErrorKind> = try {
+                let _ = get_volume("vol_none")?
+                .None
+            } catch {
+                Error { kind, .. } => .Some(kind),
+                _ => .None,
+            }
+            assert nowhere == .Some(ErrorKind.VolumeNotFound)
+        }
+    }
+}

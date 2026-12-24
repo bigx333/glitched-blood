@@ -1,0 +1,260 @@
+/// Files kept in the daemon's folder by their digest: attachments (`blobs/<sha256>`), and the Drive
+/// volumes made before Drive moved into the database (`drive/<volume>/`, a manifest per version).
+/// New volumes are in the database; `drive.blood` gives a view of both.
+namespace nova.workspace
+
+pub shareable service DriveFiles {
+    /// Where the blob with this digest is.
+    fn blob_path(digest: str) -> str;
+    /// Keeps `data` and returns its digest.
+    fn put_blob(data: Vec<u8>) -> str fails { Error };
+    /// Fails when the blob isn't what its digest says.
+    fn get_blob(digest: str) -> Vec<u8> fails { Error };
+    /// Keeps an upload. Without a type, it's found from the name and contents.
+    fn save_attachment(thread_id: str, filename: str, mime_type: str, data: Vec<u8>) -> nova.protocol.Attachment fails { Error };
+
+    /// Volumes with a manifest, the oldest first; an empty scope or id means any.
+    fn list_volumes(scope: str, scope_id: str) -> Vec<nova.protocol.DriveVolume> fails { Error };
+    fn create_volume(scope: nova.protocol.DriveVolumeScope, scope_id: str, name: str) -> nova.protocol.DriveVolume fails { Error };
+    fn get_volume(id: str) -> nova.protocol.DriveVolume fails { Error };
+    fn tree(id: str, prefix: str) -> Vec<nova.protocol.DriveEntry> fails { Error };
+    /// Version 0 is the latest.
+    fn read(id: str, path: str, version: i64) -> nova.protocol.FileContent fails { Error };
+    fn write(id: str, path: str, data: Vec<u8>, message: str, condition: Option<nova.store.DriveCondition>) -> DriveWritten fails { Error, nova.store.Error };
+    fn delete(id: str, path: str, message: str, condition: Option<nova.store.DriveCondition>) -> nova.protocol.DriveVersion fails { Error, nova.store.Error };
+    /// The oldest first.
+    fn versions(id: str) -> Vec<nova.protocol.DriveVersion> fails { Error };
+    /// Adds a version with the files of `version`.
+    fn restore(id: str, version: i64) -> DriveRestored fails { Error };
+}
+
+pub struct DriveWritten {
+    pub entry: nova.protocol.DriveEntry
+    pub version: nova.protocol.DriveVersion
+}
+
+pub struct DriveRestored {
+    pub volume: nova.protocol.DriveVolume
+    pub version: nova.protocol.DriveVersion
+}
+
+/// `versions/v<n>.json`: all of a volume's files in one version.
+@derive(nova.protocol.Wire)
+priv struct DriveManifest {
+    version: i64 = 0
+    @nova.protocol.Wire(omitempty: true) message: str = ""
+    created_at: nova.protocol.Time = nova.protocol.Time {}
+    files: Map<str, nova.protocol.DriveEntry> = Map.new()
+}
+
+pub layer DriveFiles.Live(data_dir: str): DriveFiles needs { MimeTypes, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    /// Held while a volume is read or changed.
+    let volumes: std.sync.Mutex<u8> = std.sync.Mutex.new<u8>(0)
+
+    fn blob_path(digest: str) -> str { blob_file(data_dir, digest) }
+    fn put_blob(data: Vec<u8>) -> str fails { Error } { keep_blob(data_dir, data)? }
+    fn get_blob(digest: str) -> Vec<u8> fails { Error } { load_blob(data_dir, digest)? }
+
+    fn save_attachment(thread_id: str, filename: str, mime_type: str, data: Vec<u8>) -> nova.protocol.Attachment fails { Error } {
+        let digest = keep_blob(data_dir, data)?
+        nova.protocol.Attachment {
+            id: new_id("att_")?,
+            thread_id: thread_id.clone(),
+            filename: base_name(filename),
+            mime_type: if mime_type.trim().is_empty() { mime_of(filename, data) } else { mime_type.clone() },
+            size: data.len().to_i64(),
+            sha256: digest,
+            local_path: blob_file(data_dir, digest),
+            created_at: nova.protocol.Time.now(),
+        }
+    }
+
+    fn list_volumes(scope: str, scope_id: str) -> Vec<nova.protocol.DriveVolume> fails { Error } {
+        std.sync.Mutex.with(volumes) { mut _ => all_volumes(data_dir, scope, scope_id)? }
+    }
+
+    fn create_volume(scope: nova.protocol.DriveVolumeScope, scope_id: str, name: str) -> nova.protocol.DriveVolume fails { Error } {
+        if name.trim().is_empty() { fail other("drive: volume name is required") }
+        let now = nova.protocol.Time.now()
+        let vol = nova.protocol.DriveVolume {
+            id: new_id("vol_")?,
+            scope: scope_or_user(scope),
+            scope_id: scope_id.clone(),
+            name: name.trim(),
+            created_at: now,
+            updated_at: now,
+        }
+        std.sync.Mutex.with(volumes) { mut _ => save_volume(data_dir, vol)? }
+        vol
+    }
+
+    fn get_volume(id: str) -> nova.protocol.DriveVolume fails { Error } { std.sync.Mutex.with(volumes) { mut _ => load_volume(data_dir, id)? } }
+
+    fn tree(id: str, prefix: str) -> Vec<nova.protocol.DriveEntry> fails { Error } {
+        let manifest = std.sync.Mutex.with(volumes) { mut _ => load_manifest(data_dir, id, load_volume(data_dir, id)?.current_version)? }
+        let wanted = prefix.trim()
+        if wanted.starts_with("/") { wanted = wanted[1..].clone() }
+        let out: Vec<nova.protocol.DriveEntry> = []
+        manifest.files.for_each { path, e => if path.starts_with(wanted) { out.push(e.clone()) } }
+        out.sort_by { a, b => a.path.cmp(b.path) }
+        out
+    }
+
+    fn read(id: str, path: str, version: i64) -> nova.protocol.FileContent fails { Error } {
+        let manifest = std.sync.Mutex.with(volumes) { mut _ =>
+            let vol = load_volume(data_dir, id)?
+            load_manifest(data_dir, id, if version <= 0 { vol.current_version } else { version })?
+        }
+        let clean = clean_drive_path(path)?
+        let entry = manifest.files.get_cloned_str(clean) ?? fail no_entry()
+        drive_content(clean, entry, load_blob(data_dir, entry.sha256)?)
+    }
+
+    fn write(id: str, path: str, data: Vec<u8>, message: str, condition: Option<nova.store.DriveCondition>) -> DriveWritten fails { Error, nova.store.Error } {
+        let clean = clean_drive_path(path)?
+        let digest = keep_blob(data_dir, data)?
+        let mime_type = mime_of(clean, data)
+        std.sync.Mutex.with(volumes) { mut _ =>
+            let vol = load_volume(data_dir, id)?
+            let files = load_manifest(data_dir, id, vol.current_version)?.files
+            let known = files.contains_str(clean)
+            if condition is .Some(c) {
+                let had = files.get_cloned_str(clean) ?? nova.protocol.DriveEntry {}
+                c.check(known, had.sha256, vol.total_bytes - had.size + data.len().to_i64())?
+            }
+            let now = nova.protocol.Time.now()
+            let entry = nova.protocol.DriveEntry { volume_id: id.clone(), path: clean.clone(), size: data.len().to_i64(), sha256: digest.clone(), mime_type: mime_type.clone(), updated_at: now }
+            files.insert(clean.clone(), entry.clone())
+            let done = add_version(data_dir, vol, files, if message.trim().is_empty() { "write $clean" } else { message.clone() }, now)?
+            DriveWritten { entry, version: done.version }
+        }
+    }
+
+    fn delete(id: str, path: str, message: str, condition: Option<nova.store.DriveCondition>) -> nova.protocol.DriveVersion fails { Error, nova.store.Error } {
+        let clean = clean_drive_path(path)?
+        std.sync.Mutex.with(volumes) { mut _ =>
+            let vol = load_volume(data_dir, id)?
+            let files = load_manifest(data_dir, id, vol.current_version)?.files
+            let old = files.remove(clean) ?? fail no_entry()
+            if condition is .Some(c) { c.check(true, old.sha256, 0)? }
+            add_version(data_dir, vol, files, if message.trim().is_empty() { "delete $clean" } else { message.clone() }, nova.protocol.Time.now())?.version
+        }
+    }
+
+    fn versions(id: str) -> Vec<nova.protocol.DriveVersion> fails { Error } {
+        std.sync.Mutex.with(volumes) { mut _ =>
+            let vol = load_volume(data_dir, id)?
+            let out: Vec<nova.protocol.DriveVersion> = []
+            for v in 1..=vol.current_version {
+                let m = load_manifest(data_dir, id, v) ?? continue
+                out.push(version_of(id, v, m.message, m.files.len(), m.created_at))
+            }
+            out
+        }
+    }
+
+    fn restore(id: str, version: i64) -> DriveRestored fails { Error } {
+        std.sync.Mutex.with(volumes) { mut _ =>
+            let vol = load_volume(data_dir, id)?
+            if version < 0 || version > vol.current_version { fail no_version() }
+            add_version(data_dir, vol, load_manifest(data_dir, id, version)?.files, "restore v$version", nova.protocol.Time.now())?
+        }
+    }
+}
+
+priv fn no_entry() -> Error { err(.EntryNotFound, "drive: entry not found") }
+priv fn no_version() -> Error { err(.VersionNotFound, "drive: version not found") }
+priv fn no_volume() -> Error { err(.VolumeNotFound, "drive: volume not found") }
+
+priv fn scope_or_user(scope: nova.protocol.DriveVolumeScope) -> nova.protocol.DriveVolumeScope { if scope.text().is_empty() { .User } else { scope.clone() } }
+
+// Blobs
+
+priv fn blob_file(data_dir: str, digest: str) -> str { join(data_dir, "blobs/${std.text.lower(digest.trim())}") }
+
+priv fn keep_blob(data_dir: str, data: [u8]) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let digest = sha256_hex(data)
+    let path = blob_file(data_dir, digest)
+    if stat_of(path) is .Some(st) && st.kind is .File { return digest }
+    try { write_file_atomic(path, data, 0o600)? } catch { e => fail wrap("drive: put blob", e) }
+    digest
+}
+
+priv fn load_blob(data_dir: str, digest: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let want = std.text.lower(digest.trim())
+    if want.len() != 64 || want.skip_bytes(0, { c => std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'f') }) != 64 { fail other("drive: invalid sha256 digest") }
+    let data = read_whole(blob_file(data_dir, want))?
+    if sha256_hex(data) != want { fail other("drive: blob checksum mismatch") }
+    data
+}
+
+// Volumes with a manifest
+
+priv fn volume_dir(data_dir: str, id: str) -> str { join(data_dir, "drive/${slug_of(id)}") }
+
+priv fn load_volume(data_dir: str, id: str) -> nova.protocol.DriveVolume needs { std.sys.Fs } fails { Error } {
+    if id.is_empty() || slug_of(id) != id { fail no_volume() }
+    let raw = try { read_whole("${volume_dir(data_dir, id)}/meta.json")? } catch { e => fail if e.kind is .NotFound { no_volume() } else { e } }
+    let vol = nova.protocol.decode<nova.protocol.DriveVolume>(lossy(raw)) ?? fail other("drive: volume ${nova.protocol.go_quoted(id)} has an invalid meta.json")
+    if vol.id != id { fail no_volume() }
+    vol
+}
+
+priv fn save_volume(data_dir: str, vol: nova.protocol.DriveVolume) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    write_file_atomic("${volume_dir(data_dir, vol.id)}/meta.json", pretty_json(vol)?, 0o600)?
+}
+
+priv fn all_volumes(data_dir: str, scope: str, scope_id: str) -> Vec<nova.protocol.DriveVolume> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<nova.protocol.DriveVolume> = []
+    let dir = join(data_dir, "drive")
+    let found = std.sys.Fs.list(dir) catch { std.sys.IoError { kind, .. } => if kind is .NotFound { return out } else { fail io("open", dir, kind) } }
+    for e in found {
+        if !(e.kind is .Dir) { continue }
+        let vol = load_volume(data_dir, e.name) ?? continue
+        if (scope.is_empty() || vol.scope.text() == scope) && (scope_id.is_empty() || vol.scope_id == scope_id) { out.push(vol) }
+    }
+    out.sort_by { a, b => a.created_at.cmp(b.created_at) }
+    out
+}
+
+priv fn manifest_file(data_dir: str, id: str, version: i64) -> str { "${volume_dir(data_dir, id)}/versions/v$version.json" }
+
+priv fn load_manifest(data_dir: str, id: str, version: i64) -> DriveManifest needs { std.sys.Fs } fails { Error } {
+    if version == 0 { return DriveManifest {} }
+    let path = manifest_file(data_dir, id, version)
+    let raw = try { read_whole(path)? } catch { e => fail if e.kind is .NotFound { no_version() } else { e } }
+    nova.protocol.decode<DriveManifest>(lossy(raw)) ?? fail other("drive: invalid manifest $path")
+}
+
+/// Commits `files` as the next version of `vol`.
+priv fn add_version(data_dir: str, vol: nova.protocol.DriveVolume, files: Map<str, nova.protocol.DriveEntry>, message: str, now: nova.protocol.Time) -> DriveRestored
+    needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let next = vol.current_version + 1
+    let manifest = DriveManifest { version: next, message: message.clone(), created_at: now, files: files.clone() }
+    write_file_atomic(manifest_file(data_dir, vol.id, next), pretty_json(manifest)?, 0o600)?
+    let total: i64 = 0
+    files.for_each { _, e => total += e.size }
+    let volume = nova.protocol.DriveVolume { current_version: next, file_count: files.len().to_i64(), total_bytes: total, updated_at: now, ..vol.clone() }
+    save_volume(data_dir, volume)?
+    DriveRestored { volume, version: version_of(vol.id, next, message, files.len(), now) }
+}
+
+priv fn version_of(id: str, version: i64, message: str, files: u64, at: nova.protocol.Time) -> nova.protocol.DriveVersion {
+    nova.protocol.DriveVersion { id: "$id@v$version", volume_id: id.clone(), version, message: message.clone(), file_count: files.to_i64(), created_at: at }
+}
+
+/// A path in a volume: relative, with `/`, and without `.` and `..`.
+pub fn clean_drive_path(path: str) -> str fails { Error } {
+    let p = path.trim().replace("\\", "/")
+    if p.starts_with("/") { p = p[1..].clone() }
+    if p.is_empty() || p.contains("\0") { fail bad_drive_path() }
+    for part in p.split("/") { if part.is_empty() || part == "." || part == ".." { fail bad_drive_path() } }
+    p
+}
+
+priv fn bad_drive_path() -> Error { err(.InvalidDrivePath, "drive: invalid relative path") }
+
+priv fn drive_content(path: str, entry: nova.protocol.DriveEntry, data: [u8]) -> nova.protocol.FileContent needs { MimeTypes } {
+    let mime = if entry.mime_type.is_empty() { mime_of(path, data) } else { entry.mime_type.clone() }
+    content_of(path, mime, data, data.len().to_i64(), entry.sha256, false, is_text(mime, data))
+}
