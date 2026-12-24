@@ -150,6 +150,10 @@ func drain(ch chan struct{}) {
 	}
 }
 
+// think pauses after an answer. A turn that ends at once makes the original
+// send the answer a second time, as a message.
+func think() { time.Sleep(200 * time.Millisecond) }
+
 func has(args []string, s string) bool {
 	for _, a := range args {
 		if a == s {

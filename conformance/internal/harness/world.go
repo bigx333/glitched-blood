@@ -159,7 +159,10 @@ func (w *World) Setenv(k, v string) { w.env[k] = v }
 func (w *World) Unsetenv(k string) { delete(w.env, k) }
 
 // Path returns a canonical path below the root.
-func (w *World) Path(rel string) string { return filepath.Join(w.Root, rel) }
+func (w *World) Path(rel string) string {
+	// A fixture path may be built from a value that never arrived.
+	return filepath.Join(w.Root, strings.ReplaceAll(rel, "\x00", "_"))
+}
 
 // WriteFile writes a file below the root, creating directories.
 func (w *World) WriteFile(rel, content string) error {

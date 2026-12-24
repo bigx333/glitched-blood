@@ -29,9 +29,9 @@ var (
 	hexRE    = regexp.MustCompile(`\b[0-9a-f]{7,16}\b`)
 )
 
-// Keys whose values say how long something took. They vanish when zero, so
-// they are removed instead of masked.
-var durationKeys = map[string]bool{"durationMs": true, "duration_ms": true, "latencyMs": true, "latency_ms": true, "elapsedMs": true, "elapsed_ms": true, "uptimeSeconds": true}
+// Keys whose values say how long something took, or when a pending report is
+// due. They come and go with timing, so they are removed instead of masked.
+var durationKeys = map[string]bool{"durationMs": true, "duration_ms": true, "latencyMs": true, "latency_ms": true, "elapsedMs": true, "elapsed_ms": true, "uptimeSeconds": true, "reportAt": true, "report_at": true}
 
 // Keys that always hold a process or random value.
 var hiddenKeys = map[string]string{

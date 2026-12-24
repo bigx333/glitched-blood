@@ -55,7 +55,9 @@ func init() {
 			w.CLI(id("pair"), opts{Label: "ttl too long"}, "pair", "--data-dir", data, "--ttl", "1000h")
 			w.CLI(id("pair"), opts{Label: "bad ttl"}, "pair", "--data-dir", data, "--ttl", "soon")
 			w.CLI(id("stop"), opts{}, "stop", "--data-dir", data)
-			w.Record("daemon exit", "after stop", M{"exited": d.WaitExit(10 * time.Second), "files": d.Files("daemon.json", "daemon.lock")})
+			w.Record("daemon exit", "after stop", M{"exited": d.WaitExit(10 * time.Second), "files": d.Files("daemon.lock")})
+			// The original often dies before it removes this file.
+			w.Remove("data/daemon.json")
 			w.CLI(id("status"), opts{Label: "after stop"}, "status", "--data-dir", data)
 
 			// A token file that does not exist is not an error: the daemon

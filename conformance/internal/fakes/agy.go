@@ -145,6 +145,7 @@ func (c *agyCLI) run(n int, prompt string) (string, string) {
 			"options":  list{obj{"optionId": "yes", "name": "Allow", "kind": "allow_once"}, obj{"optionId": "yes-always", "name": "Always", "kind": "allow_always"}, obj{"optionId": "no", "name": "Reject", "kind": "reject_once"}}}})
 		select {
 		case a := <-ch:
+			think()
 			say(fmt.Sprintf("Outcome: %v %v.", dig(a, "outcome", "outcome"), dig(a, "outcome", "optionId")))
 		case <-c.stop:
 			return "cancelled", ""

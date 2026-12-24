@@ -143,6 +143,7 @@ func (c *codexCLI) request(method string, params obj) any {
 	write(obj{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
 	select {
 	case a := <-ch:
+		think()
 		return a
 	case <-c.stop:
 		return nil

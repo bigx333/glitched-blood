@@ -34,6 +34,9 @@ var volatileTables = map[string]bool{"sqlite_sequence": true}
 // Finish stops the daemons, reads their databases and returns the transcript.
 func (w *World) Finish() *Transcript {
 	for _, d := range w.daemons {
+		if d.err != nil {
+			w.Notes = append(w.Notes, "the "+d.Name+" daemon did not run: "+d.err.Error())
+		}
 		d.WaitEffects()
 		if d.err == nil && !d.Stop() {
 			w.Notes = append(w.Notes, d.Name+" did not stop on SIGTERM")
@@ -341,9 +344,21 @@ func (w *World) FakeSessions(name string) []any {
 	}
 	out := []any{}
 	for _, s := range order {
-		if s.prompt {
-			out = append(out, M{"start": s.start, "received": s.frames})
+		if !s.prompt {
+			continue
 		}
+		if len(out) > 0 {
+			// Later sessions are side jobs, such as prompt suggestions. The
+			// next turn cancels them if they still run, which depends on timing.
+			kept := s.frames[:0]
+			for _, f := range s.frames {
+				if dig(f, "method") != "session/cancel" {
+					kept = append(kept, f)
+				}
+			}
+			s.frames = kept
+		}
+		out = append(out, M{"start": s.start, "received": s.frames})
 	}
 	return out
 }

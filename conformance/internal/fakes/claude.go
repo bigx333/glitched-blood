@@ -160,6 +160,7 @@ func (c *claudeCLI) ask(tool string, input obj) obj {
 	write(obj{"type": "control_request", "request_id": id, "request": obj{"subtype": "can_use_tool", "tool_name": tool, "tool_use_id": "toolu_" + id, "input": input}})
 	select {
 	case a := <-ch:
+		think()
 		return a
 	case <-c.stop:
 		c.stop <- struct{}{}

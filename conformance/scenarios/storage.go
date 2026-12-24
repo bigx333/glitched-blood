@@ -220,11 +220,10 @@ func init() {
 		send("exit 3\n", 4)
 		s.Until(5*second, func([]any) bool { return s.Ended() })
 		s.RecordWith(func(it []any) any {
-			var last any
-			if len(it) > 0 {
-				last = it[len(it)-1]
+			if len(it) == 0 {
+				return nil
 			}
-			m, _ := last.(M)
+			m, _ := it[len(it)-1].(M)
 			delete(m, "seq")
 			return M{"firstShape": shape(it[0]), "last": m}
 		})
