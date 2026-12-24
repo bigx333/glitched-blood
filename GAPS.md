@@ -41,3 +41,6 @@
 | `app/ui/pictures` | An SVG shown as a picture lacks its text, `<style>` rules, radial gradients, masks and filters, and doesn't follow light and dark | `pkg/svg` doesn't draw them | `internal/ui/visuals/image_view.go` (MyGo's `ui.ParseSVG`) |
 | `app/ui/visuals` | A visual that the hub can't send isn't read from this Mac's data folder instead | `Backend.download_visual` takes no path; only daemons older than its route need it | `cmd/nova/visuals.go` |
 | `app/ui/state` | A shortcut on the Insert key does nothing | `ui.KeyIn` has no such key | `internal/ui/state/shortcuts.go` |
+| `app/nova` | A window that filled the screen opens at its normal size at the next start | `ui.set_window_chrome` places and zooms a window but can't make it full screen | `cmd/nova/gui.go` (MyGo's `window_state.go`) |
+| `app/nova` | The menu of the status item says `Needs you`, `Active` or `Error` in the system's own badge, without the original's colors, and only from macOS 14 | `ui.NativeItem` has a badge text only | `internal/ui/shell/desktop.go` |
+| `app/nova` | A visual isn't read from this Mac's data directory when the local hub can't send it | `Backend.download_visual` doesn't know the file's path | `cmd/nova/visuals.go` |
