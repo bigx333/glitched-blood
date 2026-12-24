@@ -1,0 +1,197 @@
+/// Pull requests on GitHub, and Autopilot, which looks after a thread's own.
+namespace nova.server
+
+/// The files of pull requests that were marked as viewed, until the daemon ends.
+pub shareable service ViewedFiles {
+    fn mark(pull_id: str, path: str, viewed: bool)
+    fn has(pull_id: str, path: str) -> bool
+}
+
+priv fn viewed_new() -> std.sync.Mutex<Set<(str, str)>> { std.sync.Mutex.new<Set<(str, str)>>(Set.new()) }
+
+pub layer ViewedFiles.Live: ViewedFiles {
+    let marked: std.sync.Mutex<Set<(str, str)>> = viewed_new()
+    fn mark(pull_id: str, path: str, viewed: bool) {
+        marked.with { mut m => if viewed { let _ = m.insert((pull_id.clone(), path.clone())) } else { let _ = m.remove((pull_id.clone(), path.clone())) } }
+    }
+    fn has(pull_id: str, path: str) -> bool { marked.with { mut m => m.contains((pull_id.clone(), path.clone())) } }
+}
+
+pub bundle PullTools = { ArtifactTools, ViewedFiles, std.sys.Random }
+
+/// Says which of the project's threads the pulls belong to, so that clients needn't guess from branch names.
+priv fn link_pulls(p: nova.protocol.PRListParams, mut pulls: Vec<nova.protocol.PullRequest>) needs { nova.git.Git, nova.store.Db, std.sys.Fs } {
+    if pulls.is_empty() || p.repo_path.is_empty() { return }
+    let found = if !p.project_id.is_empty() { try nova.store.get_project(p.project_id) } else { try nova.store.get_project_by_root_path(p.repo_path) }
+    let .Ok(proj) = found else { return }
+    for pr in mut pulls { pr.project_id = proj.id.clone() }
+    let threads = nova.store.list_threads(.{ host_id: "local", project_id: proj.id.clone(), include_subagents: true }) ?? return
+    let candidates: Vec<nova.git.PullLinkCandidate> = []
+    for th in threads.threads.items {
+        // The branch of a shared checkout can't be put down to one thread.
+        let path = if th.worktree_mode == "worktree" { th.worktree_path.clone() } else { "" }
+        if !th.branch.is_empty() || !path.is_empty() {
+            candidates.push(.{ thread_id: th.id.clone(), parent_thread_id: th.parent_thread_id.clone(), branch: th.branch.clone(), worktree_path: path })
+        }
+    }
+    // Without links the list is still good.
+    let _ = try nova.git.Git.link_pulls_to_threads(p.repo_path, proj.default_branch, mut pulls, candidates)
+}
+
+priv fn list_pulls(given: nova.protocol.PRListParams) -> str needs { PullTools } fails { nova.rpc.Error } {
+    let p = given.clone()
+    if p.repo_path.is_empty() && !p.project_id.is_empty() {
+        // Without a path `gh` would list the repository the daemon was started in.
+        let proj = nova.store.get_project(p.project_id) catch {
+            e => fail if e is .NotFound(_) { store_error(e) } else { nova.rpc.Error { retryable: true, ..nova.rpc.Error.new(nova.rpc.CODE_UNAVAILABLE, "load project: ${e.text()}") } },
+        }
+        p.repo_path = proj.root_path
+        if trimmed(p.repo_path).is_empty() { fail nova.rpc.Error.new(nova.rpc.CODE_UNAVAILABLE, "gh: no GitHub repository here") }
+    }
+    let pulls = nova.git.GitHub.list_pulls(p) catch { e => fail git_error(e) }
+    link_pulls(p, mut pulls)
+    nova.protocol.encode(nova.protocol.PRListResult { pulls: nova.protocol.List.made(pulls) })
+}
+
+/// Opens a pull request that shows the thread's artifacts, and links exactly those to it.
+priv fn create_pull(given: nova.protocol.PRCreateParams) -> nova.protocol.PullRequest needs { PullTools } fails { nova.store.Error, nova.rpc.Error } {
+    let p = given.clone()
+    if p.thread_id.is_empty() { return nova.git.GitHub.create_pull(p) catch { e => fail git_error(e) } }
+    let th = artifact_thread(p.thread_id)?
+    if p.repo_path.is_empty() { p.repo_path = th.worktree_path.clone() }
+    if !th.worktree_path.is_empty() { let _ = nova.server.engine.Engine.scan_thread_artifacts(th)? }
+    let fresh = [a.clone() for a in nova.store.list_thread_artifacts(.{ thread_id: th.id.clone() })? if a.pr_number == 0]
+    if !fresh.is_empty() { p.body = nova.git.format_artifacts_section(p.body, fresh) }
+    let pr = nova.git.GitHub.create_pull(p) catch { e => fail git_error(e) }
+    pr.linked_thread_id = th.id.clone()
+    pr.project_id = th.project_id.clone()
+    if !fresh.is_empty() && pr.number > 0 {
+        let what = "PR created at ${pr.url}, linking artifacts failed"
+        let _ = try {
+            attach_artifacts(.{ thread_id: th.id.clone(), pr_number: pr.number, pr_url: pr.url.clone(), artifact_ids: [a.id.clone() for a in fresh] })?
+        } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail within(what, nova.rpc.Error { code, message, retryable, details }),
+            e => fail within(what, store_error(e)),
+        }
+    }
+    pr
+}
+
+priv fn act_on_pull(p: nova.protocol.PRActionParams) needs { nova.git.GitHub } fails { nova.git.Error, nova.rpc.Error } {
+    match std.text.lower(p.action) {
+        "close" => nova.git.GitHub.close(p.repo_path, p.number)?,
+        "reopen" => nova.git.GitHub.reopen(p.repo_path, p.number)?,
+        "ready" => nova.git.GitHub.set_draft(p.repo_path, p.number, false)?,
+        "draft" => nova.git.GitHub.set_draft(p.repo_path, p.number, true)?,
+        "refresh" => (),
+        _ => fail invalid_request("unknown pr action ${nova.protocol.go_quoted(p.action)}"),
+    }
+}
+
+priv fn new_uuid() -> str needs { std.sys.Random } fails { nova.rpc.Error } { (std.Uuid.v4() catch { e => fail internal_error("random: errno ${e.code}") }).text() }
+
+priv fn pull_call(method: str, params: str) -> str needs { PullTools } fails { nova.store.Error, nova.rpc.Error } {
+    match method {
+        "pr.list" => list_pulls(nova.rpc.decode_params<nova.protocol.PRListParams>(params)?)?,
+        "pr.get" => {
+            let p = nova.rpc.decode_params<nova.protocol.PRGetParams>(params)?
+            nova.protocol.encode(nova.git.GitHub.pull_detail(p.repo_path, p.number) catch { e => fail git_error(e) })
+        },
+        "pr.diff" => {
+            let p = nova.rpc.decode_params<nova.protocol.PRGetParams>(params)?
+            let files = nova.git.GitHub.pull_diff(p.repo_path, p.number) catch { e => fail git_error(e) }
+            let id = "${p.repo_full_name}#${p.number}"
+            for f in mut files { if ViewedFiles.has(id, f.diff_file.path) { f.viewed = true } }
+            nova.protocol.encode(nova.protocol.PRDiffResult { files: nova.protocol.List.made(move files) })
+        },
+        "pr.checks" => {
+            let p = nova.rpc.decode_params<nova.protocol.PRGetParams>(params)?
+            let checks = nova.git.GitHub.pull_checks(p.repo_path, p.number) catch { e => fail git_error(e) }
+            nova.protocol.encode(nova.protocol.PRChecksResult { checks: nova.protocol.List.made(checks) })
+        },
+        "pr.comments" => {
+            let p = nova.rpc.decode_params<nova.protocol.PRGetParams>(params)?
+            let comments = nova.git.GitHub.pull_comments(p.repo_path, p.number) catch { e => fail git_error(e) }
+            nova.protocol.encode(nova.protocol.PRCommentsResult { comments: nova.protocol.List.made(comments) })
+        },
+        "pr.create" => {
+            let p = nova.rpc.decode_params<nova.protocol.PRCreateParams>(params)?
+            let pr = create_pull(p)?
+            hint(nova.protocol.TABLE_PULL_REQUESTS, .Insert, pr.id, .{ pull_id: pr.id.clone(), thread_id: p.thread_id.clone() })
+            nova.protocol.encode(pr)
+        },
+        "pr.comment" => {
+            let p = nova.rpc.decode_params<nova.protocol.PRCommentParams>(params)?
+            nova.git.GitHub.comment(p) catch { e => fail git_error(e) }
+            let now = nova.protocol.Time.now()
+            nova.protocol.encode(nova.protocol.PullComment {
+                id: new_uuid()?, body: p.body.clone(), path: p.path.clone(), line: p.line, side: p.side.clone(), created_at: now, updated_at: now,
+            })
+        },
+        "pr.review" => {
+            let p = nova.rpc.decode_params<nova.protocol.PRReviewParams>(params)?
+            nova.git.GitHub.review(p) catch { e => fail git_error(e) }
+            nova.protocol.encode(nova.protocol.PullReview { id: new_uuid()?, state: p.event.clone(), body: p.body.clone(), submitted_at: nova.protocol.Time.now() })
+        },
+        "pr.merge" => {
+            let p = nova.rpc.decode_params<nova.protocol.PRMergeParams>(params)?
+            nova.git.GitHub.merge(p) catch { e => fail git_error(e) }
+            ok_result()
+        },
+        "pr.action" => {
+            let p = nova.rpc.decode_params<nova.protocol.PRActionParams>(params)?
+            try { act_on_pull(p)? } catch {
+                nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+                e => fail git_error(e),
+            }
+            nova.protocol.encode(nova.git.GitHub.pull_detail(p.repo_path, p.number) catch { e => fail git_error(e) })
+        },
+        "pr.markViewed" => {
+            let p = nova.rpc.decode_params<nova.protocol.PRMarkViewedParams>(params)?
+            ViewedFiles.mark(p.pull_id, p.path, p.viewed)
+            ok_result()
+        },
+        "pr.autopilot.list" => {
+            let items = nova.store.list_pr_autopilots(nova.rpc.decode_params<nova.protocol.PRAutopilotListParams>(params)?)?
+            nova.protocol.encode(nova.protocol.PRAutopilotListResult { items: nova.protocol.List.made(items) })
+        },
+        _ => nova.protocol.encode(autopilot_call(method, nova.rpc.decode_params<nova.protocol.PRAutopilotSetParams>(params)?)?),
+    }
+}
+
+priv fn autopilot_call(method: str, given: nova.protocol.PRAutopilotSetParams) -> nova.protocol.PRAutopilot needs { PullTools } fails { nova.store.Error, nova.rpc.Error } {
+    let p = nova.protocol.PRAutopilotSetParams { thread_id: trimmed(given.thread_id), ..given.clone() }
+    if p.thread_id.is_empty() { fail nova.store.Error.InvalidInput("") }
+    if method == "pr.autopilot.set" { return nova.server.engine.Engine.set_pr_autopilot(p)? }
+    match try nova.store.get_pr_autopilot(p.thread_id) {
+        .Ok(a) => {
+            if method == "pr.autopilot.trigger" {
+                if !a.enabled { fail invalid_request("Autopilot is disabled") }
+                nova.server.engine.Engine.check_pr_autopilot(p.thread_id)
+            }
+            a.clone()
+        },
+        .Err(e) => {
+            if !(e is .NotFound(_)) || method != "pr.autopilot.get" { fail e.clone() }
+            let th = nova.store.get_thread(p.thread_id)?
+            nova.protocol.PRAutopilot { thread_id: th.id, project_id: th.project_id }
+        },
+    }
+}
+
+/// `pr.*`.
+pub layer PullRpc: nova.rpc.Methods needs { nova.rpc.Methods, PullTools } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_calls(mut r, ["pr.autopilot.get", "pr.autopilot.list"], ["pr.markViewed", "pr.autopilot.set", "pr.autopilot.trigger"])
+        register_slow(mut r, ["pr.list", "pr.get", "pr.diff", "pr.checks", "pr.comments"], ["pr.create", "pr.comment", "pr.review", "pr.merge", "pr.action"])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        if !ctx.method.starts_with("pr.") { return nova.rpc.Methods.call(ctx, params)? }
+        try { pull_call(ctx.method, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            e => fail store_error(e),
+        }
+    }
+    ..
+}

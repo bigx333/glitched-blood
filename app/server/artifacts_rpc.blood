@@ -1,0 +1,175 @@
+/// What agents made for a thread, such as screenshots and recordings, and its place in pull requests.
+namespace nova.server
+
+pub bundle ArtifactTools = {
+    Locks, nova.git.Git, nova.git.GitHub, nova.server.engine.Engine, nova.server.engine.Realtime, nova.store.Db, nova.store.Store, std.os.Libc, std.sys.Fs,
+}
+
+/// A thread with the directory it works in, its project's when it has none of its own.
+priv fn artifact_thread(id: str) -> nova.protocol.Thread needs { nova.store.Db } fails { nova.store.Error } {
+    let th = nova.store.get_thread(id)?
+    if th.worktree_path.is_empty() && !th.project_id.is_empty() { th.worktree_path = nova.store.get_project(th.project_id)?.root_path }
+    th
+}
+
+priv fn artifact_hint(a: nova.protocol.ThreadArtifact, op: nova.protocol.HintOp) needs { nova.server.engine.Realtime, nova.store.Db } {
+    hint(nova.protocol.TABLE_THREAD_ARTIFACTS, op, a.id, .{ thread_id: a.thread_id.clone(), project_id: a.project_id.clone() })
+}
+
+/// `e` as part of a larger failure.
+priv fn within(what: str, e: nova.rpc.Error) -> nova.rpc.Error { nova.rpc.Error { message: "$what: ${e.message}", ..e.clone() } }
+
+priv fn bad_input(message: str) -> nova.rpc.Error { store_error(.InvalidInput(message.clone())) }
+
+/// The pull request of the thread's repository, whose URL names it for good.
+priv fn pull_of(th: nova.protocol.Thread, p: nova.protocol.ArtifactAttachPRParams) -> nova.protocol.PullRequest needs { ArtifactTools } fails { nova.rpc.Error } {
+    let pr = nova.git.GitHub.pull_detail(th.worktree_path, p.pr_number) catch { e => fail git_error(e) }
+    if pr.number != p.pr_number || pr.url.is_empty() || (!p.pr_url.is_empty() && p.pr_url != pr.url) { fail bad_input("PR does not match workspace") }
+    pr
+}
+
+/// Links artifacts to a pull request, and lists them in its description when asked to.
+priv fn attach_artifacts(given: nova.protocol.ArtifactAttachPRParams) -> nova.protocol.ArtifactListResult needs { ArtifactTools } fails { nova.store.Error, nova.rpc.Error } {
+    let th = artifact_thread(given.thread_id)?
+    if given.pr_number <= 0 { fail nova.store.Error.InvalidInput("") }
+    let p = given.clone()
+    if p.update_body {
+        if th.worktree_path.is_empty() { fail nova.store.Error.InvalidInput("") }
+        p.pr_url = pull_of(th, p)?.url
+        let out: Option<Result<nova.protocol.ArtifactListResult, nova.rpc.Error>> = .None
+        Locks.hold("pr-body:${p.pr_url}") { => out = .Some(try rewrite_artifacts(th, p)) }
+        return match out ?? .Err(internal_error("not attached")) { .Ok(r) => r.clone(), .Err(e) => fail e.clone() }
+    }
+    if p.pr_url.is_empty() {
+        if th.worktree_path.is_empty() { fail bad_input("prUrl is required when PR cannot be resolved from workspace") }
+        p.pr_url = match try pull_of(th, p) {
+            .Ok(pr) => pr.url.clone(),
+            .Err(e) => fail if e.code == nova.rpc.CODE_INVALID_REQUEST { e.clone() } else { within("resolve canonical PR URL", e) },
+        }
+    }
+    nova.protocol.ArtifactListResult { artifacts: nova.protocol.List.made(link_artifacts(p)?) }
+}
+
+priv fn link_artifacts(p: nova.protocol.ArtifactAttachPRParams) -> Vec<nova.protocol.ThreadArtifact> needs { ArtifactTools } fails { nova.store.Error } {
+    let linked = nova.store.attach_thread_artifacts(p)?
+    for a in linked { artifact_hint(a, .Update) }
+    linked
+}
+
+/// Links artifacts, then writes everything linked to the pull request, from any thread, into its description.
+priv fn rewrite_artifacts(th: nova.protocol.Thread, p: nova.protocol.ArtifactAttachPRParams) -> nova.protocol.ArtifactListResult needs { ArtifactTools } fails { nova.rpc.Error } {
+    let linked = link_artifacts(p) catch { e => fail store_error(e) }
+    let pr = nova.git.GitHub.pull_detail(th.worktree_path, p.pr_number) catch { e => fail within("artifacts linked, PR detail fetch failed", git_error(e)) }
+    if pr.number != p.pr_number || pr.url != p.pr_url { fail bad_input("PR changed during attach") }
+    let all_ = nova.store.list_thread_artifacts(.{ pr_number: p.pr_number, pr_url: p.pr_url.clone() }) catch { e => fail store_error(e) }
+    nova.git.GitHub.update_artifacts(th.worktree_path, pr, all_) catch { e => fail within("artifacts linked, PR description update failed", git_error(e)) }
+    hint(nova.protocol.TABLE_PULL_REQUESTS, .Update, pr.id, .{ thread_id: th.id.clone(), pull_id: pr.id.clone() })
+    nova.protocol.ArtifactListResult { artifacts: nova.protocol.List.made(linked) }
+}
+
+priv fn artifact_call(method: str, params: str) -> str needs { ArtifactTools } fails { nova.store.Error, nova.rpc.Error } {
+    match method {
+        "artifact.list" => {
+            let found = nova.store.list_thread_artifacts(nova.rpc.decode_params<nova.protocol.ArtifactListParams>(params)?)?
+            nova.protocol.encode(nova.protocol.ArtifactListResult { artifacts: nova.protocol.List.made(found) })
+        },
+        "artifact.get" => nova.protocol.encode(nova.protocol.ArtifactGetResult { artifact: nova.store.get_thread_artifact(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)? }),
+        "artifact.scan" => {
+            let p = nova.rpc.decode_params<nova.protocol.ArtifactScanParams>(params)?
+            let res = nova.server.engine.Engine.scan_thread_artifacts(artifact_thread(p.thread_id)?)?
+            res.artifacts = nova.protocol.List.made(nova.store.list_thread_artifacts(.{ thread_id: p.thread_id.clone() })?)
+            nova.protocol.encode(res)
+        },
+        "artifact.save" => {
+            let p = nova.rpc.decode_params<nova.protocol.ArtifactSaveParams>(params)?
+            if !p.public_url.is_empty() && !nova.git.is_public_artifact_url(p.public_url) { fail bad_input("expected a public asset URL") }
+            let saved = nova.store.save_thread_artifact(artifact_thread(p.thread_id)?, p)?
+            if saved.change is .Some(op) { artifact_hint(saved.artifact, op) }
+            nova.protocol.encode(nova.protocol.ArtifactGetResult { artifact: saved.artifact })
+        },
+        "artifact.delete" => {
+            artifact_hint(nova.store.delete_thread_artifact(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?, .Delete)
+            ok_result()
+        },
+        "artifact.attachPR" => {
+            let p = nova.rpc.decode_params<nova.protocol.ArtifactAttachPRParams>(params)?
+            // An agent may finish a recording and attach it in the same turn.
+            if p.artifact_ids.is_empty() && p.pr_number > 0 { let _ = nova.server.engine.Engine.scan_thread_artifacts(artifact_thread(p.thread_id)?)? }
+            nova.protocol.encode(attach_artifacts(p)?)
+        },
+        _ => fail unknown_method(method),
+    }
+}
+
+/// `filename` as a header's parameter: quoted, or in the encoded form when it isn't plain ASCII.
+priv fn inline_disposition(file_name: str) -> str {
+    let plain = true
+    for b in std.bytes.of_str(file_name) { if b < 32 || b > 126 || b == '"' || b == '\\' || b == '`' { plain = false } }
+    if plain { return "inline; filename=\"$file_name\"" }
+    let ascii = true
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(file_name) {
+        if b > 126 || (b < 32 && b != '\t') { ascii = false }
+        if b == '"' || b == '\\' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    if ascii { return "inline; filename=\"${out.to_str() ?? ""}\"" }
+    let code = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(file_name) {
+        let c = b
+        if c > 32 && c < 127 && !has_byte("*'%()<>@,;:\\\"/[]?=", c) { code.push_byte(c) } else {
+            code.push_byte('%')
+            code.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+    "inline; filename*=utf-8''${code.to_str() ?? ""}"
+}
+
+priv fn send_artifact(req: nova.rpc.HttpRequest, reply: nova.rpc.Reply) needs { nova.rpc.Auth, nova.rpc.Server, nova.store.Db, nova.store.Store, std.os.Libc, std.sys.Clock } {
+    // An <img> or <video> can't send headers, so the token may be in the query.
+    let scope = nova.rpc.authenticate(req)
+    if scope is .None { scope = nova.rpc.Auth.validate(req.query_param("token")) }
+    let .Some(allowed) = scope else { reply.error(401, "unauthorized"); return }
+    if !(allowed is .Full) { reply.error(403, "forbidden"); return }
+    match try nova.store.open_thread_artifact(req.param("threadId"), req.param("sha256")) {
+        .Ok(found) => {
+            let (a, file) = move found
+            serve_file(req, reply, [
+                ("X-Content-Type-Options", "nosniff"),
+                ("Content-Type", a.content_type.clone()),
+                ("Content-Disposition", inline_disposition(a.file_name)),
+                ("Cache-Control", "private, max-age=3600"),
+                ("Content-Security-Policy", "default-src 'none'; sandbox"),
+            ], a.created_at, a.size_bytes.to_u64(), file)
+            std.os.close_quiet(move file)
+        },
+        .Err(e) => if e is .NotFound(_) { reply.error(404, "404 page not found") } else { reply.error(500, "artifact unavailable") },
+    }
+}
+
+/// `GET /api/artifacts/{threadId}/{sha256}`.
+pub layer ArtifactRoutes: nova.rpc.Routes needs { nova.rpc.Routes, nova.rpc.Auth, nova.rpc.Server, nova.store.Db, nova.store.Store, std.os.Libc, std.sys.Clock } {
+    fn register(mut t: nova.rpc.RouteTable) {
+        t.add(nova.rpc.Route { method: "GET", path: "/api/artifacts/{threadId}/{sha256}", guard: .Public, max_body: 0, slow: true })
+        nova.rpc.Routes.register(mut t)
+    }
+    fn handle(req: nova.rpc.HttpRequest, reply: nova.rpc.Reply) {
+        if req.route == "/api/artifacts/{threadId}/{sha256}" { send_artifact(req, reply) } else { nova.rpc.Routes.handle(req, reply) }
+    }
+}
+
+/// `artifact.*`.
+pub layer ArtifactRpc: nova.rpc.Methods needs { nova.rpc.Methods, ArtifactTools } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_calls(mut r, ["artifact.list", "artifact.get"], ["artifact.scan", "artifact.save", "artifact.delete", "artifact.attachPR"])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        if !ctx.method.starts_with("artifact.") { return nova.rpc.Methods.call(ctx, params)? }
+        try { artifact_call(ctx.method, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            e => fail store_error(e),
+        }
+    }
+    ..
+}

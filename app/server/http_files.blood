@@ -1,0 +1,71 @@
+/// Files over HTTP.
+namespace nova.server
+
+priv const FILE_CHUNK: u64 = 262_144
+
+priv fn has_byte(set: str, c: u8) -> bool {
+    for b in std.bytes.of_str(set) { if b == c { return true } }
+    false
+}
+
+/// Percent-escapes what doesn't belong into one segment of a path, as Go's `url.PathEscape` does.
+priv fn path_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        let c = b
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || has_byte("-_.~$&+=:@", c)
+        if plain { out.push_byte(c) } else {
+            out.push_byte('%')
+            out.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether the client's copy, or the part of it that it asks to go on with, is still good. Dates of
+/// HTTP have whole seconds.
+priv fn unchanged_since(header: str, modified: nova.protocol.Time) -> bool {
+    if http.parse_date(header) is .Some(t) { modified.unix_nanos() / 1_000_000_000 <= t.ns / 1_000_000_000 } else { false }
+}
+
+/// Answers with an open file, as Go's `http.ServeContent` does: whole or the range asked for. A request
+/// for several ranges gets the whole file, where Go sends a multipart body.
+priv fn serve_file(req: nova.rpc.HttpRequest, reply: nova.rpc.Reply, given: Vec<(str, str)>, modified: nova.protocol.Time, size: u64, file: std.os.Fd)
+    needs { nova.rpc.Server, std.os.Libc, std.sys.Clock } {
+    let headers = given.clone()
+    let dated = !modified.is_zero()
+    if dated { headers.push(("Last-Modified", http.format_date(std.time.Timestamp { ns: modified.unix_nanos() }))) }
+    if dated && req.header("if-none-match").is_empty() && unchanged_since(req.header("if-modified-since"), modified) {
+        reply.send(304, [h.clone() for h in headers if h.0 != "Content-Type"], [])
+        return
+    }
+    headers.push(("Accept-Ranges", "bytes"))
+    let only_if = req.header("if-range")
+    let wanted = if !only_if.is_empty() && !(dated && unchanged_since(only_if, modified)) { http.ByteRangeResult.None } else { http.parse_byte_range(req.header("range"), size) }
+    let from: u64 = 0
+    let to = size
+    let status: u16 = 200
+    match wanted {
+        .Satisfied(part) => {
+            from = part.start
+            to = part.end
+            status = 206
+            headers.push(("Content-Range", "bytes $from-${to - 1}/$size"))
+        },
+        .Unsatisfiable => {
+            reply.error_with(416, "invalid range: failed to overlap", [("Content-Range", "bytes */$size")])
+            return
+        },
+        .None | .Ignore => (),
+    }
+    if !reply.begin(status, headers, .Some(to - from)) || req.method == "HEAD" { return }
+    let chunk: Vec<u8> = Vec.from_fn(FILE_CHUNK) { _ => 0u8 }
+    while from < to {
+        let n = std.num.min<u64>(FILE_CHUNK, to - from)
+        let got = file.pread(mut chunk[0..n], from) ?? 0
+        // The file was cut short: the client must not take this for all of it.
+        if got == 0 { reply.abort(); return }
+        if !reply.write(chunk[0..got]) { return }
+        from += got
+    }
+}
