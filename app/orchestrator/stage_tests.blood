@@ -1,0 +1,326 @@
+/// What the tests of the engine share: a daemon per case, and a stage from which a test watches it and
+/// makes something go wrong or happen in between.
+namespace nova.orchestrator
+
+priv struct StageState {
+    ends: Vec<(str, nova.protocol.RunStatus)> = []
+    events: Vec<nova.protocol.RealtimeEvent> = []
+    /// Places in the engine that wait for the test, once each.
+    gates: Vec<str> = []
+    reached: Vec<str> = []
+    /// Seams that fail, and how often still.
+    failing: Vec<(str, u64)> = []
+    logs: Vec<str> = []
+    settles: u64 = 0
+}
+
+priv shareable service Stage {
+    fn note_end(run_id: str, status: nova.protocol.RunStatus)
+    fn ends(run_id: str) -> Vec<nova.protocol.RunStatus>
+    fn note_event(ev: nova.protocol.RealtimeEvent)
+    fn events() -> Vec<nova.protocol.RealtimeEvent>
+    fn forget_events()
+    fn note_log(line: str)
+    fn logs() -> Vec<str>
+    fn note_settle()
+    fn settles() -> u64
+    /// Has the engine wait at the seam `name` the next time it gets there.
+    fn shut(name: str)
+    fn is_reached(name: str) -> bool
+    fn open(name: str)
+    /// Called by the seam.
+    fn pass(name: str)
+    fn make_fail(name: str, times: u64)
+    fn must_fail(name: str) -> bool
+}
+
+priv layer Stage.Live: Stage needs { std.sys.Clock } {
+    let all: std.sync.Mutex<StageState> = std.sync.Mutex.new<StageState>(StageState {})
+    fn note_end(run_id: str, status: nova.protocol.RunStatus) { all.with { mut s => s.ends.push((run_id.clone(), status.clone())) } }
+    fn ends(run_id: str) -> Vec<nova.protocol.RunStatus> { all.with { mut s => [status.clone() for (id, status) in s.ends if id == run_id] } }
+    fn note_event(ev: nova.protocol.RealtimeEvent) { all.with { mut s => s.events.push(ev.clone()) } }
+    fn events() -> Vec<nova.protocol.RealtimeEvent> { all.with { mut s => s.events.clone() } }
+    fn forget_events() { all.with { mut s => s.events = [] } }
+    fn note_log(line: str) { all.with { mut s => s.logs.push(line.clone()) } }
+    fn logs() -> Vec<str> { all.with { mut s => s.logs.clone() } }
+    fn note_settle() { all.with { mut s => s.settles += 1 } }
+    fn settles() -> u64 { all.with { mut s => s.settles } }
+    fn shut(name: str) { all.with { mut s => s.gates.push(name.clone()) } }
+    fn is_reached(name: str) -> bool { all.with { mut s => s.reached.contains(name) } }
+    fn open(name: str) { all.with { mut s => s.reached.retain({ x => x != name }) } }
+    fn pass(name: str) {
+        let waits = all.with { mut s =>
+            if !s.gates.contains(name) { return false }
+            s.gates.retain({ x => x != name })
+            s.reached.push(name.clone())
+            true
+        }
+        while waits && all.with({ mut s => s.reached.contains(name) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    fn make_fail(name: str, times: u64) { all.with { mut s => s.failing.push((name.clone(), times)) } }
+    fn must_fail(name: str) -> bool {
+        all.with { mut s =>
+            for i in 0..s.failing.len() {
+                let (n, left) = s.failing[i].clone()
+                if n == name && left > 0 {
+                    s.failing[i] = (n, left - 1)
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+priv layer Seams.Watched: Seams needs { Stage, nova.store.sqlite.Sqlite, std.sys.Clock, std.sys.Random } {
+    fn log(message: str) { Stage.note_log(message) }
+    fn before_follow_up_reopen() { Stage.pass("reopen") }
+    fn before_follow_up_finish_set() { Stage.pass("finish set") }
+    fn after_run_finish() { Stage.note_settle() }
+    fn enqueue(qm: nova.protocol.QueuedMessage, run_id: str) -> nova.protocol.QueuedMessage fails { nova.store.Error } {
+        Stage.pass("enqueue")
+        if Stage.must_fail("enqueue") { fail .Other("enqueue failed") }
+        let saved = enqueue_steer(qm, run_id)?
+        Stage.pass("enqueued")
+        if Stage.must_fail("enqueued") { fail .Other("enqueued, but it looks failed") }
+        saved
+    }
+    fn before_steer() fails { nova.provider.Error } {
+        Stage.pass("steer")
+        if Stage.must_fail("steer") { fail nova.provider.Error { kind: .Unsupported, message: "unsupported" } }
+    }
+    fn before_interrupt_steer_send() fails { nova.store.Error } {
+        Stage.pass("interrupt steer")
+        if Stage.must_fail("interrupt steer") { fail .Other("commit failed") }
+    }
+}
+
+priv layer nova.server.engine.Hooks.Watched: nova.server.engine.Hooks needs { Stage } {
+    fn run_ended(_thread_id: str, run_id: str, status: nova.protocol.RunStatus, _error: str) { Stage.note_end(run_id, status) }
+    fn session_routing(_provider_id: str, _thread_id: str) -> nova.server.engine.SessionRouting { nova.server.engine.SessionRouting {} }
+}
+
+/// Keeps what is published. Nobody is subscribed.
+priv layer Published: nova.server.engine.Realtime needs { Stage } {
+    fn publish(ev: nova.protocol.RealtimeEvent) { Stage.note_event(ev) }
+    fn subscribe(_s: nova.rpc.Stream, _filter: nova.server.engine.EventFilter) {}
+    fn start(_s: nova.rpc.Stream, _high_water: i64, _replay: [nova.protocol.RealtimeEvent]) {}
+    fn append_command(_c: nova.server.engine.CommandChunk) {}
+    fn command_tail(_thread_id: str, _item_id: str) -> Option<nova.server.engine.CommandTail> { .None }
+    fn watch_command(_s: nova.rpc.Stream, _thread_id: str, _item_id: str) {}
+    fn ready(_s: nova.rpc.Stream) {}
+    fn closed(_s: nova.rpc.Stream) {}
+    fn serve() {}
+    fn stop() {}
+}
+
+/// How a case's daemon differs from the usual one.
+priv struct Rig {
+    turns: Vec<nova.provider.MockTurn> = []
+    caps: nova.protocol.ProviderCapabilities = nova.provider.mock_capabilities()
+    config: Config = Config { poll_ms: 20 }
+}
+
+/// Runs one case against a daemon of its own, in a temporary directory, with the mock provider. A
+/// test's closure couldn't use the daemon's services, so cases are functions with a name.
+priv fn run_case(name: str) needs { nova.provider.System, nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.Tasks } fails { nova.store.Error, nova.store.sqlite.Failure, std.sys.IoError } {
+    let rig = rig_of(name)
+    let tmp = std.r#test.TempDir.with_prefix("nova-engine")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    let git_env = nova.git.HostEnv.capture()
+    provide {
+        nova.store.sqlite.Open(nova.store.db_path(dir), .{}), nova.store.Store.Live(dir), nova.store.RunJournal.Live(std.path.join(dir, "journals"), .{}),
+        nova.provider.Providers.Live(mock_options(rig)), nova.secrets.Vault.Live(nova.secrets.under(dir)),
+        nova.git.Git.Live(nova.git.Options { env: git_env.clone() }), nova.git.Worktrees.Live(nova.git.WorktreeOptions { env: git_env.clone(), data_dir: dir.clone() }),
+        nova.git.GitHub.Live(nova.git.GitHubOptions { env: git_env.clone(), gh: "/nonexistent/gh" }), nova.workspace.MimeTypes.Builtin, nova.workspace.DriveFiles.Live(dir),
+        Stage.Live, Published, nova.server.engine.Hooks.Watched, Surroundings.Missing, Seams.Watched, Host.Live(rig.config), Engine.Live,
+    } {
+        let done = scope {
+            let providers = fork { nova.provider.Providers.serve() ?? () }
+            let engine = fork { serve() }
+            let done = try with_engine(name)
+            stop()
+            engine.join_ok()
+            providers.join_ok()
+            done
+        }
+        done?
+        after_stop(name)?
+    }
+}
+
+priv fn with_engine(name: str) needs { Deps, Stage } fails { nova.store.Error } {
+    let done: Result<(), nova.store.Error> = .Ok(())
+    Host.with_core { c => done = try the_case(c, name) }
+    done?
+}
+
+priv fn mock_options(rig: Rig) -> nova.provider.Options {
+    nova.provider.Options {
+        env: nova.provider.HostEnv.sealed([("PATH", "/nonexistent"), ("HOME", "/nonexistent")]),
+        adapters: [.Mock(nova.provider.MockConfig { turns: rig.turns.clone(), capabilities: rig.caps.clone() })],
+    }
+}
+
+// --- What cases do ---
+
+/// Waits up to 5 seconds for something, and fails the case with `what` if it never comes.
+priv fn until(what: str, holds: () -> bool) needs { std.sys.Clock } fails { nova.store.Error } {
+    for _ in 0..2500 {
+        if holds() { return }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    fail other("never: $what")
+}
+
+priv fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+priv fn mock_thread(title: str) -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
+    nova.store.create_thread(nova.protocol.ThreadCreateParams { title: title.clone(), provider_id: "mock", model_id: "mock-fast" })?
+}
+
+/// A thread whose first turn is running on session `sid`.
+priv struct Scene {
+    id: str
+    run_id: str
+    sid: u64
+    session: nova.provider.Session
+}
+
+/// Sends "Start" to a new thread, and waits until the provider has the turn.
+priv fn begin(c: Core) -> Scene needs { Deps } fails { nova.store.Error } {
+    let t = mock_thread("Steer")?
+    let _ = send_message(c, "cmd-1", say(t.id, "Start", ""))?
+    until("the turn is sent", { => has_active_run(c, t.id) && turns_sent().len() == 1 })?
+    let .Some(s) = live_session(c, t.id) else { fail other("no live session") }
+    Scene { id: t.id.clone(), run_id: nova.store.get_thread(t.id)?.active_run_id, sid: s.id, session: s.session }
+}
+
+/// The same, after the reply has got as far as `text`.
+priv fn begin_said(c: Core, text: str) -> Scene needs { Deps } fails { nova.store.Error } {
+    let s = begin(c)?
+    until("the reply has \"$text\"", { => said(c, s.id) == text })?
+    s
+}
+
+priv fn say(thread_id: str, text: str, delivery: str) -> nova.protocol.MessageSendParams {
+    nova.protocol.MessageSendParams { thread_id: thread_id.clone(), text: text.clone(), delivery: delivery.clone() }
+}
+
+/// What the running turn's reply has so far.
+priv fn said(c: Core, thread_id: str) -> str {
+    c.state.with { mut st =>
+        let .Some(i) = current_index(st, thread_id) else { return "" }
+        st.sessions[i].text.clone()
+    }
+}
+
+/// The session as it is, or as it would be if it's gone.
+priv fn session_now(c: Core, sid: u64) -> Option<ActiveSession> {
+    c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<ActiveSession>.None }
+        .Some(st.sessions[i].clone())
+    }
+}
+
+priv fn pending_of(c: Core, sid: u64) -> Vec<str> {
+    let s = session_now(c, sid)
+    match s { .Some(x) => x.pending_steers.clone(), .None => [] }
+}
+
+priv fn message_now(c: Core, sid: u64) -> str {
+    let s = session_now(c, sid)
+    match s { .Some(x) => x.message_id.clone(), .None => "" }
+}
+
+priv fn run_now(c: Core, sid: u64) -> str {
+    let s = session_now(c, sid)
+    match s { .Some(x) => x.run_id.clone(), .None => "" }
+}
+
+/// Whether the thread's run is held for a turn that answers a steer.
+priv fn is_held(c: Core, thread_id: str) -> bool {
+    c.state.with { mut st =>
+        let .Some(i) = current_index(st, thread_id) else { return false }
+        st.sessions[i].follow_up != 0
+    }
+}
+
+priv fn held_follow_up(c: Core, sid: u64) -> Option<FollowUp> {
+    c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<FollowUp>.None }
+        let .Some(f) = follow_up_index(st, st.sessions[i].follow_up) else { return .None }
+        .Some(st.follow_ups[f].clone())
+    }
+}
+
+priv fn report(s: Scene, event: nova.provider.Event) -> nova.provider.AgentEvent {
+    nova.provider.AgentEvent { session: s.session, timestamp: nova.protocol.Time {}, thread_id: s.id.clone(), run_id: s.run_id.clone(), event: event.clone() }
+}
+
+/// Has the engine handle a report right here, as if the provider had sent it.
+priv fn feed(c: Core, s: Scene, event: nova.provider.Event) needs { Deps } { handle_report(c, s.sid, report(s, event)) }
+
+/// Has a worker of the engine handle it, so that the test can go on meanwhile.
+priv fn post(c: Core, s: Scene, event: nova.provider.Event) { let _ = c.inbox.send(report(s, event)) }
+
+priv fn text(provider_message: str, delta: str) -> nova.provider.Event {
+    .TextDelta(nova.provider.TextDelta { message_id: provider_message.clone(), delta: delta.clone() })
+}
+
+priv fn turn_end() -> nova.provider.Event { .TurnCompleted(nova.provider.TurnCompleted { outcome: "settled" }) }
+
+priv fn turn_end_using(input: i64, output: i64) -> nova.provider.Event {
+    let usage = nova.protocol.TokenUsage { input_tokens: input, output_tokens: output, total_tokens: input + output }
+    .TurnCompleted(nova.provider.TurnCompleted { outcome: "settled", usage: .Some(usage) })
+}
+
+priv fn steered(id: str) -> nova.provider.Event { .Steered(nova.provider.Steered { steer_id: id.clone() }) }
+
+/// Steers `text` into the running turn, and waits until the provider has it and hasn't confirmed it.
+priv fn steer_and_wait(c: Core, s: Scene, text: str) -> str needs { Deps } fails { nova.store.Error } {
+    let before = pending_of(c, s.sid).len()
+    let _ = send_message(c, "cmd-$text", say(s.id, text, "steer"))?
+    until("the steer is written", { => pending_of(c, s.sid).len() > before })?
+    let all = pending_of(c, s.sid)
+    all[all.len() - 1].clone()
+}
+
+priv fn queue(c: Core, s: Scene, text: str) needs { Deps } fails { nova.store.Error } { let _ = send_message(c, "cmd-q", say(s.id, text, "queue"))? }
+
+priv fn queued(thread_id: str) -> Vec<nova.protocol.QueuedMessage> needs { Deps } { (try nova.store.list_queued_messages(thread_id)).ok() ?? [] }
+
+priv fn runs(thread_id: str) -> Vec<nova.protocol.Run> needs { Deps } { (try nova.store.list_runs(thread_id)).ok() ?? [] }
+
+priv fn messages(thread_id: str) -> Vec<nova.protocol.Message> needs { Deps } {
+    let all = (try nova.store.list_messages(nova.protocol.MessageListParams { thread_id: thread_id.clone(), limit: 50 })).ok()
+    let .Some(found) = all else { return [] }
+    [m.clone() for m in found.messages.items]
+}
+
+priv fn texts(thread_id: str) -> Vec<str> needs { Deps } { [m.text.clone() for m in messages(thread_id)] }
+
+/// The messages once no run is active and the last reply is done.
+priv fn settled(c: Core, thread_id: str) -> Vec<nova.protocol.Message> needs { Deps } fails { nova.store.Error } {
+    until("the run settles", { =>
+        if has_active_run(c, thread_id) { return false }
+        let all = messages(thread_id)
+        !all.is_empty() && all[all.len() - 1].role == .Assistant && all[all.len() - 1].status != "streaming"
+    })?
+    messages(thread_id)
+}
+
+/// The texts of every turn the provider was given, over all sessions.
+priv fn turns_sent() -> Vec<str> needs { nova.provider.Providers } {
+    let out: Vec<str> = []
+    for log in nova.provider.Providers.mock_sessions() { for t in log.turns { out.push(t.text.clone()) } }
+    out
+}
+
+/// The texts of every steer it was given.
+priv fn steers_sent() -> Vec<str> needs { nova.provider.Providers } {
+    let out: Vec<str> = []
+    for log in nova.provider.Providers.mock_sessions() { for t in log.steers { out.push(t.text.clone()) } }
+    out
+}
