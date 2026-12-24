@@ -4,20 +4,22 @@
 //   swift app/theme/tools/symbols.swift < app/theme/tools/symbols.txt > app/theme/symbols.blood
 import AppKit
 func ink(_ name: String) -> Double? {
-    let pt = 200.0
+    let pt = 28.0  // what a 14 pt icon is rasterized from at 2x
     guard let base = NSImage(systemSymbolName: name, accessibilityDescription: nil),
           let img = base.withSymbolConfiguration(.init(pointSize: pt, weight: .medium)) else { return nil }
-    let w = Int(img.size.width.rounded(.up)) + 40, h = Int(img.size.height.rounded(.up)) + 40
+    // At 2x with any coverage counted, as the original measures it.
+    let w = Int(img.size.width * 2) + 8, h = Int(img.size.height * 2) + 8
     var px = [UInt8](repeating: 0, count: w * h * 4)
     let ctx = CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
                         space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    ctx.scaleBy(x: 2, y: 2)
     NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-    img.draw(in: NSRect(x: 20, y: 20, width: img.size.width, height: img.size.height))
+    img.draw(in: NSRect(x: 2, y: 2, width: img.size.width, height: img.size.height))
     var x0 = w, x1 = -1, y0 = h, y1 = -1
-    for y in 0..<h { for x in 0..<w where px[(y * w + x) * 4 + 3] > 100 {
+    for y in 0..<h { for x in 0..<w where px[(y * w + x) * 4 + 3] != 0 {
         x0 = min(x0, x); x1 = max(x1, x); y0 = min(y0, y); y1 = max(y1, y)
     } }
-    return Double(max(x1 - x0, y1 - y0) + 1) / pt
+    return Double(max(x1 - x0, y1 - y0) + 1) / 2 / pt
 }
 var names = Set<String>()
 while let line = readLine() {

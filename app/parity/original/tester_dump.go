@@ -7,6 +7,7 @@ package ui
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/egoist/mygo/internal/scene"
 )
@@ -67,6 +68,11 @@ func (t *Tester) DumpTexts() []DumpText {
 		if n.flags&(flagHidden|flagExiting) != 0 {
 			return
 		}
+		if x := e.ext[id]; x != nil {
+			if ed, ok := x.widget.(*textEdit); ok && !ed.multi {
+				out = append(out, dumpField(e, id, ed))
+			}
+		}
 		if n.kind == kindText {
 			box := e.windowRect(e.shownBox(id))
 			if box.X < ww && box.Y < wh && box.X+box.W > 0 && box.Y+box.H > 0 {
@@ -95,6 +101,22 @@ func (t *Tester) DumpTexts() []DumpText {
 	return out
 }
 
+// dumpField describes the text of a single-line input: its value, or else its
+// placeholder, centered on the input's height as it is painted.
+func dumpField(e *engine, id nodeID, ed *textEdit) DumpText {
+	box := e.windowRect(e.shownBox(id))
+	l, _, _, _ := e.style(id).edges()
+	s := ed.shown()
+	if s == "" {
+		s = ed.placeholder
+	}
+	ts := e.textStyleOf(id)
+	asc, desc, lh := e.text.Metrics(ts.ts)
+	base := box.Y + (box.H-lh)/2 + (lh-asc-desc)/2 + asc
+	return DumpText{X: box.X, Y: box.Y, W: box.W, H: box.H, Size: ts.ts.Size, Weight: ts.ts.Weight, Family: ts.ts.Family,
+		Lines: []DumpLine{{Text: s, X: box.X + l, Baseline: base}}}
+}
+
 // DumpBoxes returns the solid fills and borders of the last frame.
 func (t *Tester) DumpBoxes() []DumpBox {
 	out := []DumpBox{}
@@ -112,8 +134,8 @@ func (t *Tester) DumpBoxes() []DumpBox {
 		if op.Border[0]+op.Border[1]+op.Border[2]+op.Border[3] > 0 {
 			b.Border, b.BW = dumpHex(op.BorderColor.R, op.BorderColor.G, op.BorderColor.B, op.BorderColor.A), max(op.Border[0], op.Border[1], op.Border[2], op.Border[3])/scale
 		}
-		if b.W <= 4 && b.H <= 4 || b.Fill == "" && b.Border == "" {
-			continue // particles
+		if b.W <= 4 && b.H <= 4 && os.Getenv("NOVA_DUMP_PARTICLES") == "" || b.Fill == "" && b.Border == "" {
+			continue
 		}
 		out = append(out, b)
 	}
