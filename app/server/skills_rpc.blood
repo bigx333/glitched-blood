@@ -1,0 +1,234 @@
+/// Skills: those in the database, those found on disk, and those installed from a registry or repository.
+namespace nova.server
+
+pub bundle SkillTools = { Facts, nova.sandbox.Web, nova.server.engine.Realtime, nova.store.Db, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Random }
+
+priv const LOCK_FILE: str = "skills-lock.json"
+priv const MAX_SKILL_BYTES: u64 = 1_048_576
+
+priv fn skill_error(e: nova.skills.Error) -> nova.rpc.Error {
+    let code: str = match e.kind {
+        .SkillNotFound => nova.rpc.CODE_NOT_FOUND,
+        .InvalidSource | .PathTraversal | .Ambiguous => nova.rpc.CODE_INVALID_REQUEST,
+        .Cancelled => nova.rpc.CODE_CANCELED,
+        _ => nova.rpc.CODE_INTERNAL,
+    }
+    nova.rpc.Error.new(code, e.message)
+}
+
+priv fn skill_registry() -> nova.skills.Registry needs { Facts } { nova.skills.Registry.new(Facts.config().data_dir, tool_env()) }
+
+priv fn skill_hint(op: nova.protocol.HintOp, id: str, project_id: str) needs { nova.server.engine.Realtime, nova.store.Db } {
+    hint(nova.protocol.TABLE_SKILLS, op, id, .{ project_id: project_id.clone() })
+}
+
+priv fn found_skills(project_root: str, project_id: str) -> Vec<nova.protocol.Skill> needs { Facts, std.sys.Fs } {
+    nova.workspace.discover_skills(nova.workspace.global_skill_roots(home_dir(), [join_path(Facts.config().data_dir, "skills")]), project_root, project_id)
+}
+
+/// Adds a skill unless one with its scope and name is there.
+priv fn add_skill(mut all_: Vec<nova.protocol.Skill>, s: nova.protocol.Skill) { if !all_.any({ x => x.scope == s.scope && x.name == s.name }) { all_.push(s.clone()) } }
+
+priv fn list_skills(p: nova.protocol.SkillListParams) -> Vec<nova.protocol.Skill> needs { SkillTools } fails { nova.store.Error } {
+    let all_ = nova.store.list_skills(p)?
+    let root = if p.project_id.is_empty() { "" } else { (nova.store.get_project(p.project_id) ?? .{}).root_path }
+    for s in found_skills(root, p.project_id) { if p.scope.is_empty() || s.scope == p.scope { add_skill(mut all_, s) } }
+    if p.scope.is_empty() || p.scope == "drive" {
+        if (try skill_registry().target("drive", "")) is .Ok(t) {
+            let names = [e.name.clone() for e in std.sys.Fs.list(t.root) ?? [] if is_dir("${t.root}/${e.name}")]
+            names.sort()
+            for n in names { if (try nova.workspace.parse_skill_file("${t.root}/$n/SKILL.md", "drive", "")) is .Ok(s) { add_skill(mut all_, s) } }
+        }
+    }
+    all_
+}
+
+/// Where skills of a scope are installed, and the scope.
+priv struct SkillPlace { scope: str, target: nova.skills.Target }
+
+priv fn skill_place(scope: str, project_root: str) -> SkillPlace needs { Facts } fails { nova.skills.Error } {
+    SkillPlace { scope: scope.clone(), target: skill_registry().target(scope, project_root)? }
+}
+
+priv fn needed_project(id: str) -> nova.protocol.Project needs { nova.store.Db } fails { nova.store.Error, nova.rpc.Error } {
+    if trimmed(id).is_empty() { fail invalid_request("projectId is required for project scope") }
+    nova.store.get_project(id)?
+}
+
+/// The places of a scope; of every scope, without one. Projects only count then if something was installed there.
+priv fn skill_places(asked: str, project_id: str) -> Vec<SkillPlace> needs { SkillTools } fails { nova.store.Error, nova.rpc.Error } {
+    let scope = std.text.lower(trimmed(asked))
+    match scope {
+        "global" | "drive" => [skill_place(scope, "") catch { e => fail skill_error(e) }],
+        "project" => {
+            let root = needed_project(project_id)?.root_path
+            [skill_place("project", root) catch { e => fail skill_error(e) }]
+        },
+        "" => {
+            let out: Vec<SkillPlace> = []
+            for s in ["global", "drive"] { if (try skill_place(s, "")) is .Ok(p) { out.push(p.clone()) } }
+            let roots: Vec<str> = []
+            if !trimmed(project_id).is_empty() { roots.push(nova.store.get_project(project_id)?.root_path.clone()) } else {
+                for proj in nova.store.list_projects(false) ?? [] { if !trimmed(proj.root_path).is_empty() && exists(join_path(proj.root_path, LOCK_FILE)) { roots.push(proj.root_path.clone()) } }
+            }
+            for r in roots { if (try skill_place("project", r)) is .Ok(p) { out.push(p.clone()) } }
+            out
+        },
+        _ => fail invalid_request("unsupported scope $scope"),
+    }
+}
+
+/// The scope each installed skill is in, by its name and by `source@name`, in lower case.
+priv fn installed_skills() -> Map<str, str> needs { SkillTools } {
+    let out: Map<str, str> = Map.new()
+    for p in skill_places("", "") ?? [] {
+        let lock = nova.skills.read_lock_file(p.target.lock) ?? continue
+        for (name, entry) in (lock.skills ?? Map.new()).entries() {
+            for key in [name.clone(), if entry.source.is_empty() { "" } else { "${entry.source}@$name" }] {
+                let k = std.text.lower(key)
+                if !k.is_empty() && !out.contains_str(k) { out.insert(k, p.scope.clone()) }
+            }
+        }
+    }
+    for s in found_skills("", "") {
+        let k = std.text.lower(s.name)
+        if !out.contains_str(k) { out.insert(k, s.scope.clone()) }
+    }
+    out
+}
+
+priv fn update_skills(p: nova.protocol.SkillUpdateParams) -> nova.protocol.SkillUpdateResult needs { SkillTools } fails { nova.store.Error, nova.rpc.Error } {
+    let out = nova.protocol.SkillUpdateResult {}
+    for at in skill_places(p.scope, p.project_id)? {
+        if p.scope.is_empty() && !exists(at.target.lock) { continue }
+        match try skill_registry().update(at.target.lock, at.target.root, p.names) {
+            .Ok(r) => {
+                for n in r.updated { out.updated.push(n.clone()) }
+                for n in r.up_to_date { out.up_to_date.push(n.clone()) }
+                for n in r.errors { out.errors.push(n.clone()) }
+            },
+            .Err(e) => out.errors.push(e.message.clone()),
+        }
+    }
+    out.updated.sort()
+    out.up_to_date.sort()
+    out.errors.sort()
+    out
+}
+
+/// Updates installed skills now and then, if the user wants that.
+priv fn auto_update_skills() needs { SkillTools } {
+    let prefs = nova.store.get_preferences() ?? return
+    if !prefs.auto_update_skills { return }
+    let done: Option<nova.protocol.SkillUpdateResult> = try update_skills(.{})
+    if done is .Some(r) { if !r.updated.is_empty() { skill_hint(.Update, "auto-update", "") } }
+}
+
+/// A single `SKILL.md`, from a URL or a path of this machine.
+priv fn install_file(p: nova.protocol.SkillInstallParams, scope: str) -> nova.protocol.SkillInstallResult needs { SkillTools } fails { nova.store.Error, nova.rpc.Error } {
+    let src = trimmed(p.source_url)
+    if src.is_empty() { fail invalid_request("source is required") }
+    let content = ""
+    let name = ""
+    if src.starts_with("http://") || src.starts_with("https://") {
+        let got = nova.sandbox.Web.send(nova.sandbox.WebRequest { url: src.clone(), deadline_ns: std.sys.Clock.now() + 15_000_000_000, max_reply: MAX_SKILL_BYTES }) catch { e => fail internal_error(e.message) }
+        if got.status != 200 { fail nova.rpc.Error { retryable: true, ..nova.rpc.Error.new(nova.rpc.CODE_UNAVAILABLE, "failed to fetch skill from sourceUrl") } }
+        content = std.text.from_utf8_lossy(got.body)
+        name = base_name(src)
+        if name.ends_with(".md") { name = name[0..name.len() - 3].clone() }
+    } else {
+        let s = nova.workspace.parse_skill_file(src, scope, p.project_id) catch { e => fail workspace_error(e) }
+        content = s.content
+        name = s.name
+    }
+    if name.is_empty() || std.text.lower(name) == "skill" { name = "installed-skill" }
+    let s = nova.store.save_skill(.{ name, scope: scope.clone(), project_id: p.project_id.clone(), content })?
+    skill_hint(.Insert, s.id, s.project_id)
+    .{ path: s.source_path.clone(), skill: s }
+}
+
+priv fn install_skill(p: nova.protocol.SkillInstallParams) -> nova.protocol.SkillInstallResult needs { SkillTools } fails { nova.store.Error, nova.rpc.Error } {
+    let scope = first_text([std.text.lower(trimmed(p.scope)), "global"])
+    if trimmed(p.source).is_empty() { return install_file(p, scope)? }
+    let root = if scope == "project" { needed_project(p.project_id)?.root_path } else { "" }
+    let r = skill_registry().install(nova.skills.InstallOptions { source: p.source.clone(), skill_id: p.skill_id.clone(), scope, project_id: p.project_id.clone(), project_root: root }) catch { e => fail skill_error(e) }
+    skill_hint(.Insert, r.skill.id, r.skill.project_id)
+    r
+}
+
+priv fn skill_call(method: str, params: str) -> str needs { SkillTools } fails { nova.store.Error, nova.rpc.Error } {
+    match method {
+        "skill.list" => nova.protocol.encode(nova.protocol.SkillListResult { skills: nova.protocol.List.made(list_skills(nova.rpc.decode_params<nova.protocol.SkillListParams>(params)?)?) }),
+        "skill.get" => nova.protocol.encode(nova.store.get_skill(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?),
+        "skill.save" => {
+            let p = nova.rpc.decode_params<nova.protocol.SkillSaveParams>(params)?
+            let s = nova.store.save_skill(p)?
+            let root = join_path(Facts.config().data_dir, "skills")
+            if !p.project_id.is_empty() {
+                let at = (nova.store.get_project(p.project_id) ?? .{}).root_path
+                if !at.is_empty() { root = join_path(at, ".agents/skills") }
+            }
+            // The file is for the user and the CLIs to look at; the database has the skill either way.
+            let _ = (try nova.workspace.save_skill(root, s)).ok()
+            skill_hint(.Update, s.id, s.project_id)
+            nova.protocol.encode(s)
+        },
+        "skill.delete" => {
+            let id = nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id
+            if (try nova.store.get_skill(id)) is .Ok(s) { if !s.source_path.is_empty() { let _ = (try nova.workspace.delete_skill(s.source_path)).ok() } }
+            nova.store.delete_skill(id)?
+            skill_hint(.Delete, id, "")
+            ok_result()
+        },
+        "skill.toggle" => {
+            let p = nova.rpc.decode_params<nova.protocol.SkillToggleParams>(params)?
+            let s = nova.store.toggle_skill(p.id, p.enabled)?
+            skill_hint(.Update, s.id, s.project_id)
+            nova.protocol.encode(s)
+        },
+        "skill.search" => {
+            let p = nova.rpc.decode_params<nova.protocol.SkillSearchParams>(params)?
+            let items = skill_registry().search(p.query, p.limit) catch { e => fail skill_error(e) }
+            let known = installed_skills()
+            for i in mut items {
+                for key in ["${i.source}@${i.skill_id}", i.skill_id.clone(), i.name.clone()] {
+                    if known.lookup_str(std.text.lower(key)) is .Some(scope) { i.installed = true; i.installed_scope = scope; break }
+                }
+            }
+            nova.protocol.encode(nova.protocol.SkillSearchResult { query: p.query.clone(), skills: nova.protocol.List.made(move items) })
+        },
+        "skill.install" => nova.protocol.encode(install_skill(nova.rpc.decode_params<nova.protocol.SkillInstallParams>(params)?)?),
+        "skill.checkUpdates" => {
+            let p = nova.rpc.decode_params<nova.protocol.SkillCheckUpdatesParams>(params)?
+            let updates: Vec<nova.protocol.SkillUpdateInfo> = []
+            for at in skill_places(p.scope, p.project_id)? {
+                for u in skill_registry().check_updates(at.target.lock) catch { e => fail skill_error(e) } { updates.push(.{ scope: at.scope.clone(), ..u.clone() }) }
+            }
+            nova.protocol.encode(nova.protocol.SkillCheckUpdatesResult { updates: nova.protocol.List.made(updates), checked_at: nova.protocol.Time.now() })
+        },
+        "skill.update" => {
+            let p = nova.rpc.decode_params<nova.protocol.SkillUpdateParams>(params)?
+            let r = update_skills(p)?
+            if !r.updated.is_empty() { skill_hint(.Update, std.text.join(r.updated, ","), p.project_id) }
+            nova.protocol.encode(r)
+        },
+        _ => fail unknown_method(method),
+    }
+}
+
+/// `skill.*`.
+pub layer SkillRpc: nova.rpc.Methods needs { nova.rpc.Methods, SkillTools } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_calls(mut r, ["skill.list", "skill.get"], ["skill.save", "skill.delete", "skill.toggle"])
+        register_slow(mut r, ["skill.search", "skill.checkUpdates"], ["skill.install", "skill.update"])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        if !ctx.method.starts_with("skill.") { return nova.rpc.Methods.call(ctx, params)? }
+        try { skill_call(ctx.method, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            e => fail store_error(e),
+        }
+    }
+    ..
+}

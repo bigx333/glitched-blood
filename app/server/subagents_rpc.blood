@@ -1,0 +1,509 @@
+/// Subagents, here and on other hosts.
+///
+/// A subagent on another host has a row on both. This daemon keeps its place in the tree, what it may
+/// do and its reports; the peer has the workspace, the session and the messages. `subagent.peer` is
+/// how the two talk: only a daemon with full access may call it, and only about a subagent that it
+/// imported there itself.
+namespace nova.server
+
+priv const PEER_METHOD: str = "subagent.peer"
+
+/// One call to a peer about one subagent at a time.
+pub shareable service PeerLocks {
+    fn hold(id: str, body: () -> ())
+}
+
+pub layer PeerLocks.Live: PeerLocks {
+    let all_: std.sync.Shared<Vec<std.sync.Mutex<u8>>> = locks_new()
+    defer locks_release(move all_)
+    fn hold(id: str, body: () -> ()) { all_.with { slots => slots[std.hash.fnv1a(std.bytes.of_str(id)) % LOCK_SLOTS].with { mut _m => body() } } }
+}
+
+pub bundle SubagentTools = { FarIndex, PeerLocks, nova.git.Worktrees, nova.hosts.Hosts, nova.server.engine.Engine, nova.store.Db, std.sys.Fs, std.sys.Random }
+
+/// The names are Go's: the other daemon may be the original.
+@derive(nova.protocol.Wire)
+priv struct PeerRequest {
+    @nova.protocol.Wire(name: "ID") id: str = "",
+    @nova.protocol.Wire(name: "ParentID") parent_id: str = "",
+    @nova.protocol.Wire(name: "Draft") draft: Option<nova.protocol.Thread> = .None,
+    @nova.protocol.Wire(name: "RepoIdentity") repo_identity: str = "",
+    @nova.protocol.Wire(name: "ExpectProject") expect_project: bool = false,
+    @nova.protocol.Wire(name: "Start") start: Option<nova.protocol.SubagentStartParams> = .None,
+    @nova.protocol.Wire(name: "Message") message: Option<nova.protocol.SubagentMessageParams> = .None,
+    @nova.protocol.Wire(name: "Diff") diff: Option<nova.protocol.SubagentDiffParams> = .None,
+    @nova.protocol.Wire(name: "Publish") publish: Option<nova.protocol.SubagentOpenPRParams> = .None,
+    @nova.protocol.Wire(name: "Stop") stop: Option<nova.protocol.SubagentStopParams> = .None,
+    @nova.protocol.Wire(name: "Acknowledge") acknowledge: Option<nova.protocol.Time> = .None,
+}
+
+@derive(nova.protocol.Wire)
+priv struct PeerResponse {
+    @nova.protocol.Wire(name: "Thread") thread: nova.protocol.Thread = nova.protocol.Thread {},
+    @nova.protocol.Wire(name: "State") state: nova.store.SubagentState = nova.store.SubagentState {},
+    @nova.protocol.Wire(name: "Snippet") snippet: str = "",
+    @nova.protocol.Wire(name: "Result") result: nova.protocol.RawJson = nova.protocol.RawJson.none(),
+}
+
+priv fn no_subagent() -> nova.rpc.Error { store_error(.NotFound("")) }
+
+/// Whether `t` runs on another host.
+priv fn is_far(t: nova.protocol.Thread) -> bool needs { nova.hosts.Hosts } { !named_host(t.host_id).is_empty() }
+
+priv fn status_of(t: nova.protocol.Thread) -> nova.protocol.SubagentStatus { if t.subagent is .Some(s) { s.status.clone() } else { .Unknown("") } }
+
+// --- For another daemon ---
+
+/// The project here that a draft from elsewhere is for: the one it names, or that of the same repository.
+priv fn peer_project_here(p: PeerRequest, d: nova.protocol.Thread) -> str needs { nova.store.Db } fails { nova.store.Error, nova.rpc.Error } {
+    let found = ""
+    for proj in nova.store.list_projects(false)? {
+        let same = if !d.project_id.is_empty() { proj.id == d.project_id } else { !p.repo_identity.is_empty() && proj.repo_identity == p.repo_identity }
+        if same { found = proj.id.clone(); break }
+    }
+    if found.is_empty() && !d.project_id.is_empty() { fail bad_input("project ${nova.protocol.go_quoted(d.project_id)} is unavailable on the target host") }
+    if found.is_empty() && p.expect_project { fail bad_input("inherited project is unavailable on the target host") }
+    found
+}
+
+/// What stands for the parent, which has no row here.
+priv fn absent_parent(p: PeerRequest, t: nova.protocol.Thread) -> nova.protocol.Thread needs { SubagentTools } fails { nova.store.Error, nova.rpc.Error } {
+    let parent = nova.protocol.Thread { id: p.parent_id.clone(), kind: .Thread, project_id: t.project_id.clone(), permission_mode: t.permission_mode.clone(), worktree_mode: "checkout" }
+    let .Some(start) = p.start else { return parent }
+    if t.project_id.is_empty() {
+        if start.placement is .Fresh { fail bad_input("fresh placement requires a project on the target host") }
+        parent.worktree_path = scratch_dir(p.parent_id)?
+        parent.worktree_mode = "scratch"
+    } else {
+        let project = nova.store.get_project(t.project_id)?
+        parent.worktree_path = project.root_path
+        parent.branch = project.default_branch
+    }
+    parent
+}
+
+/// The subagent as it is now, with the last thing it said if it has a report.
+priv fn peer_snapshot(id: str, result: str) -> str needs { nova.store.Db } fails { nova.store.Error } {
+    let r = PeerResponse { thread: nova.store.get_thread(id)?, state: nova.store.get_subagent_state(id)?, result: nova.protocol.RawJson.parse(result) ?? nova.protocol.RawJson.none() }
+    if r.state.report_at is .Some(_) {
+        for m in nova.store.list_messages(.{ thread_id: id.clone(), limit: 20 })?.messages.items {
+            if m.role is .Assistant && m.run_id == r.state.report_run_id { r.snippet = first_chars(trimmed(m.text), 2000) }
+        }
+    }
+    nova.protocol.encode(r)
+}
+
+priv fn first_chars(text: str, most: u64) -> str {
+    let n: u64 = 0
+    let all_ = std.bytes.of_str(text)
+    for at in 0..all_.len() {
+        // Bytes inside a character start with the bits 10.
+        if all_[at] & 192 == 128 { continue }
+        if n == most { return text[0..at].clone() }
+        n += 1
+    }
+    text.clone()
+}
+
+priv fn serve_peer(p: PeerRequest) -> str needs { SubagentTools } fails { nova.store.Error, nova.rpc.Error } {
+    let known = try nova.store.get_thread(p.id)
+    let imported = false
+    let t = match known {
+        .Ok(t) => t.clone(),
+        .Err(e) => {
+            if !(e is .NotFound(_)) { fail e.clone() }
+            let .Some(d) = p.draft else { fail e.clone() }
+            if p.start is .None { fail e.clone() }
+            let path = if d.subagent is .Some(s) { nova.protocol.resolve_subagent_path("", s.path) } else { "" }
+            if d.id != p.id || d.parent_thread_id != p.parent_id || path.is_empty() { fail nova.store.Error.InvalidInput("") }
+            // Bound to a checkout of this machine: the caller's paths mean nothing here.
+            imported = true
+            nova.store.import_subagent_draft(.{ project_id: peer_project_here(p, d)?, ..d.clone() })?
+        },
+    }
+    match try act_for_peer(p, t) {
+        .Ok(json) => json.clone(),
+        .Err(e) => {
+            if imported { nova.store.discard_imported_draft(t.id) ?? () }
+            fail e.clone()
+        },
+    }
+}
+
+priv fn act_for_peer(p: PeerRequest, t: nova.protocol.Thread) -> str needs { SubagentTools } fails { nova.rpc.Error } {
+    try { do_for_peer(p, t)? } catch {
+        nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+        e => fail store_error(e),
+    }
+}
+
+priv fn do_for_peer(p: PeerRequest, t: nova.protocol.Thread) -> str needs { SubagentTools } fails { nova.store.Error, nova.rpc.Error } {
+    if t.archived || t.subagent is .None || t.parent_thread_id != p.parent_id { fail nova.store.Error.NotFound("") }
+    if p.acknowledge is .Some(at) {
+        nova.store.acknowledge_peer_report(p.id, at)?
+        return "true"
+    }
+    let parent: Option<nova.protocol.Thread> = .Some(absent_parent(p, t)?)
+    let result = "null"
+    if p.start is .Some(s) {
+        // The answer to an earlier start may have got lost. It isn't started twice.
+        result = nova.protocol.encode(if status_of(t) is .Draft {
+            nova.server.engine.Engine.start_subagent(.{ parent_thread_id: p.parent_id.clone(), ref: p.id.clone(), ..s.clone() }, parent)?
+        } else { nova.protocol.SubagentResult { thread: t.clone(), run_id: t.active_run_id.clone(), started: true } })
+    } else if p.message is .Some(m) {
+        result = nova.protocol.encode(nova.server.engine.Engine.message_subagent(.{ parent_thread_id: p.parent_id.clone(), ref: p.id.clone(), ..m.clone() }, parent)?)
+    } else if p.diff is .Some(d) {
+        result = nova.protocol.encode(nova.server.engine.Engine.subagent_diff(.{ parent_thread_id: p.parent_id.clone(), ref: p.id.clone(), ..d.clone() }, parent)?)
+    } else if p.publish is .Some(o) {
+        result = nova.protocol.encode(nova.server.engine.Engine.open_subagent_pr(.{ parent_thread_id: p.parent_id.clone(), ref: p.id.clone(), ..o.clone() }, parent)?)
+    } else if p.stop is .Some(s) {
+        result = nova.protocol.encode(nova.server.engine.Engine.stop_subagents(.{ parent_thread_id: p.parent_id.clone(), ref: p.id.clone(), teardown: s.teardown }, parent)?)
+    }
+    peer_snapshot(p.id, result)?
+}
+
+priv fn peer_call(ctx: nova.rpc.Ctx, params: str) -> str needs { SubagentTools } fails { nova.rpc.Error } {
+    if !(ctx.scope is .Full) { fail forbidden("peer authorization required") }
+    let p = nova.rpc.decode_params<PeerRequest>(params)?
+    if p.id.is_empty() || p.parent_id.is_empty() || p.id == p.parent_id { fail bad_input("") }
+    if !((try nova.store.get_thread(p.parent_id)) is .Err(.NotFound(_))) { fail bad_input("peer parent must be external") }
+    let out: Option<Result<str, nova.rpc.Error>> = .None
+    PeerLocks.hold(p.id) { => out = .Some(try serve_peer_checked(p)) }
+    match out ?? .Err(internal_error("not done")) { .Ok(json) => json.clone(), .Err(e) => fail e.clone() }
+}
+
+priv fn serve_peer_checked(p: PeerRequest) -> str needs { SubagentTools } fails { nova.rpc.Error } {
+    try { serve_peer(p)? } catch {
+        nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+        e => fail store_error(e),
+    }
+}
+
+// --- With another daemon ---
+
+/// Whether the peer surely did nothing, unlike after a broken connection.
+priv fn is_refusal(e: nova.rpc.Error) -> bool {
+    if e.retryable { return false }
+    match e.code { "invalid_request" | "unauthorized" | "forbidden" | "not_found" | "already_exists" | "precondition_failed" | "unsupported" => true, _ => false }
+}
+
+/// Asks the host of `t` to do something with it, and takes over how it is afterwards.
+priv fn ask_peer(t: nova.protocol.Thread, p: PeerRequest) -> PeerResponse needs { SubagentTools } fails { nova.rpc.Error } {
+    let out: Option<Result<PeerResponse, nova.rpc.Error>> = .None
+    PeerLocks.hold(t.id) { => out = .Some(try ask_peer_checked(t, p)) }
+    match out ?? .Err(internal_error("not asked")) { .Ok(r) => r.clone(), .Err(e) => fail e.clone() }
+}
+
+priv fn ask_peer_checked(t: nova.protocol.Thread, p: PeerRequest) -> PeerResponse needs { SubagentTools } fails { nova.rpc.Error } {
+    try { ask_peer_held(t, p)? } catch {
+        nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+        e => fail store_error(e),
+    }
+}
+
+priv fn ask_peer_held(t: nova.protocol.Thread, given: PeerRequest) -> PeerResponse needs { SubagentTools } fails { nova.store.Error, nova.rpc.Error } {
+    let project = nova.store.peer_project(t.id)?
+    let p = PeerRequest { id: t.id.clone(), parent_id: t.parent_thread_id.clone(), ..given.clone() }
+    if p.start is .Some(asked) {
+        let s = asked.clone()
+        if !s.stack_on.is_empty() {
+            let sibling = nova.server.engine.Engine.resolve_subagent(t.parent_thread_id, s.stack_on, .None) catch { _ => fail internal_error("stackOn requires a sibling on the same host") }
+            if sibling.host_id != t.host_id || sibling.parent_thread_id != t.parent_thread_id { fail internal_error("stackOn requires a sibling on the same host") }
+            s.stack_on = sibling.id
+        }
+        p.start = .Some(s)
+        if !t.project_id.is_empty() { if (try nova.store.get_project(t.project_id)) is .Ok(proj) { p.repo_identity = proj.repo_identity.clone() } }
+        p.expect_project = !project.is_empty() || !t.project_id.is_empty()
+        p.draft = .Some(.{ project_id: project, host_id: "", worktree_path: "", ..t.clone() })
+    }
+    // The peer may accept the turn although its answer never comes, so it's watched from here on.
+    if p.start is .Some(_) || p.message is .Some(_) { nova.store.set_peer_active(t.id, true)? }
+    let r = relay_as<PeerResponse>(t.host_id, PEER_METHOD, nova.protocol.encode(p)) catch {
+        e => {
+            let polls = p.start is .None && p.message is .None && p.diff is .None && p.publish is .None && p.stop is .None && p.acknowledge is .None
+            if (p.start is .Some(_) && is_refusal(e)) || (polls && status_of(t) is .Draft && e.code == nova.rpc.CODE_NOT_FOUND) {
+                nova.store.set_peer_active(t.id, false) ?? ()
+                nova.server.engine.Engine.release_subagent_ancestors(t.parent_thread_id, t.active_run_id)
+            }
+            fail e
+        },
+    }
+    let path = if t.subagent is .Some(s) { s.path.clone() } else { "" }
+    let same = if r.thread.subagent is .Some(s) { r.thread.id == t.id && r.thread.parent_thread_id == t.parent_thread_id && s.path == path } else { false }
+    if !same { fail internal_error("peer returned an unrelated subagent") }
+    r.thread.host_id = t.host_id.clone()
+    FarIndex.note_thread(r.thread, t.host_id)
+    let deactivated = nova.store.sync_peer_subagent(r.thread, r.state, r.snippet)?
+    if r.state.report_at is .Some(_) {
+        // It's stored here now. If this gets lost the peer sends it again, and it isn't taken twice.
+        let ack = PeerRequest { id: t.id.clone(), parent_id: t.parent_thread_id.clone(), acknowledge: r.state.report_at }
+        let _ = (try relay(t.host_id, PEER_METHOD, nova.protocol.encode(ack))).ok()
+    }
+    // Whether the report was read is known here, not there.
+    if (try nova.store.get_subagent_state(t.id)) is .Ok(here) { if r.thread.subagent is .Some(s) { r.thread.subagent = .Some(.{ report_at: here.report_at, ..s.clone() }) } }
+    if status_of(t) != status_of(r.thread) || r.state.report_at is .Some(_) || deactivated { nova.server.engine.Engine.peer_subagent_changed(r.thread, t.active_run_id, deactivated) }
+    r
+}
+
+priv fn turn_result(r: PeerResponse) -> nova.protocol.SubagentResult fails { nova.rpc.Error } {
+    let out = r.result.decode<nova.protocol.SubagentResult>() catch { e => fail internal_error(e.format()) }
+    // A short run may be over by the time the peer looked at it.
+    out.thread = r.thread.clone()
+    out
+}
+
+/// Looks after the subagents on other hosts that work, so that their reports arrive even if an event
+/// got lost or this daemon was away.
+priv fn poll_peers() needs { SubagentTools } {
+    for id in nova.store.active_peer_subagents() ?? [] {
+        let t = nova.store.get_thread(id) ?? continue
+        if t.archived || t.subagent is .None || !is_far(t) { continue }
+        // A host that is away is asked again the next time.
+        let _ = (try ask_peer(t, PeerRequest {})).ok()
+    }
+}
+
+// --- The tree ---
+
+priv struct SubagentTree {
+    result: nova.protocol.SubagentListResult,
+    /// The subagent of this daemon that leads to one on another host, by id.
+    owners: Map<str, str>,
+}
+
+/// The subagents below a thread. Those below one on another host are asked of that host.
+priv fn subagent_tree(p: nova.protocol.SubagentListParams) -> SubagentTree needs { SubagentTools } fails { nova.store.Error, nova.rpc.Error } {
+    let out = SubagentTree { result: nova.server.engine.Engine.list_subagents(p, .None)?, owners: Map.new() }
+    if !p.tree { return out }
+    let all_: Vec<nova.protocol.Thread> = []
+    for t in out.result.subagents.items {
+        all_.push(t.clone())
+        if !is_far(t) || status_of(t) is .Draft { continue }
+        out.owners.insert(t.id.clone(), t.id.clone())
+        let far = relay_as<nova.protocol.SubagentListResult>(t.host_id, "subagent.list", nova.protocol.encode(nova.protocol.SubagentListParams { parent_thread_id: t.id.clone(), tree: true }))?
+        for child in far.subagents.items {
+            FarIndex.note_thread(child, t.host_id)
+            FarIndex.note(.SubagentOwner, child.id, t.id)
+            out.owners.insert(child.id.clone(), t.id.clone())
+            all_.push(.{ host_id: t.host_id.clone(), ..child.clone() })
+        }
+    }
+    out.result.subagents = nova.protocol.List.made(all_)
+    out
+}
+
+priv fn find_in_tree(tree: Vec<nova.protocol.Thread>, parent_path: str, ref: str) -> Option<nova.protocol.Thread> {
+    let path = nova.protocol.resolve_subagent_path(parent_path, ref)
+    for t in tree {
+        let here = if t.subagent is .Some(s) { s.path == path } else { false }
+        if t.id == ref || here { return .Some(t.clone()) }
+    }
+    .None
+}
+
+priv fn path_of(t: nova.protocol.Thread) -> str { if t.subagent is .Some(s) { s.path.clone() } else { "" } }
+
+/// The subagent of this daemon that leads to `thread_id` on another host, or "".
+priv fn peer_owner(thread_id: str, host_id: str) -> str needs { SubagentTools } fails { nova.store.Error, nova.rpc.Error } {
+    if (try nova.store.peer_project(thread_id)) is .Ok(_) { return thread_id.clone() }
+    let known = FarIndex.find(.SubagentOwner, thread_id)
+    if !known.is_empty() && (try nova.store.peer_project(known)) is .Ok(_) { return known }
+    if FarIndex.thread(thread_id) is .Some(t) { if !(t.kind is .Subagent) && t.subagent is .None { return "" } }
+    let problem: Option<nova.rpc.Error> = .None
+    for peer in nova.store.peer_subagents_by_host(host_id)? {
+        match try relay_as<nova.protocol.SubagentListResult>(host_id, "subagent.list", nova.protocol.encode(nova.protocol.SubagentListParams { parent_thread_id: peer.clone(), tree: true })) {
+            .Ok(far) => {
+                for child in far.subagents.items { FarIndex.note(.SubagentOwner, child.id, peer) }
+                if far.subagents.items.any({ c => c.id == thread_id }) { return peer.clone() }
+            },
+            .Err(e) => { if problem is .None { problem = .Some(e.clone()) } },
+        }
+    }
+    // Without every answer it isn't known that nobody owns it.
+    if problem is .Some(e) { fail e.clone() }
+    ""
+}
+
+/// Relays a call that may start a turn of a thread on another host, and watches the subagent of this
+/// daemon that the thread belongs to.
+priv fn relay_turn(host_id: str, thread_id: str, method: str, params: str) -> str needs { SubagentTools } fails { nova.rpc.Error } {
+    let owner = try { peer_owner(thread_id, host_id)? } catch {
+        nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+        e => fail store_error(e),
+    }
+    if owner.is_empty() { return relay(host_id, method, params)? }
+    let out: Option<Result<str, nova.rpc.Error>> = .None
+    PeerLocks.hold(owner) { => out = .Some(try relay_watched(owner, host_id, method, params)) }
+    match out ?? .Err(internal_error("not relayed")) { .Ok(json) => json.clone(), .Err(e) => fail e.clone() }
+}
+
+priv fn relay_watched(owner: str, host_id: str, method: str, params: str) -> str needs { nova.hosts.Hosts, nova.store.Db } fails { nova.rpc.Error } {
+    nova.store.set_peer_active(owner, true) catch { e => fail store_error(e) }
+    relay(host_id, method, params)?
+}
+
+// --- subagent.* ---
+
+priv fn begin_subagent(p: nova.protocol.SubagentStartParams) -> nova.protocol.SubagentResult needs { SubagentTools } fails { nova.store.Error, nova.rpc.Error } {
+    let t = nova.server.engine.Engine.resolve_subagent(p.parent_thread_id, p.ref, .None)?
+    if !(status_of(t) is .Draft) { fail bad_input("expected a draft") }
+    if p.placement is .Fresh { let _ = within_ceiling(nova.server.engine.Engine.subagent_parent(t.parent_thread_id, .None)?.permission_mode, t.permission_mode)? }
+    if !is_far(t) { return nova.server.engine.Engine.start_subagent(p, .None)? }
+    turn_result(ask_peer(t, PeerRequest { start: .Some(p.clone()) })?)?
+}
+
+priv fn stop_tree(p: nova.protocol.SubagentStopParams) -> nova.protocol.SubagentStopResult needs { SubagentTools } fails { nova.store.Error, nova.rpc.Error } {
+    if p.all == (!p.ref.is_empty() || !p.refs.is_empty()) { fail bad_input("provide refs or all=true") }
+    // First with what is known here, so that a host that is away doesn't keep one here from stopping.
+    let targets: Option<Vec<nova.protocol.Thread>> = .None
+    if !p.all {
+        match try nova.server.engine.Engine.subagent_stop_targets(p, .None) {
+            .Ok(found) => { targets = .Some(found.clone()) },
+            .Err(e) => if !(e is .NotFound(_)) { fail e.clone() },
+        }
+    }
+    if targets is .None {
+        let parent = nova.server.engine.Engine.subagent_parent(p.parent_thread_id, .None)?
+        let tree = subagent_tree(.{ parent_thread_id: parent.id.clone(), tree: true })?.result.subagents.items.clone()
+        let chosen: Vec<nova.protocol.Thread> = []
+        if p.all { chosen = tree } else {
+            let refs = p.refs.clone()
+            if !p.ref.is_empty() { refs.push(p.ref.clone()) }
+            for ref in refs {
+                let .Some(t) = find_in_tree(tree, path_of(parent), ref) else { fail nova.store.Error.NotFound("") }
+                if !chosen.any({ x => x.id == t.id }) { chosen.push(t) }
+            }
+        }
+        targets = .Some(chosen)
+    }
+    let stopped: Vec<str> = []
+    for t in targets ?? [] {
+        if !(status_of(t) is .Working) { continue }
+        if !is_far(t) {
+            nova.server.engine.Engine.stop_thread("", .{ thread_id: t.id.clone(), teardown: p.teardown })?
+        } else if (try nova.store.peer_project(t.id)) is .Ok(_) {
+            // Its state comes back at once, for whoever waits for its report.
+            let _ = ask_peer(t, PeerRequest { stop: .Some(p.clone()) })?
+        } else {
+            let _ = relay(t.host_id, "subagent.stop", nova.protocol.encode(nova.protocol.SubagentStopParams { parent_thread_id: t.parent_thread_id.clone(), ref: t.id.clone(), teardown: p.teardown }))?
+        }
+        stopped.push(t.id.clone())
+    }
+    .{ count: stopped.len().to_i64(), stopped: nova.protocol.List.made(stopped) }
+}
+
+priv fn read_subagent(p: nova.protocol.SubagentReadParams, given: Option<nova.protocol.Thread>) -> nova.protocol.SubagentReadResult needs { SubagentTools } fails { nova.store.Error, nova.rpc.Error } {
+    let limit = if p.limit == 0 { 6 } else { p.limit }
+    if limit < 1 || limit > 20 { fail bad_input("limit must be 1–20") }
+    let .Some(found) = given else { fail nova.store.Error.InvalidInput("") }
+    let t = found.clone()
+    let which = nova.protocol.MessageListParams { thread_id: t.id.clone(), limit }
+    if !is_far(t) || status_of(t) is .Draft { return .{ messages: nova.store.list_messages(which)?.messages, thread: t } }
+    t = ask_peer(t, PeerRequest {})?.thread
+    .{ messages: relay_as<nova.protocol.MessageListResult>(t.host_id, "message.list", nova.protocol.encode(which))?.messages, thread: t }
+}
+
+priv fn draft_subagent(given: nova.protocol.SubagentDraftParams, ref: str, parent: nova.protocol.Thread, target: Option<nova.protocol.Thread>)
+    -> nova.protocol.SubagentResult needs { SubagentTools } fails { nova.store.Error, nova.hosts.Error, nova.rpc.Error } {
+    let p = nova.protocol.SubagentDraftParams { ref: ref.clone(), ..given.clone() }
+    if !p.permission_mode.text().is_empty() {
+        if target is .Some(t) {
+            if t.parent_thread_id != parent.id { let _ = within_ceiling(nova.server.engine.Engine.subagent_parent(t.parent_thread_id, .None)?.permission_mode, p.permission_mode)? }
+        }
+        p.permission_mode = within_ceiling(parent.permission_mode, p.permission_mode)?
+    }
+    if !named_host(p.host_id).is_empty() { let _ = nova.hosts.Hosts.get(.{ id: p.host_id.clone() })? } else if !p.host_id.is_empty() { p.host_id = parent.host_id.clone() }
+    nova.server.engine.Engine.draft_subagent(p, .None)?
+}
+
+/// A call about a subagent below one on another host, which that host answers. `None` if there is none.
+priv fn ask_nested(method: str, params: str, parent: nova.protocol.Thread, ref: str) -> Option<str> needs { SubagentTools } fails { nova.store.Error, nova.rpc.Error } {
+    let tree = subagent_tree(.{ parent_thread_id: parent.id.clone(), tree: true })?
+    let .Some(t) = find_in_tree(tree.result.subagents.items, path_of(parent), ref) else { return .None }
+    if !is_far(t) { return .None }
+    let v = std.json.Value.parse(params) catch { _ => fail invalid_request("invalid params: not an object") }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    add_member(mut out, "parentThreadId", nova.protocol.encode(t.parent_thread_id))
+    add_member(mut out, "ref", nova.protocol.encode(t.id))
+    if v is .Object { keys, values, .. } { for i in 0..keys.len() { if keys[i] != "parentThreadId" && keys[i] != "ref" { add_member(mut out, keys[i], values[i].encode()) } } }
+    out.push_byte('}')
+    let sent = out.to_str() ?? params.clone()
+    let owner = tree.owners.lookup_str(t.id) ?? ""
+    if owner.is_empty() || (method != "subagent.start" && method != "subagent.message") { return .Some(relay(t.host_id, method, sent)?) }
+    let got: Option<Result<str, nova.rpc.Error>> = .None
+    PeerLocks.hold(owner) { => got = .Some(try relay_watched(owner, t.host_id, method, sent)) }
+    match got ?? .Err(internal_error("not relayed")) { .Ok(json) => .Some(json.clone()), .Err(e) => fail e.clone() }
+}
+
+priv fn subagent_call(ctx: nova.rpc.Ctx, params: str) -> str needs { SubagentTools, Routing } fails { nova.store.Error, nova.hosts.Error, nova.rpc.Error } {
+    let m = ctx.method
+    let parent_id = field(params, "parentThreadId")
+    if m == "subagent.openPR" && !(ctx.scope is .Full) { fail forbidden("publishing requires full access") }
+    if parent_id.is_empty() { fail bad_input("parentThreadId is required") }
+    let host = host_of_thread(parent_id)
+    if !host.is_empty() { return if m == "subagent.start" || m == "subagent.message" { relay_turn(host, parent_id, m, params)? } else { relay(host, m, params)? } }
+    let parent = nova.server.engine.Engine.subagent_parent(parent_id, .None)?
+    let ref = first_text([field(params, "ref"), field(params, "threadId")])
+    let target: Option<nova.protocol.Thread> = .None
+    if !ref.is_empty() && m != "subagent.stop" {
+        match try nova.server.engine.Engine.resolve_subagent(parent.id, ref, .None) {
+            .Ok(t) => { target = .Some(t.clone()) },
+            .Err(e) => {
+                if ask_nested(m, params, parent, ref)? is .Some(json) { return json.clone() }
+                fail e.clone()
+            },
+        }
+    }
+    let far = if target is .Some(t) { is_far(t) } else { false }
+    match m {
+        "subagent.draft" => nova.protocol.encode(draft_subagent(nova.rpc.decode_params<nova.protocol.SubagentDraftParams>(params)?, ref, parent, target)?),
+        "subagent.start" => nova.protocol.encode(begin_subagent(.{ ref, ..nova.rpc.decode_params<nova.protocol.SubagentStartParams>(params)? })?),
+        "subagent.message" => {
+            let p = nova.protocol.SubagentMessageParams { ref, ..nova.rpc.decode_params<nova.protocol.SubagentMessageParams>(params)? }
+            if !far { return nova.protocol.encode(nova.server.engine.Engine.message_subagent(p, .None)?) }
+            let t = target ?? .{}
+            if status_of(t) is .Draft { fail bad_input("start the draft first") }
+            nova.protocol.encode(turn_result(ask_peer(t, PeerRequest { message: .Some(p) })?)?)
+        },
+        "subagent.read" => nova.protocol.encode(read_subagent(nova.rpc.decode_params<nova.protocol.SubagentReadParams>(params)?, target)?),
+        "subagent.list" => nova.protocol.encode(subagent_tree(nova.rpc.decode_params<nova.protocol.SubagentListParams>(params)?)?.result),
+        "subagent.stop" => nova.protocol.encode(stop_tree(.{ ref, ..nova.rpc.decode_params<nova.protocol.SubagentStopParams>(params)? })?),
+        "subagent.diff" => {
+            let p = nova.protocol.SubagentDiffParams { ref, ..nova.rpc.decode_params<nova.protocol.SubagentDiffParams>(params)? }
+            if far { ask_peer(target ?? .{}, PeerRequest { diff: .Some(p) })?.result.text() } else { nova.protocol.encode(nova.server.engine.Engine.subagent_diff(p, .None)?) }
+        },
+        "subagent.openPR" => {
+            let p = nova.protocol.SubagentOpenPRParams { ref, ..nova.rpc.decode_params<nova.protocol.SubagentOpenPRParams>(params)? }
+            if far { ask_peer(target ?? .{}, PeerRequest { publish: .Some(p) })?.result.text() } else { nova.protocol.encode(nova.server.engine.Engine.open_subagent_pr(p, .None)?) }
+        },
+        _ => fail unknown_method(m),
+    }
+}
+
+/// `subagent.*`.
+pub layer SubagentRpc: nova.rpc.Methods needs { nova.rpc.Methods, SubagentTools, Routing } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_slow(mut r, ["subagent.list", "subagent.read", "subagent.diff"], ["subagent.draft", "subagent.start", "subagent.message", "subagent.stop", "subagent.openPR"])
+        // Not one of the protocol's: only another daemon calls it.
+        r.add(nova.rpc.Method { name: PEER_METHOD.clone(), scope: .Full, slow: true, detached: true })
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        if ctx.method == PEER_METHOD { return peer_call(ctx, params)? }
+        if !ctx.method.starts_with("subagent.") { return nova.rpc.Methods.call(ctx, params)? }
+        try { subagent_call(ctx, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            nova.store.Error.NotFound(m) => fail store_error(.NotFound(m)),
+            nova.store.Error.AlreadyExists(m) => fail store_error(.AlreadyExists(m)),
+            nova.store.Error.Conflict(m) => fail store_error(.Conflict(m)),
+            nova.store.Error.InvalidInput(m) => fail store_error(.InvalidInput(m)),
+            nova.store.Error.Canceled => fail store_error(.Canceled),
+            nova.store.Error.Sqlite { code, message } => fail store_error(.Sqlite { code, message }),
+            nova.store.Error.Coded { code, message } => fail store_error(.Coded { code, message }),
+            nova.store.Error.Other(m) => fail store_error(.Other(m)),
+            e => fail e.to_rpc(),
+        }
+    }
+    ..
+}
