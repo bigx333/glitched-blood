@@ -1,0 +1,674 @@
+/// Machines for agents: making, waking, putting to sleep and deleting sandboxes, and the hosts they are.
+///
+/// Locks are taken in one order: first the host's (`nova.hosts`), then the sandbox's. Connecting to a
+/// host does the same when it wakes a sandbox.
+namespace nova.server
+
+priv const READY_WAIT_S: u64 = 90
+priv const READY_POLL_MS: i64 = 1_500
+priv const REAP_EVERY_NS: u64 = 30_000_000_000
+priv const WAIT_LABEL: str = "Waiting for sandbox to boot"
+priv const DAEMON_LABEL: str = "Setting up sandbox daemon"
+
+// --- What is going on ---
+
+/// When sandboxes were last used, and which are being deleted. Only kept while the daemon runs.
+pub shareable service SandboxUse {
+    /// The user, or an agent for them, did something there.
+    fn touch(host_id: str, at: nova.protocol.Time)
+    /// A look at it found it working. That keeps it awake, but doesn't extend a machine's life.
+    fn saw_busy(host_id: str, at: nova.protocol.Time)
+    fn touched_at(host_id: str) -> Option<nova.protocol.Time>
+    /// The later of both.
+    fn used_at(host_id: str) -> Option<nova.protocol.Time>
+    fn forget(host_id: str)
+    /// `false` if someone deletes the host already, or did.
+    fn begin_teardown(host_id: str) -> bool
+}
+
+priv struct UseState {
+    touched: Map<str, nova.protocol.Time>,
+    busy: Map<str, nova.protocol.Time>,
+    gone: Set<str>,
+}
+
+priv fn use_state() -> std.sync.Mutex<UseState> { std.sync.Mutex.new<UseState>(UseState { touched: Map.new(), busy: Map.new(), gone: Set.new() }) }
+
+priv fn note_later(mut times: Map<str, nova.protocol.Time>, id: str, at: nova.protocol.Time) {
+    if times.lookup_str(id) is .Some(old) { if !at.after(old) { return } }
+    times.insert(id.clone(), at)
+}
+
+pub layer SandboxUse.Live: SandboxUse {
+    let state: std.sync.Mutex<UseState> = use_state()
+    fn touch(host_id: str, at: nova.protocol.Time) { if !host_id.is_empty() { state.with { mut s => note_later(mut s.touched, host_id, at) } } }
+    fn saw_busy(host_id: str, at: nova.protocol.Time) { if !host_id.is_empty() { state.with { mut s => note_later(mut s.busy, host_id, at) } } }
+    fn touched_at(host_id: str) -> Option<nova.protocol.Time> { state.with { mut s => s.touched.lookup_str(host_id) } }
+    fn used_at(host_id: str) -> Option<nova.protocol.Time> {
+        state.with { mut s =>
+            let a = s.touched.lookup_str(host_id)
+            let b = s.busy.lookup_str(host_id)
+            let .Some(x) = a else { return b }
+            let .Some(y) = b else { return a }
+            .Some(if y.after(x) { y } else { x })
+        }
+    }
+    fn forget(host_id: str) { state.with { mut s => { let _ = s.touched.remove(host_id); let _ = s.busy.remove(host_id) } } }
+    fn begin_teardown(host_id: str) -> bool { state.with { mut s => s.gone.insert(host_id.clone()) } }
+}
+
+/// Tells clients when a sign-in to boat.dev changed.
+pub layer BoatEvents: nova.sandbox.OAuthEvents needs { nova.server.engine.Realtime, nova.store.Db } {
+    fn changed() { hint(nova.protocol.TABLE_SANDBOXES, .Update, "boat", .{}) }
+}
+
+/// Reports the steps of making a sandbox to whoever waits for a launch.
+priv layer LaunchSteps(launch_id: str): nova.sandbox.Progress needs { Launches, nova.server.engine.Realtime, std.sys.Clock } {
+    fn report(step: str, label: str, detail: str, phase: str) {
+        setup_progress(launch_id, .{ step: step.clone(), label: label.clone(), detail: detail.clone(), phase: phase.clone(), error: if phase == "error" { detail.clone() } else { "" } })
+    }
+}
+
+/// Everything needed to work with sandboxes, but not with the hosts they are: that is above.
+pub bundle SandboxIo = {
+    FarIndex, Launches, SandboxUse, nova.hosts.HostSecrets, nova.git.Git, nova.git.GitHub, nova.sandbox.Io, nova.server.engine.Realtime, nova.store.Db, http.Client, std.tasks.Tasks,
+}
+
+pub bundle SandboxTools = { SandboxIo, nova.hosts.Hosts }
+
+priv fn sandbox_error(e: nova.sandbox.Error) -> nova.rpc.Error {
+    let code: str = match e.kind {
+        .ProviderNotFound | .SandboxNotFound | .FileNotFound => nova.rpc.CODE_NOT_FOUND,
+        .OAuthNotConfigured => nova.rpc.CODE_INVALID_REQUEST,
+        .Unauthorized | .MissingCredentials | .OAuthRevoked => nova.rpc.CODE_UNAUTHORIZED,
+        .NotSupported => nova.rpc.CODE_UNSUPPORTED,
+        .TimedOut => nova.rpc.CODE_TIMEOUT,
+        .Cancelled => nova.rpc.CODE_CANCELED,
+        _ => nova.rpc.CODE_INTERNAL,
+    }
+    nova.rpc.Error { retryable: e.kind is .TimedOut, ..nova.rpc.Error.new(code, e.message) }
+}
+
+priv fn unavailable(message: str) -> nova.rpc.Error { nova.rpc.Error { retryable: true, ..nova.rpc.Error.new(nova.rpc.CODE_UNAVAILABLE, message) } }
+
+priv fn state_of(raw: str) -> str { std.text.lower(trimmed(raw)) }
+
+priv fn sandbox_host(provider: nova.protocol.SandboxProviderID, id: str) -> str { "sbx_${trimmed(provider.text())}_${trimmed(id)}" }
+
+/// `inst` with what the provider left out.
+priv fn filled(inst: nova.protocol.SandboxInstance, provider: nova.protocol.SandboxProviderID, host_id: str, name: str) -> nova.protocol.SandboxInstance {
+    let out = inst.clone()
+    if out.provider_id.text().is_empty() { out.provider_id = provider.clone() }
+    if out.host_id.is_empty() { out.host_id = first_text([host_id.clone(), sandbox_host(out.provider_id, out.id)]) }
+    if trimmed(out.name).is_empty() { out.name = name.clone() }
+    out
+}
+
+/// Runs `body` while nobody else starts or stops the sandbox. It may take minutes, so waiting for it
+/// looks now and then instead of holding a thread's lock.
+priv fn with_sandbox<T>(id: str, body: () -> T from { body } fails E) -> T needs { nova.sandbox.Sandboxes, std.sys.Clock } fails E {
+    let name = "lifecycle $id"
+    while !nova.sandbox.Sandboxes.try_lock(name) { std.sys.Clock.sleep(std.time.millis(50)) }
+    defer nova.sandbox.Sandboxes.unlock(name)
+    body()?
+}
+
+// --- Its host ---
+
+/// How the daemon in a sandbox is reached, as its host has it.
+priv fn with_endpoint(given: nova.protocol.Host, ep: nova.sandbox.EndpointInfo) -> nova.protocol.Host {
+    let h = given.clone()
+    if !ep.http_url.is_empty() { h.http_url = ep.http_url.clone() }
+    if !ep.ws_url.is_empty() { h.ws_url = ep.ws_url.clone() }
+    if ep.tls_required { h.tls_required = true }
+    if !ep.token_header.is_empty() { h.token_header = ep.token_header.clone() }
+    for (k, v) in ep.headers.entries() { h.extra_headers.insert(k.clone(), v.clone()) }
+    if ep.transport is .SshTunnel {
+        if ep.ssh is .Some(s) {
+            h.transport = .SSH
+            h.ssh = .Some(nova.protocol.HostSSHConfig {
+                target: if !s.user.is_empty() && !s.host.contains("@") { "${s.user}@${s.host}" } else { s.host.clone() },
+                port: s.port, identity_file: s.private_key_path.clone(), remote_port: s.remote_port, keep_remote_alive: true,
+            })
+        }
+    }
+    h
+}
+
+/// What else is known when a sandbox's host is saved.
+priv struct HostNews {
+    endpoint: Option<nova.sandbox.EndpointInfo> = .None,
+    ephemeral: bool = false,
+    auto_stop_idle_ms: i64 = 0,
+    has_token: bool = false,
+    /// The threads to show while it sleeps. `None` leaves those that are there.
+    threads: Option<Vec<nova.protocol.Thread>> = .None,
+}
+
+/// Saves the host of a sandbox as the sandbox is now.
+priv fn save_sandbox_host(sb: nova.protocol.SandboxInstance, news: HostNews) -> Option<nova.protocol.Host> needs { nova.store.Db } {
+    let id = first_text([sb.host_id.clone(), sandbox_host(sb.provider_id, sb.id)])
+    let known = try nova.store.get_host(id)
+    let is_new = known is .Err(_)
+    let h = match known {
+        .Ok(old) => old.clone(),
+        .Err(_) => nova.protocol.Host { id: id.clone(), name: first_text([sb.name.clone(), "${sb.provider_id.text()}-${sb.id}"]), transport: .Sandbox, enabled: true },
+    }
+    if h.name.is_empty() { h.name = first_text([sb.name.clone(), id]) }
+    h.kind = .Sandbox
+    if h.transport.text().is_empty() { h.transport = .Sandbox }
+    if news.has_token { h.has_token = true }
+    if !sb.platform.is_empty() { h.platform = sb.platform.clone() }
+    if !sb.arch.is_empty() { h.arch = sb.arch.clone() }
+    if !sb.http_url.is_empty() { h.http_url = sb.http_url.clone() }
+    if !sb.ws_url.is_empty() { h.ws_url = sb.ws_url.clone() }
+    if news.endpoint is .Some(ep) { h = with_endpoint(h, ep) }
+
+    let m = h.sandbox ?? nova.protocol.HostSandboxMeta {}
+    m.provider_id = sb.provider_id.clone()
+    m.sandbox_id = sb.id.clone()
+    if sb.provider_id is .Boat && sb.state == nova.sandbox.STATE_RUNNING {
+        if news.endpoint is .Some(_) || news.has_token { m.needs_bootstrap = false } else if (m.sandbox_state == "stopped" || m.sandbox_state == "stopping" || m.sandbox_state == "starting") {
+            // Resumed from outside, it has neither the port nor a running daemon.
+            m.needs_bootstrap = true
+            h.status = .Offline
+            h.last_error = ""
+        }
+    }
+    m.sandbox_state = sb.state.clone()
+    if !sb.size.is_empty() { m.size = sb.size.clone() }
+    if !sb.image.is_empty() { m.image = sb.image.clone() }
+    if !sb.snapshot_id.is_empty() { m.snapshot_id = sb.snapshot_id.clone() }
+    if !sb.desktop_url.is_empty() { m.desktop_url = sb.desktop_url.clone() }
+    if news.ephemeral { m.ephemeral = true }
+    if news.auto_stop_idle_ms != 0 { m.auto_stop_idle_ms = news.auto_stop_idle_ms }
+    if news.threads is .Some(kept) { m.cached_threads = kept.clone() }
+    h.sandbox = .Some(m)
+
+    match state_of(sb.state) {
+        "stopped" => { h.status = .Stopped; h.last_error = "" },
+        "stopping" => { h.status = .Offline; h.last_error = "" },
+        "deleted" => {
+            h.status = .Offline
+            if h.last_error.is_empty() { h.last_error = "sandbox deleted on provider" }
+        },
+        "starting" => { h.status = .Provisioning },
+        "error" => { h.status = .Error; h.last_error = sb.last_error.clone() },
+        _ => if is_new || h.status.text().is_empty() || h.status is .Stopped || h.status is .Provisioning { h.status = .Offline },
+    }
+    (try nova.store.upsert_host(h)).ok()
+}
+
+priv fn sandbox_hint(op: nova.protocol.HintOp, id: str, host_id: str) needs { nova.server.engine.Realtime, nova.store.Db } {
+    hint(nova.protocol.TABLE_SANDBOXES, op, id, .{ host_id: host_id.clone() })
+}
+
+priv fn host_hint(op: nova.protocol.HintOp, host_id: str) needs { nova.server.engine.Realtime, nova.store.Db } {
+    hint(nova.protocol.TABLE_HOSTS, op, host_id, .{ host_id: host_id.clone() })
+}
+
+/// A sandbox and its host as they were saved.
+priv struct SavedSandbox { sandbox: nova.protocol.SandboxInstance, host: Option<nova.protocol.Host> }
+
+priv fn save_sandbox(given: nova.protocol.SandboxInstance, news: HostNews, op: nova.protocol.HintOp) -> SavedSandbox needs { nova.server.engine.Realtime, nova.store.Db } fails { nova.store.Error } {
+    let sb = given.clone()
+    if news.endpoint is .Some(ep) {
+        if !ep.http_url.is_empty() { sb.http_url = ep.http_url.clone() }
+        if !ep.ws_url.is_empty() { sb.ws_url = ep.ws_url.clone() }
+    }
+    let saved = nova.store.upsert_sandbox(sb)?
+    let host = save_sandbox_host(saved, news)
+    sandbox_hint(op, saved.id, saved.host_id)
+    if host is .Some(h) { host_hint(op, h.id) }
+    SavedSandbox { sandbox: saved, host }
+}
+
+// --- Its daemon ---
+
+/// Why a sandbox isn't running, and how it is then.
+priv struct NotRunning { sandbox: nova.protocol.SandboxInstance, why: str }
+
+/// Whether it runs; fails if it never will.
+priv fn check_running(sb: nova.protocol.SandboxInstance) -> bool fails { NotRunning } {
+    let state = state_of(sb.state)
+    match state {
+        "running" => true,
+        "failed" | "error" | "deleted" | "destroyed" => {
+            let why = trimmed(sb.last_error)
+            fail NotRunning { sandbox: sb.clone(), why: "sandbox ${sb.id} entered $state state${if why.is_empty() { "" } else { ": $why" }}" }
+        },
+        _ => false,
+    }
+}
+
+/// Waits until a sandbox runs, for a minute and a half at most.
+priv fn wait_running(given: nova.protocol.SandboxInstance) -> nova.protocol.SandboxInstance needs { nova.sandbox.Io, nova.sandbox.Progress } fails { NotRunning } {
+    match try await_running(given) {
+        .Ok(sb) => {
+            nova.sandbox.Progress.report("wait_running", WAIT_LABEL, "Sandbox running", "done")
+            sb.clone()
+        },
+        .Err(e) => {
+            nova.sandbox.Progress.report("wait_running", WAIT_LABEL, e.why, "error")
+            fail NotRunning { sandbox: e.sandbox.clone(), why: e.why.clone() }
+        },
+    }
+}
+
+priv fn await_running(given: nova.protocol.SandboxInstance) -> nova.protocol.SandboxInstance needs { nova.sandbox.Io, nova.sandbox.Progress } fails { NotRunning } {
+    if check_running(given)? { return given.clone() }
+    let sb = given.clone()
+    let until = std.sys.Clock.now() + READY_WAIT_S * 1_000_000_000
+    let last_error = ""
+    let first = trimmed(sb.state)
+    nova.sandbox.Progress.report("wait_running", WAIT_LABEL, if first.is_empty() { "Waiting for sandbox…" } else { "State: $first…" }, "running")
+    loop {
+        std.sys.Clock.sleep(std.time.millis(READY_POLL_MS))
+        if std.sys.Clock.now() >= until || std.tasks.scope_cancelled() {
+            let seen = if last_error.is_empty() { "" } else { ", last error: $last_error" }
+            let end = if std.tasks.scope_cancelled() { "context canceled" } else { "context deadline exceeded" }
+            fail NotRunning { why: "timed out waiting for sandbox ${sb.id} to reach running state (state=${nova.protocol.go_quoted(sb.state)}$seen): $end", sandbox: sb }
+        }
+        match try nova.sandbox.Sandboxes.get(given.provider_id, sb.id) {
+            .Err(e) => {
+                if e.kind is .SandboxNotFound { fail NotRunning { sandbox: .{ state: nova.sandbox.STATE_DELETED.clone(), ..sb }, why: "sandbox ${given.id} not found while starting: ${e.message}" } }
+                last_error = e.message.clone()
+            },
+            .Ok(now) => {
+                last_error = ""
+                sb = filled(now, given.provider_id, given.host_id, given.name)
+                if check_running(sb)? { return sb }
+                nova.sandbox.Progress.report("wait_running", WAIT_LABEL, "State: ${first_text([trimmed(sb.state), "starting"])}…", "running")
+            },
+        }
+    }
+}
+
+/// How a client reaches a daemon that was just set up, and the token it takes.
+priv struct NewDaemon { endpoint: nova.sandbox.EndpointInfo, token: str }
+
+@derive(Copy)
+priv enum SetupStage { Creds, Token, Boot }
+
+/// Why a sandbox has no daemon.
+priv struct SetupFailed { stage: SetupStage, error: nova.sandbox.Error }
+
+priv fn after_start(f: SetupFailed) -> str { "${if f.stage is .Creds { "failed to resolve credentials" } else { "failed to set up novad" }}: ${f.error.message}" }
+
+/// Installs and starts `novad` in a sandbox. Without a `token` it gets a new one.
+priv fn set_up_daemon(sb: nova.protocol.SandboxInstance, given: str) -> NewDaemon needs { SandboxIo, nova.sandbox.Progress } fails { SetupFailed } {
+    let creds = nova.sandbox.Sandboxes.creds(sb.provider_id) catch {
+        e => {
+            nova.sandbox.Progress.report("bootstrap_novad", DAEMON_LABEL, e.message, "error")
+            fail SetupFailed { stage: .Creds, error: e }
+        },
+    }
+    let token = given.clone()
+    if token.is_empty() {
+        token = nova.lifecycle.generate_token() catch {
+            e => {
+                nova.sandbox.Progress.report("bootstrap_novad", DAEMON_LABEL, e.message, "error")
+                fail SetupFailed { stage: .Token, error: .{ kind: .Other, message: e.message.clone() } }
+            },
+        }
+    }
+    let env: Map<str, str> = Map.new()
+    let shares_git = if (try nova.store.get_preferences()) is .Ok(prefs) { prefs.sandbox_git_credentials_enabled() } else { true }
+    if shares_git { if (try nova.git.GitHub.sandbox_credentials()) is .Ok(vars) { for (k, v) in vars { env.insert(k.clone(), v.clone()) } } }
+    let ep = nova.sandbox.bootstrap_novad(creds, nova.sandbox.Bootstrap { inst: sb.clone(), token: token.clone(), env }) catch { e => fail SetupFailed { stage: .Boot, error: e } }
+    let _ = (try nova.hosts.HostSecrets.save(sb.host_id, .{ token: token.clone(), extra_headers: ep.headers.clone(), token_header: ep.token_header.clone() })).ok()
+    NewDaemon { endpoint: ep, token }
+}
+
+/// How to reach a sandbox whose daemon wasn't set up now.
+priv fn known_endpoint(sb: nova.protocol.SandboxInstance) -> Option<nova.sandbox.EndpointInfo> needs { SandboxIo } {
+    let ep = nova.sandbox.Sandboxes.endpoint(sb.provider_id, sb.id, nova.sandbox.NOVAD_PORT) ?? return .None
+    if !ep.headers.is_empty() || !ep.token_header.is_empty() {
+        let token = if nova.hosts.HostSecrets.lookup(sb.host_id) is .Some(s) { s.token.clone() } else { "" }
+        let _ = (try nova.hosts.HostSecrets.save(sb.host_id, .{ token, extra_headers: ep.headers.clone(), token_header: ep.token_header.clone() })).ok()
+    }
+    .Some(ep)
+}
+
+/// Whether the daemon of a host answers.
+priv fn answers(h: nova.protocol.Host) -> bool needs { nova.hosts.HostSecrets, http.Client, std.sys.Clock } {
+    let headers = h.extra_headers.clone()
+    if nova.hosts.HostSecrets.lookup(h.id) is .Some(s) { for (k, v) in s.extra_headers.entries() { headers.insert(k.clone(), v.clone()) } }
+    match try nova.hosts.probe_healthz(h.http_url, h.tls_required, headers, 4_000) { .Ok(p) => p.health.ready, .Err(_) => false }
+}
+
+/// Starts the sandbox of a host that someone wants to connect to, and its daemon. Runs while the
+/// host's lock is held, so it must not connect.
+priv fn wake_host(given: nova.protocol.Host) -> nova.protocol.Host needs { SandboxIo } fails { nova.hosts.Error } {
+    let .Some(m) = given.sandbox else { fail nova.hosts.Error.Other("host is missing sandbox metadata") }
+    if m.sandbox_id.is_empty() || m.provider_id.text().is_empty() { fail nova.hosts.Error.Other("host is missing sandbox metadata") }
+    with_sandbox(m.sandbox_id) { => wake_held(given, m)? }?
+}
+
+priv fn wake_held(given: nova.protocol.Host, m: nova.protocol.HostSandboxMeta) -> nova.protocol.Host needs { SandboxIo } fails { nova.hosts.Error } {
+    // A daemon that lived through the machine's sleep isn't started again.
+    if m.needs_bootstrap && m.sandbox_state == nova.sandbox.STATE_RUNNING && answers(given) { return given.clone() }
+    provide { nova.sandbox.Progress.None } {
+        let started = nova.sandbox.Sandboxes.start(m.provider_id, m.sandbox_id) catch { e => fail nova.hosts.Error.Other(e.message) }
+        let sb = filled(started, m.provider_id, given.id, given.name)
+        sb.host_id = given.id.clone()
+        if sb.state.is_empty() { sb.state = nova.sandbox.STATE_RUNNING.clone() }
+        sb = wait_running(sb) catch { e => fail nova.hosts.Error.Other(e.why) }
+        let token = if nova.hosts.HostSecrets.lookup(given.id) is .Some(s) { s.token.clone() } else { "" }
+        let made = set_up_daemon(sb, token) catch { e => fail nova.hosts.Error.Other("sandbox ${sb.id} started, but ${after_start(e)}") }
+        let ep = made.endpoint
+        if !ep.http_url.is_empty() { sb.http_url = ep.http_url.clone() }
+        if !ep.ws_url.is_empty() { sb.ws_url = ep.ws_url.clone() }
+        let _ = nova.store.upsert_sandbox(sb) catch { e => fail nova.hosts.Error.Store(e) }
+        let h = with_endpoint(given, ep)
+        h.has_token = true
+        h.sandbox = .Some(.{ sandbox_state: sb.state.clone(), needs_bootstrap: false, ..m.clone() })
+        h.status = .Connecting
+        SandboxUse.touch(h.id, nova.protocol.Time.now())
+        sandbox_hint(.Update, sb.id, h.id)
+        h
+    }
+}
+
+// --- Threads on a sandbox that sleeps ---
+
+/// The threads that were last seen on a host, the last changed first.
+priv fn last_threads(host_id: str) -> Vec<nova.protocol.Thread> needs { FarIndex } {
+    let out = FarIndex.threads_of(host_id)
+    out.sort_by { a, b => b.updated_at.unix_nanos().cmp(a.updated_at.unix_nanos()) }
+    out
+}
+
+/// Every thread of a host that is connected now. Asking doesn't count as using it.
+priv fn threads_there(host_id: str) -> Option<Vec<nova.protocol.Thread>> needs { nova.hosts.Hosts } {
+    let .Some(peer) = nova.hosts.Hosts.connected_peer(host_id) else { return .None }
+    let got = try peer.call("thread.list", "{\"hostId\":\"local\",\"includeArchived\":true}", 5_000)
+    nova.rpc.Client.release(move peer)
+    let .Ok(raw) = got else { return .None }
+    let l = nova.protocol.decode<nova.protocol.ThreadListResult>(raw) ?? return .None
+    .Some([nova.protocol.Thread { host_id: host_id.clone(), ..t.clone() } for t in l.threads.items])
+}
+
+/// The threads of sandboxes that sleep, as they were when they fell asleep.
+priv fn sleeping_threads() -> Vec<nova.protocol.Thread> needs { FarIndex, nova.hosts.Hosts } {
+    let out: Vec<nova.protocol.Thread> = []
+    for h in nova.hosts.Hosts.list(.{}) ?? [] {
+        let .Some(m) = h.sandbox else { continue }
+        if h.is_local || !h.enabled || !(h.kind is .Sandbox) { continue }
+        let kept = m.cached_threads.clone()
+        if m.provider_id is .Boat && !(h.status is .Online) && m.sandbox_state != nova.sandbox.STATE_DELETED {
+            // The connection may be gone before the machine is known to sleep.
+            if kept.is_empty() { kept = last_threads(h.id) }
+        } else if !(h.status is .Stopped) && state_of(m.sandbox_state) != nova.sandbox.STATE_STOPPED { continue }
+        for t in kept {
+            if t.id.is_empty() { continue }
+            FarIndex.note_thread(t, h.id)
+            out.push(.{ host_id: h.id.clone(), ..t.clone() })
+        }
+    }
+    out
+}
+
+/// Remembers where the threads of sleeping sandboxes are, after a start.
+priv fn recall_sleeping_threads() needs { FarIndex, nova.store.Db } {
+    for h in nova.store.list_hosts(true) ?? [] {
+        if h.is_local || !(h.kind is .Sandbox) { continue }
+        if h.sandbox is .Some(m) { for t in m.cached_threads { FarIndex.note_thread(t, h.id) } }
+    }
+}
+
+priv fn matches_list(t: nova.protocol.Thread, p: nova.protocol.ThreadListParams) -> bool {
+    if (!p.include_archived && t.archived) || (!p.include_subagents && p.kind.text().is_empty() && t.kind is .Subagent) { return false }
+    if (!p.project_id.is_empty() && t.project_id != p.project_id) || (!p.folder_id.is_empty() && t.folder_id != p.folder_id) { return false }
+    if (!p.captain_id.is_empty() && t.captain_id != p.captain_id) || (!p.kind.text().is_empty() && t.kind != p.kind) { return false }
+    if (!p.status.text().is_empty() && t.status != p.status) || (!p.tag_id.is_empty() && !t.tags.contains(p.tag_id)) { return false }
+    let q = std.text.lower(trimmed(p.query))
+    q.is_empty() || std.text.lower(t.title).contains(q) || std.text.lower(t.code).contains(q)
+}
+
+// --- Sleep and deletion ---
+
+/// Stops a sandbox, and saves it as sleeping with the threads it has. Its host can't be connected to
+/// meanwhile, which would wake it again.
+priv fn put_to_sleep(h: nova.protocol.Host, threads: Option<Vec<nova.protocol.Thread>>) needs { SandboxTools } fails { nova.rpc.Error } {
+    let .Some(m) = h.sandbox else { return }
+    if m.sandbox_id.is_empty() || m.provider_id.text().is_empty() { return }
+    let saved = try {
+        nova.hosts.disconnect_and_run(h.id) { => with_sandbox(m.sandbox_id) { => stop_and_save(h, m, threads)? }? }?
+    } catch {
+        nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+        e => fail e.to_rpc(),
+    }
+    for t in threads ?? [] { FarIndex.note_thread(t, saved.sandbox.host_id) }
+}
+
+priv fn stop_and_save(h: nova.protocol.Host, m: nova.protocol.HostSandboxMeta, threads: Option<Vec<nova.protocol.Thread>>) -> SavedSandbox needs { SandboxIo } fails { nova.rpc.Error } {
+    let stopped = nova.sandbox.Sandboxes.stop(m.provider_id, m.sandbox_id) catch { e => fail sandbox_error(e) }
+    let old = nova.store.get_sandbox(m.sandbox_id) ?? .{}
+    let sb = filled(stopped, m.provider_id, first_text([old.host_id, h.id.clone()]), first_text([old.name, h.name.clone()]))
+    if m.provider_id is .Boat {
+        // Kept to see whether its daemon answers when it was resumed from outside.
+        sb.http_url = h.http_url.clone()
+        sb.ws_url = h.ws_url.clone()
+    }
+    if sb.state != nova.sandbox.STATE_STOPPING && sb.state != nova.sandbox.STATE_DELETED { sb.state = nova.sandbox.STATE_STOPPED.clone() }
+    save_sandbox(sb, HostNews { ephemeral: m.ephemeral, auto_stop_idle_ms: m.auto_stop_idle_ms, threads: threads.clone() }, .Update) catch { e => fail store_error(e) }
+}
+
+/// Deletes a sandbox and everything this daemon knows about its host.
+priv fn delete_sandbox(provider: nova.protocol.SandboxProviderID, id: str, host_id: str) needs { SandboxTools } fails { nova.sandbox.Error } {
+    if (try nova.sandbox.Sandboxes.delete(provider, id)) is .Err(e) { if !(e.kind is .SandboxNotFound) { fail e.clone() } }
+    forget_sandbox(id, host_id)
+}
+
+priv fn forget_sandbox(id: str, host_id: str) needs { SandboxTools } {
+    nova.store.delete_sandbox(id) ?? ()
+    if !host_id.is_empty() {
+        let _ = (try nova.hosts.Hosts.remove(host_id)).ok()
+        nova.hosts.HostSecrets.delete(host_id)
+        FarIndex.forget_host(host_id)
+        SandboxUse.forget(host_id)
+        host_hint(.Delete, host_id)
+    }
+    sandbox_hint(.Delete, id, host_id)
+}
+
+priv fn is_ephemeral(h: nova.protocol.Host) -> bool { if h.sandbox is .Some(m) { h.kind is .Sandbox && m.ephemeral } else { false } }
+
+/// Deletes the sandbox of a host nobody needs any more, once.
+priv fn tear_down(h: nova.protocol.Host) needs { SandboxTools } {
+    let .Some(m) = h.sandbox else { return }
+    if !(h.kind is .Sandbox) || !SandboxUse.begin_teardown(h.id) { return }
+    // Nobody waits for the answer. A machine that couldn't be deleted ends with its time.
+    let _ = (try nova.sandbox.Sandboxes.delete(m.provider_id, m.sandbox_id)).ok()
+    forget_sandbox(m.sandbox_id, h.id)
+}
+
+/// The threads a host has besides `except` and what belongs to it.
+priv fn others_there(host_id: str, except: str) -> u64 needs { FarIndex, nova.hosts.Hosts } {
+    let all_ = match try relay_as<nova.protocol.ThreadListResult>(host_id, "thread.list", "{\"hostId\":\"local\"}") { .Ok(l) => l.threads.items.clone(), .Err(_) => FarIndex.threads_of(host_id) }
+    let n: u64 = 0
+    for t in all_ { if !t.id.is_empty() && t.id != except && !t.archived && t.captain_id != except && t.parent_thread_id != except { n += 1 } }
+    n
+}
+
+/// Deletes a sandbox that was made for one thread, once that is gone.
+priv fn tear_down_if_empty(host_id: str, deleted: str) needs { SandboxTools } {
+    let h = nova.hosts.Hosts.get(.{ id: host_id.clone() }) ?? return
+    if is_ephemeral(h) && others_there(host_id, deleted) == 0 { tear_down(h) }
+}
+
+/// Puts a sandbox that was made for one thread to sleep, once that is archived.
+priv fn sleep_if_done(host_id: str) needs { SandboxTools } {
+    let h = nova.hosts.Hosts.get(.{ id: host_id.clone() }) ?? return
+    if !is_ephemeral(h) { return }
+    let l = relay_as<nova.protocol.ThreadListResult>(host_id, "thread.list", "{\"hostId\":\"local\"}") ?? return
+    if l.threads.items.is_empty() { let _ = (try put_to_sleep(h, threads_there(host_id))).ok() }
+}
+
+/// The captains on a host that aren't archived, as far as known when it sleeps.
+priv fn captains_on(host_id: str) -> Vec<nova.protocol.Thread> needs { SandboxTools } {
+    if host_id.is_empty() || nova.hosts.Hosts.is_local(host_id) { return [] }
+    let h = nova.hosts.Hosts.get(.{ id: host_id.clone() }) ?? nova.protocol.Host {}
+    let state = if h.sandbox is .Some(m) { m.sandbox_state.clone() } else { "" }
+    if !(h.status is .Stopped) && state != nova.sandbox.STATE_STOPPED && state != nova.sandbox.STATE_STOPPING {
+        if (try relay_as<nova.protocol.CaptainListResult>(host_id, "captain.list", "{}")) is .Ok(l) {
+            let out = [nova.protocol.Thread { kind: .Captain, host_id: host_id.clone(), ..c.clone() } for c in l.captains.items if !c.archived]
+            for t in FarIndex.threads_of(host_id) { if t.kind is .Captain && !out.any({ c => c.id == t.id }) { FarIndex.forget(.Thread, t.id) } }
+            for c in out { FarIndex.note_thread(c, host_id) }
+            return out
+        }
+    }
+    let out = [t.clone() for t in FarIndex.threads_of(host_id) if t.kind is .Captain && !t.archived]
+    if h.sandbox is .Some(m) { for t in m.cached_threads { if t.kind is .Captain && !t.archived && !out.any({ c => c.id == t.id }) { out.push(t.clone()) } } }
+    out.sort_by { a, b => a.title.cmp(b.title).then(a.id.cmp(b.id)) }
+    out
+}
+
+/// Deleting a sandbox would take its captains with it, so those have to go first.
+priv fn check_no_captains(host_id: str) needs { SandboxTools } fails { nova.rpc.Error } {
+    let names = [first_text([trimmed(c.title), c.id.clone()]) for c in captains_on(host_id)]
+    if names.is_empty() { return }
+    fail nova.rpc.Error.new(nova.rpc.CODE_CONFLICT, if names.len() == 1 {
+        "sandbox is linked to active Captain ${nova.protocol.go_quoted(names[0])} — delete the Captain to remove this sandbox"
+    } else { "sandbox is linked to ${names.len()} active Captains (${std.text.join(names, ", ")}) — delete them to remove this sandbox" })
+}
+
+// --- Machines that sleep by themselves ---
+
+priv fn take_details(mut to: nova.protocol.SandboxInstance, from: nova.protocol.SandboxInstance) {
+    to.name = first_text([from.name.clone(), to.name.clone()])
+    to.size = first_text([from.size.clone(), to.size.clone()])
+    to.desktop_url = from.desktop_url.clone()
+    to.labels = from.labels.clone()
+    to.provider_meta = from.provider_meta.clone()
+}
+
+/// Looks how a Boat machine is and saves what changed. It never starts it or extends its time. Gives its state.
+priv fn observe_boat(h: nova.protocol.Host, listed: Option<nova.protocol.SandboxInstance>) -> str needs { SandboxTools } {
+    let .Some(m) = h.sandbox else { return "" }
+    let seen: Result<str, nova.hosts.Error> = try { nova.hosts.with_host_lock(h.id) { => with_sandbox(m.sandbox_id) { => observe_held(h, m, listed) } }? }
+    match seen { .Ok(state) => state.clone(), .Err(_) => m.sandbox_state.clone() }
+}
+
+priv fn observe_held(h: nova.protocol.Host, m: nova.protocol.HostSandboxMeta, listed: Option<nova.protocol.SandboxInstance>) -> str needs { SandboxTools } {
+    let old = nova.store.get_sandbox(m.sandbox_id) ?? return m.sandbox_state.clone()
+    if old.host_id != h.id || !(old.provider_id is .Boat) { return m.sandbox_state.clone() }
+    // Something else was faster.
+    if old.state == nova.sandbox.STATE_DELETED || old.state != m.sandbox_state { return old.state }
+    if listed is .Some(l) {
+        if l.state == old.state {
+            take_details(mut old, l)
+            let _ = (try nova.store.upsert_sandbox(old)).ok()
+            return old.state
+        }
+    }
+    let live = match try nova.sandbox.Sandboxes.get(.Boat, m.sandbox_id) {
+        .Ok(l) => l.clone(),
+        // Only a direct "not there" means deleted. No answer says nothing.
+        .Err(e) => if e.kind is .SandboxNotFound { nova.protocol.SandboxInstance { id: m.sandbox_id.clone(), state: nova.sandbox.STATE_DELETED.clone() } } else { return old.state },
+    }
+    if live.id != m.sandbox_id || live.state == old.state { return old.state }
+    match live.state {
+        "stopping" | "stopped" | "deleted" | "error" | "starting" => {
+            nova.hosts.Hosts.disconnect_held(h.id)
+            SandboxUse.forget(h.id)
+        },
+        // Resumed from outside. Whoever needs it first connects.
+        "running" => (),
+        _ => return old.state,
+    }
+    old.state = live.state.clone()
+    old.last_error = live.last_error.clone()
+    take_details(mut old, live)
+    let asleep = live.state == nova.sandbox.STATE_STOPPED || live.state == nova.sandbox.STATE_STOPPING
+    let threads = if asleep { last_threads(h.id) } else { [] }
+    if (try save_sandbox(old, HostNews { threads: if threads.is_empty() { .None } else { .Some(threads) } }, .Update)) is .Err(_) { return m.sandbox_state.clone() }
+    live.state
+}
+
+/// Makes sure the machine of a host takes a message: that it wasn't deleted, and is awake. A message
+/// is never sent twice, so this comes before.
+priv fn ready_for_message(host_id: str) needs { SandboxTools } fails { nova.rpc.Error } {
+    let h = nova.hosts.Hosts.get(.{ id: host_id.clone() }) catch { e => fail e.to_rpc() }
+    let .Some(m) = h.sandbox else { return }
+    if !(m.provider_id is .Boat) || !h.enabled { return }
+    let state = m.sandbox_state.clone()
+    if state == nova.sandbox.STATE_RUNNING || state == nova.sandbox.STATE_ERROR || state.is_empty() { state = observe_boat(h, .None) }
+    if state == nova.sandbox.STATE_DELETED { fail nova.rpc.Error.new(nova.rpc.CODE_NOT_FOUND, "Boat machine was deleted. This message was not sent.") }
+    if state == nova.sandbox.STATE_ERROR { fail unavailable("Boat reported a machine error. Check Machines & sandboxes before retrying.") }
+    let _ = nova.hosts.Hosts.connect(host_id) catch { e => fail e.to_rpc() }
+}
+
+/// Puts sandboxes to sleep that nobody used for a while, and keeps those awake that work.
+priv fn reap_sandboxes() needs { SandboxTools } {
+    let now = nova.protocol.Time.now()
+    let prefs = (try nova.store.get_preferences()).ok()
+    let docker_ms = if prefs is .Some(p) { p.effective_docker_auto_sleep_idle_ms() } else { 0 }
+    let machines: Option<Vec<nova.protocol.SandboxInstance>> = .None
+    let asked = false
+    for h in nova.hosts.Hosts.list(.{}) ?? [] {
+        let .Some(m) = h.sandbox else { continue }
+        if h.is_local || !h.enabled || !(h.kind is .Sandbox) { continue }
+        let state = state_of(m.sandbox_state)
+        if state == nova.sandbox.STATE_DELETED { continue }
+        if m.provider_id is .Boat {
+            if !asked {
+                asked = true
+                machines = (try nova.sandbox.Sandboxes.list(.Boat)).ok()
+            }
+            let listed = if machines is .Some(all_) {
+                let at = all_.find_index({ x => x.id == m.sandbox_id })
+                if at is .Some(i) { all_[i].state.clone() } else { "" }
+            } else { state.clone() }
+            if listed != state || state == nova.sandbox.STATE_STOPPING || state == nova.sandbox.STATE_STARTING { let _ = observe_boat(h, .None); continue }
+            if state != nova.sandbox.STATE_RUNNING || h.status is .Stopped { continue }
+            let health = (try nova.hosts.Hosts.probe(h.id)).ok()
+            if health is .None && observe_boat(h, .None) != nova.sandbox.STATE_RUNNING { continue }
+            let works = if health is .Some(x) { x.active_runs > 0 || x.active_terminals > 0 } else { false }
+            let used = if SandboxUse.touched_at(h.id) is .Some(at) { now.sub(at) < nova.sandbox.DEFAULT_BOAT_TTL_SECONDS / 2 * 1_000_000_000 } else { false }
+            if works || used { let _ = (try nova.sandbox.Sandboxes.keep_alive(.Boat, m.sandbox_id, nova.sandbox.DEFAULT_BOAT_TTL_SECONDS)).ok() }
+        } else if state == nova.sandbox.STATE_STOPPED || state == nova.sandbox.STATE_STOPPING || h.status is .Provisioning || h.status is .Stopped { continue }
+        let limit_ms = if m.auto_stop_idle_ms != 0 { m.auto_stop_idle_ms } else if m.provider_id is .Docker { docker_ms } else { 0 }
+        // The setting turns it off for every container, whatever that was made with.
+        if limit_ms <= 0 || (m.provider_id is .Docker && prefs is .Some(_) && docker_ms <= 0) { continue }
+        let last = SandboxUse.used_at(h.id) ?? h.last_seen_at ?? (if h.updated_at.is_zero() { h.created_at } else { h.updated_at })
+        if last.is_zero() { SandboxUse.touch(h.id, now); continue }
+        if now.sub(last) < limit_ms * 1_000_000 { continue }
+        sleep_if_idle(h, now)
+    }
+}
+
+/// Puts a host to sleep unless something runs there.
+priv fn sleep_if_idle(h: nova.protocol.Host, now: nova.protocol.Time) needs { SandboxTools } {
+    let health = (try nova.hosts.Hosts.probe(h.id)).ok()
+    let works = if health is .Some(x) { x.active_runs > 0 || x.active_terminals > 0 } else { h.active_runs > 0 || h.active_terminals > 0 }
+    if works { SandboxUse.saw_busy(h.id, now); return }
+    // It answers, so connecting for a look at its threads doesn't wake it.
+    if health is .Some(_) { let _ = (try nova.hosts.Hosts.connect(h.id)).ok() }
+    let threads = threads_there(h.id)
+    if (threads ?? []).any({ t => t.status is .Working || t.status is .Waiting || !t.active_run_id.is_empty() }) { SandboxUse.saw_busy(h.id, now); return }
+    let _ = (try put_to_sleep(h, threads)).ok()
+}
+
+/// Looks after the sandboxes until the calling task is cancelled.
+pub fn keep_sandboxes() needs { SandboxTools } {
+    // Nobody rings it: unlike a sleep, waiting for it ends when the task is cancelled.
+    let bell: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1)
+    while !std.tasks.scope_cancelled() {
+        let _ = bell.recv_timeout(REAP_EVERY_NS)
+        if !std.tasks.scope_cancelled() { reap_sandboxes() }
+    }
+    std.sync.Channel.release(move bell)
+}
+
+/// Boat can end a machine while this daemon is down. What its threads were is kept for then.
+priv fn save_boat_threads() needs { FarIndex, nova.store.Db } {
+    for h in nova.store.list_hosts(false) ?? [] {
+        let .Some(m) = h.sandbox else { continue }
+        if !(m.provider_id is .Boat) || m.sandbox_state != nova.sandbox.STATE_RUNNING { continue }
+        let kept = h.clone()
+        kept.sandbox = .Some(.{ cached_threads: last_threads(h.id), ..m.clone() })
+        let _ = (try nova.store.upsert_host(kept)).ok()
+    }
+}

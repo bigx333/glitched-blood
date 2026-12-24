@@ -21,6 +21,8 @@ priv struct LaunchItem {
     attempt: u64,
     /// Its work is over, though perhaps not recorded yet.
     settled: bool = false,
+    /// The sandbox made for it, until it ends.
+    sandbox: Option<nova.protocol.SandboxInstance> = .None,
 }
 
 priv struct LaunchState {
@@ -55,6 +57,11 @@ pub shareable service Launches {
     fn dismiss(id: str)
     /// Records a step. `false` if there is no launch `id`.
     fn set_step(id: str, d: nova.protocol.SetupProgressDelta) -> bool
+    /// Notes that a sandbox is made for launch `id`. If the launch fails, it is deleted.
+    fn claim_host(id: str, sb: nova.protocol.SandboxInstance)
+    /// Whether a host is the sandbox of a launch that goes on.
+    fn is_setting_up(host_id: str) -> bool
+    fn claimed(job: LaunchJob) -> Option<nova.protocol.SandboxInstance>
     /// The next attempt to do; `None` once the daemon stops.
     fn next() -> Option<u64>
     fn job(attempt: u64) -> Option<LaunchJob>
@@ -159,6 +166,7 @@ priv fn step_launch(mut it: LaunchItem, d: nova.protocol.SetupProgressDelta) nee
 }
 
 priv fn finish_launch(mut it: LaunchItem, how: Launched, closed: bool) needs { LaunchStore } {
+    it.sandbox = .None
     if !(it.record.launch.status is .Running) { return }
     let now = nova.protocol.Time.now()
     match how {
@@ -238,6 +246,20 @@ pub layer Launches.Live: Launches needs { LaunchStore } {
         ring_launch(bells, attempt)
     }
     fn set_step(id: str, d: nova.protocol.SetupProgressDelta) -> bool { state.with { mut st => with_launch(mut st, id) { mut it => step_launch(mut it, d) } } }
+    fn claim_host(id: str, sb: nova.protocol.SandboxInstance) { state.with { mut st => let _ = with_launch(mut st, id) { mut it => if !it.settled { it.sandbox = .Some(sb.clone()) } } } }
+    fn is_setting_up(host_id: str) -> bool {
+        state.with { mut st =>
+            let found = false
+            for it in st.items.values_view() { if it.sandbox is .Some(sb) { if !host_id.is_empty() && sb.host_id == host_id { found = true } } }
+            found
+        }
+    }
+    fn claimed(job: LaunchJob) -> Option<nova.protocol.SandboxInstance> {
+        state.with { mut st =>
+            let .Some(it) = st.items.get_view(job.id) else { return .None }
+            if it.attempt == job.attempt { it.sandbox.clone() } else { .None }
+        }
+    }
     fn next() -> Option<u64> { (try queue.recv()).ok() }
     fn job(attempt: u64) -> Option<LaunchJob> { state.with { mut st => find_launch(st, attempt) } }
     fn watch(job: LaunchJob, timeout_ns: u64) -> LaunchEnd {
@@ -274,8 +296,11 @@ priv fn setup_progress(id: str, d: nova.protocol.SetupProgressDelta) needs { Lau
     nova.server.engine.publish_delta(.{ kind: .SetupProgress, setup_progress: .Some(nova.protocol.SetupProgressDelta { launch_id: id.clone(), ..d.clone() }) })
 }
 
+/// The methods are those of every layer: a launch may be for any host.
+pub bundle LaunchTools = { nova.rpc.Methods, SandboxTools, std.tasks.Tasks }
+
 /// Does launches, each in a task of its own, until [[Launches.stop]].
-pub fn run_launches() needs { Threads, std.tasks.Tasks } {
+pub fn run_launches() needs { LaunchTools } {
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         while Launches.next() is .Some(attempt) { tasks.push_linear(fork { do_launch(attempt) }) }
@@ -283,7 +308,7 @@ pub fn run_launches() needs { Threads, std.tasks.Tasks } {
     }
 }
 
-priv fn do_launch(attempt: u64) needs { Threads, std.tasks.Tasks } {
+priv fn do_launch(attempt: u64) needs { LaunchTools } {
     let .Some(job) = Launches.job(attempt) else { return }
     let host = if job.params.captain is .Some(c) { c.host_id.clone() } else if job.params.thread is .Some(t) { t.host_id.clone() } else { "" }
     let sandboxed = nova.protocol.parse_cloud_provider_host_id(host) is .Some(_)
@@ -302,29 +327,114 @@ priv fn do_launch(attempt: u64) needs { Threads, std.tasks.Tasks } {
         watch.join_ok()
         r
     }
+    // Not with `sandbox.delete`, which spares one with a captain: that may be this launch's own.
+    if made is .Err(_) { if Launches.claimed(job) is .Some(sb) { let _ = (try delete_sandbox(sb.provider_id, sb.id, sb.host_id)).ok() } }
     Launches.finish(job, match made { .Ok(th) => .Done(th.clone()), .Err(why) => if late.load(.Acquire) { .TimedOut(why.clone()) } else { .Failed(why.clone()) } })
 }
 
-priv fn launch_thread(p: nova.protocol.LaunchStartParams, sandboxed: bool) -> Result<nova.protocol.Thread, str> needs { Threads } {
-    if sandboxed { return .Err("not implemented: launches in a sandbox") }
-    let made: Result<nova.protocol.Thread, nova.rpc.Error> = try start_launched(p)
-    match made {
-        .Ok(th) => {
-            let out = th.clone()
-            if out.title.is_empty() { out.title = p.title.clone() }
-            .Ok(out)
-        },
+priv fn launch_thread(p: nova.protocol.LaunchStartParams, sandboxed: bool) -> Result<nova.protocol.Thread, str> needs { LaunchTools } {
+    match try { if sandboxed { launch_sandboxed(p)? } else { start_launched(p)? } } {
+        .Ok(th) => .Ok(th.clone()),
         .Err(e) => .Err(e.message.clone()),
     }
 }
 
-priv fn start_launched(p: nova.protocol.LaunchStartParams) -> nova.protocol.Thread needs { Threads } fails { nova.rpc.Error } {
-    try {
-        if p.captain is .Some(c) { create_captain(Caller {}, .{ launch_id: p.id.clone(), ..c.clone() })? } else { create_thread(Caller {}, .{ launch_id: p.id.clone(), ..(p.thread ?? .{}) })? }
-    } catch {
-        nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
-        e => fail store_error(e),
+/// Calls one of this daemon's own methods, on whatever host the parameters say.
+priv fn call_here<T: nova.protocol.Wire>(ctx: nova.rpc.Ctx, params: str) -> T needs { nova.rpc.Methods } fails { nova.rpc.Error } {
+    let raw = nova.rpc.Methods.call(ctx, params)?
+    nova.protocol.decode<T>(raw) catch { e => fail internal_error("$e") }
+}
+
+priv fn start_launched(p: nova.protocol.LaunchStartParams) -> nova.protocol.Thread needs { nova.rpc.Methods } fails { nova.rpc.Error } {
+    let th = if p.captain is .Some(c) {
+        let made = call_here<nova.protocol.Thread>(nova.rpc.Ctx.local("captain.create"), nova.protocol.encode(nova.protocol.CaptainCreateParams { launch_id: p.id.clone(), ..c.clone() }))?
+        if made.kind.text().is_empty() { made.kind = .Captain }
+        made
+    } else {
+        call_here<nova.protocol.Thread>(nova.rpc.Ctx.local("thread.create"), nova.protocol.encode(nova.protocol.ThreadCreateParams { launch_id: p.id.clone(), ..(p.thread ?? .{}) }))?
     }
+    if trimmed(th.id).is_empty() { fail internal_error("the host returned no thread") }
+    if th.title.is_empty() { th.title = p.title.clone() }
+    th
+}
+
+/// A short name for a sandbox, from the launch's title.
+priv fn launch_sandbox_name(provider: nova.protocol.SandboxProviderID, title: str) -> str {
+    let out = ""
+    for c in std.text.lower(title).chars() {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { out.push_char(c) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    if out.is_empty() { return "nova-${provider.text()}" }
+    let n = std.num.min<u64>(out.len(), 24)
+    while n > 0 && out[..n].ends_with("-") { n -= 1 }
+    out[..n].clone()
+}
+
+priv fn misses_branch(e: nova.rpc.Error) -> bool {
+    let m = std.text.lower(e.message)
+    m.contains("remote branch") || m.contains("not found in upstream") || m.contains("couldn't find remote ref") || m.contains("could not find remote branch")
+}
+
+/// Makes a sandbox, clones the project into it, and starts the thread there. [[do_launch]] deletes the
+/// sandbox if this fails.
+priv fn launch_sandboxed(p: nova.protocol.LaunchStartParams) -> nova.protocol.Thread needs { LaunchTools } fails { nova.rpc.Error } {
+    let (host, project_id, branch) = if p.captain is .Some(c) { (c.host_id.clone(), c.project_id.clone(), c.branch.clone()) } else {
+        let t = p.thread ?? .{}
+        (t.host_id.clone(), t.project_id.clone(), t.base_branch.clone())
+    }
+    let provider = nova.protocol.parse_cloud_provider_host_id(host) ?? .Docker
+    let project = nova.protocol.Project {}
+    if !project_id.is_empty() { project = call_here<nova.protocol.Project>(nova.rpc.Ctx.local("project.get"), nova.protocol.encode(nova.protocol.IDParams { id: project_id.clone() }))? }
+    let url = nova.protocol.project_clone_url(project)
+    if p.captain is .Some(_) && url.is_empty() { fail internal_error("selected project has no Git remote URL to clone into the sandbox") }
+
+    let made = call_here<nova.protocol.SandboxCreateResult>(nova.rpc.Ctx.local("sandbox.create"), nova.protocol.encode(nova.protocol.SandboxCreateParams {
+        provider_id: provider.clone(), name: launch_sandbox_name(provider, p.title), repo_url: url.clone(), ephemeral: true, launch_id: p.id.clone(),
+    }))?
+    let host_id = first_text([if made.host is .Some(h) { h.id.clone() } else { "" }, made.sandbox.host_id.clone()])
+    if host_id.is_empty() { fail internal_error("the sandbox has no host to connect to") }
+    setup_progress(p.id, .{ step: nova.protocol.LAUNCH_STEP_SANDBOX.clone(), detail: "Sandbox ready", phase: "done" })
+
+    let cloned: Result<nova.protocol.ProjectCloneResult, nova.rpc.Error> = .Ok(.{})
+    if !url.is_empty() {
+        cloned = try clone_for_launch(p.id, host_id, url, project.name, branch)
+        // The branch may exist only here. Then it's the remote's own default.
+        if cloned is .Err(e) { if !branch.is_empty() && misses_branch(e) { branch = ""; cloned = try clone_for_launch(p.id, host_id, url, project.name, "") } }
+    }
+    if std.tasks.scope_cancelled() { fail nova.rpc.Error.new(nova.rpc.CODE_CANCELED, "context canceled") }
+    let there: Option<nova.protocol.Project> = if cloned is .Ok(r) { r.project.clone() } else { .None }
+    let next = p.clone()
+    if p.captain is .Some(c) {
+        if cloned is .Err(e) { fail e.clone() }
+        let at = there ?? .{}
+        next.captain = .Some(.{ host_id, project_id: at.id.clone(), worktree_mode: "checkout", worktree_path: "", branch: first_text([branch, at.default_branch.clone()]), ..c.clone() })
+        return start_launched(next)?
+    }
+    let t = (p.thread ?? .{}).clone()
+    t.host_id = host_id
+    t.worktree_path = ""
+    if there is .Some(at) {
+        t.project_id = at.id.clone()
+        t.worktree_mode = "checkout"
+        t.base_branch = first_text([branch, at.default_branch.clone()])
+    } else {
+        if !t.project_id.is_empty() {
+            let detail = if cloned is .Err(e) { "Clone failed, continuing in an empty workspace: ${e.message}" } else { "No Git remote, continuing in an empty workspace" }
+            setup_progress(p.id, .{ step: nova.protocol.LAUNCH_STEP_CLONE.clone(), detail, phase: "done" })
+        }
+        t.project_id = ""
+        t.worktree_mode = "scratch"
+        t.base_branch = ""
+    }
+    next.thread = .Some(t)
+    start_launched(next)?
+}
+
+priv fn clone_for_launch(launch_id: str, host_id: str, url: str, name: str, branch: str) -> nova.protocol.ProjectCloneResult needs { nova.rpc.Methods } fails { nova.rpc.Error } {
+    call_here<nova.protocol.ProjectCloneResult>(nova.rpc.Ctx.local("project.clone"), nova.protocol.encode(nova.protocol.ProjectCloneParams {
+        host_id: host_id.clone(), remote_url: url.clone(), branch: branch.clone(), launch_id: launch_id.clone(),
+        create_project: .Some(.{ name: name.clone(), default_branch: branch.clone() }),
+    }))?
 }
 
 priv fn launch_call(method: str, params: str) -> str needs { Launches } fails { nova.store.Error, nova.rpc.Error } {

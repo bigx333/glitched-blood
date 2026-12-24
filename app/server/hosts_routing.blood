@@ -4,7 +4,7 @@
 namespace nova.server
 
 pub bundle Routing = {
-    HostTools, Launches, SubagentTools, nova.server.engine.Engine, nova.ptyhost.Terminals, nova.workspace.DriveFiles,
+    HostTools, Launches, SandboxTools, SubagentTools, nova.server.engine.Engine, nova.ptyhost.Terminals, nova.workspace.DriveFiles,
 }
 
 /// A string member of the parameters, "" when it isn't there.
@@ -289,6 +289,30 @@ priv fn reread(method: str, params: str) -> Option<str> fails { nova.rpc.Error }
     })
 }
 
+/// Whether a host is a sandbox that sleeps, or is about to.
+priv fn is_asleep(host_id: str) -> bool needs { nova.hosts.Hosts } {
+    let h = nova.hosts.Hosts.get(.{ id: host_id.clone() }) ?? return false
+    if !(h.kind is .Sandbox) { return false }
+    if h.status is .Stopped { return true }
+    if h.sandbox is .Some(m) { m.sandbox_state == nova.sandbox.STATE_STOPPED || m.sandbox_state == nova.sandbox.STATE_STOPPING } else { false }
+}
+
+/// The threads of one sleeping machine, which a look at them mustn't wake.
+priv fn threads_asleep(p: nova.protocol.ThreadListParams, host_id: str) -> nova.protocol.ThreadListResult needs { FarIndex, nova.hosts.Hosts } {
+    let out = nova.protocol.ThreadListResult {}
+    for t in sleeping_threads() {
+        if t.host_id != host_id || !matches_list(t, p) { continue }
+        out.total += 1
+        if out.total > p.offset && (p.limit <= 0 || out.threads.items.len().to_i64() < p.limit) { out.threads.items.push(t.clone()) }
+    }
+    out
+}
+
+/// Calls that send something to an agent, before which its machine has to be awake.
+priv fn sends_message(method: str) -> bool {
+    match method { "message.send" | "message.steer" | "message.edit" | "message.retry" | "message.queueSendNow" => true, _ => false }
+}
+
 /// The host a call belongs to, or "" for this one.
 priv fn target_of(method: str, params: str) -> str needs { Routing } {
     match place_of(method) {
@@ -301,7 +325,8 @@ priv fn target_of(method: str, params: str) -> str needs { Routing } {
             if !host.is_empty() && method != "worktree.ensure" { return "" }
             if !project.is_empty() {
                 let at = host_of_project(field(params, project))
-                if !at.is_empty() { return at }
+                // The threads of a sleeping sandbox are in this daemon's own list.
+                if !at.is_empty() && !(method == "thread.list" && is_asleep(at)) { return at }
             }
             if thread.is_empty() { "" } else { host_of_thread(field(params, thread)) }
         },
@@ -447,7 +472,10 @@ priv fn relay_call(host_id: str, method: str, given: str) -> str needs { Routing
             if t.kind.text().is_empty() && method.starts_with("captain.") { t.kind = if method == "captain.demote" { .Thread } else { .Captain } }
             t.host_id = host_id.clone()
             FarIndex.note_thread(t, host_id)
-            if method == "thread.archive" { settle_shadow(t.id, host_id, false, t.archived) catch { e => fail store_error(e) } }
+            if method == "thread.archive" {
+                settle_shadow(t.id, host_id, false, t.archived) catch { e => fail store_error(e) }
+                if t.archived { sleep_if_done(host_id) }
+            }
             if method == "thread.get" { if t.subagent is .Some(s) { if (try nova.store.get_subagent_state(t.id)) is .Ok(here) { t.subagent = .Some(.{ report_at: here.report_at, ..s.clone() }) } } }
             nova.protocol.encode(t)
         },
@@ -458,6 +486,10 @@ priv fn relay_call(host_id: str, method: str, given: str) -> str needs { Routing
             raw
         },
         "thread.list" | "captain.crewList" => {
+            if method == "thread.list" {
+                let h = nova.hosts.Hosts.get(.{ id: host_id.clone() }) ?? .{}
+                if nova.hosts.boat_needs_wake(h) { return nova.protocol.encode(threads_asleep(nova.rpc.decode_params<nova.protocol.ThreadListParams>(given)?, host_id)) }
+            }
             let r = relay_as<nova.protocol.ThreadListResult>(host_id, method, params)?
             r.threads.items = far_threads(r.threads.items, host_id)
             nova.protocol.encode(r)
@@ -649,6 +681,14 @@ priv fn merged(method: str, given: str, here: str) -> str needs { Routing } fail
                     if all_.threads.items.any({ x => x.id == t.id }) { all_.total -= 1 } else { all_.threads.items.push(t.clone()) }
                 }
             }
+            let p = nova.rpc.decode_params<nova.protocol.ThreadListParams>(given)?
+            for t in sleeping_threads() {
+                if all_.threads.items.any({ x => x.id == t.id }) || !matches_list(t, p) { continue }
+                all_.total += 1
+                all_.threads.items.push(t.clone())
+            }
+            all_.threads.items.sort_by { a, b => b.updated_at.unix_nanos().cmp(a.updated_at.unix_nanos()) }
+            if p.limit > 0 && all_.threads.items.len().to_i64() > p.limit { all_.threads.items.truncate(p.limit.to_u64()) }
             nova.protocol.encode(all_)
         },
         "captain.list" => {
@@ -660,6 +700,10 @@ priv fn merged(method: str, given: str, here: str) -> str needs { Routing } fail
                     if c.kind.text().is_empty() { c.kind = .Captain }
                     if !all_.captains.items.any({ x => x.id == c.id }) { all_.captains.items.push(c) }
                 }
+            }
+            for t in sleeping_threads() {
+                if t.archived || !(t.kind is .Captain) || all_.captains.items.any({ x => x.id == t.id }) { continue }
+                all_.captains.items.push(t.clone())
             }
             nova.protocol.encode(all_)
         },
@@ -735,6 +779,7 @@ priv fn lists_everything(method: str) -> bool {
 /// Moves a thread to another host.
 priv fn move_thread(params: str) -> str needs { Routing, nova.hosts.Moving } fails { nova.rpc.Error } {
     let p = nova.rpc.decode_params<nova.protocol.ThreadMoveHostParams>(params)?
+    if Launches.is_setting_up(trimmed(p.target_host_id)) { fail nova.rpc.Error { retryable: true, ..nova.rpc.Error.new(nova.rpc.CODE_CONFLICT, "this sandbox is still being set up, try again once its thread has started") } }
     if p.force_stop {
         // A turn here would go on writing into what is being moved.
         if nova.server.engine.Engine.has_active_run(p.thread_id) { nova.server.engine.Engine.stop_thread("", .{ thread_id: p.thread_id.clone(), teardown: true }) catch { e => fail store_error(e) } }
@@ -776,6 +821,7 @@ priv fn route_call(ctx: nova.rpc.Ctx, given: str) -> str needs { nova.rpc.Method
         if (try relay_as<nova.protocol.ProjectSearchGitHubResult>(host, m, with_host(params, ""))) is .Ok(r) { if r.gh_available && r.gh_authenticated { return nova.protocol.encode(r) } }
         return nova.rpc.Methods.call(ctx, params)?
     }
+    if !host.is_empty() && sends_message(m) { ready_for_message(host)? }
     if !host.is_empty() { return relay_call(host, m, if ctx.scope is .Agent { hold_agent(m, params, host)? } else { params })? }
     match try nova.rpc.Methods.call(ctx, params) {
         .Ok(here) => if lists_everything(m) { merged(m, params, here)? } else { here.clone() },

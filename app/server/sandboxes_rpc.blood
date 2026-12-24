@@ -1,0 +1,380 @@
+/// `sandbox.*`: machines for agents, asked for by a client.
+namespace nova.server
+
+/// The sandbox a call is about, as far as it is known here.
+priv struct SandboxTarget { provider: nova.protocol.SandboxProviderID, id: str, known: nova.protocol.SandboxInstance }
+
+priv fn sandbox_target(provider: nova.protocol.SandboxProviderID, sandbox_id: str, host: str) -> SandboxTarget needs { nova.store.Db } fails { nova.rpc.Error } {
+    let of = named_provider(provider)
+    let id = trimmed(sandbox_id)
+    let host_id = trimmed(host)
+    if !id.is_empty() {
+        if (try nova.store.get_sandbox(id)) is .Ok(sb) { return SandboxTarget { provider: of ?? sb.provider_id, id: sb.id.clone(), known: sb.clone() } }
+    }
+    if !host_id.is_empty() {
+        let saved = (try nova.store.get_host(host_id)).ok()
+        if saved is .Some(h) {
+            if h.sandbox is .Some(m) {
+                let at = of ?? m.provider_id
+                if id.is_empty() { id = m.sandbox_id.clone() }
+                if (try nova.store.get_sandbox(id)) is .Ok(sb) { return SandboxTarget { provider: at, id: sb.id.clone(), known: sb.clone() } }
+                return SandboxTarget { provider: at, id, known: .{ id: id.clone(), provider_id: at.clone(), host_id: h.id.clone(), name: h.name.clone() } }
+            }
+        }
+        for sb in nova.store.list_sandboxes(provider) ?? [] { if sb.host_id == host_id { return SandboxTarget { provider: sb.provider_id.clone(), id: sb.id.clone(), known: sb.clone() } } }
+    }
+    let .Some(at) = of else { fail invalid_request("sandboxId (or hostId) and providerId are required") }
+    if id.is_empty() { fail invalid_request("sandboxId (or hostId) and providerId are required") }
+    SandboxTarget { provider: at, id, known: .{ id: id.clone(), provider_id: at.clone(), host_id } }
+}
+
+priv fn named_provider(p: nova.protocol.SandboxProviderID) -> Option<nova.protocol.SandboxProviderID> { if p.text().is_empty() { .None } else { .Some(p.clone()) } }
+
+/// The answer of `sandbox.list`, after asking the provider if the caller wants that.
+priv fn list_sandboxes(p: nova.protocol.SandboxListParams) -> nova.protocol.SandboxListResult needs { SandboxTools } fails { nova.store.Error } {
+    let saved = nova.store.list_sandboxes(p.provider_id)?
+    if p.refresh {
+        if (try nova.sandbox.Sandboxes.list(p.provider_id)) is .Ok(live) {
+            for l in live { refresh_sandbox(l, saved) }
+            // A provider may leave a deleted machine out, or any other: each is asked about.
+            for sb in saved {
+                if live.any({ l => l.id == sb.id }) || !(sb.provider_id is .Boat) || sb.host_id.is_empty() || sb.state == nova.sandbox.STATE_DELETED { continue }
+                let h = nova.store.get_host(sb.host_id) ?? continue
+                if h.sandbox is .Some(_) { let _ = observe_boat(h, .None) }
+            }
+            saved = nova.store.list_sandboxes(p.provider_id) ?? saved
+        }
+    }
+    nova.protocol.SandboxListResult { sandboxes: nova.protocol.List.made(saved) }
+}
+
+/// Saves how the provider says a sandbox is.
+priv fn refresh_sandbox(live: nova.protocol.SandboxInstance, saved: Vec<nova.protocol.SandboxInstance>) needs { SandboxTools } {
+    let sb = live.clone()
+    if saved.find_index({ s => s.id == live.id }) is .Some(i) {
+        let old = saved[i]
+        if sb.provider_id is .Boat && !old.host_id.is_empty() {
+            // The listing has the machine's own address, not that of its daemon.
+            if (try nova.store.get_host(old.host_id)) is .Ok(h) { if h.sandbox is .Some(_) { let _ = observe_boat(h, .Some(sb)); return } }
+        }
+        if sb.host_id.is_empty() { sb.host_id = old.host_id.clone() }
+        if sb.name.is_empty() { sb.name = old.name.clone() }
+    }
+    if sb.host_id.is_empty() { sb.host_id = sandbox_host(sb.provider_id, sb.id) }
+    if (try nova.store.upsert_sandbox(sb)) is .Ok(kept) { let _ = save_sandbox_host(kept, HostNews {}) }
+}
+
+priv fn create_label(provider: nova.protocol.SandboxProviderID) -> str {
+    match provider { .Docker => "Starting Docker container", .Boat => "Creating cloud VM", _ => "Creating sandbox" }
+}
+
+/// Deletes a sandbox that couldn't be set up. What a launch has claimed the launch deletes, and a
+/// cancelled task can't, so a job does it then.
+priv fn drop_sandbox(sb: nova.protocol.SandboxInstance) needs { Jobs, Launches, SandboxIo } {
+    if std.tasks.scope_cancelled() {
+        if !Launches.is_setting_up(sb.host_id) { Jobs.add(.DropSandbox(sb.clone())) }
+        return
+    }
+    let _ = (try nova.sandbox.Sandboxes.delete(sb.provider_id, sb.id)).ok()
+    nova.hosts.HostSecrets.delete(sb.host_id)
+}
+
+/// Cleans up after a sandbox that didn't come up, or keeps it with the error for the user to see.
+priv fn create_failed(p: nova.protocol.SandboxCreateParams, sb: nova.protocol.SandboxInstance, why: str, message: str) -> nova.rpc.Error needs { Jobs, Launches, SandboxIo } {
+    if p.ephemeral { drop_sandbox(sb) } else { let _ = (try save_sandbox(.{ last_error: why.clone(), ..sb.clone() }, HostNews { auto_stop_idle_ms: p.auto_stop_idle_ms }, .Insert)).ok() }
+    unavailable(message)
+}
+
+priv fn create_sandbox(given: nova.protocol.SandboxCreateParams) -> nova.protocol.SandboxCreateResult needs { Jobs, SandboxTools } fails { nova.rpc.Error, nova.store.Error } {
+    let p = given.clone()
+    p.launch_id = trimmed(p.launch_id)
+    provide { LaunchSteps(p.launch_id.clone()) } { make_sandbox(p)? }
+}
+
+priv fn make_sandbox(given: nova.protocol.SandboxCreateParams) -> nova.protocol.SandboxCreateResult needs { Jobs, SandboxTools, nova.sandbox.Progress } fails { nova.rpc.Error, nova.store.Error } {
+    let p = given.clone()
+    let made = nova.sandbox.Sandboxes.create(p) catch {
+        e => {
+            setup_progress(p.launch_id, .{ step: "create_sandbox", label: create_label(p.provider_id), phase: "error", error: e.message.clone() })
+            fail sandbox_error(e)
+        },
+    }
+    let sb = filled(made, p.provider_id, "", "")
+    if trimmed(sb.name).is_empty() { sb.name = first_text([p.name.clone(), "${sb.provider_id.text()}-${sb.id}"]) }
+    Launches.claim_host(p.launch_id, sb)
+    if p.provider_id is .Docker && p.auto_stop_idle_ms == 0 { if (try nova.store.get_preferences()) is .Ok(prefs) { p.auto_stop_idle_ms = prefs.effective_docker_auto_sleep_idle_ms() } }
+
+    let news = HostNews { ephemeral: p.ephemeral, auto_stop_idle_ms: p.auto_stop_idle_ms }
+    if !p.skip_bootstrap {
+        sb = wait_running(sb) catch { e => fail create_failed(p, e.sandbox, e.why, "sandbox ${e.sandbox.id} failed to reach running state: ${e.why}") }
+        let d = set_up_daemon(sb, "") catch { e => fail create_failed(p, sb, e.error.message, "sandbox ${sb.id} started, but ${after_start(e)}") }
+        news.endpoint = .Some(d.endpoint)
+        news.has_token = true
+    } else { news.endpoint = known_endpoint(sb) }
+    let saved = save_sandbox(sb, news, .Insert) catch {
+        e => {
+            if p.ephemeral { drop_sandbox(sb) }
+            fail e
+        },
+    }
+    if news.has_token && saved.host is .Some(_) {
+        let step = nova.protocol.SetupProgressDelta { step: "connect_host", label: "Connecting to sandbox" }
+        setup_progress(p.launch_id, .{ detail: "Opening RPC & event stream…", phase: "running", ..step.clone() })
+        match try nova.hosts.Hosts.connect(saved.sandbox.host_id) {
+            .Ok(h) => {
+                saved.host = .Some(h.clone())
+                setup_progress(p.launch_id, .{ detail: "Connected", phase: "done", ..step.clone() })
+            },
+            .Err(e) => {
+                let why = e.to_rpc().message
+                setup_progress(p.launch_id, .{ detail: why.clone(), phase: "error", error: why, ..step.clone() })
+            },
+        }
+    }
+    if saved.host is .Some(h) { SandboxUse.touch(h.id, nova.protocol.Time.now()) }
+    nova.protocol.SandboxCreateResult { sandbox: saved.sandbox, host: saved.host }
+}
+
+priv fn start_sandbox(t: SandboxTarget) -> nova.protocol.SandboxInstance needs { SandboxTools } fails { nova.rpc.Error, nova.store.Error } {
+    let state = t.known.state.clone()
+    if t.provider is .Boat && !t.known.host_id.is_empty() && (state == nova.sandbox.STATE_STOPPED || state == nova.sandbox.STATE_STOPPING || state == nova.sandbox.STATE_STARTING) {
+        if (try nova.store.get_host(t.known.host_id)) is .Ok(h) {
+            if h.has_token && h.sandbox is .Some(_) {
+                // The same way as a message that waits for the machine.
+                let _ = nova.hosts.Hosts.connect(h.id) catch { e => fail e.to_rpc() }
+                return nova.store.get_sandbox(t.id)?
+            }
+        }
+    }
+    let started: SavedSandbox = provide { nova.sandbox.Progress.None } { with_sandbox(t.id) { => start_held(t)? }? }
+    // Connecting takes the host's lock, which comes before the sandbox's.
+    let host_id = started.sandbox.host_id.clone()
+    if !host_id.is_empty() {
+        if started.host is .Some(h) { if h.has_token { let _ = (try nova.hosts.Hosts.connect(host_id)).ok() } }
+        SandboxUse.touch(host_id, nova.protocol.Time.now())
+    }
+    started.sandbox
+}
+
+priv fn start_held(t: SandboxTarget) -> SavedSandbox needs { SandboxTools, nova.sandbox.Progress } fails { nova.rpc.Error, nova.store.Error } {
+    // Someone else may have started it while this waited.
+    let old = nova.store.get_sandbox(t.id) ?? t.known
+    let made = nova.sandbox.Sandboxes.start(t.provider, t.id) catch { e => fail sandbox_error(e) }
+    let sb = filled(made, t.provider, first_text([old.host_id.clone(), sandbox_host(t.provider, t.id)]), old.name)
+    if sb.state.is_empty() { sb.state = nova.sandbox.STATE_RUNNING.clone() }
+    let news = HostNews { threads: .Some([]) }
+    sb = wait_running(sb) catch {
+        e => {
+            let _ = (try save_sandbox(.{ last_error: e.why.clone(), ..e.sandbox.clone() }, news, .Update)).ok()
+            fail unavailable("sandbox ${e.sandbox.id} failed to reach running state: ${e.why}")
+        },
+    }
+    let has_secret = if nova.hosts.HostSecrets.lookup(sb.host_id) is .Some(s) { !s.token.is_empty() } else { false }
+    if old.state == nova.sandbox.STATE_RUNNING && has_secret && (try nova.hosts.Hosts.probe(sb.host_id)) is .Ok(_) {
+        // Its daemon answers. The provider's address is the machine's, not the daemon's.
+        news.has_token = true
+        if !old.http_url.is_empty() { sb.http_url = old.http_url.clone() }
+        if !old.ws_url.is_empty() { sb.ws_url = old.ws_url.clone() }
+    } else {
+        let d = set_up_daemon(sb, "") catch {
+            e => {
+                let _ = (try save_sandbox(.{ last_error: e.error.message.clone(), ..sb.clone() }, news, .Update)).ok()
+                fail unavailable("sandbox ${sb.id} started, but ${after_start(e)}")
+            },
+        }
+        news.endpoint = .Some(d.endpoint)
+        news.has_token = true
+    }
+    save_sandbox(sb, news, .Update)?
+}
+
+priv fn stop_sandbox(t: SandboxTarget, asked_host: str) needs { SandboxTools } fails { nova.rpc.Error, nova.store.Error } {
+    let host_id = first_text([t.known.host_id.clone(), trimmed(asked_host), sandbox_host(t.provider, t.id)])
+    let threads = threads_there(host_id)
+    if t.provider is .Boat {
+        if (try nova.store.get_host(host_id)) is .Ok(h) {
+            if h.sandbox is .Some(m) {
+                if m.sandbox_id == t.id && m.provider_id is .Boat { put_to_sleep(h, .Some(threads ?? last_threads(host_id)))?; return }
+            }
+        }
+    }
+    let _ = (try nova.hosts.Hosts.disconnect(host_id)).ok()
+    let stopped = nova.sandbox.Sandboxes.stop(t.provider, t.id) catch { e => fail sandbox_error(e) }
+    let sb = filled(stopped, t.provider, host_id, t.known.name)
+    if sb.state.is_empty() { sb.state = nova.sandbox.STATE_STOPPED.clone() }
+    let saved = save_sandbox(sb, HostNews { threads: threads.clone() }, .Update)?
+    for th in threads ?? [] { FarIndex.note_thread(th, saved.sandbox.host_id) }
+}
+
+/// Copies a sandbox. A copy that doesn't come up is deleted, so that nobody pays for it.
+priv fn fork_sandbox(t: SandboxTarget, name: str) -> nova.protocol.SandboxCreateResult needs { SandboxTools } fails { nova.rpc.Error, nova.store.Error } {
+    let made = nova.sandbox.Sandboxes.fork(t.provider, t.id, name) catch { e => fail sandbox_error(e) }
+    let sb = filled(made, t.provider, "", first_text([name.clone(), "${t.known.name}-fork-${made.id}"]))
+    let up = try { provide { nova.sandbox.Progress.None } { set_up_fork(sb)? } } catch {
+        why => {
+            let _ = (try nova.sandbox.Sandboxes.delete(sb.provider_id, sb.id)).ok()
+            fail why
+        },
+    }
+    let saved = save_sandbox(up.0, HostNews { endpoint: .Some(up.1), has_token: true }, .Insert)?
+    if saved.host is .Some(_) {
+        if (try nova.hosts.Hosts.connect(saved.sandbox.host_id)) is .Ok(h) { saved.host = .Some(h.clone()) }
+        SandboxUse.touch(saved.sandbox.host_id, nova.protocol.Time.now())
+    }
+    nova.protocol.SandboxCreateResult { sandbox: saved.sandbox, host: saved.host }
+}
+
+/// The copy has the disk of the original, but no daemon that runs and none of its tokens.
+priv fn set_up_fork(given: nova.protocol.SandboxInstance) -> (nova.protocol.SandboxInstance, nova.sandbox.EndpointInfo) needs { SandboxTools, nova.sandbox.Progress } fails { nova.rpc.Error } {
+    let sb = given.clone()
+    if sb.state != nova.sandbox.STATE_RUNNING { sb = wait_running(sb) catch { e => fail unavailable("forked sandbox ${given.id} failed to boot: ${e.why}") } }
+    let d = set_up_daemon(sb, "") catch {
+        e => fail unavailable("forked sandbox ${sb.id} ${match e.stage { .Creds => "failed to resolve credentials", .Token => "failed to generate host token", .Boot => "failed to bootstrap novad" }}: ${e.error.message}"),
+    }
+    (sb, d.endpoint)
+}
+
+/// Where to watch a sandbox's screen. One that sleeps is started for it.
+priv fn stream_of(t: SandboxTarget, asked: str) -> nova.protocol.SandboxStreamURLResult needs { SandboxTools } fails { nova.rpc.Error } {
+    let surface = first_text([std.text.lower(trimmed(asked)), "desktop"])
+    if state_of(t.known.state) == nova.sandbox.STATE_STOPPED {
+        if (try nova.sandbox.Sandboxes.start(t.provider, t.id)) is .Ok(sb) { provide { nova.sandbox.Progress.None } { let _ = (try wait_running(filled(sb, t.provider, t.known.host_id, t.known.name))).ok() } }
+    }
+    let url = nova.sandbox.Sandboxes.stream_url(t.provider, t.id, surface) catch { e => fail sandbox_error(e) }
+    if !t.known.host_id.is_empty() { SandboxUse.touch(t.known.host_id, nova.protocol.Time.now()) }
+    nova.protocol.SandboxStreamURLResult { url, surface, sandbox_id: t.id.clone() }
+}
+
+/// Only boat.dev has a sign-in. It is meant when no provider is named.
+priv fn sign_in_provider(p: nova.protocol.SandboxProviderID) -> nova.protocol.SandboxProviderID fails { nova.rpc.Error } {
+    if p.text().is_empty() || p is .Boat { return .Boat }
+    fail nova.rpc.Error.new(nova.rpc.CODE_UNSUPPORTED, "sandbox operation not supported by provider: ${p.text()} does not support OAuth sign-in")
+}
+
+priv fn sign_in_result(st: nova.sandbox.BoatOAuthStatus) -> str {
+    nova.protocol.encode(nova.protocol.SandboxOAuthStatusResult {
+        provider_id: .Boat, client_configured: st.client_configured, connected: st.connected, revoked: st.revoked, pending: st.pending, flow_id: st.flow_id,
+        mode: st.mode.clone(), auth_url: st.auth_url.clone(), verification_uri: st.verification_uri.clone(), user_code: st.user_code.clone(),
+        code_expires_at: st.code_expires_at, interval_seconds: st.interval_seconds, redirect_uri: st.redirect_uri.clone(), login: st.login.clone(),
+        email: st.email.clone(), expires_at: st.expires_at, last_error: st.last_error.clone(),
+    })
+}
+
+priv fn sandbox_call(method: str, params: str) -> str needs { Jobs, SandboxTools } fails { nova.rpc.Error, nova.sandbox.Error, nova.store.Error } {
+    match method {
+        "sandbox.providers" => nova.protocol.encode(nova.protocol.SandboxProvidersResult { providers: nova.protocol.List.made(nova.sandbox.Sandboxes.providers()) }),
+        "sandbox.setCredentials" => {
+            let p = nova.rpc.decode_params<nova.protocol.SandboxSetCredentialsParams>(params)?
+            let st = nova.sandbox.Sandboxes.set_credentials(p)?
+            hint(nova.protocol.TABLE_SANDBOXES, .Update, p.provider_id.text(), .{})
+            nova.protocol.encode(st)
+        },
+        "sandbox.deleteCredentials" => {
+            let p = nova.rpc.decode_params<nova.protocol.SandboxDeleteCredentialsParams>(params)?
+            nova.sandbox.Sandboxes.delete_credentials(p.provider_id)?
+            hint(nova.protocol.TABLE_SANDBOXES, .Update, p.provider_id.text(), .{})
+            ok_result()
+        },
+        "sandbox.testCredentials" => {
+            let c = nova.sandbox.Sandboxes.test_credentials(nova.rpc.decode_params<nova.protocol.SandboxTestCredentialsParams>(params)?)?
+            if c.error is .Some(e) {
+                if e.kind is .ProviderNotFound { fail e.clone() }
+                if c.status.error.is_empty() { c.status.error = e.message.clone() }
+            }
+            nova.protocol.encode(c.status)
+        },
+        "sandbox.list" => nova.protocol.encode(list_sandboxes(nova.rpc.decode_params<nova.protocol.SandboxListParams>(params)?)?),
+        "sandbox.create" => nova.protocol.encode(create_sandbox(nova.rpc.decode_params<nova.protocol.SandboxCreateParams>(params)?)?),
+        "sandbox.start" => {
+            let p = nova.rpc.decode_params<nova.protocol.SandboxActionParams>(params)?
+            nova.protocol.encode(start_sandbox(sandbox_target(p.provider_id, p.sandbox_id, p.host_id)?)?)
+        },
+        "sandbox.stop" => {
+            let p = nova.rpc.decode_params<nova.protocol.SandboxActionParams>(params)?
+            stop_sandbox(sandbox_target(p.provider_id, p.sandbox_id, p.host_id)?, p.host_id)?
+            ok_result()
+        },
+        "sandbox.delete" => {
+            let p = nova.rpc.decode_params<nova.protocol.SandboxActionParams>(params)?
+            let t = sandbox_target(p.provider_id, p.sandbox_id, p.host_id)?
+            let host_id = first_text([t.known.host_id.clone(), trimmed(p.host_id), sandbox_host(t.provider, t.id)])
+            check_no_captains(host_id)?
+            delete_sandbox(t.provider, t.id, host_id)?
+            ok_result()
+        },
+        "sandbox.fork" => {
+            let p = nova.rpc.decode_params<nova.protocol.SandboxForkParams>(params)?
+            nova.protocol.encode(fork_sandbox(sandbox_target(p.provider_id, p.sandbox_id, p.host_id)?, p.name)?)
+        },
+        "sandbox.snapshotCreate" => {
+            let p = nova.rpc.decode_params<nova.protocol.SandboxSnapshotCreateParams>(params)?
+            let t = sandbox_target(p.provider_id, p.sandbox_id, p.host_id)?
+            nova.protocol.encode(nova.sandbox.Sandboxes.create_snapshot(t.provider, t.id, p.name)?)
+        },
+        "sandbox.snapshotList" => {
+            let p = nova.rpc.decode_params<nova.protocol.SandboxSnapshotListParams>(params)?
+            nova.protocol.encode(nova.protocol.SandboxSnapshotListResult { snapshots: nova.protocol.List.made(nova.sandbox.Sandboxes.list_snapshots(p.provider_id)?) })
+        },
+        "sandbox.snapshotDelete" => {
+            let p = nova.rpc.decode_params<nova.protocol.SandboxSnapshotDeleteParams>(params)?
+            nova.sandbox.Sandboxes.delete_snapshot(named_provider(p.provider_id) ?? .Boat, p.name)?
+            ok_result()
+        },
+        "sandbox.streamUrl" => {
+            let p = nova.rpc.decode_params<nova.protocol.SandboxStreamURLParams>(params)?
+            nova.protocol.encode(stream_of(sandbox_target(p.provider_id, p.sandbox_id, p.host_id)?, p.surface)?)
+        },
+        "sandbox.oauthStart" => {
+            let p = nova.rpc.decode_params<nova.protocol.SandboxOAuthStartParams>(params)?
+            let _ = sign_in_provider(p.provider_id)?
+            sign_in_result(nova.sandbox.BoatAuth.start(.{
+                mode: p.mode.clone(), email: p.email.clone(), client_id: p.client_id.clone(), client_secret: p.client_secret.clone(), base_url: p.base_url.clone(), org: p.org.clone(),
+                redirect_uri: p.redirect_uri.clone(),
+            })?)
+        },
+        "sandbox.oauthComplete" => {
+            let p = nova.rpc.decode_params<nova.protocol.SandboxOAuthCompleteParams>(params)?
+            let _ = sign_in_provider(p.provider_id)?
+            let st = nova.sandbox.BoatAuth.complete(.{ state: p.state.clone(), code: p.code.clone(), error: p.error.clone(), error_description: p.error_description.clone() })?
+            hint(nova.protocol.TABLE_SANDBOXES, .Update, "boat", .{})
+            sign_in_result(st)
+        },
+        "sandbox.oauthStatus" => {
+            let _ = sign_in_provider(nova.rpc.decode_params<nova.protocol.SandboxOAuthStatusParams>(params)?.provider_id)?
+            sign_in_result(nova.sandbox.BoatAuth.status())
+        },
+        "sandbox.oauthDisconnect" => {
+            let _ = sign_in_provider(nova.rpc.decode_params<nova.protocol.SandboxOAuthDisconnectParams>(params)?.provider_id)?
+            nova.sandbox.BoatAuth.disconnect()?
+            hint(nova.protocol.TABLE_SANDBOXES, .Update, "boat", .{})
+            ok_result()
+        },
+        "sandbox.exec" => {
+            let p = nova.rpc.decode_params<nova.protocol.SandboxExecParams>(params)?
+            let t = sandbox_target(p.provider_id, p.sandbox_id, p.host_id)?
+            nova.protocol.encode(nova.sandbox.Sandboxes.exec(t.provider, t.id, p)?)
+        },
+        _ => fail unknown_method(method),
+    }
+}
+
+/// `sandbox.*`.
+pub layer SandboxRpc: nova.rpc.Methods needs { nova.rpc.Methods, Jobs, SandboxTools } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_calls(mut r, ["sandbox.oauthStatus"], [])
+        register_slow(mut r, ["sandbox.providers", "sandbox.testCredentials", "sandbox.list", "sandbox.snapshotList", "sandbox.streamUrl", "sandbox.exec"], [
+            "sandbox.setCredentials", "sandbox.deleteCredentials", "sandbox.create", "sandbox.start", "sandbox.stop", "sandbox.delete", "sandbox.fork",
+            "sandbox.snapshotCreate", "sandbox.snapshotDelete", "sandbox.oauthStart", "sandbox.oauthComplete", "sandbox.oauthDisconnect",
+        ])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        if !ctx.method.starts_with("sandbox.") { return nova.rpc.Methods.call(ctx, params)? }
+        try { sandbox_call(ctx.method, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            nova.sandbox.Error { kind, message, status, code } => fail sandbox_error(nova.sandbox.Error { kind, message, status, code }),
+            e => fail store_error(e),
+        }
+    }
+    ..
+}

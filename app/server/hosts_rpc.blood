@@ -155,9 +155,11 @@ pub layer FarIndex.Live: FarIndex {
 
 /// Passes on what happens on a peer, and says how busy this daemon is.
 pub layer DaemonHostHooks: nova.hosts.HostHooks needs {
-    FarIndex, Launches, nova.ptyhost.Terminals, nova.server.engine.Engine, nova.server.engine.Realtime, nova.store.Db,
+    Jobs, SandboxIo, nova.ptyhost.Terminals, nova.server.engine.Engine,
 } {
     fn event(ev: nova.protocol.RealtimeEvent) { publish_far_event(ev) }
+    fn wake_sandbox(h: nova.protocol.Host) -> nova.protocol.Host fails { nova.hosts.Error } { wake_host(h)? }
+    fn proxy_activity(host_id: str, method: str) { if !nova.hosts.is_passive_method(method) { SandboxUse.touch(host_id, nova.protocol.Time.now()) } }
     fn local_status() -> nova.hosts.LocalStatus {
         let running: i64 = 0
         for t in nova.ptyhost.Terminals.list("") ?? [] { if t.running { running += 1 } }
@@ -167,14 +169,20 @@ pub layer DaemonHostHooks: nova.hosts.HostHooks needs {
 
 /// The peer numbers its events by its own log. Without the number none is taken for an old one of
 /// this daemon's, and no client's place in this log moves.
-priv fn publish_far_event(given: nova.protocol.RealtimeEvent) needs { FarIndex, Launches, nova.server.engine.Realtime, nova.store.Db } {
+priv fn publish_far_event(given: nova.protocol.RealtimeEvent) needs { FarIndex, Jobs, Launches, SandboxUse, nova.server.engine.Realtime, nova.store.Db } {
     let ev = given.clone()
+    let gone: Option<Job> = .None
     if ev.hint is .Some(given_hint) {
         let h = given_hint.clone()
         // Launches of another daemon belong to its own clients.
         if h.table == nova.protocol.TABLE_LAUNCHES { return }
         h.seq = 0
-        if h.table == nova.protocol.TABLE_THREADS && h.op is .Delete { FarIndex.forget(.Thread, trimmed(h.entity_id)) }
+        let host_id = if h.scopes.host_id == "local" { "" } else { trimmed(h.scopes.host_id) }
+        if h.table == nova.protocol.TABLE_THREADS && h.op is .Delete {
+            let id = trimmed(h.entity_id)
+            FarIndex.forget(.Thread, id)
+            if !host_id.is_empty() { gone = .Some(.FarThreadGone { host_id, thread_id: id }) }
+        } else if !host_id.is_empty() && shows_use(h) { SandboxUse.touch(host_id, nova.protocol.Time.now()) }
         ev.hint = .Some(h)
     }
     if ev.delta is .Some(given_delta) {
@@ -182,10 +190,26 @@ priv fn publish_far_event(given: nova.protocol.RealtimeEvent) needs { FarIndex, 
         if d.kind is .Launch { return }
         if d.setup_progress is .Some(step) { if Launches.set_step(step.launch_id, step) { return } }
         d.seq = 0
+        if !d.host_id.is_empty() && d.host_id != "local" && is_work(d.kind) { SandboxUse.touch(d.host_id, nova.protocol.Time.now()) }
         if d.notification is .Some(n) { if !d.host_id.is_empty() && d.host_id != "local" { let _ = (try nova.store.create_notification(n.notification)).ok() } }
         ev.delta = .Some(d)
     }
     nova.server.engine.Realtime.publish(ev)
+    // It may have been the last thread of a sandbox.
+    if gone is .Some(j) { Jobs.add(j) }
+}
+
+/// Whether a change on another host means that it is in use.
+priv fn shows_use(h: nova.protocol.HintEvent) -> bool {
+    if h.op is .Delete { return false }
+    match h.table { "threads" | "runs" | "messages" | "turn_items" | "runtime_requests" | "queued_messages" => true, _ => false }
+}
+
+priv fn is_work(k: nova.protocol.DeltaKind) -> bool {
+    match k {
+        .RunStart | .RunEnd | .TurnStart | .TurnEnd | .TextDelta | .ReasoningDelta | .ToolActivity | .CommandOutput | .RuntimeRequest | .TerminalData | .TerminalExit | .AutomationRun => true,
+        _ => false,
+    }
 }
 
 // --- host.* ---
@@ -197,18 +221,34 @@ priv fn host_changed(h: nova.protocol.Host, op: nova.protocol.HintOp) -> str nee
     nova.protocol.encode(h)
 }
 
-priv fn host_call(method: str, params: str) -> str needs { HostTools } fails { nova.hosts.Error, nova.rpc.Error } {
+/// Forgets a host, and deletes its sandbox if the caller wants that.
+priv fn remove_host(p: nova.protocol.HostRemoveParams) needs { SandboxTools } fails { nova.hosts.Error, nova.rpc.Error } {
+    let sandbox: Option<nova.protocol.HostSandboxMeta> = .None
+    if (try nova.hosts.Hosts.get(.{ id: p.id.clone() })) is .Ok(h) {
+        if h.kind is .Sandbox { check_no_captains(h.id)? }
+        if p.delete_sandbox { sandbox = h.sandbox.clone() }
+    }
+    nova.hosts.Hosts.remove(p.id)?
+    FarIndex.forget_host(p.id)
+    SandboxUse.forget(p.id)
+    if sandbox is .Some(m) {
+        if !m.sandbox_id.is_empty() {
+            let _ = (try nova.sandbox.Sandboxes.delete(m.provider_id, m.sandbox_id)).ok()
+            nova.store.delete_sandbox(m.sandbox_id) ?? ()
+            sandbox_hint(.Delete, m.sandbox_id, p.id)
+        }
+    }
+    host_hint(.Delete, p.id)
+}
+
+priv fn host_call(method: str, params: str) -> str needs { SandboxTools } fails { nova.hosts.Error, nova.rpc.Error } {
     match method {
         "host.list" => nova.protocol.encode(nova.protocol.HostListResult { hosts: nova.protocol.List.made(nova.hosts.Hosts.list(nova.rpc.decode_params<nova.protocol.HostListParams>(params)?)?) }),
         "host.get" => nova.protocol.encode(nova.hosts.Hosts.get(nova.rpc.decode_params<nova.protocol.HostGetParams>(params)?)?),
         "host.add" => host_changed(nova.hosts.Hosts.add(nova.rpc.decode_params<nova.protocol.HostAddParams>(params)?)?, .Insert),
         "host.update" => host_changed(nova.hosts.Hosts.update(nova.rpc.decode_params<nova.protocol.HostUpdateParams>(params)?)?, .Update),
         "host.remove" => {
-            let p = nova.rpc.decode_params<nova.protocol.HostRemoveParams>(params)?
-            if p.delete_sandbox { fail nova.rpc.Error.new(nova.rpc.CODE_UNSUPPORTED, "not implemented: deleting a host's sandbox") }
-            nova.hosts.Hosts.remove(p.id)?
-            FarIndex.forget_host(p.id)
-            hint(nova.protocol.TABLE_HOSTS, .Delete, p.id, .{ host_id: p.id.clone() })
+            remove_host(nova.rpc.decode_params<nova.protocol.HostRemoveParams>(params)?)?
             ok_result()
         },
         "host.test" => {
@@ -243,7 +283,7 @@ priv fn redeem_far(p: FarRedeemParams, address: str) -> str needs { HostTools } 
 }
 
 /// `host.*`, over [[PairingRpc]].
-pub layer HostRpc: nova.rpc.Methods needs { nova.rpc.Methods, HostTools } {
+pub layer HostRpc: nova.rpc.Methods needs { nova.rpc.Methods, SandboxTools } {
     fn register(mut r: nova.rpc.Registry) {
         register_calls(mut r, ["host.get"], [])
         register_slow(mut r, ["host.list", "host.test", "host.discoverTailscale"], ["host.add", "host.update", "host.remove", "host.connect", "host.disconnect"])
