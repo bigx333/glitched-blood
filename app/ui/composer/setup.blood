@@ -1,0 +1,607 @@
+/// What a prompt runs with: machine, project, working tree, branch, model, effort, speed and
+/// permissions. Every composer has a `Setup`, and so has the New Captain dialog; its pickers are
+/// in `launch_bar.blood`, `model_picker.blood` and `access.blood`.
+namespace nova.ui.composer
+
+/// Where a new thread works.
+@derive(Copy, Eq, Show)
+pub enum RunOn {
+    /// Not chosen, because there is no project to choose for
+    Unset,
+    /// A new worktree on a new branch
+    Worktree,
+    /// The project's own checkout
+    Checkout,
+    /// A worktree that exists already
+    Existing,
+    /// An empty folder without a project
+    Scratch,
+}
+
+/// The mode's name on the wire.
+pub fn RunOn.text(r: RunOn) -> str {
+    match r { .Unset => "", .Worktree => "worktree", .Checkout => "checkout", .Existing => "existing_worktree", .Scratch => "scratch" }
+}
+
+pub struct Setup {
+    /// The thread it belongs to, or `""` for one that is to be made
+    pub thread_id: str = ""
+    pub provider_id: str = ""
+    pub model_id: str = ""
+    pub effort: nova.protocol.ReasoningEffort = .Medium
+    pub speed: nova.protocol.ModelSpeed = .Standard
+    pub permission: nova.protocol.PermissionMode = .Supervised
+    pub folder_id: str = ""
+    pub tag_ids: Vec<str> = []
+    /// `""` is the hub's own machine
+    pub host_id: str = ""
+    /// `""` is no project
+    pub project_id: str = ""
+    pub run_on: RunOn = .Worktree
+    pub worktree_path: str = ""
+    /// The branch a new worktree starts from
+    pub branch: str = "main"
+
+    // What the user chose; the rest follows the thread and the preferences.
+    pub picked_model: bool = false
+    pub picked_access: bool = false
+    pub picked_speed: bool = false
+    pub picked_branch: bool = false
+    /// The user wants no project, though the machine has some
+    pub no_project: bool = false
+
+    // How the pickers behave, for the New Captain dialog.
+    pub require_project: bool = false
+    pub hide_access: bool = false
+    /// Picking permissions here leaves the default ones in the preferences alone
+    pub keep_default_access: bool = false
+
+    // The pickers.
+    pub pop: Popover = Popover {}
+    pub custom_path: bool = false
+    /// The provider whose models the picker lists
+    pub family: str = ""
+    pub slider: Slider = Slider {}
+    /// When these last changed, on the clock of `motion_ns`; 0 for never
+    pub speed_at: u64 = 0
+    pub access_at: u64 = 0
+
+    /// The providers on the host, as `sync` last found them
+    pub groups: Vec<ProviderGroup> = []
+    priv ready: bool = false
+    priv seen: u64 = 0
+    priv seen_host: str = ""
+    pub branches: Map<str, nova.protocol.GitBranchesResult> = Map.new()
+    priv branches_failed: Set<str> = Set.new()
+    priv branches_asked: str = ""
+    priv providers_asked: Set<str> = Set.new()
+}
+
+/// How long the card answers to a change of permissions
+pub const ACCESS_NS: u64 = 750_000_000
+
+@derive(Eq)
+pub enum SetupMsg {
+    Nothing,
+    /// A machine or sandbox was picked
+    Host(str),
+    /// A project was picked, or `""` for none
+    Project(str),
+    RunOn { mode: RunOn, path: str },
+    /// Shows or hides the field for a worktree's path
+    CustomPath,
+    Path(str),
+    /// Asks the Mac for a worktree's folder
+    Browse,
+    Browsed(Option<str>),
+    BaseBranch(str),
+    AddProject,
+    ManageSandboxes,
+
+    /// What opens and closes the pickers
+    Pop(PopoverMsg),
+    Family(str),
+    Model { provider_id: str, model_id: str },
+    Effort(str),
+    Slide(SlideEvent),
+    Speed(nova.protocol.ModelSpeed),
+    Access(nova.protocol.PermissionMode),
+    ProbeModels,
+
+    Branches { key: str, reply: Result<nova.protocol.GitBranchesResult, nova.ui.backend.CallError> },
+    Providers { host_id: str, reply: Result<nova.protocol.ProviderListResult, nova.ui.backend.CallError> },
+    Probed { host_id: str, reply: Result<nova.protocol.ProviderListResult, nova.ui.backend.CallError> },
+}
+
+@derive(Eq)
+pub enum SetupJob {
+    Browse,
+    Branches { key: str, params: nova.protocol.GitStatusParams },
+    Providers(str),
+    Probe { host_id: str, remote: bool },
+    /// Tells the hub what was picked for a thread. The original reports no failure either
+    Update(nova.protocol.ThreadUpdateParams),
+}
+
+/// A setup for a thread, or for a new one with `""`.
+pub fn Setup.new(app: nova.ui.state.AppState, thread_id: str) -> Setup {
+    let s = Setup { thread_id: thread_id.clone() }
+    s.resolve(app)
+    if thread_id == "" { s.fit_project(app, true) }
+    s
+}
+
+pub fn Setup.is_captain(s: Setup, app: nova.ui.state.AppState) -> bool { s.thread_id != "" && app.find_thread(s.thread_id) is .Some(t) && t.kind == .Captain }
+
+/// The machine the prompt runs on.
+pub fn Setup.host(s: Setup, app: nova.ui.state.AppState) -> str {
+    if s.thread_id != "" && app.find_thread(s.thread_id) is .Some(t) && t.host_id != "" { return t.host_id.clone() }
+    s.host_id.clone()
+}
+
+/// Fills in what the user hasn't chosen from the thread, the preferences and what the machine has.
+/// Runs again whenever those change: providers can answer long after the composer shows.
+pub fn Setup.resolve(mut s: Setup, app: nova.ui.state.AppState) {
+    let thread: Option<nova.protocol.Thread> = match app.find_thread(s.thread_id) { .Some(t) => .Some(t.to_owned()), .None => .None }
+    let prefs = app.preferences
+    if !s.ready {
+        s.ready = true
+        s.provider_id = prefs.default_provider_id.clone()
+        s.model_id = prefs.default_model_id.clone()
+        if prefs.default_effort != .Default { s.effort = prefs.default_effort.clone() }
+        if prefs.default_permissions.text() != "" { s.permission = prefs.default_permissions.clone() }
+        if thread is .Some(t) {
+            if t.provider_id != "" { s.provider_id = t.provider_id.clone() }
+            if t.model_id != "" { s.model_id = t.model_id.clone() }
+            if t.effort != .Default { s.effort = t.effort.clone() }
+            if t.speed != .Standard { s.speed = t.speed.clone() }
+            if t.folder_id != "" { s.folder_id = t.folder_id.clone() }
+            if t.tags.len() > 0 { s.tag_ids = t.tags.clone() }
+        } else if s.thread_id == "" {
+            let projects = app.projects_for_host(s.host_id)
+            if projects.len() > 0 {
+                s.project_id = projects[0].id.clone()
+                if projects[0].default_branch != "" { s.branch = projects[0].default_branch.clone() }
+            }
+        }
+    }
+    if !s.picked_access {
+        if thread is .Some(t) { if t.permission_mode.text() != "" { s.permission = t.permission_mode.clone() } }
+        else if s.thread_id == "" && prefs.default_permissions.text() != "" { s.permission = prefs.default_permissions.clone() }
+    }
+    if !s.picked_speed && s.speed == .Standard && thread is .Some(t) { s.speed = t.speed.clone() }
+    if s.is_captain(app) || s.hide_access {
+        s.permission = .FullAccess
+        s.picked_access = true
+    }
+    let host = s.host(app)
+    s.groups = groups_for_host(app, host)
+    s.seen_host = host
+    s.pick_model(app, thread)
+}
+
+/// Picks a model when there is none, or when a new thread's isn't on its machine.
+priv fn Setup.pick_model(mut s: Setup, app: nova.ui.state.AppState, thread: Option<nova.protocol.Thread>) {
+    let fresh = s.thread_id == ""
+    let known = s.groups.find_index({ g => g.id == s.provider_id }) is .Some(_)
+    if s.picked_model {
+        // A sandbox has fewer providers than the machine the model was picked for.
+        if !(fresh && nova.ui.state.is_cloud_host(s.host_id) && s.provider_id != "" && s.groups.len() > 0 && !known) { return }
+        s.picked_model = false
+    }
+    let prefs = app.preferences
+    if thread is .Some(t) {
+        if s.provider_id == "" { s.provider_id = t.provider_id.clone() }
+        if s.model_id == "" { s.model_id = t.model_id.clone() }
+    } else if fresh {
+        if s.provider_id == "" { s.provider_id = prefs.default_provider_id.clone() }
+        if s.model_id == "" { s.model_id = prefs.default_model_id.clone() }
+    }
+    if s.groups.is_empty() { return }
+    if s.model_id != "" && s.provider_id == "" { s.provider_id = provider_of(s.groups, s.model_id) }
+    let any = s.groups.find_index({ g => g.models.len() > 0 }) is .Some(_)
+    let missing = s.provider_id != "" && s.groups.find_index({ g => g.id == s.provider_id }) is .None
+    if s.model_id == "" || (fresh && ((any && !has_model(s.groups, s.provider_id, s.model_id)) || missing)) {
+        let preferred = if s.provider_id == "" { prefs.default_provider_id.clone() } else { s.provider_id.clone() }
+        if default_model(s.groups, preferred) is .Some(x) {
+            s.provider_id = x.0.clone()
+            s.model_id = x.1.clone()
+        }
+    }
+    let _ = s.fit_speed()
+}
+
+/// Goes back to the standard speed when the model has no other. Returns whether it did.
+priv fn Setup.fit_speed(mut s: Setup) -> bool {
+    if s.speed == .Standard || !has_model(s.groups, s.provider_id, s.model_id) || model_speeds(s.groups, s.provider_id, s.model_id).contains(s.speed) { return false }
+    s.speed = .Standard
+    true
+}
+
+/// Keeps a new thread's machine, project and mode together: a project the machine has, and a mode
+/// that goes with it. `first` is for a setup that was just made.
+pub fn Setup.fit_project(mut s: Setup, app: nova.ui.state.AppState, first: bool) {
+    let host = app.launch_host_id(s.host_id)
+    if host != s.host_id { s.set_host(app, host) }
+    let projects = app.projects_for_host(s.host_id)
+    if s.project_id != "" && projects.find_index({ p => p.id == s.project_id }) is .None {
+        s.project_id = ""
+        s.worktree_path = ""
+        s.picked_branch = false
+    }
+    if s.project_id == "" && projects.len() > 0 && (s.require_project || !s.no_project) {
+        s.project_id = projects[0].id.clone()
+        s.no_project = false
+        s.picked_branch = false
+    }
+    if s.project_id == "" {
+        s.run_on = if s.require_project { .Unset } else { .Scratch }
+        s.worktree_path = ""
+    } else if s.run_on == .Unset || s.run_on == .Scratch || (first && s.run_on == .Existing && s.worktree_path == "") { s.run_on = .Worktree }
+}
+
+/// Moves a new thread to another machine, with that machine's first project and a model it has.
+pub fn Setup.set_host(mut s: Setup, app: nova.ui.state.AppState, host_id: str) {
+    s.host_id = app.launch_host_id(host_id)
+    s.worktree_path = ""
+    s.custom_path = false
+    s.picked_branch = false
+    let projects = app.projects_for_host(s.host_id)
+    if projects.len() > 0 {
+        s.project_id = projects[0].id.clone()
+        s.no_project = false
+        if s.run_on == .Unset || s.run_on == .Scratch || s.run_on == .Existing { s.run_on = .Worktree }
+    } else {
+        s.project_id = ""
+        s.run_on = if s.require_project { .Unset } else { .Scratch }
+    }
+    s.groups = groups_for_host(app, s.host_id)
+    s.seen_host = s.host_id.clone()
+    if s.groups.len() > 0 && !has_model(s.groups, s.provider_id, s.model_id) {
+        s.picked_model = false
+        if default_model(s.groups, s.provider_id) is .Some(x) {
+            s.provider_id = x.0.clone()
+            s.model_id = x.1.clone()
+        }
+    } else if s.groups.is_empty() && nova.ui.state.is_cloud_host(s.host_id) && s.provider_id != "" && !nova.ui.state.is_sandbox_provider(s.provider_id) {
+        s.picked_model = false
+        s.provider_id = ""
+        s.model_id = ""
+    }
+    let _ = s.fit_speed()
+}
+
+/// Takes a project for the new thread, such as one just added.
+pub fn Setup.set_project(mut s: Setup, project_id: str) {
+    s.project_id = project_id.clone()
+    s.worktree_path = ""
+    s.custom_path = false
+    s.picked_branch = false
+    s.no_project = project_id == ""
+    if project_id == "" { s.run_on = .Scratch }
+    else if s.run_on == .Unset || s.run_on == .Scratch || s.run_on == .Existing { s.run_on = .Worktree }
+}
+
+// Projects, worktrees and branches.
+
+/// The project a new thread is for.
+pub fn Setup.project(s: Setup, app: nova.ui.state.AppState) -> Option<nova.protocol.Project> {
+    for p in app.projects_for_host(s.host_id) { if p.id == s.project_id { return .Some(p.clone()) } }
+    .None
+}
+
+/// The existing worktree that was picked, if the hub knows it.
+pub fn Setup.worktree(s: Setup, app: nova.ui.state.AppState) -> Option<nova.protocol.Worktree> {
+    if s.run_on != .Existing || nova.ui.state.trimmed(s.worktree_path) == "" { return .None }
+    for w in app.worktrees_for_project(s.project_id) { if w.path == s.worktree_path { return .Some(w.clone()) } }
+    .None
+}
+
+/// The folder whose files and branches the composer offers.
+pub fn Setup.root(s: Setup, app: nova.ui.state.AppState) -> str {
+    let path = nova.ui.state.trimmed(s.worktree_path)
+    if s.thread_id != "" && app.find_thread(s.thread_id) is .Some(t) {
+        if nova.ui.state.trimmed(t.worktree_path) != "" { return nova.ui.state.trimmed(t.worktree_path) }
+        if app.project(t.project_id) is .Some(p) && nova.ui.state.trimmed(p.root_path) != "" { return nova.ui.state.trimmed(p.root_path) }
+    }
+    if s.thread_id == "" && s.run_on == .Existing && path != "" { return path }
+    if s.project_id != "" && app.project(s.project_id) is .Some(p) {
+        let root = nova.ui.state.trimmed(p.root_path)
+        return if root != "" { root } else { path }
+    }
+    if path != "" { return path }
+    if app.projects.len() > 0 { nova.ui.state.trimmed(app.projects[0].root_path) } else { "" }
+}
+
+/// Branches are kept by machine and folder: the same path on another machine is another checkout.
+fn branches_key(host_id: str, root: str, thread_id: str) -> str {
+    let at = nova.ui.state.trimmed(root)
+    if at == "" && thread_id != "" { at = "thread:$thread_id" }
+    if at == "" { "" } else { "${nova.ui.state.trimmed(host_id)}\0$at" }
+}
+
+/// The machine to ask for the project's branches. A sandbox doesn't exist until launch, so a
+/// project here that will run in one is read where it is.
+priv fn Setup.branches_host(s: Setup, app: nova.ui.state.AppState) -> str {
+    if s.thread_id != "" { return if app.find_thread(s.thread_id) is .Some(t) { t.host_id.clone() } else { "" } }
+    if nova.ui.state.is_cloud_host(s.host_id) && s.project(app) is .Some(p) && nova.ui.state.trimmed(p.root_path) != "" && !nova.ui.state.is_cloud_host(p.host_id) { return p.host_id.clone() }
+    s.host_id.clone()
+}
+
+/// The branches of the folder, once the hub has answered.
+pub fn Setup.known_branches(s: Setup, app: nova.ui.state.AppState) -> Option<nova.protocol.GitBranchesResult> {
+    s.branches.get_cloned_str(branches_key(s.branches_host(app), s.root(app), s.thread_id))
+}
+
+/// The prefix of the branches Nova makes for its worktrees.
+priv const NOVA_BRANCH: str = "glitched-nova/"
+
+/// The branch a launch starts from or runs on. `base` says that it's what a new worktree or
+/// sandbox starts from, which the user can pick; else it's what is checked out, and `""` hides it.
+@derive(Eq, Show)
+pub struct BranchChoice { pub base: bool = false, pub name: str = "" }
+
+/// The one place that decides which branch a launch uses. A new worktree or sandbox starts from
+/// the user's pick or the project's default branch, never from what happens to be checked out.
+pub fn Setup.branch_choice(s: Setup, app: nova.ui.state.AppState) -> BranchChoice {
+    let .Some(project) = s.project(app) else { return BranchChoice {} }
+    let known = s.known_branches(app)
+    let fetched = known is .Some(_)
+    let (current, all): (str, Vec<str>) = match known { .Some(b) => (nova.ui.state.trimmed(b.current), b.branches.items.clone()), .None => ("", []) }
+    let standard = nova.ui.state.trimmed(project.default_branch)
+    if !nova.ui.state.is_cloud_host(s.host_id) {
+        if s.run_on == .Checkout { return BranchChoice { name: nova.ui.state.first_text([current, standard, "main"]) } }
+        if s.run_on == .Existing {
+            if current != "" { return BranchChoice { name: current } }
+            return BranchChoice { name: match s.worktree(app) { .Some(w) => nova.ui.state.trimmed(w.branch), .None => "" } }
+        }
+    }
+    let picked = nova.ui.state.trimmed(s.branch)
+    if s.picked_branch && is_known(picked, current, all, fetched) { return BranchChoice { base: true, name: picked } }
+    if is_known(standard, current, all, fetched) { return BranchChoice { base: true, name: standard } }
+    for usual in ["main", "master"] { if all.contains(usual) { return BranchChoice { base: true, name: usual.clone() } } }
+    // A Nova worktree's own branch is no place to start from when there is another.
+    if current.starts_with(NOVA_BRANCH) { for b in all { let b = nova.ui.state.trimmed(b); if b != "" && !b.starts_with(NOVA_BRANCH) { return BranchChoice { base: true, name: b } } } }
+    BranchChoice { base: true, name: nova.ui.state.first_text([current, standard, "main"]) }
+}
+
+priv fn is_known(b: str, current: str, all: Vec<str>, fetched: bool) -> bool { b != "" && (!fetched || all.is_empty() || b == current || all.contains(b)) }
+
+/// The branches to start from: the default one, the one checked out, then the rest; and Nova's own
+/// apart, so that they never crowd out the others.
+pub fn base_branches(project: nova.protocol.Project, known: Option<nova.protocol.GitBranchesResult>, selected: str) -> (Vec<str>, Vec<str>) {
+    let all: Vec<str> = [project.default_branch.clone()]
+    if known is .Some(b) {
+        all.push(b.current.clone())
+        for x in b.branches.items { all.push(x.clone()) }
+    }
+    all.push(selected.clone())
+    for r in project.repos { all.push(r.base_branch.clone()) }
+    let usual: Vec<str> = []
+    let nova_made: Vec<str> = []
+    for raw in all {
+        let b = nova.ui.state.trimmed(raw)
+        if b == "" || usual.contains(b) || nova_made.contains(b) { continue }
+        if b.starts_with(NOVA_BRANCH) { nova_made.push(b) } else { usual.push(b) }
+    }
+    (usual, nova_made)
+}
+
+/// What to call a worktree.
+pub fn worktree_name(w: nova.protocol.Worktree) -> str {
+    if nova.ui.state.trimmed(w.path) != "" && nova.ui.state.trimmed(w.name) == "" { return base_name(w.path) }
+    nova.ui.state.first_text([w.name.clone(), w.branch.clone(), w.id.clone()])
+}
+
+/// A worktree in a menu, with its branch and whether it has changes.
+pub fn worktree_label(w: nova.protocol.Worktree) -> str {
+    let name = worktree_name(w)
+    "$name${if w.branch != "" && w.branch != name { " (${w.branch})" } else { "" }}${if w.dirty { " · dirty" } else { "" }}"
+}
+
+/// The last part of a path.
+pub fn base_name(path: str) -> str {
+    let p = path[..std.text.rskip_bytes(path, path.len(), { c => c == '/' })].clone()
+    let at: u64 = 0
+    for i in 0..p.len() { if p.byte(i) == '/' { at = i + 1 } }
+    p[at..].clone()
+}
+
+/// `s` cut to `n` characters, the last of them an ellipsis.
+pub fn cut_label(s: str, n: u64) -> str { if n <= 1 || nova.ui.state.char_count(s) <= n { s.clone() } else { "${nova.ui.state.first_chars(s, n - 1)}…" } }
+
+// Messages.
+
+/// Tells the hub what was picked for a thread, after showing it here.
+priv fn Setup.save(s: Setup, mut app: nova.ui.state.AppState, mut cx: nova.ui.state.Cx<SetupMsg, SetupJob>, params: nova.protocol.ThreadUpdateParams, change: |mut nova.protocol.Thread| -> ()) {
+    if s.thread_id == "" { return }
+    let _ = app.update_thread(s.thread_id, change)
+    cx.run(.Update(nova.protocol.ThreadUpdateParams { id: s.thread_id.clone(), ..params.clone() }))
+}
+
+pub fn Setup.on(mut s: Setup, mut app: nova.ui.state.AppState, move msg: SetupMsg, mut cx: nova.ui.state.Cx<SetupMsg, SetupJob>) {
+    match move msg {
+        .Nothing => {},
+        .Host(id) => s.set_host(app, id),
+        .Project(id) => s.set_project(id),
+        .RunOn { mode, path } => {
+            // `branch` stays: a detour through another mode never changes what the user picked.
+            s.run_on = mode
+            s.worktree_path = move path
+            s.custom_path = false
+        },
+        .CustomPath => {
+            s.custom_path = !s.custom_path
+            if s.custom_path { s.run_on = .Existing }
+        },
+        .Path(p) => s.worktree_path = move p,
+        .Browse => cx.run(.Browse),
+        .Browsed(path) => if path is .Some(p) && nova.ui.state.trimmed(p) != "" {
+            s.run_on = .Existing
+            s.worktree_path = nova.ui.state.trimmed(p)
+            s.custom_path = false
+        },
+        .BaseBranch(b) => {
+            s.branch = move b
+            s.picked_branch = true
+        },
+        // Whoever holds the setup asks for the project: only it knows what the answer is for.
+        .AddProject => {},
+        .ManageSandboxes => {
+            app.show_new_captain_dialog(false)
+            app.navigate(nova.ui.state.Route.settings("devices"))
+        },
+        .Pop(m) => {
+            let was = s.pop.open.clone()
+            s.pop.on(m, mut cx.cmds)
+            if s.pop.open == "model" && was != "model" { s.family = s.active_provider() }
+        },
+        .Family(id) => s.family = move id,
+        .Model { provider_id, model_id } => {
+            s.picked_model = true
+            s.provider_id = move provider_id
+            s.model_id = move model_id
+            let slowed = s.fit_speed() || (s.speed != .Standard && !model_speeds(s.groups, s.provider_id, s.model_id).contains(s.speed))
+            if slowed { s.speed = .Standard }
+            let params = nova.protocol.ThreadUpdateParams { provider_id: .Some(s.provider_id.clone()), model_id: .Some(s.model_id.clone()), speed: if slowed { .Some(.Standard) } else { .None } }
+            s.save(mut app, mut cx, params) { mut t =>
+                t.provider_id = s.provider_id.clone()
+                t.model_id = s.model_id.clone()
+                if slowed { t.speed = .Standard }
+            }
+        },
+        .Effort(id) => s.set_effort(mut app, id, mut cx),
+        .Slide(ev) => s.slide(mut app, ev, mut cx),
+        .Speed(next) => {
+            s.picked_speed = true
+            s.speed = move next
+            if s.speed != .Standard { s.speed_at = app.motion_ns }
+            s.save(mut app, mut cx, nova.protocol.ThreadUpdateParams { speed: .Some(s.speed.clone()) }) { mut t => t.speed = s.speed.clone() }
+        },
+        .Access(mode) => {
+            if access_of(s.permission) != mode { s.access_at = app.motion_ns }
+            s.picked_access = true
+            s.permission = move mode
+            s.pop.close(mut cx.cmds)
+            s.save(mut app, mut cx, nova.protocol.ThreadUpdateParams { permission_mode: .Some(s.permission.clone()) }) { mut t => t.permission_mode = s.permission.clone() }
+            if s.thread_id == "" && !s.keep_default_access {
+                app.preferences.default_permissions = s.permission.clone()
+                app.touch(.Data)
+                app.save_preferences()
+            }
+        },
+        .ProbeModels => {
+            app.providers_loading = true
+            app.touch(.Data)
+            let host_id = s.host(app)
+            cx.run(.Probe { remote: app.is_remote_host(host_id), host_id })
+        },
+        .Branches { key, reply } => {
+            if s.branches_asked == key { s.branches_asked = "" }
+            match reply { .Ok(b) => s.branches.insert(key, b.clone()), .Err(_) => { let _ = s.branches_failed.insert(key) } }
+        },
+        .Providers { host_id, reply } => if reply is .Ok(list) && list.providers.len() > 0 { app.set_host_providers(host_id, list.providers.items.clone()) },
+        .Probed { host_id, reply } => probed(mut app, host_id, reply),
+    }
+}
+
+priv fn probed(mut app: nova.ui.state.AppState, host_id: str, reply: Result<nova.protocol.ProviderListResult, nova.ui.backend.CallError>) {
+    app.providers_loading = false
+    app.touch(.Data)
+    match reply {
+        .Err(e) => { let _ = app.toast(.Error, "Model refresh failed", "$e") },
+        .Ok(list) => {
+            app.set_host_providers(host_id, list.providers.items.clone())
+            let _ = if app.is_remote_host(host_id) { app.toast(.Success, "Models refreshed", "Loaded ${app.models_for_host(host_id).len()} models on ${app.host_name(host_id)}") }
+                else { app.toast(.Success, "Models refreshed", "Loaded ${app.models.len()} live CLI models") }
+        },
+    }
+}
+
+/// The provider the model belongs to, or the first.
+pub fn Setup.active_provider(s: Setup) -> str {
+    let id = nova.ui.state.trimmed(s.provider_id)
+    if id == "" { id = provider_of(s.groups, nova.ui.state.trimmed(s.model_id)) }
+    if id == "" && s.groups.len() > 0 { id = s.groups[0].id.clone() }
+    id
+}
+
+pub fn Setup.efforts(s: Setup, dark: bool) -> Vec<Effort> { efforts_of(s.groups, s.active_provider(), s.model_id, dark) }
+
+fn Setup.set_effort(mut s: Setup, mut app: nova.ui.state.AppState, id: str, mut cx: nova.ui.state.Cx<SetupMsg, SetupJob>) {
+    s.effort = nova.protocol.ReasoningEffort.from_text(id)
+    s.save(mut app, mut cx, nova.protocol.ThreadUpdateParams { effort: .Some(s.effort.clone()) }) { mut t => t.effort = s.effort.clone() }
+}
+
+/// Catches up with the shared state and asks the hub for what is missing. Call it after every
+/// message while the setup shows.
+pub fn Setup.sync(mut s: Setup, app: nova.ui.state.AppState, mut cx: nova.ui.state.Cx<SetupMsg, SetupJob>) {
+    let now = app.rev([.Data, .Threads])
+    let host = s.host(app)
+    if now != s.seen || host != s.seen_host {
+        s.seen = now
+        s.resolve(app)
+    }
+    if s.thread_id == "" { s.fit_project(app, false) }
+    if app.is_remote_host(host) && !nova.ui.state.is_cloud_host(host) && app.providers_for_host(host).is_empty() && s.providers_asked.insert(host.clone()) { cx.run(.Providers(host)) }
+    s.load_branches(app, mut cx)
+    if s.thread_id == "" {
+        let b = s.branch_choice(app)
+        if b.base { s.branch = b.name.clone() }
+    }
+    let efforts = s.efforts(app.dark)
+    s.slider.follow(efforts, effort_index(efforts, s.effort.text()), app.motion_ns)
+    if s.pop.is_open("model") { s.slider.tick(efforts.len(), app.motion_ns) }
+}
+
+/// Whether something in the pickers or on their buttons moves by itself.
+fn Setup.moves(s: Setup, now: u64) -> bool {
+    s.speed != .Standard || s.pop.is_open("model") || s.slider.moves(now) || (s.access_at > 0 && now.saturating_sub(s.access_at) < ACCESS_NS)
+        || (effort_of(s.effort.text(), true).id == "max")
+}
+
+priv fn Setup.load_branches(mut s: Setup, app: nova.ui.state.AppState, mut cx: nova.ui.state.Cx<SetupMsg, SetupJob>) {
+    if s.thread_id == "" && s.project(app) is .None { return }
+    let host_id = s.branches_host(app)
+    let root = s.root(app)
+    if root == "" && s.thread_id == "" { return }
+    // A sandbox to be made has no folder, and reading a sleeping one would wake it.
+    if nova.ui.state.is_cloud_host(host_id) || (app.boat_status(host_id) is .Some(b) && b.defer_reads) { return }
+    let key = branches_key(host_id, root, s.thread_id)
+    if key == "" || s.branches.contains_str(key) || s.branches_failed.contains(key) || s.branches_asked == key { return }
+    s.branches_asked = key.clone()
+    cx.run(.Branches { key, params: nova.protocol.GitStatusParams { host_id: nova.ui.state.trimmed(host_id), worktree_path: move root, thread_id: s.thread_id.clone() } })
+}
+
+/// Forgets the branches, after the thread's folder changed.
+pub fn Setup.forget_branches(mut s: Setup) {
+    s.branches.clear()
+    s.branches_failed.clear()
+    s.branches_asked = ""
+}
+
+/// Does the job, off the UI thread.
+pub fn SetupJob.run(move job: SetupJob) -> SetupMsg needs { nova.ui.backend.Backend, nova.ui.backend.Desk } {
+    match move job {
+        .Browse => .Browsed(nova.ui.backend.Desk.pick_folder()),
+        .Branches { key, params } => {
+            let reply: Result<nova.protocol.GitBranchesResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_GIT_BRANCHES, params, nova.ui.backend.default_limit())
+            .Branches { key, reply }
+        },
+        .Providers(host_id) => .Providers { reply: list_providers(host_id), host_id },
+        .Probe { host_id, remote } => {
+            let probe: Result<nova.protocol.ProviderListResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_PROVIDER_PROBE, nova.protocol.ProviderProbeParams { host_id: host_id.clone() }, nova.ui.backend.default_limit())
+            // An older daemon can't probe; what it listed last still helps.
+            let reply = if probe is .Ok(_) { probe } else { list_providers(if remote { host_id.clone() } else { "" }) }
+            .Probed { host_id, reply }
+        },
+        .Update(params) => {
+            let _ = try nova.ui.backend.run(nova.protocol.METHOD_THREAD_UPDATE, params, nova.ui.backend.default_limit())
+            .Nothing
+        },
+    }
+}
+
+priv fn list_providers(host_id: str) -> Result<nova.protocol.ProviderListResult, nova.ui.backend.CallError> needs { nova.ui.backend.Backend } {
+    try nova.ui.backend.call(nova.protocol.METHOD_PROVIDER_LIST, nova.protocol.ProviderListParams { host_id: host_id.clone() }, nova.ui.backend.default_limit())
+}
