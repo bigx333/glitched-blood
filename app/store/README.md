@@ -32,6 +32,12 @@ A package that depends on this one needs `allow_ffi: true` on its `Dep`, and `ff
 | `artifact_files.blood`, `artifact_duration.blood` | Drop directories, safe reads, validation, recording lengths |
 | `settings.blood` | Raw settings by key |
 | `launches.blood` | Launches. The example to copy for a model file |
+| `hosts.blood` | Hosts, remote tokens, pairing codes, sandboxes |
+| `drive.blood`, `attachments.blood`, `memory.blood` | Versioned volumes, attachment metadata, memory topics |
+| `accountpool.blood` | Pool accounts, quotas, affinity and configuration. Never credentials: `app/accountpool` has those |
+| `pr_autopilot.blood`, `visuals.blood` | A thread's pull request, and its published visuals |
+| `artifacts.blood` | Thread artifacts: saving, scanning, serving, deleting |
+| `probe/services/` | `compare.sh`: the same calls on those six areas here and in the original, comparing results, rows and files |
 | `probe/` | `store-probe` and `compare.sh`, which checks the store against `reference/nova-go` |
 
 ## Why not bsqlite
