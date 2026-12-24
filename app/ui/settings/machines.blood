@@ -1,0 +1,643 @@
+/// Machines & sandboxes, first half: the computers that run the daemon, adding and pairing them, and
+/// which one is the hub. Ports `settings_machines_card.go`.
+///
+/// A token or pairing code lives in `Machines` only while it is typed: the call that adds the machine
+/// takes it along, and nothing that comes back holds it.
+namespace nova.ui.settings
+
+pub struct Machines {
+    priv listed: bool = false
+    // The form.
+    pub open: bool = false
+    pub over_ssh: bool = false
+    pub by_token: bool = false
+    pub name: str = ""
+    pub address: str = ""
+    pub code: str = ""
+    pub token: str = ""
+    pub token_header: str = ""
+    pub ssh_target: str = ""
+    pub ssh_port: str = ""
+    pub remote_port: str = ""
+    /// What the form says under its fields
+    pub status: str = ""
+    pub status_failed: bool = false
+    /// A hub is being tested, added, switched to or removed
+    pub busy: bool = false
+    pub joining: bool = false
+    // Tailscale.
+    pub scanning: bool = false
+    pub scanned: bool = false
+    pub show_all: bool = false
+    pub found: nova.protocol.HostDiscoverTailscaleResult = nova.protocol.HostDiscoverTailscaleResult {}
+    /// The peer whose pairing code is asked for, and the code
+    pub pair_with: str = ""
+    pub pair_code: str = ""
+    pub pairing: str = ""
+    /// How long each tested host took, in ms
+    pub latency: Map<str, i64> = Map.new()
+}
+
+@derive(Copy, Eq, Show)
+pub enum MachineField { Name, Address, Code, Token, TokenHeader, SshTarget, SshPort, RemotePort, PairCode }
+
+@derive(Eq)
+pub enum MachineMsg {
+    Toggle,
+    OverSsh(bool),
+    ByToken(bool),
+    Type { field: MachineField, text: str },
+    Test,
+    Tested(Result<str, nova.ui.backend.CallError>),
+    /// Saves the machine; with `activate`, switches to it as the hub
+    Add { activate: bool },
+    Added { activate: bool, address: str, reply: Result<nova.ui.backend.HubProfile, nova.ui.backend.CallError> },
+    AddSsh,
+    HostAdded { title: str, reply: Result<nova.protocol.Host, nova.ui.backend.CallError> },
+    UseAsHub(str),
+    Switched { name: str, error: Option<nova.ui.backend.CallError> },
+    Join,
+    Joined(Result<nova.protocol.Host, nova.ui.backend.CallError>),
+    Remove(str),
+    Removed { name: str, local: bool, host_id: str, reply: RemoveReply },
+    TestHost { id: str, name: str },
+    HostTested { id: str, name: str, reply: Result<nova.protocol.HostTestResult, nova.ui.backend.CallError> },
+    Connect { id: str, name: str, on: bool },
+    Connected { id: str, name: str, on: bool, reply: Result<nova.protocol.Host, nova.ui.backend.CallError> },
+    Scan,
+    Scanned { pairing_only: bool, reply: Result<nova.protocol.HostDiscoverTailscaleResult, nova.ui.backend.CallError> },
+    ShowAll,
+    HidePeers,
+    AskCode(str),
+    AddPeer(str),
+    PairPeer(str),
+    Paired { peer: str, name: str, reply: PairReply },
+}
+
+/// How far removing a machine got: the hub's record of it, and the saved hub.
+@derive(Eq)
+pub struct RemoveReply { pub host_error: Option<nova.ui.backend.CallError> = .None, pub hub_error: Option<nova.ui.backend.CallError> = .None, pub hub_removed: bool = false }
+
+/// A paired peer: a machine of the hub, or a hub saved here too.
+@derive(Eq)
+pub enum PairReply { Host(nova.protocol.Host), Hub(nova.ui.backend.HubProfile), Failed(nova.ui.backend.CallError) }
+
+@derive(Eq)
+pub enum MachineJob {
+    Test(nova.ui.backend.HubConnect),
+    Add(nova.ui.backend.HubConnect),
+    AddHost { title: str, params: nova.protocol.HostAddParams },
+    Switch { id: str, name: str },
+    Join,
+    Remove { name: str, local: bool, host_id: str, hub_id: str },
+    TestHost { id: str, name: str },
+    Connect { id: str, name: str, on: bool },
+    Scan { pairing_only: bool },
+    PairHost { peer: str, params: nova.protocol.HostAddParams },
+    PairHub { peer: str, connect: nova.ui.backend.HubConnect },
+}
+
+pub fn Machines.new() -> Machines { Machines {} }
+
+/// Empties and closes the form.
+fn Machines.reset_form(mut m: Machines) {
+    m.open = false
+    m.name = ""; m.address = ""; m.token_header = ""; m.ssh_target = ""; m.ssh_port = ""; m.remote_port = ""
+    m.forget_secrets()
+    m.say("", false)
+}
+
+fn Machines.forget_secrets(mut m: Machines) { m.code = ""; m.token = ""; m.pair_code = "" }
+
+fn Machines.say(mut m: Machines, text: str, bad: bool) { m.status = text.clone(); m.status_failed = bad }
+
+/// What the form says about reaching the machine.
+priv fn Machines.connect(m: Machines) -> nova.ui.backend.HubConnect {
+    let c = nova.ui.backend.HubConnect { name: nova.ui.state.trimmed(m.name), address: nova.ui.state.trimmed(m.address) }
+    if m.by_token { c.token = nova.ui.state.trimmed(m.token); c.token_header = nova.ui.state.trimmed(m.token_header) } else { c.pairing_code = nova.ui.state.trimmed(m.code) }
+    c
+}
+
+/// The first text of a peer that names it.
+priv fn peer_key(p: nova.protocol.TailscalePeer) -> str { nova.ui.state.first_text([p.id.clone(), p.host_name.clone(), p.dns_name.clone()]) }
+priv fn peer_name(p: nova.protocol.TailscalePeer) -> str { nova.ui.state.first_text([p.host_name.clone(), p.dns_name.clone()]) }
+priv fn peer_address(p: nova.protocol.TailscalePeer) -> str { if p.http_url != "" { p.http_url.clone() } else if p.dns_name != "" { p.dns_name.clone() } else if p.tailscale_ips.len() > 0 { p.tailscale_ips[0].clone() } else { "" } }
+
+priv fn Machines.peer(m: Machines, key: str) -> Option<nova.protocol.TailscalePeer> {
+    match m.found.peers.items.find_index({ p => peer_key(p) == key }) { .Some(i) => .Some(m.found.peers.items[i].clone()), .None => .None }
+}
+
+priv fn peer_params(p: nova.protocol.TailscalePeer, code: str) -> nova.protocol.HostAddParams {
+    let address = if code != "" && p.http_url != "" { p.http_url.clone() } else { peer_address(p) }
+    nova.protocol.HostAddParams { name: peer_name(p), kind: .Machine, transport: .Tailscale, address, http_url: p.http_url.clone(), ws_url: p.ws_url.clone(), pair_code: code.clone() }
+}
+
+priv fn port(text: str) -> i64 {
+    let n: Option<i64> = try std.num.parse_i64(nova.ui.state.trimmed(text))
+    n ?? 0
+}
+
+priv fn scan(mut s: State, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if s.machines.scanning { return }
+    s.machines.scanning = true
+    cx.run(.Machines(.Scan { pairing_only: !s.machines.show_all }))
+}
+
+fn on_machine(mut app: nova.ui.state.AppState, mut s: State, move m: MachineMsg, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let blocked = s.machines.busy || app.hub_switching
+    match move m {
+        .Toggle => if s.machines.open { s.machines.open = false; s.machines.forget_secrets(); s.machines.say("", false) } else { s.machines.open = true },
+        .OverSsh(on) => s.machines.over_ssh = on,
+        .ByToken(on) => { s.machines.by_token = on; s.machines.forget_secrets() },
+        .Type { field, text } => match field {
+            .Name => s.machines.name = move text, .Address => s.machines.address = move text, .Code => s.machines.code = move text, .Token => s.machines.token = move text,
+            .TokenHeader => s.machines.token_header = move text, .SshTarget => s.machines.ssh_target = move text, .SshPort => s.machines.ssh_port = move text,
+            .RemotePort => s.machines.remote_port = move text, .PairCode => s.machines.pair_code = move text,
+        },
+        .Test => {
+            if blocked { return }
+            let c = s.machines.connect()
+            if c.address == "" { s.machines.say("Enter a machine address first.", true); return }
+            s.machines.busy = true
+            s.machines.say("Testing connection…", false)
+            cx.run_any_hub(.Machines(.Test(move c)))
+        },
+        .Tested(reply) => {
+            s.machines.busy = false
+            match reply {
+                .Err(e) => { s.machines.say("$e", true); failed(mut app, "Machine test failed", e) },
+                .Ok(info) => { s.machines.say("Reachable: $info", false); done(mut app, "Machine reachable", info) },
+            }
+        },
+        .Add { activate } => {
+            if blocked { return }
+            let c = s.machines.connect()
+            if c.address == "" { s.machines.say("Enter a machine address first.", true); return }
+            if c.pairing_code == "" && c.token == "" { s.machines.say("Enter a pairing code or bearer token.", true); return }
+            c.activate = activate
+            c.register_peer = !activate
+            s.machines.busy = true
+            s.machines.forget_secrets()
+            s.machines.say("", false)
+            if activate { app.hub_switching = true; app.touch(.Connection) }
+            cx.run_any_hub(.Machines(.Add(move c)))
+        },
+        .Added { activate, address, reply } => {
+            s.machines.busy = false
+            if activate { app.hub_switching = false; app.touch(.Connection) }
+            match reply {
+                .Err(e) => { s.machines.say("$e", true); failed(mut app, "Add machine failed", e) },
+                .Ok(hub) => {
+                    if activate && hub.id != "" {
+                        app.active_hub = nova.ui.backend.HubProfile { active: true, ..hub.clone() }
+                        s.boxes.fetched = false
+                    }
+                    s.machines.reset_form()
+                    app.refresh_hubs()
+                    app.touch(.Data)
+                    done(mut app, if activate { "Connected to Hub" } else { "Machine added" }, nova.ui.state.first_text([hub.name.clone(), hub.hostname.clone(), address]))
+                },
+            }
+        },
+        .AddSsh => {
+            let target = nova.ui.state.trimmed(s.machines.ssh_target)
+            if target == "" { let _ = app.toast(.Warning, "SSH target required", "Enter user@host to connect via SSH."); return }
+            let ssh = nova.protocol.HostSSHConfig { target: target.clone(), port: port(s.machines.ssh_port), remote_port: port(s.machines.remote_port), keep_remote_alive: true }
+            cx.run(.Machines(.AddHost { title: "Failed to add SSH machine", params: nova.protocol.HostAddParams { name: nova.ui.state.first_text([s.machines.name.clone(), target]), kind: .Machine, transport: .SSH, ssh: .Some(move ssh) } }))
+        },
+        .HostAdded { title, reply } => match reply {
+            .Err(e) => failed(mut app, title, e),
+            .Ok(h) => {
+                app.upsert_host(h)
+                if h.transport == .SSH { s.machines.reset_form() }
+                done(mut app, "Machine added", h.name)
+            },
+        },
+        .UseAsHub(key) => {
+            if blocked { return }
+            let .Some(x) = machine(app, key) else { return }
+            let hub_id = match x.hub { .Some(h) => h.id.clone(), .None => "" }
+            if hub_id == "" {
+                // It is a machine of this hub, but nothing here can sign in to it yet.
+                s.machines.reset_form()
+                s.machines.over_ssh = false
+                s.machines.name = x.name.clone()
+                s.machines.address = x.address.clone()
+                s.machines.open = true
+                s.machines.say("Enter a pairing code or token to use this machine as your Hub.", false)
+                return
+            }
+            app.hub_switching = true
+            app.touch(.Connection)
+            s.machines.busy = true
+            s.machines.say("", false)
+            cx.run_any_hub(.Machines(.Switch { id: hub_id, name: x.name.clone() }))
+        },
+        .Switched { name, error } => {
+            app.hub_switching = false
+            app.touch(.Connection)
+            s.machines.busy = false
+            if error is .Some(e) { failed(mut app, "Hub switch failed", e); return }
+            s.boxes.fetched = false
+            app.refresh_hubs()
+            app.touch(.Data)
+            done(mut app, "Switched hub", name)
+        },
+        .Join => if !s.machines.joining { s.machines.joining = true; cx.run_any_hub(.Machines(.Join)) },
+        .Joined(reply) => {
+            s.machines.joining = false
+            match reply {
+                .Err(e) => failed(mut app, "MacBook peer pairing failed", e),
+                .Ok(h) => {
+                    app.upsert_host(h)
+                    done(mut app, "MacBook paired as peer", if h.name != "" { h.name.clone() } else { "This MacBook is now registered with your Hub." })
+                },
+            }
+        },
+        .Remove(key) => {
+            if blocked { return }
+            let .Some(x) = machine(app, key) else { return }
+            s.machines.busy = true
+            let hub_id = if x.is_local { "" } else { match x.hub { .Some(h) => h.id.clone(), .None => "" } }
+            cx.run_any_hub(.Machines(.Remove { name: x.name.clone(), local: x.is_local, host_id: if x.is_active_hub { "" } else { x.host_id() }, hub_id }))
+        },
+        .Removed { name, local, host_id, reply } => {
+            s.machines.busy = false
+            if reply.host_error is .Some(e) { failed(mut app, "Remove failed", e); return }
+            app.remove_host(host_id)
+            if reply.hub_error is .Some(e) { failed(mut app, "Remove machine failed", e); return }
+            if reply.hub_removed { app.refresh_hubs() }
+            app.touch(.Data)
+            told(mut app, if local { "Peer unpaired" } else { "Machine removed" }, name)
+        },
+        .TestHost { id, name } => cx.run(.Machines(.TestHost { id, name })),
+        .HostTested { id, name, reply } => match reply {
+            .Err(e) => failed(mut app, "Host test failed", e),
+            .Ok(r) => {
+                if r.ok && r.latency_ms > 0 { s.machines.latency.insert(id.clone(), r.latency_ms) }
+                if app.host_index(id) is .Some(i) {
+                    if r.platform != "" { app.hosts[i].platform = r.platform.clone() }
+                    if r.arch != "" { app.hosts[i].arch = r.arch.clone() }
+                    if r.latency_ms > 0 { app.hosts[i].latency_ms = r.latency_ms }
+                    if r.ok { app.hosts[i].last_error = "" } else if r.error != "" { app.hosts[i].last_error = r.error.clone() }
+                }
+                app.touch(.Data)
+                if r.ok { done(mut app, "$name reachable", "${r.platform}/${r.arch} (${r.latency_ms}ms)") } else { let _ = app.toast(.Error, "$name test failed", r.error) }
+            },
+        },
+        .Connect { id, name, on } => cx.run(.Machines(.Connect { id, name, on })),
+        .Connected { id, name, on, reply } => match reply {
+            .Err(e) => failed(mut app, if on { "Connect failed" } else { "Disconnect failed" }, e),
+            .Ok(h) => {
+                if h.id != "" { app.upsert_host(h) } else if app.host_index(id) is .Some(i) { app.hosts[i].status = if on { .Online } else { .Offline } }
+                app.touch(.Data)
+                if on { done(mut app, "Connected", name) } else { told(mut app, "Disconnected", name) }
+            },
+        },
+        .Scan => scan(mut s, mut cx),
+        .Scanned { pairing_only, reply } => {
+            s.machines.scanning = false
+            s.machines.scanned = true
+            match reply {
+                .Err(e) => failed(mut app, "Tailscale discovery failed", e),
+                .Ok(r) => {
+                    let n = r.peers.items.len()
+                    if n > 0 { told(mut app, "Tailscale discovery", if pairing_only { "Found $n peer(s) in pairing mode" } else { "Found $n peer(s)" }) }
+                    else if r.warning != "" { let _ = app.toast(.Warning, "Tailscale", r.warning) }
+                    s.machines.found = r.clone()
+                },
+            }
+        },
+        .ShowAll => {
+            s.machines.show_all = !s.machines.show_all
+            s.machines.pair_with = ""
+            s.machines.pair_code = ""
+            scan(mut s, mut cx)
+        },
+        .HidePeers => { s.machines.scanned = false; s.machines.pair_with = ""; s.machines.pair_code = "" },
+        .AskCode(key) => {
+            s.machines.pair_with = if s.machines.pair_with == key { "" } else { move key }
+            s.machines.pair_code = ""
+        },
+        .AddPeer(key) => if s.machines.peer(key) is .Some(p) { cx.run(.Machines(.AddHost { title: "Failed to add peer", params: peer_params(p, "") })) },
+        .PairPeer(key) => {
+            if s.machines.pairing == key { return }
+            let .Some(p) = s.machines.peer(key) else { return }
+            let code = nova.ui.state.trimmed(s.machines.pair_code)
+            if code == "" { let _ = app.toast(.Warning, "Pairing code required", "Enter the one-time pairing code displayed on ${peer_name(p)}."); return }
+            s.machines.pairing = key.clone()
+            s.machines.pair_code = ""
+            // Under another machine's hub the peer joins that hub; else it is saved here as well.
+            if app.is_remote_hub() { cx.run(.Machines(.PairHost { peer: key, params: peer_params(p, code) })) }
+            else { cx.run_any_hub(.Machines(.PairHub { peer: key, connect: nova.ui.backend.HubConnect { name: peer_name(p), address: if p.http_url != "" { p.http_url.clone() } else { peer_address(p) }, pairing_code: code, transport: .Tailscale, register_peer: true } })) }
+        },
+        .Paired { peer, name, reply } => {
+            if s.machines.pairing == peer { s.machines.pairing = "" }
+            let label = name.clone()
+            match reply {
+                .Failed(e) => { failed(mut app, "Pairing failed", e); return },
+                .Host(h) => { app.upsert_host(h); if h.name != "" { label = h.name.clone() } },
+                .Hub(h) => { app.refresh_hubs(); app.touch(.Data); if h.name != "" { label = h.name.clone() } },
+            }
+            s.machines.pair_with = ""
+            done(mut app, "Machine paired", label)
+        },
+    }
+}
+
+priv fn machine(app: nova.ui.state.AppState, key: str) -> Option<nova.ui.state.Machine> {
+    let all = app.machines()
+    match all.find_index({ x => x.key == key }) { .Some(i) => .Some(all[i].clone()), .None => .None }
+}
+
+/// "studio (darwin/arm64) 0.9.2"
+priv fn about_hub(h: nova.ui.backend.HubProfile, address: str) -> str {
+    let out = nova.ui.state.first_text([h.hostname.clone(), h.name.clone(), address.clone()])
+    let place = platform_text(h.platform, h.arch)
+    if place != "" { out.push(" ($place)") }
+    if h.version != "" { out.push(" ${h.version}") }
+    out
+}
+
+fn platform_text(platform: str, arch: str) -> str { if platform != "" && arch != "" { "$platform/$arch" } else { "$platform$arch" } }
+
+pub fn MachineJob.run(move j: MachineJob) -> Msg needs { nova.ui.backend.Backend, nova.ui.backend.Hubs } {
+    match move j {
+        .Test(c) => {
+            let r: Result<nova.ui.backend.HubProfile, nova.ui.backend.CallError> = try nova.ui.backend.Hubs.check(c)
+            .Machines(.Tested(match r { .Ok(h) => .Ok(about_hub(h, c.address)), .Err(e) => .Err(e.clone()) }))
+        },
+        .Add(c) => {
+            let reply: Result<nova.ui.backend.HubProfile, nova.ui.backend.CallError> = try nova.ui.backend.Hubs.add(c)
+            .Machines(.Added { activate: c.activate, address: c.address.clone(), reply })
+        },
+        .AddHost { title, params } => .Machines(.HostAdded { title, reply: add_host(params) }),
+        .Switch { id, name } => {
+            let r: Result<(), nova.ui.backend.CallError> = try nova.ui.backend.Hubs.switch(id)
+            .Machines(.Switched { name, error: r.err() })
+        },
+        .Join => {
+            let reply: Result<nova.protocol.Host, nova.ui.backend.CallError> = try nova.ui.backend.Hubs.join("")
+            .Machines(.Joined(reply))
+        },
+        .Remove { name, local, host_id, hub_id } => {
+            let reply = RemoveReply {}
+            if host_id != "" {
+                let r: Result<(), nova.ui.backend.CallError> = try nova.ui.backend.run(nova.protocol.METHOD_HOST_REMOVE, nova.protocol.HostRemoveParams { id: host_id.clone() }, CALL_LIMIT)
+                reply.host_error = r.err()
+            }
+            if reply.host_error is .None && hub_id != "" {
+                let r: Result<(), nova.ui.backend.CallError> = try nova.ui.backend.Hubs.remove(hub_id)
+                reply.hub_error = r.err()
+                reply.hub_removed = reply.hub_error is .None
+            }
+            .Machines(.Removed { name, local, host_id, reply: move reply })
+        },
+        .TestHost { id, name } => {
+            let reply: Result<nova.protocol.HostTestResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_HOST_TEST, nova.protocol.HostTestParams { id: id.clone() }, CALL_LIMIT)
+            .Machines(.HostTested { id, name, reply })
+        },
+        .Connect { id, name, on } => {
+            let reply: Result<nova.protocol.Host, nova.ui.backend.CallError> = try nova.ui.backend.call(if on { nova.protocol.METHOD_HOST_CONNECT } else { nova.protocol.METHOD_HOST_DISCONNECT }, nova.protocol.IDParams { id: id.clone() }, CALL_LIMIT)
+            .Machines(.Connected { id, name, on, reply })
+        },
+        .Scan { pairing_only } => {
+            let reply: Result<nova.protocol.HostDiscoverTailscaleResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_HOST_DISCOVER_TAILSCALE, nova.protocol.HostDiscoverTailscaleParams { probe_nova: true, pairing_only }, CALL_LIMIT)
+            .Machines(.Scanned { pairing_only, reply })
+        },
+        .PairHost { peer, params } => {
+            let r = add_host(params)
+            .Machines(.Paired { peer, name: params.name.clone(), reply: match r { .Ok(h) => .Host(h.clone()), .Err(e) => .Failed(e.clone()) } })
+        },
+        .PairHub { peer, connect } => {
+            let r: Result<nova.ui.backend.HubProfile, nova.ui.backend.CallError> = try nova.ui.backend.Hubs.add(connect)
+            .Machines(.Paired { peer, name: connect.name.clone(), reply: match r { .Ok(h) => .Hub(h.clone()), .Err(e) => .Failed(e.clone()) } })
+        },
+    }
+}
+
+/// Adds a machine to the hub, and returns the hub's record of it.
+priv fn add_host(p: nova.protocol.HostAddParams) -> Result<nova.protocol.Host, nova.ui.backend.CallError> needs { nova.ui.backend.Backend } {
+    let r: Result<nova.protocol.Host, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_HOST_ADD, p, CALL_LIMIT)
+    match r { .Ok(h) => if h.id == "" { .Err(.Lost { message: "daemon returned empty host ID" }) } else { .Ok(h.clone()) }, .Err(e) => .Err(e.clone()) }
+}
+
+// Texts.
+
+pub fn host_status(x: nova.protocol.HostStatus) -> (str, nova.theme.Tone) {
+    match x { .Online => ("Online", .Success), .Connecting | .Provisioning => ("Connecting", .Warning), .Error => ("Error", .Danger), .Stopped => ("Stopped", .Neutral), _ => ("Offline", .Neutral) }
+}
+
+priv fn hub_status(app: nova.ui.state.AppState) -> (str, nova.theme.Tone) {
+    if app.hub_switching { ("Switching…", .Accent) } else if app.connection == .Reconnecting { ("Reconnecting", .Warning) } else if app.connection != .Connected { ("Offline", .Danger) } else { ("Connected", .Success) }
+}
+
+/// Where a host is reached: "ssh://dev@box:2222 -> :28480", or its address.
+pub fn host_endpoint(h: nova.protocol.Host) -> str {
+    if h.ssh is .Some(x) && x.target != "" { return "ssh://${x.target}${if x.port > 0 && x.port != 22 { ":${x.port}" } else { "" }}${if x.remote_port > 0 { " -> :${x.remote_port}" } else { "" }}" }
+    if h.http_url != "" { h.http_url.clone() } else { h.address.clone() }
+}
+
+// Views.
+
+fn draw_machines(app: nova.ui.state.AppState, s: State, t: nova.theme.Look, mut v: ui.View<Msg>) {
+    let m = s.machines
+    group_title(t, mut v, "machines-title", "Machines") { mut v =>
+        button(t, mut v, "discover", "globe", if m.scanning { "Scanning…" } else { "Discover Tailscale" }, .Machines(.Scan))
+        button(t, mut v, "add", if m.open { "xmark" } else { "plus" }, if m.open { "Close form" } else { "Add machine" }, .Machines(.Toggle))
+    }
+    card(t, mut v, "machines") { mut v =>
+        if m.open { machine_form(app, m, t, mut v) }
+        if m.scanned { peers(m, t, !m.open, mut v) }
+        let all = app.machines()
+        let remote = false
+        for i in 0..all.len() {
+            machine_row(app, m, t, all[i], i == 0 && !m.open && !m.scanned, mut v)
+            if !all[i].is_local { remote = true }
+        }
+        if !remote {
+            v.row("none", ui.Box { pad: nova.theme.pad(nova.theme.SPACE_12, nova.theme.SPACE_16) }) { mut v =>
+                rule(t, mut v, CARD_ROOM)
+                small(t, mut v, "text", "No remote machines yet. Add a computer running novad over Tailscale, direct URL, or SSH — any machine can serve as your Hub.", t.p.text_secondary)
+            }
+        }
+    }
+}
+
+/// A form inside a card, on a wash of its own.
+@inline
+fn form(t: nova.theme.Look, mut v: ui.View<Msg>, key: str, first: bool, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { gap: nova.theme.SPACE_8, pad: nova.theme.pad(nova.theme.SPACE_12, nova.theme.SPACE_16), style: v.style(ui.Style { bg: .Some(t.p.hover.to_ui()) }) }) { mut v =>
+        if !first { rule(t, mut v, CARD_ROOM) }
+        body(mut v)
+    }
+}
+
+priv fn typed(t: nova.theme.Look, mut v: ui.View<Msg>, key: str, label: str, placeholder: str, value: str, w: ui.Sizing, field: MachineField) {
+    t.field(mut v, key, value, .{ label: label.clone(), placeholder: placeholder.clone(), w, secret: field == .Token }) { move x => .Machines(.Type { field, text: move x }) }
+}
+
+priv fn machine_form(app: nova.ui.state.AppState, m: Machines, t: nova.theme.Look, mut v: ui.View<Msg>) {
+    let p = t.p
+    let line = ui.Box { align: .Center, gap: nova.theme.SPACE_8 }
+    let blocked = m.busy || app.hub_switching
+    form(t, mut v, "form", true) { mut v =>
+        v.row("head", line) { mut v =>
+            t.text(mut v, "title", "Add machine", .{ style: .BodyStrong, w: .Fill })
+            t.segmented(mut v, "mode", "Connection mode", nova.theme.segments(["Direct / Tailscale", "SSH"]), if m.over_ssh { 1 } else { 0 }, .Default) { i => .Machines(.OverSsh(i == 1)) }
+        }
+        if m.over_ssh {
+            v.row("target", line) { mut v =>
+                typed(t, mut v, "name", "Machine name", "Name (e.g. linux-box)", m.name, nova.theme.fixed(180.0), .Name)
+                typed(t, mut v, "to", "SSH target", "user@host", m.ssh_target, .Fill, .SshTarget)
+            }
+            v.row("ports", line) { mut v =>
+                typed(t, mut v, "port", "SSH port", "22", m.ssh_port, nova.theme.fixed(120.0), .SshPort)
+                typed(t, mut v, "remote", "Remote port", "28480", m.remote_port, nova.theme.fixed(160.0), .RemotePort)
+                v.spacer("grow", .Fill, nova.theme.fixed(0.0))
+                action(t, mut v, "save", .Primary, "plus", "Add machine", "Add SSH machine", .Machines(.AddSsh))
+            }
+        } else {
+            v.row("where", line) { mut v =>
+                typed(t, mut v, "address", "Machine address", "https://vps.tailnet:28480", m.address, .Fill, .Address)
+                typed(t, mut v, "name", "Machine name", "my-vps (optional)", m.name, nova.theme.fixed(170.0), .Name)
+            }
+            v.row("auth", line) { mut v =>
+                t.segmented(mut v, "mode", "Auth mode", nova.theme.segments(["Pair with code", "Bearer token"]), if m.by_token { 1 } else { 0 }, .Default) { i => .Machines(.ByToken(i == 1)) }
+            }
+            v.row("secret", line) { mut v =>
+                if m.by_token {
+                    typed(t, mut v, "token", "Bearer token", "Bearer token", m.token, .Fill, .Token)
+                    typed(t, mut v, "header", "Token header", "Token header (optional)", m.token_header, nova.theme.fixed(190.0), .TokenHeader)
+                } else { typed(t, mut v, "code", "Pairing code", "NOVA-XXXX-XXXX", m.code, .Fill, .Code) }
+            }
+            v.row("finish", line) { mut v =>
+                v.row("status", ui.Box {}) { mut v => if m.status != "" { small(t, mut v, "text", m.status, if m.status_failed { p.danger } else { p.success }) } }
+                v.row("actions", ui.Box { w: .Hug, align: .Center, gap: nova.theme.SPACE_6 }) { mut v =>
+                    t.button(mut v, "test", .{ icon: "checkmark", label: "Test", disabled: blocked }, .Machines(.Test))
+                    v.name("Test machine")
+                    t.button(mut v, "add", .{ icon: "plus", label: "Add", disabled: blocked }, .Machines(.Add { activate: false }))
+                    t.button(mut v, "use", .{ variant: .Primary, icon: "bolt", label: "Add & use as Hub", disabled: blocked }, .Machines(.Add { activate: true }))
+                }
+            }
+        }
+    }
+}
+
+priv fn machine_row(app: nova.ui.state.AppState, m: Machines, t: nova.theme.Look, x: nova.ui.state.Machine, first: bool, mut v: ui.View<Msg>) {
+    let p = t.p
+    let id = x.host_id()
+    let transport = match x.host { .Some(h) => h.transport.text(), .None => "" }
+    let hit = found(app, [x.name.clone(), x.address.clone(), x.platform.clone(), x.arch.clone(), transport.clone(), "machine hub remote local vps ssh tailscale"])
+    let detail = if x.is_local && x.host is .None { "" } else { match x.host { .Some(h) => nova.ui.state.first_text([host_endpoint(h), x.address.clone()]), .None => x.address.clone() } }
+    let latency = m.latency.get_cloned_str(id) ?? match x.host { .Some(h) => h.latency_ms, .None => 0 }
+    if detail != "" && latency > 0 { detail.push(" · ${latency}ms") }
+    v.row("machine-${x.key}", ui.Box { align: .Center, gap: nova.theme.SPACE_12, pad: nova.theme.pad(nova.theme.SPACE_12, nova.theme.SPACE_16), style: v.style(wash(t, hit)) }) { mut v =>
+        if !first { rule(t, mut v, CARD_ROOM) }
+        v.col("text", ui.Box { gap: nova.theme.SPACE_2 }) { mut v =>
+            v.wrap("name", ui.Box { align: .Center, gap: nova.theme.SPACE_6 }, -1.0) { mut v =>
+                t.text(mut v, "title", x.name, .{ style: .BodyStrong })
+                if x.is_active_hub {
+                    let (label, tone) = hub_status(app)
+                    t.tonal_chip(mut v, "hub", .Accent, "Hub")
+                    t.tonal_chip(mut v, "status", tone, label)
+                } else {
+                    if x.is_local { t.neutral_chip(mut v, "local", "Local") }
+                    if x.host is .Some(_) { let (label, tone) = host_status(x.status); t.tonal_chip(mut v, "status", tone, label) }
+                    else if !x.is_local { t.neutral_chip(mut v, "saved", "Saved") }
+                    if transport != "" { t.neutral_chip(mut v, "transport", std.text.upper(transport)) }
+                }
+                let place = platform_text(x.platform, x.arch)
+                if place != "" { t.neutral_chip(mut v, "platform", place) }
+                if x.version != "" { t.neutral_chip(mut v, "version", x.version) }
+            }
+            if detail != "" { t.text(mut v, "detail", detail, .{ style: .Mono, w: .Fill }) }
+            if x.host is .Some(h) && h.last_error != "" { small(t, mut v, "error", h.last_error, p.danger) }
+        }
+        v.row("actions", ui.Box { w: .Hug, align: .Center, gap: nova.theme.SPACE_6 }) { mut v => machine_actions(app, m, t, x, mut v) }
+    }
+}
+
+priv fn machine_actions(app: nova.ui.state.AppState, m: Machines, t: nova.theme.Look, x: nova.ui.state.Machine, mut v: ui.View<Msg>) {
+    let blocked = m.busy || app.hub_switching
+    let id = x.host_id()
+    if x.is_local && !x.is_active_hub && x.host is .None {
+        t.button(mut v, "join", .{ icon: "laptopcomputer", label: if m.joining { "Pairing…" } else { "Pair as peer" }, disabled: m.joining }, .Machines(.Join))
+        v.name("Pair this MacBook as a peer")
+    }
+    if !x.is_active_hub && x.can_set_hub {
+        t.button(mut v, "use", .{ icon: "arrow.left.arrow.right", label: "Use as Hub", disabled: blocked }, .Machines(.UseAsHub(x.key.clone())))
+        v.name("Use ${x.name} as Hub")
+    }
+    if !x.is_active_hub && id != "" {
+        action(t, mut v, "test", .Secondary, "checkmark", "Test", "Test ${x.name}", .Machines(.TestHost { id: id.clone(), name: x.name.clone() }))
+        let online = x.status == .Online || x.status == .Connecting
+        let label = if online { "Disconnect" } else { "Connect" }
+        action(t, mut v, "connect", .Secondary, if online { "xmark" } else { "bolt" }, label, "$label ${x.name}", .Machines(.Connect { id: id.clone(), name: x.name.clone(), on: !online }))
+    }
+    if x.is_local && !x.is_active_hub && id != "" {
+        t.button(mut v, "remove", .{ variant: .Danger, icon: "trash", label: "Unpair", disabled: blocked }, .Machines(.Remove(x.key.clone())))
+        v.name("Unpair ${x.name}")
+    } else if !x.is_local {
+        t.button(mut v, "remove", .{ variant: .Danger, icon: "trash", label: "Remove", disabled: blocked }, .Machines(.Remove(x.key.clone())))
+        v.name("Remove ${x.name}")
+    }
+}
+
+priv fn peers(m: Machines, t: nova.theme.Look, first: bool, mut v: ui.View<Msg>) {
+    let p = t.p
+    let f = m.found
+    form(t, mut v, "peers", first) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: nova.theme.SPACE_8 }) { mut v =>
+            t.text(mut v, "title", if f.self_dns_name != "" { "Tailscale peers · ${f.self_dns_name}" } else { "Tailscale peers" }, .{ style: .BodyStrong, w: .Fill })
+            v.row("actions", ui.Box { w: .Hug, align: .Center, gap: nova.theme.SPACE_6 }) { mut v =>
+                button(t, mut v, "filter", "line.3.horizontal.decrease.circle", if m.show_all { "Pairing mode only" } else { "Show all peers" }, .Machines(.ShowAll))
+                action(t, mut v, "hide", .Secondary, "xmark", "Hide", "Hide Tailscale peers", .Machines(.HidePeers))
+            }
+        }
+        if f.warning != "" { small(t, mut v, "warning", f.warning, p.warning) }
+        if f.peers.items.is_empty() { small(t, mut v, "none", no_peers(m), p.text_secondary) }
+        for x in f.peers.items { peer_card(m, t, x, mut v) }
+    }
+}
+
+/// Why there are no peers to show.
+pub fn no_peers(m: Machines) -> str {
+    if m.show_all { return "No online Tailscale peers detected." }
+    let f = m.found
+    let checked = if f.total_online_peers > 0 && f.nova_peers_count > 0 { "${f.total_online_peers} online peer(s), ${f.nova_peers_count} running novad" } else { "${f.total_online_peers} online peer(s)" }
+    "No Tailscale machines in pairing mode (checked $checked). Run novad pair on the remote machine to enable pairing mode."
+}
+
+priv fn peer_card(m: Machines, t: nova.theme.Look, x: nova.protocol.TailscalePeer, mut v: ui.View<Msg>) {
+    let p = t.p
+    let key = peer_key(x)
+    let name = peer_name(x)
+    let open = x.pairing_mode && m.pair_with == key
+    let st = v.style(ui.Style { radius: nova.theme.CONTROL_RADIUS, bg: .Some(p.card.to_ui()), border_w: nova.theme.HAIRLINE_WIDTH, border: .Some(p.hairline.to_ui()) })
+    v.col("peer-$key", ui.Box { gap: nova.theme.SPACE_8, pad: nova.theme.edge_pad(nova.theme.SPACE_8, nova.theme.SPACE_8), style: st }) { mut v =>
+        v.row("row", ui.Box { align: .Center, gap: nova.theme.SPACE_8 }) { mut v =>
+            v.col("text", ui.Box { gap: nova.theme.SPACE_2 }) { mut v =>
+                v.wrap("name", ui.Box { align: .Center, gap: nova.theme.SPACE_6 }, -1.0) { mut v =>
+                    t.dot(mut v, "dot", if x.online { p.success } else { p.text_faint })
+                    t.text(mut v, "title", name, .{ style: .BodyStrong })
+                    if x.pairing_mode { t.tonal_chip(mut v, "pairing", .Success, "Pairing mode") }
+                    if x.nova_detected { t.tonal_chip(mut v, "novad", .Accent, "novad") }
+                    if x.os != "" { t.neutral_chip(mut v, "os", x.os) }
+                    if x.version != "" { t.neutral_chip(mut v, "version", x.version) }
+                }
+                if peer_address(x) != "" { t.text(mut v, "address", peer_address(x), .{ style: .Mono, w: .Fill }) }
+            }
+            if x.pairing_mode { action(t, mut v, "pair", .Primary, "link", if open { "Close" } else { "Pair" }, "Pair $name", .Machines(.AskCode(key.clone()))) }
+            else { action(t, mut v, "add", .Secondary, "plus", "Add", "Add $name", .Machines(.AddPeer(key.clone()))) }
+        }
+        if open {
+            let busy = m.pairing == key
+            v.row("code", ui.Box { align: .Center, gap: nova.theme.SPACE_8 }) { mut v =>
+                typed(t, mut v, "field", "Pairing code for $name", "NOVA-XXXX-XXXX", m.pair_code, .Fill, .PairCode)
+                t.button(mut v, "connect", .{ variant: .Primary, icon: "bolt", label: if busy { "Connecting…" } else { "Connect" }, disabled: busy }, .Machines(.PairPeer(key.clone())))
+                v.name("Connect $name")
+            }
+        }
+    }
+}

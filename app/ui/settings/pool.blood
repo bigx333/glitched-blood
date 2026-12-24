@@ -1,0 +1,638 @@
+/// Account pool: several Claude and Codex accounts behind one login. Ports `settings_account_pool.go`.
+///
+/// The API key and the sign-in codes live in `Pool` only while they are typed. Each leaves with the one
+/// call that needs it, and nothing that comes back holds it.
+namespace nova.ui.settings
+
+@derive(Copy, Eq, Show)
+pub enum ClaudePanel { None, SignIn, ApiKey }
+
+pub struct Pool {
+    /// The action under way, by its control
+    pub busy: str = ""
+    /// The account whose removal waits for a second press
+    pub confirm: str = ""
+    priv asked: bool = false
+    pub panel: ClaudePanel = .None
+    pub claude: nova.protocol.PoolClaudeLoginStartResult = nova.protocol.PoolClaudeLoginStartResult {}
+    pub code: str = ""
+    pub api_key: str = ""
+    pub key_label: str = ""
+    pub codex: nova.protocol.PoolCodexLoginStartResult = nova.protocol.PoolCodexLoginStartResult {}
+    pub codex_message: str = ""
+    /// Seconds since the sign-in began, and whether another is being waited for
+    priv seconds: i64 = 0
+    priv counting: bool = false
+    pub advanced: bool = false
+    pub threshold: str = ""
+    pub anthropic_url: str = ""
+    pub codex_url: str = ""
+}
+
+@derive(Eq)
+pub enum PoolMsg {
+    Status { told: bool, reply: Result<nova.protocol.PoolStatus, nova.ui.backend.CallError> },
+    RefreshAll,
+    Mode(nova.protocol.PoolRoutingMode),
+    Parent(nova.protocol.PoolParentMode),
+    Route { provider: nova.protocol.PoolProvider, on: bool },
+    SignIn(nova.protocol.PoolProvider),
+    ClaudeStarted(Result<nova.protocol.PoolClaudeLoginStartResult, nova.ui.backend.CallError>),
+    CodexStarted(Result<nova.protocol.PoolCodexLoginStartResult, nova.ui.backend.CallError>),
+    OpenPage(nova.protocol.PoolProvider),
+    CopyPage,
+    CopyCode,
+    Code(str),
+    Complete,
+    ShowKey,
+    Key(str),
+    KeyLabel(str),
+    SaveKey,
+    /// Closes the open Claude panel, forgetting what was typed
+    ClosePanel,
+    CancelCodex,
+    Second(str),
+    Polled { session: str, reply: Result<nova.protocol.PoolCodexLoginPollResult, nova.ui.backend.CallError> },
+    Move { provider: nova.protocol.PoolProvider, id: str, down: bool },
+    Refresh(str),
+    Enable { id: str, on: bool },
+    /// The first press asks, the second removes
+    Remove(str),
+    ReallyRemove(str),
+    Advanced,
+    Threshold(str),
+    SaveThreshold,
+    AnthropicUrl(str),
+    CodexUrl(str),
+    SaveUrls,
+    Rotate { host_id: str, name: str },
+    Acted { key: str, what: str, then: PoolDone, reply: Result<nova.protocol.RawJson, nova.ui.backend.CallError> },
+}
+
+/// What a finished action still has to do.
+@derive(Eq)
+pub enum PoolDone { Nothing, KeyAdded, ClaudeAdded, Removed, Rotated(str) }
+
+@derive(Eq)
+pub enum PoolJob {
+    Status { told: bool },
+    StartClaude,
+    StartCodex,
+    Poll(str),
+    CancelCodex(str),
+    /// Calls `method`; `what` titles its failure
+    Act { key: str, what: str, method: str, params: nova.protocol.RawJson, then: PoolDone },
+    RefreshAll(Vec<str>),
+}
+
+pub fn Pool.new() -> Pool { Pool {} }
+
+/// Forgets what was typed to sign in.
+fn Pool.close_panel(mut p: Pool) {
+    p.panel = .None
+    p.claude = nova.protocol.PoolClaudeLoginStartResult {}
+    p.code = ""
+    p.api_key = ""
+    p.key_label = ""
+}
+
+fn provider_text(p: nova.protocol.PoolProvider) -> str { if p == .Codex { "Codex" } else { "Claude" } }
+
+/// Runs one action of the pool. Its control shows that it's busy until the hub answers.
+priv fn act<P: nova.protocol.Wire>(mut s: State, mut cx: nova.ui.state.Cx<Msg, Job>, key: str, what: str, method: str, params: P, move then: PoolDone) {
+    s.pool.busy = key.clone()
+    cx.run(.Pool(.Act { key: key.clone(), what: what.clone(), method: method.clone(), params: nova.protocol.RawJson.of(params), then: move then }))
+}
+
+priv fn configure(mut s: State, mut cx: nova.ui.state.Cx<Msg, Job>, key: str, u: nova.protocol.PoolConfigUpdate) { act(mut s, mut cx, key, "Could not update pool settings", nova.protocol.METHOD_POOL_CONFIG_SET, u, .Nothing) }
+
+/// An account of a provider, in the order they are used.
+pub fn pool_accounts(app: nova.ui.state.AppState, provider: nova.protocol.PoolProvider) -> Vec<nova.protocol.PoolAccountSummary> {
+    let .Some(st) = app.pool_status else { return [] }
+    let out = st.accounts.items.filter({ a => a.pool_account.provider == provider })
+    out.sort_by { a, b =>
+        if a.pool_account.priority != b.pool_account.priority { a.pool_account.priority.cmp(b.pool_account.priority) } else { a.pool_account.created_at.cmp(b.pool_account.created_at) }
+    }
+    out
+}
+
+fn on_pool(mut app: nova.ui.state.AppState, mut s: State, move m: PoolMsg, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    match move m {
+        .Status { told: tell, reply } => {
+            if s.pool.busy == "refresh-all" && tell { s.pool.busy = "" }
+            match reply {
+                .Ok(x) => { app.pool_status = .Some(x.clone()); app.touch(.Data) },
+                .Err(e) => if tell { failed(mut app, "Could not load the account pool", e) },
+            }
+        },
+        .RefreshAll => {
+            s.pool.busy = "refresh-all"
+            match app.pool_status {
+                .None => cx.run(.Pool(.Status { told: true })),
+                .Some(st) => cx.run(.Pool(.RefreshAll([a.pool_account.id.clone() for a in st.accounts.items]))),
+            }
+        },
+        .Mode(mode) => if !(app.pool_status is .Some(st) && st.config.routing_mode == mode) { configure(mut s, mut cx, "mode-${mode.text()}", nova.protocol.PoolConfigUpdate { routing_mode: .Some(mode) }) },
+        .Parent(mode) => configure(mut s, mut cx, "parent-${mode.text()}", nova.protocol.PoolConfigUpdate { parent_mode: .Some(mode) }),
+        .Route { provider, on } => act(mut s, mut cx, "route-${provider.text()}", "Could not change ${provider_text(provider)} routing", nova.protocol.METHOD_POOL_ROUTING_SET, nova.protocol.PoolRoutingSetParams { provider: provider.clone(), enabled: on }, .Nothing),
+        .SignIn(provider) => {
+            s.pool.busy = "login-${provider.text()}"
+            cx.run(.Pool(if provider == .Codex { .StartCodex } else { .StartClaude }))
+        },
+        .ClaudeStarted(reply) => {
+            s.pool.busy = ""
+            match reply {
+                .Err(e) => failed(mut app, "Could not start the Claude sign-in", e),
+                .Ok(x) => {
+                    s.pool.close_panel()
+                    s.pool.claude = x.clone()
+                    s.pool.panel = .SignIn
+                },
+            }
+        },
+        .CodexStarted(reply) => {
+            s.pool.busy = ""
+            match reply {
+                .Err(e) => failed(mut app, "Could not start the Codex sign-in", e),
+                .Ok(x) => {
+                    s.pool.codex = x.clone()
+                    s.pool.codex_message = ""
+                    s.pool.seconds = 0
+                },
+            }
+        },
+        .OpenPage(provider) => cx.run_any_hub(.OpenUrl(if provider == .Codex { s.pool.codex.verification_uri.clone() } else { s.pool.claude.authorize_url.clone() })),
+        .CopyPage => { cx.run_any_hub(.Copy(s.pool.claude.authorize_url.clone())); done(mut app, "Sign-in link copied", "") },
+        .CopyCode => { cx.run_any_hub(.Copy(s.pool.codex.user_code.clone())); done(mut app, "Code copied", "") },
+        .Code(text) => s.pool.code = move text,
+        .Complete => {
+            let code = nova.ui.state.trimmed(s.pool.code)
+            if code == "" { let _ = app.toast(.Error, "Paste the authorization code first", ""); return }
+            s.pool.code = ""
+            act(mut s, mut cx, "claude-complete", "Claude sign-in failed", nova.protocol.METHOD_POOL_LOGIN_CLAUDE_COMPLETE, nova.protocol.PoolClaudeLoginCompleteParams { session_id: s.pool.claude.session_id.clone(), pasted: code }, .ClaudeAdded)
+        },
+        .ShowKey => { s.pool.close_panel(); s.pool.panel = .ApiKey },
+        .Key(text) => s.pool.api_key = move text,
+        .KeyLabel(text) => s.pool.key_label = move text,
+        .SaveKey => {
+            let key = nova.ui.state.trimmed(s.pool.api_key)
+            if key == "" { let _ = app.toast(.Error, "Enter an API key first", ""); return }
+            s.pool.api_key = ""
+            act(mut s, mut cx, "apikey", "Could not add the API key", nova.protocol.METHOD_POOL_ACCOUNT_ADD, nova.protocol.PoolAccountAddParams { provider: .Claude, source_kind: .APIKey, api_key: key, label: nova.ui.state.trimmed(s.pool.key_label) }, .KeyAdded)
+        },
+        .ClosePanel => s.pool.close_panel(),
+        .CancelCodex => {
+            let session = s.pool.codex.session_id.clone()
+            s.pool.codex = nova.protocol.PoolCodexLoginStartResult {}
+            s.pool.codex_message = ""
+            if session != "" { cx.run(.Pool(.CancelCodex(session))) }
+        },
+        .Second(session) => {
+            s.pool.counting = false
+            let x = s.pool.codex
+            if session != x.session_id || session == "" { return }
+            if x.expires_at > 0 && app.now.unix_nanos() / 1_000_000 >= x.expires_at {
+                s.pool.codex = nova.protocol.PoolCodexLoginStartResult {}
+                s.pool.codex_message = "The code expired. Select Sign in to get a new one."
+                return
+            }
+            s.pool.seconds += 1
+            if s.pool.seconds % std.num.max<i64>((x.interval_ms + 999) / 1000, 1) == 0 { cx.run(.Pool(.Poll(session))) }
+        },
+        .Polled { session, reply } => {
+            // A poll that didn't get through is made again.
+            if session != s.pool.codex.session_id { return }
+            let .Ok(r) = reply else { return }
+            if r.status == .Complete {
+                s.pool.codex = nova.protocol.PoolCodexLoginStartResult {}
+                done(mut app, "Codex account added", match r.account { .Some(a) => a.pool_account.label.clone(), .None => "" })
+                cx.run(.Pool(.Status { told: false }))
+            } else if r.status == .Error {
+                s.pool.codex = nova.protocol.PoolCodexLoginStartResult {}
+                s.pool.codex_message = if r.message != "" { r.message.clone() } else { "Codex sign-in failed." }
+            }
+        },
+        .Move { provider, id, down } => {
+            let ids = [a.pool_account.id.clone() for a in pool_accounts(app, provider)]
+            let .Some(i) = ids.find_index({ x => x == id }) else { return }
+            if if down { i + 1 >= ids.len() } else { i == 0 } { return }
+            let j = if down { i + 1 } else { i - 1 }
+            ids[i] = ids[j].clone()
+            ids[j] = id.clone()
+            act(mut s, mut cx, "move-$id", "Could not reorder accounts", nova.protocol.METHOD_POOL_ACCOUNT_REORDER, nova.protocol.PoolAccountReorderParams { provider, account_ids: nova.protocol.List.made(move ids) }, .Nothing)
+        },
+        .Refresh(id) => act(mut s, mut cx, "refresh-$id", "Could not refresh usage", nova.protocol.METHOD_POOL_ACCOUNT_REFRESH_USAGE, nova.protocol.PoolAccountRefreshParams { id: id.clone() }, .Nothing),
+        .Enable { id, on } => act(mut s, mut cx, "toggle-$id", "Could not ${if on { "enable" } else { "disable" }} the account", if on { nova.protocol.METHOD_POOL_ACCOUNT_ENABLE } else { nova.protocol.METHOD_POOL_ACCOUNT_DISABLE }, nova.protocol.PoolAccountIDParams { id: id.clone() }, .Nothing),
+        .Remove(id) => s.pool.confirm = move id,
+        .ReallyRemove(id) => act(mut s, mut cx, "remove-$id", "Could not remove the account", nova.protocol.METHOD_POOL_ACCOUNT_REMOVE, nova.protocol.PoolAccountIDParams { id: id.clone() }, .Removed),
+        .Advanced => {
+            s.pool.advanced = !s.pool.advanced
+            if s.pool.advanced && app.pool_status is .Some(st) {
+                s.pool.threshold = "${st.config.switch_threshold}"
+                s.pool.anthropic_url = st.config.anthropic_upstream_base_url.clone()
+                s.pool.codex_url = st.config.codex_upstream_base_url.clone()
+            }
+        },
+        .Threshold(text) => s.pool.threshold = move text,
+        .SaveThreshold => {
+            let x: Option<f64> = try std.num.parse_f64(nova.ui.state.trimmed(s.pool.threshold))
+            if x is .Some(n) && n > 0.0 && n <= 1.0 { configure(mut s, mut cx, "threshold", nova.protocol.PoolConfigUpdate { switch_threshold: .Some(n) }) }
+            else { let _ = app.toast(.Error, "Threshold must be above 0 and at most 1", "") }
+        },
+        .AnthropicUrl(text) => s.pool.anthropic_url = move text,
+        .CodexUrl(text) => s.pool.codex_url = move text,
+        .SaveUrls => configure(mut s, mut cx, "urls", nova.protocol.PoolConfigUpdate { anthropic_upstream_base_url: .Some(nova.ui.state.trimmed(s.pool.anthropic_url)), codex_upstream_base_url: .Some(nova.ui.state.trimmed(s.pool.codex_url)) }),
+        .Rotate { host_id, name } => act(mut s, mut cx, "rotate-$host_id", "Could not rotate the token", nova.protocol.METHOD_POOL_TOKEN_ROTATE, nova.protocol.PoolTokenRotateParams { host_id: host_id.clone() }, .Rotated(name)),
+        .Acted { key, what, then, reply } => {
+            if s.pool.busy == key { s.pool.busy = "" }
+            match reply {
+                .Err(e) => failed(mut app, what, e),
+                .Ok(raw) => match then {
+                    .Nothing => {},
+                    .KeyAdded => { s.pool.close_panel(); done(mut app, "API key added", "") },
+                    .ClaudeAdded => {
+                        let label = match (try raw.decode<nova.protocol.PoolAccountSummary>()).ok() { .Some(a) => a.pool_account.label.clone(), .None => "" }
+                        s.pool.close_panel()
+                        done(mut app, "Claude account added", label)
+                    },
+                    .Removed => s.pool.confirm = "",
+                    .Rotated(name) => done(mut app, "Token rotated", name),
+                },
+            }
+            cx.run(.Pool(.Status { told: false }))
+        },
+    }
+}
+
+/// Loads the pool as the section opens, counts the seconds of a Codex sign-in, and keeps ages fresh.
+fn sync_pool(app: nova.ui.state.AppState, mut s: State, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if app.pool_status is .None && !s.pool.asked { cx.run(.Pool(.Status { told: false })) }
+    s.pool.asked = true
+    if s.pool.codex.session_id != "" && !s.pool.counting {
+        s.pool.counting = true
+        cx.cmds.after(std.time.seconds(1), .Pool(.Second(s.pool.codex.session_id.clone())))
+    }
+    if !s.ticking { s.ticking = true; cx.cmds.after(std.time.seconds(30), .Tick) }
+}
+
+/// The section closed: what was typed to sign in goes. A Codex sign-in goes on when it opens again.
+fn leave_pool(mut s: State) {
+    s.pool.close_panel()
+    s.pool.confirm = ""
+    s.pool.asked = false
+}
+
+pub fn PoolJob.run(move j: PoolJob) -> Msg needs { nova.ui.backend.Backend } {
+    match move j {
+        .Status { told } => {
+            let reply: Result<nova.protocol.PoolStatus, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_POOL_STATUS, nova.protocol.RawJson.none(), CALL_LIMIT)
+            .Pool(.Status { told, reply })
+        },
+        .StartClaude => {
+            let reply: Result<nova.protocol.PoolClaudeLoginStartResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_POOL_LOGIN_CLAUDE_START, nova.protocol.RawJson.none(), CALL_LIMIT)
+            .Pool(.ClaudeStarted(reply))
+        },
+        .StartCodex => {
+            let reply: Result<nova.protocol.PoolCodexLoginStartResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_POOL_LOGIN_CODEX_START, nova.protocol.RawJson.none(), CALL_LIMIT)
+            .Pool(.CodexStarted(reply))
+        },
+        .Poll(session) => {
+            let reply: Result<nova.protocol.PoolCodexLoginPollResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_POOL_LOGIN_CODEX_POLL, nova.protocol.PoolCodexLoginPollParams { session_id: session.clone() }, CALL_LIMIT)
+            .Pool(.Polled { session, reply })
+        },
+        .CancelCodex(session) => { let _ = try nova.ui.backend.run(nova.protocol.METHOD_POOL_LOGIN_CODEX_CANCEL, nova.protocol.PoolCodexLoginCancelParams { session_id: session }, CALL_LIMIT); .Nothing },
+        .Act { key, what, method, params, then } => {
+            let reply: Result<nova.protocol.RawJson, nova.ui.backend.CallError> = try nova.ui.backend.Backend.call(method, params, CALL_LIMIT)
+            .Pool(.Acted { key, what, then, reply })
+        },
+        .RefreshAll(ids) => {
+            let errors: Vec<str> = []
+            for id in ids {
+                let r: Result<(), nova.ui.backend.CallError> = try nova.ui.backend.run(nova.protocol.METHOD_POOL_ACCOUNT_REFRESH_USAGE, nova.protocol.PoolAccountRefreshParams { id: id.clone() }, CALL_LIMIT)
+                if r is .Err(e) { errors.push("$e") }
+            }
+            let reply: Result<nova.protocol.RawJson, nova.ui.backend.CallError> = if errors.is_empty() { .Ok(nova.protocol.RawJson.none()) } else { .Err(.Lost { message: std.text.join(errors, "; ") }) }
+            .Pool(.Acted { key: "refresh-all", what: "Could not refresh usage", then: .Nothing, reply: move reply })
+        },
+    }
+}
+
+// Texts.
+
+/// The plan of an account, or "API key".
+pub fn tier_label(a: nova.protocol.PoolAccount) -> str {
+    if a.kind == .APIKey { return "API key" }
+    let tier = std.text.lower("${a.subscription_type} ${a.rate_limit_tier}")
+    for (word, label) in [("max", "Max"), ("pro", "Pro"), ("plus", "Plus"), ("team", "Team"), ("enterprise", "Enterprise")] { if tier.contains(word) { return label.clone() } }
+    "OAuth"
+}
+
+priv fn from_ms(ms: i64) -> nova.protocol.Time { nova.protocol.Time.from_unix(0).add_nanos(ms * 1_000_000) }
+
+/// When the last window that refuses requests resets.
+fn exhausted_until(a: nova.protocol.PoolAccountSummary) -> Option<nova.protocol.Time> {
+    let latest: Option<nova.protocol.Time> = .None
+    for w in quota_windows(a) {
+        let refused = std.text.lower(w.status) == "rejected" || (w.status == "" && w.used_percent is .Some(x) && x >= 100.0)
+        if refused && w.resets_at is .Some(at) && (latest is .None || (latest is .Some(l) && at > l)) { latest = .Some(at) }
+    }
+    if latest is .None && a.pool_quota_state.held_until is .Some(ms) { .Some(from_ms(ms)) } else { latest }
+}
+
+pub fn status_chip(a: nova.protocol.PoolAccountSummary, now: nova.protocol.Time) -> (nova.theme.Tone, str) {
+    if !a.pool_account.enabled || a.status == .Disabled { return (.Neutral, "Disabled") }
+    match a.status {
+        .Held => (.Warning, "Held"),
+        .Exhausted => (.Danger, if exhausted_until(a) is .Some(at) && at > now { "Exhausted · resets in ${nova.ui.state.duration_text(at.sub(now))}" } else { "Exhausted" }),
+        .Error => (.Danger, "Error"),
+        _ => (.Success, "Ready"),
+    }
+}
+
+/// "5H", "7D" or "90M", or the slot's name for a window of unknown length.
+pub fn window_label(w: nova.protocol.PoolLimitWindow) -> str {
+    let .Some(m) = w.window_minutes else { return capitalized(w.slot.text()) }
+    if m % 1440 == 0 { "${m / 1440}D" } else if m % 60 == 0 { "${m / 60}H" } else { "${m}M" }
+}
+
+priv fn capitalized(s: str) -> str { if s == "" { "" } else { "${std.text.upper(nova.ui.state.first_chars(s, 1))}${s[1..]}" } }
+
+priv fn quota_window(id: str, label: str, scope: str, kind: nova.protocol.RateLimitWindowKind, share: Option<f64>, reset: Option<i64>, status: str) -> nova.protocol.RateLimitWindow {
+    nova.protocol.RateLimitWindow {
+        id: id.clone(), kind: kind.clone(), label: label.clone(), scope: scope.clone(), status: status.clone()
+        used_percent: match share { .Some(x) => .Some(x * 100.0), .None => .None }
+        resets_at: match reset { .Some(ms) => .Some(from_ms(ms)), .None => .None }
+    }
+}
+
+/// The usage windows of an account: Codex's own, or Claude's session, week and week by model.
+pub fn quota_windows(a: nova.protocol.PoolAccountSummary) -> Vec<nova.protocol.RateLimitWindow> {
+    let q = a.pool_quota_state
+    if a.pool_account.provider == .Codex && q.limit_windows.items.len() > 0 {
+        return [quota_window(w.slot.text(), window_label(w), "", if w.window_minutes is .Some(m) && m >= 1440 { .Weekly } else { .Session }, w.pool_family_quota.utilization, w.pool_family_quota.reset_at, w.pool_family_quota.status) for w in q.limit_windows.items]
+    }
+    let out: Vec<nova.protocol.RateLimitWindow> = []
+    if q.five_hour_utilization is .Some(_) || q.five_hour_reset_at is .Some(_) { out.push(quota_window("five_hour", "5H", "", .Session, q.five_hour_utilization, q.five_hour_reset_at, q.five_hour_status)) }
+    if q.seven_day_utilization is .Some(_) || q.seven_day_reset_at is .Some(_) { out.push(quota_window("seven_day", "7D", "", .Weekly, q.seven_day_utilization, q.seven_day_reset_at, q.seven_day_status)) }
+    for f in nova.protocol.all_pool_model_families() {
+        if q.family_weekly.get(f) is .Some(x) {
+            let name = capitalized(f.text())
+            out.push(quota_window("family_${f.text()}", "$name 7D", name, .Weekly, x.utilization, x.reset_at, x.status))
+        }
+    }
+    out
+}
+
+priv fn parent_text(p: nova.protocol.PoolParentStatus) -> str {
+    let serves = if p.availability.claude && p.availability.codex { "Claude and Codex" } else if p.availability.claude { "Claude" } else if p.availability.codex { "Codex" } else { "no providers" }
+    if p.mode == .Isolate { "${p.base_url} serves $serves. Isolate keeps this daemon on its own accounts." } else { "${p.base_url} serves $serves. Proxy sends pooled traffic through the parent." }
+}
+
+priv fn token_text(h: nova.protocol.PoolHubTokenSummary, now: nova.protocol.Time) -> str {
+    let used = match h.last_used_at { .Some(ms) => "used ${nova.ui.state.last_seen_text(.Some(from_ms(ms)), now)}", .None => "never used" }
+    "Minted ${nova.ui.state.last_seen_text(.Some(from_ms(h.minted_at)), now)} · $used"
+}
+
+/// How long a Codex code still works.
+pub fn waiting_text(x: nova.protocol.PoolCodexLoginStartResult, now: nova.protocol.Time) -> str {
+    if x.expires_at <= 0 { return "Waiting for authorization…" }
+    "Waiting for authorization · expires in ${nova.ui.state.duration_text(std.num.max<i64>(from_ms(x.expires_at).sub(now), 0))}"
+}
+
+// Views.
+
+fn draw_pool(app: nova.ui.state.AppState, s: State, t: nova.theme.Look, w: f32, mut v: ui.View<Msg>) {
+    group_title(t, mut v, "policy-title", "Routing policy") { mut v =>
+        t.button(mut v, "refresh", .{ variant: .Ghost, icon: "arrow.clockwise", label: "Refresh all", loading: s.pool.busy == "refresh-all" }, .Pool(.RefreshAll))
+    }
+    let .Some(st) = app.pool_status else {
+        box(t, mut v, "none") { mut v => box_header(t, mut v, "Account pool unavailable", "The daemon did not report pool status. Update novad, then select Refresh all.") { mut _v => } }
+        return
+    }
+    policy(s, t, st, w - 34.0, mut v)
+    provider_accounts(app, s, t, .Claude, w - 34.0, mut v)
+    provider_accounts(app, s, t, .Codex, w - 34.0, mut v)
+    advanced(app, s, t, st, w, mut v)
+}
+
+priv fn policy(s: State, t: nova.theme.Look, st: nova.protocol.PoolStatus, w: f32, mut v: ui.View<Msg>) {
+    box(t, mut v, "policy") { mut v =>
+        box_header(t, mut v, "Routing mode", "Choose how pooled Claude and Codex traffic picks among ready accounts. When an account runs out, another one takes over.") { mut _v => }
+        let modes: [(nova.protocol.PoolRoutingMode, str, str); 3] = [
+            (.Sequential, "Sequential", "Uses accounts in priority order. A conversation stays on its account until that account runs out."),
+            (.WeeklyReset, "Weekly reset", "Prefers the usable account whose weekly quota resets soonest, so quota that would expire is spent first. Returns to it when shorter limits clear."),
+            (.LoadBalance, "Load balance", "Spreads new conversations across accounts by active load and remaining quota. Keeps each conversation sticky until failover."),
+        ]
+        let (columns, each) = grid_columns(w, 200.0, nova.theme.SPACE_8, 3)
+        v.wrap("modes", ui.Box { align: .Center, gap: nova.theme.SPACE_8 }, -1.0) { mut v =>
+            for (mode, title, desc) in modes { mode_tile(t, mut v, mode, title, desc, st.config.routing_mode == mode, if columns == 0 { w } else { each }) }
+        }
+        if st.parent is .Some(parent) {
+            inset(t, mut v, "parent") { mut v =>
+                v.row("row", ui.Box { align: .Center, gap: nova.theme.SPACE_12 }) { mut v =>
+                    v.col("text", ui.Box { gap: nova.theme.SPACE_2 }) { mut v =>
+                        t.text(mut v, "title", "Parent pool detected", .{ style: .BodyStrong, w: .Fill })
+                        small(t, mut v, "about", parent_text(parent), t.p.text_secondary)
+                    }
+                    for (mode, label) in [(nova.protocol.PoolParentMode.Proxy, "Proxy"), (nova.protocol.PoolParentMode.Isolate, "Isolate")] {
+                        t.button(mut v, label, .{ variant: if parent.mode == mode { .Primary } else { .Secondary }, size: .Compact, label: label.clone(), loading: s.pool.busy == "parent-${mode.text()}" }, .Pool(.Parent(mode.clone())))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How many cells at least `min` wide fit on a line of `w`, at most `most`, and how wide each is.
+fn grid_columns(w: f32, min: f32, gap: f32, most: u64) -> (u64, f32) {
+    let n = std.num.clamp<u64>(((w + gap) / (min + gap)).to_u64(), 1, std.num.max<u64>(most, 1))
+    (n, (w - (n - 1).to_f32() * gap) / n.to_f32())
+}
+
+priv fn mode_tile(t: nova.theme.Look, mut v: ui.View<Msg>, mode: nova.protocol.PoolRoutingMode, title: str, desc: str, on: bool, w: f32) {
+    let p = t.p
+    let st = v.style(ui.Style { radius: nova.theme.ROW_RADIUS, border_w: nova.theme.HAIRLINE_WIDTH, border: .Some((if on { p.accent } else { p.hairline }).to_ui()), bg: if on { .Some(p.accent.alpha(0.08).to_ui()) } else { .None } })
+    v.col("mode-${mode.text()}", ui.Box { w: nova.theme.fixed(w), gap: nova.theme.SPACE_4, pad: nova.theme.edge_pad(nova.theme.SPACE_12, nova.theme.SPACE_12), style: st }) { mut v =>
+        v.on_click(.Pool(.Mode(mode.clone())))
+        v.name(title)
+        if on { v.describe(ui.SELECTED, "") }
+        v.row("name", ui.Box { align: .Center, gap: nova.theme.SPACE_6 }) { mut v =>
+            t.text(mut v, "title", title, .{ style: .BodyStrong })
+            if on { t.tonal_chip(mut v, "active", .Accent, "Active") }
+        }
+        small(t, mut v, "about", desc, p.text_secondary)
+    }
+}
+
+priv fn provider_accounts(app: nova.ui.state.AppState, s: State, t: nova.theme.Look, provider: nova.protocol.PoolProvider, w: f32, mut v: ui.View<Msg>) {
+    let p = t.p
+    let claude = provider == .Claude
+    let id = provider.text()
+    let name = provider_text(provider)
+    let on = app.pool_status is .Some(st) && (if claude { st.routing.claude } else { st.routing.codex })
+    let accounts = pool_accounts(app, provider)
+    plain_title(t, mut v, "$id-title", "$name accounts")
+    box(t, mut v, id) { mut v =>
+        v.row("route", ui.Box { align: .Center, gap: nova.theme.SPACE_12 }) { mut v =>
+            t.provider_tile(mut v, "tile", id, 28.0)
+            v.col("text", ui.Box { gap: nova.theme.SPACE_2 }) { mut v =>
+                t.text(mut v, "title", "Route $name through the pool", .{ style: .BodyStrong, w: .Fill })
+                describe(t, mut v, "When on, $name threads use pooled accounts instead of the local CLI login.")
+            }
+            switch(t, mut v, "on", "$name pool routing", on, .Pool(.Route { provider: provider.clone(), on: !on }))
+        }
+        v.wrap("add", ui.Box { align: .Center, gap: nova.theme.SPACE_8 }, -1.0) { mut v =>
+            t.button(mut v, "login", .{ icon: "person.crop.circle.badge.plus", label: "Sign in", loading: s.pool.busy == "login-$id" }, .Pool(.SignIn(provider.clone())))
+            v.name("Sign in to $name")
+            if claude { button(t, mut v, "key", "key", "Add API key", .Pool(.ShowKey)) }
+        }
+        if claude { claude_panels(s, t, mut v) } else { codex_panel(app, s, t, mut v) }
+        if accounts.is_empty() { small(t, mut v, "none", if claude { "No Claude accounts yet. Sign in or add an API key." } else { "No Codex accounts yet. Sign in to add one." }, p.text_muted) }
+        rows(mut v, "rows") { mut v => for i in 0..accounts.len() { account_row(app, s, t, provider, accounts, i, w, mut v) } }
+    }
+}
+
+priv fn claude_panels(s: State, t: nova.theme.Look, mut v: ui.View<Msg>) {
+    let p = t.p
+    if s.pool.panel == .SignIn {
+        inset(t, mut v, "sign-in") { mut v =>
+            t.text(mut v, "title", "Sign in to Claude", .{ style: .BodyStrong })
+            small(t, mut v, "about", "Open the link, approve access, then paste the code the final page shows.", p.text_secondary)
+            t.text(mut v, "url", s.pool.claude.authorize_url, .{ style: .Mono, color: p.text_secondary, w: .Fill })
+            v.wrap("page", ui.Box { gap: nova.theme.SPACE_8 }, -1.0) { mut v =>
+                button(t, mut v, "open", "safari", "Open browser", .Pool(.OpenPage(.Claude)))
+                button(t, mut v, "copy", "doc.on.doc", "Copy URL", .Pool(.CopyPage))
+            }
+            v.row("finish", ui.Box { align: .Center, gap: nova.theme.SPACE_8 }) { mut v =>
+                t.field(mut v, "code", s.pool.code, .{ label: "Claude authorization code", placeholder: "Paste the code", mono: true }) { move x => .Pool(.Code(move x)) }
+                t.button(mut v, "complete", .{ variant: .Primary, label: "Complete", loading: s.pool.busy == "claude-complete" }, .Pool(.Complete))
+                action(t, mut v, "cancel", .Ghost, "", "Cancel", "", .Pool(.ClosePanel))
+            }
+        }
+    }
+    if s.pool.panel == .ApiKey {
+        inset(t, mut v, "api-key") { mut v =>
+            t.text(mut v, "title", "Add an Anthropic API key", .{ style: .BodyStrong })
+            small(t, mut v, "about", "The key is stored by the daemon and never shown again.", p.text_secondary)
+            field_label(t, mut v, "key-label", "API key")
+            t.field(mut v, "key", s.pool.api_key, .{ label: "Anthropic API key", placeholder: "sk-ant-…", mono: true, secret: true }) { move x => .Pool(.Key(move x)) }
+            field_label(t, mut v, "name-label", "Label (optional)")
+            t.field(mut v, "name", s.pool.key_label, .{ label: "API key label", placeholder: "e.g. Team key" }) { move x => .Pool(.KeyLabel(move x)) }
+            v.row("finish", ui.Box { gap: nova.theme.SPACE_8 }) { mut v =>
+                t.button(mut v, "save", .{ variant: .Primary, label: "Save", loading: s.pool.busy == "apikey" }, .Pool(.SaveKey))
+                v.name("Save API key")
+                action(t, mut v, "cancel", .Ghost, "", "Cancel", "Cancel API key", .Pool(.ClosePanel))
+            }
+        }
+    }
+}
+
+priv fn codex_panel(app: nova.ui.state.AppState, s: State, t: nova.theme.Look, mut v: ui.View<Msg>) {
+    let p = t.p
+    let x = s.pool.codex
+    if x.session_id == "" {
+        if s.pool.codex_message != "" { small(t, mut v, "message", s.pool.codex_message, p.tone(.Danger).ink) }
+        return
+    }
+    inset(t, mut v, "device") { mut v =>
+        t.text(mut v, "title", "Sign in to Codex", .{ style: .BodyStrong })
+        small(t, mut v, "about", "Open the verification page and enter this code.", p.text_secondary)
+        let spec = nova.theme.TypeSpec { size: 24.0, tracking: 2.0, ..nova.theme.TextStyle.Mono.spec() }
+        v.text_box("code", x.user_code, .Fill, nova.theme.fixed(spec.line()), v.style(ui.Style { font: spec.font(), color: .Some(p.text.to_ui()) }))
+        v.wrap("page", ui.Box { gap: nova.theme.SPACE_8 }, -1.0) { mut v =>
+            button(t, mut v, "copy", "doc.on.doc", "Copy code", .Pool(.CopyCode))
+            button(t, mut v, "open", "safari", "Open verification page", .Pool(.OpenPage(.Codex)))
+            action(t, mut v, "cancel", .Ghost, "", "Cancel", "Cancel Codex sign-in", .Pool(.CancelCodex))
+        }
+        v.row("waiting", ui.Box { align: .Center, gap: nova.theme.SPACE_6 }) { mut v =>
+            t.spinner(mut v, "spin", 12.0)
+            t.text(mut v, "text", waiting_text(x, app.now), .{ style: .Small })
+        }
+    }
+}
+
+priv fn account_row(app: nova.ui.state.AppState, s: State, t: nova.theme.Look, provider: nova.protocol.PoolProvider, accounts: [nova.protocol.PoolAccountSummary], i: u64, w: f32, mut v: ui.View<Msg>) {
+    let p = t.p
+    let a = accounts[i]
+    let x = a.pool_account
+    let id = x.id.clone()
+    let busy = s.pool.busy.clone()
+    let confirm = s.pool.confirm == id
+    let toggle = nova.theme.Button { size: .Compact, label: if x.enabled { "Disable" } else { "Enable" }, loading: busy == "toggle-$id" }
+    let removal = nova.theme.Button { variant: .Primary, size: .Compact, label: "Confirm remove", loading: busy == "remove-$id" }
+    // What the actions leave for the usage bars.
+    let actions = 3.0 * 24.0 + nova.theme.button_width(mut v, toggle) + (if confirm { nova.theme.button_width(mut v, removal) } else { 24.0 }) + 4.0 * nova.theme.SPACE_4
+    let room = w - actions - nova.theme.SPACE_12
+    item(t, mut v, "row-$id", Item { pad: nova.theme.pad(nova.theme.SPACE_12, 0.0), align: .Start, w, first: i == 0 }) { mut v =>
+        v.col("text", ui.Box { gap: nova.theme.SPACE_8 }) { mut v =>
+            v.wrap("name", ui.Box { align: .Center, gap: nova.theme.SPACE_6 }, -1.0) { mut v =>
+                t.text(mut v, "label", x.label, .{ style: .BodyStrong })
+                if x.email != "" && std.text.lower(x.email) != std.text.lower(x.label) { t.text(mut v, "email", x.email, .{ style: .Small }) }
+                t.neutral_chip(mut v, "tier", tier_label(x))
+                let (tone, label) = status_chip(a, app.now)
+                if tone == .Neutral { t.neutral_chip(mut v, "status", label) } else { t.tonal_chip(mut v, "status", tone, label) }
+            }
+            if a.status == .Error && a.pool_quota_state.error != "" { small(t, mut v, "error", a.pool_quota_state.error, p.tone(.Danger).ink) }
+            let windows = quota_windows(a)
+            if windows.len() > 0 {
+                let (_, each) = grid_columns(room, 140.0, nova.theme.SPACE_12, windows.len())
+                v.wrap("usage", ui.Box { gap: nova.theme.SPACE_12 }, -1.0) { mut v =>
+                    for q in windows {
+                        v.col(q.id, ui.Box { w: nova.theme.fixed(each) }) { mut v => nova.ui.usage.window_rows(t, mut v, nova.protocol.ProviderRateLimits { windows: [q.clone()] }, each, app.now, app.zone) }
+                    }
+                }
+            }
+        }
+        v.row("actions", ui.Box { w: .Hug, align: .Center, gap: nova.theme.SPACE_4 }) { mut v =>
+            t.button(mut v, "up", .{ variant: .Ghost, size: .Compact, icon: "chevron.up", tooltip: "Move ${x.label} up", disabled: i == 0 }, .Pool(.Move { provider: provider.clone(), id: id.clone(), down: false }))
+            t.button(mut v, "down", .{ variant: .Ghost, size: .Compact, icon: "chevron.down", tooltip: "Move ${x.label} down", disabled: i + 1 == accounts.len() }, .Pool(.Move { provider: provider.clone(), id: id.clone(), down: true }))
+            t.button(mut v, "refresh", .{ variant: .Ghost, size: .Compact, icon: "arrow.clockwise", tooltip: "Refresh ${x.label} usage", loading: busy == "refresh-$id" }, .Pool(.Refresh(id.clone())))
+            t.button(mut v, "toggle", toggle, .Pool(.Enable { id: id.clone(), on: !x.enabled }))
+            v.name("${toggle.label} ${x.label}")
+            if confirm {
+                t.button(mut v, "confirm", removal, .Pool(.ReallyRemove(id.clone())))
+                v.name("Confirm remove ${x.label}")
+            } else { t.button(mut v, "remove", .{ variant: .Ghost, size: .Compact, icon: "trash", tooltip: "Remove ${x.label}" }, .Pool(.Remove(id.clone()))) }
+        }
+    }
+}
+
+priv fn advanced(app: nova.ui.state.AppState, s: State, t: nova.theme.Look, st: nova.protocol.PoolStatus, w: f32, mut v: ui.View<Msg>) {
+    let x = s.pool
+    let label = if x.advanced { "Hide" } else { "Show" }
+    group_title(t, mut v, "advanced-title", "Advanced") { mut v => action(t, mut v, "toggle", .Ghost, if x.advanced { "chevron.up" } else { "chevron.down" }, label, "$label advanced pool settings", .Pool(.Advanced)) }
+    if !x.advanced { return }
+    let part = ui.Box { gap: nova.theme.SPACE_12, pad: nova.theme.edge_pad(nova.theme.SPACE_16, nova.theme.SPACE_16) }
+    card(t, mut v, "advanced") { mut v =>
+        setting(app, t, mut v, Row { key: "threshold", first: true, title: "Quota switch threshold", desc: "Prefer other accounts once a usage window reaches this fraction, from above 0 up to 1. Accounts past it still serve until the provider refuses them.", words: "threshold quota switch failover" }) { mut v =>
+            t.field(mut v, "field", x.threshold, .{ label: "Switch threshold value", mono: true, w: nova.theme.fixed(80.0) }) { move y => .Pool(.Threshold(move y)) }
+            action(t, mut v, "save", .Secondary, "", "Save", "Save threshold", .Pool(.SaveThreshold))
+        }
+        v.col("urls", part) { mut v =>
+            rule(t, mut v, CARD_ROOM)
+            box_header(t, mut v, "Upstream base URLs", "Where pooled requests go. Change these only for a corporate proxy or a test server.") { mut _v => }
+            field_label(t, mut v, "anthropic-label", "Anthropic")
+            t.field(mut v, "anthropic", x.anthropic_url, .{ label: "Anthropic upstream base URL", mono: true }) { move y => .Pool(.AnthropicUrl(move y)) }
+            field_label(t, mut v, "codex-label", "Codex")
+            t.field(mut v, "codex", x.codex_url, .{ label: "Codex upstream base URL", mono: true }) { move y => .Pool(.CodexUrl(move y)) }
+            button(t, mut v, "save", "", "Save URLs", .Pool(.SaveUrls))
+        }
+        v.col("tokens", part) { mut v =>
+            rule(t, mut v, CARD_ROOM)
+            box_header(t, mut v, "Machine tokens", "Each paired machine reaches this pool with its own token. Rotating keeps the old token valid for a short grace period.") { mut _v => }
+            rows(mut v, "rows") { mut v =>
+                for i in 0..st.hosts.items.len() {
+                    let h = st.hosts.items[i]
+                    let name = if h.host_name != "" { h.host_name.clone() } else { h.host_id.clone() }
+                    item(t, mut v, "row-${h.host_id}", Item { w: w - 36.0, first: i == 0 }) { mut v =>
+                        v.col("text", ui.Box { gap: nova.theme.SPACE_2 }) { mut v =>
+                            t.text(mut v, "name", name, .{ style: .BodyStrong, w: .Fill })
+                            small(t, mut v, "used", token_text(h, app.now), t.p.text_muted)
+                        }
+                        action(t, mut v, "rotate", .Secondary, "arrow.triangle.2.circlepath", "Rotate", "Rotate token for $name", .Pool(.Rotate { host_id: h.host_id.clone(), name: name.clone() }))
+                    }
+                }
+            }
+        }
+    }
+}

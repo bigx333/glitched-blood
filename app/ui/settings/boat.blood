@@ -1,0 +1,681 @@
+/// The boat.dev account: its row among the sandbox providers, and the dialog that signs in to it. Ports
+/// `settings_boat.go`, `boat_signin.go` and `internal/ui/boatauth`.
+///
+/// The hub owns a sign-in and asks Boat until it ends. With an email it gives a code to type on boat.dev;
+/// with an OAuth client the browser comes back to this Mac with a one-time code, which goes to the hub
+/// and nowhere else.
+namespace nova.ui.settings
+
+/// A sign-in under way: the page to open, and the code to type there, if it takes one.
+pub struct Challenge {
+    pub code: str = ""
+    pub url: str = ""
+    pub expires_at: Option<nova.protocol.Time> = .None
+    /// The page was opened
+    pub opened: bool = false
+    /// The code was copied a moment ago
+    pub copied: bool = false
+    pub error: str = ""
+}
+
+pub struct Boat {
+    pub open: bool = false
+    priv opened_ns: u64 = 0
+    pub advanced: bool = false
+    /// The email was asked for or typed, which goes before the browser's own way
+    pub use_email: bool = false
+    /// The hub has an OAuth client
+    pub has_client: bool = false
+    pub busy: bool = false
+    pub email: str = ""
+    pub error: str = ""
+    // The advanced settings: those in use, and those in the form.
+    pub org: str = ""
+    pub base_url: str = ""
+    pub client_id: str = ""
+    pub edit_org: str = ""
+    pub edit_url: str = ""
+    pub edit_client: str = ""
+    pub save_error: str = ""
+    pub challenge: Option<Challenge> = .None
+    /// Counts sign-ins here, so that an answer to one that was given up is dropped
+    priv flow: u64 = 0
+    /// The hub's own number for the one under way
+    priv hub_flow: u64 = 0
+    /// The page this Mac waits at, by its ID
+    priv page: Option<u64> = .None
+    priv copies: u64 = 0
+    priv connected: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum BoatField { Email, Org, BaseUrl, ClientId }
+
+@derive(Eq)
+pub enum BoatMsg {
+    Open,
+    Close,
+    HasClient,
+    Type { field: BoatField, text: str },
+    UseEmail,
+    SignIn,
+    Started { flow: u64, page: Option<u64>, code: bool, reply: Result<nova.protocol.SandboxOAuthStatusResult, nova.ui.backend.CallError> },
+    /// Copies the code
+    Copy,
+    /// Goes to the page, copying the code the first time
+    Continue,
+    Copied { flow: u64, open: bool, failed: bool },
+    CopiedOver(u64),
+    Opened { flow: u64, failed: bool },
+    /// The browser came back, and the hub had its code
+    Returned { flow: u64, reply: Result<nova.protocol.SandboxOAuthStatusResult, nova.ui.backend.CallError> },
+    Expired(u64),
+    /// Gives up the sign-in under way, or disconnects the account
+    Disconnect { cancel: bool },
+    Disconnected { flow: u64, cancel: bool, error: Option<nova.ui.backend.CallError> },
+    Advanced(bool),
+    SaveSettings,
+    SettingsSaved(Result<nova.protocol.SandboxCredentialStatus, nova.ui.backend.CallError>),
+    Test,
+    Tested(Result<nova.protocol.SandboxCredentialStatus, nova.ui.backend.CallError>),
+}
+
+@derive(Eq)
+pub enum BoatJob {
+    AskClient,
+    Start { flow: u64, params: nova.protocol.SandboxOAuthStartParams },
+    /// Waits for the browser and gives the hub what it brings
+    Await { flow: u64, page: u64 },
+    EndPage { page: u64, answer: bool },
+    Copy { flow: u64, code: str, open: bool },
+    OpenPage { flow: u64, url: str },
+    Disconnect { flow: u64, cancel: bool },
+    Save(nova.protocol.SandboxSetCredentialsParams),
+    Test(nova.protocol.SandboxTestCredentialsParams),
+}
+
+/// The path of the page on this Mac.
+pub const BOAT_RETURN_PATH: str = "/api/boat/callback"
+
+pub fn valid_email(email: str) -> bool {
+    let e = nova.ui.state.trimmed(email)
+    let at = e.find("@") ?? return false
+    let user = e[..at].clone()
+    let domain = e[at + 1..].clone()
+    if user == "" { return false }
+    for c in user.chars() { if c == ' ' || c == '\t' || c == '\r' || c == '\n' { return false } }
+    for c in domain.chars() { if c == '@' || c == ' ' || c == '\t' || c == '\r' || c == '\n' { return false } }
+    domain.contains(".") && !domain.starts_with(".") && !domain.ends_with(".")
+}
+
+/// Why the hub's sign-in `flow` ended, or `""`. Late failures of an earlier one don't count, nor does the
+/// state of the session before while a code is waited for.
+pub fn flow_error(c: nova.protocol.SandboxCredentialStatus, flow: u64) -> str {
+    if flow != 0 && c.oauth_flow_id > flow { return "A newer Boat sign-in replaced this one. Start again to continue." }
+    if !c.oauth_pending && (flow == 0 || flow == c.oauth_flow_id) { return c.oauth_error.clone() }
+    ""
+}
+
+pub fn Challenge.display_code(c: Challenge) -> str { if c.code.len() == 6 { "${c.code[..3]} ${c.code[3..]}" } else { c.code.clone() } }
+
+priv fn Challenge.copies_first(c: Challenge) -> bool { c.code != "" && !c.opened && c.error == "" }
+
+pub fn Challenge.action(c: Challenge) -> str {
+    if c.opened { "Reopen sign-in page" } else if c.copies_first() { "Copy code & open browser" } else { "Open sign-in page" }
+}
+
+fn boat_identity(c: nova.protocol.SandboxCredentialStatus) -> str { nova.ui.state.first_text([c.account_email.clone(), c.account_login.clone(), c.masked_hint.clone()]) }
+
+/// What the hub says of the Boat account.
+fn boat_status(app: nova.ui.state.AppState) -> nova.protocol.SandboxCredentialStatus {
+    match app.sandbox_providers.find_index({ p => p.id == .Boat }) { .Some(i) => app.sandbox_providers[i].credentials.clone(), .None => nova.protocol.SandboxCredentialStatus {} }
+}
+
+/// Whether the browser alone signs in, without an email or a code.
+fn Boat.by_browser(b: Boat) -> bool { b.has_client && !b.use_email }
+
+/// Ends the sign-in under way; what it still sends is dropped.
+fn Boat.end(mut b: Boat, message: str, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    b.flow += 1
+    b.hub_flow = 0
+    b.challenge = .None
+    b.busy = false
+    b.error = message.clone()
+    if b.page is .Some(page) { cx.run_any_hub(.Boat(.EndPage { page, answer: false })) }
+    b.page = .None
+}
+
+/// Another hub: nothing of the account before stays, and a browser that still comes back hears why it is
+/// too late.
+fn Boat.leave_hub(mut b: Boat, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if b.page is .Some(page) { cx.run_any_hub(.Boat(.EndPage { page, answer: true })) }
+    b = Boat { flow: b.flow + 1 }
+}
+
+/// Closes the dialog. A sign-in goes on without it.
+fn Boat.close(mut b: Boat) {
+    b.open = false
+    b.advanced = false
+    b.use_email = false
+    b.save_error = ""
+}
+
+/// Follows what the hub says of the account.
+fn sync_boat(mut app: nova.ui.state.AppState, mut s: State, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let c = boat_status(app)
+    if s.boat.challenge is .Some(_) {
+        if c.configured {
+            s.boat.end("", mut cx)
+            done(mut app, "Connected to boat.dev", boat_identity(c))
+        } else {
+            let why = flow_error(c, s.boat.hub_flow)
+            if why != "" { s.boat.end(why, mut cx) }
+        }
+    }
+    if c.configured != s.boat.connected {
+        s.boat.connected = c.configured
+        s.boat.close()
+    }
+}
+
+/// The dialog's controls, for the focus.
+priv fn boat_control(key: str) -> ui.Id { ui.key("window").child(OVER).child("boat").child("place").child("box").child(key) }
+
+priv fn focus_step(b: Boat, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if b.challenge is .Some(_) { cx.cmds.focus(boat_control("go").child("continue")) }
+    else if b.by_browser() || b.connected { cx.cmds.focus(boat_control("go").child(if b.connected { "done" } else { "start" })) }
+    else { cx.cmds.focus(boat_control("email").child("field")) }
+}
+
+fn on_boat(mut app: nova.ui.state.AppState, mut s: State, move m: BoatMsg, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    match move m {
+        .Open => {
+            let c = boat_status(app)
+            if s.boat.email == "" { s.boat.email = c.account_email.clone() }
+            if s.boat.base_url == "" { s.boat.base_url = c.base_url.clone() }
+            s.boat.close()
+            s.boat.open = true
+            s.boat.opened_ns = app.motion_ns
+            s.boat.has_client = s.boat.client_id != ""
+            // The email's way never waits for this, nor fails with it.
+            if !c.configured && !s.boat.has_client && s.boat.challenge is .None { cx.run(.Boat(.AskClient)) }
+            focus_step(s.boat, mut cx)
+        },
+        .Close => if !s.boat.busy || s.boat.challenge is .Some(_) { s.boat.close() },
+        .HasClient => s.boat.has_client = true,
+        .Type { field, text } => if !s.boat.busy {
+            match field {
+                .Email => {
+                    s.boat.email = move text
+                    s.boat.use_email = true
+                    s.boat.error = ""
+                },
+                .Org => s.boat.edit_org = move text, .BaseUrl => s.boat.edit_url = move text, .ClientId => s.boat.edit_client = move text,
+            }
+        },
+        .UseEmail => { s.boat.use_email = true; focus_step(s.boat, mut cx) },
+        .SignIn => start_boat(app, mut s, mut cx),
+        .Started { flow, page, code, reply } => {
+            if flow != s.boat.flow {
+                if page is .Some(id) { cx.run_any_hub(.Boat(.EndPage { page: id, answer: false })) }
+                return
+            }
+            s.boat.page = page
+            match reply {
+                .Err(e) => s.boat.end("$e", mut cx),
+                .Ok(r) => {
+                    let ch = Challenge { code: nova.ui.state.trimmed(r.user_code), url: if r.verification_uri != "" { r.verification_uri.clone() } else { r.auth_url.clone() }, expires_at: r.code_expires_at }
+                    if ch.url == "" || (code && ch.code == "") { s.boat.end("Boat didn’t return a sign-in link. Please try again.", mut cx); return }
+                    if page is .Some(id) { cx.run_any_hub(.Boat(.Await { flow, page: id })) }
+                    s.boat.busy = false
+                    s.boat.hub_flow = r.flow_id
+                    let plain = ch.code == ""
+                    s.boat.challenge = .Some(move ch)
+                    focus_step(s.boat, mut cx)
+                    // With a code the user says when to copy it and go to the browser.
+                    if plain { go_on(s.boat, mut cx) }
+                },
+            }
+        },
+        .Copy => copy_code(s.boat, false, mut cx),
+        .Continue => go_on(s.boat, mut cx),
+        .Copied { flow, open, failed: bad } => {
+            if flow != s.boat.flow { return }
+            s.boat.copies += 1
+            let n = s.boat.copies
+            if s.boat.challenge is .Some(ch) {
+                let next = Challenge { copied: !bad, error: if bad { "Couldn’t copy the code. Enter it by hand on the sign-in page." } else { "" }, ..clone_challenge(ch) }
+                if !bad {
+                    cx.cmds.after(std.time.seconds(2), .Boat(.CopiedOver(n)))
+                    if open { cx.run(.Boat(.OpenPage { flow, url: next.url.clone() })) }
+                }
+                s.boat.challenge = .Some(move next)
+            }
+        },
+        .CopiedOver(n) => if n == s.boat.copies && s.boat.challenge is .Some(ch) { s.boat.challenge = .Some(Challenge { copied: false, ..clone_challenge(ch) }) },
+        .Opened { flow, failed: bad } => if flow == s.boat.flow && s.boat.challenge is .Some(ch) {
+            s.boat.challenge = .Some(if bad { Challenge { error: "Couldn’t open your browser. Check your default browser and try again.", ..clone_challenge(ch) } } else { Challenge { error: "", opened: true, ..clone_challenge(ch) } })
+        },
+        .Returned { flow, reply } => {
+            if flow != s.boat.flow { return }
+            s.boat.page = .None
+            match reply {
+                .Err(e) => {
+                    s.boat.end("$e", mut cx)
+                    failed(mut app, "Boat sign-in failed", e)
+                },
+                .Ok(r) => {
+                    s.boat.end("", mut cx)
+                    let who = nova.ui.state.first_text([r.email.clone(), r.login.clone(), "your Boat account"])
+                    let hint = if r.login != "" && r.email != "" { "${r.login} (${r.email})" } else { who }
+                    set_credentials(mut app, .Boat, nova.protocol.SandboxCredentialStatus {
+                        configured: r.connected, source: "oauth", auth_method: "oauth", account_login: r.login.clone(), account_email: r.email.clone(), masked_hint: hint.clone()
+                    })
+                    done(mut app, "Connected to boat.dev", hint)
+                    load_boxes(mut s, true, mut cx)
+                },
+            }
+        },
+        .Expired(flow) => if flow == s.boat.flow {
+            s.boat.page = .None
+            s.boat.end("Boat sign-in expired. Start again to open a new link.", mut cx)
+        },
+        .Disconnect { cancel } => if !s.boat.busy {
+            s.boat.end("", mut cx)
+            s.boat.busy = true
+            cx.run(.Boat(.Disconnect { flow: s.boat.flow, cancel }))
+        },
+        .Disconnected { flow, cancel, error } => {
+            if flow != s.boat.flow { return }
+            s.boat.busy = false
+            if error is .Some(e) { s.boat.error = "$e"; return }
+            if cancel { focus_step(s.boat, mut cx); return }
+            s.boat.email = ""
+            set_credentials(mut app, .Boat, nova.protocol.SandboxCredentialStatus { source: "none" })
+            told(mut app, "Disconnected from boat.dev", "")
+        },
+        .Advanced(on) => {
+            s.boat.advanced = on
+            s.boat.save_error = ""
+            if on {
+                s.boat.edit_org = s.boat.org.clone()
+                s.boat.edit_url = s.boat.base_url.clone()
+                s.boat.edit_client = s.boat.client_id.clone()
+                cx.cmds.focus(boat_control("org").child("field"))
+            } else { focus_step(s.boat, mut cx) }
+        },
+        .SaveSettings => if !s.boat.busy {
+            let extra: Map<str, str> = Map.new()
+            let (org, client) = (nova.ui.state.trimmed(s.boat.edit_org), nova.ui.state.trimmed(s.boat.edit_client))
+            if org != "" { extra.insert("org", org) }
+            if client != "" { extra.insert("oauth_client_id", client) }
+            s.boat.busy = true
+            cx.run(.Boat(.Save(nova.protocol.SandboxSetCredentialsParams { provider_id: .Boat, base_url: nova.ui.state.trimmed(s.boat.edit_url), extra })))
+        },
+        .SettingsSaved(reply) => {
+            s.boat.busy = false
+            match reply {
+                .Err(e) => s.boat.save_error = "$e",
+                .Ok(c) => {
+                    s.boat.org = nova.ui.state.trimmed(s.boat.edit_org)
+                    s.boat.base_url = nova.ui.state.trimmed(s.boat.edit_url)
+                    s.boat.client_id = nova.ui.state.trimmed(s.boat.edit_client)
+                    if s.boat.client_id != "" { s.boat.has_client = true }
+                    s.boat.error = ""
+                    set_credentials(mut app, .Boat, c)
+                    done(mut app, "Boat settings saved", "")
+                    s.boat.advanced = false
+                    focus_step(s.boat, mut cx)
+                },
+            }
+        },
+        .Test => if !s.boat.busy {
+            let extra: Map<str, str> = Map.new()
+            if s.boat.org != "" { extra.insert("org", s.boat.org.clone()) }
+            s.boat.busy = true
+            s.boat.error = ""
+            cx.run(.Boat(.Test(nova.protocol.SandboxTestCredentialsParams { provider_id: .Boat, base_url: s.boat.base_url.clone(), extra })))
+        },
+        .Tested(reply) => {
+            s.boat.busy = false
+            match reply {
+                .Err(e) => s.boat.error = "$e",
+                .Ok(c) => {
+                    set_credentials(mut app, .Boat, c)
+                    if c.valid == .Some(false) { s.boat.error = nova.ui.state.first_text([c.error.clone(), "Couldn’t verify this session."]) }
+                    else { done(mut app, "boat.dev connected", nova.ui.state.first_text([c.masked_hint.clone(), "Boat session verified"])) }
+                },
+            }
+        },
+    }
+}
+
+priv fn clone_challenge(c: Challenge) -> Challenge { Challenge { code: c.code.clone(), url: c.url.clone(), expires_at: c.expires_at, opened: c.opened, copied: c.copied, error: c.error.clone() } }
+
+priv fn start_boat(_app: nova.ui.state.AppState, mut s: State, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if s.boat.busy || s.boat.challenge is .Some(_) { return }
+    let p = nova.protocol.SandboxOAuthStartParams { provider_id: .Boat, base_url: nova.ui.state.trimmed(s.boat.base_url), org: nova.ui.state.trimmed(s.boat.org) }
+    if s.boat.by_browser() { p.client_id = nova.ui.state.trimmed(s.boat.client_id) } else {
+        p.email = nova.ui.state.trimmed(s.boat.email)
+        if !valid_email(p.email) { s.boat.error = "Enter a valid boat.dev email address."; return }
+        s.boat.email = p.email.clone()
+    }
+    s.boat.flow += 1
+    s.boat.busy = true
+    s.boat.error = ""
+    // Its answer is heard after a hub switch too, to close the page it may have opened.
+    cx.run_any_hub(.Boat(.Start { flow: s.boat.flow, params: move p }))
+}
+
+priv fn copy_code(b: Boat, open: bool, mut cx: nova.ui.state.Cx<Msg, Job>) { if b.challenge is .Some(ch) { cx.run(.Boat(.Copy { flow: b.flow, code: ch.code.clone(), open })) } }
+
+/// Opening the page again leaves alone what the user copied meanwhile.
+priv fn go_on(b: Boat, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let .Some(ch) = b.challenge else { return }
+    if ch.copies_first() { copy_code(b, true, mut cx) } else { cx.run(.Boat(.OpenPage { flow: b.flow, url: ch.url.clone() })) }
+}
+
+// Jobs.
+
+pub fn BoatJob.run(move j: BoatJob) -> Msg needs { nova.ui.backend.Backend, nova.ui.backend.Desk } {
+    match move j {
+        .AskClient => if client_ready() ?? false { .Boat(.HasClient) } else { .Nothing },
+        .Start { flow, params } => start_sign_in(flow, params),
+        .Await { flow, page } => await_browser(flow, page),
+        .EndPage { page, answer } => { nova.ui.backend.Desk.end_sign_in(page, answer); .Nothing },
+        .Copy { flow, code, open } => {
+            let r = try nova.ui.backend.Desk.copy_or_fail(code)
+            .Boat(.Copied { flow, open, failed: r is .Err(_) })
+        },
+        .OpenPage { flow, url } => {
+            let r = try nova.ui.backend.Desk.open_link(url)
+            .Boat(.Opened { flow, failed: r is .Err(_) })
+        },
+        .Disconnect { flow, cancel } => {
+            let r: Result<(), nova.ui.backend.CallError> = try nova.ui.backend.run(nova.protocol.METHOD_SANDBOX_OAUTH_DISCONNECT, nova.protocol.SandboxOAuthDisconnectParams { provider_id: .Boat }, CALL_LIMIT)
+            .Boat(.Disconnected { flow, cancel, error: r.err() })
+        },
+        .Save(p) => {
+            let r: Result<nova.protocol.SandboxCredentialStatus, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_SANDBOX_SET_CREDENTIALS, p, CALL_LIMIT)
+            .Boat(.SettingsSaved(r))
+        },
+        .Test(p) => {
+            let r: Result<nova.protocol.SandboxCredentialStatus, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_SANDBOX_TEST_CREDENTIALS, p, CALL_LIMIT)
+            .Boat(.Tested(r))
+        },
+    }
+}
+
+/// Whether the hub has an OAuth client of its own.
+priv fn client_ready() -> bool needs { nova.ui.backend.Backend } fails { nova.ui.backend.CallError } {
+    let r: nova.protocol.SandboxOAuthStatusResult = nova.ui.backend.call(nova.protocol.METHOD_SANDBOX_OAUTH_STATUS, nova.protocol.SandboxOAuthStatusParams { provider_id: .Boat }, CALL_LIMIT)?
+    r.client_configured
+}
+
+/// Starts the hub's sign-in. The browser's own way needs a page to come back to on this Mac, even when the
+/// hub is another machine.
+priv fn start_sign_in(flow: u64, p: nova.protocol.SandboxOAuthStartParams) -> Msg needs { nova.ui.backend.Backend, nova.ui.backend.Desk } {
+    let page: Option<u64> = .None
+    let params = p.clone()
+    let reply: Result<nova.protocol.SandboxOAuthStatusResult, nova.ui.backend.CallError> = try {
+        let by_browser = p.client_id != "" || (p.email == "" && client_ready()?)
+        params.mode = if by_browser { "pkce" } else { "claim" }
+        if by_browser {
+            let at = nova.ui.backend.Desk.open_sign_in(BOAT_RETURN_PATH) catch { e => fail nova.ui.backend.CallError.Lost { message: "$e" } }
+            page = .Some(at.id)
+            params.redirect_uri = at.address.clone()
+        }
+        nova.ui.backend.call(nova.protocol.METHOD_SANDBOX_OAUTH_START, params, CALL_LIMIT)?
+    }
+    .Boat(.Started { flow, page, code: params.mode == "claim", reply })
+}
+
+priv fn await_browser(flow: u64, page: u64) -> Msg needs { nova.ui.backend.Backend, nova.ui.backend.Desk } {
+    match nova.ui.backend.Desk.sign_in_return(page) {
+        .Ended => .Nothing,
+        .Expired => .Boat(.Expired(flow)),
+        .Came { query, stale } => {
+            if stale {
+                nova.ui.backend.Desk.answer_sign_in(page, 409, return_page("Hub changed during sign-in", "You switched hubs while signing in to Boat. Switch back to the original hub and start connecting Boat again.", false))
+                return .Nothing
+            }
+            let p = nova.protocol.SandboxOAuthCompleteParams {
+                provider_id: .Boat, state: query_part(query, "state"), code: query_part(query, "code"), error: query_part(query, "error"), error_description: query_part(query, "error_description")
+            }
+            let reply: Result<nova.protocol.SandboxOAuthStatusResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_SANDBOX_OAUTH_COMPLETE, p, std.time.seconds(20))
+            match reply {
+                .Err(e) => {
+                    let refused = nova.ui.state.trimmed(p.error) != ""
+                    let status: u16 = if refused { 200 } else if nova.ui.state.trimmed(p.code) == "" { 400 } else { 502 }
+                    nova.ui.backend.Desk.answer_sign_in(page, status, return_page(if refused { "Sign-in cancelled" } else { "Sign-in failed" }, "$e", false))
+                },
+                .Ok(r) => {
+                    let who = nova.ui.state.first_text([r.email.clone(), r.login.clone(), "your Boat account"])
+                    nova.ui.backend.Desk.answer_sign_in(page, 200, return_page("Connected to boat.dev", "Signed in as $who. Saved to your active hub — you can close this tab and return to Glitched Nova.", true))
+                },
+            }
+            .Boat(.Returned { flow, reply })
+        },
+    }
+}
+
+/// A value of a URL's query, decoded, or `""`.
+fn query_part(query: str, name: str) -> str {
+    for pair in query.split("&") {
+        let at = pair.find("=") ?? pair.len()
+        if plain_text(pair[..at]) == name { return if at < pair.len() { plain_text(pair[at + 1..]) } else { "" } }
+    }
+    ""
+}
+
+/// Undoes the encoding of a form's text. What isn't encoded right stays as it is.
+priv fn plain_text(s: str) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() + 0 && std.text.is_ascii_hexdigit(b[i + 1]) && std.text.is_ascii_hexdigit(b[i + 2]) {
+            out.push(hex_value(b[i + 1]) * 16 + hex_value(b[i + 2]))
+            i += 3
+        } else {
+            out.push(if b[i] == '+' { ' ' } else { b[i] })
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hex_value(c: u8) -> u8 { if c >= '0' && c <= '9' { c - '0' } else { std.text.ascii_lower(c) - 'a' + 10 } }
+
+priv fn escaped(s: str) -> str { s.replace("&", "&amp;").replace("'", "&#39;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&#34;") }
+
+/// The page the browser shows as it comes back. It is outside the app and has colors of its own.
+fn return_page(title: str, message: str, ok: bool) -> str {
+    let accent = if ok { "#16a34a" } else { "#dc2626" }
+    let head = escaped(title)
+    """
+    <!doctype html>
+    <html lang="en">
+    <head>
+    <meta charset="utf-8">
+    <title>$head — Glitched Nova</title>
+    <style>
+      body { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; background: #0f1115; color: #f3f4f6; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+      .card { max-width: 420px; padding: 28px 32px; border-radius: 14px; background: #171a21; border: 1px solid rgba(255,255,255,0.08); box-shadow: 0 20px 50px rgba(0,0,0,0.45); }
+      .dot { display: inline-block; width: 10px; height: 10px; border-radius: 999px; background: $accent; margin-right: 10px; vertical-align: middle; }
+      h1 { font-size: 18px; margin: 0 0 10px; font-weight: 600; }
+      p { font-size: 14px; line-height: 1.5; color: #9ca3af; margin: 0; }
+    </style>
+    </head>
+    <body>
+      <div class="card">
+        <h1><span class="dot"></span>$head</h1>
+        <p>${escaped(message)}</p>
+      </div>
+    </body>
+    </html>
+    """.trim().clone()
+}
+
+// Views.
+
+/// The account among the sandbox providers.
+fn boat_row(s: State, t: nova.theme.Look, c: nova.protocol.SandboxCredentialStatus, mut v: ui.View<Msg>) {
+    let waiting = s.boat.challenge is .Some(_)
+    let about = if c.configured { nova.ui.state.first_text([boat_identity(c), "Connected to this hub"]) }
+        else if waiting { "Finish signing in to connect this hub." }
+        else if c.revoked { "Your connection expired. Sign in again to resume your sandboxes." }
+        else { "Run Ubuntu sandboxes in the cloud with your boat.dev account." }
+    let (label, name) = if c.configured { ("Manage", "Manage boat.dev") } else if waiting { ("Resume sign-in", "Resume boat.dev sign-in") }
+        else if c.revoked { ("Sign in again", "Sign in to boat.dev again") } else { ("Sign in", "Sign in to boat.dev") }
+    v.row("row", ui.Box { align: .Center, gap: nova.theme.SPACE_16, pad: nova.theme.pad(nova.theme.SPACE_12, nova.theme.SPACE_16) }) { mut v =>
+        v.col("text", ui.Box { gap: nova.theme.SPACE_4 }) { mut v =>
+            v.row("name", ui.Box { align: .Center, gap: nova.theme.SPACE_8 }) { mut v =>
+                t.text(mut v, "title", "boat.dev", .{ style: .BodyStrong })
+                if c.configured { t.tonal_chip(mut v, "state", .Success, "Connected") }
+            }
+            small(t, mut v, "about", about, t.p.text_secondary)
+            if !c.revoked && !waiting { boat_problem(t, mut v, c.error) }
+        }
+        action(t, mut v, "configure", .Secondary, "", label, name, .Boat(.Open))
+    }
+}
+
+priv fn boat_problem(t: nova.theme.Look, mut v: ui.View<Msg>, message: str) { if message != "" { t.text(mut v, "problem", message, .{ color: t.p.danger_ink, w: .Fill, wrap: true }) } }
+
+priv fn boat_text(t: nova.theme.Look, mut v: ui.View<Msg>, text: str) { t.text(mut v, "about", text, .{ color: t.p.text_secondary, w: .Fill, wrap: true, line_height: 1.4 }) }
+
+priv fn boat_header(b: Boat, t: nova.theme.Look, mut v: ui.View<Msg>, title: str, step: str) {
+    v.row("header", ui.Box { align: .Center, gap: nova.theme.SPACE_12 }) { mut v =>
+        t.orbit_icon(mut v, "icon", "sailboat.fill", nova.theme.ROW_HEIGHT_TWO_LINE, nova.theme.ICON_EMPTY, b.opened_ns)
+        t.text(mut v, "title", title, .{ style: .Heading, w: .Fill })
+        if step != "" { t.text(mut v, "step", step, .{ style: .SmallStrong, color: t.p.text_secondary }) }
+    }
+}
+
+/// The dialog, over the whole window.
+fn draw_boat(app: nova.ui.state.AppState, s: State, t: nova.theme.Look, mut v: ui.View<Msg>) {
+    let b = s.boat
+    let shown = ui.Style { overlay: true, bg: .Some(t.p.scrim.to_ui()) }
+    v.stack("boat", ui.Box { h: .Fill, style: v.style(t.enter(.Fade, shown)) }) { mut v =>
+        v.rect("outside", ui.Box { h: .Fill })
+        v.decorative()
+        v.on_input { move e => if e.kind is .Down { .. } { .Send(.Boat(.Close)) } else { .Pass } }
+        v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(nova.theme.SPACE_24) }) { mut v =>
+            let look = v.style(t.enter(.Pop, ui.Style { overlay: true, clip_children: true, ..t.modal_style() }))
+            v.col("box", ui.Box { w: nova.theme.fixed(432.0), gap: nova.theme.SPACE_20, pad: nova.theme.edge_pad(nova.theme.SPACE_24, nova.theme.SPACE_24), style: look }) { mut v =>
+                v.name("boat.dev account")
+                let c = boat_status(app)
+                if b.advanced { boat_advanced(b, t, c.configured, mut v) }
+                else if c.configured { boat_account(b, t, c, mut v) }
+                else if b.challenge is .Some(ch) { boat_approval(app, b, ch, t, mut v) }
+                else { boat_start(b, t, mut v) }
+            }
+        }
+    }
+}
+
+priv fn boat_button(b: Boat, t: nova.theme.Look, mut v: ui.View<Msg>, key: str, variant: nova.theme.ButtonVariant, icon: str, label: str, name: str, move msg: Msg) {
+    t.button(mut v, key, .{ variant, icon: icon.clone(), label: label.clone(), disabled: b.busy }, move msg)
+    if name != "" { v.name(name) }
+}
+
+priv const BOAT_LINE: ui.Box = ui.Box { align: .Center, gap: nova.theme.SPACE_8 }
+
+priv fn boat_grow(mut v: ui.View<Msg>) { v.spacer("grow", .Fill, nova.theme.fixed(0.0)) }
+
+priv fn boat_account(b: Boat, t: nova.theme.Look, c: nova.protocol.SandboxCredentialStatus, mut v: ui.View<Msg>) {
+    boat_header(b, t, mut v, "boat.dev account", "")
+    t.text(mut v, "who", boat_identity(c), .{ style: .BodyStrong, w: .Fill })
+    boat_text(t, mut v, "Boat bills your account directly for sandboxes on this hub.")
+    boat_problem(t, mut v, b.error)
+    v.row("go", BOAT_LINE) { mut v =>
+        boat_button(b, t, mut v, "advanced", .Ghost, "gearshape", "Advanced", "", .Boat(.Advanced(true)))
+        boat_grow(mut v)
+        boat_button(b, t, mut v, "test", .Secondary, "", "Test", "Test boat.dev", .Boat(.Test))
+        boat_button(b, t, mut v, "disconnect", .Danger, "", "Disconnect", "Disconnect Boat", .Boat(.Disconnect { cancel: false }))
+        button(t, mut v, "done", "", "Done", .Boat(.Close))
+    }
+}
+
+priv fn boat_start(b: Boat, t: nova.theme.Look, mut v: ui.View<Msg>) {
+    let by_browser = b.by_browser()
+    if by_browser {
+        boat_header(b, t, mut v, "Connect boat.dev", "")
+        boat_text(t, mut v, "This hub supports browser sign-in. Approve access on boat.dev, then return to Nova.")
+        boat_button(b, t, mut v, "use-email", .Ghost, "", "Use an email and code instead", "", .Boat(.UseEmail))
+    } else {
+        boat_header(b, t, mut v, "Connect boat.dev", "Step 1 of 2")
+        boat_text(t, mut v, "Enter your boat.dev email. Nova will show you a six-digit code to enter in your browser.")
+        v.col("email", ui.Box { gap: nova.theme.SPACE_8 }) { mut v =>
+            t.text(mut v, "label", "Account email", .{ style: .BodyStrong })
+            t.field(mut v, "field", b.email, .{ label: "Boat.dev email", placeholder: "you@example.com", size: .Large }) { move x => .Boat(.Type { field: .Email, text: move x }) }
+            v.on_key(.Enter, ui.Mods {}, .Boat(.SignIn))
+        }
+    }
+    boat_problem(t, mut v, b.error)
+    v.row("go", BOAT_LINE) { mut v =>
+        boat_button(b, t, mut v, "advanced", .Ghost, "gearshape", "Advanced", "", .Boat(.Advanced(true)))
+        boat_grow(mut v)
+        boat_button(b, t, mut v, "cancel", .Ghost, "", "Cancel", "", .Boat(.Close))
+        t.button(mut v, "start", .{ variant: .Primary, size: .Large, label: if by_browser { "Continue in browser" } else { "Get code" }, loading: b.busy, disabled: b.busy }, .Boat(.SignIn))
+    }
+}
+
+priv fn boat_approval(app: nova.ui.state.AppState, b: Boat, ch: Challenge, t: nova.theme.Look, mut v: ui.View<Msg>) {
+    if ch.code != "" {
+        boat_header(b, t, mut v, "Approve on boat.dev", "Step 2 of 2")
+        boat_text(t, mut v, "Sign in to boat.dev in your browser. When asked for the agent code, paste these six digits.")
+        let tone = t.p.tone(.Accent)
+        let look = v.style(ui.Style { radius: nova.theme.CARD_RADIUS, bg: .Some(tone.soft.to_ui()) })
+        v.row("code", ui.Box { align: .Center, pad: ui.Insets.all(nova.theme.SPACE_16), style: look }) { mut v =>
+            v.col("digits", ui.Box { gap: nova.theme.SPACE_6 }) { mut v =>
+                let size = nova.theme.TextStyle.Heading.spec().size
+                v.text_box("code", ch.display_code(), .Hug, .Hug, v.style(ui.Style { font: ui.Font.sized(size, nova.richtext.draw.FACE_MONO_STRONG), color: .Some(tone.ink.to_ui()) }))
+                if ch.expires_at is .Some(at) {
+                    let when = app.zone.date_time_at(std.time.Timestamp { ns: at.unix_nanos() })
+                    t.text(mut v, "until", "Expires at ${two(when.time.hour.to_u64())}:${two(when.time.minute.to_u64())}", .{ style: .Small, color: t.p.text_secondary })
+                }
+            }
+            t.button(mut v, "copy", .{ variant: .Ghost, icon: if ch.copied { "checkmark" } else { "doc.on.doc" }, label: if ch.copied { "Copied" } else { "" }, tooltip: "Copy code" }, .Boat(.Copy))
+            v.name("Copy Boat code")
+        }
+    } else {
+        boat_header(b, t, mut v, "Continue in your browser", "")
+        boat_text(t, mut v, "Approve access on boat.dev. Nova will connect automatically when you finish.")
+    }
+    if ch.opened {
+        v.row("waiting", BOAT_LINE) { mut v =>
+            t.activity(mut v, "busy", nova.theme.ICON_CONTROL, true)
+            t.text(mut v, "text", "Waiting for approval on boat.dev…", .{ style: .Small, color: t.p.text_secondary })
+        }
+    }
+    boat_problem(t, mut v, ch.error)
+    v.row("go", BOAT_LINE) { mut v =>
+        action(t, mut v, "cancel", .Ghost, "", "Cancel sign-in", "Cancel Boat sign-in", .Boat(.Disconnect { cancel: true }))
+        boat_grow(mut v)
+        t.button(mut v, "continue", .{ variant: .Primary, size: .Large, icon: "arrow.up.right.square", label: ch.action() }, .Boat(.Continue))
+    }
+}
+
+priv fn boat_field(t: nova.theme.Look, mut v: ui.View<Msg>, key: str, label: str, name: str, value: str, field: BoatField) {
+    v.col(key, ui.Box { gap: nova.theme.SPACE_6 }) { mut v =>
+        field_label(t, mut v, "label", label)
+        t.field(mut v, "field", value, .{ label: name.clone() }) { move x => .Boat(.Type { field, text: move x }) }
+    }
+}
+
+priv fn boat_advanced(b: Boat, t: nova.theme.Look, connected: bool, mut v: ui.View<Msg>) {
+    boat_header(b, t, mut v, "Advanced settings", "")
+    boat_field(t, mut v, "org", "Organization wallet", "boat.dev organization", b.edit_org, .Org)
+    boat_field(t, mut v, "url", "Custom base URL", "boat.dev base URL", b.edit_url, .BaseUrl)
+    if connected { boat_text(t, mut v, "Changing the server address may require signing in again.") } else {
+        boat_field(t, mut v, "client", "OAuth client ID", "Boat OAuth Client ID", b.edit_client, .ClientId)
+        boat_text(t, mut v, "All fields are optional. A client ID enables browser sign-in without a code.")
+    }
+    boat_problem(t, mut v, b.save_error)
+    v.row("go", ui.Box { align: .Center, justify: .End, gap: nova.theme.SPACE_8 }) { mut v =>
+        boat_button(b, t, mut v, "back", .Secondary, "", "Back", "", .Boat(.Advanced(false)))
+        boat_button(b, t, mut v, "save", .Primary, "", "Save settings", "Save boat.dev settings", .Boat(.SaveSettings))
+    }
+}

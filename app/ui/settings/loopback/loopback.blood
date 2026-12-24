@@ -1,0 +1,215 @@
+/// One page at a time, on 127.0.0.1 only. It answers a single request to its path; its query, which has a
+/// one-time code, goes to whoever waits and isn't kept.
+namespace nova.ui.loopback
+
+/// The port sign-ins come back to. Another one is taken when it is in use.
+pub const PORT: u16 = 27481
+/// How long a sign-in may take.
+pub fn usual_limit() -> std.time.Duration { std.time.seconds(600) }
+
+pub shareable service Loopback {
+    fn open(path: str) -> nova.ui.backend.SignInPage fails { nova.ui.backend.DeskError }
+    fn wait(id: u64) -> nova.ui.backend.SignInReturn
+    fn answer(id: u64, status: u16, html: str)
+    fn end(id: u64, answer: bool)
+}
+
+/// How often `wait` looks at its sockets
+priv const LOOK_NS: u64 = 25_000_000
+/// How long a browser may take to send its request
+priv const REQUEST_NS: u64 = 10_000_000_000
+priv const REQUEST_MAX: u64 = 65_536
+
+priv struct Page {
+    id: u64
+    path: str
+    until_ns: u64
+    /// The listening socket and the browser's, until they are closed
+    listener: Option<i32>
+    browser: Option<i32> = .None
+    /// Someone is in `wait`, and closes the sockets
+    watched: bool = false
+    stale: bool = false
+    ended: bool = false
+}
+
+priv struct Pages { last: u64 = 0, list: Vec<Page> = [] }
+
+/// A connection whose request is still coming.
+priv struct Caller { raw: i32, bytes: std.bytes.Bytes, until_ns: u64 }
+
+priv fn no_pages() -> std.sync.Mutex<Pages> { std.sync.Mutex.new<Pages>(Pages {}) }
+
+pub layer Loopback.Live(port: u16, limit: std.time.Duration): Loopback needs { std.sys.Clock, std.sys.Net } {
+    let pages: std.sync.Mutex<Pages> = no_pages()
+
+    fn open(path: str) -> nova.ui.backend.SignInPage fails { nova.ui.backend.DeskError } {
+        for raw in pages.with({ mut p => end_all(mut p) }) { shut(raw) }
+        let (raw, bound) = listen_on(port)?
+        let until_ns = std.sys.Clock.now() + limit.ns.to_u64()
+        let id = pages.with { mut p =>
+            p.last += 1
+            p.list.push(Page { id: p.last, path: path.clone(), until_ns, listener: .Some(raw) })
+            p.last
+        }
+        nova.ui.backend.SignInPage { id, address: "http://127.0.0.1:$bound$path" }
+    }
+    fn wait(id: u64) -> nova.ui.backend.SignInReturn {
+        let found = pages.with { mut p => watch(mut p, id) }
+        let .Some((raw, path, until_ns)) = found else { return .Ended }
+        let callers: Vec<Caller> = []
+        let out: nova.ui.backend.SignInReturn = .Ended
+        loop {
+            let (ended, stale) = pages.with { mut p => state_of(p, id) }
+            if ended { break }
+            let now = std.sys.Clock.now()
+            if now >= until_ns { out = .Expired; break }
+            if accept_one(raw) is .Some(c) { callers.push(Caller { raw: c, bytes: std.bytes.Bytes.new(), until_ns: now + REQUEST_NS }) }
+            let query: Option<str> = .None
+            let left: Vec<Caller> = []
+            for c in std.mem.replace(mut callers, []) {
+                let Caller { raw: from, bytes, until_ns: patience } = move c
+                match read_more(from, mut bytes) {
+                    .More if now < patience && query is .None => left.push(Caller { raw: from, bytes: move bytes, until_ns: patience }),
+                    .Whole if query is .None => match asked_for(bytes, path) {
+                        .Some(q) => {
+                            query = .Some(q)
+                            pages.with { mut p => for x in mut p.list { if x.id == id { x.browser = .Some(from) } } }
+                        },
+                        .None => { reply(from, 404, ""); shut(from) },
+                    },
+                    _ => shut(from),
+                }
+            }
+            callers = move left
+            if query is .Some(q) { out = .Came { query: q.clone(), stale }; break }
+            std.sys.Clock.sleep(std.time.nanos(LOOK_NS))
+        }
+        for c in callers { shut(c.raw) }
+        // A browser that came still waits for its answer.
+        if !(out is .Came { .. }) { for x in pages.with({ mut p => take(mut p, id) }) { shut(x) } }
+        out
+    }
+    fn answer(id: u64, status: u16, html: str) {
+        let browser = pages.with { mut p => browser_of(p, id) }
+        if browser is .Some(raw) { reply(raw, status, html) }
+        for x in pages.with({ mut p => take(mut p, id) }) { shut(x) }
+    }
+    fn end(id: u64, answer: bool) {
+        for x in pages.with({ mut p => stop(mut p, id, answer) }) { shut(x) }
+    }
+}
+
+// What is known of the pages, under the lock.
+
+priv fn watch(mut p: Pages, id: u64) -> Option<(i32, str, u64)> {
+    for x in mut p.list {
+        if x.id == id && !x.ended && !x.watched && x.listener is .Some(raw) { x.watched = true; return .Some((raw, x.path.clone(), x.until_ns)) }
+    }
+    .None
+}
+
+priv fn state_of(p: Pages, id: u64) -> (bool, bool) {
+    for x in p.list { if x.id == id { return (x.ended, x.stale) } }
+    (true, false)
+}
+
+priv fn browser_of(p: Pages, id: u64) -> Option<i32> {
+    for x in p.list { if x.id == id { return x.browser } }
+    .None
+}
+
+/// Forgets a page, and returns the sockets to close.
+priv fn take(mut p: Pages, id: u64) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for x in p.list { if x.id == id { for raw in [x.listener, x.browser] { if raw is .Some(r) { out.push(r) } } } }
+    p.list.retain({ x => x.id != id })
+    out
+}
+
+/// Ends a page, or has it only say that it is too late. Returns the sockets nobody else will close.
+priv fn stop(mut p: Pages, id: u64, answer: bool) -> Vec<i32> {
+    let idle = false
+    for x in mut p.list {
+        if x.id != id { continue }
+        if answer { x.stale = true } else { x.ended = true; idle = !x.watched }
+    }
+    if idle { take(mut p, id) } else { [] }
+}
+
+priv fn end_all(mut p: Pages) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for id in [x.id for x in p.list] { for raw in stop(mut p, id, false) { out.push(raw) } }
+    out
+}
+
+// Sockets.
+
+priv fn shut(raw: i32) needs { std.sys.Net } { let _ = try std.sys.Net.close(std.os.from_raw(raw)) }
+
+/// Listens on `port`, else on any free one.
+priv fn listen_on(port: u16) -> (i32, u16) needs { std.sys.Net } fails { nova.ui.backend.DeskError } {
+    let home = std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+    let first = try std.sys.Net.listen(std.sys.SocketAddr.v4(home, port), std.sys.ListenOptions {})
+    let fd = match move first {
+        .Ok(fd) => move fd,
+        .Err(_) => std.sys.Net.listen(std.sys.SocketAddr.v4(home, 0), std.sys.ListenOptions {}) catch { std.sys.IoError { kind, .. } => fail .Failed("bind local boat oauth callback: $kind") },
+    }
+    // `accept_nonblocking` waits all the same on a listener that blocks.
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Failed("bind local boat oauth callback: it can't be waited at")
+        },
+    }
+    match try std.sys.Net.local_port(fd) {
+        .Ok(n) => (std.os.into_raw(move fd), n),
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Failed("bind local boat oauth callback: no port")
+        },
+    }
+}
+
+priv fn accept_one(listener: i32) -> Option<i32> needs { std.sys.Net } {
+    let l = std.os.from_raw(listener)
+    let got = try std.sys.Net.accept_nonblocking(l)
+    let _ = std.os.into_raw(move l)
+    match move got { .Ok(fd) => .Some(std.os.into_raw(move fd)), .Err(_) => .None }
+}
+
+@derive(Copy, Eq)
+priv enum Heard { More, Whole, Gone }
+
+/// Reads what has come of a request, which is whole with its empty line.
+priv fn read_more(raw: i32, mut into: std.bytes.Bytes) -> Heard needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let got = try std.sys.Net.recv_upto(fd, mut into, 8_192)
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Err(e) => if e.kind is .WouldBlock { .More } else { .Gone },
+        .Ok(n) => if n == 0 || into.len() > REQUEST_MAX { .Gone } else if std.text.from_utf8_lossy(into).contains("\r\n\r\n") { .Whole } else { .More },
+    }
+}
+
+/// The query of a `GET` of `path`, or `.None` for any other request.
+priv fn asked_for(request: std.bytes.Bytes, path: str) -> Option<str> {
+    let text: str = std.text.from_utf8_lossy(request)
+    let line = text[..text.find("\r\n") ?? return .None].clone()
+    if !line.starts_with("GET ") { return .None }
+    let rest = line[4..].clone()
+    let target = rest[..rest.find(" ") ?? return .None].clone()
+    let at = target.find("?") ?? target.len()
+    if target[..at] != path { return .None }
+    .Some(if at < target.len() { target[at + 1..].clone() } else { "" })
+}
+
+priv fn reply(raw: i32, status: u16, html: str) needs { std.sys.Net } {
+    let phrase = match status { 200 => "OK", 400 => "Bad Request", 404 => "Not Found", 409 => "Conflict", 502 => "Bad Gateway", _ => "" }
+    let head = "HTTP/1.1 $status $phrase\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: ${html.len()}\r\nConnection: close\r\n\r\n"
+    let fd = std.os.from_raw(raw)
+    let _ = try std.sys.Net.set_nonblocking(fd, false)
+    let _ = try std.sys.Net.send(fd, "$head$html")
+    let _ = try std.sys.Net.shutdown_write(fd)
+    let _ = std.os.into_raw(move fd)
+}
