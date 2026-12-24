@@ -18,7 +18,7 @@ v.stack("model", ui.Box.hug()) { mut v =>                               // in th
 }
 ```
 
-`s.pop.close(mut cx.cmds)` closes it, as after a choice. `surface` is `.Floating` (pickers), `.Plain` (MyGo's own popover) or `.Bare`. Set `max_h`, `pad` and `gap` as in a `ui.Box`.
+`s.pop.close(mut cx.cmds)` closes it, as after a choice. `surface` is `.Floating` (pickers), `.Plain` (MyGo's own popover) or `.Bare`. Set `max_h`, `pad` and `gap` as in a `ui.Box`. The panel goes to the side where its contents fit, also when they grow while it's open, and scrolls when they fit on neither. To focus a control in it, `cmds.focus(nova.ui.menu.contents_id(<the stack's id>).child("search"))`.
 
 ## A menu
 
@@ -38,7 +38,7 @@ v.stack("more", ui.Box.hug()) { mut v =>
 
 A choice closes the menu and comes back from `Menu.on` as your own message.
 
-- **Items:** `action`, `check`, `radio`, `heading` (a title, which can't be chosen) and `separator`. An `Item` also has `subtitle`, `trailing`, `keys`, `icon`, `danger` and `disabled`.
+- **Items:** `action`, `check`, `radio`, `submenu(label, [items])`, `heading` (a title, which can't be chosen) and `separator`. An `Item` also has `subtitle`, `trailing`, `keys`, `icon`, `danger` and `disabled`.
 - **At the pointer:** `s.menu.context(mut v, t, "row", { m => … }) { items }`, after what is right-clicked. A view that hears of right clicks itself, as the Markdown reader does, calls `s.menu.open_at(key, x, y, focus)` and draws the menu with `s.menu.overlay(…)`.
 
 ## Rules
@@ -48,5 +48,5 @@ A choice closes the menu and comes back from `Menu.on` as your own message.
 - A press outside closes it and does what it was for. Escape closes it and gives the focus back.
 - It closes when the window is resized, where the original's follows its button.
 - `pkg/ui` has no accessible roles for menus: items are read as buttons, with their mark and shortcut.
-
-Not there yet: submenus, type-ahead, and choosing by dragging from the button and letting go.
+- On its way to an open submenu the pointer may cross other items. In the original one that rests there for 0.3 s takes the highlight; here it does when the pointer moves again.
+- A long menu scrolls by the wheel and the keys, without a scroll bar.
