@@ -1,0 +1,491 @@
+/// The server's shared state and the [[Server]] service that handlers use. One reactor thread
+/// (`reactor.blood`) owns every socket; workers (`worker.blood`) run the handlers; both meet in
+/// [[Core]], where each connection has a mutex of its own.
+namespace nova.rpc
+
+/// Allows a base64-encoded 50 MiB recording plus the envelope.
+pub const READ_LIMIT: u64 = 71_303_168
+/// WebSocket messages above this size are split across frames.
+pub const FRAGMENT_BYTES: u64 = 1_048_576
+/// Small frames are joined up to this size, so that one write carries many.
+priv const CHUNK_BYTES: u64 = 65_536
+priv const SECOND_MS: u64 = 1_000
+
+@derive(std.Eq, std.Show, Copy)
+pub struct ServerConfig {
+    /// Connections beyond this are closed on arrival.
+    pub max_conns: u64 = 1_024,
+    /// Handlers running at once. Fewer if the host allows fewer threads.
+    pub max_workers: u64 = 96,
+    /// Of those, how many may be `slow` ones.
+    pub max_slow: u64 = 48,
+    /// The longest inbound WebSocket message.
+    pub read_limit: u64 = READ_LIMIT,
+    /// A connection with this much unsent output takes no more stream items.
+    pub queue_limit: u64 = 8_388_608,
+    /// A client that takes none of its pending output for this long is disconnected.
+    pub stall_ms: u64 = 60_000,
+    /// How long a request's head may take to arrive.
+    pub head_ms: u64 = 10_000,
+    /// How long pending output may take to leave on shutdown.
+    pub drain_ms: u64 = 2_000,
+    /// How long a WebSocket ticket is valid.
+    pub ticket_ms: u64 = 60_000,
+}
+
+/// What became of a stream item.
+@derive(std.Eq, std.Show, Copy)
+pub enum Sent {
+    Ok,
+    /// Not sent: the client is behind. [[Methods.ready]] runs when there is room again.
+    Full,
+    /// Not sent: the stream is over.
+    Closed,
+}
+
+/// A bound listener.
+@derive(std.Eq, std.Show)
+pub struct Listener {
+    pub id: u64,
+    /// `host:port` with the real port.
+    pub addr: str,
+}
+
+pub enum ListenError {
+    /// Not a `host:port` with a literal address.
+    Address(str),
+    /// A non-loopback address while no remote token exists.
+    NoRemoteAuth(str),
+    Io { addr: str, error: std.sys.IoError },
+}
+
+impl std.Show for ListenError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Address(addr) => s.push("listen $addr: invalid address"),
+            .NoRemoteAuth(addr) => s.push("server: refusing to bind non-loopback listen address \"$addr\" without remote auth enabled"),
+            .Io { addr, error } => s.push("listen $addr: $error"),
+        }
+    }
+}
+
+/// Whether binding failed because another process has the port.
+pub fn ListenError.is_in_use(e: ListenError) -> bool {
+    match e { .Io { error, .. } => error.kind is .Other { code } && code == std.os.EADDRINUSE, _ => false }
+}
+
+priv enum CallPhase { Queued, Running, Live }
+
+/// One HTTP exchange's answer so far.
+@derive(Copy)
+priv struct Exchange {
+    /// A HEAD request: the body is counted but not sent.
+    head_only: bool = false,
+    /// Close the connection after the answer.
+    close: bool = false,
+    /// HTTP/1.0 has no chunked coding.
+    old: bool = false,
+    begun: bool = false,
+    chunked: bool = false,
+}
+
+/// One call, stream or HTTP exchange in progress.
+priv struct Call {
+    id: u64,
+    phase: CallPhase = .Queued,
+    cancelled: bool = false,
+    ended: bool = false,
+    detached: bool = false,
+    barrier: bool = false,
+    worker: u64 = 0,
+    window: Option<Window> = .None,
+    unacked: Vec<u64> = [],
+    unacked_bytes: u64 = 0,
+    /// It was told [[Sent.Full]].
+    waiting: bool = false,
+    http: Exchange = Exchange {},
+}
+
+/// What the reactor does once an HTTP answer is flushed.
+@derive(std.Eq, Copy)
+priv enum After { Nothing, NextRequest, Close, Socket(Scope), Relay }
+
+/// One connection as workers and producers see it.
+priv struct Peer {
+    gen: u32 = 0,
+    open: bool = false,
+    /// Bytes for the socket, not yet taken by the reactor.
+    out: Vec<std.bytes.Bytes> = [],
+    /// Bytes in `out` or taken but not yet written.
+    queued: u64 = 0,
+    /// On the reactor's list of connections to look at.
+    listed: bool = false,
+    after: After = .Nothing,
+    calls: Map<u64, Call>,
+    ids: Map<u64, u64>,
+    /// Whether the connection's barrier stream has opened or failed.
+    barrier_done: bool = false,
+    /// Messages of a relayed socket, for its handler.
+    inbox: Vec<Vec<u8>> = [],
+    inbox_bytes: u64 = 0,
+}
+
+/// One worker's mailbox.
+priv struct WorkerSlot {
+    /// The serial of the call it runs, `0` for none.
+    job: std.sync.Mutex<u64>,
+    /// Ends the running handler: `1` cancels its scope, `0` says it returned.
+    stop: std.sync.Channel<u8>,
+    /// Wakes a handler that waits for room or for a message.
+    bell: std.sync.Channel<u8>,
+}
+
+priv struct NewListener { id: u64, fd: std.os.Fd }
+
+priv struct Ticket { scope: Scope, expires_ms: u64 }
+
+/// Failed and recent pairing attempts.
+priv struct Pairing {
+    /// Attempt times in ms, by client IP.
+    attempts: Map<str, Vec<u64>>,
+    failures: u64 = 0,
+}
+
+priv struct Core {
+    config: ServerConfig,
+    peers: Vec<std.sync.Mutex<Peer>>,
+    workers: Vec<WorkerSlot>,
+    queue: std.sync.Mutex<JobQueue>,
+    /// One token for each job that became runnable.
+    tokens: std.sync.Channel<u8>,
+    serials: std.sync.Atomic<u64>,
+    waker: std.sync.Mutex<Option<std.sys.Waker>>,
+    /// Connections with new output or a finished exchange.
+    touched: std.sync.Mutex<Vec<u64>>,
+    arriving: std.sync.Mutex<Vec<NewListener>>,
+    leaving: std.sync.Mutex<Vec<u64>>,
+    stopping: std.sync.Atomic<bool>,
+    open_conns: std.sync.Atomic<u64>,
+    tickets: std.sync.Mutex<Map<str, Ticket>>,
+    pairing: std.sync.Mutex<Pairing>,
+    redeeming: std.sync.Mutex<u8>,
+}
+
+priv fn core_new(config: ServerConfig) -> std.sync.Shared<Core> {
+    let peers: Vec<std.sync.Mutex<Peer>> = Vec.new_linear<std.sync.Mutex<Peer>>()
+    for _ in 0..config.max_conns { peers.push_linear(std.sync.Mutex.new(Peer { calls: Map.new(), ids: Map.new() })) }
+    let workers: Vec<WorkerSlot> = Vec.new_linear<WorkerSlot>()
+    for _ in 0..config.max_workers {
+        workers.push_linear(WorkerSlot { job: std.sync.Mutex.new<u64>(0), stop: std.sync.Channel.new<u8>(2), bell: std.sync.Channel.new<u8>(1) })
+    }
+    std.sync.Shared.new<Core>(Core {
+        config,
+        peers,
+        workers,
+        queue: std.sync.Mutex.new(queue_new(config.max_workers, config.max_slow)),
+        tokens: std.sync.Channel.new<u8>(0),
+        serials: std.sync.Atomic.new<u64>(1),
+        waker: std.sync.Mutex.new<Option<std.sys.Waker>>(.None),
+        touched: std.sync.Mutex.new<Vec<u64>>([]),
+        arriving: std.sync.Mutex.new<Vec<NewListener>>(Vec.new_linear<NewListener>()),
+        leaving: std.sync.Mutex.new<Vec<u64>>([]),
+        stopping: std.sync.Atomic.new<bool>(false),
+        open_conns: std.sync.Atomic.new<u64>(0),
+        tickets: std.sync.Mutex.new<Map<str, Ticket>>(Map.new()),
+        pairing: std.sync.Mutex.new(Pairing { attempts: Map.new() }),
+        redeeming: std.sync.Mutex.new<u8>(0),
+    })
+}
+
+priv fn close_listeners(move fresh: Vec<NewListener>) needs { std.sys.Net } {
+    Vec.drain_with<NewListener>(move fresh) { move n =>
+        let NewListener { id: _, fd } = move n
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn core_end(move c: Core) needs { std.sys.Net } {
+    let Core { config: _, peers, workers, queue, tokens, serials: _, waker, touched, arriving, leaving, stopping: _, open_conns: _, tickets, pairing, redeeming } = move c
+    Vec.drain_with<std.sync.Mutex<Peer>>(move peers) { move m => let _ = std.sync.Mutex.into_inner(move m) }
+    Vec.drain_with<WorkerSlot>(move workers) { move w =>
+        let WorkerSlot { job, stop, bell } = move w
+        let _ = std.sync.Mutex.into_inner(move job)
+        stop.release()
+        bell.release()
+    }
+    let _ = std.sync.Mutex.into_inner(move queue)
+    tokens.release()
+    if move std.sync.Mutex.into_inner(move waker) is .Some(w) { w.release() }
+    let _ = std.sync.Mutex.into_inner(move touched)
+    close_listeners(std.sync.Mutex.into_inner(move arriving))
+    let _ = std.sync.Mutex.into_inner(move leaving)
+    let _ = std.sync.Mutex.into_inner(move tickets)
+    let _ = std.sync.Mutex.into_inner(move pairing)
+    let _ = std.sync.Mutex.into_inner(move redeeming)
+}
+
+priv fn core_release(move s: std.sync.Shared<Core>) needs { std.sys.Net } {
+    std.sync.Shared.release_with<Core>(move s) { move c => core_end(move c) }
+}
+
+/// Wakes the reactor. Call it with no lock held.
+priv fn ring(c: Core) {
+    let w: Option<std.sys.Waker> = c.waker.with { mut slot =>
+        match slot { .Some(w) => Option.Some(w.share()), .None => .None }
+    }
+    if move w is .Some(k) {
+        k.wake()
+        k.release()
+    }
+}
+
+/// Has the reactor look at connection `slot`.
+priv fn touch(c: Core, slot: u32) {
+    c.touched.with { mut t => t.push(slot.to_u64()) }
+    ring(c)
+}
+
+/// Queues `job` for a worker.
+priv fn enqueue(c: Core, move job: Job) {
+    let (run, grow) = c.queue.with { mut q =>
+        let run = queue_push(mut q, move job)
+        (run, queue_wanted(q) > 0)
+    }
+    if run { let _ = c.tokens.send(0) }
+    if grow { ring(c) }
+}
+
+/// Adds bytes for the socket. `true` if the reactor has to be told.
+priv fn peer_put(mut p: Peer, move bytes: std.bytes.Bytes) -> bool {
+    p.queued += bytes.len()
+    let last = p.out.len()
+    if last > 0 && p.out[last - 1].len() + bytes.len() <= CHUNK_BYTES {
+        p.out[last - 1].push_bytes(bytes)
+    } else {
+        p.out.push(move bytes)
+    }
+    peer_list(mut p)
+}
+
+/// Puts the connection on the reactor's list. `true` if it wasn't there.
+priv fn peer_list(mut p: Peer) -> bool {
+    let fresh = !p.listed
+    p.listed = true
+    fresh
+}
+
+priv fn peer_has(p: Peer, s: Stream) -> bool { p.open && p.gen == s.gen }
+
+/// Starts tracking a call and gives its handle.
+priv fn peer_track(mut p: Peer, slot: u32, serial: u64, move call: Call) -> Stream {
+    let s = Stream { slot, gen: p.gen, serial, id: call.id }
+    p.ids.insert(call.id, serial)
+    p.calls.insert(serial, move call)
+    s
+}
+
+/// Forgets a call that has ended.
+priv fn peer_forget(mut p: Peer, s: Stream) {
+    let _ = p.calls.remove(s.serial)
+    if p.ids.lookup(s.id) == .Some(s.serial) { let _ = p.ids.remove(s.id) }
+}
+
+/// `payload` as one WebSocket text message, split into frames of [[FRAGMENT_BYTES]].
+priv fn text_message(payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 16)
+    let at: u64 = 0
+    let opcode = http.WS_OPCODE_TEXT
+    loop {
+        let end = std.num.min<u64>(at + FRAGMENT_BYTES, payload.len())
+        http.ws_encode_frame_into(mut out, end == payload.len(), opcode, payload[at..end], .None)
+        if end == payload.len() { break }
+        at = end
+        opcode = http.WS_OPCODE_CONTINUATION
+    }
+    out
+}
+
+/// The WebSocket message that carries `r`.
+priv fn response_message(r: Response) -> std.bytes.Bytes {
+    let line = std.bytes.Bytes.with_capacity(r.ok.len() + r.item.len() + 64)
+    r.encode_into(mut line)
+    line.push_byte('\n')
+    text_message(line)
+}
+
+/// Sends bytes on a connection that is still the one `s` belongs to.
+priv fn put_bytes(c: Core, s: Stream, move bytes: std.bytes.Bytes) -> bool {
+    let (ok, tell) = c.peers[s.slot.to_u64()].with { mut p =>
+        if peer_has(p, s) { (true, peer_put(mut p, move bytes)) } else { (false, false) }
+    }
+    if tell { touch(c, s.slot) }
+    ok
+}
+
+/// Whether a stream may send an item of `size` bytes now, counting it as sent if so.
+priv fn call_admit(mut call: Call, size: u64, roomy: bool) -> Sent {
+    if call.cancelled || call.ended { return .Closed }
+    let fits = match call.window {
+        .Some(w) => call.unacked.len() < w.items && (call.unacked_bytes == 0 || call.unacked_bytes + size <= w.bytes),
+        .None => true,
+    }
+    if !roomy || !fits {
+        call.waiting = true
+        return .Full
+    }
+    if call.window is .Some(_) {
+        call.unacked.push(size)
+        call.unacked_bytes += size
+    }
+    .Ok
+}
+
+priv fn send_item(c: Core, s: Stream, item: str) -> Sent {
+    let bytes = response_message(Response { id: s.id, item: if item.len() == 0 { "null" } else { item.clone() } })
+    let limit = c.config.queue_limit
+    let (sent, tell) = c.peers[s.slot.to_u64()].with { mut p => offer(mut p, s, item.len(), limit, move bytes) }
+    if tell { touch(c, s.slot) }
+    sent
+}
+
+priv fn offer(mut p: Peer, s: Stream, size: u64, limit: u64, move bytes: std.bytes.Bytes) -> (Sent, bool) {
+    if !peer_has(p, s) { return (.Closed, false) }
+    let i = p.calls.index_of_opt(s.serial) ?? return (.Closed, false)
+    let roomy = p.queued < limit
+    let sent: Sent = .Closed
+    p.calls.with_value_mut(i) { mut call => sent = call_admit(mut call, size, roomy) }
+    (sent, sent is .Ok && peer_put(mut p, move bytes))
+}
+
+/// Ends a stream from its producer's side, sending `last`.
+priv fn end_stream(c: Core, s: Stream, last: Response) {
+    let bytes = response_message(last)
+    let (tell, live) = c.peers[s.slot.to_u64()].with { mut p => finish_stream(mut p, s, move bytes) }
+    if tell { touch(c, s.slot) }
+    if live { enqueue(c, Job { work: .Closed(s) }) }
+}
+
+/// Gives whether to tell the reactor, and whether [[Methods.closed]] is due now.
+priv fn finish_stream(mut p: Peer, s: Stream, move bytes: std.bytes.Bytes) -> (bool, bool) {
+    if !peer_has(p, s) { return (false, false) }
+    let i = p.calls.index_of_opt(s.serial) ?? return (false, false)
+    let (over, live) = (false, false)
+    p.calls.with_value_mut(i) { mut call =>
+        over = call.cancelled || call.ended
+        live = call.phase is .Live
+        call.ended = true
+    }
+    if over { return (false, false) }
+    // While the handler is still opening the stream, it learns of the end when it returns.
+    if live { peer_forget(mut p, s) }
+    (peer_put(mut p, move bytes), live)
+}
+
+priv fn stream_open(c: Core, s: Stream) -> bool {
+    c.peers[s.slot.to_u64()].with { mut p =>
+        if !peer_has(p, s) { false } else {
+            match p.calls.get_view(s.serial) { .Some(call) => !call.cancelled && !call.ended, .None => false }
+        }
+    }
+}
+
+priv fn listen_on(c: Core, listen: str) -> Listener needs { std.sys.Net } fails { ListenError } {
+    let addr = parse_listen_addr(listen) ?? fail ListenError.Address(listen.clone())
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch { e => fail ListenError.Io { addr: listen.clone(), error: e } }
+    let port = try std.sys.Net.local_port(fd)
+    let ready = try std.sys.Net.set_nonblocking(fd, true)
+    let problem: Option<std.sys.IoError> = match port { .Err(e) => .Some(e.clone()), .Ok(_) => match ready { .Err(e) => .Some(e.clone()), .Ok(_) => .None } }
+    if problem is .Some(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail ListenError.Io { addr: listen.clone(), error: e }
+    }
+    let bound = match port { .Ok(p) => p, .Err(_) => 0 }
+    let real = match addr { .V4 { ip, .. } => std.sys.SocketAddr.v4(ip, bound), .V6 { ip, .. } => std.sys.SocketAddr.v6(ip, bound) }
+    let id = c.serials.fetch_add(1, .Relaxed)
+    c.arriving.with { mut a => a.push_linear(NewListener { id, fd: move fd }) }
+    ring(c)
+    Listener { id, addr: socket_addr_text(real) }
+}
+
+priv fn close_listener(c: Core, id: u64) {
+    c.leaving.with { mut l => l.push(id) }
+    ring(c)
+}
+
+priv fn stop_core(c: Core) {
+    c.stopping.store(true, .Release)
+    ring(c)
+}
+
+/// The running server, for handlers and for the program around it.
+pub shareable service Server {
+    /// Sends one item, raw JSON, without waiting.
+    fn send(s: Stream, item: str) -> Sent
+    /// Ends a stream after its last item.
+    fn finish(s: Stream)
+    /// Ends a stream with an error.
+    fn fail_stream(s: Stream, err: Error)
+    /// Whether the client still wants this call or stream.
+    fn is_open(s: Stream) -> bool
+    /// Binds `host:port`, with port `0` for a free one, and serves it once [[serve]] runs. Prefer
+    /// [[listen]], which checks that remote clients would need a token.
+    fn bind(listen: str) -> Listener fails { ListenError }
+    /// Closes a listener and its connections.
+    fn unlisten(id: u64)
+    /// Ends [[serve]]: closes every connection and cancels every handler.
+    fn stop()
+    fn is_stopping() -> bool
+    /// Open connections, HTTP and WebSocket.
+    fn connections() -> u64
+    /// Forgets failed pairing attempts, when a new code is issued.
+    fn reset_pairing_failures()
+    fn with_core(body: (Core) -> ())
+}
+
+/// The server's state. Provide it once, below the layers that use it.
+pub layer Server.Live(config: ServerConfig): Server needs { std.sys.Net } {
+    let core: std.sync.Shared<Core> = core_new(config)
+    defer core_release(move core)
+    fn send(s: Stream, item: str) -> Sent { core.with { c => send_item(c, s, item) } }
+    fn finish(s: Stream) { core.with { c => end_stream(c, s, Response { id: s.id, done: true }) } }
+    fn fail_stream(s: Stream, err: Error) { core.with { c => end_stream(c, s, Response { id: s.id, err: .Some(err.clone()) }) } }
+    fn is_open(s: Stream) -> bool { core.with { c => stream_open(c, s) } }
+    fn bind(listen: str) -> Listener fails { ListenError } {
+        let r: Result<Listener, ListenError> = core.with { c => try listen_on(c, listen) }
+        match move r { .Ok(l) => l, .Err(e) => fail e }
+    }
+    fn unlisten(id: u64) { core.with { c => close_listener(c, id) } }
+    fn stop() { core.with { c => stop_core(c) } }
+    fn is_stopping() -> bool { core.with { c => c.stopping.load(.Acquire) } }
+    fn connections() -> u64 { core.with { c => c.open_conns.load(.Relaxed) } }
+    fn reset_pairing_failures() { core.with { c => pairing_reset(c) } }
+    fn with_core(body: (Core) -> ()) { core.with(body) }
+}
+
+/// Binds `listen`, refusing an address other machines can reach while no remote token exists.
+pub fn listen(listen: str) -> Listener needs { Server, Auth } fails { ListenError } {
+    if !is_loopback_listen_addr(listen) && !Auth.remote_enabled() { fail ListenError.NoRemoteAuth(listen.clone()) }
+    Server.bind(listen)?
+}
+
+priv const PAIR_WINDOW_MS: u64 = 60_000
+priv const PAIR_PER_IP: u64 = 10
+priv const PAIR_MAX_IPS: u64 = 1_024
+priv const PAIR_MAX_FAILURES: u64 = 10
+
+priv fn pairing_reset(c: Core) { c.pairing.with { mut p => p.failures = 0 } }
+
+/// Counts an attempt from `ip`; `false` if it made too many in the last minute, or if too many
+/// addresses are being tracked.
+priv fn pairing_allow(mut p: Pairing, ip: str, now_ms: u64) -> bool {
+    if !p.attempts.contains(ip) && p.attempts.len() >= PAIR_MAX_IPS {
+        p.attempts.retain { _, times => times.any({ t => t + PAIR_WINDOW_MS > now_ms }) }
+        if p.attempts.len() >= PAIR_MAX_IPS { return false }
+    }
+    let times = p.attempts.lookup(ip) ?? []
+    let kept = times.filter { t => t + PAIR_WINDOW_MS > now_ms }
+    let ok = kept.len() < PAIR_PER_IP
+    if ok { kept.push(now_ms) }
+    p.attempts.insert(ip.clone(), move kept)
+    ok
+}

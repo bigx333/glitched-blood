@@ -1,0 +1,334 @@
+/// What a daemon serves: RPC methods, extra HTTP routes, and the facts the transport asks for.
+/// Handler packages contribute layers of [[Methods]] and [[Routes]]; nothing here names a method.
+namespace nova.rpc
+
+/// How a method answers.
+@derive(std.Eq, std.Show, Copy)
+pub enum Kind {
+    /// One result.
+    Unary,
+    /// Any number of items, then an end or an error.
+    Stream,
+}
+
+/// How much a stream may have sent without an `ack`. Each credit acknowledges the oldest item. One
+/// item always fits, however large.
+@derive(std.Eq, std.Show, Copy)
+pub struct Window {
+    pub items: u64 = 8,
+    pub bytes: u64 = 65_536,
+}
+
+/// One registered method.
+@derive(std.Eq, std.Show)
+pub struct Method {
+    pub name: str,
+    pub scope: Scope = .Full,
+    pub kind: Kind = .Unary,
+    /// Names a string param. Calls that agree on its value run one at a time in arrival order.
+    pub lane: str = "",
+    /// The call is work the client asked for: it finishes even if the client disconnects.
+    pub detached: bool = false,
+    /// The handler can hold its thread for long. Such calls share a part of the workers, so they
+    /// can't keep the others waiting.
+    pub slow: bool = false,
+    /// Limits a stream's unacknowledged output.
+    pub window: Option<Window> = .None,
+    /// Later frames of the connection wait until this stream is open, so that whatever the client
+    /// reads next can't miss an event sent after it.
+    pub barrier: bool = false,
+}
+
+/// The methods collected from every [[Methods]] layer.
+pub struct Registry {
+    priv methods: Vec<Method> = [],
+    priv index: Map<str, u64>,
+    priv twice: str = "",
+}
+
+pub struct DuplicateMethod { pub name: str }
+
+impl std.Show for DuplicateMethod {
+    fn show(x: Self, mut s: str) { s.push("rpc method \"${x.name}\" is registered twice") }
+}
+
+priv fn registry_new() -> Registry { Registry { index: Map.new() } }
+
+/// Adds `m`. The server refuses to start if two layers register one name.
+pub fn Registry.add(mut r: Registry, move m: Method) {
+    if r.index.contains(m.name) { r.twice = m.name.clone() }
+    r.index.insert(m.name.clone(), r.methods.len())
+    r.methods.push(move m)
+}
+
+/// Adds a plain unary method.
+pub fn Registry.unary(mut r: Registry, name: str, scope: Scope) { r.add(Method { name: name.clone(), scope }) }
+
+/// Adds a stream without a window.
+pub fn Registry.stream(mut r: Registry, name: str, scope: Scope) { r.add(Method { name: name.clone(), scope, kind: .Stream }) }
+
+/// The registered methods, in registration order.
+pub fn Registry.methods(r: Registry) -> Vec<Method> { r.methods.clone() }
+
+/// Every method the layers in scope register.
+pub fn registered() -> Registry needs { Methods } fails { DuplicateMethod } {
+    let r = registry_new()
+    Methods.register(mut r)
+    if r.twice.len() > 0 { fail DuplicateMethod { name: r.twice.clone() } }
+    r
+}
+
+/// Names one call, stream or HTTP exchange of one connection. It is a plain value: keep it, copy
+/// it or send it to another thread; once the exchange is over, using it does nothing.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct Stream {
+    priv slot: u32,
+    priv gen: u32,
+    priv serial: u64,
+    /// The client's request id.
+    priv id: u64,
+}
+
+/// The call a handler answers.
+pub struct Ctx {
+    pub method: str,
+    /// The scope of the caller's token.
+    pub scope: Scope,
+    /// The client's idempotence key, or `""`.
+    pub command_id: str,
+    /// This call. For a stream, where its items go.
+    pub stream: Stream,
+}
+
+/// What [[Methods.open]] did.
+@derive(std.Eq, std.Show, Copy)
+pub enum Opened {
+    /// Everything was sent: the stream ends now.
+    Done,
+    /// The stream stays open. Something else sends its items, until [[Server.finish]],
+    /// [[Server.fail_stream]], a cancel or a disconnect; then [[Methods.closed]] runs.
+    Live,
+}
+
+/// The daemon's RPC methods. A handler package writes one layer over the previous ones, answers the
+/// names it registered and forwards the rest:
+///
+/// ```
+/// layer GitRpc: rpc.Methods needs { rpc.Methods, rpc.Server, Git } {
+///     fn register(mut r: rpc.Registry) { r.unary("git.status", .Full); rpc.Methods.register(mut r) }
+///     fn call(ctx: rpc.Ctx, params: str) -> str fails { rpc.Error } {
+///         match ctx.method { "git.status" => status(params)?, _ => rpc.Methods.call(ctx, params)? }
+///     }
+///     ..
+/// }
+/// ```
+///
+/// Every op runs on a worker thread, many at once. When the client cancels or disconnects, the
+/// handler's task scope is cancelled: sleeps, channel waits and polls end at once.
+pub shareable service Methods default Methods.None {
+    fn register(mut r: Registry)
+    /// Answers a unary call with raw JSON.
+    fn call(ctx: Ctx, params: str) -> str fails { Error }
+    /// Opens a stream. It may send items before it returns.
+    fn open(ctx: Ctx, params: str) -> Opened fails { Error }
+    /// A stream that was told [[Sent.Full]] has room again. Forward it after handling your own.
+    fn ready(_s: Stream) {}
+    /// A stream that opened [[Opened.Live]] is over, whoever ended it. Runs once for each. Forward
+    /// it after handling your own.
+    fn closed(_s: Stream) {}
+}
+
+/// No methods: the base every other layer stacks on.
+pub layer Methods.None: Methods {
+    fn register(mut _r: Registry) {}
+    fn call(ctx: Ctx, _params: str) -> str fails { Error } { fail Error.new(CODE_NOT_FOUND, "unknown RPC method \"${ctx.method}\"") }
+    fn open(ctx: Ctx, _params: str) -> Opened fails { Error } { fail Error.new(CODE_NOT_FOUND, "unknown stream method \"${ctx.method}\"") }
+}
+
+/// Which tokens the daemon accepts.
+pub shareable service Auth {
+    /// The scope of `token`, or `None` if it isn't valid. Compare in constant time.
+    fn validate(token: str) -> Option<Scope>
+    /// Whether some token was issued for remote use. Without one, only loopback addresses may listen.
+    fn remote_enabled() -> bool
+}
+
+/// The body of `GET /healthz`.
+pub struct Health {
+    /// `false` answers 503.
+    pub ready: bool,
+    pub json: str,
+}
+
+/// What became of a pairing code.
+pub enum Redeemed {
+    /// The response body, as JSON.
+    Ok(str),
+    NotFound,
+    Expired,
+    Used,
+    Invalid(str),
+    Failed(str),
+}
+
+/// What the transport needs to know from the daemon around it.
+pub shareable service Daemon {
+    fn health() -> Health
+    /// Redeems the pairing code in the JSON `body` of `POST /api/pair/redeem`. Runs one at a time.
+    fn redeem(body: str) -> Redeemed
+    /// Revokes every active pairing code, after too many failed attempts. `false` if that failed.
+    fn revoke_pairing() -> bool
+    /// `POST /api/shutdown` was accepted.
+    fn shutdown()
+}
+
+/// Who may use a route.
+@derive(std.Eq, std.Show, Copy)
+pub enum Guard {
+    /// Anyone; the handler checks for itself.
+    Public,
+    /// Any valid token.
+    Token,
+    /// A full-scope token.
+    Full,
+}
+
+/// One HTTP route beside the built-in ones.
+@derive(std.Eq, std.Show)
+pub struct Route {
+    pub method: str,
+    /// `/api/files/{id}`: a `{name}` matches one segment, and a final `*` the rest of the path.
+    pub path: str,
+    pub guard: Guard = .Token,
+    /// A longer request body is refused with 413.
+    pub max_body: u64 = 1_048_576,
+    /// The handler can hold its thread for long, as a streaming proxy does.
+    pub slow: bool = false,
+}
+
+/// The routes collected from every [[Routes]] layer.
+pub struct RouteTable { priv routes: Vec<Route> = [] }
+
+pub fn RouteTable.add(mut t: RouteTable, move r: Route) { t.routes.push(move r) }
+
+/// One HTTP request.
+pub struct HttpRequest {
+    pub method: str,
+    /// Percent-encoded, without the query.
+    pub path: str,
+    pub query: str = "",
+    /// Lowercase names, in arrival order.
+    pub headers: Vec<(str, str)> = [],
+    pub body: Vec<u8> = [],
+    /// The client's IP address.
+    pub peer: str = "",
+    /// The pattern of the route that matched.
+    pub route: str = "",
+    /// What the pattern's `{names}` matched, percent-decoded.
+    pub params: Vec<(str, str)> = [],
+}
+
+priv fn pair_value(pairs: Vec<(str, str)>, name: str) -> Option<str> {
+    for p in pairs {
+        if p.0 == name { return .Some(p.1.clone()) }
+    }
+    .None
+}
+
+/// The first header called `name` (lowercase), or `""`.
+pub fn HttpRequest.header(r: HttpRequest, name: str) -> str { pair_value(r.headers, name) ?? "" }
+
+/// What the route's `{name}` matched, or `""`.
+pub fn HttpRequest.param(r: HttpRequest, name: str) -> str { pair_value(r.params, name) ?? "" }
+
+/// The first query parameter called `name`, percent-decoded, or `""`.
+pub fn HttpRequest.query_param(r: HttpRequest, name: str) -> str {
+    for part in r.query.split("&") {
+        let eq = part.find("=") ?? part.len()
+        if percent_decoded(part[0..eq], true) == name {
+            return if eq < part.len() { percent_decoded(part[eq + 1..], true) } else { "" }
+        }
+    }
+    ""
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// `s` without its `%XX` escapes; `plus` also turns `+` into a space, as in a query.
+priv fn percent_decoded(s: [u8], plus: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let at: u64 = 0
+    while at < s.len() {
+        let c = s[at]
+        if c == '%' && at + 2 < s.len() && hex_digit(s[at + 1]) is .Some(hi) {
+            if hex_digit(s[at + 2]) is .Some(lo) {
+                out.push_byte(hi * 16 + lo)
+                at += 3
+                continue
+            }
+        }
+        out.push_byte(if c == '+' && plus { ' ' } else { c })
+        at += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Extra HTTP routes: attachments, artifacts, the account pool. Layers stack as [[Methods]] do.
+pub shareable service Routes default Routes.None {
+    fn register(mut t: RouteTable)
+    /// Answers `req`, whose `route` is a pattern some layer registered, through `reply`.
+    fn handle(req: HttpRequest, reply: Reply)
+}
+
+pub layer Routes.None: Routes {
+    fn register(mut _t: RouteTable) {}
+    fn handle(_req: HttpRequest, _reply: Reply) {}
+}
+
+/// Matches `path` against `pattern`, giving what its `{names}` matched.
+priv fn match_path(pattern: str, path: str) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    let want = pattern.split("/")
+    let got = path.split("/")
+    for i in 0..want.len() {
+        let w = want[i]
+        if w == "*" && i + 1 == want.len() { return if got.len() > i { .Some(out) } else { .None } }
+        if i >= got.len() { return .None }
+        if w.starts_with("{") && w.ends_with("}") {
+            if got[i].len() == 0 { return .None }
+            out.push((w[1..w.len() - 1].clone(), percent_decoded(got[i], false)))
+        } else if w != got[i] {
+            return .None
+        }
+    }
+    if got.len() == want.len() { .Some(out) } else { .None }
+}
+
+/// Where a request goes.
+priv enum Routed {
+    Found { route: u64, params: Vec<(str, str)> },
+    /// The path exists for these methods only.
+    WrongMethod { allow: str },
+    Missing,
+}
+
+priv fn route_find(t: RouteTable, method: str, path: str) -> Routed {
+    let allow: Vec<str> = []
+    for i in 0..t.routes.len() {
+        let r = t.routes[i]
+        if match_path(r.path, path) is .Some(params) {
+            // As in Go's mux, a GET route answers HEAD too.
+            if r.method == method || (r.method == "GET" && method == "HEAD") { return .Found { route: i, params } }
+            if !allow.contains(r.method) { allow.push(r.method.clone()) }
+            if r.method == "GET" && !allow.contains("HEAD") { allow.push("HEAD") }
+        }
+    }
+    if allow.is_empty() { return .Missing }
+    allow.sort()
+    .WrongMethod { allow: std.text.join(allow, ", ") }
+}

@@ -1,0 +1,105 @@
+/// The jobs waiting for a worker. Blocked tasks are a limited resource (16 per core, see README), so
+/// a bounded set of workers takes jobs from here instead of each request getting its own task.
+namespace nova.rpc
+
+/// First in, first out.
+priv struct Fifo<T> {
+    inbox: Vec<T> = [],
+    outbox: Vec<T> = [],
+}
+
+priv fn Fifo.push<T>(mut q: Fifo<T>, move x: T) { q.inbox.push(move x) }
+
+priv fn Fifo.pop<T>(mut q: Fifo<T>) -> Option<T> {
+    if q.outbox.is_empty() {
+        while (try q.inbox.pop()).ok() is .Some(x) { q.outbox.push(move x) }
+    }
+    (try q.outbox.pop()).ok()
+}
+
+priv fn Fifo.len<T>(q: Fifo<T>) -> u64 { q.inbox.len() + q.outbox.len() }
+
+priv enum Work {
+    Call { ctx: Ctx, params: str, method: u64 },
+    Http { req: HttpRequest, route: u64, stream: Stream },
+    Ready(Stream),
+    Closed(Stream),
+}
+
+priv struct Job {
+    work: Work,
+    /// Jobs with one lane run one at a time, in order. `""` is no lane.
+    lane: str = "",
+    slow: bool = false,
+}
+
+priv struct JobQueue {
+    fast: Fifo<Job> = Fifo<Job> {},
+    slow: Fifo<Job> = Fifo<Job> {},
+    /// The lanes with a job queued or running, and the jobs behind it.
+    lanes: Map<str, Vec<Job>>,
+    slow_running: u64 = 0,
+    max_slow: u64,
+    busy: u64 = 0,
+    workers: u64 = 0,
+    max_workers: u64,
+}
+
+priv fn queue_new(max_workers: u64, max_slow: u64) -> JobQueue {
+    JobQueue { lanes: Map.new(), max_slow, max_workers }
+}
+
+/// Queues `job`. `true` if a worker may take it now, `false` if it waits for its lane.
+priv fn queue_push(mut q: JobQueue, move job: Job) -> bool {
+    if job.lane.len() > 0 {
+        if q.lanes.index_of_opt(job.lane) is .Some(i) {
+            q.lanes.push_at(i, move job)
+            return false
+        }
+        q.lanes.insert(job.lane.clone(), [])
+    }
+    if job.slow { q.slow.push(move job) } else { q.fast.push(move job) }
+    true
+}
+
+/// The next job a worker may run, counted as running until [[queue_done]].
+priv fn queue_next(mut q: JobQueue) -> Option<Job> {
+    let job = q.fast.pop()
+    if job is .None && q.slow_running < q.max_slow {
+        job = q.slow.pop()
+        if job is .Some(_) { q.slow_running += 1 }
+    }
+    if job is .Some(_) { q.busy += 1 }
+    job
+}
+
+/// Ends a job of `lane`, giving how many waiting jobs that lets run.
+priv fn queue_done(mut q: JobQueue, lane: str, slow: bool) -> u64 {
+    q.busy -= 1
+    let freed: u64 = 0
+    if slow {
+        q.slow_running -= 1
+        if q.slow.len() > 0 { freed += 1 }
+    }
+    if lane.len() > 0 {
+        let after: Option<Job> = .None
+        if q.lanes.index_of_opt(lane) is .Some(i) { q.lanes.with_value_mut(i) { mut line => after = (try line.remove(0)).ok() } }
+        match move after {
+            .Some(job) => {
+                if job.slow { q.slow.push(move job) } else { q.fast.push(move job) }
+                freed += 1
+            },
+            .None => { let _ = q.lanes.remove(lane) },
+        }
+    }
+    freed
+}
+
+/// How many workers to add so that every job that may run has one.
+priv fn queue_wanted(q: JobQueue) -> u64 {
+    let slow_room = q.max_slow - q.slow_running
+    let runnable = q.fast.len() + std.num.min<u64>(q.slow.len(), slow_room)
+    let idle = q.workers - q.busy
+    if runnable <= idle { return 0 }
+    std.num.min<u64>(runnable - idle, q.max_workers - q.workers)
+}

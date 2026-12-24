@@ -1,0 +1,162 @@
+/// Answering an HTTP request from a worker.
+namespace nova.rpc
+
+/// Where a [[Routes]] handler writes its answer: either [[Reply.send]] once, or [[Reply.begin]],
+/// any number of [[Reply.write]], and [[Reply.finish]]. The calls block while the client is slow and
+/// do nothing once it's gone.
+@derive(Copy)
+pub struct Reply {
+    priv stream: Stream,
+    priv worker: u64,
+}
+
+/// `HTTP/1.1` head for `status`. `length` is `None` for a chunked body or none at all.
+priv fn head_bytes(x: Exchange, status: u16, headers: [(str, str)], length: Option<u64>, now: Option<std.time.Timestamp>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(http.reason(status))
+    if now is .Some(t) {
+        out.push_str("\r\nDate: ")
+        out.push_str(http.format_date(t))
+    }
+    for h in headers {
+        // A line break would start a header of the caller's data.
+        if h.0.contains("\n") || h.0.contains("\r") || h.1.contains("\n") || h.1.contains("\r") { continue }
+        out.push_str("\r\n")
+        out.push_str(h.0)
+        out.push_str(": ")
+        out.push_str(h.1)
+    }
+    if length is .Some(n) {
+        out.push_str("\r\nContent-Length: ")
+        out.push_u64(n)
+    } else if x.chunked {
+        out.push_str("\r\nTransfer-Encoding: chunked")
+    }
+    if x.close { out.push_str("\r\nConnection: close") }
+    out.push_str("\r\n\r\n")
+    out
+}
+
+/// The exchange of `r`, if its client is still there.
+priv fn exchange_of(c: Core, s: Stream) -> Option<Exchange> {
+    c.peers[s.slot.to_u64()].with { mut p =>
+        if !peer_has(p, s) { Option<Exchange>.None } else {
+            match p.calls.get_view(s.serial) { .Some(call) => if call.cancelled { .None } else { .Some(call.http) }, .None => .None }
+        }
+    }
+}
+
+priv fn set_exchange(c: Core, s: Stream, x: Exchange) {
+    c.peers[s.slot.to_u64()].with { mut p =>
+        if p.calls.index_of_opt(s.serial) is .Some(i) { p.calls.with_value_mut(i) { mut call => call.http = x } }
+    }
+}
+
+/// Sends the head. The body follows through [[write_body]]; without a `length` it is chunked, or
+/// ends with the connection on HTTP/1.0.
+priv fn begin_reply(c: Core, s: Stream, status: u16, headers: [(str, str)], length: Option<u64>, now: std.time.Timestamp) -> bool {
+    let x = exchange_of(c, s) ?? return false
+    if x.begun { return false }
+    x.begun = true
+    let bodyless = status < 200 || status == 204 || status == 304
+    if length is .None && !bodyless {
+        if x.old { x.close = true } else { x.chunked = true }
+    }
+    set_exchange(c, s, x)
+    put_bytes(c, s, head_bytes(x, status, headers, length, .Some(now)))
+}
+
+/// Whether the connection has room for more output; if not, the call is told when it has.
+priv fn has_room(c: Core, s: Stream) -> Sent {
+    let limit = c.config.queue_limit
+    c.peers[s.slot.to_u64()].with { mut p =>
+        if !peer_has(p, s) { Sent.Closed } else {
+            let roomy = p.queued < limit
+            let sent: Sent = .Closed
+            if p.calls.index_of_opt(s.serial) is .Some(i) {
+                p.calls.with_value_mut(i) { mut call => sent = call_admit(mut call, 0, roomy) }
+            }
+            sent
+        }
+    }
+}
+
+priv fn write_body(c: Core, r: Reply, bytes: [u8]) -> bool {
+    let x = exchange_of(c, r.stream) ?? return false
+    if !x.begun || bytes.len() == 0 { return x.begun }
+    if x.head_only { return true }
+    loop {
+        match has_room(c, r.stream) {
+            .Ok => break,
+            .Closed => return false,
+            .Full => { let _ = c.workers[r.worker].bell.recv_timeout(1_000_000_000) },
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 24)
+    if x.chunked {
+        out.push_hex(bytes.len(), 0, .Lower)
+        out.push_str("\r\n")
+    }
+    out.push_bytes(bytes)
+    if x.chunked { out.push_str("\r\n") }
+    put_bytes(c, r.stream, move out)
+}
+
+/// Ends the exchange and says what the connection does next.
+priv fn end_exchange(c: Core, s: Stream, after: After) {
+    let tell = c.peers[s.slot.to_u64()].with { mut p =>
+        if !peer_has(p, s) { false } else {
+            let x = match p.calls.get_view(s.serial) { .Some(call) => call.http, .None => Exchange { close: true } }
+            peer_forget(mut p, s)
+            if x.chunked && !x.head_only { let _ = peer_put(mut p, std.bytes.Bytes.from_vec(std.bytes.of_str("0\r\n\r\n"))) }
+            p.after = if after is .NextRequest && x.close { After.Close } else { after }
+            let _ = peer_list(mut p)
+            true
+        }
+    }
+    if tell { touch(c, s.slot) }
+}
+
+/// Sends the head of a streamed answer. Give the body's `length` if it is known. `false` if the
+/// client is gone.
+pub fn Reply.begin(r: Reply, status: u16, headers: [(str, str)], length: Option<u64>) -> bool needs { Server, std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let ok = false
+    Server.with_core { c => ok = begin_reply(c, r.stream, status, headers, length, now) }
+    ok
+}
+
+/// Sends part of the body, waiting while the client is behind. `false` if the client is gone.
+pub fn Reply.write(r: Reply, bytes: [u8]) -> bool needs { Server } {
+    let ok = false
+    Server.with_core { c => ok = write_body(c, r, bytes) }
+    ok
+}
+
+/// Sends a whole answer.
+pub fn Reply.send(r: Reply, status: u16, headers: [(str, str)], body: [u8]) needs { Server, std.sys.Clock } {
+    if r.begin(status, headers, .Some(body.len())) { let _ = r.write(body) }
+}
+
+/// Sends JSON, with the line feed Go's encoder ends it with.
+pub fn Reply.json(r: Reply, status: u16, body: str) needs { Server, std.sys.Clock } {
+    r.send(status, [("Content-Type", "application/json")], std.bytes.of_str("$body\n"))
+}
+
+/// Sends a plain-text error as Go's `http.Error` does.
+pub fn Reply.error(r: Reply, status: u16, message: str) needs { Server, std.sys.Clock } {
+    r.error_with(status, message, [])
+}
+
+/// [[Reply.error]] with more headers.
+pub fn Reply.error_with(r: Reply, status: u16, message: str, extra: [(str, str)]) needs { Server, std.sys.Clock } {
+    let headers: Vec<(str, str)> = [("Content-Type", "text/plain; charset=utf-8"), ("X-Content-Type-Options", "nosniff")]
+    for h in extra { headers.push((h.0.clone(), h.1.clone())) }
+    r.send(status, headers, std.bytes.of_str("$message\n"))
+}
+
+/// Whether the client is still there.
+pub fn Reply.is_open(r: Reply) -> bool needs { Server } { Server.is_open(r.stream) }

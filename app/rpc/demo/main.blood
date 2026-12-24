@@ -1,0 +1,221 @@
+/// `demo LISTEN FULL_TOKEN AGENT_TOKEN`: prints the bound address and serves until SIGINT, SIGTERM
+/// or `daemon.shutdown`.
+namespace nova.rpc.demo
+
+/// The two IPC tokens of a daemon.
+layer Tokens(full: str, agent: str): nova.rpc.Auth {
+    fn validate(token: str) -> Option<nova.rpc.Scope> {
+        if std.crypto.ct_eq(token, full) { return .Some(.Full) }
+        if std.crypto.ct_eq(token, agent) { .Some(.Agent) } else { .None }
+    }
+    fn remote_enabled() -> bool { false }
+}
+
+const HEALTH: str = r#"{"ready":true,"hostId":"demo-host","version":"0.1.0-demo","protocolVersion":1}"#
+
+layer DemoDaemon: nova.rpc.Daemon needs { nova.rpc.Server } {
+    fn health() -> nova.rpc.Health { nova.rpc.Health { ready: true, json: HEALTH.clone() } }
+    fn redeem(body: str) -> nova.rpc.Redeemed {
+        if body.contains("NOVA-GOOD-CODE") { return .Ok(r#"{"token":"remote","hostId":"demo-host","scope":"full"}"#) }
+        if body.contains("NOVA-USED-CODE") { return .Used }
+        if body.contains("NOVA-LATE-CODE") { return .Expired }
+        if !body.trim().starts_with("{") { return .Invalid("invalid json body") }
+        .NotFound
+    }
+    fn revoke_pairing() -> bool { true }
+    fn shutdown() { nova.rpc.Server.stop() }
+}
+
+/// Unary methods.
+layer DaemonRpc: nova.rpc.Methods needs { nova.rpc.Methods, nova.rpc.Server, std.tasks.Tasks } {
+    fn register(mut r: nova.rpc.Registry) {
+        r.unary("daemon.info", .Agent)
+        r.unary("daemon.health", .Agent)
+        r.unary("daemon.shutdown", .Full)
+        r.unary("test.echo", .Full)
+        r.unary("test.sleep", .Full)
+        r.add(nova.rpc.Method { name: "test.detached", detached: true })
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        match ctx.method {
+            "daemon.info" => r#"{"hostId":"demo-host","version":"0.1.0-demo","protocolVersion":1}"#,
+            "daemon.health" => HEALTH.clone(),
+            "daemon.shutdown" => {
+                nova.rpc.Server.stop()
+                r#"{"ok":true}"#
+            },
+            "test.echo" => params.clone(),
+            "test.sleep" | "test.detached" => {
+                if (try std.tasks.sleep(std.time.millis(300))) is .Err(_) { fail nova.rpc.Error.new(nova.rpc.CODE_CANCELED, "context canceled") }
+                r#"{"slept":true}"#
+            },
+            _ => nova.rpc.Methods.call(ctx, params)?,
+        }
+    }
+    ..
+}
+
+/// One subscriber of the event feed and the next event it is due.
+struct Feed {
+    next: u64 = 0,
+    behind: bool = false,
+}
+
+struct Hub {
+    feeds: Map<nova.rpc.Stream, Feed>,
+    head: u64 = 0,
+}
+
+/// Streams: `subscribe.events` sends every published event to every subscriber, in order, with no
+/// thread per subscriber.
+layer EventRpc: nova.rpc.Methods needs { nova.rpc.Methods, nova.rpc.Server } {
+    let hub: std.sync.Mutex<Hub> = hub_new()
+
+    fn register(mut r: nova.rpc.Registry) {
+        r.add(nova.rpc.Method { name: "subscribe.events", kind: .Stream, scope: .Agent, barrier: true })
+        r.add(nova.rpc.Method { name: "terminal.attach", kind: .Stream, window: .Some(nova.rpc.Window {}) })
+        r.add(nova.rpc.Method { name: "terminal.write", lane: "terminalId" })
+        r.unary("test.publish", .Full)
+        r.unary("test.subscribers", .Full)
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        match ctx.method {
+            "test.publish" => publish(hub, params),
+            "test.subscribers" => hub.with { mut h => "{\"count\":${h.feeds.len()}}" },
+            "terminal.write" => params.clone(),
+            _ => nova.rpc.Methods.call(ctx, params)?,
+        }
+    }
+    fn open(ctx: nova.rpc.Ctx, params: str) -> nova.rpc.Opened fails { nova.rpc.Error } {
+        match ctx.method {
+            "subscribe.events" => {
+                hub.with { mut h => h.feeds.insert(ctx.stream, Feed { next: h.head }) }
+                .Live
+            },
+            // As much output as the window allows, then the rest as credits come in.
+            "terminal.attach" => {
+                hub.with { mut h => h.feeds.insert(ctx.stream, Feed { behind: true }) }
+                pump(hub, ctx.stream)
+                .Live
+            },
+            _ => nova.rpc.Methods.open(ctx, params)?,
+        }
+    }
+    fn ready(s: nova.rpc.Stream) {
+        pump(hub, s)
+        nova.rpc.Methods.ready(s)
+    }
+    fn closed(s: nova.rpc.Stream) {
+        hub.with { mut h => let _ = h.feeds.remove(s) }
+        nova.rpc.Methods.closed(s)
+    }
+}
+
+fn hub_new() -> std.sync.Mutex<Hub> { std.sync.Mutex.new(Hub { feeds: Map.new() }) }
+
+/// Sends `params`' `count` events to every subscriber that keeps up, and drops them for one that
+/// doesn't, as the original's hub does before it asks for a resync.
+fn publish(hub: std.sync.Mutex<Hub>, params: str) -> str needs { nova.rpc.Server } {
+    let count = std.json.Cursor.new(params).u64_or("count", 1) ?? 1
+    let stamp = std.json.Cursor.new(params).u64_or("stamp", 0) ?? 0
+    let (from, feeds) = hub.with { mut h =>
+        let from = h.head
+        h.head += count
+        (from, h.feeds.keys())
+    }
+    let dropped: u64 = 0
+    for k in 0..count {
+        for s in feeds {
+            if !(nova.rpc.Server.send(s, "{\"seq\":${from + k},\"stamp\":$stamp,\"pad\":\"${"x".repeat(160)}\"}") is .Ok) { dropped += 1 }
+        }
+    }
+    "{\"streams\":${feeds.len()},\"dropped\":$dropped}"
+}
+
+/// Sends 40 numbered chunks as fast as the client acknowledges them, then an exit event.
+fn pump(hub: std.sync.Mutex<Hub>, s: nova.rpc.Stream) needs { nova.rpc.Server } {
+    let over = hub.with { mut h =>
+        let over = false
+        if h.feeds.index_of_opt(s) is .Some(i) {
+            h.feeds.with_value_mut(i) { mut f =>
+                while f.behind && f.next < 40 {
+                    if !(nova.rpc.Server.send(s, "{\"terminalId\":\"t1\",\"seq\":${f.next + 1},\"kind\":\"data\",\"dataBase64\":\"aGVsbG8K\"}") is .Ok) { break }
+                    f.next += 1
+                }
+                over = f.behind && f.next == 40
+            }
+        }
+        over
+    }
+    if over { nova.rpc.Server.finish(s) }
+}
+
+/// A route that streams its answer, as the account pool's proxy does.
+layer DemoRoutes: nova.rpc.Routes needs { nova.rpc.Routes, nova.rpc.Server, std.sys.Clock } {
+    fn register(mut t: nova.rpc.RouteTable) {
+        t.add(nova.rpc.Route { method: "GET", path: "/api/stream/{count}", slow: true })
+        t.add(nova.rpc.Route { method: "POST", path: "/api/upload", max_body: 67_108_864 })
+        nova.rpc.Routes.register(mut t)
+    }
+    fn handle(req: nova.rpc.HttpRequest, reply: nova.rpc.Reply) {
+        match req.route {
+            "/api/stream/{count}" => {
+                let n: u64 = std.num.parse_u64(req.param("count")) ?? 0
+                if !reply.begin(200, [("Content-Type", "text/event-stream")], .None) { return }
+                for i in 0..n {
+                    if !reply.write(std.bytes.of_str("data: $i\n\n")) { return }
+                }
+            },
+            "/api/upload" => reply.json(201, "{\"bytes\":${req.body.len()},\"peer\":\"${req.peer}\"}"),
+            _ => nova.rpc.Routes.handle(req, reply),
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let listen = args.get_cloned(0) ?? "127.0.0.1:0"
+        let full = args.get_cloned(1) ?? "full-token"
+        let agent = args.get_cloned(2) ?? "agent-token"
+        provide {
+            Tokens(full, agent), nova.rpc.Server.Live(nova.rpc.ServerConfig {}), DemoDaemon,
+            nova.rpc.Methods.None, DaemonRpc, EventRpc, nova.rpc.Routes.None, DemoRoutes,
+        } {
+            try {
+                let l = nova.rpc.listen(listen)?
+                std.sys.Stdio.write_out("${l.addr}\n")?
+                let signals = std.sys.Signals.open([.Int, .Term])?
+                scope {
+                    let server = fork { run() }
+                    stop_on_signal(signals)
+                    server.join_ok()
+                }
+                signals.close() ?? ()
+                0
+            } catch {
+                nova.rpc.ListenError.Address(a) => { std.sys.Stdio.eprintln("bad address $a"); 2 },
+                nova.rpc.ListenError.NoRemoteAuth(a) => { std.sys.Stdio.eprintln("${nova.rpc.ListenError.NoRemoteAuth(a)}"); 3 },
+                nova.rpc.ListenError.Io { addr, error } => { std.sys.Stdio.eprintln("$addr: $error"); 4 },
+                std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 },
+            }
+        }
+    }
+}
+
+/// Serves until something stops the server. A server that can't run stops too.
+fn run() needs {
+    nova.rpc.Server, nova.rpc.Methods, nova.rpc.Routes, nova.rpc.Auth, nova.rpc.Daemon, std.tasks.Tasks,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc,
+} {
+    if (try nova.rpc.serve()) is .Err(e) { std.sys.Stdio.eprintln("$e") }
+    nova.rpc.Server.stop()
+}
+
+fn stop_on_signal(signals: std.sys.SignalWatcher) needs { std.sys.Signals, nova.rpc.Server } {
+    while !nova.rpc.Server.is_stopping() {
+        if (try std.sys.Signals.wait(signals, .Some(200_000_000))) is .Ok(.Some(_)) { nova.rpc.Server.stop() }
+    }
+}

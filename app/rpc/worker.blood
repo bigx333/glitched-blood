@@ -1,0 +1,358 @@
+/// The workers: each takes jobs from the queue and runs them against the layers in scope.
+namespace nova.rpc
+
+/// What the server serves, fixed when [[serve]] starts.
+priv struct Tables {
+    registry: Registry,
+    routes: RouteTable,
+}
+
+/// The built-in routes, first in the table in this order.
+priv const ROUTE_HEALTH: u64 = 0
+priv const ROUTE_PAIR: u64 = 1
+priv const ROUTE_TICKET: u64 = 2
+priv const ROUTE_SOCKET: u64 = 3
+priv const ROUTE_SHUTDOWN: u64 = 4
+priv const BUILT_IN_ROUTES: u64 = 5
+
+priv fn build_tables() -> Tables needs { Methods, Routes } fails { DuplicateMethod } {
+    let routes = RouteTable {}
+    routes.add(Route { method: "GET", path: "/healthz", guard: .Public, max_body: 65_536 })
+    routes.add(Route { method: "POST", path: "/api/pair/redeem", guard: .Public, max_body: 65_536 })
+    routes.add(Route { method: "POST", path: "/api/ws-ticket", max_body: 65_536 })
+    routes.add(Route { method: "GET", path: "/ws", guard: .Public, max_body: 0 })
+    routes.add(Route { method: "POST", path: "/api/shutdown", guard: .Full, max_body: 65_536 })
+    Routes.register(mut routes)
+    Tables { registry: registered()?, routes }
+}
+
+/// Runs jobs until the token channel closes.
+priv fn worker_loop(c: Core, t: Tables, w: u64)
+    needs { Methods, Routes, Auth, Daemon, Server, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    while (try c.tokens.recv()) is .Ok(_) {
+        let job = c.queue.with { mut q => queue_next(mut q) }
+        if move job is .Some(j) {
+            let Job { work, lane, slow } = move j
+            match move work {
+                .Call { ctx, params, method } => run_call(c, t.registry.methods[method], w, ctx, params),
+                .Http { req, route, stream } => run_http(c, t, w, route, move req, stream),
+                .Ready(s) => Methods.ready(s),
+                .Closed(s) => Methods.closed(s),
+            }
+            let (freed, grow) = c.queue.with { mut q => { let n = queue_done(mut q, lane, slow); (n, queue_wanted(q) > 0) } }
+            for _ in 0..freed { let _ = c.tokens.send(0) }
+            if grow { ring(c) }
+        }
+    }
+}
+
+/// Runs `body` in a task scope that [[stop_job]] can cancel.
+priv fn stoppable<T>(c: Core, w: u64, serial: u64, body: () -> T from { body }) -> T needs { std.tasks.Tasks } {
+    c.workers[w].job.with { mut j => j = serial }
+    let out = scope {
+        let scope_of_job = std.tasks.scope_token()
+        let watch = fork { watch_stop(c.workers[w].stop, scope_of_job) }
+        let out = body()
+        // No stop can be sent once the job is cleared, so the drain below leaves nothing behind.
+        c.workers[w].job.with { mut j => j = 0 }
+        let _ = c.workers[w].stop.try_send(0)
+        watch.join_ok()
+        out
+    }
+    while c.workers[w].stop.try_recv() is .Ok(_) {}
+    while c.workers[w].bell.try_recv() is .Ok(_) {}
+    out
+}
+
+priv fn watch_stop(stop: std.sync.Channel<u8>, target: std.tasks.CancelToken) needs { std.tasks.Tasks } {
+    if (stop.recv() ?? 0) == 1 { target.cancel() }
+}
+
+/// Cancels the handler of call `serial` if worker `w` still runs it.
+priv fn stop_job(c: Core, w: u64, serial: u64) {
+    c.workers[w].job.with { mut j =>
+        if j == serial {
+            let _ = c.workers[w].stop.try_send(1)
+            let _ = c.workers[w].bell.try_send(0)
+        }
+    }
+}
+
+priv enum Start { Run, Refuse, Drop }
+
+/// Marks a call as running on `w`, unless it was cancelled or its client left meanwhile.
+priv fn start_call(c: Core, s: Stream, w: u64, detached: bool) -> Start {
+    c.peers[s.slot.to_u64()].with { mut p =>
+        let start: Start = if detached { .Run } else { .Drop }
+        if peer_has(p, s) {
+            if p.calls.index_of_opt(s.serial) is .Some(i) {
+                p.calls.with_value_mut(i) { mut call =>
+                    start = if call.cancelled { .Refuse } else { .Run }
+                    call.phase = .Running
+                    call.worker = w
+                }
+            }
+        }
+        start
+    }
+}
+
+/// Removes a finished call and sends its answer.
+priv fn finish_call(c: Core, s: Stream, r: Response) {
+    let bytes = response_message(r)
+    let tell = c.peers[s.slot.to_u64()].with { mut p =>
+        if !peer_has(p, s) { false } else {
+            peer_forget(mut p, s)
+            peer_put(mut p, move bytes)
+        }
+    }
+    if tell { touch(c, s.slot) }
+}
+
+priv fn canceled() -> Error { Error.new(CODE_CANCELED, "context canceled") }
+
+priv fn run_call(c: Core, m: Method, w: u64, ctx: Ctx, params: str) needs { Methods, std.tasks.Tasks } {
+    let s = ctx.stream
+    match start_call(c, s, w, m.detached) {
+        .Run => (),
+        .Refuse => {
+            if m.kind is .Unary { finish_call(c, s, Response { id: s.id, err: .Some(canceled()) }) } else { settle_open(c, s, .Ok(.Done), m.barrier) }
+            return
+        },
+        .Drop => return,
+    }
+    match m.kind {
+        .Unary => {
+            let r = stoppable(c, w, s.serial) { => try Methods.call(ctx, params) }
+            match move r {
+                .Ok(json) => finish_call(c, s, Response { id: s.id, ok: if json.len() == 0 { "null" } else { json } }),
+                .Err(e) => finish_call(c, s, Response { id: s.id, err: .Some(e) }),
+            }
+        },
+        .Stream => {
+            let r = stoppable(c, w, s.serial) { => try Methods.open(ctx, params) }
+            if settle_open(c, s, r, m.barrier) { Methods.closed(s) }
+        },
+    }
+}
+
+/// Records how opening a stream went. `true` if it is live yet already over, so that
+/// [[Methods.closed]] is due.
+priv fn settle_open(c: Core, s: Stream, r: Result<Opened, Error>, barrier: bool) -> bool {
+    let live = r is .Ok(.Live)
+    let last = match r {
+        .Ok(_) => Response { id: s.id, done: true },
+        .Err(e) => Response { id: s.id, err: .Some(e.clone()) },
+    }
+    let bytes = response_message(last)
+    let (tell, over) = c.peers[s.slot.to_u64()].with { mut p =>
+        if !peer_has(p, s) { (false, true) } else {
+            // The client was told already if it cancelled or the producer ended the stream.
+            let over = match p.calls.get_view(s.serial) { .Some(call) => call.cancelled || call.ended, .None => true }
+            let tell = false
+            if live && !over {
+                if p.calls.index_of_opt(s.serial) is .Some(i) { p.calls.with_value_mut(i) { mut call => call.phase = .Live } }
+            } else {
+                peer_forget(mut p, s)
+                if !over { tell = peer_put(mut p, move bytes) }
+            }
+            if barrier {
+                p.barrier_done = true
+                if peer_list(mut p) { tell = true }
+            }
+            (tell, over)
+        }
+    }
+    if tell { touch(c, s.slot) }
+    live && over
+}
+
+// HTTP
+
+/// The scope of the token a request carries: `X-Nova-Token`, for proxies that keep `Authorization`
+/// to themselves, or `Authorization`.
+pub fn authenticate(req: HttpRequest) -> Option<Scope> needs { Auth } {
+    for name in ["x-nova-token", "authorization"] {
+        let token = token_of(req.header(name))
+        if token.len() > 0 {
+            let scope = Auth.validate(token)
+            if scope is .Some(_) { return scope }
+        }
+    }
+    .None
+}
+
+/// A WebSocket's token may also be a single-use ticket, in the query or as a subprotocol, or a
+/// bearer token as a subprotocol, for browsers that can't set headers. Gives the subprotocol used.
+priv fn authenticate_socket(c: Core, req: HttpRequest, now_ms: u64) -> Option<(Scope, str)> needs { Auth } {
+    if authenticate(req) is .Some(scope) { return .Some((scope, "")) }
+    let ticket = req.query_param("ticket").trim()
+    if ticket.len() > 0 {
+        return match use_ticket(c, ticket, now_ms) { .Some(scope) => .Some((scope, "")), .None => .None }
+    }
+    for h in req.headers {
+        if h.0 != "sec-websocket-protocol" { continue }
+        for part in h.1.split(",") {
+            let p = part.trim()
+            if p.starts_with("nova-ticket.") {
+                if use_ticket(c, p["nova-ticket.".len()..], now_ms) is .Some(scope) { return .Some((scope, p.clone())) }
+            }
+            if p.starts_with("nova-bearer.") {
+                let token = token_of(p["nova-bearer.".len()..])
+                if token.len() > 0 {
+                    if Auth.validate(token) is .Some(scope) { return .Some((scope, p.clone())) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Spends a ticket.
+priv fn use_ticket(c: Core, ticket: str, now_ms: u64) -> Option<Scope> {
+    let found = c.tickets.with { mut t => t.remove(ticket) }
+    match found { .Some(t) => if now_ms > t.expires_ms { .None } else { .Some(t.scope) }, .None => .None }
+}
+
+priv fn run_http(c: Core, t: Tables, w: u64, route: u64, move req: HttpRequest, s: Stream)
+    needs { Routes, Auth, Daemon, Server, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    if !(start_call(c, s, w, false) is .Run) {
+        end_exchange(c, s, .Close)
+        return
+    }
+    let reply = Reply { stream: s, worker: w }
+    let r = t.routes.routes[route]
+    if !(r.guard is .Public) {
+        let scope = authenticate(req)
+        if scope is .None || (r.guard is .Full && scope is .Some(.Agent)) {
+            if scope is .None { reply.error(401, "unauthorized") } else { reply.error(403, "forbidden") }
+            end_exchange(c, s, .NextRequest)
+            return
+        }
+    }
+    let after: After = .NextRequest
+    match route {
+        ROUTE_HEALTH => {
+            let h = Daemon.health()
+            reply.json(if h.ready { 200 } else { 503 }, h.json)
+        },
+        ROUTE_PAIR => redeem(c, req, reply),
+        ROUTE_TICKET => mint_ticket(c, req, reply),
+        ROUTE_SOCKET => { after = open_socket(c, req, reply) },
+        ROUTE_SHUTDOWN => {
+            reply.json(200, r#"{"ok":true}"#)
+            end_exchange(c, s, .Close)
+            Daemon.shutdown()
+            return
+        },
+        _ => {
+            let _ = stoppable(c, w, s.serial) { => { Routes.handle(req, reply); 0u64 } }
+            if exchange_of(c, s) is .Some(x) {
+                if !x.begun { reply.error(500, "internal error") }
+            }
+        },
+    }
+    end_exchange(c, s, after)
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Whether `value` is `application/json`, with or without parameters.
+priv fn is_json_type(value: str) -> bool {
+    let end = value.find(";") ?? value.len()
+    value[0..end].trim().eq_ignore_ascii_case("application/json")
+}
+
+priv fn redeem(c: Core, req: HttpRequest, reply: Reply) needs { Daemon, Server, std.sys.Clock } {
+    if !is_json_type(req.header("content-type")) {
+        reply.error(415, "Content-Type must be application/json")
+        return
+    }
+    let at = now_ms()
+    if !c.pairing.with({ mut p => pairing_allow(mut p, req.peer, at) }) {
+        reply.error_with(429, "too many pairing attempts", [("Retry-After", "60")])
+        return
+    }
+    let body = std.text.from_utf8_lossy(req.body)
+    // One at a time, so that two clients can't race for one code.
+    let outcome = c.redeeming.with { mut _turn => Daemon.redeem(body) }
+    let (status, message, failed): (u16, str, bool) = match move outcome {
+        .Ok(json) => {
+            reply.json(200, json)
+            return
+        },
+        .NotFound => (404, "pairing code not found", true),
+        .Expired => (410, "pairing code expired", true),
+        .Used => (409, "pairing code already redeemed", false),
+        .Invalid(why) => (400, why, true),
+        .Failed(why) => (500, why, false),
+    }
+    if failed {
+        let revoke = c.pairing.with { mut p => p.failures += 1; p.failures >= PAIR_MAX_FAILURES }
+        if revoke && Daemon.revoke_pairing() { pairing_reset(c) }
+    }
+    reply.error(status, message)
+}
+
+priv fn mint_ticket(c: Core, req: HttpRequest, reply: Reply) needs { Auth, Server, std.sys.Clock, std.sys.Random } {
+    let scope = authenticate(req) ?? return
+    let raw = std.sys.Random.bytes(32) ?? []
+    if raw.len() != 32 {
+        reply.error(500, "internal error")
+        return
+    }
+    let ticket = std.enc.hex_str(raw)
+    let at = now_ms()
+    let ttl = c.config.ticket_ms
+    c.tickets.with { mut t =>
+        t.retain { _, old => old.expires_ms >= at }
+        t.insert(ticket.clone(), Ticket { scope, expires_ms: at + ttl })
+    }
+    let wall = std.sys.Clock.wall()
+    let expires = std.time.Timestamp { ns: wall.ns + (ttl * 1_000_000).to_i64() }
+    reply.json(200, "{\"expiresAt\":\"${std.time.format_rfc3339(expires)}\",\"scope\":\"${scope.wire()}\",\"ticket\":\"$ticket\"}")
+}
+
+/// Answers `GET /ws`: the origin first, then the token, then the handshake.
+priv fn open_socket(c: Core, req: HttpRequest, reply: Reply) -> After needs { Auth, Server, std.sys.Clock } {
+    if !is_allowed_origin(req.header("origin")) {
+        reply.error(403, "forbidden origin")
+        return .NextRequest
+    }
+    let (scope, protocol) = authenticate_socket(c, req, now_ms()) ?? {
+        reply.error(401, "unauthorized")
+        return .NextRequest
+    }
+    if accept_upgrade(req, reply, protocol) { After.Socket(scope) } else { .NextRequest }
+}
+
+/// Whether a comma-separated header holds `token`, ignoring case.
+priv fn header_has(req: HttpRequest, name: str, token: str) -> bool {
+    for h in req.headers {
+        if h.0 != name { continue }
+        for part in h.1.split(",") {
+            if part.trim().eq_ignore_ascii_case(token) { return true }
+        }
+    }
+    false
+}
+
+/// Answers a WebSocket handshake with `101`, or with the error that says what is wrong with it.
+priv fn accept_upgrade(req: HttpRequest, reply: Reply, protocol: str) -> bool needs { Server, std.sys.Clock } {
+    if !header_has(req, "connection", "upgrade") || !header_has(req, "upgrade", "websocket") {
+        reply.error_with(426, "WebSocket protocol violation: this endpoint only speaks WebSocket", [("Connection", "Upgrade"), ("Upgrade", "websocket")])
+        return false
+    }
+    if req.header("sec-websocket-version") != "13" {
+        reply.error_with(400, "unsupported WebSocket protocol version (only 13 is supported)", [("Sec-WebSocket-Version", "13")])
+        return false
+    }
+    let accept = http.websocket_accept_key(req.header("sec-websocket-key"))
+    if accept.len() == 0 {
+        reply.error(400, "WebSocket protocol violation: invalid Sec-WebSocket-Key")
+        return false
+    }
+    let headers: Vec<(str, str)> = [("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Accept", accept)]
+    if protocol.len() > 0 { headers.push(("Sec-WebSocket-Protocol", protocol.clone())) }
+    reply.begin(101, headers, .None)
+}

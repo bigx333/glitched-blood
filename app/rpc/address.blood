@@ -1,0 +1,151 @@
+/// Listen addresses, browser origins, token headers and hub URLs: the text rules shared by the
+/// server and the client (`server.go`, `lifecycle/tokens.go`, `client/hub.go`).
+namespace nova.rpc
+
+/// Splits `host:port`, taking the brackets off an IPv6 host, as Go's `net.SplitHostPort` does.
+priv fn split_host_port(addr: str) -> Option<(str, u16)> {
+    let text = addr.trim()
+    let at = std.bytes.rfind_byte(text, ':') ?? return .None
+    let host = text[0..at].clone()
+    let port = parse_port(text[at + 1..]) ?? return .None
+    if host.starts_with("[") {
+        if !host.ends_with("]") { return .None }
+        return .Some((host[1..host.len() - 1].clone(), port))
+    }
+    if host.contains(":") { .None } else { .Some((host, port)) }
+}
+
+priv fn parse_port(s: str) -> Option<u16> {
+    let n: u64 = std.num.parse_u64(s) ?? return .None
+    if n > 65_535 { .None } else { .Some(n.to_u16()) }
+}
+
+/// The socket address `listen` names. An empty host is every address of the machine, over IPv6 and
+/// IPv4 alike, and `localhost` is `127.0.0.1`.
+pub fn parse_listen_addr(listen: str) -> Option<std.sys.SocketAddr> {
+    let (host, port) = split_host_port(listen) ?? return .None
+    if host.len() == 0 { return .Some(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, port)) }
+    if host.eq_ignore_ascii_case("localhost") { return .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)) }
+    match std.sys.IpAddr.parse(host) ?? return .None {
+        .V4(ip) => .Some(std.sys.SocketAddr.v4(ip, port)),
+        .V6(ip) => .Some(std.sys.SocketAddr.v6(ip, port)),
+    }
+}
+
+/// `host:port`, with an IPv6 host in brackets.
+priv fn socket_addr_text(a: std.sys.SocketAddr) -> str {
+    match a {
+        .V4 { ip, port } => "${ip.text()}:$port",
+        .V6 { ip, port, .. } => "[${ip.text()}]:$port",
+    }
+}
+
+/// Whether `listen` accepts connections from this machine only.
+pub fn is_loopback_listen_addr(listen: str) -> bool {
+    match parse_listen_addr(listen) {
+        .Some(.V4 { ip, .. }) => ip.octets()[0] == 127,
+        .Some(.V6 { ip, .. }) => ip == std.sys.Ipv6Addr.LOCALHOST,
+        .None => false,
+    }
+}
+
+/// Whether a WebSocket upgrade with this `Origin` header is allowed: no origin (not a browser), a
+/// native app scheme, or a page served from this machine.
+pub fn is_allowed_origin(origin: str) -> bool {
+    let text = origin.trim()
+    if text.len() == 0 { return true }
+    let scheme_end = text.find("://") ?? return false
+    let scheme = std.text.lower(text[0..scheme_end])
+    match scheme {
+        "nova" | "glitched-nova" | "mygo" | "wails" => true,
+        "http" | "https" => {
+            let u = std.url.parse_view(text) ?? return false
+            let host = std.text.lower(u.host)
+            host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+        },
+        _ => false,
+    }
+}
+
+/// The token in an `Authorization` or `X-Nova-Token` value: what follows `Bearer `, or the value
+/// itself. Another scheme (`Basic xyz`) gives `""`.
+pub fn token_of(header: str) -> str {
+    let text = header.trim()
+    if text.len() >= 7 && std.text.eq_ignore_ascii_case(text[0..7], "Bearer ") { return text[7..].trim() }
+    if text.contains(" ") || text.contains("\t") { "" } else { text }
+}
+
+/// A hub's base URLs.
+@derive(std.Eq, std.Show)
+pub struct HubAddress {
+    pub http: str,
+    pub ws: str,
+}
+
+@derive(std.Eq)
+pub struct BadHubAddress { pub message: str }
+
+impl std.Show for BadHubAddress {
+    fn show(x: Self, mut s: str) { s.push(x.message) }
+}
+
+/// Whether the hub is reached over TLS.
+pub fn HubAddress.is_tls(a: HubAddress) -> bool { a.http.starts_with("https://") }
+
+/// Validates a hub URL or `host:port` and derives its HTTP and WebSocket URLs, keeping any path
+/// prefix and query. Only an explicit `host:port` may leave the scheme out, and it means `http`.
+pub fn normalize_hub_address(raw: str) -> HubAddress fails { BadHubAddress } {
+    let text = raw.trim()
+    if text.len() == 0 { fail BadHubAddress { message: "client: hub address is required" } }
+    for ws in [" ", "\t", "\r", "\n"] {
+        if text.contains(ws) { fail BadHubAddress { message: "client: invalid hub address \"$text\"" } }
+    }
+    let has_scheme = text.contains("://")
+    let candidate = if has_scheme { text.clone() } else { "http://$text" }
+    let u = std.url.parse_view(candidate) ?? fail BadHubAddress { message: "client: invalid hub address \"$text\"" }
+    if u.host.len() == 0 { fail BadHubAddress { message: "client: invalid hub address \"$text\"" } }
+    if u.userinfo.len() > 0 || candidate[0..u.scheme.len() + 3 + authority_len(candidate, u.scheme.len() + 3)].contains("@") {
+        fail BadHubAddress { message: "client: hub address must not contain credentials" }
+    }
+    if (u.fragment ?? "").len() > 0 { fail BadHubAddress { message: "client: hub address must not contain fragment" } }
+    if !has_scheme && u.port is .None {
+        fail BadHubAddress { message: "client: hub address \"$text\" requires an explicit scheme (https:// or http://) or host:port" }
+    }
+    if u.port == .Some(0) { fail BadHubAddress { message: "client: invalid port \"0\" in hub address \"$text\"" } }
+    let tls = match std.text.lower(u.scheme) {
+        "http" | "ws" => false,
+        "https" | "wss" => true,
+        _ => fail BadHubAddress { message: "client: unsupported hub URL scheme \"${u.scheme}\"" },
+    }
+    let path = trim_slashes(u.path)
+    if path.ends_with("/ws") { path = path[0..path.len() - 3].clone() }
+    let port = match u.port { .Some(p) => ":$p", .None => "" }
+    let query = match u.query { .Some(q) => "?$q", .None => "" }
+    let s = if tls { "s" } else { "" }
+    HubAddress { http: "http$s://${u.host}$port$path$query", ws: "ws$s://${u.host}$port$path/ws$query" }
+}
+
+/// How long the authority starting at `from` is: up to the path, query or fragment.
+priv fn authority_len(url: str, from: u64) -> u64 {
+    let at = from
+    while at < url.len() && url.byte(at) != '/' && url.byte(at) != '?' && url.byte(at) != '#' { at += 1 }
+    at - from
+}
+
+priv fn trim_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    path[0..end].clone()
+}
+
+/// `base` with `suffix` added to its path, before any query.
+pub fn append_url_path(base: str, suffix: str) -> str {
+    let query = base.find("?") ?? base.len()
+    "${trim_slashes(base[0..query])}$suffix${base[query..]}"
+}
+
+/// Whether going from `pinned` to `candidate` would drop TLS. An empty `pinned` allows anything.
+pub fn is_tls_downgrade(pinned: str, candidate: str) -> bool fails { BadHubAddress } {
+    if pinned.trim().len() == 0 || !normalize_hub_address(pinned)?.is_tls() { return false }
+    !normalize_hub_address(candidate)?.is_tls()
+}
