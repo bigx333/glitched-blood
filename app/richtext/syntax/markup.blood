@@ -1,0 +1,330 @@
+/// HTML, XML and Svelte with the scripts and styles inside them, and CSS.
+namespace nova.richtext
+
+@derive(Copy)
+priv struct Markup {
+    /// Lexes the scripts and styles inside it.
+    html: bool = false
+    /// Lexes `{…}` as expressions, as Svelte's.
+    braces: bool = false
+}
+
+priv const IN_TEXT: u64 = 0
+priv const IN_TAG: u64 = 1
+priv const IN_COMMENT: u64 = 2
+priv const IN_DOUBLE: u64 = 3
+priv const IN_SINGLE: u64 = 4
+priv const IN_CDATA: u64 = 5
+priv const IN_SCRIPT: u64 = 6
+priv const IN_STYLE: u64 = 7
+priv const IN_EXPRESSION: u64 = 8
+
+/// Packed: the mode (bits 0-3), what the tag being lexed opens (4-5: 1 a script, 2 a style), whether
+/// the script is TypeScript (6), the braces open in an expression (8-13) and what it goes back to
+/// (14-15: text, a tag, or a double- or single-quoted value), and the state of what is embedded
+/// (16-55).
+@derive(Copy)
+priv struct MarkupState {
+    mode: u64
+    embed: u64
+    ts: u64
+    depth: u64
+    back: u64
+    inner: u64
+}
+
+priv fn lex_markup(h: Highlighter, m: Markup, line: [u8], base: u64, state: u64, mut out: Vec<Token>) -> u64 {
+    let st = MarkupState {
+        mode: state & 15, embed: (state >> 4) & 3, ts: (state >> 6) & 1, depth: (state >> 8) & 63,
+        back: (state >> 14) & 3, inner: state >> 16,
+    }
+    let n = line.len
+    let i: u64 = 0
+    while i < n {
+        i = match st.mode {
+            IN_EXPRESSION => lex_expression(h, mut st, line, base, i, mut out),
+            IN_SCRIPT | IN_STYLE => lex_embedded(h, m, mut st, line, base, i, mut out),
+            IN_COMMENT => lex_until(mut st, line, base, i, b"-->", .Comment, mut out),
+            IN_CDATA => lex_until(mut st, line, base, i, b"]]>", .String, mut out),
+            IN_DOUBLE | IN_SINGLE => lex_quoted(m, mut st, line, base, i, mut out),
+            IN_TAG => lex_tag(m, mut st, line, base, i, mut out),
+            _ => lex_markup_text(m, mut st, line, base, i, mut out),
+        }
+    }
+    st.mode | (st.embed << 4) | (st.ts << 6) | (st.depth << 8) | (st.back << 14) | (st.inner << 16)
+}
+
+/// Starts an expression at the `{` at `i`, going back to `after` once it ends.
+priv fn open_expression(mut st: MarkupState, line: [u8], base: u64, i: u64, after: u64, mut out: Vec<Token>) -> u64 {
+    add_token(mut out, base + i + 1, .Punctuation)
+    st.mode = IN_EXPRESSION
+    st.back = after
+    st.depth = 0
+    st.inner = 0
+    // A block's tag: {#if}, {:else}, {/each}, {@html}.
+    let j = i + 1
+    if j + 1 < line.len && has_byte("#:/@", line[j]) && is_name_start(line, j + 1) {
+        j += 1
+        while j < line.len && is_ident_byte(line[j]) { j += 1 }
+        add_token(mut out, base + j, .Keyword)
+    }
+    j
+}
+
+priv fn lex_expression(h: Highlighter, mut st: MarkupState, line: [u8], base: u64, i: u64, mut out: Vec<Token>) -> u64 {
+    let .Some(lx) = h.lexers.get_view(.JavaScript) else { return line.len }
+    let end = lex_until_brace(lx, line[i..], base + i, st.inner, st.depth, mut out)
+    if end.at == NIL {
+        st.inner = end.state
+        st.depth = end.depth
+        return line.len
+    }
+    add_token(mut out, base + i + end.at + 1, .Punctuation)
+    st.mode = match st.back { 1 => IN_TAG, 2 => IN_DOUBLE, 3 => IN_SINGLE, _ => IN_TEXT }
+    st.depth = 0
+    st.back = 0
+    st.inner = 0
+    i + end.at + 1
+}
+
+/// Lexes a script or a style up to its closing tag.
+priv fn lex_embedded(h: Highlighter, m: Markup, mut st: MarkupState, line: [u8], base: u64, i: u64, mut out: Vec<Token>) -> u64 {
+    let script = st.mode == IN_SCRIPT
+    let stop = i
+    while stop < line.len && !(line[stop] == '<' && (if script { has_fold_at(line, stop, b"</script") } else { has_fold_at(line, stop, b"</style") })) { stop += 1 }
+    if stop > i {
+        let part = line[i..stop]
+        st.inner = if !script { lex_css(part, base + i, st.inner, mut out) }
+            else { lex_with(h, if st.ts == 1 && m.braces { .TypeScript } else { .JavaScript }, part, base + i, st.inner, mut out) }
+        add_token(mut out, base + stop, .Text)
+    }
+    if stop < line.len {
+        st.mode = IN_TEXT
+        st.inner = 0
+        st.ts = 0
+    }
+    stop
+}
+
+/// Lexes up to `close`, which ends the mode.
+priv fn lex_until(mut st: MarkupState, line: [u8], base: u64, i: u64, close: [u8], kind: TokenKind, mut out: Vec<Token>) -> u64 {
+    let at = find_at(line, close, i)
+    let end = if at == NIL { line.len } else { at + close.len }
+    add_token(mut out, base + end, kind)
+    if at != NIL { st.mode = IN_TEXT }
+    end
+}
+
+priv fn lex_quoted(m: Markup, mut st: MarkupState, line: [u8], base: u64, i: u64, mut out: Vec<Token>) -> u64 {
+    let double = st.mode == IN_DOUBLE
+    let quote: u8 = if double { '"' } else { '\'' }
+    let end = i
+    while end < line.len && line[end] != quote && !(m.braces && line[end] == '{') { end += 1 }
+    if end == line.len {
+        add_token(mut out, base + end, .String)
+        return end
+    }
+    if line[end] == '{' {
+        add_token(mut out, base + end, .String)
+        return open_expression(mut st, line, base, end, if double { 2 } else { 3 }, mut out)
+    }
+    add_token(mut out, base + end + 1, .String)
+    st.mode = IN_TAG
+    end + 1
+}
+
+priv fn lex_tag(m: Markup, mut st: MarkupState, line: [u8], base: u64, i: u64, mut out: Vec<Token>) -> u64 {
+    let n = line.len
+    let c = line[i]
+    if c == '>' {
+        add_token(mut out, base + i + 1, .Punctuation)
+        st.mode = if st.embed == 1 { IN_SCRIPT } else if st.embed == 2 { IN_STYLE } else { IN_TEXT }
+        st.embed = 0
+        return i + 1
+    }
+    if c == '/' && i + 1 < n && line[i + 1] == '>' {
+        add_token(mut out, base + i + 2, .Punctuation)
+        st.mode = IN_TEXT
+        st.embed = 0
+        return i + 2
+    }
+    if c == '"' || c == '\'' {
+        add_token(mut out, base + i + 1, .String)
+        st.mode = if c == '"' { IN_DOUBLE } else { IN_SINGLE }
+        return i + 1
+    }
+    if c == '=' || is_blank(c) || c == '\r' {
+        add_token(mut out, base + i + 1, if c == '=' { .Operator } else { .Text })
+        return i + 1
+    }
+    if c == '{' && m.braces { return open_expression(mut st, line, base, i, 1, mut out) }
+    let j = i
+    while j < n && !ends_attribute(line[j]) { j += 1 }
+    if j == i { j += 1 }
+    if st.embed == 1 && m.braces && same_fold(line[i..j], b"lang") { st.ts = if names_ts(line[j..]) { 1 } else { 0 } }
+    add_token(mut out, base + j, .Attribute)
+    j
+}
+
+priv fn ends_attribute(c: u8) -> bool {
+    match c {
+        ' ' | '\t' | '\r' | '=' | '>' | '/' | '"' | '\'' | '{' => true,
+        _ => false,
+    }
+}
+
+/// Whether what follows `lang` is TypeScript's name, quoted.
+priv fn names_ts(rest: [u8]) -> bool {
+    let i: u64 = 0
+    while i < rest.len && (is_blank(rest[i]) || rest[i] == '=') { i += 1 }
+    if i >= rest.len || (rest[i] != '"' && rest[i] != '\'') { return false }
+    let end = std.bytes.find_byte(rest, i + 1, rest.len, rest[i])
+    if end == rest.len { return false }
+    let name = rest[i + 1..end]
+    std.slice.eq<u8>(name, b"ts") || std.slice.eq<u8>(name, b"typescript")
+}
+
+priv fn lex_markup_text(m: Markup, mut st: MarkupState, line: [u8], base: u64, i: u64, mut out: Vec<Token>) -> u64 {
+    let n = line.len
+    let c = line[i]
+    if has_at(line, i, b"<!--") {
+        add_token(mut out, base + i + 4, .Comment)
+        st.mode = IN_COMMENT
+        return i + 4
+    }
+    if has_at(line, i, b"<![CDATA[") {
+        add_token(mut out, base + i + 9, .String)
+        st.mode = IN_CDATA
+        return i + 9
+    }
+    if c == '<' && i + 1 < n && (line[i + 1] == '!' || line[i + 1] == '?') {
+        let j = i + 2
+        while j < n && line[j] != '>' && line[j] != ' ' { j += 1 }
+        add_token(mut out, base + j, .Meta)
+        st.mode = IN_TAG
+        return j
+    }
+    if c == '<' && i + 1 < n && (line[i + 1] == '/' || is_name_start(line, i + 1)) {
+        let closing = line[i + 1] == '/'
+        let j = if closing { i + 2 } else { i + 1 }
+        add_token(mut out, base + j, .Punctuation)
+        let k = j
+        while k < n && (is_ident_byte(line[k]) || line[k] == '-' || line[k] == ':' || line[k] == '.') { k += 1 }
+        add_token(mut out, base + k, .Tag)
+        st.embed = 0
+        st.ts = 0
+        if m.html && !closing {
+            if same_fold(line[j..k], b"script") { st.embed = 1 }
+            else if same_fold(line[j..k], b"style") { st.embed = 2 }
+        }
+        st.mode = IN_TAG
+        return k
+    }
+    if c == '&' {
+        let j = i + 1
+        while j < n && j - i < 32 && (is_ident_byte(line[j]) || line[j] == '#') { j += 1 }
+        let entity = j < n && line[j] == ';'
+        let end = if entity { j + 1 } else { i + 1 }
+        add_token(mut out, base + end, if entity { .Escape } else { .Text })
+        return end
+    }
+    if c == '{' && m.braces { return open_expression(mut st, line, base, i, 0, mut out) }
+    let j = i + 1
+    while j < n && line[j] != '<' && line[j] != '&' && (line[j] != '{' || !m.braces) { j += 1 }
+    add_token(mut out, base + j, .Text)
+    j
+}
+
+/// Lexes CSS, SCSS and Less: selectors, at-rules, properties and their values. Its state packs
+/// whether a comment is open (bit 0) and how many blocks the line starts in (bits 8-15).
+priv fn lex_css(line: [u8], base: u64, state: u64, mut out: Vec<Token>) -> u64 {
+    let comment = (state & 15) == 1
+    let depth = (state >> 8) & 255
+    let n = line.len
+    // After a property's colon, until ; or }.
+    let value = false
+    let i: u64 = 0
+    while i < n {
+        let c = line[i]
+        let next = i + 1
+        let kind: TokenKind = .Operator
+        if comment || has_at(line, i, b"/*") {
+            let end = find_at(line, b"*/", if comment { i } else { i + 2 })
+            comment = end == NIL
+            next = if comment { n } else { end + 2 }
+            kind = .Comment
+        } else if is_blank(c) || c == '\r' {
+            kind = .Text
+        } else if has_at(line, i, b"//") && (i == 0 || line[i - 1] != ':') {
+            next = n
+            kind = .Comment
+        } else if c == '"' || c == '\'' {
+            while next < n && line[next] != c { next += if line[next] == '\\' { 2 } else { 1 } }
+            next = std.num.min<u64>(n, next + 1)
+            kind = .String
+        } else if c == '{' || c == '}' || c == ';' {
+            if c == '{' { depth = std.num.min<u64>(depth + 1, 255) }
+            if c == '}' && depth > 0 { depth -= 1 }
+            value = false
+            kind = .Punctuation
+        } else if c == '@' {
+            next = css_word_end(line, next)
+            kind = .Keyword
+        } else if c == '$' && next < n && is_css_word(line[next]) {
+            next = css_word_end(line, next)
+            kind = .Variable
+        } else if c == '#' && value {
+            while next < n && is_ident_byte(line[next]) { next += 1 }
+            kind = .Number
+        } else if is_digit(c) || ((c == '.' || c == '-' || c == '+') && next < n && is_digit(line[next]) && value) {
+            while next < n && (is_digit(line[next]) || line[next] == '.') { next += 1 }
+            // The unit.
+            while next < n && ((line[next] >= 'a' && line[next] <= 'z') || line[next] == '%') { next += 1 }
+            kind = .Number
+        } else if is_css_word(c) || c >= 128 {
+            while next < n && (is_css_word(line[next]) || line[next] >= 128) { next += 1 }
+            kind = css_word_kind(line, i, next, value, depth)
+        } else if c == ':' && !value && depth > 0 && !css_selector_ahead(line[i..]) {
+            value = true
+            kind = .Punctuation
+        } else if c == ':' {
+            // A pseudo-class or element.
+            while next < n && (line[next] == ':' || is_css_word(line[next])) { next += 1 }
+            kind = .Keyword
+        } else if (c == '.' || c == '#') && !value && next < n && is_css_word(line[next]) {
+            next = css_word_end(line, next)
+            kind = .Type
+        } else if has_at(line, i, b"!important") {
+            next = i + 10
+            kind = .Keyword
+        } else if has_byte("(),[]", c) {
+            kind = .Punctuation
+        }
+        add_token(mut out, base + next, kind)
+        i = next
+    }
+    (if comment { 1 } else { 0 }) | (depth << 8)
+}
+
+priv fn is_css_word(c: u8) -> bool { is_ident_byte(c) || c == '-' }
+
+priv fn css_word_end(line: [u8], from: u64) -> u64 {
+    let j = from
+    while j < line.len && is_css_word(line[j]) { j += 1 }
+    j
+}
+
+priv fn css_word_kind(line: [u8], i: u64, end: u64, value: bool, depth: u64) -> TokenKind {
+    let k = skip_blanks(line, end, line.len)
+    let variable = has_at(line, i, b"--")
+    if value && k < line.len && line[k] == '(' { return .Function }
+    if value { return if variable { .Variable } else { .Constant } }
+    if depth > 0 && k < line.len && line[k] == ':' && !css_selector_ahead(line[k..]) { return .Property }
+    if variable { .Variable } else { .Tag }
+}
+
+/// Whether what follows a colon is a selector going on to a block, as `a:hover {`.
+priv fn css_selector_ahead(rest: [u8]) -> bool {
+    let brace = std.bytes.find_byte(rest, 0, rest.len, '{')
+    brace < rest.len && brace < std.bytes.find_byte(rest, 0, rest.len, ';')
+}
