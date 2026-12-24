@@ -1,0 +1,140 @@
+namespace nova.client
+
+/// Names that resolve, as `name=address,address`.
+priv layer FakeDns(names: Vec<str>): http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        for n in names {
+            let parts = n.split("=")
+            if parts[0] != host { continue }
+            let out: Vec<str> = []
+            for a in parts[1].split(",") { out.push(a.clone()) }
+            return out
+        }
+        fail http.FetchError.NoAddress { host: host.clone() }
+    }
+}
+
+priv layer FakeNetwork(ip: str, anns: Vec<MDNSAnnouncement>): LocalNetwork {
+    fn tailscale_ip() -> Option<str> { if ip.len() == 0 { .None } else { .Some(ip.clone()) } }
+    fn announcements(_timeout_ms: u64) -> Vec<MDNSAnnouncement> { anns.clone() }
+}
+
+priv fn answers(url: str, h: nova.protocol.HealthStatus) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on(.Get, .Url { url: "$url/healthz" }, 200, nova.protocol.encode(nova.protocol.HealthStatus { ready: true, ..h.clone() }))
+}
+
+priv const QUAD: str = r#"{"Status":"Running","DeviceName":"pixel-9","TailnetName":"tail1f7c6.ts.net","IPv4":"100.65.136.99"}"#
+
+test "the tailnet is searched and hubs ready to pair come first" {
+    provide { http.Client.Stub(.empty()), FakeDns([]), FakeNetwork("100.65.136.99", []), std.sys.Host, std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on(.Get, .Url { url: QUAD100_URL }, 200, QUAD)
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://api.tailscale.com/api/v2/tailnet/-/devices" }, 200, r#"{"devices":[
+            {"name":"pixel-9.tail1f7c6.ts.net.","hostname":"pixel-9","addresses":["100.65.136.99"],"connectedToControl":true},
+            {"name":"praetor.tail1f7c6.ts.net.","hostname":"Praetor","addresses":["100.65.136.8"],"connectedToControl":true},
+            {"name":"vps-eu.tail1f7c6.ts.net.","hostname":"vps-eu","addresses":["fd7a:115c:a1e0::1","100.65.136.20"]},
+            {"name":"asleep.tail1f7c6.ts.net.","hostname":"asleep","addresses":["100.65.136.30"],"connectedToControl":false}]}"#)
+        let soon = nova.protocol.Time.from_unix(1_900_000_000)
+        answers("http://100.65.136.8:3773", nova.protocol.HealthStatus { host_id: "host-praetor", hostname: "Praetor", pairing_mode: true, pairing_expires_at: .Some(soon) })
+        answers("https://vps-eu.tail1f7c6.ts.net", nova.protocol.HealthStatus { host_id: "host-vps-eu", hostname: "vps-eu", platform: "linux" })
+        answers("http://100.65.136.30:28480", nova.protocol.HealthStatus { host_id: "host-asleep" })
+        let r = discover_hubs(HubDiscoverOptions { tailscale_api_key: "tskey-api-test", disable_mdns: true })
+        assert r.tailscale == TailscaleEnv { active: true, self_ipv4: "100.65.136.99", device_name: "pixel-9", tailnet_name: "tail1f7c6.ts.net" }
+        assert r.has_tailscale_key && r.warning == "" && r.hubs.len() == 2
+        let a = r.hubs[0]
+        assert a.host_id == "host-praetor" && a.address == "http://100.65.136.8:3773" && a.tailscale_dns == "praetor.tail1f7c6.ts.net" && a.pairing_expires_at == .Some(soon)
+        assert r.hubs[1].address == "https://vps-eu.tail1f7c6.ts.net" && r.hubs[1].tailscale_ip == "100.65.136.20" && r.hubs[1].source == "tailscale-api"
+        for q in http.ClientStubCtrl.requests() {
+            assert !q.url.contains("asleep") && !q.url.contains("100.65.136.30")
+            assert (q.headers.get("Authorization") ?? "") == (if q.url.contains("api.tailscale.com") { "Bearer tskey-api-test" } else { "" })
+        }
+    }
+}
+
+test "a refused API key is reported" {
+    provide { http.Client.Stub(.empty()), FakeDns([]), FakeNetwork("", []), std.sys.Host, std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on(.Get, .Any, 403, "")
+        let r = discover_hubs(HubDiscoverOptions { tailscale_api_key: "bad", disable_mdns: true, disable_quad100: true })
+        assert r.hubs.is_empty() && r.warning == "tailscale API key rejected (check token or scopes)"
+    }
+}
+
+test "an announcement leads to the hub's Tailscale address" {
+    let ann = MDNSAnnouncement {
+        name: "Praetor",
+        host_id: "host-praetor",
+        port: 3773,
+        tailscale_dns: "praetor.tail1f7c6.ts.net",
+        tailscale_ip: "100.65.136.8",
+        tailscale_url: "http://praetor.tail1f7c6.ts.net:3773",
+        lan_ip: "192.168.1.42",
+        pairing_mode: true,
+    }
+    provide { http.Client.Stub(.empty()), FakeDns([]), FakeNetwork("100.65.136.99", [ann]), std.sys.Host, std.tasks.PoolTasks } {
+        answers("http://praetor.tail1f7c6.ts.net:3773", nova.protocol.HealthStatus { host_id: "host-praetor", hostname: "Praetor", pairing_mode: true })
+        let r = discover_hubs(HubDiscoverOptions { disable_quad100: true })
+        assert r.hubs.len() == 1 && r.hubs[0].address == "http://praetor.tail1f7c6.ts.net:3773" && r.hubs[0].source == "mdns"
+    }
+}
+
+test "a forged announcement is neither followed nor believed" {
+    let ann = MDNSAnnouncement { name: "Praetor", host_id: "host-real", port: 3773, tailscale_url: "http://evil.example:3773", lan_ip: "192.168.1.42", pairing_mode: true }
+    provide { http.Client.Stub(.empty()), FakeDns([]), FakeNetwork("", [ann]), std.sys.Host, std.tasks.PoolTasks } {
+        answers("http://evil.example:3773", nova.protocol.HealthStatus { host_id: "host-evil", pairing_mode: true })
+        answers("http://192.168.1.42:3773", nova.protocol.HealthStatus { host_id: "host-real" })
+        let r = discover_hubs(HubDiscoverOptions { disable_quad100: true })
+        assert r.hubs.len() == 1 && r.hubs[0].host_id == "host-real" && !r.hubs[0].pairing_mode
+        for q in http.ClientStubCtrl.requests() { assert !q.url.contains("evil") }
+    }
+    for bad in ["http://evil.example:3773", "http://a.ts.net@evil.example", "http://praetor.tail1f7c6.ts.net/path", "http://praetor.tail1f7c6.ts.net?x=1", "ftp://praetor.tail1f7c6.ts.net", "http://192.168.1.2:3773"] {
+        assert advertised_url(bad) is .None
+    }
+    assert advertised_url("https://praetor.tail1f7c6.ts.net/") == .Some("https://praetor.tail1f7c6.ts.net")
+}
+
+test "well-known names are tried on the tailnet of a saved hub" {
+    provide { http.Client.Stub(.empty()), FakeDns(["glitched-nova.tail1f7c6.ts.net=100.65.136.50"]), FakeNetwork("100.65.136.99", []), std.sys.Host, std.tasks.PoolTasks } {
+        answers("https://glitched-nova.tail1f7c6.ts.net", nova.protocol.HealthStatus { host_id: "host-svc-nova", hostname: "glitched-nova" })
+        let old = HubProfile { id: "old", kind: .Remote, address: "https://old.tail1f7c6.ts.net" }
+        let r = discover_hubs(HubDiscoverOptions { saved_hubs: [old], disable_mdns: true, disable_quad100: true })
+        assert r.hubs.len() == 1 && r.hubs[0].host_id == "host-svc-nova" && r.hubs[0].source == "tailscale-dns"
+    }
+}
+
+test "a typed machine name is only looked for on Tailscale" {
+    let dns: Vec<str> = ["praetor.tail1f7c6.ts.net=192.168.1.99,100.65.136.8", "praetor=192.168.1.99", "lan-only=192.168.1.50"]
+    provide { http.Client.Stub(.empty()), FakeDns(dns), std.sys.Host, std.tasks.PoolTasks } {
+        answers("http://100.65.136.8:3773", nova.protocol.HealthStatus { host_id: "host-praetor" })
+        answers("http://praetor.tail1f7c6.ts.net:3773", nova.protocol.HealthStatus { host_id: "host-lan-spoof" })
+        answers("http://praetor:28480", nova.protocol.HealthStatus { host_id: "host-lan-spoof" })
+        assert resolve_hub_address("praetor", "tail1f7c6.ts.net")? == "http://100.65.136.8:3773"
+        assert resolve_hub_address("100.65.136.8", "")? == "http://100.65.136.8:3773"
+        for q in http.ClientStubCtrl.requests() { assert !q.url.starts_with("http://praetor") }
+        assert (try resolve_hub_address("lan-only", "tail1f7c6.ts.net")) is .Err(_)
+        assert (try resolve_hub_address("192.168.1.50", "tail1f7c6.ts.net")) is .Err(.Address(_))
+        assert (try resolve_hub_address("  ", "")) is .Err(.Address(_))
+        let before = http.ClientStubCtrl.request_count()
+        assert resolve_hub_address("http://192.168.1.50:3773", "tail1f7c6.ts.net")? == "http://192.168.1.50:3773"
+        assert resolve_hub_address("192.168.1.50:3773", "")? == "http://192.168.1.50:3773"
+        assert http.ClientStubCtrl.request_count() == before
+    }
+}
+
+test "one host found twice keeps its best source" {
+    let api = DiscoveredHub { host_id: "h1", name: "Praetor", address: "http://100.65.136.8:28480", source: "tailscale-api" }
+    let dns = DiscoveredHub { source: "tailscale-dns", ..api.clone() }
+    let lan = DiscoveredHub { source: "mdns", address: "https://evil.ts.net", pairing_mode: true, ..api.clone() }
+    for order in [[dns.clone(), api.clone(), lan.clone()], [lan.clone(), api.clone(), dns.clone()]] {
+        assert merge_discovered(order.to_vec(), []) == [api.clone()]
+    }
+    let saved = HubProfile { id: "s1", name: "Mine", kind: .Remote, host_id: "h1", address: "http://10.0.0.1:1" }
+    assert merge_discovered([api.clone()], [saved])[0].saved_hub_id == "s1"
+    let same = HubProfile { id: "s2", kind: .Remote, address: "HTTP://100.65.136.8:28480/" }
+    assert merge_discovered([api.clone()], [same])[0].saved_hub_id == "s2"
+}
+
+test "Tailscale addresses are told from others" {
+    for ip in ["100.64.0.1", "100.127.255.255", "fd7a:115c:a1e0::1", "::ffff:100.64.0.1"] { assert tailscale_ip_of(ip) is .Some(_) }
+    for ip in ["100.63.0.1", "100.128.0.1", "192.168.0.1", "fd7a:115c:a1e1::1", "praetor", ""] { assert tailscale_ip_of(ip) is .None }
+    assert first_tailscale_ip(["10.0.0.1", "fd7a:115c:a1e0::1", "100.64.0.9"]) == "100.64.0.9"
+    assert host_from_url("http://[::1]:80/x") == "::1" && host_from_url("https://a.b:1") == "a.b" && host_from_url("nope") == ""
+}

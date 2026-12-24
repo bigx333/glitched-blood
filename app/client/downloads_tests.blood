@@ -1,0 +1,110 @@
+/// The HTTP helpers against `nova.rpc`'s server.
+namespace nova.client
+
+priv layer OneToken: nova.rpc.Auth {
+    fn validate(token: str) -> Option<nova.protocol.Scope> { if token == "tok" { .Some(.Full) } else { .None } }
+    fn remote_enabled() -> bool { false }
+}
+
+priv layer Quiet: nova.rpc.Daemon {
+    fn health() -> nova.rpc.Health { nova.rpc.Health { ready: true, json: "{}" } }
+    fn redeem(_body: str) -> nova.rpc.Redeemed { .NotFound }
+    fn revoke_pairing() -> bool { true }
+    fn shutdown() {}
+}
+
+priv const SHA: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+/// A daemon's file routes, one that echoes what was uploaded, and one that proxies to itself.
+priv layer Files: nova.rpc.Routes needs { nova.rpc.Server, http.Client, std.sys.Clock } {
+    fn register(mut t: nova.rpc.RouteTable) {
+        t.add(nova.rpc.Route { method: "GET", path: "/api/attachments/{id}" })
+        t.add(nova.rpc.Route { method: "GET", path: "/api/artifacts/{threadId}/{sha256}" })
+        t.add(nova.rpc.Route { method: "GET", path: "/api/visuals/{id}" })
+        t.add(nova.rpc.Route { method: "GET", path: "/proxy/{thread}", slow: true })
+        t.add(nova.rpc.Route { method: "POST", path: "/api/attachments" })
+    }
+    fn handle(req: nova.rpc.HttpRequest, reply: nova.rpc.Reply) {
+        match req.route {
+            "/api/attachments/{id}" => {
+                if req.param("id") == "missing" { reply.error(404, "attachment not found"); return }
+                reply.send(200, [("Content-Type", "image/png")], "x".repeat(700_000))
+            },
+            "/api/artifacts/{threadId}/{sha256}" => {
+                if req.param("threadId") == "broken" {
+                    let _ = reply.begin(200, [("Content-Type", "video/mp4")], .Some(1_000_000))
+                    let _ = reply.write("half")
+                    reply.abort()
+                    return
+                }
+                let range = req.header("range")
+                reply.send(if range == "bytes=2-3" { 206 } else { 200 }, [("Content-Type", "video/mp4"), ("Content-Range", range.clone()), ("X-Other", "1")], if range.len() > 0 { "cd" } else { "abcd" })
+            },
+            "/api/visuals/{id}" => reply.send(200, [("Content-Type", "text/html; charset=utf-8")], "${req.param("id")} v${req.query_param("v")}"),
+            "/proxy/{thread}" => {
+                let me = nova.rpc.Endpoint { ws_url: "", http_url: "http://${req.header("host")}", token: "tok" }
+                if (try proxy_artifact(me, req, reply, req.param("thread"), SHA)) is .Err(err) { reply.error(502, "$err") }
+            },
+            _ => {
+                let body = std.text.from_utf8_lossy(req.body)
+                let part = "Content-Disposition: form-data; name=\"file\"; filename=\"a \\\"b\\\".txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--"
+                let ok = body.contains("name=\"threadId\"\r\n\r\nthr_1\r\n--") && body.contains(part) && req.header("content-type").starts_with("multipart/form-data; boundary=nova-")
+                if ok { reply.json(201, r#"{"id":"att_1","filename":"a","size":5}"#) } else { reply.error(400, "unexpected form") }
+            },
+        }
+    }
+}
+
+/// Everything the helpers get, as one line for each check.
+priv fn use_files(base: str) -> str needs { http.Client, std.sys.Random } {
+    let e = nova.rpc.Endpoint { ws_url: "", http_url: "http://$base", token: "tok", token_header: "X-Nova-Token" }
+    let out = ""
+    match try upload_attachment(e, "thr_1", "a \"b\".txt", "text/plain", "hello") { .Ok(a) => out.push("${a.id} ${a.size}\n"), .Err(err) => out.push("$err\n") }
+    out.push(whole(try download_attachment(e, "a b/c")))
+    out.push(whole(try download_attachment(e, "missing")))
+    out.push(whole(try download_attachment(e, " ")))
+    out.push(whole(try download_artifact(e, "t", SHA)))
+    out.push(whole(try download_artifact(e, "t", "short")))
+    match try visual_download(e, "vis_1", 2) { .Ok(v) => out.push("${std.text.from_utf8_lossy(v.0)} ${v.1}\n"), .Err(err) => out.push("$err\n") }
+    match try visual_download(nova.rpc.Endpoint { token: "no", ..e.clone() }, "vis_1", 0) { .Ok(_) => out.push("?\n"), .Err(err) => out.push("$err\n") }
+    let ask = http.ClientRequest.get("http://$base/proxy/t").with_bearer("tok") ?? http.ClientRequest.get("")
+    let part = ask.clone().with_header("Range", "bytes=2-3") ?? http.ClientRequest.get("")
+    match try http.Client.execute(part) {
+        .Ok(r) => out.push("${r.status} ${r.headers.get("Content-Range") ?? ""} ${r.headers.get("X-Other") ?? "-"} ${std.text.from_utf8_lossy(r.body)}\n"),
+        .Err(err) => out.push("$err\n"),
+    }
+    let broken = http.ClientRequest.get("http://$base/proxy/broken").with_bearer("tok") ?? http.ClientRequest.get("")
+    out.push(if (try http.Client.execute(broken)) is .Err(_) { "broken\n" } else { "whole\n" })
+    out
+}
+
+priv fn whole(move r: Result<Download, nova.rpc.HubError>) -> str needs { http.Client } {
+    let d = match move r { .Ok(d) => d, .Err(err) => return "$err\n" }
+    let kind = d.content_type.clone()
+    match try d.read_all(1_000_000) { .Ok(b) => "${b.len()} $kind\n", .Err(err) => "$err\n" }
+}
+
+test "files go up and come down with the client's credentials" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(nova.rpc.hub_http_config()), OneToken, nova.rpc.Server.Live(nova.rpc.ServerConfig {}), Quiet, nova.rpc.Methods.None, Files } {
+        let l = nova.rpc.listen("127.0.0.1:0")?
+        let got: str = scope {
+            let server = fork { let _ = try nova.rpc.serve() }
+            let got = use_files(l.addr)
+            nova.rpc.Server.stop()
+            server.join_ok()
+            got
+        }
+        assert got.trim() == """
+            att_1 5
+            700000 image/png
+            client: download attachment missing failed (HTTP 404): attachment not found
+            attachmentID is required
+            4 video/mp4
+            threadID and SHA-256 are required
+            vis_1 v2 text/html; charset=utf-8
+            client: download visual vis_1 failed (HTTP 401): unauthorized
+            206 bytes=2-3 - cd
+            broken
+            """
+    }
+}

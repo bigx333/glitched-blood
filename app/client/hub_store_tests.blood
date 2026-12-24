@@ -1,0 +1,122 @@
+namespace nova.client
+
+priv fn mode_of(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode & 0o777 }
+
+test "hubs are saved, chosen and forgotten, and their tokens kept apart" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("hubs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let id = provide { HubSecrets.File(at), HubStore.File(at) } {
+            let empty = HubStore.list()?
+            assert empty.active_id == "local" && empty.profiles == [local_hub_profile()]
+            assert HubStore.active()?.id == "local" && HubStore.get("local")? is .Some(_)
+            let saved = HubStore.save(HubProfile {
+                name: "Prod VPS",
+                address: "  https://vps.example.com/nova/  ",
+                token_header: "X-Nova-Token",
+                host_id: "host-vps-1",
+                hostname: "vps-01",
+                platform: "linux",
+                arch: "amd64",
+                version: "1.2.3",
+            }, " super-secret ")?
+            assert saved.id.len() == 36 && saved.kind is .Remote && saved.address == "https://vps.example.com/nova" && !saved.created_at.is_zero()
+            let text = std.sys.Fs.read_text("$at/hubs.json")?
+            assert !text.contains("super-secret") && text.ends_with("}\n")
+            assert mode_of("$at/hubs.json")? == 0o600 && mode_of("$at/hub-secrets.json")? == 0o600
+            assert HubStore.token_for(saved.id)? == .Some("super-secret") && HubStore.token_for("local")? is .None
+            // An update without a token keeps the token and the creation time.
+            let newer = HubStore.save(HubProfile { version: "1.2.4", created_at: nova.protocol.Time {}, ..saved.clone() }, "")?
+            assert newer.created_at == saved.created_at && HubStore.token_for(saved.id)? == .Some("super-secret")
+            assert (try HubStore.save(HubProfile { address: "http://vps.example.com/nova", ..saved.clone() }, "")) == .Err(.TlsDowngrade)
+            assert (try HubStore.save(local_hub_profile(), "")) == .Err(.CannotSaveLocal)
+            assert (try HubStore.set_active("does-not-exist")) is .Err(.NotFound(_))
+            HubStore.set_active(saved.id)?
+            saved.id
+        }
+        provide { HubSecrets.File(at), HubStore.File(at) } {
+            let all = HubStore.list()?
+            assert all.active_id == id && all.profiles.len() == 2 && all.profiles[0].id == "local" && HubStore.active()?.id == id
+            assert (try HubStore.delete("LOCAL")) is .Err(.CannotDeleteLocal)
+            HubStore.delete(id)?
+            assert HubStore.list()?.active_id == "local" && HubStore.list()?.profiles.len() == 1 && HubStore.token_for(id)? is .None
+            assert !std.sys.Fs.exists("$at/hub-secrets.json")?
+        }
+    }
+}
+
+test "a hub is found by id or by a name only one has" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("hubs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { HubSecrets.File(dir.path()), HubStore.File(dir.path()) } {
+            let a = HubStore.save(HubProfile { name: "EU-West VPS", address: "https://eu.example.com" }, "1")?
+            let b = HubStore.save(HubProfile { name: "staging", address: "http://10.0.0.2:3773" }, "2")?
+            let c = HubStore.save(HubProfile { name: "STAGING", address: "http://10.0.0.3:3773" }, "3")?
+            assert (HubStore.resolve("LOCAL")? ?? a).id == "local"
+            assert (HubStore.resolve(b.id)? ?? a).id == b.id && (HubStore.resolve(c.id)? ?? a).id == c.id
+            assert (HubStore.resolve("eu-west vps")? ?? b).id == a.id
+            match try HubStore.resolve("Staging") {
+                .Err(e) => { assert "$e" == "client: ambiguous hub selector: \"Staging\" matches 2 hubs" },
+                .Ok(_) => { assert false },
+            }
+            assert HubStore.resolve("missing")? is .None
+        }
+    }
+}
+
+test "a file edited by hand is read as the original reads it" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("hubs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/hubs.json"
+        provide { HubSecrets.File(dir.path()), HubStore.File(dir.path()) } {
+            std.sys.write_text(path, r#"{"activeHubId":"gone","profiles":[{"id":"Local","kind":"local"},{"id":" "},{"id":"h1","address":"http://a:1"}]}"#)?
+            let all = HubStore.list()?
+            assert all.active_id == "local" && all.profiles.len() == 2 && all.profiles[1].id == "h1" && all.profiles[1].kind is .Remote
+            std.sys.write_text(path, "  \n")?
+            assert HubStore.list()?.profiles.len() == 1
+            std.sys.write_text(path, "{oops")?
+            assert (try HubStore.list()) is .Err(.File(_))
+        }
+    }
+}
+
+test "hubs saved at the same time are all kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("hubs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { HubSecrets.File(dir.path()), HubStore.File(dir.path()) } {
+            std.tasks.parallel_for(8) { i => let _ = try HubStore.save(HubProfile { name: "hub-$i", address: "https://vps.example.com" }, "token-$i") }
+            let all = HubStore.list()?
+            assert all.profiles.len() == 9
+            for p in all.profiles { if p.id != "local" { assert HubStore.token_for(p.id)? == .Some("token-${p.name[4..]}") } }
+        }
+    }
+}
+
+test "the provider cache keeps hubs apart and survives damage" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("cache")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/$PROVIDER_CACHE_FILE"
+        let claude: Vec<nova.protocol.ProviderInfo> = [nova.protocol.ProviderInfo { id: "claude", default_model: "claude-sonnet-4-6", models: [nova.protocol.ModelInfo { id: "claude-sonnet-4-6", enabled: true }] }]
+        let codex: Vec<nova.protocol.ProviderInfo> = [nova.protocol.ProviderInfo { id: "codex", default_model: "gpt-5.4" }]
+        provide { ProviderCache.File(path) } {
+            assert ProviderCache.load("").is_empty()
+            ProviderCache.save("", claude)?
+            ProviderCache.save("hub-vps-1", codex)?
+            assert mode_of(path)? == 0o600
+            assert ProviderCache.load("") == claude && ProviderCache.load("local") == claude && ProviderCache.load("hub-vps-1") == codex
+            assert ProviderCache.load("hub-unknown").is_empty()
+            ProviderCache.save("hub-vps-1", [])?
+            assert ProviderCache.load("hub-vps-1") == codex
+            std.sys.write_text(path, "{corrupt json!!!")?
+            assert ProviderCache.load("local").is_empty()
+            ProviderCache.save("local", claude)?
+            assert ProviderCache.load("local") == claude
+        }
+        provide { ProviderCache.File("") } { assert ProviderCache.load("local").is_empty() }
+    }
+}

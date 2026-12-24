@@ -1,0 +1,558 @@
+/// Finding hubs without being told their address: on Tailscale by well-known names or its API, on the
+/// local network by mDNS, and among the saved ones. A port of `discover.go`.
+///
+/// Nothing found is trusted by its word: a hub counts once its `/healthz` has answered, and a
+/// plain-text probe goes to a checked Tailscale address, never to a name that DNS could point elsewhere.
+namespace nova.client
+
+/// The ports a hub is looked for on: the desktop app's, and `start.sh --remote`'s.
+pub const DISCOVERY_PORTS: [u16; 2] = [28_480, 3_773]
+priv const WELL_KNOWN_NAMES: [str; 4] = ["glitched-nova", "novad", "nova", "nova-hub"]
+/// Tailscale answers about this device here.
+priv const QUAD100_URL: str = "http://100.100.100.100/api/data"
+priv const TAILSCALE_API: str = "https://api.tailscale.com"
+
+/// What this device says about its Tailscale network.
+@derive(Eq, Show)
+pub struct TailscaleEnv {
+    pub active: bool = false,
+    pub self_ipv4: str = "",
+    pub device_name: str = "",
+    /// The MagicDNS suffix, such as `tail1f7c6.ts.net`.
+    pub tailnet_name: str = "",
+}
+
+/// A live hub.
+@derive(Eq, Show, nova.protocol.Wire)
+pub struct DiscoveredHub {
+    pub name: str = "",
+    pub address: str = "",
+    pub host_id: str = "",
+    @nova.protocol.Wire(omitempty: true) pub hostname: str = "",
+    @nova.protocol.Wire(omitempty: true) pub platform: str = "",
+    @nova.protocol.Wire(omitempty: true) pub arch: str = "",
+    @nova.protocol.Wire(omitempty: true) pub version: str = "",
+    /// `tailscale-api`, `tailscale-dns`, `tailscale-hub`, `mdns` or `saved`.
+    pub source: str = "",
+    @nova.protocol.Wire(omitempty: true) pub tailscale_dns: str = "",
+    @nova.protocol.Wire(omitempty: true) pub tailscale_ip: str = "",
+    @nova.protocol.Wire(omitempty: true) pub latency_ms: i64 = 0,
+    @nova.protocol.Wire(omitempty: true) pub pairing_mode: bool = false,
+    @nova.protocol.Wire(omitempty: true) pub pairing_expires_at: Option<nova.protocol.Time> = .None,
+    @nova.protocol.Wire(omitempty: true) pub saved_hub_id: str = "",
+}
+
+pub struct HubDiscoverOptions {
+    /// Looks through the whole tailnet if set.
+    pub tailscale_api_key: str = "",
+    pub saved_hubs: Vec<HubProfile> = [],
+    /// Hubs found some other way, such as by a connected hub, to merge in.
+    pub extra_candidates: Vec<DiscoveredHub> = [],
+    pub disable_mdns: bool = false,
+    pub disable_quad100: bool = false,
+    pub mdns_timeout_ms: u64 = 1_200,
+    pub probe_timeout_ms: u64 = 1_500,
+}
+
+pub struct HubDiscoverResult {
+    /// One entry for each host: those ready to pair first, then by how good the address is.
+    pub hubs: Vec<DiscoveredHub> = [],
+    pub tailscale: TailscaleEnv = TailscaleEnv {},
+    pub has_tailscale_key: bool = false,
+    pub warning: str = "",
+}
+
+/// What this device's network interfaces tell.
+pub shareable service LocalNetwork {
+    /// This device's Tailscale address, if it has one.
+    fn tailscale_ip() -> Option<str>
+    /// The daemons that answer a question to the local network.
+    fn announcements(timeout_ms: u64) -> Vec<MDNSAnnouncement>
+}
+
+pub layer LocalNetwork.Live: LocalNetwork needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn tailscale_ip() -> Option<str> {
+        for ip in std.sys.Net.local_addrs() ?? [] {
+            if tailscale_ip_of(ip.text()) is .Some(text) { return .Some(text) }
+        }
+        .None
+    }
+    fn announcements(timeout_ms: u64) -> Vec<MDNSAnnouncement> { query_mdns(timeout_ms, mdns_group()) }
+}
+
+// Addresses
+
+/// `text` as an address, with an IPv4 one in IPv6 clothing as plain IPv4.
+priv fn ip_of(text: str) -> Option<std.sys.IpAddr> {
+    let ip = std.sys.IpAddr.parse(text.trim()) ?? return .None
+    if ip is .V6(six) {
+        let o = six.octets()
+        let mapped = o[10] == 0xff && o[11] == 0xff
+        for i in 0..10u64 { mapped = mapped && o[i] == 0 }
+        if mapped { return .Some(.V4(std.sys.Ipv4Addr.from_octets([o[12], o[13], o[14], o[15]]))) }
+    }
+    .Some(ip)
+}
+
+/// `text` if it is an address Tailscale gives out: `100.64.0.0/10` or `fd7a:115c:a1e0::/48`.
+pub fn tailscale_ip_of(text: str) -> Option<str> {
+    let ip = ip_of(text) ?? return .None
+    let ok = match ip {
+        .V4(four) => { let o = four.octets(); o[0] == 100 && o[1] >= 64 && o[1] <= 127 },
+        .V6(six) => { let o = six.octets(); o[0] == 0xfd && o[1] == 0x7a && o[2] == 0x11 && o[3] == 0x5c && o[4] == 0xa1 && o[5] == 0xe0 },
+    }
+    if ok { .Some(ip.text()) } else { .None }
+}
+
+/// The first Tailscale address of `addrs`, IPv4 before IPv6, or `""`.
+pub fn first_tailscale_ip(addrs: [str]) -> str {
+    let six = ""
+    for a in addrs {
+        let ip = tailscale_ip_of(a) ?? continue
+        if !ip.contains(":") { return ip }
+        if six.len() == 0 { six = ip }
+    }
+    six
+}
+
+/// Whether an address can only be on a local network: private or link-local.
+priv fn lan_ip_of(text: str) -> Option<str> {
+    let ip = ip_of(text) ?? return .None
+    let ok = match ip {
+        .V4(four) => {
+            let o = four.octets()
+            o[0] == 10 || (o[0] == 172 && o[1] >= 16 && o[1] <= 31) || (o[0] == 192 && o[1] == 168) || (o[0] == 169 && o[1] == 254)
+        },
+        .V6(six) => { let o = six.octets(); (o[0] & 0xfe) == 0xfc || (o[0] == 0xfe && (o[1] & 0xc0) == 0x80) },
+    }
+    if ok { .Some(ip.text()) } else { .None }
+}
+
+priv fn bracketed(host: str) -> str { if host.contains(":") && !host.starts_with("[") { "[$host]" } else { host.clone() } }
+
+/// The host of a URL, without brackets, or `""`.
+pub fn host_from_url(raw: str) -> str {
+    let u = std.url.parse_view(raw.trim()) ?? return ""
+    let h: str = u.host.to_owned()
+    if h.starts_with("[") && h.ends_with("]") { h[1..h.len() - 1].clone() } else { h }
+}
+
+priv fn is_ts_net(name: str) -> bool { std.text.lower(name).ends_with(".ts.net") }
+
+/// `host` as a MagicDNS name or as a Tailscale address; both are `""` for any other host.
+priv fn classify_tailscale(host: str) -> (str, str) {
+    let h = without_dot(host)
+    if h.len() == 0 { return ("", "") }
+    if ip_of(h) is .Some(_) { return ("", tailscale_ip_of(h) ?? "") }
+    if is_ts_net(h) { (h, "") } else { ("", "") }
+}
+
+/// `praetor` of `praetor.tail1f7c6.ts.net`.
+priv fn short_name(dns: str) -> str {
+    let d = without_dot(dns)
+    let dot = d.find(".") ?? 0
+    if dot > 0 { d[0..dot].clone() } else { d }
+}
+
+priv fn contains_any(text: str, chars: str) -> bool {
+    for b in std.bytes.of_str(chars) { if text.contains(std.text.from_utf8_lossy([b])) { return true } }
+    false
+}
+
+/// A MagicDNS name from an announcement, or `""` if it isn't one.
+priv fn advertised_dns(raw: str) -> str {
+    let dns = without_dot(raw)
+    if contains_any(dns, "/@:?#\\ \t\r\n") || !is_ts_net(dns) { "" } else { dns }
+}
+
+/// A Tailscale URL from an announcement. A forged packet mustn't lead a probe anywhere else, so it may
+/// name nothing but a Tailscale host and port.
+priv fn advertised_url(raw: str) -> Option<str> {
+    let text = raw.trim()
+    let u = std.url.parse_view(text) ?? return .None
+    if u.userinfo.len() > 0 || text.contains("@") || u.query is .Some(_) || u.fragment is .Some(_) { return .None }
+    if u.path.len() > 0 && u.path != "/" { return .None }
+    let scheme = std.text.lower(u.scheme)
+    if scheme != "http" && scheme != "https" { return .None }
+    let (dns, ip) = classify_tailscale(host_from_url(text))
+    if dns.len() == 0 && ip.len() == 0 { return .None }
+    let a = nova.rpc.normalize_hub_address(text) ?? return .None
+    .Some(a.http)
+}
+
+// Tailscale on this device
+
+@derive(nova.protocol.Wire)
+priv struct Quad100 {
+    @nova.protocol.Wire(name: "Status") status: str = "",
+    @nova.protocol.Wire(name: "DeviceName") device_name: str = "",
+    @nova.protocol.Wire(name: "TailnetName") tailnet_name: str = "",
+    @nova.protocol.Wire(name: "IPv4") ipv4: str = "",
+}
+
+/// Sends a GET and gives the status and body, or why there is none.
+priv fn fetch_text(move req: http.ClientRequest, timeout_ms: u64, max: u64) -> Result<(u16, str), str> needs { http.Client } {
+    match try http.Client.execute(req.with_timeout(http.ClientTimeout { total_ms: timeout_ms }).with_max_response_bytes(max)) {
+        .Ok(r) => .Ok((r.status, std.text.from_utf8_lossy(r.body))),
+        .Err(e) => .Err("$e"),
+    }
+}
+
+/// Whether this device is on Tailscale, and as what.
+pub fn detect_tailscale_env(options: HubDiscoverOptions) -> TailscaleEnv needs { http.Client, LocalNetwork } {
+    let env = TailscaleEnv {}
+    if LocalNetwork.tailscale_ip() is .Some(ip) {
+        env.active = true
+        env.self_ipv4 = ip
+    }
+    if !options.disable_quad100 {
+        if fetch_text(http.ClientRequest.get(QUAD100_URL), 600, 262_144) is .Ok(r) {
+            let q: Quad100 = nova.protocol.decode<Quad100>(r.1) ?? Quad100 {}
+            if r.0 == 200 {
+                let ip = tailscale_ip_of(q.ipv4) ?? ""
+                let net = without_dot(q.tailnet_name)
+                let good = is_ts_net(net) && !contains_any(net, "/@:?# \t\r\n")
+                if q.status.eq_ignore_ascii_case("Running") && (ip.len() > 0 || good) { env.active = true }
+                if ip.len() > 0 { env.self_ipv4 = ip }
+                env.device_name = q.device_name.trim()
+                if good { env.tailnet_name = net }
+            }
+        }
+    }
+    if env.tailnet_name.len() == 0 { env.tailnet_name = tailnet_of(options.saved_hubs) }
+    env
+}
+
+/// The tailnet a saved hub is on, or `""`.
+priv fn tailnet_of(hubs: Vec<HubProfile>) -> str {
+    for h in hubs {
+        let host = std.text.lower(without_dot(host_from_url(h.address)))
+        let dot = host.find(".") ?? continue
+        let rest = host[dot + 1..].clone()
+        if rest.ends_with(".ts.net") { return rest }
+    }
+    ""
+}
+
+// Probing
+
+/// Asks a hub how it is. `None` unless it's ready.
+priv fn probe(url: str, expected_host: str, timeout_ms: u64) -> Option<(nova.protocol.HealthStatus, i64)> needs { http.Client, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let json = nova.rpc.probe_hub(url, expected_host, timeout_ms) ?? return .None
+    let h = nova.protocol.decode<nova.protocol.HealthStatus>(json) ?? return .None
+    let ms = ((std.sys.Clock.now() - start) / 1_000_000).to_i64()
+    if h.ready { .Some((h, std.num.max<i64>(ms, 1))) } else { .None }
+}
+
+/// A hub from its health, reached at `address`.
+priv fn hub_from(h: nova.protocol.HealthStatus, ms: i64, address: str, source: str) -> DiscoveredHub {
+    DiscoveredHub {
+        address: address.clone(),
+        host_id: h.host_id.clone(),
+        hostname: h.hostname.clone(),
+        platform: h.platform.clone(),
+        arch: h.arch.clone(),
+        version: h.version.clone(),
+        source: source.clone(),
+        latency_ms: ms,
+        pairing_mode: h.pairing_mode,
+        pairing_expires_at: h.pairing_expires_at.clone(),
+    }
+}
+
+/// Probes a Tailscale machine: over TLS by its name, and in the clear by its address only, so that
+/// DNS can't divert a credential. The best address that answers wins.
+priv fn probe_machine(dns_name: str, ip: str, fallback_name: str, source: str, timeout_ms: u64) -> Option<DiscoveredHub>
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let dns = without_dot(dns_name)
+    let targets: Vec<str> = []
+    if ip_of(dns) is .None && is_ts_net(dns) { targets.push("https://$dns") }
+    if ip.trim().len() > 0 { for port in DISCOVERY_PORTS { targets.push("http://${bracketed(ip.trim())}:$port") } }
+    let answers = std.tasks.for_n_bounded(targets.len(), 3) { i => probe(targets[i], "", timeout_ms) }
+    for i in 0..answers.len() {
+        if answers[i] is .Some(a) {
+            let hub = hub_from(a.0, a.1, targets[i], source)
+            hub.name = first_of([a.0.hostname.clone(), fallback_name.clone(), short_name(dns), dns.clone(), ip.clone()])
+            hub.hostname = first_of([a.0.hostname.clone(), fallback_name.clone(), short_name(dns)])
+            hub.tailscale_dns = dns
+            hub.tailscale_ip = ip.trim()
+            return .Some(hub)
+        }
+    }
+    .None
+}
+
+/// Checks an announcement by probing where it says the daemon is, Tailscale first.
+priv fn verify_announcement(ann: MDNSAnnouncement, timeout_ms: u64) -> Option<DiscoveredHub> needs { http.Client, std.sys.Clock } {
+    let dns = advertised_dns(ann.tailscale_dns)
+    let ip = tailscale_ip_of(ann.tailscale_ip) ?? ""
+    let urls: Vec<str> = []
+    if advertised_url(ann.tailscale_url) is .Some(url) { urls.push(url) }
+    if ann.port > 0 && ann.port <= 65_535 {
+        let hosts = [dns.clone(), bracketed(ip), bracketed(lan_ip_of(ann.lan_ip) ?? "")]
+        for h in hosts {
+            let url = "http://$h:${ann.port}"
+            if h.len() > 0 && !urls.contains(url) { urls.push(url) }
+        }
+    }
+    for url in urls {
+        let (h, ms) = probe(url, "", timeout_ms) ?? continue
+        if ann.host_id.len() > 0 && h.host_id != ann.host_id { continue }
+        let hub = hub_from(h, ms, url, "mdns")
+        hub.name = first_of([h.hostname.clone(), ann.name.clone(), short_name(dns), ann.lan_ip.clone()])
+        hub.hostname = first_of([h.hostname.clone(), ann.name.clone()])
+        hub.version = first_of([h.version.clone(), ann.version.clone()])
+        hub.tailscale_dns = dns
+        hub.tailscale_ip = ip
+        return .Some(hub)
+    }
+    .None
+}
+
+// The four ways to find hubs
+
+/// What one way found, and what the user should know about it.
+priv struct Findings {
+    hubs: Vec<DiscoveredHub> = [],
+    warning: str = "",
+}
+
+priv fn present(found: Vec<Option<DiscoveredHub>>) -> Findings {
+    let hubs: Vec<DiscoveredHub> = []
+    for f in found { if f is .Some(h) { hubs.push(h.clone()) } }
+    Findings { hubs }
+}
+
+priv fn find_on_lan(o: HubDiscoverOptions) -> Findings needs { http.Client, LocalNetwork, std.sys.Clock, std.tasks.Tasks } {
+    if o.disable_mdns { return Findings {} }
+    let anns = LocalNetwork.announcements(o.mdns_timeout_ms)
+    present(std.tasks.for_n_bounded(anns.len(), 8) { i => verify_announcement(anns[i], o.probe_timeout_ms) })
+}
+
+/// The well-known names, with the tailnet's suffix first.
+priv fn well_known_hosts(tailnet: str) -> Vec<str> {
+    let suffix = std.text.lower(tailnet_suffix(tailnet))
+    let out: Vec<str> = []
+    for base in WELL_KNOWN_NAMES {
+        if suffix.len() > 0 { out.push("$base.$suffix") }
+        out.push(base.clone())
+    }
+    out
+}
+
+priv fn tailnet_suffix(raw: str) -> str {
+    let s = without_dot(raw)
+    if s.starts_with(".") { s[1..].clone() } else { s }
+}
+
+priv fn find_by_name(env: TailscaleEnv, o: HubDiscoverOptions) -> Findings needs { http.Client, http.HostLookup, std.sys.Clock, std.tasks.Tasks } {
+    if !env.active && env.tailnet_name.len() == 0 { return Findings {} }
+    let names = well_known_hosts(env.tailnet_name)
+    present(std.tasks.for_n_bounded(names.len(), 6) { i => probe_name(names[i], "", o.probe_timeout_ms) })
+}
+
+/// Probes the machine called `host`, if that name leads to a Tailscale address.
+priv fn probe_name(host: str, fallback_name: str, timeout_ms: u64) -> Option<DiscoveredHub>
+    needs { http.Client, http.HostLookup, std.sys.Clock, std.tasks.Tasks } {
+    let ip = first_tailscale_ip(http.HostLookup.resolve(host) ?? [])
+    if ip.len() == 0 { return .None }
+    probe_machine(host, ip, fallback_name, "tailscale-dns", timeout_ms)
+}
+
+@derive(nova.protocol.Wire)
+priv struct TailscaleDevice {
+    name: str = "",
+    hostname: str = "",
+    addresses: Vec<str> = [],
+    connected_to_control: Option<bool> = .None,
+}
+
+@derive(nova.protocol.Wire)
+priv struct TailscaleDevices { devices: Vec<TailscaleDevice> = [] }
+
+/// The tailnet's machines, from Tailscale's API.
+priv fn tailnet_devices(key: str) -> Result<Vec<TailscaleDevice>, str> needs { http.Client } {
+    let req = http.ClientRequest.get("$TAILSCALE_API/api/v2/tailnet/-/devices").with_bearer(key.trim()) ?? return .Err("tailscale API key rejected (check token or scopes)")
+    match fetch_text(req.with_header("Accept", "application/json") ?? return .Err("tailscale API unreachable"), 5_000, 4_194_304) {
+        .Err(e) => .Err("tailscale API unreachable: $e"),
+        .Ok(r) => match r.0 {
+            401 | 403 => .Err("tailscale API key rejected (check token or scopes)"),
+            200 => match try nova.protocol.decode<TailscaleDevices>(r.1) { .Ok(d) => .Ok(d.devices.clone()), .Err(e) => .Err("decode tailscale devices: $e") },
+            _ => .Err("tailscale API returned HTTP ${r.0}"),
+        },
+    }
+}
+
+priv fn find_in_tailnet(env: TailscaleEnv, o: HubDiscoverOptions) -> Findings needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    if o.tailscale_api_key.trim().len() == 0 { return Findings {} }
+    let all = match tailnet_devices(o.tailscale_api_key) { .Ok(d) => d.clone(), .Err(why) => return Findings { warning: why.clone() } }
+    let there = all.filter { d =>
+        let ip = first_tailscale_ip(d.addresses)
+        !(d.connected_to_control is .Some(false)) && !(ip.len() > 0 && ip == env.self_ipv4) && (ip.len() > 0 || d.name.trim().len() > 0)
+    }
+    present(std.tasks.for_n_bounded(there.len(), 12) { i =>
+        probe_machine(there[i].name, first_tailscale_ip(there[i].addresses), there[i].hostname, "tailscale-api", o.probe_timeout_ms)
+    })
+}
+
+priv fn find_saved(o: HubDiscoverOptions) -> Findings needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let hubs = o.saved_hubs.filter { p => p.kind is .Remote && p.address.trim().len() > 0 }
+    present(std.tasks.for_n_bounded(hubs.len(), 12) { i => probe_saved(hubs[i], o.probe_timeout_ms) })
+}
+
+priv fn probe_saved(p: HubProfile, timeout_ms: u64) -> Option<DiscoveredHub> needs { http.Client, std.sys.Clock } {
+    let (h, ms) = probe(p.address, p.host_id, timeout_ms) ?? return .None
+    let host = host_from_url(p.address)
+    let (dns, ip) = classify_tailscale(host)
+    let hub = hub_from(h, ms, p.address, "saved")
+    hub.name = first_of([p.name.clone(), h.hostname.clone(), p.hostname.clone(), host.clone()])
+    hub.hostname = first_of([h.hostname.clone(), p.hostname.clone(), host])
+    hub.platform = first_of([h.platform.clone(), p.platform.clone()])
+    hub.arch = first_of([h.arch.clone(), p.arch.clone()])
+    hub.version = first_of([h.version.clone(), p.version.clone()])
+    hub.tailscale_dns = dns
+    hub.tailscale_ip = ip
+    hub.saved_hub_id = p.id.clone()
+    .Some(hub)
+}
+
+/// Looks for hubs in every way at once and gives each host once. It takes a few seconds at most, or
+/// as long as the system's name lookup does.
+pub fn discover_hubs(options: HubDiscoverOptions) -> HubDiscoverResult
+    needs { http.Client, http.HostLookup, LocalNetwork, std.sys.Clock, std.tasks.Tasks } {
+    let env = detect_tailscale_env(options)
+    let parts: Vec<Findings> = scope {
+        let lan = fork { find_on_lan(options) }
+        let names = fork { find_by_name(env, options) }
+        let tailnet = fork { find_in_tailnet(env, options) }
+        let saved = fork { find_saved(options) }
+        [lan.join_ok(), names.join_ok(), tailnet.join_ok(), saved.join_ok()]
+    }
+    let found = options.extra_candidates.clone()
+    let warnings: Vec<str> = []
+    for p in parts {
+        for h in p.hubs { found.push(h.clone()) }
+        if p.warning.len() > 0 { warnings.push(p.warning.clone()) }
+    }
+    HubDiscoverResult {
+        hubs: merge_discovered(found, options.saved_hubs),
+        tailscale: env,
+        has_tailscale_key: options.tailscale_api_key.trim().len() > 0,
+        warning: std.text.join(warnings, "; "),
+    }
+}
+
+// Merging
+
+/// How far a source is trusted: `0` for authenticated ones, `1` for Tailscale's DNS, `2` for anyone on
+/// the local network.
+priv fn trust_rank(source: str) -> u64 {
+    match source { "tailscale-api" | "tailscale-hub" | "saved" => 0, "tailscale-dns" => 1, _ => 2 }
+}
+
+/// How good an address is: TLS on Tailscale, then Tailscale by name, by address, other TLS, the rest.
+priv fn address_rank(h: DiscoveredHub) -> u64 {
+    let tls = std.text.lower(h.address).starts_with("https://")
+    let (dns, ip) = classify_tailscale(host_from_url(h.address))
+    if dns.len() > 0 || ip.len() > 0 { return if tls { 0 } else if dns.len() > 0 { 1 } else { 2 } }
+    if tls { 3 } else { 4 }
+}
+
+/// `best` with what only `other` knows about the same host.
+priv fn combined(best: DiscoveredHub, other: DiscoveredHub) -> DiscoveredHub {
+    let out = best.clone()
+    if out.tailscale_dns.len() == 0 { out.tailscale_dns = other.tailscale_dns.clone() }
+    if out.tailscale_ip.len() == 0 { out.tailscale_ip = other.tailscale_ip.clone() }
+    if out.saved_hub_id.len() == 0 { out.saved_hub_id = other.saved_hub_id.clone() }
+    out.pairing_mode = best.pairing_mode || other.pairing_mode
+    if out.pairing_expires_at is .None { out.pairing_expires_at = other.pairing_expires_at.clone() }
+    out
+}
+
+/// Links a hub to the saved profile of that host, or of that address.
+priv fn link_saved(h: DiscoveredHub, saved: Vec<HubProfile>) -> DiscoveredHub {
+    let out = h.clone()
+    let at = nova.rpc.normalize_hub_address(h.address) ?? nova.rpc.HubAddress { http: "", ws: "" }
+    let by_address: Option<str> = .None
+    for p in saved {
+        if !(p.kind is .Remote) { continue }
+        if p.host_id.len() > 0 && p.host_id == h.host_id {
+            out.saved_hub_id = p.id.clone()
+            if out.name.len() == 0 { out.name = p.name.clone() }
+            return out
+        }
+        let mine = nova.rpc.normalize_hub_address(p.address) ?? continue
+        if at.http.len() > 0 && std.text.lower(mine.http) == std.text.lower(at.http) { by_address = .Some(p.id.clone()) }
+    }
+    if by_address is .Some(id) { out.saved_hub_id = id }
+    out
+}
+
+/// One entry for each host. An announcement on the local network never overrides a better source, nor
+/// lends it its claim to be pairing.
+priv fn merge_discovered(found: Vec<DiscoveredHub>, saved: Vec<HubProfile>) -> Vec<DiscoveredHub> {
+    let by_host: Map<str, DiscoveredHub> = Map.new()
+    for f in found {
+        if f.address.trim().len() == 0 || f.host_id.trim().len() == 0 { continue }
+        let h = link_saved(f, saved)
+        let next = match by_host.lookup(h.host_id) {
+            .None => h.clone(),
+            .Some(cur) => {
+                let (ht, ct) = (trust_rank(h.source), trust_rank(cur.source))
+                let (hr, cr) = (address_rank(h), address_rank(cur))
+                if ht < 2 && ct == 2 { h.clone() }
+                else if ht == 2 && ct < 2 { cur.clone() }
+                else if hr < cr || (hr == cr && ht < ct) { combined(h, cur) }
+                else { combined(cur, h) }
+            },
+        }
+        by_host.insert(h.host_id.clone(), move next)
+    }
+    let out = by_host.values()
+    out.sort_by { a, b =>
+        if a.pairing_mode != b.pairing_mode { return if a.pairing_mode { .Less } else { .Greater } }
+        let (ra, rb) = (address_rank(a), address_rank(b))
+        if ra != rb { return ra.cmp(rb) }
+        if a.latency_ms != b.latency_ms { return a.latency_ms.cmp(b.latency_ms) }
+        std.text.lower(a.name).cmp(std.text.lower(b.name))
+    }
+    out
+}
+
+// What the user typed
+
+/// Whether `raw` is `host:port`, not a bare IPv6 address.
+priv fn has_port(raw: str) -> bool {
+    let colon = std.bytes.rfind_byte(raw, ':') ?? return false
+    if colon + 1 >= raw.len() { return false }
+    if raw.starts_with("[") { return raw[0..colon].ends_with("]") }
+    (raw.find(":") ?? 0) == colon
+}
+
+/// Turns what a user typed into a hub's base URL. A URL or `host:port` is taken as it is. A bare
+/// machine name or address has to lead to a hub on Tailscale: a name on the local network could be
+/// anyone's.
+pub fn resolve_hub_address(raw: str, tailnet: str) -> str
+    needs { http.Client, http.HostLookup, std.sys.Clock, std.tasks.Tasks } fails { nova.rpc.HubError } {
+    let text = raw.trim()
+    if text.len() == 0 { fail .Address("client: hub address is required") }
+    if text.contains("://") || text.contains("/") || has_port(text) {
+        let a = nova.rpc.normalize_hub_address(text) catch { nova.rpc.BadHubAddress { message } => fail .Address(message) }
+        return a.http
+    }
+    if ip_of(text) is .Some(_) {
+        let ip = tailscale_ip_of(text) ?? fail nova.rpc.HubError.Address("client: non-Tailscale address ${nova.protocol.go_quoted(text)} requires an explicit URL (e.g. http://${bracketed(text)}:28480)")
+        let hub = probe_machine("", ip, text, "tailscale-dns", 1_500) ?? fail nova.rpc.HubError.Request("client: no novad hub responded on Tailscale IP $ip")
+        return hub.address
+    }
+    // The full name first, so that a local DNS entry can't take the short one's place.
+    let suffix = tailnet_suffix(tailnet)
+    let hosts: Vec<str> = []
+    if suffix.len() > 0 && !text.contains(".") { hosts.push("$text.$suffix") }
+    hosts.push(text.clone())
+    for host in hosts {
+        if probe_name(host, text, 1_500) is .Some(hub) { return hub.address }
+    }
+    fail .Request("client: could not find ${nova.protocol.go_quoted(text)} on Tailscale (enter a full URL like http://host:port for LAN connections)")
+}

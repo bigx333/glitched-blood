@@ -1,0 +1,199 @@
+/// Attachments, artifacts and visuals over the daemon's HTTP routes, with the client's credentials:
+/// the HTTP half of `client.go` and `methods_visuals.go`.
+namespace nova.client
+
+priv const TRANSFER_MS: u64 = 30_000
+priv const CHUNK: u64 = 262_144
+/// No limit on the whole transfer, so that long recordings arrive; a server that sends nothing for
+/// a while still ends it.
+priv const STREAMING: http.ClientTimeout = http.ClientTimeout { total_ms: 0 }
+
+/// Where to send HTTP requests: the endpoint `c` is connected to, or a fresh one.
+pub fn http_endpoint(c: nova.rpc.Client) -> nova.rpc.Endpoint needs { nova.rpc.Bootstrap } fails { nova.rpc.ClientError } {
+    if c.endpoint() is .Some(e) {
+        if e.http_url.len() > 0 { return e }
+    }
+    nova.rpc.Bootstrap.load()?
+}
+
+/// Go's `url.PathEscape`.
+priv fn path_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for b in std.bytes.of_str(s) {
+        if std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || "-_.~$&+=:@".contains(std.text.from_utf8_lossy([b])) { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// An authenticated request for `path` on the daemon.
+priv fn request_to(e: nova.rpc.Endpoint, method: http.Method, path: str) -> http.ClientRequest fails { nova.rpc.HubError } {
+    if e.http_url.len() == 0 { fail .Request("daemon httpUrl is empty") }
+    let r = http.ClientRequest.new(method, nova.rpc.append_url_path(e.http_url, path))
+    for h in nova.rpc.auth_headers(e) {
+        r = r.with_header(h.0, h.1) catch { err => fail .Request("invalid header ${h.0}") }
+    }
+    r
+}
+
+/// Uploads a file for a thread (`""` for none).
+pub fn upload_attachment(e: nova.rpc.Endpoint, thread_id: str, filename: str, mime_type: str, data: [u8]) -> nova.protocol.Attachment
+    needs { http.Client, std.sys.Random } fails { nova.rpc.HubError } {
+    let boundary = "nova-${std.enc.hex_str(std.sys.Random.bytes(24) ?? [])}"
+    let body = std.bytes.Bytes.with_capacity(data.len() + 512)
+    if thread_id.len() > 0 {
+        body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"threadId\"\r\n\r\n$thread_id\r\n")
+    }
+    let name = if filename.len() == 0 { "attachment" } else { filename }
+    let kind = if mime_type.len() == 0 { "application/octet-stream" } else { mime_type }
+    if kind.contains("\r") || kind.contains("\n") { fail .Request("invalid content type") }
+    body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=${nova.protocol.go_quoted(name)}\r\nContent-Type: $kind\r\n\r\n")
+    body.push_bytes(data)
+    body.push_str("\r\n--$boundary--\r\n")
+    let req = request_to(e, .Post, "/api/attachments")?
+    let ready = (req.with_header("Content-Type", "multipart/form-data; boundary=$boundary") catch { _ => fail .Request("invalid content type") })
+        .with_bytes_body(body.into_vec())
+        .with_timeout(http.ClientTimeout { total_ms: TRANSFER_MS })
+        .with_max_response_bytes(1_048_576)
+    let resp = http.Client.execute(ready) catch { err => fail .Request("$err") }
+    let text = std.text.from_utf8_lossy(resp.body)
+    if resp.status < 200 || resp.status >= 300 { fail .Request("upload attachment failed (HTTP ${resp.status}): ${shortened(text)}") }
+    nova.protocol.decode<nova.protocol.Attachment>(text) catch { bad => fail .Answer("decode uploaded attachment: $bad") }
+}
+
+/// The start of an error's body.
+priv fn shortened(text: str) -> str { text[0..text.floor_char_boundary(std.num.min<u64>(text.len(), 1_024))].trim() }
+
+/// A download in progress. Consume it with [[Download.close]].
+pub linear struct Download {
+    /// The `Content-Type` header.
+    pub content_type: str,
+    /// The whole size, if the daemon said it.
+    pub length: Option<u64>,
+    priv body: http.BodyHandle,
+}
+
+/// The next part of the file, or `None` at its end. Fails if the connection breaks before that.
+pub fn Download.read(mut d: Download) -> Option<Vec<u8>> needs { http.Client } fails { nova.rpc.HubError } {
+    loop {
+        let c = http.Client.read_body(mut d.body, CHUNK) catch { err => fail nova.rpc.HubError.Request("$err") }
+        if c.data.len() > 0 { return .Some(c.data) }
+        if c.done { return .None }
+    }
+}
+
+pub fn Download.close(move d: Download) needs { http.Client } {
+    let Download { content_type: _, length: _, body } = move d
+    body.close_quiet()
+}
+
+/// Reads what is left, up to `max` bytes, and closes.
+pub fn Download.read_all(move d: Download, max: u64) -> Vec<u8> needs { http.Client } fails { nova.rpc.HubError } {
+    let out: Vec<u8> = []
+    let problem: Option<nova.rpc.HubError> = .None
+    loop {
+        match try d.read() {
+            .Ok(.Some(part)) => out.push_bytes(part),
+            .Ok(.None) => break,
+            .Err(e) => { problem = .Some(e.clone()); break },
+        }
+        if out.len() > max { problem = .Some(.Answer("download exceeds $max bytes")); break }
+    }
+    d.close()
+    if move problem is .Some(e) { fail e }
+    out
+}
+
+priv fn open_download(e: nova.rpc.Endpoint, path: str, op: str) -> Download needs { http.Client } fails { nova.rpc.HubError } {
+    let req = request_to(e, .Get, path)?.with_timeout(STREAMING)
+    let resp = http.Client.open(req) catch { err => fail nova.rpc.HubError.Request("$err") }
+    let status = resp.status
+    let content_type = resp.header("Content-Type") ?? ""
+    let length = (try std.num.parse_u64(resp.header("Content-Length") ?? "")).ok()
+    let (_status, _headers, body) = http.OpenedResponse.into_parts(move resp)
+    let d = Download { content_type, length, body: move body }
+    if status == 200 { return move d }
+    let first = try d.read()
+    d.close()
+    let text = match first { .Ok(.Some(part)) => shortened(std.text.from_utf8_lossy(part)), _ => "" }
+    fail nova.rpc.HubError.Status { op: op.clone(), status, message: text }
+}
+
+/// Opens an attachment's file.
+pub fn download_attachment(e: nova.rpc.Endpoint, id: str) -> Download needs { http.Client } fails { nova.rpc.HubError } {
+    if id.trim().len() == 0 { fail .Request("attachmentID is required") }
+    open_download(e, "/api/attachments/${path_escape(id)}", "download attachment $id")?
+}
+
+priv fn artifact_path(thread_id: str, sha256: str) -> str fails { nova.rpc.HubError } {
+    if thread_id.len() == 0 || sha256.len() != 64 { fail .Request("threadID and SHA-256 are required") }
+    "/api/artifacts/${path_escape(thread_id)}/${path_escape(sha256)}"
+}
+
+/// Opens an artifact's file, so that a player or browser needn't see the token.
+pub fn download_artifact(e: nova.rpc.Endpoint, thread_id: str, sha256: str) -> Download needs { http.Client } fails { nova.rpc.HubError } {
+    open_download(e, artifact_path(thread_id, sha256)?, "download artifact")?
+}
+
+/// A visual's bytes and `Content-Type`. `version` `0` is the latest.
+pub fn visual_download(e: nova.rpc.Endpoint, id: str, version: i64) -> (Vec<u8>, str) needs { http.Client } fails { nova.rpc.HubError } {
+    let want = id.trim()
+    if want.len() == 0 { fail .Request("visual id is required") }
+    let path = "/api/visuals/${path_escape(want)}"
+    let at = if version > 0 { nova.rpc.Endpoint { http_url: with_query(e.http_url, "v=$version"), ..e.clone() } } else { e.clone() }
+    let d = open_download(at, path, "download visual $want")?
+    let content_type = d.content_type.clone()
+    let max = nova.visual.MAX_IMAGE_BYTES.to_u64()
+    let bytes = d.read_all(max) catch {
+        nova.rpc.HubError.Answer(_) => fail .Answer("visual $want exceeds max download size of $max bytes"),
+        err => fail err,
+    }
+    (bytes, content_type)
+}
+
+/// `url` with `pair` added to its query. A path appended later goes before the query.
+priv fn with_query(url: str, pair: str) -> str { "$url${if url.contains("?") { "&" } else { "?" }}$pair" }
+
+/// The request headers that ask for part of an artifact, and those that describe the answer.
+priv const RANGE_HEADERS: [str; 4] = ["Range", "If-Range", "If-Modified-Since", "If-None-Match"]
+priv const FILE_HEADERS: [str; 9] = [
+    "Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Content-Disposition", "Cache-Control", "ETag",
+    "Last-Modified", "Content-Security-Policy",
+]
+
+/// Answers `req` with an artifact of the daemon at `e`, passing ranges and conditions through. It
+/// fails only before the answer has started; a transfer that breaks later breaks the client's too.
+pub fn proxy_artifact(e: nova.rpc.Endpoint, req: nova.rpc.HttpRequest, reply: nova.rpc.Reply, thread_id: str, sha256: str)
+    needs { http.Client, nova.rpc.Server, std.sys.Clock } fails { nova.rpc.HubError } {
+    let method: http.Method = if req.method == "HEAD" { .Head } else { .Get }
+    let ask = request_to(e, method, artifact_path(thread_id, sha256)?)?.with_timeout(STREAMING)
+    for name in RANGE_HEADERS {
+        let value = req.header(std.text.lower(name))
+        if value.len() > 0 { ask = ask.with_header(name, value) catch { _ => fail .Request("invalid $name header") } }
+    }
+    let resp = http.Client.open(ask) catch { err => fail nova.rpc.HubError.Request("$err") }
+    let headers: Vec<(str, str)> = []
+    let length: Option<u64> = .None
+    for name in FILE_HEADERS {
+        let value = resp.header(name) ?? ""
+        if value.len() == 0 { continue }
+        if name == "Content-Length" { length = (try std.num.parse_u64(value)).ok() } else { headers.push((name.clone(), value)) }
+    }
+    let status = resp.status
+    let (_status, _headers, body) = http.OpenedResponse.into_parts(move resp)
+    let d = Download { content_type: "", length, body: move body }
+    let open = reply.begin(status, headers, length)
+    while open {
+        match try d.read() {
+            .Ok(.Some(part)) => { open = reply.write(part) },
+            .Ok(.None) => break,
+            .Err(_) => {
+                reply.abort()
+                break
+            },
+        }
+    }
+    d.close()
+}

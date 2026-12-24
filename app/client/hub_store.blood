@@ -1,0 +1,334 @@
+/// The hubs a user has saved, which one is active, and their tokens: `hubs.json` and
+/// `hub-secrets.json` in the client's data directory, both private and replaced atomically.
+namespace nova.client
+
+/// The id of the daemon on this machine. It is always listed and never saved.
+pub const LOCAL_HUB_ID: str = "local"
+priv const HUBS_FILE: str = "hubs.json"
+priv const SECRETS_FILE: str = "hub-secrets.json"
+priv const HUBS_VERSION: i64 = 1
+priv const PRIVATE: u32 = 0o600
+
+@derive(Eq, Show, nova.protocol.Wire, nova.protocol.WireText)
+pub enum HubKind {
+    Local,
+    Remote,
+    Unknown(str),
+}
+
+/// A daemon the user can choose. Its token isn't here but in [[HubSecrets]].
+@derive(Eq, Show, nova.protocol.Wire)
+pub struct HubProfile {
+    pub id: str = "",
+    pub name: str = "",
+    pub kind: HubKind = .Unknown(""),
+    @nova.protocol.Wire(omitempty: true) pub address: str = "",
+    @nova.protocol.Wire(omitempty: true) pub token_header: str = "",
+    @nova.protocol.Wire(omitempty: true) pub host_id: str = "",
+    @nova.protocol.Wire(omitempty: true) pub hostname: str = "",
+    @nova.protocol.Wire(omitempty: true) pub platform: str = "",
+    @nova.protocol.Wire(omitempty: true) pub arch: str = "",
+    @nova.protocol.Wire(omitempty: true) pub version: str = "",
+    pub created_at: nova.protocol.Time = nova.protocol.Time {},
+    pub last_connected_at: nova.protocol.Time = nova.protocol.Time {},
+}
+
+/// The profile that stands for the daemon on this machine.
+pub fn local_hub_profile() -> HubProfile { HubProfile { id: LOCAL_HUB_ID, name: "Local", kind: .Local } }
+
+@derive(nova.protocol.Wire)
+priv struct HubsFile {
+    version: i64 = 0,
+    active_hub_id: str = "",
+    profiles: Vec<HubProfile> = [],
+}
+
+@derive(Eq)
+pub enum HubStoreError {
+    /// No saved hub has this id.
+    NotFound(str),
+    CannotDeleteLocal,
+    CannotSaveLocal,
+    Ambiguous { selector: str, count: u64 },
+    /// The address isn't one a hub can have.
+    Address(str),
+    /// An `https` hub was about to be saved with an address in the clear.
+    TlsDowngrade,
+    /// A file couldn't be read or written.
+    File(str),
+}
+
+impl Show for HubStoreError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .NotFound(id) => s.push("client: hub profile not found: $id"),
+            .CannotDeleteLocal => s.push("client: cannot delete local hub profile"),
+            .CannotSaveLocal => s.push("client: cannot save local hub profile"),
+            .Ambiguous { selector, count } => s.push("client: ambiguous hub selector: ${nova.protocol.go_quoted(selector)} matches $count hubs"),
+            .Address(why) => s.push(why),
+            .TlsDowngrade => s.push("client: refusing TLS downgrade to plaintext HTTP/WS"),
+            .File(why) => s.push(why),
+        }
+    }
+}
+
+// Files
+
+/// The text of `path`, or `None` if it's missing or blank.
+priv fn read_saved(path: str) -> Option<str> needs { std.sys.Fs } fails { HubStoreError } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        std.sys.IoError { kind, .. } => fail .File("open $path: ${std.text.lower(kind.message())}"),
+    }
+    let text = std.text.from_utf8_lossy(raw)
+    if text.trim().len() == 0 { .None } else { .Some(text) }
+}
+
+/// Replaces `path` with `json` as Go's `MarshalIndent` lays it out, and a line feed.
+priv fn write_saved(path: str, json: str) needs { std.sys.Fs, std.sys.Random } fails { HubStoreError } {
+    let pretty = std.json.format_pretty(json) ?? fail .File("client: encode $path")
+    nova.lifecycle.write_file_atomic(path, "$pretty\n", PRIVATE) catch { nova.lifecycle.Error { message, .. } => fail .File(message) }
+}
+
+// Secrets
+
+/// Where hub tokens are kept.
+pub shareable service HubSecrets {
+    /// The token of a hub, or `None` if there's none.
+    fn get(hub_id: str) -> Option<str> fails { HubStoreError }
+    /// Keeps `token`; an empty one removes what is there.
+    fn set(hub_id: str, token: str) fails { HubStoreError }
+    fn delete(hub_id: str) fails { HubStoreError }
+}
+
+/// Keeps the tokens in `hub-secrets.json` in `data_dir`.
+pub layer HubSecrets.File(data_dir: str): HubSecrets needs { std.sys.Fs, std.sys.Random } {
+    let turn: std.sync.Mutex<u8> = one_at_a_time()
+    fn get(hub_id: str) -> Option<str> fails { HubStoreError } {
+        let r = turn.with { mut _t => try read_secrets(data_dir) }
+        match move r {
+            .Ok(all) => {
+                let token = all.lookup(hub_id.trim()) ?? ""
+                if token.trim().len() == 0 { .None } else { .Some(token) }
+            },
+            .Err(e) => fail e,
+        }
+    }
+    fn set(hub_id: str, token: str) fails { HubStoreError } {
+        if hub_id.trim().len() == 0 { fail .File("client: hubID is required") }
+        let r = turn.with { mut _t => try change_secret(data_dir, hub_id.trim(), token.trim()) }
+        if move r is .Err(e) { fail e }
+    }
+    fn delete(hub_id: str) fails { HubStoreError } {
+        if hub_id.trim().len() == 0 { return }
+        let r = turn.with { mut _t => try change_secret(data_dir, hub_id.trim(), "") }
+        if move r is .Err(e) { fail e }
+    }
+}
+
+priv fn one_at_a_time() -> std.sync.Mutex<u8> { std.sync.Mutex.new<u8>(0) }
+
+priv fn read_secrets(data_dir: str) -> Map<str, str> needs { std.sys.Fs } fails { HubStoreError } {
+    if data_dir.trim().len() == 0 { return Map.new() }
+    let text = read_saved(std.path.join(data_dir.trim(), SECRETS_FILE))? ?? return Map.new()
+    nova.protocol.decode<Map<str, str>>(text) catch { e => fail .File("client: decode $SECRETS_FILE: $e") }
+}
+
+/// Sets a token, or removes it if `token` is empty. The file goes with the last one.
+priv fn change_secret(data_dir: str, id: str, token: str) needs { std.sys.Fs, std.sys.Random } fails { HubStoreError } {
+    let all = read_secrets(data_dir)?
+    if token.len() == 0 {
+        if all.remove(id) is .None { return }
+    } else {
+        all.insert(id.clone(), token.clone())
+    }
+    if data_dir.trim().len() == 0 { fail .File("client: secret store dataDir is required") }
+    let path = std.path.join(data_dir.trim(), SECRETS_FILE)
+    if all.is_empty() {
+        std.sys.Fs.remove(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => (),
+            std.sys.IoError { kind, .. } => fail .File("remove $path: ${std.text.lower(kind.message())}"),
+        }
+        return
+    }
+    write_saved(path, nova.protocol.encode(all))?
+}
+
+// Profiles
+
+/// Every hub, the local one first, and the id of the active one.
+pub struct SavedHubs {
+    pub profiles: Vec<HubProfile>,
+    pub active_id: str,
+}
+
+/// The saved hubs.
+pub shareable service HubStore {
+    fn list() -> SavedHubs fails { HubStoreError }
+    fn get(id: str) -> Option<HubProfile> fails { HubStoreError }
+    /// The hub in use: the local one unless another was chosen.
+    fn active() -> HubProfile fails { HubStoreError }
+    fn set_active(id: str) fails { HubStoreError }
+    /// Adds a remote hub, or changes the one with its id, and gives it as saved. An empty `token`
+    /// keeps the stored one.
+    fn save(profile: HubProfile, token: str) -> HubProfile fails { HubStoreError }
+    /// Forgets a hub and its token. If it was active, the local one is.
+    fn delete(id: str) fails { HubStoreError }
+    /// A hub's token, or `None`; the local hub has none here.
+    fn token_for(id: str) -> Option<str> fails { HubStoreError }
+    /// Finds a hub by id, else by a name only one has, in any case.
+    fn resolve(selector: str) -> Option<HubProfile> fails { HubStoreError }
+}
+
+/// Keeps the profiles in `hubs.json` in `data_dir`.
+pub layer HubStore.File(data_dir: str): HubStore needs { HubSecrets, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let turn: std.sync.Mutex<u8> = one_at_a_time()
+    fn list() -> SavedHubs fails { HubStoreError } {
+        let f = settle(turn.with { mut _t => try read_hubs(data_dir) })?
+        SavedHubs { profiles: with_local(f.profiles), active_id: f.active_hub_id }
+    }
+    fn get(id: str) -> Option<HubProfile> fails { HubStoreError } {
+        let want = id.trim()
+        if want == LOCAL_HUB_ID { return .Some(local_hub_profile()) }
+        if want.len() == 0 { return .None }
+        let f = settle(turn.with { mut _t => try read_hubs(data_dir) })?
+        f.profiles.find { p => p.id == want }
+    }
+    fn active() -> HubProfile fails { HubStoreError } {
+        let f = settle(turn.with { mut _t => try read_hubs(data_dir) })?
+        f.profiles.find({ p => p.id == f.active_hub_id }) ?? local_hub_profile()
+    }
+    fn set_active(id: str) fails { HubStoreError } { settle(turn.with { mut _t => try choose_hub(data_dir, id.trim()) })? }
+    fn save(profile: HubProfile, token: str) -> HubProfile fails { HubStoreError } {
+        settle(turn.with { mut _t => try save_hub(data_dir, profile, token.trim()) })?
+    }
+    fn delete(id: str) fails { HubStoreError } { settle(turn.with { mut _t => try delete_hub(data_dir, id.trim()) })? }
+    fn token_for(id: str) -> Option<str> fails { HubStoreError } {
+        if id.trim().len() == 0 || id.trim() == LOCAL_HUB_ID { .None } else { HubSecrets.get(id)? }
+    }
+    fn resolve(selector: str) -> Option<HubProfile> fails { HubStoreError } {
+        let want = selector.trim()
+        if want.len() == 0 { return .None }
+        if want.eq_ignore_ascii_case(LOCAL_HUB_ID) { return .Some(local_hub_profile()) }
+        let f = settle(turn.with { mut _t => try read_hubs(data_dir) })?
+        resolve_hub(f.profiles, want)?
+    }
+}
+
+priv fn settle<T>(move r: Result<T, HubStoreError>) -> T fails { HubStoreError } {
+    match move r { .Ok(x) => x, .Err(e) => fail e }
+}
+
+priv fn with_local(profiles: Vec<HubProfile>) -> Vec<HubProfile> {
+    let out = [local_hub_profile()]
+    for p in profiles { out.push(p.clone()) }
+    out
+}
+
+priv fn is_local(id: str) -> bool { id.trim().eq_ignore_ascii_case(LOCAL_HUB_ID) }
+
+/// Reads `hubs.json`. A local profile in it is dropped, and an active hub that isn't there is the
+/// local one.
+priv fn read_hubs(data_dir: str) -> HubsFile needs { std.sys.Fs } fails { HubStoreError } {
+    let none = HubsFile { version: HUBS_VERSION, active_hub_id: LOCAL_HUB_ID }
+    if data_dir.trim().len() == 0 { return none }
+    let text = read_saved(std.path.join(data_dir.trim(), HUBS_FILE))? ?? return none
+    let f = nova.protocol.decode<HubsFile>(text) catch { e => fail .File("client: decode $HUBS_FILE: $e") }
+    let kept: Vec<HubProfile> = []
+    for p in f.profiles {
+        if p.id.trim().len() == 0 || is_local(p.id) { continue }
+        let q = p.clone()
+        if q.kind.text().len() == 0 { q.kind = .Remote }
+        kept.push(move q)
+    }
+    let active = f.active_hub_id.trim()
+    let known = kept.any { p => p.id == active }
+    HubsFile { version: if f.version == 0 { HUBS_VERSION } else { f.version }, active_hub_id: if known { active } else { LOCAL_HUB_ID }, profiles: kept }
+}
+
+priv fn write_hubs(data_dir: str, f: HubsFile) needs { std.sys.Fs, std.sys.Random } fails { HubStoreError } {
+    if data_dir.trim().len() == 0 { fail .File("client: hub store dataDir is required") }
+    write_saved(std.path.join(data_dir.trim(), HUBS_FILE), nova.protocol.encode(HubsFile { version: HUBS_VERSION, ..f.clone() }))?
+}
+
+priv fn choose_hub(data_dir: str, id: str) needs { std.sys.Fs, std.sys.Random } fails { HubStoreError } {
+    if id.len() == 0 { fail .NotFound("empty hub id") }
+    let f = read_hubs(data_dir)?
+    if id != LOCAL_HUB_ID && !f.profiles.any({ p => p.id == id }) { fail .NotFound(id.clone()) }
+    f.active_hub_id = id.clone()
+    write_hubs(data_dir, f)?
+}
+
+priv fn new_uuid() -> str needs { std.sys.Random } fails { HubStoreError } {
+    let raw = std.sys.Random.bytes(16) ?? fail .File("client: no random bytes")
+    if raw.len() != 16 { fail .File("client: no random bytes") }
+    raw[6] = (raw[6] & 0x0f) | 0x40
+    raw[8] = (raw[8] & 0x3f) | 0x80
+    let h = std.enc.hex_str(raw)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+priv fn save_hub(data_dir: str, profile: HubProfile, token: str) -> HubProfile
+    needs { HubSecrets, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { HubStoreError } {
+    if is_local(profile.id) || profile.kind is .Local { fail .CannotSaveLocal }
+    let at = nova.rpc.normalize_hub_address(profile.address) catch { nova.rpc.BadHubAddress { message } => fail .Address(message) }
+    let p = HubProfile {
+        id: profile.id.trim(),
+        name: profile.name.trim(),
+        kind: .Remote,
+        address: at.http.clone(),
+        token_header: profile.token_header.trim(),
+        host_id: profile.host_id.trim(),
+        hostname: profile.hostname.trim(),
+        platform: profile.platform.trim(),
+        arch: profile.arch.trim(),
+        version: profile.version.trim(),
+        created_at: profile.created_at,
+        last_connected_at: profile.last_connected_at,
+    }
+    if p.id.len() == 0 { p.id = new_uuid()? }
+    let f = read_hubs(data_dir)?
+    let old: Option<u64> = .None
+    for i in 0..f.profiles.len() { if f.profiles[i].id == p.id { old = .Some(i); break } }
+    if old is .Some(i) {
+        let was = f.profiles[i]
+        let drops = nova.rpc.is_tls_downgrade(was.address, p.address) catch { nova.rpc.BadHubAddress { message } => fail .Address(message) }
+        if drops { fail .TlsDowngrade }
+        if p.created_at.is_zero() { p.created_at = was.created_at }
+        if p.last_connected_at.is_zero() { p.last_connected_at = was.last_connected_at }
+    }
+    if p.created_at.is_zero() { p.created_at = nova.protocol.Time.now() }
+    if p.name.len() == 0 { p.name = if p.hostname.len() > 0 { p.hostname.clone() } else { authority_of(p.address) } }
+    if token.len() > 0 { HubSecrets.set(p.id, token) catch { e => fail .File("client: save hub secret: $e") } }
+    match old { .Some(i) => { f.profiles[i] = p.clone() }, .None => f.profiles.push(p.clone()) }
+    write_hubs(data_dir, f)?
+    p
+}
+
+/// `host:port` of a normalized hub address.
+priv fn authority_of(address: str) -> str {
+    let from = (address.find("://") ?? return address.clone()) + 3
+    let end = from
+    while end < address.len() && address.byte(end) != '/' && address.byte(end) != '?' { end += 1 }
+    address[from..end].clone()
+}
+
+priv fn delete_hub(data_dir: str, id: str) needs { HubSecrets, std.sys.Fs, std.sys.Random } fails { HubStoreError } {
+    if id.len() == 0 { fail .NotFound("empty hub id") }
+    if is_local(id) { fail .CannotDeleteLocal }
+    let f = read_hubs(data_dir)?
+    let left = f.profiles.filter { p => p.id != id }
+    if left.len() == f.profiles.len() { fail .NotFound(id.clone()) }
+    HubSecrets.delete(id) catch { e => fail .File("client: delete hub secret: $e") }
+    f.profiles = left
+    if f.active_hub_id == id { f.active_hub_id = LOCAL_HUB_ID }
+    write_hubs(data_dir, f)?
+}
+
+priv fn resolve_hub(profiles: Vec<HubProfile>, want: str) -> Option<HubProfile> fails { HubStoreError } {
+    if profiles.find({ p => p.id == want }) is .Some(p) { return .Some(p) }
+    let folded = std.text.lower(want)
+    let named = profiles.filter { p => std.text.lower(p.name) == folded }
+    if named.len() > 1 { fail .Ambiguous { selector: want.clone(), count: named.len() } }
+    named.get_cloned(0)
+}
