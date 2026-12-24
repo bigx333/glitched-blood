@@ -31,7 +31,7 @@ Goal: the same product. Same UI, same wire protocol, same database, same CLI and
 ## Traps we have hit
 
 - A channel closes when its last `sink()` is released. Whoever reads from a changing set of senders holds a sink of its own, or it goes deaf when the last sender leaves.
-- `blood check` can pass where `blood build` refuses (`unsupported ownership: UseUninit`), for example with two `fork` sites in one function and a layer that holds state. Build a small program with your layers now and then.
+- `blood check` can pass where `blood build` refuses (`unsupported ownership: UseUninit`), for example with several `fork`s in one function that use the same service, or a layer that holds state. Fork in one place, or move those forks into a function of their own. Build a small program with your layers now and then.
 - A `race` over layers that hold state, taking text or structs along, passes `check` and is refused by `build`. Pass only a number and look the rest up (`app/orchestrator/errands.blood`).
 - Check and forward the same value. Go's JSON decoder folds letters in keys (`ſ`, `K`) and takes the last of two equal keys; ours doesn't fold. So what passed a check here can mean something else to a Go peer. Decode once, check that, and send on `encode(p)`, never the text that came in.
 - Looking at shared state, then clearing a flag in a second locked step, loses whatever arrives in between. Do both under one lock, or look again after clearing.
