@@ -1,0 +1,128 @@
+/// The usage ledger: tokens and estimated cost of every run.
+namespace nova.store
+
+/// What one run or turn used.
+@derive(Eq, Show)
+pub struct UsageRecord {
+    pub id: str = "",
+    pub thread_id: str = "",
+    pub run_id: str = "",
+    pub project_id: str = "",
+    pub provider_id: str = "",
+    pub model_id: str = "",
+    pub usage: nova.protocol.TokenUsage = nova.protocol.TokenUsage {},
+    pub recorded_at: nova.protocol.Time = nova.protocol.Time {},
+}
+
+/// Adds a row to the ledger. Fills in a missing id, time and total.
+pub fn record_usage(rec: UsageRecord) -> UsageRecord needs { Db } fails { Error } {
+    let out = rec.clone()
+    if out.id.is_empty() { out.id = new_id("usg_")? }
+    if out.recorded_at.is_zero() { out.recorded_at = now() }
+    let u = out.usage
+    if u.total_tokens == 0 { u.total_tokens = u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens + u.reasoning_tokens }
+    out.usage = u
+    let _ = write(sql"INSERT INTO usage_ledger (
+				id, thread_id, run_id, project_id, provider_id, model_id,
+				input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+				total_tokens, estimated_cost_usd, recorded_at
+			) VALUES (${out.id}, ${out.thread_id}, ${out.run_id}, ${out.project_id}, ${out.provider_id}, ${out.model_id}, ${u.input_tokens}, ${u.output_tokens}, ${u.cache_read_tokens}, ${u.cache_write_tokens}, ${u.reasoning_tokens}, ${u.total_tokens}, ${u.estimated_cost_usd}, ${time_ns(out.recorded_at)})")?
+    out
+}
+
+/// Sums by key, in the order the keys were first seen.
+priv struct UsageBuckets {
+    priv index: Map<str, u64> = Map.new(),
+    priv items: Vec<nova.protocol.UsageBucket> = [],
+}
+
+priv fn add_usage(mut b: UsageBuckets, key: str, u: nova.protocol.TokenUsage) {
+    let name: str = if key.is_empty() { "unassigned" } else { key.clone() }
+    let i: u64 = b.index.lookup(name) ?? b.items.len()
+    if i == b.items.len() {
+        b.index.insert(name.clone(), i)
+        b.items.push(nova.protocol.UsageBucket { key: name.clone(), label: name.clone() })
+    }
+    b.items[i].runs += 1
+    b.items[i].input_tokens += u.input_tokens
+    b.items[i].output_tokens += u.output_tokens
+    b.items[i].cache_read_tokens += u.cache_read_tokens
+    b.items[i].reasoning_tokens += u.reasoning_tokens
+    b.items[i].total_tokens += u.total_tokens
+    b.items[i].estimated_cost_usd += u.estimated_cost_usd
+    if usage_is_unpriced(u) { b.items[i].unpriced_runs += 1 }
+}
+
+priv fn sorted_usage(move b: UsageBuckets) -> Vec<nova.protocol.UsageBucket> {
+    b.items.sort_by(|x, y| x.key.cmp(y.key))
+    b.items
+}
+
+/// Tokens without a cost are a provider that reports none, not a free run.
+priv fn usage_is_unpriced(u: nova.protocol.TokenUsage) -> bool { u.total_tokens > 0 && u.estimated_cost_usd == 0.0 }
+
+/// Sums the ledger from `from` to `to`, the last 30 days by default, of one project unless
+/// `project_id` is empty. Days are in UTC.
+pub fn get_usage_summary(p: nova.protocol.UsageSummaryParams) -> nova.protocol.UsageSummary needs { Db } fails { Error } {
+    let to = now()
+    let from = to.add_nanos(-30 * 86_400_000_000_000)
+    if p.from is .Some(t) { if !t.is_zero() { from = t.utc() } }
+    if p.to is .Some(t) { if !t.is_zero() { to = t.utc() } }
+    let conditions: Vec<sql.Query> = [sql"recorded_at >= ${time_ns(from)} AND recorded_at <= ${time_ns(to)}"]
+    if !p.project_id.is_empty() { conditions.push(sql"project_id = ${p.project_id}") }
+
+    let out = nova.protocol.UsageSummary { from, to }
+    let days = UsageBuckets {}
+    let models = UsageBuckets {}
+    let projects = UsageBuckets {}
+    for r in read(sql"SELECT project_id, model_id, input_tokens, output_tokens, cache_read_tokens,
+		reasoning_tokens, total_tokens, estimated_cost_usd, recorded_at
+		FROM usage_ledger ${work_where(conditions)} ORDER BY recorded_at ASC")? {
+        let u = nova.protocol.TokenUsage {
+            input_tokens: int_at(r, 2),
+            output_tokens: int_at(r, 3),
+            cache_read_tokens: int_at(r, 4),
+            reasoning_tokens: int_at(r, 5),
+            total_tokens: int_at(r, 6),
+            estimated_cost_usd: float_at(r, 7),
+        }
+        out.total_runs += 1
+        out.input_tokens += u.input_tokens
+        out.output_tokens += u.output_tokens
+        out.total_tokens += u.total_tokens
+        out.estimated_cost_usd += u.estimated_cost_usd
+        if usage_is_unpriced(u) { out.unpriced_runs += 1 }
+        let at: str = time_at(r, 8).text()
+        let day: view str = at[0..10]
+        add_usage(mut days, day.to_owned(), u)
+        add_usage(mut models, text_at(r, 1), u)
+        add_usage(mut projects, text_at(r, 0), u)
+    }
+    out.by_day = sorted_usage(move days)
+    out.by_model = sorted_usage(move models)
+    out.by_project = sorted_usage(move projects)
+    out
+}
+
+/// The ledger's sum for one thread.
+priv fn thread_token_usage(thread_id: str) -> nova.protocol.TokenUsage needs { Db } fails { Error } {
+    let row = read_first(sql"SELECT
+		COALESCE(SUM(input_tokens), 0),
+		COALESCE(SUM(output_tokens), 0),
+		COALESCE(SUM(cache_read_tokens), 0),
+		COALESCE(SUM(cache_write_tokens), 0),
+		COALESCE(SUM(reasoning_tokens), 0),
+		COALESCE(SUM(total_tokens), 0),
+		COALESCE(SUM(estimated_cost_usd), 0)
+		FROM usage_ledger WHERE thread_id = $thread_id")?
+    let .Some(r) = row else { return .{} }
+    nova.protocol.TokenUsage {
+        input_tokens: int_at(r, 0),
+        output_tokens: int_at(r, 1),
+        cache_read_tokens: int_at(r, 2),
+        cache_write_tokens: int_at(r, 3),
+        reasoning_tokens: int_at(r, 4),
+        total_tokens: int_at(r, 5),
+        estimated_cost_usd: float_at(r, 6),
+    }
+}

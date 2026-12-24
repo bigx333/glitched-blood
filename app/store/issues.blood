@@ -1,0 +1,376 @@
+/// The local issue tracker: states, labels, issues, comments, relations and links.
+namespace nova.store
+
+priv const ISSUE_LINK_THREAD: str = "thread"
+priv const ISSUE_LINK_PR: str = "pr_url"
+
+// --- States ---
+
+/// The columns of the board by position.
+pub fn list_issue_states() -> Vec<nova.protocol.IssueState> needs { Db } fails { Error } {
+    let out: Vec<nova.protocol.IssueState> = []
+    for r in read(sql"SELECT id, name, category, color, position, is_default
+		FROM issue_states ORDER BY position ASC, name ASC")? {
+        out.push(nova.protocol.IssueState {
+            id: text_at(r, 0),
+            name: text_at(r, 1),
+            category: nova.protocol.IssueStateCategory.from_text(text_at(r, 2)),
+            color: text_at(r, 3),
+            position: int_at(r, 4),
+            is_default: bool_at(r, 5),
+        })
+    }
+    out
+}
+
+/// Adds a state, or replaces the one with its id. A default state takes that over from the others.
+pub fn upsert_issue_state(state: nova.protocol.IssueState) -> nova.protocol.IssueState needs { Db } fails { Error } {
+    let name: str = nova.protocol.trim_space(state.name).to_owned()
+    if name.is_empty() { fail .InvalidInput("issue state name is required") }
+    // The result keeps the name as given, as in the original.
+    let out = state.clone()
+    if out.id.is_empty() { out.id = new_id("state_")? }
+    if out.category.text().is_empty() { out.category = .Unstarted }
+    let writes: Vec<sql.Query> = []
+    if out.is_default { writes.push(sql"UPDATE issue_states SET is_default = 0 WHERE id != ${out.id}") }
+    writes.push(sql"INSERT INTO issue_states (id, name, category, color, position, is_default)
+			      VALUES (${out.id}, $name, ${out.category.text()}, ${out.color}, ${out.position}, ${out.is_default})
+			      ON CONFLICT(id) DO UPDATE SET
+			        name = excluded.name,
+			        category = excluded.category,
+			        color = excluded.color,
+			        position = excluded.position,
+			        is_default = excluded.is_default")
+    let _ = write_all(writes)?
+    out
+}
+
+/// Removes a state. Fails while issues are in it.
+pub fn delete_issue_state(id: str) needs { Db } fails { Error } {
+    if write(sql"DELETE FROM issue_states WHERE id = $id")?.rows == 0 { fail .NotFound("") }
+}
+
+/// Puts states in the order of `state_ids`.
+pub fn reorder_issue_states(state_ids: [str]) needs { Db } fails { Error } {
+    let writes: Vec<sql.Query> = []
+    for i in 0..state_ids.len { writes.push(sql"UPDATE issue_states SET position = $i WHERE id = ${state_ids[i]}") }
+    let _ = write_all(writes)?
+}
+
+// --- Labels ---
+
+/// Every label by name.
+pub fn list_issue_labels() -> Vec<nova.protocol.IssueLabel> needs { Db } fails { Error } {
+    let out: Vec<nova.protocol.IssueLabel> = []
+    for r in read(sql"SELECT id, name, color FROM issue_labels ORDER BY name ASC")? {
+        out.push(nova.protocol.IssueLabel { id: text_at(r, 0), name: text_at(r, 1), color: text_at(r, 2) })
+    }
+    out
+}
+
+/// Adds a label, or replaces the one with its id.
+pub fn upsert_issue_label(label: nova.protocol.IssueLabel) -> nova.protocol.IssueLabel needs { Db } fails { Error } {
+    let name: str = nova.protocol.trim_space(label.name).to_owned()
+    if name.is_empty() { fail .InvalidInput("label name is required") }
+    let id = if label.id.is_empty() { new_id("lbl_")? } else { label.id.clone() }
+    let _ = write(sql"INSERT INTO issue_labels (id, name, color)
+			      VALUES ($id, $name, ${label.color})
+			      ON CONFLICT(id) DO UPDATE SET name = excluded.name, color = excluded.color")?
+    nova.protocol.IssueLabel { id, name, color: label.color.clone() }
+}
+
+/// Deletes a label and takes it off its issues.
+pub fn delete_issue_label(id: str) needs { Db } fails { Error } {
+    if write(sql"DELETE FROM issue_labels WHERE id = $id")?.rows == 0 { fail .NotFound("") }
+}
+
+// --- Issues ---
+
+priv fn issue_from_row(r: sql.Record) -> nova.protocol.Issue {
+    nova.protocol.Issue {
+        id: text_at(r, 0),
+        code: text_at(r, 1),
+        number: int_at(r, 2),
+        project_id: text_at(r, 3),
+        captain_id: text_at(r, 4),
+        title: text_at(r, 5),
+        description: text_at(r, 6),
+        state_id: text_at(r, 7),
+        priority: nova.protocol.IssuePriority.from_number(int_at(r, 8)),
+        assignee: text_at(r, 9),
+        position: int_at(r, 10),
+        due_date: opt_time_at(r, 11),
+        unread: bool_at(r, 12),
+        archived_at: opt_time_at(r, 13),
+        created_at: time_at(r, 14),
+        updated_at: time_at(r, 15),
+    }
+}
+
+priv fn issue_query(id: str) -> sql.Query {
+    sql"SELECT id, code, number, project_id, captain_id, title, description, state_id,
+			priority, assignee, position, due_date, unread, archived_at, created_at, updated_at
+			FROM issues WHERE id = $id"
+}
+
+/// Adds an issue's labels, links and relations.
+priv fn issue_with_details(move issue: nova.protocol.Issue) -> nova.protocol.Issue needs { Db } fails { Error } {
+    for r in read(sql"SELECT label_id FROM issue_label_assignments WHERE issue_id = ${issue.id} ORDER BY label_id ASC")? {
+        issue.label_ids.push(text_at(r, 0))
+    }
+    for r in read(sql"SELECT kind, target FROM issue_links WHERE issue_id = ${issue.id} ORDER BY created_at ASC")? {
+        let kind = text_at(r, 0)
+        if kind == ISSUE_LINK_THREAD {
+            issue.linked_thread_ids.push(text_at(r, 1))
+        } else if kind == ISSUE_LINK_PR {
+            issue.linked_pr_urls.push(text_at(r, 1))
+        }
+    }
+    for r in read(sql"SELECT r.id, r.issue_id, r.target_issue_id, COALESCE(t.code, ''), COALESCE(t.title, ''), r.kind, r.created_at
+		FROM issue_relations r
+		LEFT JOIN issues t ON t.id = r.target_issue_id
+		WHERE r.issue_id = ${issue.id} ORDER BY r.created_at ASC")? {
+        issue.relations.push(nova.protocol.IssueRelation {
+            id: text_at(r, 0),
+            issue_id: text_at(r, 1),
+            target_issue_id: text_at(r, 2),
+            target_code: text_at(r, 3),
+            target_title: text_at(r, 4),
+            kind: nova.protocol.IssueRelationKind.from_text(text_at(r, 5)),
+            created_at: time_at(r, 6),
+        })
+    }
+    issue
+}
+
+/// What an issue's code starts with: its project's code, else the one from the preferences, else CAP.
+priv fn issue_prefix(w: Writer, project_id: str) -> str needs { Db } fails { Error } {
+    if !project_id.is_empty() {
+        if w.read_first(sql"SELECT code FROM projects WHERE id = $project_id")? is .Some(r) {
+            let code: str = std.text.upper(nova.protocol.trim_space(text_at(r, 0)))
+            if !code.is_empty() && code != "CAP" { return code }
+        }
+    }
+    // Preferences that can't be read don't stop a new issue.
+    if (try preferences_from(w.read_first(preferences_query())?)) is .Ok(prefs) {
+        let prefix: str = std.text.upper(nova.protocol.trim_space(prefs.issue_prefix))
+        if !prefix.is_empty() { return prefix }
+    }
+    "CAP"
+}
+
+priv fn label_writes(mut writes: Vec<sql.Query>, issue_id: str, label_ids: [str]) {
+    for label in label_ids {
+        if !label.is_empty() { writes.push(sql"INSERT OR IGNORE INTO issue_label_assignments (issue_id, label_id) VALUES ($issue_id, $label)") }
+    }
+}
+
+/// Adds an issue at the end of its state, or of the default state, with the next number.
+pub fn create_issue(p: nova.protocol.IssueCreateParams) -> nova.protocol.Issue needs { Db } fails { Error } {
+    let title: str = nova.protocol.trim_space(p.title).to_owned()
+    if title.is_empty() { fail .InvalidInput("issue title is required") }
+    let ns = now_ns()
+    let id = new_id("iss_")?
+    with_write(|w: Writer| -> () {
+        let state_id = p.state_id.clone()
+        if state_id.is_empty() {
+            let row = w.read_first(sql"SELECT id FROM issue_states ORDER BY is_default DESC, position ASC LIMIT 1")?
+            let .Some(r) = row else { fail Error.Conflict("no issue states configured") }
+            state_id = text_at(r, 0)
+        }
+        let prefix = issue_prefix(w, p.project_id)?
+        let number = w.read_int(sql"SELECT COALESCE(MAX(number), 0) + 1 FROM issues")?
+        let position = w.read_int(sql"SELECT COALESCE(MAX(position), -1) + 1 FROM issues WHERE state_id = $state_id")?
+        let writes: Vec<sql.Query> = [
+            sql"INSERT INTO issues
+				      (id, code, number, project_id, captain_id, title, description, state_id, priority, assignee, position, due_date, unread, archived_at, created_at, updated_at)
+				      VALUES ($id, ${"$prefix-$number"}, $number, ${null_text(p.project_id)}, ${null_text(p.captain_id)}, $title, ${p.description}, $state_id, ${p.priority.number()}, ${p.assignee}, $position, ${null_time(p.due_date)}, 0, NULL, $ns, $ns)",
+        ]
+        label_writes(mut writes, id, p.label_ids)
+        for q in writes { let _ = w.write(q)? }
+    })?
+    get_issue(id)?
+}
+
+/// An issue with its labels, links and relations.
+pub fn get_issue(id: str) -> nova.protocol.Issue needs { Db } fails { Error } {
+    let row = read_first(issue_query(id))?
+    let .Some(r) = row else { fail .NotFound("") }
+    issue_with_details(issue_from_row(r))?
+}
+
+/// The issues that match every given filter, in board order, with all states and labels.
+pub fn list_issues(p: nova.protocol.IssueListParams) -> nova.protocol.IssueListResult needs { Db } fails { Error } {
+    let states = list_issue_states()?
+    let labels = list_issue_labels()?
+    let conditions: Vec<sql.Query> = []
+    if !p.project_id.is_empty() { conditions.push(sql"i.project_id = ${p.project_id}") }
+    if !p.captain_id.is_empty() { conditions.push(sql"i.captain_id = ${p.captain_id}") }
+    if !p.state_id.is_empty() { conditions.push(sql"i.state_id = ${p.state_id}") }
+    if !p.label_id.is_empty() {
+        conditions.push(sql"EXISTS (SELECT 1 FROM issue_label_assignments ila WHERE ila.issue_id = i.id AND ila.label_id = ${p.label_id})")
+    }
+    if p.priority is .Some(v) { conditions.push(sql"i.priority = ${v.number()}") }
+    let query: str = nova.protocol.trim_space(p.query).to_owned()
+    if !query.is_empty() {
+        let like = escape_like(query)
+        conditions.push(sql"(i.title LIKE $like ESCAPE '\\' OR i.code LIKE $like ESCAPE '\\' OR i.description LIKE $like ESCAPE '\\')")
+    }
+    if !p.include_archived { conditions.push(sql"i.archived_at IS NULL") }
+    let issues: Vec<nova.protocol.Issue> = []
+    for r in read(sql"SELECT i.id, i.code, i.number, i.project_id, i.captain_id, i.title, i.description, i.state_id,
+			i.priority, i.assignee, i.position, i.due_date, i.unread, i.archived_at, i.created_at, i.updated_at
+			FROM issues i
+			LEFT JOIN issue_states s ON s.id = i.state_id ${work_where(conditions)} ORDER BY COALESCE(s.position, 999) ASC, i.position ASC, i.number DESC")? {
+        issues.push(issue_with_details(issue_from_row(r))?)
+    }
+    nova.protocol.IssueListResult {
+        issues: nova.protocol.List.made(move issues),
+        states: nova.protocol.List.made(move states),
+        labels: nova.protocol.List.made(move labels),
+    }
+}
+
+priv fn link_writes(mut writes: Vec<sql.Query>, issue_id: str, kind: str, targets: [str], ns: i64) needs { Db } fails { Error } {
+    writes.push(sql"DELETE FROM issue_links WHERE issue_id = $issue_id AND kind = $kind")
+    for target in targets {
+        if !target.is_empty() {
+            writes.push(sql"INSERT OR IGNORE INTO issue_links (id, issue_id, kind, target, created_at) VALUES (${new_id("lnk_")?}, $issue_id, $kind, $target, $ns)")
+        }
+    }
+}
+
+/// Changes the fields that are given. Labels and links are replaced by a list that isn't empty.
+///
+/// The original also takes an empty list, to clear them. `IssueUpdateParams` can't tell that from
+/// a missing one.
+pub fn update_issue(p: nova.protocol.IssueUpdateParams) -> nova.protocol.Issue needs { Db } fails { Error } {
+    if p.id.is_empty() { fail .InvalidInput("issue id is required") }
+    let ns = now_ns()
+    with_write(|w: Writer| -> () {
+        let row = w.read_first(issue_query(p.id))?
+        let .Some(r) = row else { fail Error.NotFound("") }
+        let old = issue_from_row(r)
+        let title: str = if p.title is .Some(v) { nova.protocol.trim_space(v).to_owned() } else { old.title.clone() }
+        let due = if p.due_date is .Some(_) { p.due_date } else { old.due_date }
+        let writes: Vec<sql.Query> = [
+            sql"UPDATE issues
+				      SET title = $title, description = ${p.description ?? old.description}, state_id = ${p.state_id ?? old.state_id}, priority = ${(p.priority ?? old.priority).number()}, assignee = ${p.assignee ?? old.assignee}, due_date = ${null_time(due)}, unread = ${p.unread ?? old.unread}, updated_at = $ns
+				      WHERE id = ${p.id}",
+        ]
+        if !p.label_ids.is_empty() {
+            writes.push(sql"DELETE FROM issue_label_assignments WHERE issue_id = ${p.id}")
+            label_writes(mut writes, p.id, p.label_ids)
+        }
+        if !p.linked_thread_ids.is_empty() { link_writes(mut writes, p.id, ISSUE_LINK_THREAD, p.linked_thread_ids, ns)? }
+        if !p.linked_pr_urls.is_empty() { link_writes(mut writes, p.id, ISSUE_LINK_PR, p.linked_pr_urls, ns)? }
+        for q in writes { let _ = w.write(q)? }
+    })?
+    get_issue(p.id)?
+}
+
+/// Moves an issue to a state at `position`, and numbers that state's issues again.
+pub fn move_issue(p: nova.protocol.IssueMoveParams) -> nova.protocol.Issue needs { Db } fails { Error } {
+    if p.id.is_empty() || p.state_id.is_empty() { fail .InvalidInput("issue id and stateId are required") }
+    let ns = now_ns()
+    with_write(|w: Writer| -> () {
+        if w.read_first(sql"SELECT id FROM issues WHERE id = ${p.id}")? is .None { fail Error.NotFound("") }
+        let siblings: Vec<str> = []
+        for r in w.read(sql"SELECT id FROM issues WHERE state_id = ${p.state_id} AND id != ${p.id} AND archived_at IS NULL ORDER BY position ASC, number DESC")? {
+            siblings.push(text_at(r, 0))
+        }
+        let at: u64 = if p.position < 0 { 0 } else { std.num.min(p.position.to_u64(), siblings.len()) }
+        for i in 0..siblings.len() + 1 {
+            let q = if i == at {
+                sql"UPDATE issues SET state_id = ${p.state_id}, position = $i, updated_at = $ns WHERE id = ${p.id}"
+            } else {
+                let id: view str = siblings[if i < at { i } else { i - 1 }]
+                sql"UPDATE issues SET position = $i WHERE id = ${id.to_owned()}"
+            }
+            let _ = w.write(q)?
+        }
+    })?
+    get_issue(p.id)?
+}
+
+/// Archives an issue, or brings it back.
+pub fn archive_issue(id: str, archived: bool) -> nova.protocol.Issue needs { Db } fails { Error } {
+    let ns = now_ns()
+    let at: Option<i64> = if archived { .Some(ns) } else { .None }
+    if write(sql"UPDATE issues SET archived_at = $at, updated_at = $ns WHERE id = $id")?.rows == 0 { fail .NotFound("") }
+    get_issue(id)?
+}
+
+/// Deletes an issue for good, with its comments, relations and links.
+pub fn delete_issue(id: str) needs { Db } fails { Error } {
+    if write(sql"DELETE FROM issues WHERE id = $id")?.rows == 0 { fail .NotFound("") }
+}
+
+// --- Comments, relations and links ---
+
+/// An issue's comments, the oldest first.
+pub fn list_issue_comments(issue_id: str) -> Vec<nova.protocol.IssueComment> needs { Db } fails { Error } {
+    let out: Vec<nova.protocol.IssueComment> = []
+    for r in read(sql"SELECT id, issue_id, author, body, created_at, updated_at
+		FROM issue_comments WHERE issue_id = $issue_id ORDER BY created_at ASC")? {
+        out.push(nova.protocol.IssueComment {
+            id: text_at(r, 0),
+            issue_id: text_at(r, 1),
+            author: text_at(r, 2),
+            body: text_at(r, 3),
+            created_at: time_at(r, 4),
+            updated_at: time_at(r, 5),
+        })
+    }
+    out
+}
+
+pub fn add_issue_comment(p: nova.protocol.IssueAddCommentParams) -> nova.protocol.IssueComment needs { Db } fails { Error } {
+    if p.issue_id.is_empty() || nova.protocol.trim_space(p.body).is_empty() { fail .InvalidInput("issueId and body are required") }
+    let at = now()
+    let ns = time_ns(at)
+    let id = new_id("icm_")?
+    let _ = write_all([
+        sql"INSERT INTO issue_comments (id, issue_id, author, body, created_at, updated_at) VALUES ($id, ${p.issue_id}, ${p.author}, ${p.body}, $ns, $ns)",
+        sql"UPDATE issues SET updated_at = $ns WHERE id = ${p.issue_id}",
+    ])?
+    nova.protocol.IssueComment { id, issue_id: p.issue_id.clone(), author: p.author.clone(), body: p.body.clone(), created_at: at, updated_at: at }
+}
+
+/// Relates an issue to another. The result names the other's code and title.
+pub fn add_issue_relation(p: nova.protocol.IssueRelationAddParams) -> nova.protocol.IssueRelation needs { Db } fails { Error } {
+    let kind: str = p.kind.text()
+    if p.issue_id.is_empty() || p.target_issue_id.is_empty() || kind.is_empty() { fail .InvalidInput("issueId, targetIssueId, and kind are required") }
+    if p.issue_id == p.target_issue_id { fail .InvalidInput("cannot relate an issue to itself") }
+    let at = now()
+    let id = new_id("irel_")?
+    let _ = write(sql"INSERT INTO issue_relations (id, issue_id, target_issue_id, kind, created_at) VALUES ($id, ${p.issue_id}, ${p.target_issue_id}, $kind, ${time_ns(at)})")?
+    let out = nova.protocol.IssueRelation { id, issue_id: p.issue_id.clone(), target_issue_id: p.target_issue_id.clone(), kind: p.kind.clone(), created_at: at }
+    // The relation is stored, so a failure to read the names isn't one of this call.
+    let target = (try read_first(sql"SELECT code, title FROM issues WHERE id = ${p.target_issue_id}")).ok() ?? .None
+    if target is .Some(r) {
+        out.target_code = text_at(r, 0)
+        out.target_title = text_at(r, 1)
+    }
+    out
+}
+
+pub fn delete_issue_relation(id: str) needs { Db } fails { Error } {
+    if write(sql"DELETE FROM issue_relations WHERE id = $id")?.rows == 0 { fail .NotFound("") }
+}
+
+priv fn add_issue_link(issue_id: str, kind: str, target: str) needs { Db } fails { Error } {
+    if issue_id.is_empty() || target.is_empty() { fail .InvalidInput("issueId and target are required") }
+    let _ = write(sql"INSERT OR IGNORE INTO issue_links (id, issue_id, kind, target, created_at) VALUES (${new_id("lnk_")?}, $issue_id, $kind, $target, ${now_ns()})")?
+}
+
+priv fn remove_issue_link(issue_id: str, kind: str, target: str) needs { Db } fails { Error } {
+    let _ = write(sql"DELETE FROM issue_links WHERE issue_id = $issue_id AND kind = $kind AND target = $target")?
+}
+
+/// Links a thread to an issue. Linking it again changes nothing.
+pub fn link_issue_thread(issue_id: str, thread_id: str) needs { Db } fails { Error } { add_issue_link(issue_id, ISSUE_LINK_THREAD, thread_id)? }
+pub fn unlink_issue_thread(issue_id: str, thread_id: str) needs { Db } fails { Error } { remove_issue_link(issue_id, ISSUE_LINK_THREAD, thread_id)? }
+/// Links a pull request to an issue. Linking it again changes nothing.
+pub fn link_issue_pr(issue_id: str, pr_url: str) needs { Db } fails { Error } { add_issue_link(issue_id, ISSUE_LINK_PR, pr_url)? }
+pub fn unlink_issue_pr(issue_id: str, pr_url: str) needs { Db } fails { Error } { remove_issue_link(issue_id, ISSUE_LINK_PR, pr_url)? }
