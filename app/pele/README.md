@@ -70,7 +70,7 @@ app/pele/port/port.sh draft pie    # /tmp/nova-port/pele-b/draft/pie
    pele-go's corpus, under 7 sets of options and 2 measurers, at 3 widths, plus 40 damaged variants of each.
    Errors are compared too: message, line, column and snippet. All of them must match. If the corpus has few
    examples (the split below says how many), write more, as a JSON list of sources in
-   `/tmp/nova-port/$PELE_AREA/cases/extra-pie.json`, and delete `cases/pie.jsonl` to export again. Cover each
+   `port/extra/pie.json`, and delete `cases/pie.jsonl` to export again. Cover each
    statement and each config key the renderer reads.
 5. **Commit** the directory, the line in `types.blood`, and `parity/testdata/pie.jsonl` from `port.sh golden pie`,
    together and by path. `types.blood` is shared: add your line right before you commit, and look at its diff

@@ -65,13 +65,21 @@ func mutate(r *rand.Rand, src string) string {
 	return string(b)
 }
 
-// sourcesOf is the corpus's examples of a type, and the ones in the JSON list PELE_EXTRA.
+// sourcesOf is the corpus's examples of a type, and those in the JSON lists that PELE_EXTRA names.
 func sourcesOf(t *testing.T, typ string) []string {
 	sources := append(corpusByType(t)[typ], handInputs[typ]...)
-	extra, _ := os.ReadFile(os.Getenv("PELE_EXTRA"))
-	var more []string
-	_ = json.Unmarshal(extra, &more)
-	return append(sources, more...)
+	for _, file := range strings.Fields(os.Getenv("PELE_EXTRA")) {
+		text, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		var more []string
+		if err := json.Unmarshal(text, &more); err != nil {
+			t.Fatal(file, err)
+		}
+		sources = append(sources, more...)
+	}
+	return sources
 }
 
 // digest stands for a drawing in the committed cases; an error is kept as it is.
