@@ -1,0 +1,135 @@
+namespace nova.store.sqlite
+
+@derive(sql.Row, Eq, Show)
+priv struct Item {
+    priv id: i64,
+    priv name: str,
+}
+
+test "sqlite: values keep their type through a round trip" {
+    provide { LibSqlite, std.sys.Host, Open(":memory:", .{}) } {
+        Sqlite.script("CREATE TABLE t(a, b, c, d, e, f)")?
+        let vals: Vec<sql.Val> = [sql.null(), sql.int(std.i64.MIN), sql.real(1.5), sql.text("naïve ☃"), sql.bytes(b"\x00\xff"), sql.text("")]
+        let done = Sqlite.run(.Auto, .Exec, "INSERT INTO t VALUES(?,?,?,?,?,?)", vals)?
+        assert done.changes == 1
+        assert done.last_id == 1
+        let got = Sqlite.run(.Auto, .Query, "SELECT * FROM t", [])?
+        assert got.rows.columns == ["a", "b", "c", "d", "e", "f"]
+        assert got.rows.items[0].vals == vals
+        // An empty blob isn't NULL.
+        let empty = Sqlite.run(.Auto, .Query, "SELECT ? IS NULL, typeof(?)", [sql.bytes([]), sql.bytes([])])?
+        assert empty.rows.items[0].vals == [sql.int(0), sql.text("blob")]
+    }
+}
+
+test "sqlite: a run takes exactly one statement and its parameters" {
+    provide { LibSqlite, std.sys.Host, Open(":memory:", .{}) } {
+        let two: Result<Done, Failure> = try Sqlite.run(.Auto, .Exec, "CREATE TABLE a(x); CREATE TABLE b(x)", [])
+        assert two == .Err(.Usage("sqlite: expected exactly one statement"))
+        assert Sqlite.run(.Auto, .Query, "SELECT count(*) FROM sqlite_master; -- done", [])?.first_int() == 0
+        let few: Result<Done, Failure> = try Sqlite.run(.Auto, .Query, "SELECT ?, ?", [sql.int(1)])
+        assert few == .Err(.Usage("sqlite: statement needs 2 parameters, got 1"))
+        let none: Result<Done, Failure> = try Sqlite.run(.Auto, .Query, " -- nothing", [])
+        assert none == .Err(.Usage("sqlite: SQL contains no statement"))
+    }
+}
+
+test "sqlite: failures carry the extended code and message" {
+    provide { LibSqlite, std.sys.Host, Open(":memory:", .{}) } {
+        Sqlite.script("CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(p REFERENCES p(id), u UNIQUE)")?
+        let fk: Result<Done, Failure> = try Sqlite.run(.Auto, .Exec, "INSERT INTO c VALUES(9, 1)", [])
+        assert fk == .Err(.Sqlite { code: 787, message: "FOREIGN KEY constraint failed" })
+        let _ = Sqlite.run(.Auto, .Exec, "INSERT INTO c VALUES(NULL, 1)", [])?
+        let unique: Result<Done, Failure> = try Sqlite.run(.Auto, .Exec, "INSERT INTO c VALUES(NULL, 1)", [])
+        assert unique == .Err(.Sqlite { code: 2067, message: "UNIQUE constraint failed: c.u" })
+        // Double quotes never mean a string, as in the original's build.
+        let dqs: Result<Done, Failure> = try Sqlite.run(.Auto, .Query, "SELECT \"nope\"", [])
+        assert dqs is .Err(.Sqlite { code: 1, .. })
+    }
+}
+
+test "sqlite: a rolled back or ended transaction refuses more work" {
+    provide { LibSqlite, std.sys.Host, Open(":memory:", .{}) } {
+        Sqlite.script("CREATE TABLE t(x UNIQUE)")?
+        let a = Sqlite.begin(.Immediate)?
+        let _ = Sqlite.run(.In(a), .Exec, "INSERT INTO t VALUES(1)", [])?
+        assert (try Sqlite.begin(.Immediate)) == .Err(.Nested)
+        Sqlite.rollback(a)?
+        assert (try Sqlite.commit(a)).err() == .Some(.TxDone)
+        let b = Sqlite.begin(.Immediate)?
+        assert b != a
+        let _ = Sqlite.run(.In(b), .Exec, "INSERT INTO t VALUES(1)", [])?
+        let lost: Result<Done, Failure> = try Sqlite.run(.In(b), .Exec, "INSERT OR ROLLBACK INTO t VALUES(1)", [])
+        assert lost is .Err(.Sqlite { .. })
+        assert (try Sqlite.run(.In(b), .Exec, "INSERT INTO t VALUES(2)", [])) == .Err(.TxDone)
+        assert (try Sqlite.commit(b)).err() == .Some(.TxDone)
+        // The writer is free again, and nothing was kept.
+        assert Sqlite.run(.Auto, .Query, "SELECT count(*) FROM t", [])?.first_int() == 0
+        let open: Result<Done, Failure> = try Sqlite.run(.Auto, .Exec, "BEGIN", [])
+        assert open is .Err(.Usage(_))
+    }
+}
+
+test "sqlite: sql.Db works over it" {
+    provide { LibSqlite, std.sys.Host, Open(":memory:", .{}), SqlDb } {
+        sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)")?
+        let name = "alpha"
+        let made = sql"INSERT INTO items(name) VALUES($name) RETURNING id, name".returning_one<Item>()?
+        assert made == Item { id: 1, name: "alpha" }
+        let twice: Result<i64, sql.Error> = try sql"INSERT INTO items(name) VALUES($name)".exec()
+        assert twice == .Err(.UniqueViolation)
+        let total = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            let _ = tx.exec(sql"INSERT INTO items(name) VALUES(${"beta"})")?
+            tx.scalar<i64>(sql"SELECT count(*) FROM items")?
+        })?
+        assert total == 2
+    }
+}
+
+priv fn add_many(n: u64) needs { Sqlite } fails { Failure } {
+    for _ in 0..n {
+        let id = Sqlite.begin(.Immediate)?
+        let seen = Sqlite.run(.In(id), .Query, "SELECT n FROM c", [])?.first_int()
+        let _ = Sqlite.run(.In(id), .Exec, "UPDATE c SET n = ?", [sql.int(seen + 1)])?
+        Sqlite.commit(id)?
+    }
+}
+
+priv fn read_many(n: u64) needs { Sqlite } fails { Failure } {
+    let last: i64 = 0
+    for _ in 0..n {
+        let seen = Sqlite.run(.Auto, .Query, "SELECT n FROM c", [])?.first_int()
+        assert seen >= last
+        last = seen
+    }
+}
+
+test "sqlite: parallel tasks share one writer and the readers" {
+    provide { LibSqlite, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("nova-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Open(dir.join("a/b/t.sqlite")?, readers: 2) } {
+            Sqlite.script("CREATE TABLE c(n INTEGER); INSERT INTO c VALUES(0)")?
+            all { add_many(50)?, add_many(50)?, add_many(50)?, read_many(200)?, read_many(200)? }
+            assert Sqlite.run(.Auto, .Query, "SELECT n FROM c", [])?.first_int() == 150
+        }
+        assert std.sys.Fs.stat(dir.join("a")?)?.mode & 0o777 == 0o700
+    }
+}
+
+test "sqlite: readers can't write and a new file gets the original's pragmas" {
+    provide { LibSqlite, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nova-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Open(dir.join("t.sqlite")?, .{}) } {
+            let denied: Result<Done, Failure> = try Sqlite.run(.Auto, .Query, "CREATE TABLE x(a)", [])
+            assert denied is .Err(.Sqlite { code: 8, .. })
+            let id = Sqlite.hold()?
+            let pragmas: Vec<(str, i64)> = [("foreign_keys", 1), ("auto_vacuum", 2), ("synchronous", 1), ("checkpoint_fullfsync", 1), ("temp_store", 2), ("journal_size_limit", 67108864), ("busy_timeout", 5000)]
+            for (name, want) in pragmas {
+                assert Sqlite.run(.In(id), .Query, "PRAGMA $name", [])?.first_int() == want
+            }
+            Sqlite.release(id)?
+        }
+    }
+}

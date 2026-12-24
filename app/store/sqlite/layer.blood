@@ -1,0 +1,94 @@
+/// The `Sqlite` service, and `sql.Db` over it.
+namespace nova.store.sqlite
+
+/// A SQLite database with one writer and several readers.
+///
+/// [[run]] is the primitive under `sql.Db.run`. Unlike it, it reports the last inserted rowid, and
+/// SQLite's own error code and message, which reach clients.
+pub shareable service Sqlite {
+    /// Runs one statement: in `tx`, else a `Query` on a reader and anything else on the writer.
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, text: str, params: [sql.Val]) -> Done fails { Failure }
+    /// Waits for the writer and opens a transaction on it.
+    fn begin(mode: sql.TxMode) -> u64 fails { Failure }
+    fn commit(id: u64) fails { Failure }
+    fn rollback(id: u64) fails { Failure }
+    /// Waits for the writer without opening a transaction, for pragmas that don't work inside one.
+    /// Run statements with `.In(id)`, then [[release]] it. A transaction left open is rolled back.
+    fn hold() -> u64 fails { Failure }
+    fn release(id: u64) fails { Failure }
+    /// Runs every statement of `text` on the writer.
+    fn script(text: str) fails { Failure }
+    /// The timeout the writer was opened with.
+    fn busy_ms() -> u32
+}
+
+priv fn begin_text(mode: sql.TxMode) -> str {
+    match mode {
+        .Deferred | .ReadOnly => "BEGIN DEFERRED",
+        .Immediate => "BEGIN IMMEDIATE",
+        .Exclusive => "BEGIN EXCLUSIVE",
+    }
+}
+
+priv fn pool_run(pool: Pool, tx: sql.TxScope, kind: sql.BatchKind, text: str, params: [sql.Val]) -> Done needs { LibSqlite } fails { Failure } {
+    match tx {
+        .In(id) => run_held(pool, id, text, params)?,
+        .Auto => if kind is .Query { run_reader(pool, text, params)? } else { run_writer(pool, text, params)? },
+    }
+}
+
+/// `f` as the portable `sql.Error`, which keeps no message.
+pub fn Failure.to_sql(f: Failure) -> sql.Error {
+    match f {
+        .Usage(_) => .Usage,
+        .Canceled => .Timeout,
+        .TxDone => .Transaction,
+        .Nested => .Busy,
+        .Sqlite { code, .. } => match code {
+            1555 | 2067 | 2579 => .UniqueViolation,
+            787 | 1811 => if code == 787 { .ForeignKeyViolation } else { .Constraint },
+            _ => match code & 255 {
+                1 => .Syntax { at: 0 },
+                5 | 6 => .Busy,
+                8 | 21 | 25 => .Usage,
+                9 => .Timeout,
+                10 | 14 => .Connection,
+                19 => .Constraint,
+                20 => .Decode,
+                _ => .Internal,
+            },
+        },
+    }
+}
+
+/// Opens the database file `path`, creating it and its directories (mode 0700) when missing, with
+/// the pragmas of the original: WAL, `synchronous = NORMAL`, foreign keys, and incremental
+/// auto-vacuum on a new file. `:memory:` works and has no readers.
+pub layer Open(path: str, options: Options): Sqlite needs { LibSqlite, std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let pool: Pool = pool_open(path, options)?
+    defer pool_close(move pool)
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, text: str, params: [sql.Val]) -> Done fails { Failure } { pool_run(pool, tx, kind, text, params)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { Failure } { pool_hold(pool, .Some(begin_text(mode)))? }
+    fn commit(id: u64) fails { Failure } { pool_end(pool, id, true)? }
+    fn rollback(id: u64) fails { Failure } { pool_end(pool, id, false)? }
+    fn hold() -> u64 fails { Failure } { pool_hold(pool, .None)? }
+    fn release(id: u64) fails { Failure } { pool_end(pool, id, false)? }
+    fn script(text: str) fails { Failure } { pool_script(pool, text)? }
+    fn busy_ms() -> u32 { pool.busy_ms }
+}
+
+/// The portable `sql.Db` over [[Sqlite]], for code written against `pkg/sql`. Its errors carry no
+/// message, so the store's own queries go through `nova.store`'s helpers instead.
+pub layer SqlDb: sql.Db needs { Sqlite } {
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let done = try { Sqlite.run(tx, kind, s, params)? } catch { e => fail e.to_sql() }
+        let Done { rows, changes, .. } = move done
+        if kind is .Exec { .Exec { changes } } else { .Rows { rows } }
+    }
+    fn exec_script(s: str) fails { sql.Error } { try { Sqlite.script(s)? } catch { e => fail e.to_sql() } }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { try { Sqlite.begin(mode)? } catch { e => fail e.to_sql() } }
+    fn commit(tx_id: u64) fails { sql.Error } { try { Sqlite.commit(tx_id)? } catch { e => fail e.to_sql() } }
+    fn rollback(tx_id: u64) fails { sql.Error } { try { Sqlite.rollback(tx_id)? } catch { e => fail e.to_sql() } }
+}

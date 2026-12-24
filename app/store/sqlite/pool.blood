@@ -1,0 +1,221 @@
+/// One writer and a few read-only WAL readers.
+namespace nova.store.sqlite
+
+/// How [[Open]] opens a database.
+@derive(Eq, Show)
+pub struct Options {
+    /// Read-only WAL connections.
+    pub readers: u64 = 4,
+    /// How long SQLite waits for another process's lock.
+    pub busy_ms: u32 = 5000,
+}
+
+/// The writer's holder. `id` is 0 when it's free.
+priv struct Held {
+    priv id: u64,
+    priv job: u64,
+    /// Whether a transaction was opened with it, rather than the bare connection.
+    priv tx: bool,
+}
+
+// Each channel holds the handles nobody is using, so receiving one is taking it.
+priv struct Pool {
+    priv writer: u64,
+    priv busy_ms: u32,
+    priv free_writer: std.sync.Channel<u64>,
+    priv free_readers: std.sync.Channel<u64>,
+    priv held: std.sync.Mutex<Held>,
+    priv next_id: std.sync.Atomic<u64>,
+}
+
+/// Go's `os.MkdirAll(dir, 0o700)`: only directories it creates get the mode.
+pub fn make_private_dirs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() || dir == "." || std.sys.Fs.exists(dir)? { return }
+    let parent = std.path.parent(dir) ?? ""
+    if parent != dir { make_private_dirs(parent)? }
+    try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch { e => if !(e.kind is .Exists) { fail e } }
+}
+
+priv fn put_back(ch: std.sync.Channel<u64>, h: u64) { let _ = ch.try_send(h) }
+
+priv fn query(db: u64, text: str) -> Done needs { LibSqlite } fails { Failure } { raw_run(db, text, [])? }
+
+/// The first cell of the first row as an integer, 0 when there's none.
+pub fn Done.first_int(d: Done) -> i64 {
+    if d.rows.items.is_empty() || d.rows.items[0].vals.is_empty() { return 0 }
+    d.rows.items[0].vals[0].as_i64() ?? 0
+}
+
+priv fn configure_writer(db: u64, busy_ms: u32) needs { LibSqlite } fails { Failure } {
+    let _ = query(db, "PRAGMA busy_timeout = $busy_ms")?
+    let _ = query(db, "PRAGMA foreign_keys = ON")?
+    // SQLite only starts keeping the page map that auto-vacuum needs before the first table exists.
+    if query(db, "SELECT count(*) FROM sqlite_master")?.first_int() == 0 {
+        let _ = query(db, "PRAGMA auto_vacuum = INCREMENTAL")?
+    }
+    let mode = query(db, "PRAGMA journal_mode = WAL")?
+    let ok = mode.rows.items.len() == 1 && (mode.rows.items[0].vals[0] == sql.text("wal") || mode.rows.items[0].vals[0] == sql.text("memory"))
+    if !ok { fail .Usage("store: expected WAL journal_mode, got ${mode.rows.items}") }
+    let _ = query(db, "PRAGMA synchronous = NORMAL")?
+    let _ = query(db, "PRAGMA checkpoint_fullfsync = ON")?
+    let _ = query(db, "PRAGMA temp_store = MEMORY")?
+    let _ = query(db, "PRAGMA journal_size_limit = 67108864")?
+    // Reading opens the WAL. A read-only connection can't create its -shm file, so one that came
+    // first on a new database would fail with SQLITE_CANTOPEN.
+    let _ = query(db, "SELECT count(*) FROM sqlite_master")?
+}
+
+priv fn configure_reader(db: u64, busy_ms: u32) needs { LibSqlite } fails { Failure } {
+    let _ = query(db, "PRAGMA busy_timeout = $busy_ms")?
+    let _ = query(db, "PRAGMA foreign_keys = ON")?
+    let _ = query(db, "PRAGMA temp_store = MEMORY")?
+    let _ = query(db, "PRAGMA query_only = ON")?
+}
+
+priv fn open_writer(path: str, busy_ms: u32) -> u64 needs { LibSqlite } fails { Failure } {
+    let db = raw_open(path, false, busy_ms.to_i32())?
+    errdefer close_raw(db)
+    configure_writer(db, busy_ms)?
+    db
+}
+
+priv fn open_reader(path: str, busy_ms: u32) -> u64 needs { LibSqlite } fails { Failure } {
+    let db = raw_open(path, true, busy_ms.to_i32())?
+    errdefer close_raw(db)
+    configure_reader(db, busy_ms)?
+    db
+}
+
+priv fn close_raw(db: u64) needs { LibSqlite } { let _ = LibSqlite.close(db) }
+
+priv fn pool_open(path: str, options: Options) -> Pool needs { LibSqlite, std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let memory = path == ":memory:"
+    if !memory { make_private_dirs(std.path.parent(path) ?? "")? }
+    let writer = open_writer(path, options.busy_ms)?
+    let readers: Vec<u64> = []
+    if !memory {
+        for _ in 0..options.readers {
+            match (try open_reader(path, options.busy_ms)) {
+                .Ok(r) => readers.push(r),
+                .Err(e) => {
+                    for r in readers { close_raw(r) }
+                    close_raw(writer)
+                    fail e
+                },
+            }
+        }
+    }
+    let free_writer = std.sync.Channel.new<u64>(1)
+    put_back(free_writer, writer)
+    // A capacity of 0 would be an unbounded channel, which is fine for one that stays empty.
+    let free_readers = std.sync.Channel.new<u64>(readers.len())
+    for r in readers { put_back(free_readers, r) }
+    if readers.is_empty() { free_readers.close() }
+    Pool {
+        writer,
+        busy_ms: options.busy_ms,
+        free_writer,
+        free_readers,
+        held: std.sync.Mutex.new(Held { id: 0, job: 0, tx: false }),
+        next_id: std.sync.Atomic.new<u64>(1),
+    }
+}
+
+// The layer closes the pool after everything that could use it, so every handle is back.
+priv fn pool_close(move pool: Pool) needs { LibSqlite } {
+    let Pool { writer, free_writer, free_readers, held, .. } = move pool
+    for r in std.sync.Channel.into_vec(move free_readers) { close_raw(r) }
+    let _ = std.sync.Channel.into_vec(move free_writer)
+    let _ = std.sync.Mutex.into_inner(move held)
+    if LibSqlite.autocommit(writer) == 0 { let _ = (try raw_run(writer, "ROLLBACK", [])).ok() }
+    close_raw(writer)
+}
+
+priv fn check_cancelled() fails { Failure } { if std.tasks.scope_cancelled() { fail .Canceled } }
+
+/// Waits for the writer, as long as it takes: the original holds a plain mutex here.
+priv fn take_writer(pool: Pool) fails { Failure } {
+    check_cancelled()?
+    let job = std.tasks.job_id()
+    if job != 0 && pool.held.with({ mut h => h.id != 0 && h.job == job }) { fail .Nested }
+    let _ = try { pool.free_writer.recv()? } catch { std.sync.ChannelClosed { .. } => fail .Canceled }
+}
+
+/// Takes the writer for the caller until [[pool_release]], and opens a transaction if `begin` is set.
+priv fn pool_hold(pool: Pool, begin: Option<str>) -> u64 needs { LibSqlite } fails { Failure } {
+    take_writer(pool)?
+    if begin is .Some(text) {
+        match (try raw_run(pool.writer, text, [])) {
+            .Ok(_) => (),
+            .Err(e) => {
+                put_back(pool.free_writer, pool.writer)
+                fail e
+            },
+        }
+    }
+    let id = pool.next_id.fetch_add(1, .Relaxed)
+    pool.held.with { mut h => h = Held { id, job: std.tasks.job_id(), tx: begin is .Some(_) } }
+    id
+}
+
+/// Ends the hold `id`: with `COMMIT` or `ROLLBACK` if it opened a transaction.
+priv fn pool_end(pool: Pool, id: u64, commit: bool) needs { LibSqlite } fails { Failure } {
+    if commit && std.tasks.scope_cancelled() { fail .Canceled }
+    let failed: Option<Failure> = pool.held.with { mut h =>
+        if id == 0 || h.id != id { return .Some(.TxDone) }
+        let failed: Option<Failure> = .None
+        if h.tx || LibSqlite.autocommit(pool.writer) == 0 {
+            if LibSqlite.autocommit(pool.writer) != 0 {
+                // SQLite rolled it back on an error the caller went on from.
+                if commit { failed = .Some(.TxDone) }
+            } else {
+                let text = if commit { "COMMIT" } else { "ROLLBACK" }
+                failed = (try raw_run(pool.writer, text, [])).err()
+                // A commit that failed with the transaction still open leaves it to the caller's rollback.
+                if commit && failed is .Some(_) && LibSqlite.autocommit(pool.writer) == 0 { return failed }
+            }
+        }
+        h = Held { id: 0, job: 0, tx: false }
+        put_back(pool.free_writer, pool.writer)
+        failed
+    }
+    if failed is .Some(e) { fail e }
+}
+
+priv fn run_held(pool: Pool, id: u64, text: str, params: [sql.Val]) -> Done needs { LibSqlite } fails { Failure } {
+    check_cancelled()?
+    pool.held.with(|mut h: Held| -> Done {
+        if id == 0 || h.id != id || (h.tx && LibSqlite.autocommit(pool.writer) != 0) { fail Failure.TxDone }
+        raw_run(pool.writer, text, params)?
+    })
+}
+
+/// Runs one statement on the free writer.
+priv fn run_writer(pool: Pool, text: str, params: [sql.Val]) -> Done needs { LibSqlite } fails { Failure } {
+    take_writer(pool)?
+    let res: Result<Done, Failure> = try raw_run(pool.writer, text, params)
+    let open = LibSqlite.autocommit(pool.writer) == 0
+    if open { let _ = (try raw_run(pool.writer, "ROLLBACK", [])).ok() }
+    put_back(pool.free_writer, pool.writer)
+    if open { fail .Usage("sqlite: the statement left a transaction open") }
+    res?
+}
+
+priv fn run_reader(pool: Pool, text: str, params: [sql.Val]) -> Done needs { LibSqlite } fails { Failure } {
+    check_cancelled()?
+    if pool.free_readers.is_closed() { return run_writer(pool, text, params)? }
+    let db = try { pool.free_readers.recv()? } catch { std.sync.ChannelClosed { .. } => fail .Canceled }
+    let res: Result<Done, Failure> = try raw_run(db, text, params)
+    put_back(pool.free_readers, db)
+    res?
+}
+
+priv fn pool_script(pool: Pool, text: str) needs { LibSqlite } fails { Failure } {
+    take_writer(pool)?
+    let res: Result<(), Failure> = try raw_script(pool.writer, text)
+    let open = LibSqlite.autocommit(pool.writer) == 0
+    if open { let _ = (try raw_run(pool.writer, "ROLLBACK", [])).ok() }
+    put_back(pool.free_writer, pool.writer)
+    if open { fail .Usage("sqlite: the script left a transaction open") }
+    res?
+}

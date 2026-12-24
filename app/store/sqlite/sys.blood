@@ -1,0 +1,171 @@
+/// Calls into the system `libsqlite3` through `sqlite.c`.
+namespace nova.store.sqlite
+
+/// `sqlite.c`. Handles are raw `sqlite3 *` words that never leave this package.
+pub shareable extern service LibSqlite {
+    priv fn open(path: [u8], read_only: i32, busy_ms: i32, mut db: u64, mut out: u64, mut out_len: u64) -> i32 = "nova_sqlite_open";
+    priv fn close(db: u64) -> i32 = "nova_sqlite_close";
+    priv fn autocommit(db: u64) -> i32 = "nova_sqlite_autocommit";
+    priv fn run(db: u64, text: [u8], params: [u8], count: u32, mut out: u64, mut out_len: u64) -> i32 = "nova_sqlite_run";
+    priv fn script(db: u64, text: [u8], mut out: u64, mut out_len: u64) -> i32 = "nova_sqlite_script";
+    priv fn take(buf: u64, mut dst: [u8]) = "nova_sqlite_take";
+    priv fn version(mut dst: [u8]) = "nova_sqlite_version";
+}
+
+/// Why a database call failed.
+@derive(Eq, Show)
+pub enum Failure {
+    /// SQLite refused it. `code` is the extended result code (`2067` for a unique constraint).
+    Sqlite { code: i32, message: str },
+    /// The call itself was wrong: several statements in one, or the wrong number of parameters.
+    Usage(str),
+    /// The calling task was cancelled before the call started.
+    Canceled,
+    /// The transaction id is unknown, already ended, or SQLite rolled it back on an error.
+    TxDone,
+    /// The calling task already holds the writer. Use the transaction it holds.
+    Nested,
+}
+
+/// What one statement did.
+@derive(Eq, Show)
+pub struct Done {
+    pub rows: sql.Rows,
+    /// Rows the statement changed itself, 0 for a statement that changes none.
+    pub changes: i64,
+    /// The connection's last inserted rowid.
+    pub last_id: i64,
+}
+
+/// The linked library's version, such as `3.54.0`.
+pub fn library_version() -> str needs { LibSqlite } {
+    let buf: Vec<u8> = Vec.filled(32, 0)
+    LibSqlite.version(mut buf)
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    std.bytes.to_str(buf.view_of()[0..n]) ?? ""
+}
+
+/// Copies and frees a buffer `sqlite.c` returned.
+priv fn take(buf: u64, len: u64) -> Vec<u8> needs { LibSqlite } {
+    if buf == 0 { return [] }
+    let out: Vec<u8> = Vec.filled(len, 0)
+    LibSqlite.take(buf, mut out)
+    out
+}
+
+priv fn failure(rc: i32, buf: u64, len: u64) -> Failure needs { LibSqlite } {
+    let message = std.text.from_utf8_lossy(take(buf, len))
+    if rc < 0 { .Usage(message) } else { .Sqlite { code: rc, message: if message.is_empty() { "out of memory" } else { message } } }
+}
+
+priv fn raw_open(path: str, read_only: bool, busy_ms: i32) -> u64 needs { LibSqlite } fails { Failure } {
+    let db: u64 = 0
+    let buf: u64 = 0
+    let len: u64 = 0
+    let rc = LibSqlite.open(path, if read_only { 1 } else { 0 }, busy_ms, mut db, mut buf, mut len)
+    if rc != 0 { fail failure(rc, buf, len) }
+    db
+}
+
+priv fn raw_script(db: u64, text: str) needs { LibSqlite } fails { Failure } {
+    let buf: u64 = 0
+    let len: u64 = 0
+    let rc = LibSqlite.script(db, text, mut buf, mut len)
+    if rc != 0 { fail failure(rc, buf, len) }
+}
+
+priv fn pack(params: [sql.Val]) -> std.bytes.Bytes fails { Failure } {
+    let out = std.bytes.Bytes.new()
+    for p in params {
+        match p {
+            .Null => {
+                out.push_byte(0)
+                out.push_u64_le(0)
+            },
+            .Bool(b) => {
+                out.push_byte(1)
+                out.push_u64_le(if b { 1 } else { 0 })
+            },
+            .Int(i) => {
+                out.push_byte(1)
+                out.push_u64_le(i.to_u64())
+            },
+            .Real(f) => {
+                if f.is_nan() || f.is_infinite() { fail .Usage("sqlite: number must be finite") }
+                out.push_byte(2)
+                out.push_u64_le(f.to_bits())
+            },
+            .Text(s) => {
+                out.push_byte(3)
+                out.push_u64_le(s.len())
+                out.push_str(s)
+            },
+            .Bytes(b) => {
+                out.push_byte(4)
+                out.push_u64_le(b.len())
+                out.push_bytes(b)
+            },
+            .Ext { .. } => fail .Usage("sqlite: extension values have no SQLite encoding"),
+        }
+    }
+    out
+}
+
+priv fn read_word(b: [u8], mut at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 { v |= b[at + i].to_u64() << (8 * i) }
+    at += 8
+    v
+}
+
+priv fn read_text(b: [u8], mut at: u64) -> str {
+    let n = read_word(b, mut at)
+    // SQLite doesn't check that text is UTF-8, and Go hands it on as it is.
+    let s = std.text.from_utf8_lossy(b[at..at + n])
+    at += n
+    s
+}
+
+priv fn unpack(b: [u8]) -> Done {
+    let at: u64 = 0
+    let changes = read_word(b, mut at).to_i64()
+    let last_id = read_word(b, mut at).to_i64()
+    let n = read_word(b, mut at)
+    let columns: Vec<str> = Vec.with_capacity(n)
+    for _ in 0..n { columns.push(read_text(b, mut at)) }
+    let items: Vec<sql.Record> = []
+    while b[at] == 1 {
+        at += 1
+        let vals: Vec<sql.Val> = Vec.with_capacity(n)
+        for _ in 0..n {
+            let tag = b[at]
+            at += 1
+            vals.push(match tag {
+                1 => sql.Val.Int(read_word(b, mut at).to_i64()),
+                2 => sql.Val.Real(std.f64.from_bits(read_word(b, mut at))),
+                3 => sql.Val.Text(read_text(b, mut at)),
+                4 => {
+                    let len = read_word(b, mut at)
+                    let v = sql.bytes(b[at..at + len])
+                    at += len
+                    v
+                },
+                _ => sql.Val.Null,
+            })
+        }
+        items.push(sql.Record { vals })
+    }
+    Done { rows: sql.Rows { columns, items }, changes, last_id }
+}
+
+/// Runs exactly one statement on `db` to its end.
+priv fn raw_run(db: u64, text: str, params: [sql.Val]) -> Done needs { LibSqlite } fails { Failure } {
+    let packed = pack(params)?
+    let buf: u64 = 0
+    let len: u64 = 0
+    let rc = LibSqlite.run(db, text, packed.view_of(), params.len().to_u32(), mut buf, mut len)
+    if rc != 0 { fail failure(rc, buf, len) }
+    let bytes = take(buf, len)
+    unpack(bytes)
+}
