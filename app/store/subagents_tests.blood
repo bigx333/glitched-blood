@@ -1,0 +1,119 @@
+namespace nova.store
+
+priv fn test_draft(parent: str) -> nova.protocol.Thread needs { Db } fails { Error } {
+    create_subagent_draft(nova.protocol.ThreadCreateParams { parent_thread_id: parent.clone(), initial_prompt: "work" })?
+}
+
+/// Starts a draft in its parent's workspace, with a run.
+priv fn test_start(t: nova.protocol.Thread) -> nova.protocol.Run needs { Db } fails { Error } {
+    let _ = write_all(subagent_start_projections(t, SubagentState { placement: .Shared, shared_workspace_thread_id: t.parent_thread_id.clone() }, now()))?
+    test_run(t.id)?
+}
+
+priv fn test_summary(id: str) -> nova.protocol.SubagentSummary needs { Db } fails { Error } { get_thread(id)?.subagent ?? nova.protocol.SubagentSummary {} }
+
+test "subagents: paths are never reused, and depth, count and parents are limited" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let root = test_thread("root")?.id
+        let a = test_draft(root)?
+        let summary = a.subagent ?? nova.protocol.SubagentSummary {}
+        assert a.kind == .Subagent && a.parent_thread_id == root && summary.path == "1" && summary.status == .Draft && summary.prompt == "work"
+        assert (try test_draft(a.id)).err() == .Some(.InvalidInput("this thread cannot spawn subagents"))
+        let _ = test_start(a)?
+        for want in ["1.1", "1.2"] {
+            let next = test_draft(a.id)?
+            assert (next.subagent ?? nova.protocol.SubagentSummary {}).path == want
+            delete_thread(next.id)?
+        }
+        let b = test_draft(a.id)?
+        let _ = test_start(b)?
+        let c = test_draft(b.id)?
+        let _ = test_start(c)?
+        assert test_summary(c.id)?.path == "1.3.1"
+        assert (try test_draft(c.id)).err() == .Some(.InvalidInput("maximum subagent depth reached"))
+        for _ in 0..11 { let _ = test_draft(root)? }
+        assert (try test_draft(root)).err() == .Some(.InvalidInput("maximum active subagents reached"))
+        assert (try test_draft("gone")).err() == .Some(.NotFound(""))
+
+        assert find_subagent(root, "x", "1.3.1")?.id == c.id && find_subagent(a.id, c.id, "")?.id == c.id
+        assert (try find_subagent(b.id, "9", "9")).err() == .Some(.NotFound("no descendant subagent \"9\""))
+        // Archiving takes the whole tree along, and so does deleting.
+        assert bulk_archive_threads([root.clone()], true)? == 15
+        assert get_thread(c.id)?.archived && (try test_draft(a.id)).err() == .Some(.NotFound(""))
+        assert !set_thread_archived(root, false)?.archived && get_thread(c.id)?.archived
+        let side = create_thread(nova.protocol.ThreadCreateParams { kind: .SideThread, parent_thread_id: root.clone() })?
+        delete_thread(root)?
+        assert (try get_thread(c.id)).err() == .Some(.NotFound("")) && get_thread(side.id)?.parent_thread_id == ""
+    }
+}
+
+test "subagents: only drafts are revised, and shared ones stay read-only" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let d = test_draft(test_thread("root")?.id)?
+        let revised = revise_subagent_draft(nova.protocol.Thread { title: "New", provider_id: "codex", effort: .Low, permission_mode: .Plan, ..d.clone() }, "better")?
+        assert revised.title == "New" && revised.provider_id == "codex" && revised.effort == .Low && test_summary(d.id)?.prompt == "better"
+        let run = test_start(d)?
+        assert (try revise_subagent_draft(d, "late")).err() == .Some(.InvalidInput("only drafts can be revised"))
+        assert (try update_thread(nova.protocol.ThreadUpdateParams { id: d.id.clone(), permission_mode: .Some(.FullAccess) })).err() == .Some(.InvalidInput("shared subagents are read-only"))
+        assert update_thread(nova.protocol.ThreadUpdateParams { id: d.id.clone(), permission_mode: .Some(.Plan) })?.permission_mode == .Plan
+        let state = get_subagent_state(d.id)?
+        assert state.prompt == "better" && state.placement == .Shared && state.rest_state == .Idle && state.started_at.is_some() && state.report_at == .None
+        // The status comes from the database, not from an older copy of the thread.
+        let stale = nova.protocol.Thread { id: d.id.clone(), status: .Idle }
+        hydrate_subagent(mut stale)?
+        assert stale.status == .Working && stale.active_run_id == run.id && (stale.subagent ?? nova.protocol.SubagentSummary {}).status == .Working
+        assert (try get_subagent_state("gone")).err() == .Some(.NotFound(""))
+    }
+}
+
+test "subagents: a report waits for everything below, and is read once" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let root = test_thread("root")?.id
+        let a = test_draft(root)?
+        let run_a = test_start(a)?
+        let b = test_draft(a.id)?
+        let run_b = test_start(b)?
+        // The parent ends first: its report is held back while the child works.
+        update_run_status(run_a.id, .Completed, RunUpdate {})?
+        assert test_summary(a.id)?.status == .Waiting && test_summary(a.id)?.subagent_count == 1 && pending_subagent_reports(root)?.is_empty()
+        update_run_status(run_b.id, .Failed, RunUpdate { error: "boom" })?
+        let first = pending_subagent_reports(a.id)?
+        assert first.len() == 1 && first[0].thread_id == b.id && first[0].report_run_id == run_b.id && first[0].report_error == "boom" && first[0].report_status == .Failed
+        assert test_summary(b.id)?.status == .Failed && get_subagent_state(b.id)?.report_released_by_run_id == run_b.id
+        // A completion that comes twice changes nothing.
+        update_run_status(run_b.id, .Completed, RunUpdate {})?
+        assert get_run(run_b.id)?.status == .Failed && pending_subagent_reports(a.id)? == first
+        assert recover_subagent_reports()? == [a.id.clone()]
+        assert pending_subagent_reports(root)?.is_empty()
+        let _ = write_all(subagent_wake_projections(a.id, first, now()))?
+        assert pending_subagent_reports(a.id)?.is_empty()
+        release_subagent_report(a.id, "")?
+        let second = pending_subagent_reports(root)?
+        assert second.len() == 1 && second[0].thread_id == a.id && test_summary(a.id)?.status == .Done && test_summary(a.id)?.report_at == second[0].report_at
+        assert recover_subagent_reports()? == [root.clone()]
+        // A parent that was woken too often gets no more.
+        let _ = write(sql"UPDATE threads SET subagent_report_turns = 30 WHERE id = $root")?
+        assert recover_subagent_reports()?.is_empty() && pending_subagent_reports(root)?.is_empty()
+        // Stopping a run drops the report.
+        let again = test_run(a.id)?
+        update_run_status(again.id, .Interrupted, RunUpdate {})?
+        assert get_subagent_state(a.id)?.report_at == .None && test_summary(a.id)?.status == .Idle
+    }
+}
+
+test "subagents: a publication keeps its first repository and last pull request" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let d = test_draft(test_thread("root")?.id)?
+        ensure_subagent_publication(d.id, "")?
+        ensure_subagent_publication(d.id, "o/r")?
+        ensure_subagent_publication(d.id, "o/other")?
+        assert !test_summary(d.id)?.pushed
+        let pr = nova.protocol.PullRequest { number: 7, title: "PR" }
+        record_subagent_publication(d.id, "abc", .Some(pr.clone()))?
+        record_subagent_publication(d.id, "def", .None)?
+        assert test_summary(d.id)?.pushed && test_summary(d.id)?.pull_request == .Some(pr)
+        assert get_subagent_state(d.id)?.repo_full_name == "o/r" && get_subagent_state(d.id)?.pushed_sha == "def"
+        let _ = write(sql"UPDATE subagent_publications SET pull_request_json = '{'")?
+        assert (try get_thread(d.id)).err() is .Some(.Other(_))
+    }
+}

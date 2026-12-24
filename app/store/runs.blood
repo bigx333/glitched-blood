@@ -1,0 +1,108 @@
+/// Agent runs of a thread.
+namespace nova.store
+
+priv fn run_from_row(r: sql.Record) -> nova.protocol.Run {
+    nova.protocol.Run {
+        id: text_at(r, 0),
+        thread_id: text_at(r, 1),
+        ordinal: int_at(r, 2),
+        provider_id: text_at(r, 3),
+        provider_session_id: text_at(r, 4),
+        model_id: text_at(r, 5),
+        status: nova.protocol.RunStatus.from_text(text_at(r, 6)),
+        error: text_at(r, 7),
+        usage: json_at(r, 8),
+        started_at: time_at(r, 9),
+        completed_at: opt_time_at(r, 10),
+    }
+}
+
+/// Stores a run and makes it its thread's active one. Fills in an empty id, status and start time,
+/// and the next ordinal unless `given` has one.
+pub fn create_run(given: nova.protocol.Run) -> nova.protocol.Run needs { Db } fails { Error } {
+    if given.thread_id.is_empty() { fail .InvalidInput("threadId is required") }
+    let run = given.clone()
+    if run.id.is_empty() { run.id = new_id("run_")? }
+    if run.status.text().is_empty() { run.status = .Starting }
+    if run.started_at.is_zero() { run.started_at = now() }
+    let started = time_ns(run.started_at)
+    run.ordinal = with_write(|w: Writer| -> i64 {
+        let ordinal = if run.ordinal > 0 { run.ordinal } else { w.read_int(sql"SELECT COALESCE(MAX(ordinal), 0) + 1 FROM runs WHERE thread_id = ${run.thread_id}")? }
+        let _ = w.write(sql"INSERT INTO runs (id, thread_id, ordinal, provider_id, provider_session_id, model_id, status, error, usage_json, started_at, completed_at)
+				      VALUES (${run.id}, ${run.thread_id}, $ordinal, ${run.provider_id}, ${run.provider_session_id}, ${run.model_id}, ${run.status.text()}, ${run.error}, ${null_json(run.usage)}, $started, ${null_time(run.completed_at)})")?
+        let _ = w.write(sql"UPDATE threads SET status = ${"working"}, active_run_id = ${run.id}, updated_at = $started WHERE id = ${run.thread_id}")?
+        ordinal
+    })?
+    run
+}
+
+pub fn get_run(id: str) -> nova.protocol.Run needs { Db } fails { Error } {
+    let row = read_first(sql"SELECT id, thread_id, ordinal, provider_id, provider_session_id, model_id, status, error, usage_json, started_at, completed_at
+		FROM runs WHERE id = $id")?
+    let .Some(r) = row else { fail .NotFound("") }
+    run_from_row(r)
+}
+
+pub fn list_runs(thread_id: str) -> Vec<nova.protocol.Run> needs { Db } fails { Error } {
+    let rows = read(sql"SELECT id, thread_id, ordinal, provider_id, provider_session_id, model_id, status, error, usage_json, started_at, completed_at
+		FROM runs WHERE thread_id = $thread_id ORDER BY ordinal ASC")?
+    [run_from_row(r) for r in rows]
+}
+
+priv fn run_ended(status: nova.protocol.RunStatus) -> bool { status is .Completed | .Interrupted | .Aborted | .Failed }
+
+/// What a run's update stores besides its status.
+@derive(Eq, Show)
+pub struct RunUpdate {
+    /// Kept as stored when empty.
+    pub provider_session_id: str = "",
+    pub error: str = "",
+    /// Kept as stored when `.None`.
+    pub usage: Option<nova.protocol.TokenUsage> = .None,
+    pub completed_at: Option<nova.protocol.Time> = .None,
+}
+
+/// Updates a run. When it ended, its thread goes idle or to an error, unless another run took over,
+/// and a subagent's report is recorded. Does nothing for a subagent's run that already ended.
+pub fn update_run_status(id: str, status: nova.protocol.RunStatus, up: RunUpdate) needs { Db } fails { Error } {
+    with_write(|w: Writer| -> () {
+        let row = w.read_first(sql"SELECT thread_id, provider_session_id, usage_json,
+			EXISTS(SELECT 1 FROM subagent_states WHERE thread_id=runs.thread_id), status FROM runs WHERE id = $id")?
+        let .Some(r) = row else { fail Error.NotFound("") }
+        let thread_id = text_at(r, 0)
+        let managed = bool_at(r, 3)
+        // A late callback after a stop, or a replayed completion, must not produce a new report.
+        if managed && run_ended(nova.protocol.RunStatus.from_text(text_at(r, 4))) { return }
+        let session = if up.provider_session_id.is_empty() { text_at(r, 1) } else { up.provider_session_id.clone() }
+        let usage = null_json(up.usage)
+        if usage is .Null { usage = r.vals[2].clone() }
+        let _ = w.write(sql"UPDATE runs SET status = ${status.text()}, provider_session_id = $session, error = ${up.error}, usage_json = $usage, completed_at = ${null_time(up.completed_at)} WHERE id = $id")?
+        if !run_ended(status) { return }
+        let thread_status = if status == .Failed { "error" } else { "idle" }
+        let at = now_ns()
+        let _ = w.write(sql"UPDATE threads
+					SET status = CASE WHEN active_run_id = $id OR active_run_id = '' THEN $thread_status ELSE status END,
+					    active_run_id = CASE WHEN active_run_id = $id THEN '' ELSE active_run_id END,
+					    updated_at = $at
+					WHERE id = $thread_id")?
+        if managed { for q in subagent_run_end(thread_id, id, status, up.error, at) { let _ = w.write(q)? } }
+    })?
+}
+
+/// Crash recovery at startup: aborts runs that were active, and settles what they left streaming or
+/// open. Covers every ended run, so it also heals rows from earlier restarts. Returns how many runs
+/// it aborted.
+pub fn abort_active_runs(reason: str) -> i64 needs { Db } fails { Error } {
+    let why = if reason.is_empty() { "daemon restarted while run was active" } else { reason.clone() }
+    let at = now_ns()
+    let inactive = sql.frag("SELECT id FROM runs WHERE status NOT IN ('starting', 'running', 'waiting')")
+    let done = write_all([
+        sql"UPDATE runs SET status = ${"aborted"}, error = $why, completed_at = $at WHERE status IN ('starting', 'running', 'waiting')",
+        sql"UPDATE subagent_states SET rest_state='idle',deferred_report_at=NULL,report_at=NULL,updated_at=$at WHERE thread_id IN (SELECT thread_id FROM runs WHERE status='aborted' AND completed_at=$at)",
+        sql"UPDATE messages SET status = 'aborted', updated_at = $at WHERE status = 'streaming' AND run_id IN ($inactive)",
+        sql"UPDATE turn_items SET phase = ${"failed"}, error = CASE WHEN error = '' THEN $why ELSE error END, updated_at = $at
+				WHERE phase IN (${"forming"}, ${"running"}) AND run_id IN ($inactive)",
+        sql"UPDATE threads SET status = ${"idle"}, active_run_id = '', updated_at = $at WHERE status IN ('working', 'waiting') AND id NOT IN (SELECT thread_id FROM subagent_peers)",
+    ])?
+    done[0].rows
+}

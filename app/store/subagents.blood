@@ -1,0 +1,263 @@
+/// Subagents: drafts, starting them, and the reports they leave for their parent.
+namespace nova.store
+
+/// The private lifecycle fields of a subagent. Clients only get the summary in
+/// `nova.protocol.Thread.subagent`. Peers send this to each other as JSON, under Go's field names.
+@derive(Eq, Show, nova.protocol.Wire)
+pub struct SubagentState {
+    @nova.protocol.Wire(name: "Remote") pub remote: bool = false,
+    @nova.protocol.Wire(name: "RemoteProjectID") pub remote_project_id: str = "",
+    @nova.protocol.Wire(name: "Snippet") pub snippet: str = "",
+    @nova.protocol.Wire(name: "ThreadID") pub thread_id: str = "",
+    @nova.protocol.Wire(name: "ParentThreadID") pub parent_thread_id: str = "",
+    @nova.protocol.Wire(name: "Path") pub path: str = "",
+    @nova.protocol.Wire(name: "Prompt") pub prompt: str = "",
+    @nova.protocol.Wire(name: "Placement") pub placement: nova.protocol.SubagentPlacement = .Unknown(""),
+    @nova.protocol.Wire(name: "SharedWorkspaceThreadID") pub shared_workspace_thread_id: str = "",
+    @nova.protocol.Wire(name: "StackOnThreadID") pub stack_on_thread_id: str = "",
+    @nova.protocol.Wire(name: "BaseBranch") pub base_branch: str = "",
+    @nova.protocol.Wire(name: "StartedAt") pub started_at: Option<nova.protocol.Time> = .None,
+    @nova.protocol.Wire(name: "DeferredReportAt") pub deferred_report_at: Option<nova.protocol.Time> = .None,
+    @nova.protocol.Wire(name: "ReportAt") pub report_at: Option<nova.protocol.Time> = .None,
+    @nova.protocol.Wire(name: "RestState") pub rest_state: nova.protocol.SubagentStatus = .Unknown(""),
+    @nova.protocol.Wire(name: "ReportRunID") pub report_run_id: str = "",
+    @nova.protocol.Wire(name: "ReportReleasedByRunID") pub report_released_by_run_id: str = "",
+    @nova.protocol.Wire(name: "ReportError") pub report_error: str = "",
+    @nova.protocol.Wire(name: "ReportStatus") pub report_status: nova.protocol.RunStatus = .Unknown(""),
+    @nova.protocol.Wire(name: "RepoFullName") pub repo_full_name: str = "",
+    @nova.protocol.Wire(name: "PushedSHA") pub pushed_sha: str = "",
+}
+
+pub fn get_subagent_state(id: str) -> SubagentState needs { Db } fails { Error } {
+    let row = read_first(sql"SELECT s.thread_id,s.parent_thread_id,s.path,s.prompt,s.placement,
+ s.shared_workspace_thread_id,s.stack_on_thread_id,s.base_branch,s.started_at,s.deferred_report_at,
+ s.report_at,s.rest_state,s.report_run_id,s.report_released_by_run_id,s.report_error,s.report_status,
+ p.repo_full_name,p.pushed_sha FROM subagent_states s LEFT JOIN subagent_publications p ON p.thread_id=s.thread_id WHERE s.thread_id=$id")?
+    let .Some(r) = row else { fail .NotFound("") }
+    SubagentState {
+        thread_id: text_at(r, 0),
+        parent_thread_id: text_at(r, 1),
+        path: text_at(r, 2),
+        prompt: text_at(r, 3),
+        placement: nova.protocol.SubagentPlacement.from_text(text_at(r, 4)),
+        shared_workspace_thread_id: text_at(r, 5),
+        stack_on_thread_id: text_at(r, 6),
+        base_branch: text_at(r, 7),
+        started_at: opt_time_at(r, 8),
+        deferred_report_at: opt_time_at(r, 9),
+        report_at: opt_time_at(r, 10),
+        rest_state: nova.protocol.SubagentStatus.from_text(text_at(r, 11)),
+        report_run_id: text_at(r, 12),
+        report_released_by_run_id: text_at(r, 13),
+        report_error: text_at(r, 14),
+        report_status: nova.protocol.RunStatus.from_text(text_at(r, 15)),
+        repo_full_name: text_at(r, 16),
+        pushed_sha: text_at(r, 17),
+    }
+}
+
+/// The start of a statement that reads `tree`: the active subagents below a thread. One that works
+/// keeps the ones above it waiting.
+priv fn subagent_tree(id: str) -> sql.Query {
+    sql"WITH RECURSIVE tree(id,parent,busy,unread) AS (
+ SELECT s.thread_id,s.parent_thread_id,t.active_run_id<>'' OR t.status='working' OR EXISTS(SELECT 1 FROM subagent_peers WHERE thread_id=t.id AND active=1),s.report_at IS NOT NULL
+ FROM subagent_states s JOIN threads t ON t.id=s.thread_id
+ WHERE s.parent_thread_id=$id AND t.archived=0 AND t.kind='subagent' AND t.captain_id IS NULL
+ UNION ALL
+ SELECT s.thread_id,s.parent_thread_id,t.active_run_id<>'' OR t.status='working' OR EXISTS(SELECT 1 FROM subagent_peers WHERE thread_id=t.id AND active=1),s.report_at IS NOT NULL
+ FROM tree JOIN subagent_states s ON s.parent_thread_id=tree.id JOIN threads t ON t.id=s.thread_id
+ WHERE t.archived=0 AND t.kind='subagent' AND t.captain_id IS NULL
+) "
+}
+
+priv fn subagent_json_error(e: std.json.Bad) -> Error { .Other("store: subagent JSON: $e") }
+
+/// Sets the fields that `text`, a peer's summary, has. The others keep their value.
+priv fn subagent_overlay(mut a: nova.protocol.SubagentSummary, text: str) fails { Error } {
+    try {
+        for (key, value) in nova.protocol.value_members(nova.protocol.decode<std.json.Value>(text)?) {
+            let at: u64 = 0
+            let _ = nova.protocol.Wire.read_member(mut a, key, nova.protocol.encode(value), mut at)?
+        }
+    } catch { e => fail subagent_json_error(e) }
+}
+
+/// Fills in a subagent's summary, status, active run and parent. Leaves a thread without a
+/// lifecycle row as it is.
+priv fn hydrate_subagent(mut t: nova.protocol.Thread) needs { Db } fails { Error } {
+    let row = read_first(sql"${subagent_tree(t.id)}SELECT s.path,s.placement,s.prompt,s.base_branch,s.stack_on_thread_id,s.report_at,
+ s.started_at,s.rest_state,p.pushed_sha,p.pull_request_json,(SELECT count(*) FROM tree WHERE parent=s.thread_id),
+ EXISTS(SELECT 1 FROM tree WHERE busy OR unread),(SELECT status FROM runs WHERE thread_id=s.thread_id ORDER BY ordinal DESC LIMIT 1),
+ s.parent_thread_id,(SELECT summary_json FROM subagent_peers WHERE thread_id=s.thread_id),s.deferred_report_at,
+ th.status,th.active_run_id
+ FROM subagent_states s JOIN threads th ON th.id=s.thread_id LEFT JOIN subagent_publications p ON p.thread_id=s.thread_id WHERE s.thread_id=${t.id}")?
+    let .Some(r) = row else { return }
+    // Read in the same statement as the tree, so newer than the caller's row.
+    t.status = nova.protocol.ThreadStatus.from_text(text_at(r, 16))
+    t.active_run_id = text_at(r, 17)
+    let a = nova.protocol.SubagentSummary {
+        path: text_at(r, 0),
+        placement: nova.protocol.SubagentPlacement.from_text(text_at(r, 1)),
+        base_branch: text_at(r, 3),
+        stack_on_thread_id: text_at(r, 4),
+        report_at: opt_time_at(r, 5),
+        branch: t.branch.clone(),
+        pushed: !text_at(r, 8).is_empty(),
+        subagent_count: int_at(r, 10),
+    }
+    let pr = text_at(r, 9)
+    if !pr.is_empty() {
+        a.pull_request = try { nova.protocol.decode<Option<nova.protocol.PullRequest>>(pr)? } catch { e => fail subagent_json_error(e) }
+    }
+    if is_null_at(r, 6) {
+        a.status = .Draft
+        a.prompt = text_at(r, 2)
+    } else if !t.active_run_id.is_empty() || t.status == .Working {
+        a.status = .Working
+    } else if bool_at(r, 11) || !is_null_at(r, 15) {
+        a.status = .Waiting
+    } else if t.status == .Error || text_at(r, 12) == "failed" {
+        a.status = .Failed
+    } else if text_at(r, 7) == "done" {
+        a.status = .Done
+    } else {
+        a.status = .Idle
+    }
+    let peer = text_at(r, 14)
+    if !peer.is_empty() {
+        subagent_overlay(mut a, peer)?
+        a.report_at = opt_time_at(r, 5)
+    }
+    t.parent_thread_id = text_at(r, 13)
+    t.subagent = .Some(a)
+}
+
+/// The insert of a draft's lifecycle row. Its path is the parent's next ordinal, which archived and
+/// deleted subagents keep, unless the draft comes from a peer that already chose one.
+priv fn subagent_draft_insert(w: Writer, id: str, d: SubagentState, at: i64) -> sql.Query needs { Db } fails { Error } {
+    let path = if d.thread_id.is_empty() { subagent_next_path(w, d.parent_thread_id)? } else { d.path.clone() }
+    sql"INSERT INTO subagent_states(thread_id,parent_thread_id,path,prompt,updated_at) VALUES($id,${d.parent_thread_id},$path,${d.prompt},$at)"
+}
+
+priv fn subagent_next_path(w: Writer, parent_id: str) -> str needs { Db } fails { Error } {
+    let row = w.read_first(sql"SELECT t.kind,s.path,s.started_at,t.subagent_last_index,
+ (SELECT count(*) FROM subagent_states c JOIN threads child ON child.id=c.thread_id WHERE c.parent_thread_id=t.id AND child.archived=0)
+ FROM threads t LEFT JOIN subagent_states s ON s.thread_id=t.id
+ WHERE t.id=$parent_id AND t.archived=0 AND t.captain_id IS NULL")?
+    let .Some(p) = row else { fail .NotFound("") }
+    let kind = text_at(p, 0)
+    if kind != "thread" && (kind != "subagent" || is_null_at(p, 2)) { fail .InvalidInput("this thread cannot spawn subagents") }
+    let path = text_at(p, 1)
+    if nova.protocol.subagent_depth(path) >= nova.protocol.MAX_SUBAGENT_DEPTH { fail .InvalidInput("maximum subagent depth reached") }
+    if int_at(p, 4) >= nova.protocol.MAX_SUBAGENTS_PER_THREAD { fail .InvalidInput("maximum active subagents reached") }
+    nova.protocol.child_subagent_path(path, int_at(p, 3) + 1)
+}
+
+/// Creates a subagent that hasn't started, with `p.initial_prompt` as its editable prompt.
+pub fn create_subagent_draft(p: nova.protocol.ThreadCreateParams) -> nova.protocol.Thread needs { Db } fails { Error } {
+    let draft = SubagentState { parent_thread_id: p.parent_thread_id.clone(), prompt: p.initial_prompt.clone() }
+    create_thread_with(nova.protocol.ThreadCreateParams { kind: .Subagent, captain_id: "", ..p.clone() }, .Some(draft))?
+}
+
+/// Stores a draft's prompt, title, provider, model, effort and permission mode.
+pub fn revise_subagent_draft(t: nova.protocol.Thread, prompt: str) -> nova.protocol.Thread needs { Db } fails { Error } {
+    let at = now_ns()
+    let done = write_all([
+        sql"UPDATE subagent_states SET prompt=$prompt,updated_at=$at WHERE thread_id=${t.id} AND started_at IS NULL",
+        sql"UPDATE threads SET title=${t.title},provider_id=${t.provider_id},model_id=${t.model_id},effort=${t.effort.text()},permission_mode=${t.permission_mode.text()},updated_at=$at WHERE id=${t.id} AND changes()=1",
+    ])?
+    if done[0].rows != 1 { fail .InvalidInput("only drafts can be revised") }
+    get_thread(t.id)?
+}
+
+/// The writes that start a draft, to commit with its first prompt and run.
+pub fn subagent_start_projections(t: nova.protocol.Thread, d: SubagentState, at: nova.protocol.Time) -> Vec<sql.Query> {
+    let ns = at.unix_nanos()
+    let out: Vec<sql.Query> = [
+        sql"UPDATE subagent_states SET placement=${d.placement.text()},shared_workspace_thread_id=${d.shared_workspace_thread_id},stack_on_thread_id=${d.stack_on_thread_id},base_branch=${d.base_branch},started_at=$ns,rest_state='idle',updated_at=$ns WHERE thread_id=${t.id} AND started_at IS NULL",
+        sql"UPDATE threads SET worktree_path=${t.worktree_path},worktree_mode=${t.worktree_mode},branch=${t.branch} WHERE id=${t.id}",
+    ]
+    if d.placement == .Fresh { out.push(sql"INSERT INTO subagent_publications(thread_id,repo_full_name) VALUES(${t.id},${d.repo_full_name})") }
+    out
+}
+
+/// Makes sure a subagent can record what it published, and to which repository if that's not known.
+pub fn ensure_subagent_publication(id: str, repo_full_name: str) needs { Db } fails { Error } {
+    let _ = write(sql"INSERT INTO subagent_publications(thread_id,repo_full_name) VALUES($id,$repo_full_name)
+			ON CONFLICT(thread_id) DO UPDATE SET repo_full_name=CASE WHEN repo_full_name='' THEN excluded.repo_full_name ELSE repo_full_name END")?
+}
+
+/// Records what a subagent pushed. Without `pr` the one stored before stays.
+pub fn record_subagent_publication(id: str, sha: str, pr: Option<nova.protocol.PullRequest>) needs { Db } fails { Error } {
+    let _ = write(sql"UPDATE subagent_publications SET pushed_sha=$sha,pull_request_json=COALESCE(${null_json(pr)},pull_request_json) WHERE thread_id=$id")?
+}
+
+/// What a subagent's ended run writes. The report is deferred first and released in the same
+/// transaction, so a parent that ends at the same time never sees it idle without a report.
+priv fn subagent_run_end(thread_id: str, run_id: str, status: nova.protocol.RunStatus, error: str, at: i64) -> Vec<sql.Query> {
+    if status is .Interrupted | .Aborted {
+        return [sql"UPDATE subagent_states SET rest_state='idle',deferred_report_at=NULL,report_at=NULL,report_status='',report_error='',updated_at=$at
+ WHERE thread_id=$thread_id AND started_at IS NOT NULL AND EXISTS(SELECT 1 FROM threads WHERE id=$thread_id AND active_run_id='')"]
+    }
+    let rest = if status == .Failed { "idle" } else { "done" }
+    [
+        sql"UPDATE subagent_states SET rest_state=$rest,report_run_id=$run_id,report_status=${status.text()},report_error=$error,report_released_by_run_id='',report_at=NULL,deferred_report_at=$at,updated_at=$at
+ WHERE thread_id=$thread_id AND started_at IS NOT NULL AND EXISTS(SELECT 1 FROM threads WHERE id=$thread_id AND active_run_id='' AND archived=0 AND captain_id IS NULL)",
+        subagent_report_release(thread_id, run_id, at),
+    ]
+}
+
+priv fn subagent_report_release(id: str, run_id: str, at: i64) -> sql.Query {
+    sql"${subagent_tree(id)}UPDATE subagent_states SET report_at=deferred_report_at,deferred_report_at=NULL,
+ report_released_by_run_id=COALESCE(NULLIF($run_id,''),report_run_id),updated_at=$at
+ WHERE thread_id=$id AND deferred_report_at IS NOT NULL
+ AND EXISTS(SELECT 1 FROM threads WHERE id=$id AND archived=0 AND active_run_id='' AND status<>'working' AND captain_id IS NULL)
+ AND NOT EXISTS(SELECT 1 FROM tree WHERE busy OR unread)"
+}
+
+/// Releases a subagent's deferred report unless something below it still works or has an unread one.
+pub fn release_subagent_report(id: str, run_id: str) needs { Db } fails { Error } { let _ = write(subagent_report_release(id, run_id, now_ns()))? }
+
+/// Releases what can be released, deepest first, and returns the idle parents with unread reports.
+pub fn recover_subagent_reports() -> Vec<str> needs { Db } fails { Error } {
+    for r in read(sql"SELECT thread_id FROM subagent_states WHERE deferred_report_at IS NOT NULL ORDER BY length(path) DESC")? { release_subagent_report(text_at(r, 0), "")? }
+    let rows = read(sql"SELECT DISTINCT s.parent_thread_id FROM subagent_states s JOIN threads p ON p.id=s.parent_thread_id JOIN threads c ON c.id=s.thread_id
+ WHERE s.report_at IS NOT NULL AND c.archived=0 AND p.archived=0 AND p.active_run_id='' AND p.status NOT IN ('working','waiting') AND p.subagent_report_turns<${nova.protocol.MAX_SUBAGENT_REPORT_TURNS}")?
+    [text_at(r, 0) for r in rows]
+}
+
+/// The unread reports for `parent`, oldest first. Only the thread, snippet and report fields are set.
+pub fn pending_subagent_reports(parent: str) -> Vec<SubagentState> needs { Db } fails { Error } {
+    let rows = read(sql"SELECT s.thread_id,s.report_run_id,s.report_status,s.report_error,s.report_at,COALESCE((SELECT snippet FROM subagent_peers WHERE thread_id=s.thread_id),'') FROM subagent_states s
+ JOIN threads c ON c.id=s.thread_id JOIN threads p ON p.id=s.parent_thread_id
+ WHERE s.parent_thread_id=$parent AND s.report_at IS NOT NULL AND c.archived=0 AND c.captain_id IS NULL
+ AND c.kind='subagent' AND p.archived=0 AND p.subagent_report_turns<${nova.protocol.MAX_SUBAGENT_REPORT_TURNS} ORDER BY s.report_at,s.path")?
+    let out: Vec<SubagentState> = []
+    for r in rows {
+        out.push(SubagentState {
+            thread_id: text_at(r, 0),
+            report_run_id: text_at(r, 1),
+            report_status: nova.protocol.RunStatus.from_text(text_at(r, 2)),
+            report_error: text_at(r, 3),
+            report_at: opt_time_at(r, 4),
+            snippet: text_at(r, 5),
+        })
+    }
+    out
+}
+
+/// The writes that mark `reports` as read, to commit with the parent's turn that carries them.
+pub fn subagent_wake_projections(parent: str, reports: Vec<SubagentState>, at: nova.protocol.Time) -> Vec<sql.Query> {
+    let out: Vec<sql.Query> = [sql"UPDATE threads SET subagent_report_turns=subagent_report_turns+1 WHERE id=$parent"]
+    for r in reports {
+        out.push(sql"UPDATE subagent_states SET report_at=NULL,updated_at=${at.unix_nanos()} WHERE thread_id=${r.thread_id} AND parent_thread_id=$parent AND report_run_id=${r.report_run_id} AND report_at=${null_time(r.report_at)}")
+    }
+    out
+}
+
+/// The active subagent below `parent` with the id `ref` or the path `path`.
+pub fn find_subagent(parent: str, ref: str, path: str) -> nova.protocol.Thread needs { Db } fails { Error } {
+    let row = read_first(sql"${subagent_tree(parent)}SELECT tree.id FROM tree JOIN subagent_states s ON s.thread_id=tree.id WHERE tree.id=$ref OR s.path=$path LIMIT 1")?
+    let .Some(r) = row else { fail .NotFound("no descendant subagent ${nova.protocol.go_quoted(ref)}") }
+    get_thread(text_at(r, 0))?
+}

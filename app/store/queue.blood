@@ -1,0 +1,81 @@
+/// Messages queued behind a thread's running turn.
+namespace nova.store
+
+priv fn queued_from_row(r: sql.Record) -> nova.protocol.QueuedMessage {
+    nova.protocol.QueuedMessage {
+        id: text_at(r, 0),
+        thread_id: text_at(r, 1),
+        text: text_at(r, 2),
+        attachments: thread_list_at(r, 3),
+        mode: text_at(r, 4),
+        position: int_at(r, 5),
+        created_at: time_at(r, 6),
+    }
+}
+
+/// Appends a message to its thread's queue. Does nothing if its id is already queued.
+pub fn enqueue_message(qm: nova.protocol.QueuedMessage) -> nova.protocol.QueuedMessage needs { Db } fails { Error } { queue_push(qm, "")? }
+
+/// [[enqueue_message]], but fails with `Conflict` unless `run_id` is still the thread's active run.
+/// A turn that settles clears its run before it takes from the queue, so a retry can't add an item
+/// again that was already taken.
+pub fn enqueue_message_for_run(qm: nova.protocol.QueuedMessage, run_id: str) -> nova.protocol.QueuedMessage needs { Db } fails { Error } {
+    if run_id.is_empty() { fail .InvalidInput("runId is required") }
+    queue_push(qm, run_id)?
+}
+
+priv fn queue_push(given: nova.protocol.QueuedMessage, run_id: str) -> nova.protocol.QueuedMessage needs { Db } fails { Error } {
+    if given.thread_id.is_empty() { fail .InvalidInput("threadId is required") }
+    if thread_trim(given.text).is_empty() && given.attachments.is_empty() { fail .InvalidInput("text or attachment is required") }
+    let qm = given.clone()
+    if qm.id.is_empty() { qm.id = new_id("qm_")? }
+    if qm.mode.is_empty() { qm.mode = "queue" }
+    if qm.created_at.is_zero() { qm.created_at = now() }
+    qm.position = with_write(|w: Writer| -> i64 {
+        if !run_id.is_empty() {
+            let row = w.read_first(sql"SELECT active_run_id FROM threads WHERE id = ${qm.thread_id}")?
+            let active = if row is .Some(r) { text_at(r, 0) } else { "" }
+            if active != run_id { fail Error.Conflict("run $run_id is no longer active") }
+        }
+        let position = w.read_int(sql"SELECT COALESCE(MAX(position), -1) + 1 FROM queued_messages WHERE thread_id = ${qm.thread_id}")?
+        let _ = w.write(sql"INSERT INTO queued_messages (id, thread_id, text, attachments_json, mode, position, created_at) VALUES (${qm.id}, ${qm.thread_id}, ${qm.text}, ${thread_list_json(qm.attachments)}, ${qm.mode}, $position, ${time_ns(qm.created_at)}) ON CONFLICT(id) DO NOTHING")?
+        position
+    })?
+    qm
+}
+
+pub fn list_queued_messages(thread_id: str) -> Vec<nova.protocol.QueuedMessage> needs { Db } fails { Error } {
+    let rows = read(sql"SELECT id, thread_id, text, attachments_json, mode, position, created_at
+		FROM queued_messages WHERE thread_id = $thread_id ORDER BY position ASC, created_at ASC")?
+    [queued_from_row(r) for r in rows]
+}
+
+/// Takes the first message off a thread's queue.
+pub fn dequeue_next_message(thread_id: str) -> Option<nova.protocol.QueuedMessage> needs { Db } fails { Error } {
+    with_write(|w: Writer| -> Option<nova.protocol.QueuedMessage> {
+        let row = w.read_first(sql"SELECT id, thread_id, text, attachments_json, mode, position, created_at
+			FROM queued_messages WHERE thread_id = $thread_id ORDER BY position ASC, created_at ASC LIMIT 1")?
+        let .Some(r) = row else { return .None }
+        let qm = queued_from_row(r)
+        let _ = w.write(sql"DELETE FROM queued_messages WHERE id = ${qm.id}")?
+        .Some(qm)
+    })?
+}
+
+pub fn delete_queued_message(thread_id: str, item_id: str) needs { Db } fails { Error } {
+    thread_found(write(sql"DELETE FROM queued_messages WHERE id = $item_id AND thread_id = $thread_id")?)?
+}
+
+/// Moves a queued message to the front.
+pub fn promote_queued_message(thread_id: str, item_id: str) needs { Db } fails { Error } {
+    with_write(|w: Writer| -> () {
+        let ids: Vec<str> = [item_id.clone()]
+        let found = false
+        for r in w.read(sql"SELECT id FROM queued_messages WHERE thread_id = $thread_id ORDER BY position ASC, created_at ASC")? {
+            let id = text_at(r, 0)
+            if id == item_id { found = true } else { ids.push(id) }
+        }
+        if !found { fail Error.NotFound("") }
+        for i in 0..ids.len() { let _ = w.write(sql"UPDATE queued_messages SET position = $i WHERE id = ${ids[i]}")? }
+    })?
+}

@@ -1,0 +1,107 @@
+namespace nova.store
+
+priv fn test_inputs(labels: Vec<str>) -> Vec<nova.protocol.ReplyActionInput> {
+    [nova.protocol.ReplyActionInput { label: l.clone(), prompt: "do $l", target: .Thread } for l in labels]
+}
+
+test "reply actions: input is checked and tidied" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let t = test_thread("reply actions")?.id
+        let a = create_reply_actions(t, "msg_1", "run_1", [nova.protocol.ReplyActionInput {
+            label: "  Run \n the\ttests  ",
+            prompt: "\n  run go test  \n",
+            target: .Subagent,
+            model_id: " claude-opus-5-5 ",
+            cwd: " /tmp/repo ",
+        }])?[0].clone()
+        assert a.id.starts_with("act_") && a.label == "Run the tests" && a.prompt == "run go test" && a.model_id == "claude-opus-5-5" && a.cwd == "/tmp/repo"
+        assert a.state == .Ready && a.thread_id == t && a.message_id == "msg_1" && a.run_id == "run_1" && get_reply_action(a.id)? == a
+
+        let ok = nova.protocol.ReplyActionInput { label: "ok", prompt: "ok", target: .Thread }
+        let bad: Vec<Vec<nova.protocol.ReplyActionInput>> = [
+            [],
+            test_inputs(["$i" for i in 0..13]),
+            [nova.protocol.ReplyActionInput { label: " \t ", ..ok.clone() }],
+            [nova.protocol.ReplyActionInput { label: std.text.repeat("é", 81), ..ok.clone() }],
+            [nova.protocol.ReplyActionInput { prompt: "  ", ..ok.clone() }],
+            [nova.protocol.ReplyActionInput { prompt: std.text.repeat("x", 32001), ..ok.clone() }],
+            [nova.protocol.ReplyActionInput { target: .Unknown("tab"), ..ok.clone() }],
+            [ok.clone(), nova.protocol.ReplyActionInput { target: .Unknown(""), ..ok.clone() }],
+        ]
+        for inputs in bad { assert (try create_reply_actions(t, "", "", inputs)).err() is .Some(.InvalidInput(_)) }
+        assert (try create_reply_actions(t, "", "", bad[6])).err() == .Some(.InvalidInput("invalid reply action target \"tab\""))
+        assert create_reply_actions(t, "", "", [nova.protocol.ReplyActionInput { label: std.text.repeat("é", 80), ..ok.clone() }])?.len() == 1
+        assert (try create_reply_actions("", "", "", test_inputs(["a"]))).err() is .Some(.InvalidInput(_))
+        assert (try create_reply_actions("thr_missing", "", "", test_inputs(["a"]))).err() == .Some(.NotFound(""))
+        assert (try get_reply_action("act_missing")).err() == .Some(.NotFound(""))
+    }
+}
+
+test "reply actions: ordinals go on per message, up to 200 per thread" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let t = test_thread("t")?.id
+        assert [a.ordinal for a in create_reply_actions(t, "msg_1", "", test_inputs(["a", "b"]))?] == [0, 1]
+        assert create_reply_actions(t, "msg_1", "", test_inputs(["c"]))?[0].ordinal == 2
+        assert create_reply_actions(t, "msg_2", "", test_inputs(["x"]))?[0].ordinal == 0
+        assert [a.label.clone() for a in list_reply_actions(t, "msg_1")?] == ["a", "b", "c"]
+        assert list_reply_actions(t, "")?.len() == 4
+        for _ in 0..16 { let _ = create_reply_actions(t, "msg_3", "", test_inputs(["f" for _ in 0..12]))? }
+        let _ = create_reply_actions(t, "msg_3", "", test_inputs(["f" for _ in 0..4]))?
+        assert (try create_reply_actions(t, "msg_4", "", test_inputs(["over"]))).err() == .Some(.InvalidInput("a thread holds at most 200 reply actions"))
+        // Another thread has its own, and deleting one takes its actions along.
+        let keep = test_thread("keep")?.id
+        let _ = create_reply_actions(keep, "msg_1", "", test_inputs(["b"]))?
+        delete_thread(t)?
+        assert list_reply_actions(t, "")?.is_empty() && list_reply_actions(keep, "")?.len() == 1
+    }
+}
+
+test "reply actions: started is final and every change is newer" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let created = create_reply_actions(test_thread("t")?.id, "msg_1", "", test_inputs(["a", "b"]))?
+        let (a, b) = (created[0].clone(), created[1].clone())
+        let at = nova.protocol.Time.from_unix(1_800_000_000)
+        let started = mark_reply_action_started(a.id, "thr_child_a", at)?
+        assert started.state == .Started && started.started_thread_id == "thr_child_a" && started.started_at == .Some(at) && started.updated_at > a.updated_at
+        assert mark_reply_action_started(a.id, "thr_child_other", now())? == started
+        assert mark_reply_action_failed(a.id, "late failure")? == started
+
+        let failed = mark_reply_action_failed(b.id, "  ${std.text.repeat("é", 400)}  ")?
+        assert failed.state == .Failed && failed.error == std.text.repeat("é", 300) && failed.updated_at > b.updated_at
+        // Even when the clock is behind the last change.
+        let _ = write(sql"UPDATE reply_actions SET updated_at = 4000000000000000000 WHERE id = ${b.id}")?
+        let again = mark_reply_action_failed(b.id, "second")?
+        assert again.error == "second" && again.updated_at.unix_nanos() == 4000000000000000001
+        let done = mark_reply_action_started(b.id, "thr_child_b", at)?
+        assert done.state == .Started && done.error == "" && nova.protocol.reply_action_supersedes(done, again) && !nova.protocol.reply_action_supersedes(again, done)
+        assert (try mark_reply_action_started("act_missing", "thr_x", at)).err() == .Some(.NotFound(""))
+        assert (try mark_reply_action_failed("act_missing", "x")).err() == .Some(.NotFound(""))
+        assert (try mark_reply_action_started(b.id, "", at)).err() == .Some(.InvalidInput("startedThreadId is required"))
+    }
+}
+
+test "reply actions: a page of messages carries them" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let t = test_thread("t")?.id
+        let roles: Vec<(str, str, nova.protocol.MessageRole)> = [("msg_user", "", .User), ("msg_a1", "run_1", .Assistant), ("msg_a2", "run_1", .Assistant)]
+        for i in 0..roles.len() {
+            let (id, run_id, role) = roles[i].clone()
+            let _ = create_message(nova.protocol.Message { id, thread_id: t.clone(), run_id, role, created_at: nova.protocol.Time.from_unix(100 + i.to_i64()) })?
+        }
+        let by_message = create_reply_actions(t, "msg_a1", "run_1", test_inputs(["one", "two"]))?
+        // The reply isn't stored under its own id yet, so the run's last reply gets it.
+        let by_run = create_reply_actions(t, "msg_unflushed", "run_1", test_inputs(["run"]))?
+        let orphan = create_reply_actions(t, "msg_gone", "run_gone", test_inputs(["orphan"]))?
+        let page = list_messages(nova.protocol.MessageListParams { thread_id: t.clone() })?
+        let ids = [[a.id.clone() for a in m.actions] for m in page.messages.items]
+        assert ids == [[], [by_message[0].id.clone(), by_message[1].id.clone()], [by_run[0].id.clone()]]
+        assert [a.id.clone() for a in page.reply_actions] == [by_message[0].id.clone(), by_message[1].id.clone(), by_run[0].id.clone(), orphan[0].id.clone()]
+        let older = list_messages(nova.protocol.MessageListParams { thread_id: t.clone(), before_id: "msg_a1" })?
+        assert older.messages.items.len() == 1 && older.messages.items[0].actions.is_empty() && older.reply_actions.len() == 4
+        // Actions of a message version that isn't active are left out.
+        let loose = create_reply_actions(t, "", "", test_inputs(["loose"]))?
+        let _ = write(sql"UPDATE messages SET is_active = 0 WHERE id = 'msg_a1'")?
+        let left = list_messages(nova.protocol.MessageListParams { thread_id: t.clone() })?.reply_actions
+        assert [a.id.clone() for a in left] == [by_run[0].id.clone(), orphan[0].id.clone(), loose[0].id.clone()]
+    }
+}

@@ -1,0 +1,195 @@
+/// Buttons an agent attached to its replies.
+namespace nova.store
+
+priv const REPLY_ACTIONS_PER_CALL: u64 = 12
+priv const REPLY_ACTIONS_PER_THREAD: i64 = 200
+priv const REPLY_ACTION_LABEL_CHARS: u64 = 80
+priv const REPLY_ACTION_PROMPT_CHARS: u64 = 32000
+priv const REPLY_ACTION_ERROR_CHARS: u64 = 300
+
+priv fn reply_action_cols() -> sql.Query {
+    sql"id, thread_id, message_id, run_id, ordinal, label, prompt, target, model_id, cwd,
+	state, started_thread_id, started_at, error, created_at, updated_at"
+}
+
+priv fn reply_action_from_row(r: sql.Record) -> nova.protocol.ReplyAction {
+    nova.protocol.ReplyAction {
+        id: text_at(r, 0),
+        thread_id: text_at(r, 1),
+        message_id: text_at(r, 2),
+        run_id: text_at(r, 3),
+        ordinal: int_at(r, 4),
+        label: text_at(r, 5),
+        prompt: text_at(r, 6),
+        target: nova.protocol.ReplyActionTarget.from_text(text_at(r, 7)),
+        model_id: text_at(r, 8),
+        cwd: text_at(r, 9),
+        state: nova.protocol.ReplyActionState.from_text(text_at(r, 10)),
+        started_thread_id: text_at(r, 11),
+        started_at: opt_time_at(r, 12),
+        error: text_at(r, 13),
+        created_at: time_at(r, 14),
+        updated_at: time_at(r, 15),
+    }
+}
+
+/// `s` with each run of white space as one space, and none around it.
+priv fn reply_action_one_line(s: str) -> str {
+    let out: str = ""
+    let gap = false
+    for c in s.chars() {
+        if nova.protocol.is_space(c) {
+            gap = !out.is_empty()
+        } else {
+            if gap { out.push(" ") }
+            gap = false
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+priv fn reply_action_checked(given: nova.protocol.ReplyActionInput) -> nova.protocol.ReplyActionInput fails { Error } {
+    let label = reply_action_one_line(given.label)
+    if label.is_empty() { fail .InvalidInput("reply action label is required") }
+    if std.text.char_count(label) > REPLY_ACTION_LABEL_CHARS { fail .InvalidInput("reply action label exceeds $REPLY_ACTION_LABEL_CHARS characters") }
+    let prompt = thread_trim(given.prompt)
+    if prompt.is_empty() { fail .InvalidInput("reply action prompt is required") }
+    if std.text.char_count(prompt) > REPLY_ACTION_PROMPT_CHARS { fail .InvalidInput("reply action prompt exceeds $REPLY_ACTION_PROMPT_CHARS characters") }
+    if !given.target.valid() { fail .InvalidInput("invalid reply action target ${nova.protocol.go_quoted(given.target.text())}") }
+    nova.protocol.ReplyActionInput { label, prompt, target: given.target.clone(), model_id: thread_trim(given.model_id), cwd: thread_trim(given.cwd) }
+}
+
+/// Attaches 1 to 12 actions to a reply, after those it already has. The message or run doesn't have
+/// to be stored yet. A thread holds at most 200.
+pub fn create_reply_actions(thread_id: str, message_id: str, run_id: str, inputs: Vec<nova.protocol.ReplyActionInput>) -> Vec<nova.protocol.ReplyAction> needs { Db } fails { Error } {
+    if thread_id.is_empty() { fail .InvalidInput("threadId is required") }
+    if inputs.is_empty() || inputs.len() > REPLY_ACTIONS_PER_CALL { fail .InvalidInput("reply actions must number 1 to $REPLY_ACTIONS_PER_CALL") }
+    let checked: Vec<nova.protocol.ReplyActionInput> = []
+    for given in inputs { checked.push(reply_action_checked(given)?) }
+    with_write(|w: Writer| -> Vec<nova.protocol.ReplyAction> {
+        let row = w.read_first(sql"SELECT
+			(SELECT COUNT(*) FROM threads WHERE id = $thread_id),
+			(SELECT COUNT(*) FROM reply_actions WHERE thread_id = $thread_id),
+			(SELECT COALESCE(MAX(ordinal), -1) FROM reply_actions WHERE thread_id = $thread_id AND message_id = $message_id)")?
+        let .Some(r) = row else { fail Error.NotFound("") }
+        if int_at(r, 0) == 0 { fail Error.NotFound("") }
+        if int_at(r, 1) + checked.len().to_i64() > REPLY_ACTIONS_PER_THREAD { fail Error.InvalidInput("a thread holds at most $REPLY_ACTIONS_PER_THREAD reply actions") }
+        let ordinal = int_at(r, 2)
+        let at = now()
+        let at_ns = time_ns(at)
+        let out: Vec<nova.protocol.ReplyAction> = []
+        for given in checked {
+            ordinal += 1
+            let a = nova.protocol.ReplyAction {
+                id: new_id("act_")?,
+                thread_id: thread_id.clone(),
+                message_id: message_id.clone(),
+                run_id: run_id.clone(),
+                ordinal,
+                label: given.label.clone(),
+                prompt: given.prompt.clone(),
+                target: given.target.clone(),
+                model_id: given.model_id.clone(),
+                cwd: given.cwd.clone(),
+                state: .Ready,
+                created_at: at,
+                updated_at: at,
+            }
+            let _ = w.write(sql"INSERT INTO reply_actions (${reply_action_cols()})
+					VALUES (${a.id}, ${a.thread_id}, ${a.message_id}, ${a.run_id}, ${a.ordinal}, ${a.label}, ${a.prompt}, ${a.target.text()}, ${a.model_id}, ${a.cwd}, ${a.state.text()}, '', NULL, '', $at_ns, $at_ns)")?
+            out.push(a)
+        }
+        out
+    })?
+}
+
+priv fn reply_action_query(id: str) -> sql.Query { sql"SELECT ${reply_action_cols()} FROM reply_actions WHERE id = $id" }
+
+pub fn get_reply_action(id: str) -> nova.protocol.ReplyAction needs { Db } fails { Error } {
+    let .Some(r) = read_first(reply_action_query(id))? else { fail .NotFound("") }
+    reply_action_from_row(r)
+}
+
+priv fn reply_action_in(w: Writer, id: str) -> nova.protocol.ReplyAction needs { Db } fails { Error } {
+    let .Some(r) = w.read_first(reply_action_query(id))? else { fail .NotFound("") }
+    reply_action_from_row(r)
+}
+
+/// A thread's actions, or only one message's when `message_id` isn't empty, oldest first.
+pub fn list_reply_actions(thread_id: str, message_id: str) -> Vec<nova.protocol.ReplyAction> needs { Db } fails { Error } {
+    if thread_id.is_empty() { fail .InvalidInput("threadId is required") }
+    let only = if message_id.is_empty() { sql.frag("") } else { sql" AND message_id = $message_id" }
+    let rows = read(sql"SELECT ${reply_action_cols()} FROM reply_actions WHERE thread_id = $thread_id$only ORDER BY created_at, ordinal, id")?
+    [reply_action_from_row(r) for r in rows]
+}
+
+/// A thread's actions without those of a message version that isn't active.
+priv fn list_active_reply_actions(thread_id: str) -> Vec<nova.protocol.ReplyAction> needs { Db } fails { Error } {
+    let rows = read(sql"SELECT ${reply_action_cols()} FROM reply_actions
+		WHERE thread_id = $thread_id
+		  AND (message_id = '' OR NOT EXISTS (
+		      SELECT 1 FROM messages m WHERE m.id = reply_actions.message_id AND m.is_active = 0
+		  ))
+		ORDER BY created_at, ordinal, id")?
+    [reply_action_from_row(r) for r in rows]
+}
+
+@derive(Eq, Show)
+priv enum ReplyActionStep {
+    Start { thread_id: str, at: nova.protocol.Time },
+    Fail(str),
+}
+
+/// Records the thread that pressing an action started, and clears its error. One that already
+/// started is returned as it is.
+pub fn mark_reply_action_started(id: str, started_thread_id: str, started_at: nova.protocol.Time) -> nova.protocol.ReplyAction needs { Db } fails { Error } {
+    if started_thread_id.is_empty() { fail .InvalidInput("startedThreadId is required") }
+    reply_action_step(id, .Start { thread_id: started_thread_id.clone(), at: started_at })?
+}
+
+/// Records why an action could not start, cut to 300 characters. One that already started is
+/// returned as it is.
+pub fn mark_reply_action_failed(id: str, message: str) -> nova.protocol.ReplyAction needs { Db } fails { Error } {
+    let text = thread_trim(message)
+    let kept: str = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == REPLY_ACTION_ERROR_CHARS { break }
+        kept.push_char(c)
+        n += 1
+    }
+    reply_action_step(id, .Fail(kept))?
+}
+
+/// `updated_at` always increases, so a client that merges snapshots takes the newer one.
+priv fn reply_action_step(id: str, step: ReplyActionStep) -> nova.protocol.ReplyAction needs { Db } fails { Error } {
+    let after: Result<nova.protocol.ReplyAction, Error> = with_write(|w: Writer| -> Result<nova.protocol.ReplyAction, Error> {
+        let cur = reply_action_in(w, id)?
+        if cur.state == .Started { return .Ok(cur) }
+        let at = std.num.max(now_ns(), time_ns(cur.updated_at) + 1)
+        let _ = w.write(match step {
+            .Start { thread_id, at: started } => sql"UPDATE reply_actions SET state = ${"started"}, started_thread_id = $thread_id, started_at = ${time_ns(started)}, error = '', updated_at = $at
+				WHERE id = $id",
+            .Fail(message) => sql"UPDATE reply_actions SET state = ${"failed"}, error = $message, updated_at = $at WHERE id = $id",
+        })?
+        // The original keeps the update when it can't be read back.
+        try reply_action_in(w, id)
+    })?
+    after?
+}
+
+/// Puts each action on its message, or on the last reply of its run when that message isn't here.
+priv fn attach_reply_actions(mut messages: Vec<nova.protocol.Message>, actions: Vec<nova.protocol.ReplyAction>) {
+    let by_id: Map<str, u64> = Map.new()
+    let last_of_run: Map<str, u64> = Map.new()
+    for i in 0..messages.len() {
+        by_id.insert(messages[i].id.clone(), i)
+        if messages[i].role == .Assistant && !messages[i].run_id.is_empty() { last_of_run.insert(messages[i].run_id.clone(), i) }
+    }
+    for a in actions {
+        let at: Option<u64> = if a.message_id.is_empty() { .None } else { by_id.lookup(a.message_id) }
+        if at is .None && !a.run_id.is_empty() { at = last_of_run.lookup(a.run_id) }
+        if at is .Some(i) { messages[i].actions.push(a.clone()) }
+    }
+}

@@ -1,0 +1,82 @@
+/// Subagents that run on another host. The coordinator keeps their path, permission ceiling and
+/// report budget; the peer has the workspace, the provider's session and the messages.
+namespace nova.store
+
+/// Creates the coordinator's draft of a subagent for another host, in the peer's project `project`.
+pub fn create_outbound_draft(p: nova.protocol.ThreadCreateParams, project: str) -> nova.protocol.Thread needs { Db } fails { Error } {
+    let draft = SubagentState { parent_thread_id: p.parent_thread_id.clone(), prompt: p.initial_prompt.clone(), remote: true, remote_project_id: project.clone() }
+    create_thread_with(p, .Some(draft))?
+}
+
+/// Creates the peer's copy of a draft, under the same id. Its parent has no row here, so only the
+/// lifecycle row names it.
+pub fn import_subagent_draft(t: nova.protocol.Thread) -> nova.protocol.Thread needs { Db } fails { Error } {
+    let .Some(a) = t.subagent else { fail .InvalidInput("subagent is required") }
+    create_thread_with(nova.protocol.ThreadCreateParams {
+        kind: .Subagent,
+        title: t.title.clone(),
+        project_id: t.project_id.clone(),
+        provider_id: t.provider_id.clone(),
+        model_id: t.model_id.clone(),
+        effort: t.effort.clone(),
+        speed: t.speed.clone(),
+        permission_mode: t.permission_mode.clone(),
+    }, .Some(SubagentState { thread_id: t.id.clone(), parent_thread_id: t.parent_thread_id.clone(), prompt: a.prompt.clone(), path: a.path.clone() }))?
+}
+
+/// Deletes an imported draft whose placement failed. Keeps one that started before a disconnect.
+pub fn discard_imported_draft(id: str) needs { Db } fails { Error } {
+    let _ = write(sql"DELETE FROM threads WHERE id=$id AND parent_thread_id IS NULL
+		AND EXISTS (SELECT 1 FROM subagent_states WHERE thread_id=threads.id AND started_at IS NULL)")?
+}
+
+/// Marks the report from `at` as read.
+pub fn acknowledge_peer_report(id: str, at: nova.protocol.Time) needs { Db } fails { Error } {
+    let _ = write(sql"UPDATE subagent_states SET report_at=NULL,updated_at=${now_ns()}
+		WHERE thread_id=$id AND report_at=${at.unix_nanos()}")?
+}
+
+/// The peer's project that an outbound subagent runs in.
+pub fn peer_project(id: str) -> str needs { Db } fails { Error } {
+    let .Some(r) = read_first(sql"SELECT project_id FROM subagent_peers WHERE thread_id=$id")? else { fail .NotFound("") }
+    text_at(r, 0)
+}
+
+/// The outbound subagents to keep watching.
+pub fn active_peer_subagents() -> Vec<str> needs { Db } fails { Error } {
+    [text_at(r, 0) for r in read(sql"SELECT thread_id FROM subagent_peers p JOIN threads t ON t.id=p.thread_id WHERE active=1 AND t.archived=0")?]
+}
+
+/// Applies a peer's snapshot, and its report unless that was seen before: a poll that is repeated
+/// after a disconnect must not bring back a report that was read. Returns whether this made an
+/// active subagent inactive.
+pub fn sync_peer_subagent(t: nova.protocol.Thread, d: SubagentState, snippet: str) -> bool needs { Db } fails { Error } {
+    let .Some(a) = t.subagent else { fail .InvalidInput("subagent is required") }
+    let summary = nova.protocol.encode(a)
+    let active = a.status == .Working || a.status == .Waiting || d.deferred_report_at.is_some()
+    let reported = null_time(d.report_at)
+    let at = now_ns()
+    with_write(|w: Writer| -> bool {
+        let row = w.read_first(sql"SELECT active FROM subagent_peers WHERE thread_id=${t.id}")?
+        let was_active = if row is .Some(r) { bool_at(r, 0) } else { false }
+        let _ = w.write(sql"UPDATE threads SET status=${t.status.text()},active_run_id=${t.active_run_id},permission_mode=${t.permission_mode.text()},branch=${t.branch},updated_at=$at WHERE id=${t.id}")?
+        let _ = w.write(sql"UPDATE subagent_states SET placement=${a.placement.text()},started_at=${null_time(d.started_at)},base_branch=${a.base_branch},stack_on_thread_id=${a.stack_on_thread_id},rest_state=${d.rest_state.text()},updated_at=$at WHERE thread_id=${t.id}")?
+        if d.report_at.is_some() {
+            let _ = w.write(sql"UPDATE subagent_states SET report_at=$reported,report_run_id=${d.report_run_id},report_released_by_run_id=${d.report_released_by_run_id},report_status=${d.report_status.text()},report_error=${d.report_error}
+ WHERE thread_id=${t.id} AND (SELECT observed_at FROM subagent_peers WHERE thread_id=${t.id}) IS NOT $reported")?
+        }
+        let _ = w.write(sql"UPDATE subagent_peers SET active=$active,summary_json=$summary,snippet=CASE WHEN $reported IS NULL THEN snippet ELSE $snippet END,observed_at=COALESCE($reported,observed_at) WHERE thread_id=${t.id}")?
+        was_active && !active
+    })?
+}
+
+pub fn set_peer_active(id: str, active: bool) needs { Db } fails { Error } { let _ = write(sql"UPDATE subagent_peers SET active=$active WHERE thread_id=$id")? }
+
+/// The outbound subagents on a host that started or are being started.
+pub fn peer_subagents_by_host(host_id: str) -> Vec<str> needs { Db } fails { Error } {
+    let rows = read(sql"SELECT p.thread_id FROM subagent_peers p
+		JOIN threads t ON t.id=p.thread_id
+		JOIN subagent_states s ON s.thread_id=p.thread_id
+		WHERE t.host_id=$host_id AND t.archived=0 AND (s.started_at IS NOT NULL OR p.active=1)")?
+    [text_at(r, 0) for r in rows]
+}

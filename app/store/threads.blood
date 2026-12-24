@@ -1,0 +1,477 @@
+/// Threads: creating, listing, changing, archiving, deleting and forking them.
+namespace nova.store
+
+priv fn thread_cols() -> sql.Query {
+    sql"
+	t.id, t.code, t.kind, t.project_id, t.parent_thread_id, t.captain_id, t.automation_id,
+	t.title, t.title_custom, t.captain_meta_json, t.folder_id, t.pinned, t.settled, t.archived,
+	t.unread_count, t.needs_attention, t.status, t.active_run_id, t.provider_id, t.model_id,
+	t.effort, t.permission_mode, t.worktree_path, t.worktree_mode, t.branch,
+	t.diff_stat_json, t.context_usage_json, t.todos_json, t.pane_layout_json,
+	t.last_message_at, t.archived_at, t.created_at, t.updated_at, t.host_id,
+	t.speed, t.disposition, t.snoozed_until, t.cache_expires, t.last_turn_ended_at"
+}
+
+/// Go's `strings.TrimSpace`, owned.
+priv fn thread_trim(s: str) -> str { nova.protocol.trim_space(s).to_owned() }
+
+/// JSON text of a list, NULL when it's empty.
+priv fn thread_list_json<T: nova.protocol.Wire>(v: Vec<T>) -> sql.Val {
+    if v.is_empty() { .Null } else { .Text(nova.protocol.encode(v)) }
+}
+
+/// A column with a JSON list, empty when it can't be read.
+priv fn thread_list_at<T: nova.protocol.Wire>(r: sql.Record, i: u64) -> Vec<T> {
+    let items: Option<Vec<T>> = json_at(r, i)
+    items ?? []
+}
+
+/// JSON kept as text, NULL for nothing and `null`.
+priv fn thread_raw_json(text: str) -> sql.Val { if text.is_empty() || text == "null" { .Null } else { sql.text(text) } }
+
+/// Fails when a write that names one row found none.
+priv fn thread_found(c: Changed) fails { Error } { if c.rows == 0 { fail .NotFound("") } }
+
+priv fn thread_from_row(r: sql.Record) -> nova.protocol.Thread {
+    let settled = bool_at(r, 12)
+    let disposition = text_at(r, 35)
+    nova.protocol.Thread {
+        id: text_at(r, 0),
+        code: text_at(r, 1),
+        kind: nova.protocol.ThreadKind.from_text(text_at(r, 2)),
+        project_id: text_at(r, 3),
+        parent_thread_id: text_at(r, 4),
+        captain_id: text_at(r, 5),
+        automation_id: text_at(r, 6),
+        title: text_at(r, 7),
+        title_custom: bool_at(r, 8),
+        captain_meta: json_at(r, 9),
+        folder_id: text_at(r, 10),
+        pinned: bool_at(r, 11),
+        settled,
+        archived: bool_at(r, 13),
+        unread_count: int_at(r, 14),
+        needs_attention: bool_at(r, 15),
+        status: nova.protocol.ThreadStatus.from_text(text_at(r, 16)),
+        active_run_id: text_at(r, 17),
+        provider_id: text_at(r, 18),
+        model_id: text_at(r, 19),
+        effort: nova.protocol.ReasoningEffort.from_text(text_at(r, 20)),
+        permission_mode: nova.protocol.PermissionMode.from_text(text_at(r, 21)),
+        worktree_path: text_at(r, 22),
+        worktree_mode: text_at(r, 23),
+        branch: text_at(r, 24),
+        diff_stat: json_at(r, 25),
+        context_usage: json_at(r, 26),
+        todos: thread_list_at(r, 27),
+        pane_layout_json: nova.protocol.RawJson.parse(text_at(r, 28)) ?? nova.protocol.RawJson.none(),
+        last_message_at: opt_time_at(r, 29),
+        archived_at: opt_time_at(r, 30),
+        created_at: time_at(r, 31),
+        updated_at: time_at(r, 32),
+        host_id: text_at(r, 33),
+        speed: nova.protocol.ModelSpeed.from_text(text_at(r, 34)),
+        disposition: if !disposition.is_empty() { nova.protocol.ThreadDisposition.from_text(disposition) } else if settled { .Settled } else { .Open },
+        snoozed_until: opt_time_text_at(r, 36),
+        cache_expires: opt_time_text_at(r, 37),
+        last_turn_ended_at: opt_time_text_at(r, 38),
+    }
+}
+
+/// Adds what other tables say about a thread: tags, a captain's crew, a subagent's state and the
+/// error of the last failed run.
+priv fn hydrate_thread(mut t: nova.protocol.Thread) needs { Db } fails { Error } {
+    if t.kind == .Subagent && t.captain_id.is_empty() { hydrate_subagent(mut t)? }
+    t.tags = []
+    for r in read(sql"SELECT tag_id FROM thread_tags WHERE thread_id = ${t.id} ORDER BY created_at ASC")? { t.tags.push(text_at(r, 0)) }
+    if t.kind == .Captain {
+        let crew: Vec<str> = []
+        for r in read(sql"SELECT id FROM threads WHERE captain_id = ${t.id} AND archived = 0 ORDER BY created_at ASC")? { crew.push(text_at(r, 0)) }
+        let meta = t.captain_meta ?? nova.protocol.CaptainMeta {}
+        t.captain_meta = .Some(nova.protocol.CaptainMeta { crew_ids: crew, ..meta })
+    }
+    if t.status == .Error {
+        let row = read_first(sql"SELECT error FROM runs WHERE thread_id = ${t.id} AND status = 'failed' AND error != '' ORDER BY rowid DESC LIMIT 1")?
+        if row is .Some(r) { t.last_error = thread_trim(text_at(r, 0)) }
+    }
+}
+
+priv fn threads_from_rows(rows: Vec<sql.Record>) -> Vec<nova.protocol.Thread> needs { Db } fails { Error } {
+    let out: Vec<nova.protocol.Thread> = []
+    for r in rows {
+        let t = thread_from_row(r)
+        hydrate_thread(mut t)?
+        out.push(t)
+    }
+    out
+}
+
+/// Creates a thread, puts it in its folder and tags it.
+pub fn create_thread(p: nova.protocol.ThreadCreateParams) -> nova.protocol.Thread needs { Db } fails { Error } { create_thread_with(p, .None)? }
+
+/// The next free position in a folder.
+priv fn folder_next_position(w: Writer, folder_id: str) -> i64 needs { Db } fails { Error } {
+    w.read_int(sql"SELECT COALESCE(MAX(position), -1) + 1 FROM folder_items WHERE folder_id = $folder_id")?
+}
+
+priv fn folder_item_insert(folder_id: str, thread_id: str, position: i64) -> sql.Query {
+    sql"INSERT OR IGNORE INTO folder_items (folder_id, thread_id, position) VALUES ($folder_id, $thread_id, $position)"
+}
+
+/// The next `CODE-n` in a project, "" when the project is missing or has no code.
+priv fn thread_next_code(w: Writer, project_id: str) -> str needs { Db } fails { Error } {
+    if project_id.is_empty() { return "" }
+    let .Some(r) = w.read_first(sql"SELECT code FROM projects WHERE id = $project_id")? else { return "" }
+    let prefix = thread_trim(text_at(r, 0))
+    if prefix.is_empty() { return "" }
+    let n = w.read_int(sql"SELECT COUNT(*) + 1 FROM threads WHERE project_id = $project_id")?
+    "${std.text.upper(prefix)}-$n"
+}
+
+/// [[create_thread]], with the lifecycle row of a subagent draft in the same transaction.
+priv fn create_thread_with(p: nova.protocol.ThreadCreateParams, draft: Option<SubagentState>) -> nova.protocol.Thread needs { Db } fails { Error } {
+    let at = now_ns()
+    let kind = if p.kind.text().is_empty() { "thread" } else { p.kind.text() }
+    let trimmed = thread_trim(p.title)
+    let title = if trimmed.is_empty() { "New Thread" } else { trimmed }
+    let id = new_id("thr_")?
+    if draft is .Some(d) && !d.thread_id.is_empty() { id = d.thread_id.clone() }
+
+    with_write(|w: Writer| -> () {
+        let code = thread_next_code(w, p.project_id)?
+        let stmts: Vec<sql.Query> = [sql"INSERT INTO threads (
+					id, code, kind, project_id, parent_thread_id, captain_id, automation_id,
+					title, title_custom, captain_meta_json, folder_id, pinned, settled, archived,
+					unread_count, needs_attention, status, active_run_id, provider_id, model_id,
+					effort, permission_mode, worktree_path, worktree_mode, branch,
+					diff_stat_json, context_usage_json, todos_json, pane_layout_json,
+					last_message_at, archived_at, created_at, updated_at, host_id,
+					speed, disposition, snoozed_until
+				) VALUES (
+					$id, $code, $kind, ${null_text(p.project_id)}, ${null_text(p.parent_thread_id)}, ${null_text(p.captain_id)}, '',
+					$title, ${!p.title.is_empty()}, ${null_json(p.captain_meta)}, ${null_text(p.folder_id)}, 0, 0, 0,
+					0, 0, ${"idle"}, '', ${p.provider_id}, ${p.model_id},
+					${p.effort.text()}, ${p.permission_mode.text()}, ${p.worktree_path}, ${p.worktree_mode}, ${p.base_branch},
+					NULL, NULL, NULL, NULL,
+					NULL, NULL, $at, $at, ${thread_trim(p.host_id)},
+					${p.speed.text()}, ${"open"}, NULL
+				)"]
+        if draft is .Some(d) {
+            stmts.push(subagent_draft_insert(w, id, d, at)?)
+            if d.thread_id.is_empty() { stmts.push(sql"UPDATE threads SET subagent_last_index=subagent_last_index+1 WHERE id=${d.parent_thread_id}") }
+            if d.remote { stmts.push(sql"INSERT INTO subagent_peers(thread_id,project_id) VALUES($id,${d.remote_project_id})") }
+        }
+        if !p.folder_id.is_empty() { stmts.push(folder_item_insert(p.folder_id, id, folder_next_position(w, p.folder_id)?)) }
+        for tag_id in p.tags {
+            if !tag_id.is_empty() { stmts.push(sql"INSERT OR IGNORE INTO thread_tags (thread_id, tag_id, created_at) VALUES ($id, $tag_id, $at)") }
+        }
+        for q in stmts { let _ = w.write(q)? }
+    })?
+    get_thread(id)?
+}
+
+pub fn get_thread(id: str) -> nova.protocol.Thread needs { Db } fails { Error } {
+    let .Some(r) = read_first(sql"SELECT ${thread_cols()} FROM threads t WHERE t.id = $id")? else { fail .NotFound("") }
+    let t = thread_from_row(r)
+    hydrate_thread(mut t)?
+    t
+}
+
+priv fn thread_filter(p: nova.protocol.ThreadListParams) -> sql.Query {
+    let parts: Vec<sql.Query> = []
+    let host = thread_trim(p.host_id)
+    if host == "local" {
+        parts.push(sql"(t.host_id = '' OR t.host_id = 'local')")
+    } else if !host.is_empty() {
+        parts.push(sql"t.host_id = $host")
+    }
+    if !p.project_id.is_empty() { parts.push(sql"t.project_id = ${p.project_id}") }
+    if !p.folder_id.is_empty() { parts.push(sql"t.folder_id = ${p.folder_id}") }
+    if !p.tag_id.is_empty() { parts.push(sql"EXISTS (SELECT 1 FROM thread_tags tt WHERE tt.thread_id = t.id AND tt.tag_id = ${p.tag_id})") }
+    if !p.captain_id.is_empty() { parts.push(sql"t.captain_id = ${p.captain_id}") }
+    let kind = p.kind.text()
+    if !kind.is_empty() {
+        parts.push(sql"t.kind = $kind")
+    } else if !p.include_subagents {
+        parts.push(sql"t.kind != 'subagent'")
+    }
+    let status = p.status.text()
+    if !status.is_empty() { parts.push(sql"t.status = $status") }
+    if !p.include_archived { parts.push(sql"t.archived = 0") }
+    let query = thread_trim(p.query)
+    if !query.is_empty() {
+        let like = escape_like(query)
+        parts.push(sql"(t.title LIKE $like ESCAPE '\\' OR t.code LIKE $like ESCAPE '\\' OR t.branch LIKE $like ESCAPE '\\')")
+    }
+    if parts.is_empty() { sql.frag("") } else { sql" WHERE ${sql.join_queries(parts, " AND ")}" }
+}
+
+/// A page of the threads that match, pinned first and then by last activity, and how many match in
+/// all. Leaves out archived threads and subagents unless asked for them.
+pub fn list_threads(p: nova.protocol.ThreadListParams) -> nova.protocol.ThreadListResult needs { Db } fails { Error } {
+    let filter = thread_filter(p)
+    let total = read_int(sql"SELECT COUNT(*) FROM threads t$filter")?
+    let page = if p.limit > 0 && p.offset > 0 {
+        sql" LIMIT ${p.limit} OFFSET ${p.offset}"
+    } else if p.limit > 0 {
+        sql" LIMIT ${p.limit}"
+    } else if p.offset > 0 {
+        sql" LIMIT -1 OFFSET ${p.offset}"
+    } else {
+        sql.frag("")
+    }
+    let rows = read(sql"SELECT ${thread_cols()} FROM threads t$filter ORDER BY t.pinned DESC, COALESCE(t.last_message_at, t.updated_at) DESC, t.created_at DESC$page")?
+    nova.protocol.ThreadListResult { threads: nova.protocol.List.made(threads_from_rows(rows)?), total }
+}
+
+/// Side threads and subagents whose parent is `parent_thread_id`, oldest first.
+pub fn list_thread_children(parent_thread_id: str) -> Vec<nova.protocol.Thread> needs { Db } fails { Error } {
+    let rows = read(sql"SELECT ${thread_cols()}
+			FROM threads t WHERE t.parent_thread_id = $parent_thread_id ORDER BY t.created_at ASC")?
+    threads_from_rows(rows)?
+}
+
+/// Threads whose provider can compact them while idle, before its prompt cache expires.
+pub fn list_idle_compact_candidates() -> Vec<nova.protocol.Thread> needs { Db } fails { Error } {
+    let rows = read(sql"SELECT ${thread_cols()}
+			FROM threads t
+			WHERE t.archived = 0
+			  AND t.settled = 0
+			  AND t.disposition != 'settled'
+			  AND t.kind NOT IN ('subagent', 'side_thread')
+			  AND (t.parent_thread_id IS NULL OR t.parent_thread_id = '')
+			  AND t.provider_id IN ('claude', 'antigravity')
+			ORDER BY t.updated_at DESC")?
+    threads_from_rows(rows)?
+}
+
+/// The disposition, settled flag and snooze time that `p` gives a thread.
+priv fn thread_apply_disposition(mut t: nova.protocol.Thread, p: nova.protocol.ThreadUpdateParams) {
+    if p.disposition is .Some(given) {
+        t.disposition = if given.text().is_empty() { .Open } else { given.clone() }
+        t.settled = t.disposition == .Settled
+        if t.disposition != .Snoozed { t.snoozed_until = .None }
+    }
+    if p.snoozed_until is .Some(until) {
+        t.snoozed_until = .Some(until.utc())
+        if p.disposition is .None {
+            t.disposition = .Snoozed
+            t.settled = false
+        }
+    }
+    if p.clear_snooze {
+        t.snoozed_until = .None
+        if p.disposition is .None && t.disposition == .Snoozed { t.disposition = .Open }
+    }
+}
+
+/// Changes the fields that are set in `p`.
+pub fn update_thread(p: nova.protocol.ThreadUpdateParams) -> nova.protocol.Thread needs { Db } fails { Error } {
+    if p.id.is_empty() { fail .InvalidInput("thread id is required") }
+    let at = now_ns()
+    with_write(|w: Writer| -> () {
+        let .Some(r) = w.read_first(sql"SELECT ${thread_cols()} FROM threads t WHERE t.id = ${p.id}")? else { fail Error.NotFound("") }
+        let t = thread_from_row(r)
+        if t.kind == .Subagent && t.captain_id.is_empty() && p.permission_mode is .Some(mode) && mode != .Plan {
+            let shared = w.read_first(sql"SELECT 1 FROM subagent_states WHERE thread_id=${t.id} AND placement='shared'")?
+            if shared is .Some(_) { fail Error.InvalidInput("shared subagents are read-only") }
+        }
+        let old_folder = t.folder_id.clone()
+        if p.title is .Some(v) { t.title = thread_trim(v) }
+        if p.title_custom is .Some(v) { t.title_custom = v }
+        if p.folder_id is .Some(v) { t.folder_id = v.clone() }
+        if p.project_id is .Some(v) { t.project_id = thread_trim(v) }
+        if p.worktree_path is .Some(v) { t.worktree_path = thread_trim(v) }
+        if p.worktree_mode is .Some(v) { t.worktree_mode = thread_trim(v) }
+        if t.kind == .Captain && ((p.project_id.is_some() && t.project_id.is_empty()) || (p.worktree_mode.is_some() && t.worktree_mode == "scratch")) {
+            fail Error.InvalidInput("Captains must remain attached to a project")
+        }
+        if p.branch is .Some(v) { t.branch = thread_trim(v) }
+        if p.provider_id is .Some(v) { t.provider_id = v.clone() }
+        if p.model_id is .Some(v) { t.model_id = v.clone() }
+        if p.effort is .Some(v) { t.effort = v.clone() }
+        if p.speed is .Some(v) { t.speed = v.clone() }
+        if p.permission_mode is .Some(v) { t.permission_mode = v.clone() }
+        thread_apply_disposition(mut t, p)
+        if p.compact_at is .Some(v) {
+            let usage = t.context_usage ?? nova.protocol.ContextUsage {}
+            t.context_usage = .Some(nova.protocol.ContextUsage { compact_at_tokens: v, ..usage })
+        }
+        // A stored `[]` stays `[]`, and NULL stays NULL.
+        let todos: Option<Vec<nova.protocol.TodoItem>> = json_at(r, 27)
+        if p.todos is .Some(v) { todos = .Some(v.clone()) }
+        let pane = if p.pane_layout_json.is_none() { text_at(r, 28) } else { p.pane_layout_json.text() }
+
+        let moves: Vec<sql.Query> = []
+        if p.folder_id.is_some() && t.folder_id != old_folder {
+            moves.push(sql"DELETE FROM folder_items WHERE thread_id = ${t.id}")
+            if !t.folder_id.is_empty() { moves.push(folder_item_insert(t.folder_id, t.id, folder_next_position(w, t.folder_id)?)) }
+        }
+        let _ = w.write(sql"UPDATE threads
+				      SET title = ${t.title}, title_custom = ${t.title_custom}, folder_id = ${null_text(t.folder_id)}, project_id = ${null_text(t.project_id)},
+				          worktree_path = ${t.worktree_path}, worktree_mode = ${t.worktree_mode}, branch = ${t.branch},
+				          provider_id = ${t.provider_id}, model_id = ${t.model_id}, effort = ${t.effort.text()}, speed = ${t.speed.text()}, permission_mode = ${t.permission_mode.text()},
+				          settled = ${t.settled}, disposition = ${t.disposition.text()}, snoozed_until = ${null_time_text(t.snoozed_until)},
+				          context_usage_json = ${null_json(t.context_usage)}, todos_json = ${null_json(todos)}, pane_layout_json = ${thread_raw_json(pane)}, updated_at = $at
+				      WHERE id = ${t.id}")?
+        for q in moves { let _ = w.write(q)? }
+    })?
+    get_thread(p.id)?
+}
+
+pub fn update_thread_runtime_state(thread_id: str, status: nova.protocol.ThreadStatus, active_run_id: str, needs_attention: bool) needs { Db } fails { Error } {
+    thread_found(write(sql"UPDATE threads SET status = ${status.text()}, active_run_id = $active_run_id, needs_attention = $needs_attention, updated_at = ${now_ns()} WHERE id = $thread_id")?)?
+}
+
+/// [[update_thread_runtime_state]], but only while `expected_run_id` or no run is active.
+pub fn update_thread_runtime_state_if_run(thread_id: str, expected_run_id: str, status: nova.protocol.ThreadStatus, active_run_id: str, needs_attention: bool) needs { Db } fails { Error } {
+    let _ = write(sql"UPDATE threads SET status = ${status.text()}, active_run_id = $active_run_id, needs_attention = $needs_attention, updated_at = ${now_ns()} WHERE id = $thread_id AND (active_run_id = $expected_run_id OR active_run_id = '')")?
+}
+
+/// Where a thread works.
+@derive(Eq, Show)
+pub struct ThreadWorkspace {
+    pub worktree_path: str = "",
+    /// `worktree`, `checkout` or `scratch`.
+    pub worktree_mode: str = "",
+    pub branch: str = "",
+}
+
+pub fn update_thread_worktree(thread_id: str, to: ThreadWorkspace) needs { Db } fails { Error } {
+    thread_found(write(sql"UPDATE threads SET worktree_path = ${to.worktree_path}, worktree_mode = ${to.worktree_mode}, branch = ${to.branch}, updated_at = ${now_ns()} WHERE id = $thread_id")?)?
+}
+
+pub fn update_thread_diff_stat(thread_id: str, stat: Option<nova.protocol.DiffStat>) needs { Db } fails { Error } {
+    thread_found(write(sql"UPDATE threads SET diff_stat_json = ${null_json(stat)}, updated_at = ${now_ns()} WHERE id = $thread_id")?)?
+}
+
+pub fn update_thread_context_usage(thread_id: str, usage: Option<nova.protocol.ContextUsage>) needs { Db } fails { Error } {
+    thread_found(write(sql"UPDATE threads SET context_usage_json = ${null_json(usage)}, updated_at = ${now_ns()} WHERE id = $thread_id")?)?
+}
+
+/// Stores when the provider's prompt cache of a thread expires, or clears it.
+pub fn update_thread_cache_expires(thread_id: str, expires: Option<nova.protocol.Time>) needs { Db } fails { Error } {
+    thread_found(write(sql"UPDATE threads SET cache_expires = ${null_time_text(expires)}, updated_at = ${now_ns()} WHERE id = $thread_id")?)?
+}
+
+pub fn update_thread_last_turn_ended_at(thread_id: str, ended_at: nova.protocol.Time) needs { Db } fails { Error } {
+    thread_found(write(sql"UPDATE threads SET last_turn_ended_at = ${null_time_text(.Some(ended_at))}, updated_at = ${now_ns()} WHERE id = $thread_id")?)?
+}
+
+pub fn update_thread_todos(thread_id: str, todos: Vec<nova.protocol.TodoItem>) needs { Db } fails { Error } {
+    thread_found(write(sql"UPDATE threads SET todos_json = ${thread_list_json(todos)}, updated_at = ${now_ns()} WHERE id = $thread_id")?)?
+}
+
+/// A thread and its subagents at any depth. The parent column alone would leave them behind.
+priv fn thread_family(id: str) -> sql.Query {
+    sql"WITH RECURSIVE family(id) AS (
+ SELECT id FROM threads WHERE id=$id
+ UNION
+ SELECT t.id FROM family f JOIN subagent_states s ON s.parent_thread_id=f.id JOIN threads t ON t.id=s.thread_id
+ WHERE t.captain_id IS NULL AND t.kind='subagent'
+) SELECT id FROM family"
+}
+
+/// Archiving takes the subagents along; restoring brings back only the thread itself.
+priv fn thread_archive_update(id: str, archived: bool, at: i64) -> sql.Query {
+    let archived_at: Option<i64> = if archived { .Some(at) } else { .None }
+    let which = if archived { sql"id IN (${thread_family(id)})" } else { sql"id=$id" }
+    sql"UPDATE threads SET archived=$archived,archived_at=$archived_at,updated_at=$at WHERE $which"
+}
+
+priv fn thread_delete(id: str) -> sql.Query { sql"DELETE FROM threads WHERE id IN (${thread_family(id)})" }
+
+priv fn thread_unread_update(id: str, unread: bool, at: i64) -> sql.Query {
+    let count: i64 = if unread { 1 } else { 0 }
+    sql"UPDATE threads SET unread_count = $count, updated_at = $at WHERE id = $id"
+}
+
+priv fn thread_write_total(qs: Vec<sql.Query>) -> i64 needs { Db } fails { Error } {
+    let total: i64 = 0
+    for c in write_all(qs)? { total += c.rows }
+    total
+}
+
+pub fn set_thread_archived(id: str, archived: bool) -> nova.protocol.Thread needs { Db } fails { Error } {
+    thread_found(write(thread_archive_update(id, archived, now_ns()))?)?
+    get_thread(id)?
+}
+
+pub fn set_thread_pinned(id: str, pinned: bool) -> nova.protocol.Thread needs { Db } fails { Error } {
+    thread_found(write(sql"UPDATE threads SET pinned = $pinned, updated_at = ${now_ns()} WHERE id = $id")?)?
+    get_thread(id)?
+}
+
+/// Settles or reopens a thread, which also ends a snooze.
+pub fn set_thread_settled(id: str, settled: bool) -> nova.protocol.Thread needs { Db } fails { Error } {
+    let disposition = if settled { "settled" } else { "open" }
+    thread_found(write(sql"UPDATE threads SET settled = $settled, disposition = $disposition, snoozed_until = NULL, updated_at = ${now_ns()} WHERE id = $id")?)?
+    get_thread(id)?
+}
+
+pub fn mark_thread_read(id: str, unread: bool) -> nova.protocol.Thread needs { Db } fails { Error } {
+    thread_found(write(thread_unread_update(id, unread, now_ns()))?)?
+    get_thread(id)?
+}
+
+/// Deletes a thread, its subagents, and everything that belongs to them.
+pub fn delete_thread(id: str) needs { Db } fails { Error } { thread_found(write(thread_delete(id))?)? }
+
+/// Returns how many threads changed, subagents included.
+pub fn bulk_archive_threads(ids: Vec<str>, archived: bool) -> i64 needs { Db } fails { Error } {
+    let at = now_ns()
+    thread_write_total([thread_archive_update(id, archived, at) for id in ids])?
+}
+
+/// Returns how many threads were deleted, subagents included.
+pub fn bulk_delete_threads(ids: Vec<str>) -> i64 needs { Db } fails { Error } { thread_write_total([thread_delete(id) for id in ids])? }
+
+pub fn bulk_mark_threads_read(ids: Vec<str>, unread: bool) -> i64 needs { Db } fails { Error } {
+    let at = now_ns()
+    thread_write_total([thread_unread_update(id, unread, at) for id in ids])?
+}
+
+/// Copies a thread and its active messages, up to `from_message_id` if it's set, into a new child.
+pub fn fork_thread(p: nova.protocol.ThreadForkParams) -> nova.protocol.Thread needs { Db } fails { Error } {
+    if p.thread_id.is_empty() { fail .InvalidInput("threadId is required") }
+    let at = now_ns()
+    let id = new_id("thr_")?
+    with_write(|w: Writer| -> () {
+        let .Some(row) = w.read_first(sql"SELECT ${thread_cols()} FROM threads t WHERE t.id = ${p.thread_id}")? else { fail Error.NotFound("") }
+        let orig = thread_from_row(row)
+        let given = thread_trim(p.title)
+        let title = if given.is_empty() { "${orig.title} (Fork)" } else { given }
+        let rows = w.read(sql"SELECT id, run_id, role, status, text, reasoning, parts_json, attachments_json, model_id, usage_json, created_at
+			FROM messages WHERE thread_id = ${p.thread_id} AND is_active = 1 ORDER BY created_at ASC")?
+        let last_message_at: Option<i64> = if rows.is_empty() { .None } else { .Some(at) }
+        let _ = w.write(sql"INSERT INTO threads (
+					id, code, kind, project_id, parent_thread_id, captain_id, automation_id,
+					title, title_custom, captain_meta_json, folder_id, pinned, settled, archived,
+					unread_count, needs_attention, status, active_run_id, provider_id, model_id,
+					effort, permission_mode, worktree_path, worktree_mode, branch,
+					last_message_at, archived_at, created_at, updated_at, host_id,
+					speed, disposition, snoozed_until
+				) VALUES (
+					$id, '', ${"thread"}, ${null_text(orig.project_id)}, ${orig.id}, ${null_text(orig.captain_id)}, '',
+					$title, 1, NULL, ${null_text(orig.folder_id)}, 0, 0, 0,
+					0, 0, ${"idle"}, '', ${orig.provider_id}, ${orig.model_id},
+					${orig.effort.text()}, ${orig.permission_mode.text()}, ${orig.worktree_path}, ${orig.worktree_mode}, ${orig.branch},
+					$last_message_at, NULL, $at, $at, ${orig.host_id},
+					${orig.speed.text()}, ${"open"}, NULL
+				)")?
+        let parent: str = ""
+        let ts = at
+        for r in rows {
+            let copy = new_id("msg_")?
+            let _ = w.write(sql"INSERT INTO messages (
+					id, thread_id, run_id, role, status, text, reasoning, parts_json, attachments_json,
+					parent_id, edit_of_message_id, version_group_id, version_index, is_active, branch_id,
+					model_id, usage_json, created_at, updated_at
+				) VALUES ($copy, $id, '', ${text_at(r, 2)}, ${text_at(r, 3)}, ${text_at(r, 4)}, ${text_at(r, 5)}, ${r.vals[6]}, ${r.vals[7]}, $parent, '', $copy, 1, 1, 'main', ${text_at(r, 8)}, ${r.vals[9]}, $ts, $ts)")?
+            if !p.from_message_id.is_empty() && text_at(r, 0) == p.from_message_id { break }
+            parent = copy
+            ts += 1
+        }
+    })?
+    get_thread(id)?
+}

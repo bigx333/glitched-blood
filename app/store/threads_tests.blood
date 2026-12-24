@@ -1,0 +1,151 @@
+namespace nova.store
+
+/// A thread with a title and nothing else.
+priv fn test_thread(title: str) -> nova.protocol.Thread needs { Db } fails { Error } { create_thread(nova.protocol.ThreadCreateParams { title: title.clone() })? }
+
+/// A project with the code APP.
+priv fn test_app_project() -> str needs { Db } fails { Error } {
+    let _ = write(sql"INSERT INTO projects(id, name, code, root_path, created_at, updated_at) VALUES('prj_app', 'App', 'app', '/tmp/app', 1, 1)")?
+    "prj_app"
+}
+
+test "threads: codes, folders, tags, filters and pages" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let project_id = test_app_project()?
+        let folder = create_folder(nova.protocol.FolderCreateParams { name: "Backend" })?
+        let bug = create_tag(nova.protocol.TagCreateParams { name: "bug", color: "#ff0000" })?
+        let t1 = create_thread(nova.protocol.ThreadCreateParams { project_id: project_id.clone(), folder_id: folder.id.clone(), tags: [bug.id.clone(), ""], title: "Fix SQLite WAL locking", base_branch: "fix/wal" })?
+        assert t1.code == "APP-1" && t1.tags == [bug.id.clone()] && t1.folder_id == folder.id && t1.branch == "fix/wal"
+        assert t1.kind == .Thread && t1.status == .Idle && t1.title_custom && t1.disposition == .Open && t1.id.starts_with("thr_")
+        let t2 = create_thread(nova.protocol.ThreadCreateParams { project_id: project_id.clone(), title: "  ", host_id: " local " })?
+        assert t2.code == "APP-2" && t2.title == "New Thread" && t2.title_custom && t2.host_id == "local"
+        assert (try create_thread(nova.protocol.ThreadCreateParams { project_id: "nope" })).err() is .Some(.NotFound(_))
+
+        let hit = list_threads(nova.protocol.ThreadListParams { project_id: project_id.clone(), tag_id: bug.id.clone(), query: " WAL " })?
+        assert hit.total == 1 && hit.threads.items == [t1.clone()]
+        assert list_threads(nova.protocol.ThreadListParams { query: "app-" })?.total == 2
+        assert list_threads(nova.protocol.ThreadListParams { query: "%" })?.total == 0
+        assert list_threads(nova.protocol.ThreadListParams { host_id: "local" })?.total == 2
+        assert list_threads(nova.protocol.ThreadListParams { host_id: "far" })?.total == 0
+        assert list_threads(nova.protocol.ThreadListParams { folder_id: folder.id.clone(), status: .Idle, kind: .Thread })?.total == 1
+
+        // Pinned threads come first, whatever happened last.
+        assert set_thread_pinned(t1.id, true)?.pinned
+        let page = list_threads(nova.protocol.ThreadListParams { limit: 1 })?
+        assert page.total == 2 && page.threads.items.len() == 1 && page.threads.items[0].id == t1.id
+        let rest = list_threads(nova.protocol.ThreadListParams { offset: 1 })?
+        assert rest.threads.items.len() == 1 && rest.threads.items[0].id == t2.id
+        let past = list_threads(nova.protocol.ThreadListParams { limit: 5, offset: 2 })?
+        assert past.total == 2 && past.threads.items.is_empty() && !past.threads.is_nil
+    }
+}
+
+test "threads: archiving, reading and deleting, one by one and in bulk" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let a = test_thread("a")?
+        let b = test_thread("b")?
+        assert bulk_archive_threads([b.id.clone(), "gone"], true)? == 1
+        assert list_threads(nova.protocol.ThreadListParams {})?.total == 1
+        assert list_threads(nova.protocol.ThreadListParams { include_archived: true })?.total == 2
+        assert get_thread(b.id)?.archived_at.is_some()
+        let back = set_thread_archived(b.id, false)?
+        assert !back.archived && back.archived_at == .None
+        assert mark_thread_read(a.id, true)?.unread_count == 1
+        assert bulk_mark_threads_read([a.id.clone(), b.id.clone()], false)? == 2
+        assert get_thread(a.id)?.unread_count == 0
+        assert bulk_archive_threads([], true)? == 0
+        assert bulk_delete_threads([a.id.clone(), a.id.clone()])? == 1
+        delete_thread(b.id)?
+        for failed in [(try get_thread(a.id)).err(), (try set_thread_archived(a.id, true)).err(), (try set_thread_pinned(a.id, true)).err(), (try mark_thread_read(a.id, true)).err(), (try set_thread_settled(a.id, true)).err()] {
+            assert failed == .Some(.NotFound(""))
+        }
+        assert (try delete_thread(b.id)).err() == .Some(.NotFound(""))
+    }
+}
+
+test "threads: speed, disposition, snoozing and cache times" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let t = create_thread(nova.protocol.ThreadCreateParams { title: "Speed", speed: .Fast })?
+        assert t.speed == .Fast && t.disposition == .Open && t.snoozed_until == .None
+        assert list_threads(nova.protocol.ThreadListParams {})?.threads.items == [t.clone()]
+        let until = nova.protocol.Time.from_unix_nanos(1_800_000_000_123_456_000)
+        let snoozed = update_thread(nova.protocol.ThreadUpdateParams { id: t.id.clone(), speed: .Some(.Ultrafast), disposition: .Some(.Snoozed), snoozed_until: .Some(until) })?
+        assert snoozed.speed == .Ultrafast && snoozed.disposition == .Snoozed && snoozed.snoozed_until == .Some(until)
+        let cleared = update_thread(nova.protocol.ThreadUpdateParams { id: t.id.clone(), speed: .Some(.Standard), clear_snooze: true })?
+        assert cleared.speed == .Standard && cleared.disposition == .Open && cleared.snoozed_until == .None
+        // A time alone snoozes too, and settling ends it.
+        assert update_thread(nova.protocol.ThreadUpdateParams { id: t.id.clone(), snoozed_until: .Some(until) })?.disposition == .Snoozed
+        let settled = update_thread(nova.protocol.ThreadUpdateParams { id: t.id.clone(), disposition: .Some(.Settled) })?
+        assert settled.settled && settled.disposition == .Settled && settled.snoozed_until == .None
+        let open = set_thread_settled(t.id, false)?
+        assert !open.settled && open.disposition == .Open
+
+        update_thread_cache_expires(t.id, .Some(until))?
+        update_thread_last_turn_ended_at(t.id, until)?
+        let cached = get_thread(t.id)?
+        assert cached.cache_expires == .Some(until) && cached.last_turn_ended_at == .Some(until)
+        update_thread_cache_expires(t.id, .None)?
+        assert get_thread(t.id)?.cache_expires == .None
+        assert (try update_thread_cache_expires("gone", .None)).err() == .Some(.NotFound(""))
+    }
+}
+
+test "threads: updating keeps what isn't given" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let one = create_folder(nova.protocol.FolderCreateParams { name: "One" })?
+        let two = create_folder(nova.protocol.FolderCreateParams { name: "Two" })?
+        let t = create_thread(nova.protocol.ThreadCreateParams { title: "T", folder_id: one.id.clone(), provider_id: "claude" })?
+        update_thread_diff_stat(t.id, .Some(nova.protocol.DiffStat { files_changed: 1, additions: 2 }))?
+        update_thread_context_usage(t.id, .Some(nova.protocol.ContextUsage { used_tokens: 5, limit_tokens: 10, percent_used: 50.0 }))?
+        update_thread_todos(t.id, [nova.protocol.TodoItem { id: "1", title: "x", status: "pending" }])?
+        update_thread_worktree(t.id, ThreadWorkspace { worktree_path: "/w", worktree_mode: "worktree", branch: "b" })?
+        let layout = nova.protocol.RawJson.parse("{\"a\": [1, 2]}")?
+        let up = update_thread(nova.protocol.ThreadUpdateParams { id: t.id.clone(), title: .Some(" U "), folder_id: .Some(two.id.clone()), compact_at: .Some(7), pane_layout_json: layout })?
+        assert up.title == "U" && up.provider_id == "claude" && up.branch == "b" && up.worktree_path == "/w" && up.todos.len() == 1
+        assert up.context_usage == .Some(nova.protocol.ContextUsage { used_tokens: 5, limit_tokens: 10, compact_at_tokens: 7, percent_used: 50.0 })
+        assert up.diff_stat == .Some(nova.protocol.DiffStat { files_changed: 1, additions: 2 })
+        let folders = list_folders()?
+        assert folders[0].thread_ids.is_empty() && folders[1].thread_ids == [t.id.clone()]
+        let raw = read_first(sql"SELECT pane_layout_json, todos_json FROM threads WHERE id = ${t.id}")?
+        let .Some(r) = raw else { fail Error.NotFound("") }
+        assert text_at(r, 0) == "{\"a\": [1, 2]}"
+        // An empty list is stored as one, and stays when something else changes.
+        let _ = update_thread(nova.protocol.ThreadUpdateParams { id: t.id.clone(), todos: .Some([]), folder_id: .Some("") })?
+        let last = update_thread(nova.protocol.ThreadUpdateParams { id: t.id.clone(), title_custom: .Some(false) })?
+        assert !last.title_custom && last.folder_id == "" && last.pane_layout_json.text() == "{\"a\": [1, 2]}"
+        assert read_int(sql"SELECT todos_json = '[]' FROM threads")? == 1 && list_folders()?[1].thread_ids.is_empty()
+        assert (try update_thread(nova.protocol.ThreadUpdateParams {})).err() == .Some(.InvalidInput("thread id is required"))
+        assert (try update_thread(nova.protocol.ThreadUpdateParams { id: "gone" })).err() == .Some(.NotFound(""))
+    }
+}
+
+test "threads: only idle roots of some providers are candidates for compaction" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let root = create_thread(nova.protocol.ThreadCreateParams { provider_id: "claude" })?
+        let settled = create_thread(nova.protocol.ThreadCreateParams { provider_id: "antigravity" })?
+        let _ = set_thread_settled(settled.id, true)?
+        let _ = create_thread(nova.protocol.ThreadCreateParams { provider_id: "codex" })?
+        let side = create_thread(nova.protocol.ThreadCreateParams { provider_id: "claude", kind: .SideThread, parent_thread_id: root.id.clone() })?
+        assert list_idle_compact_candidates()? == [root.clone()]
+        assert list_thread_children(root.id)? == [side]
+    }
+}
+
+test "threads: a fork copies the active messages up to one" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let t = create_thread(nova.protocol.ThreadCreateParams { title: "T", model_id: "m", effort: .High })?
+        let usage = nova.protocol.TokenUsage { input_tokens: 1, total_tokens: 1 }
+        for i in 0..3 {
+            let _ = create_message(nova.protocol.Message { id: "m$i", thread_id: t.id.clone(), run_id: "r", role: .User, text: "text $i", usage: .Some(usage), created_at: nova.protocol.Time.from_unix(100 + i.to_i64()) })?
+        }
+        let part = fork_thread(nova.protocol.ThreadForkParams { thread_id: t.id.clone(), from_message_id: "m1" })?
+        assert part.title == "T (Fork)" && part.parent_thread_id == t.id && part.model_id == "m" && part.effort == .High && part.last_message_at.is_some()
+        let copied = list_messages(nova.protocol.MessageListParams { thread_id: part.id.clone() })?.messages.items
+        assert [m.text.clone() for m in copied] == ["text 0", "text 1"]
+        assert copied[1].parent_message_id == copied[0].id && copied[1].run_id == "" && copied[1].usage == .Some(usage)
+        let whole = fork_thread(nova.protocol.ThreadForkParams { thread_id: t.id.clone(), title: " F " })?
+        assert whole.title == "F" && list_messages(nova.protocol.MessageListParams { thread_id: whole.id.clone() })?.messages.items.len() == 3
+        assert fork_thread(nova.protocol.ThreadForkParams { thread_id: test_thread("empty")?.id })?.last_message_at == .None
+        assert (try fork_thread(nova.protocol.ThreadForkParams { thread_id: "gone" })).err() == .Some(.NotFound(""))
+    }
+}

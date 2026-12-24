@@ -1,0 +1,161 @@
+/// Sidebar folders and thread tags.
+namespace nova.store
+
+priv fn folder_from_row(r: sql.Record) -> nova.protocol.Folder {
+    nova.protocol.Folder {
+        id: text_at(r, 0),
+        name: text_at(r, 1),
+        icon: text_at(r, 2),
+        color: text_at(r, 3),
+        position: int_at(r, 4),
+        collapsed: bool_at(r, 5),
+        created_at: time_at(r, 6),
+        updated_at: time_at(r, 7),
+    }
+}
+
+/// Folders in display order, each with its threads' ids in order.
+pub fn list_folders() -> Vec<nova.protocol.Folder> needs { Db } fails { Error } {
+    let out: Vec<nova.protocol.Folder> = []
+    for r in read(sql"SELECT id, name, icon, color, position, collapsed, created_at, updated_at
+			FROM folders ORDER BY position ASC, name ASC")? {
+        let f = folder_from_row(r)
+        for item in read(sql"SELECT thread_id FROM folder_items WHERE folder_id = ${f.id} ORDER BY position ASC")? { f.thread_ids.push(text_at(item, 0)) }
+        out.push(f)
+    }
+    out
+}
+
+/// Creates a folder after the last one.
+pub fn create_folder(p: nova.protocol.FolderCreateParams) -> nova.protocol.Folder needs { Db } fails { Error } {
+    let name = thread_trim(p.name)
+    if name.is_empty() { fail .InvalidInput("folder name is required") }
+    let at = now()
+    let at_ns = time_ns(at)
+    let f = nova.protocol.Folder { id: new_id("fld_")?, name, icon: p.icon.clone(), color: p.color.clone(), created_at: at, updated_at: at }
+    f.position = with_write(|w: Writer| -> i64 {
+        let position = w.read_int(sql"SELECT COALESCE(MAX(position), -1) + 1 FROM folders")?
+        let _ = w.write(sql"INSERT INTO folders (id, name, icon, color, position, collapsed, created_at, updated_at) VALUES (${f.id}, ${f.name}, ${f.icon}, ${f.color}, $position, 0, $at_ns, $at_ns)")?
+        position
+    })?
+    f
+}
+
+/// Changes the fields that are set in `p`. The result has no thread ids.
+pub fn update_folder(p: nova.protocol.FolderUpdateParams) -> nova.protocol.Folder needs { Db } fails { Error } {
+    if p.id.is_empty() { fail .InvalidInput("folder id is required") }
+    let at = now()
+    with_write(|w: Writer| -> nova.protocol.Folder {
+        let .Some(r) = w.read_first(sql"SELECT id, name, icon, color, position, collapsed, created_at, updated_at FROM folders WHERE id = ${p.id}")? else { fail Error.NotFound("") }
+        let f = folder_from_row(r)
+        f.updated_at = at
+        if p.name is .Some(v) { f.name = thread_trim(v) }
+        if p.icon is .Some(v) { f.icon = v.clone() }
+        if p.color is .Some(v) { f.color = v.clone() }
+        if p.collapsed is .Some(v) { f.collapsed = v }
+        let _ = w.write(sql"UPDATE folders SET name = ${f.name}, icon = ${f.icon}, color = ${f.color}, collapsed = ${f.collapsed}, updated_at = ${time_ns(at)} WHERE id = ${f.id}")?
+        f
+    })?
+}
+
+/// Deletes a folder and keeps its threads.
+pub fn delete_folder(id: str) needs { Db } fails { Error } { thread_found(write(sql"DELETE FROM folders WHERE id = $id")?)? }
+
+/// Puts folders in the order of `folder_ids`.
+pub fn reorder_folders(folder_ids: Vec<str>) needs { Db } fails { Error } {
+    let at = now_ns()
+    let _ = write_all([sql"UPDATE folders SET position = $i, updated_at = $at WHERE id = ${folder_ids[i]}" for i in 0..folder_ids.len()])?
+}
+
+/// Moves a thread into a folder, at `position` among the threads there.
+pub fn assign_thread_to_folder(p: nova.protocol.FolderThreadParams) needs { Db } fails { Error } {
+    if p.folder_id.is_empty() || p.thread_id.is_empty() { fail .InvalidInput("folderId and threadId are required") }
+    let at = now_ns()
+    with_write(|w: Writer| -> () {
+        let ids: Vec<str> = []
+        let placed = false
+        for r in w.read(sql"SELECT thread_id FROM folder_items WHERE folder_id = ${p.folder_id} AND thread_id != ${p.thread_id} ORDER BY position ASC")? {
+            if !placed && ids.len().to_i64() >= p.position {
+                ids.push(p.thread_id.clone())
+                placed = true
+            }
+            ids.push(text_at(r, 0))
+        }
+        if !placed { ids.push(p.thread_id.clone()) }
+        let _ = w.write(sql"DELETE FROM folder_items WHERE thread_id = ${p.thread_id}")?
+        let _ = w.write(sql"UPDATE threads SET folder_id = ${p.folder_id}, updated_at = $at WHERE id = ${p.thread_id}")?
+        for i in 0..ids.len() {
+            let _ = w.write(sql"INSERT INTO folder_items (folder_id, thread_id, position) VALUES (${p.folder_id}, ${ids[i]}, $i)
+				      ON CONFLICT(folder_id, thread_id) DO UPDATE SET position = excluded.position")?
+        }
+    })?
+}
+
+pub fn unassign_thread_from_folder(folder_id: str, thread_id: str) needs { Db } fails { Error } {
+    let _ = write_all([
+        sql"DELETE FROM folder_items WHERE folder_id = $folder_id AND thread_id = $thread_id",
+        sql"UPDATE threads SET folder_id = NULL, updated_at = ${now_ns()} WHERE id = $thread_id AND folder_id = $folder_id",
+    ])?
+}
+
+/// Puts threads at the end of a folder, or in none if `folder_id` is empty.
+pub fn bulk_assign_folder(folder_id: str, thread_ids: Vec<str>) needs { Db } fails { Error } {
+    if thread_ids.is_empty() { return }
+    let at = now_ns()
+    with_write(|w: Writer| -> () {
+        let position: i64 = if folder_id.is_empty() { 0 } else { folder_next_position(w, folder_id)? }
+        for id in thread_ids {
+            let _ = w.write(sql"DELETE FROM folder_items WHERE thread_id = $id")?
+            let _ = w.write(sql"UPDATE threads SET folder_id = ${null_text(folder_id)}, updated_at = $at WHERE id = $id")?
+            if !folder_id.is_empty() {
+                let _ = w.write(folder_item_insert(folder_id, id, position))?
+                position += 1
+            }
+        }
+    })?
+}
+
+priv fn tag_from_row(r: sql.Record) -> nova.protocol.Tag {
+    nova.protocol.Tag { id: text_at(r, 0), name: text_at(r, 1), color: text_at(r, 2), created_at: time_at(r, 3), updated_at: time_at(r, 4) }
+}
+
+pub fn list_tags() -> Vec<nova.protocol.Tag> needs { Db } fails { Error } {
+    [tag_from_row(r) for r in read(sql"SELECT id, name, color, created_at, updated_at FROM tags ORDER BY name ASC")?]
+}
+
+pub fn create_tag(p: nova.protocol.TagCreateParams) -> nova.protocol.Tag needs { Db } fails { Error } {
+    let name = thread_trim(p.name)
+    if name.is_empty() { fail .InvalidInput("tag name is required") }
+    let at = now()
+    let at_ns = time_ns(at)
+    let tag = nova.protocol.Tag { id: new_id("tag_")?, name, color: p.color.clone(), created_at: at, updated_at: at }
+    let _ = write(sql"INSERT INTO tags (id, name, color, created_at, updated_at) VALUES (${tag.id}, ${tag.name}, ${tag.color}, $at_ns, $at_ns)")?
+    tag
+}
+
+/// Changes the fields that are set in `p`.
+pub fn update_tag(p: nova.protocol.TagUpdateParams) -> nova.protocol.Tag needs { Db } fails { Error } {
+    if p.id.is_empty() { fail .InvalidInput("tag id is required") }
+    let at = now()
+    with_write(|w: Writer| -> nova.protocol.Tag {
+        let .Some(r) = w.read_first(sql"SELECT id, name, color, created_at, updated_at FROM tags WHERE id = ${p.id}")? else { fail Error.NotFound("") }
+        let tag = tag_from_row(r)
+        tag.updated_at = at
+        if p.name is .Some(v) { tag.name = thread_trim(v) }
+        if p.color is .Some(v) { tag.color = v.clone() }
+        let _ = w.write(sql"UPDATE tags SET name = ${tag.name}, color = ${tag.color}, updated_at = ${time_ns(at)} WHERE id = ${tag.id}")?
+        tag
+    })?
+}
+
+/// Deletes a tag and takes it off every thread.
+pub fn delete_tag(id: str) needs { Db } fails { Error } { thread_found(write(sql"DELETE FROM tags WHERE id = $id")?)? }
+
+pub fn assign_tag_to_thread(tag_id: str, thread_id: str) needs { Db } fails { Error } {
+    if tag_id.is_empty() || thread_id.is_empty() { fail .InvalidInput("tagId and threadId are required") }
+    let _ = write(sql"INSERT OR IGNORE INTO thread_tags (thread_id, tag_id, created_at) VALUES ($thread_id, $tag_id, ${now_ns()})")?
+}
+
+pub fn unassign_tag_from_thread(tag_id: str, thread_id: str) needs { Db } fails { Error } {
+    let _ = write(sql"DELETE FROM thread_tags WHERE thread_id = $thread_id AND tag_id = $tag_id")?
+}
