@@ -1,0 +1,147 @@
+/// The account pool: its calls, its place in the daemon, and the relay through which another daemon lends its own.
+namespace nova.server
+
+pub bundle PoolTools = { nova.accountpool.Pool, nova.accountpool.Deps, Facts }
+
+/// What the pool needs to know of the daemon.
+pub layer DaemonPoolHost: nova.accountpool.PoolHost needs { Facts, Jobs, nova.store.Db } {
+    fn host_names() -> Option<Map<str, str>> {
+        let names: Map<str, str> = Map.new()
+        names.insert(Facts.host_id(), Facts.config().hostname.clone())
+        for h in nova.store.list_hosts(true) ?? [] { names.insert(h.id.clone(), h.name.clone()) }
+        .Some(names)
+    }
+    fn changed() { Jobs.add(.PoolChanged) }
+}
+
+/// Where sessions on this machine reach the daemon. One that listens on every address has loopback too.
+priv fn pool_base_url() -> str needs { Facts } {
+    let address = Facts.address()
+    if address.is_empty() { return "" }
+    for any in ["0.0.0.0:", "[::]:", ":"] { if address.starts_with(any) { return "http://127.0.0.1:${address[any.len()..]}" } }
+    "http://$address"
+}
+
+priv fn pool_routing(provider_id: str, thread_id: str) -> nova.server.engine.SessionRouting needs { PoolTools } {
+    let r = nova.accountpool.Pool.session_routing(provider_id, thread_id, Facts.host_id(), pool_base_url())
+    nova.server.engine.SessionRouting { env: r.env.entries(), extra_args: r.extra_args.clone(), signature: r.signature.clone() }
+}
+
+/// Tells clients about a change of the pool, and about the providers when it began or stopped to serve one.
+priv fn pool_changed() needs { PoolTools, Jobs, nova.server.engine.Realtime } {
+    hint(nova.protocol.TABLE_ACCOUNT_POOL, .Update, "pool", .{})
+    let now = nova.protocol.PoolAvailability { claude: nova.accountpool.Pool.can_serve(.Claude), codex: nova.accountpool.Pool.can_serve(.Codex) }
+    if Jobs.pool_serves(now) { hint(nova.protocol.TABLE_PROVIDERS, .Update, "providers", .{}) }
+}
+
+/// The pool's status without whose accounts they are, where they were used and what they are asked through.
+priv fn status_for_agent(st: nova.protocol.PoolStatus) -> nova.protocol.PoolStatus {
+    let out = st.clone()
+    out.hosts = nova.protocol.List.made([])
+    out.config.anthropic_upstream_base_url = ""
+    out.config.codex_upstream_base_url = ""
+    if out.parent is .Some(p) { out.parent = .Some(.{ base_url: "", ..p.clone() }) }
+    let accounts: Vec<nova.protocol.PoolAccountSummary> = []
+    for given in st.accounts.items {
+        let s = given.clone()
+        let a = s.pool_account.clone()
+        let is_email = !a.email.is_empty() && std.text.lower(trimmed(a.label)) == std.text.lower(trimmed(a.email))
+        if is_email || a.label.contains("@") { a.label = "${a.provider.text()} #${accounts.len() + 1}" }
+        a.email = ""
+        a.account_uuid = ""
+        a.codex_account_id = ""
+        a.last_used_host_id = ""
+        s.pool_account = a
+        s.last_used_host_name = ""
+        s.pool_quota_state.error = ""
+        accounts.push(s)
+    }
+    out.accounts = nova.protocol.List.made(accounts)
+    out
+}
+
+priv fn account_list(accounts: Vec<nova.protocol.PoolAccountSummary>) -> str { nova.protocol.encode(nova.protocol.PoolAccountListResult { accounts: nova.protocol.List.made(accounts.clone()) }) }
+
+priv fn pool_call(ctx: nova.rpc.Ctx, params: str) -> str needs { PoolTools } fails { nova.store.Error, nova.rpc.Error } {
+    match ctx.method {
+        "pool.status" => {
+            let st = nova.accountpool.Pool.status()?
+            nova.protocol.encode(if ctx.scope is .Full { st } else { status_for_agent(st) })
+        },
+        "pool.config.get" => nova.protocol.encode(nova.accountpool.Pool.config()?),
+        "pool.config.set" => nova.protocol.encode(nova.accountpool.Pool.update_config(nova.rpc.decode_params<nova.protocol.PoolConfigUpdate>(params)?)?),
+        "pool.account.list" => account_list(nova.accountpool.Pool.accounts()?),
+        "pool.account.add" => nova.protocol.encode(nova.protocol.PoolAccountAddResult { account: nova.accountpool.Pool.add_api_key(nova.rpc.decode_params<nova.protocol.PoolAccountAddParams>(params)?)? }),
+        "pool.account.remove" => nova.protocol.encode(nova.protocol.PoolAccountRemoveResult { removed: nova.accountpool.Pool.remove_account(nova.rpc.decode_params<nova.protocol.PoolAccountIDParams>(params)?.id)? }),
+        "pool.account.enable" => nova.protocol.encode(nova.accountpool.Pool.set_enabled(nova.rpc.decode_params<nova.protocol.PoolAccountIDParams>(params)?.id, true)?),
+        "pool.account.disable" => nova.protocol.encode(nova.accountpool.Pool.set_enabled(nova.rpc.decode_params<nova.protocol.PoolAccountIDParams>(params)?.id, false)?),
+        "pool.account.setPriority" => {
+            let p = nova.rpc.decode_params<nova.protocol.PoolAccountSetPriorityParams>(params)?
+            nova.protocol.encode(nova.accountpool.Pool.set_priority(p.account_id, p.priority)?)
+        },
+        "pool.account.reorder" => {
+            let p = nova.rpc.decode_params<nova.protocol.PoolAccountReorderParams>(params)?
+            account_list(nova.accountpool.Pool.reorder(p.provider, p.account_ids.items)?)
+        },
+        "pool.account.refreshUsage" => nova.protocol.encode(nova.accountpool.Pool.refresh_account(nova.rpc.decode_params<nova.protocol.PoolAccountRefreshParams>(params)?.id)?),
+        "pool.login.claudeStart" => nova.protocol.encode(nova.accountpool.Pool.start_claude_login()?),
+        "pool.login.claudeComplete" => {
+            let p = nova.rpc.decode_params<nova.protocol.PoolClaudeLoginCompleteParams>(params)?
+            nova.protocol.encode(nova.accountpool.Pool.complete_claude_login(p.session_id, p.pasted)?)
+        },
+        "pool.login.codexStart" => nova.protocol.encode(nova.accountpool.Pool.start_codex_login()?),
+        "pool.login.codexPoll" => nova.protocol.encode(nova.accountpool.Pool.poll_codex_login(nova.rpc.decode_params<nova.protocol.PoolCodexLoginPollParams>(params)?.session_id)),
+        "pool.login.codexCancel" => {
+            let p = nova.rpc.decode_params<nova.protocol.PoolCodexLoginCancelParams>(params)?
+            nova.protocol.encode(nova.protocol.PoolCodexLoginCancelResult { cancelled: nova.accountpool.Pool.cancel_codex_login(p.session_id) })
+        },
+        "pool.routing.set" => {
+            let p = nova.rpc.decode_params<nova.protocol.PoolRoutingSetParams>(params)?
+            nova.protocol.encode(nova.accountpool.Pool.set_routing(p.provider, p.enabled)?)
+        },
+        "pool.bypass.set" => {
+            let p = nova.rpc.decode_params<nova.protocol.PoolBypassSetParams>(params)?
+            nova.protocol.encode(nova.accountpool.Pool.set_bypass(p.thread_id, p.bypassed)?)
+        },
+        "pool.bypass.get" => nova.protocol.encode(nova.accountpool.Pool.bypass(nova.rpc.decode_params<nova.protocol.PoolBypassGetParams>(params)?.thread_id)?),
+        "pool.token.rotate" => {
+            let host = trimmed(nova.rpc.decode_params<nova.protocol.PoolTokenRotateParams>(params)?.host_id)
+            nova.protocol.encode(nova.accountpool.Pool.rotate_token(if host.is_empty() || host == "local" { Facts.host_id() } else { host })?)
+        },
+        _ => fail unknown_method(ctx.method),
+    }
+}
+
+/// `pool.*`.
+pub layer PoolRpc: nova.rpc.Methods needs { nova.rpc.Methods, PoolTools } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_calls(mut r, ["pool.status", "pool.config.get", "pool.account.list", "pool.login.codexCancel", "pool.bypass.get"],
+            ["pool.config.set", "pool.account.add", "pool.account.remove", "pool.account.enable", "pool.account.disable", "pool.account.setPriority", "pool.account.reorder",
+             "pool.routing.set", "pool.bypass.set", "pool.token.rotate"])
+        register_slow(mut r, ["pool.login.claudeStart", "pool.login.codexStart"], ["pool.account.refreshUsage", "pool.login.claudeComplete", "pool.login.codexPoll"])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        if !ctx.method.starts_with("pool.") { return nova.rpc.Methods.call(ctx, params)? }
+        try { pool_call(ctx, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            e => fail store_error(e),
+        }
+    }
+    ..
+}
+
+/// The relay of a pool that another daemon lends to this one. Whoever holds it sees and answers this
+/// daemon's model traffic, so it takes a token with full scope.
+pub layer RelayRoute: nova.rpc.Routes needs { nova.rpc.Routes, nova.rpc.Server, nova.accountpool.Pool, nova.accountpool.Deps } {
+    fn register(mut t: nova.rpc.RouteTable) {
+        t.add(nova.rpc.Route { method: "GET", path: nova.accountpool.RELAY_PATH, guard: .Full, max_body: 0, slow: true })
+        nova.rpc.Routes.register(mut t)
+    }
+    fn handle(req: nova.rpc.HttpRequest, reply: nova.rpc.Reply) {
+        if req.route != nova.accountpool.RELAY_PATH { nova.rpc.Routes.handle(req, reply); return }
+        if !reply.accept_socket(req) { return }
+        // It ends when either side leaves, and the other side comes back by itself.
+        provide { nova.accountpool.RelayPipe.Socket(reply) } { let _ = try nova.accountpool.Pool.attach_relay() }
+    }
+}
