@@ -1,15 +1,430 @@
-/// The thread's Drive as a folder in its work tree. Not ported yet: `drive_mount.go`, `drive_mount_fs.go`.
+/// The thread's Drive as a folder in its work tree, `.nova/drive/<thread>/<scope>/`: refreshed before a
+/// turn, and stored after it. `drive_mount_fs.blood` has the access to its files.
+///
+/// The state file says which version of each file the folder has. A file is only stored or deleted in
+/// Drive if Drive still has that version; otherwise both sides stay as they are, with a warning.
 namespace nova.orchestrator
 
-/// Before a turn. A failure is logged and doesn't stop the turn.
-priv fn mount_drive(_c: Core, _t: nova.protocol.Thread) needs { Deps } {}
+/// What the folder has of one file.
+@derive(Eq, nova.protocol.Wire)
+priv struct DriveBase {
+    volume_id: str = ""
+    sha256: str = ""
+    version: i64 = 0
+}
+
+priv struct DriveScope {
+    kind: nova.protocol.DriveVolumeScope
+    owner: str = ""
+    volume: nova.protocol.DriveVolume = nova.protocol.DriveVolume {}
+    read_only: bool = false
+}
+
+priv struct DriveMount {
+    thread_id: str
+    scopes: Vec<DriveScope>
+    /// By scope and path, as `project/notes.md`.
+    state: Map<str, DriveBase> = Map.new()
+    /// Files that keep what they have here, and scopes that do.
+    conflicted: Set<str> = Set.new()
+    conflicted_scopes: Vec<nova.protocol.DriveVolumeScope> = []
+    result: nova.protocol.DriveSyncMountResult
+}
+
+priv fn mount_error(e: MountError) -> nova.store.Error { .Other(e.message.clone()) }
+
+priv fn warn_drive(mut m: DriveMount, message: str) needs { Seams } {
+    Seams.log("Drive mount for ${m.thread_id}: $message")
+    m.result.warnings.push(message.clone())
+}
+
+/// The volumes a thread sees. Whose they are always comes from the thread, never from the state file. A
+/// crew gets a copy of its captain's files that is only for reading: nothing of it is ever stored.
+priv fn drive_scopes(t: nova.protocol.Thread) -> Vec<DriveScope> needs { Deps } fails { nova.store.Error } {
+    let scopes: Vec<DriveScope> = [DriveScope { kind: .User }]
+    if !t.project_id.is_empty() { scopes.push(DriveScope { kind: .Project, owner: t.project_id.clone() }) }
+    let captain = nova.protocol.Thread {}
+    if t.kind == .Captain {
+        captain = t.clone()
+    } else if !t.captain_id.is_empty() && t.captain_id != t.id {
+        captain = nova.store.get_thread(t.captain_id) catch { nova.store.Error.NotFound(_) => nova.protocol.Thread {}, _ => ? }
+    }
+    if captain.kind == .Captain { scopes.push(DriveScope { kind: .Captain, owner: captain.id.clone(), read_only: captain.id != t.id }) }
+    scopes.push(DriveScope { kind: .Thread, owner: t.id.clone() })
+    for s in mut scopes {
+        let volumes = drive_volumes(s.kind, s.owner)?
+        if !volumes.is_empty() { s.volume = volumes[0].clone() }
+        if s.kind == .Captain && captain.captain_meta is .Some(meta) {
+            for v in volumes { if v.id == meta.volume_id { s.volume = v.clone(); break } }
+        }
+    }
+    scopes
+}
+
+priv fn drive_volumes(kind: nova.protocol.DriveVolumeScope, owner: str) -> Vec<nova.protocol.DriveVolume> needs { Deps } fails { nova.store.Error } {
+    nova.workspace.list_volumes(kind, owner) catch { nova.workspace.Error { message, .. } => fail other(message), _ => ? }
+}
+
+/// The work tree or project that gets the folder, or "" for a thread that only has the daemon's own.
+priv fn drive_workspace(t: nova.protocol.Thread) -> str needs { Deps } {
+    if t.id.is_empty() || (t.worktree_path.is_empty() && t.project_id.is_empty()) { return "" }
+    let cwd = thread_dir(t)
+    if !cwd.starts_with("/") || same_dir(cwd, nova.store.Store.data_dir()) { "" } else { cwd }
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) { .Ok(st) => st.kind is .Dir, .Err(_) => false }
+}
+
+/// Before a turn. What was changed here since the last sync is stored first, so that it's never
+/// overwritten. A failure is logged and doesn't stop the turn.
+priv fn mount_drive(c: Core, t: nova.protocol.Thread) needs { Deps } {
+    if (try drive_sync_mount(c, t, "sync", "")) is .Err(e) { log("mount Drive for thread ${t.id}: ${e.text()}") }
+}
 
 /// After a turn: stores what the agent changed.
-priv fn flush_drive(_c: Core, _t: nova.protocol.Thread, _run_id: str) needs { Deps } {}
+priv fn flush_drive(c: Core, t: nova.protocol.Thread, run_id: str) needs { Deps } {
+    if (try drive_sync_mount(c, t, "flush", run_id)) is .Err(e) { log("flush Drive for thread ${t.id}: ${e.text()}") }
+}
 
 /// What the system prompt says about the folder, or "" without one.
-priv fn drive_prompt(_c: Core, _t: nova.protocol.Thread) -> str needs { Deps } { "" }
+priv fn drive_prompt(_c: Core, t: nova.protocol.Thread) -> str needs { Deps } {
+    let cwd = drive_workspace(t)
+    if cwd.is_empty() || !is_folder(cwd) { return "" }
+    let .Ok(scopes) = try drive_scopes(t) else { return "" }
+    let names: Vec<str> = []
+    for s in scopes {
+        if s.kind == .Thread && s.volume.id.is_empty() { continue }
+        names.push(if s.read_only { "${s.kind.text()}/ (read-only for crew)" } else { "${s.kind.text()}/" })
+    }
+    "## Nova Drive\nMounted at `.nova/drive/${drive_mount_id(t.id)}/` in this workspace (${std.text.join(names, ", ")}). Check applicable AGENTS.md files there. Changes sync automatically with Nova Drive after the turn. Drive MCP tools remain available."
+}
 
-priv fn drive_sync_mount(_c: Core, _t: nova.protocol.Thread, _action: str, _run_id: str) -> nova.protocol.DriveSyncMountResult needs { Deps } fails { nova.store.Error } {
-    fail missing("drive_sync_mount")
+/// `mount` replaces what's here by what Drive has, `flush` stores what's here, `sync` does both, in the
+/// other order. `inspect` and "" only say where the folder is or would be.
+priv fn drive_sync_mount(c: Core, t: nova.protocol.Thread, action: str, run_id: str) -> nova.protocol.DriveSyncMountResult needs { Deps } fails { nova.store.Error } {
+    if !(action is "" | "inspect" | "mount" | "sync" | "flush") { fail .InvalidInput("unknown Drive mount action ${nova.protocol.go_quoted(action)}") }
+    let cwd = drive_workspace(t)
+    if cwd.is_empty() { return nova.protocol.DriveSyncMountResult {} }
+    if !is_folder(cwd) { fail other("Drive worktree unavailable: $cwd") }
+    // One sync at a time per folder. Not a thread's lock: a turn's end may come while that is held.
+    let slot = hold(c, "drive:${drive_mount_id(t.id)}")
+    defer unhold(c, slot)
+    c.threads[slot].with { mut _held => sync_held(t, cwd, action, run_id)? }
+}
+
+priv fn sync_held(t: nova.protocol.Thread, cwd: str, action: str, run_id: str) -> nova.protocol.DriveSyncMountResult needs { Deps } fails { nova.store.Error } {
+    let id = drive_mount_id(t.id)
+    let scopes = drive_scopes(t)?
+    let result = nova.protocol.DriveSyncMountResult { path: std.path.join(cwd, ".nova/drive/$id") }
+    for s in scopes { if s.kind != .Thread || !s.volume.id.is_empty() { result.scopes.push(s.kind.clone()) } }
+    let pull = action is "mount" | "sync"
+    let root = match move (try open_drive_mount(cwd, id, pull, pull || action == "flush")) {
+        .Ok(d) => move d,
+        .Err(e) => {
+            if !pull && e.is_missing { return result }
+            fail mount_error(e)
+        },
+    }
+    let done = try sync_open(root, DriveMount { thread_id: t.id.clone(), scopes, result }, action, run_id)
+    std.os.DirFd.close_quiet(move root)
+    done?
+}
+
+priv fn read_drive_state(root: std.os.DirFd, thread_id: str) -> Option<(Vec<u8>, Map<str, DriveBase>)> needs { std.os.Libc } fails { nova.store.Error } {
+    let raw = read_drive_file(root, DRIVE_STATE_FILE) catch { e => if e.is_missing { return .None } else { fail mount_error(e) } }
+    let state = try { nova.protocol.decode_bytes<Map<str, DriveBase>>(raw)? } catch { std.json.Bad { .. } => fail other("invalid Drive mount state for $thread_id") }
+    if state.len() == 0 && nova.protocol.trim_space(std.text.from_utf8_lossy(raw)) == "null" { fail other("invalid Drive mount state for $thread_id") }
+    .Some((raw, state))
+}
+
+priv fn sync_open(root: std.os.DirFd, given: DriveMount, action: str, run_id: str) -> nova.protocol.DriveSyncMountResult needs { Deps } fails { nova.store.Error } {
+    let m = given.clone()
+    let pull = action is "mount" | "sync"
+    let before: Vec<u8> = []
+    if read_drive_state(root, m.thread_id)? is .Some((raw, state)) {
+        before = raw.clone()
+        m.state = state.clone()
+        m.result.mounted = true
+    }
+    if !pull && (action != "flush" || !m.result.mounted) { return m.result.clone() }
+    if m.result.mounted && (action is "flush" | "sync") { flush_scopes(mut m, root, run_id) }
+    if pull { pull_scopes(mut m, root)? }
+    let after = std.bytes.of_str(nova.protocol.encode(m.state))
+    if after.len() > DRIVE_FILE_LIMIT { fail other("Drive mount state exceeds 10 MiB") }
+    if before != after { write_drive_file(root, DRIVE_STATE_FILE, after) catch { e => fail mount_error(e) } }
+    m.result.mounted = true
+    m.result.clone()
+}
+
+// --- From Drive ---
+
+priv fn has_drive_conflict(m: DriveMount, kind: nova.protocol.DriveVolumeScope) -> bool {
+    if m.conflicted_scopes.contains(kind) { return true }
+    for key in m.conflicted.items_view() { if key.starts_with("${kind.text()}/") { return true } }
+    false
+}
+
+/// The scope and the path of a key of the state.
+priv fn split_drive_key(key: str) -> (str, str) {
+    match (try key.find("/")) { .Ok(at) => (up_to_byte(key, at), from_byte(key, at + 1)), .Err(_) => (key.clone(), "") }
+}
+
+priv fn sorted_drive_keys(m: DriveMount) -> Vec<str> {
+    let keys = m.state.keys()
+    keys.sort()
+    keys
+}
+
+/// Makes the folder what Drive has, except where a conflict was found just before.
+priv fn pull_scopes(mut m: DriveMount, root: std.os.DirFd) needs { Deps } fails { nova.store.Error } {
+    let optional: Vec<nova.protocol.DriveVolumeScope> = [.Project, .Captain, .Thread]
+    for kind in optional {
+        if m.result.scopes.contains(kind) || (kind == .Thread && has_drive_conflict(m, kind)) { continue }
+        remove_mount_tree(root, kind.text()) catch { e => fail mount_error(e) }
+    }
+    let scopes = m.scopes.clone()
+    for s in scopes {
+        if !m.result.scopes.contains(s.kind) || m.conflicted_scopes.contains(s.kind) { continue }
+        let dir = match move (try enter_mount(root, s.kind.text(), s.kind.text(), true)) { .Ok(d) => move d, .Err(e) => fail mount_error(e) }
+        let done = try pull_scope(mut m, dir, s)
+        std.os.DirFd.close_quiet(move dir)
+        done?
+    }
+    for key in sorted_drive_keys(m) {
+        let (name, rel) = split_drive_key(key)
+        let kind = nova.protocol.DriveVolumeScope.from_text(name)
+        if kind == .Thread && has_drive_conflict(m, kind) { continue }
+        if !m.result.scopes.contains(kind) || !is_drive_file(rel) { let _ = m.state.remove(key) }
+    }
+}
+
+priv fn pull_scope(mut m: DriveMount, dir: std.os.DirFd, s: DriveScope) needs { Deps } fails { nova.store.Error } {
+    let entries: Vec<nova.protocol.DriveEntry> = []
+    if !s.volume.id.is_empty() {
+        entries = nova.workspace.drive_tree(s.volume.id, "") catch { nova.workspace.Error { message, .. } => fail other(message), _ => ? }
+    }
+    let remote: Set<str> = Set.new()
+    for e in entries { if is_drive_file(e.path) && !e.is_dir { let _ = remote.insert(e.path.clone()) } }
+
+    let prefix = "${s.kind.text()}/"
+    for key in sorted_drive_keys(m) {
+        if !key.starts_with(prefix) { continue }
+        let rel = from_byte(key, prefix.len())
+        if !is_drive_file(rel) || remote.contains(rel) || m.conflicted.contains(key) { continue }
+        if (try remove_drive_file(dir, rel)) is .Err(e) {
+            warn_drive(mut m, "$key: ${e.message}")
+            continue
+        }
+        let _ = m.state.remove(key)
+    }
+    // A crew's copy also loses what was added to it.
+    if s.read_only { drop_unknown_files(dir, remote) catch { e => fail mount_error(e) } }
+
+    let total: i64 = 0
+    for e in entries {
+        let key = "$prefix${e.path}"
+        if m.conflicted.contains(key) { continue }
+        if !is_drive_file(e.path) {
+            warn_drive(mut m, "skipping invalid or reserved path ${nova.protocol.go_quoted(key)}")
+            continue
+        }
+        if e.is_dir { continue }
+        if e.size < 0 || e.size > DRIVE_FILE_LIMIT.to_i64() || total + e.size > DRIVE_VOLUME_LIMIT.to_i64() {
+            warn_drive(mut m, "$key exceeds the 10 MiB file or 50 MiB volume limit")
+            continue
+        }
+        total += e.size
+        if (try pull_file(dir, e, key)) is .Err(why) {
+            warn_drive(mut m, why.message)
+            continue
+        }
+        m.state.insert(key, DriveBase { volume_id: s.volume.id.clone(), sha256: e.sha256.clone(), version: s.volume.current_version })
+    }
+}
+
+priv fn drop_unknown_files(dir: std.os.DirFd, known: Set<str>) needs { std.os.Libc } fails { MountError } {
+    let walk = MountWalk {}
+    walk_into(mut walk, dir, "")?
+    while walk.left.try_pop() is .Some((rel, is_dir)) {
+        if is_dir { walk_into(mut walk, dir, rel)? } else if !known.contains(rel) { remove_drive_file(dir, rel)? }
+    }
+}
+
+/// Writes one file as Drive has it, unless it's the same already. A failure says for which key.
+priv fn pull_file(dir: std.os.DirFd, e: nova.protocol.DriveEntry, key: str) needs { Deps } fails { MountError } {
+    let local = try read_drive_file(dir, e.path)
+    if local is .Ok(data) && drive_digest(data) == e.sha256 { return }
+    if local is .Err(why) && !why.is_missing { fail MountError { message: "$key: ${why.message}" } }
+    let data = nova.workspace.read_drive_entry(e) catch {
+        nova.workspace.Error { message, .. } => fail MountError { message: "$key: $message" },
+        err => fail MountError { message: "$key: ${err.text()}" },
+    }
+    if data.len().to_i64() != e.size || drive_digest(data) != e.sha256 { fail MountError { message: "$key changed during mount" } }
+    write_drive_file(dir, e.path, data) catch { why => fail MountError { message: "$key: ${why.message}" } }
+}
+
+// --- To Drive ---
+
+priv fn flush_scopes(mut m: DriveMount, root: std.os.DirFd, run_id: str) needs { Deps } {
+    let message = "Drive sync from thread ${m.thread_id}"
+    if !run_id.is_empty() { message.push(" turn $run_id") }
+    for i in 0..m.scopes.len() {
+        if m.scopes[i].read_only { continue }
+        let kind = m.scopes[i].kind.clone()
+        match move (try enter_mount(root, kind.text(), kind.text(), false)) {
+            .Ok(dir) => {
+                for rel in flushable_files(m, m.scopes[i]) {
+                    if !((try check_drive_file(dir, rel)) is .Err(e) && e.is_missing) { continue }
+                    // Only empty folders go too: the file itself may be back by now.
+                    if flush_deleted(mut m, i, rel, message) { prune_drive_dirs(dir, rel) }
+                }
+                if (try flush_files(mut m, i, dir, message)) is .Err(why) {
+                    m.conflicted_scopes.push(kind.clone())
+                    warn_drive(mut m, "${kind.text()}: ${why.message}")
+                }
+                std.os.DirFd.close_quiet(move dir)
+            },
+            .Err(e) => {
+                if e.is_missing {
+                    for rel in flushable_files(m, m.scopes[i]) { let _ = flush_deleted(mut m, i, rel, message) }
+                } else {
+                    m.conflicted_scopes.push(kind.clone())
+                    warn_drive(mut m, "${kind.text()}: ${e.message}")
+                }
+            },
+        }
+    }
+}
+
+/// The files of a scope that the folder had from the scope's present volume.
+priv fn flushable_files(m: DriveMount, s: DriveScope) -> Vec<str> {
+    let prefix = "${s.kind.text()}/"
+    let out: Vec<str> = []
+    for key in sorted_drive_keys(m) {
+        if !key.starts_with(prefix) { continue }
+        let rel = from_byte(key, prefix.len())
+        let base = m.state.lookup(key) ?? DriveBase {}
+        if is_drive_file(rel) && !base.volume_id.is_empty() && base.volume_id == s.volume.id && !base.sha256.is_empty() { out.push(rel) }
+    }
+    out
+}
+
+/// Nothing when Drive didn't have the file any more.
+priv fn delete_from_drive(s: DriveScope, rel: str, message: str, base: str) -> Option<nova.protocol.DriveVersion> needs { Deps } fails { nova.store.Error } {
+    let condition = nova.store.DriveCondition { base_sha256: base.clone() }
+    try { .Some(nova.workspace.delete_drive(s.volume.id, rel, message, .Some(condition))?) } catch {
+        nova.store.Error.NotFound(_) => .None,
+        nova.workspace.Error { message: why, .. } => fail other(why),
+        _ => ?,
+    }
+}
+
+/// Deletes in Drive what was deleted here. Returns whether the file is gone from both.
+priv fn flush_deleted(mut m: DriveMount, i: u64, rel: str, message: str) -> bool needs { Deps } {
+    let s = m.scopes[i].clone()
+    let key = "${s.kind.text()}/$rel"
+    let base = m.state.lookup(key) ?? DriveBase {}
+    match (try delete_from_drive(s, rel, message, base.sha256)) {
+        .Err(e) => {
+            let _ = m.conflicted.insert(key.clone())
+            warn_drive(mut m, "$key: ${e.text()}")
+            false
+        },
+        .Ok(version) => {
+            let _ = m.state.remove(key)
+            if version is .Some(v) { drive_changed(v, rel, .Delete) }
+            true
+        },
+    }
+}
+
+/// Stores what's new or changed in a scope. Fails with the reason when the scope can't be gone through.
+priv fn flush_files(mut m: DriveMount, i: u64, dir: std.os.DirFd, message: str) needs { Deps } fails { MountError } {
+    let kind = m.scopes[i].kind.clone()
+    let total: u64 = 0
+    let walk = MountWalk {}
+    walk_into(mut walk, dir, "")?
+    while walk.left.try_pop() is .Some((rel, is_dir)) {
+        if !is_drive_file(rel) { continue }
+        if is_dir {
+            walk_into(mut walk, dir, rel)?
+            continue
+        }
+        let key = "${kind.text()}/$rel"
+        let read = try read_drive_file(dir, rel)
+        let .Ok(data) = read else {
+            let why = match read { .Err(e) => e.message.clone(), .Ok(_) => "" }
+            conflict_file(mut m, key, "$key: $why")
+            continue
+        }
+        total += data.len()
+        if total > DRIVE_VOLUME_LIMIT {
+            m.conflicted_scopes.push(kind.clone())
+            conflict_file(mut m, key, "$key exceeds 50 MiB volume limit")
+            return
+        }
+        let base = m.state.lookup(key) ?? DriveBase {}
+        if !base.volume_id.is_empty() && base.volume_id != m.scopes[i].volume.id {
+            conflict_file(mut m, key, "$key: volume changed since mount")
+            continue
+        }
+        let digest = drive_digest(data)
+        if digest == base.sha256 { continue }
+        if m.scopes[i].volume.id.is_empty() {
+            if (try ensure_drive_volume(mut m, i)) is .Err(e) {
+                let _ = m.conflicted.insert(key)
+                m.conflicted_scopes.push(kind.clone())
+                fail MountError { message: e.text() }
+            }
+        }
+        match (try write_to_drive(m.scopes[i], rel, data, message, base.sha256)) {
+            .Err(e) => conflict_file(mut m, key, "$key: ${e.text()}"),
+            .Ok(version) => {
+                m.state.insert(key, DriveBase { volume_id: m.scopes[i].volume.id.clone(), sha256: digest, version: version.version })
+                drive_changed(version, rel, .Update)
+            },
+        }
+    }
+}
+
+priv fn conflict_file(mut m: DriveMount, key: str, message: str) needs { Seams } {
+    let _ = m.conflicted.insert(key.clone())
+    warn_drive(mut m, message)
+}
+
+priv fn write_to_drive(s: DriveScope, rel: str, data: Vec<u8>, message: str, base: str) -> nova.protocol.DriveVersion needs { Deps } fails { nova.store.Error } {
+    let condition = nova.store.DriveCondition { base_sha256: base.clone(), max_bytes: DRIVE_VOLUME_LIMIT.to_i64() }
+    try { nova.workspace.write_drive(s.volume.id, rel, data, message, .Some(condition))?.version } catch { nova.workspace.Error { message: why, .. } => fail other(why), _ => ? }
+}
+
+/// Gives a scope its first volume. Two threads may write the first file of the same one.
+priv fn ensure_drive_volume(mut m: DriveMount, i: u64) needs { Deps } fails { nova.store.Error } {
+    let s = m.scopes[i].clone()
+    let made: Result<nova.protocol.DriveVolume, nova.store.Error> = .Err(.Canceled)
+    Host.with_core { c => made = try drive_volume_for(c, s) }
+    m.scopes[i].volume = made?
+    if !m.result.scopes.contains(s.kind) { m.result.scopes.push(s.kind.clone()) }
+}
+
+priv fn drive_volume_for(c: Core, s: DriveScope) -> nova.protocol.DriveVolume needs { Deps } fails { nova.store.Error } {
+    let slot = hold(c, "volume:${s.kind.text()}:${s.owner}")
+    defer unhold(c, slot)
+    c.threads[slot].with { mut _held => first_drive_volume(s)? }
+}
+
+priv fn first_drive_volume(s: DriveScope) -> nova.protocol.DriveVolume needs { Deps } fails { nova.store.Error } {
+    let volumes = drive_volumes(s.kind, s.owner)?
+    if !volumes.is_empty() { return volumes[0].clone() }
+    let kind = s.kind.text()
+    let made = nova.workspace.create_volume(s.kind, s.owner, "${std.text.upper(up_to_byte(kind, 1))}${from_byte(kind, 1)} Drive")?
+    hint(nova.protocol.TABLE_DRIVE_VOLUMES, .Insert, made.id, nova.protocol.HintScopes { volume_id: made.id.clone() })
+    made
+}
+
+priv fn drive_changed(v: nova.protocol.DriveVersion, path: str, op: nova.protocol.HintOp) needs { Deps } {
+    let scopes = nova.protocol.HintScopes { volume_id: v.volume_id.clone() }
+    hint(nova.protocol.TABLE_DRIVE_ENTRIES, op, path, scopes)
+    hint(nova.protocol.TABLE_DRIVE_VOLUMES, .Update, v.volume_id, scopes)
+    hint(nova.protocol.TABLE_DRIVE_VERSIONS, .Insert, v.id, scopes)
 }

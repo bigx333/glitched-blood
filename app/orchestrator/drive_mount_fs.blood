@@ -1,0 +1,248 @@
+/// Files of a mounted Drive. Agents can write to the mount and put links there, so every step down is
+/// taken from an open directory and follows no link: swapping a folder for a link meanwhile can't
+/// lead out of the mount.
+namespace nova.orchestrator
+
+priv const DRIVE_FILE_LIMIT: u64 = 10 << 20
+priv const DRIVE_VOLUME_LIMIT: u64 = 50 << 20
+priv const DRIVE_STATE_FILE: str = ".state.json"
+priv const DRIVE_IGNORE: str = "*\n"
+
+/// Why a file or folder of the mount can't be used.
+priv struct MountError {
+    message: str
+    /// There's nothing at the path. Anything in the way of it is something else, so that a blocked
+    /// path is never taken for a deleted file.
+    is_missing: bool = false
+}
+
+/// `code` as Go words a failed `op` on `name`.
+priv fn mount_failure(op: str, name: str, code: i32) -> MountError {
+    let reason = std.sys.io_of(code, "").kind.message()
+    if !reason.is_empty() { reason = "${std.text.ascii_lower_str(up_to_byte(reason, 1))}${from_byte(reason, 1)}" }
+    let is_missing = code == std.os.ENOENT
+    MountError { message: "$op $name: ${if is_missing { "no such file or directory" } else { reason }}", is_missing }
+}
+
+priv fn not_a_folder(name: str) -> MountError { MountError { message: "refusing non-directory or symlink ${nova.protocol.go_quoted(name)}" } }
+
+priv fn too_large(name: str) -> MountError { MountError { message: "$name exceeds 10 MiB file limit" } }
+
+/// A thread's id as the name of its mount.
+priv fn drive_mount_id(id: str) -> str {
+    let out: str = ""
+    for ch in id.chars() {
+        let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-'
+        if ok { out.push_char(ch) } else { out.push("_") }
+    }
+    out
+}
+
+priv fn drive_digest(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+/// Whether a path from the database or from the state file, which the agent can write, names a file
+/// that may be synced: relative, without `.` and `..`, and no lock, temporary or Git file.
+priv fn is_drive_file(name: str) -> bool {
+    if name.is_empty() || name.contains("\0") || name.contains("\\") || name.contains(":") || trimmed(name) != name { return false }
+    for part in name.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+        if std.text.lower(part) is ".git" | ".gitignore" | ".state.json" | ".ds_store" { return false }
+        if !part.starts_with(".") { continue }
+        for start in [".#", ".~", ".tmp"] { if part.starts_with(start) { return false } }
+        for end in [".lock", ".tmp", ".swp", "~"] { if part.ends_with(end) { return false } }
+    }
+    true
+}
+
+/// Opens the folder `name` in `parent`. `shown` is its path for errors. With `create` it's made when
+/// missing.
+priv fn enter_mount(parent: std.os.DirFd, name: str, shown: str, create: bool) -> std.os.DirFd needs { std.os.Libc } fails { MountError } {
+    if create {
+        try { parent.mkdir_at_bytes(name, 0o700)? } catch { e => if e.code != std.os.EEXIST { fail mount_failure("mkdirat", shown, e.code) } }
+    }
+    let st = std.sys.stat_meta(parent.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch { e => fail mount_failure("lstatat", shown, e.code) })
+    if !(st.kind is .Dir) { fail not_a_folder(shown) }
+    try { parent.open_dir_at_nofollow(name)? } catch {
+        e => fail if e.code == std.os.ELOOP || e.code == std.os.ENOTDIR { not_a_folder(shown) } else { mount_failure("openat", shown, e.code) },
+    }
+}
+
+/// Opens the folder that holds the last part of `name`.
+priv fn open_parent_of(root: std.os.DirFd, name: str, create: bool) -> std.os.DirFd needs { std.os.Libc } fails { MountError } {
+    let parts = name.split("/")
+    let at = try { root.open_dir_at_nofollow(".")? } catch { e => fail mount_failure("openat", ".", e.code) }
+    let shown: str = ""
+    for i in 0..parts.len() - 1 {
+        shown = if i == 0 { parts[0].clone() } else { "$shown/${parts[i]}" }
+        let next: Result<std.os.DirFd, MountError> = try enter_mount(at, parts[i], shown, create)
+        std.os.DirFd.close_quiet(move at)
+        at = match move next { .Ok(d) => move d, .Err(e) => fail e }
+    }
+    at
+}
+
+priv fn last_part(name: str) -> str {
+    let parts = name.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Checks that `leaf` is a regular file, and gives its size.
+priv fn check_mounted(parent: std.os.DirFd, leaf: str, name: str) -> u64 needs { std.os.Libc } fails { MountError } {
+    let st = std.sys.stat_meta(parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW) catch { e => fail mount_failure("lstatat", name, e.code) })
+    if !(st.kind is .File) { fail MountError { message: "refusing symlink or special file ${nova.protocol.go_quoted(name)}" } }
+    st.len
+}
+
+/// Checks that `name` is a regular file and no link leads to it.
+priv fn check_drive_file(root: std.os.DirFd, name: str) needs { std.os.Libc } fails { MountError } {
+    let parent = open_parent_of(root, name, false)?
+    let found = try check_mounted(parent, last_part(name), name)
+    std.os.DirFd.close_quiet(move parent)
+    let _ = found?
+}
+
+priv fn read_drive_file(root: std.os.DirFd, name: str) -> Vec<u8> needs { std.os.Libc } fails { MountError } {
+    let parent = open_parent_of(root, name, false)?
+    let data = try read_mounted(parent, last_part(name), name)
+    std.os.DirFd.close_quiet(move parent)
+    data?
+}
+
+priv fn read_mounted(parent: std.os.DirFd, leaf: str, name: str) -> Vec<u8> needs { std.os.Libc } fails { MountError } {
+    if check_mounted(parent, leaf, name)? > DRIVE_FILE_LIMIT { fail too_large(name) }
+    // Non-blocking, so a pipe put there meanwhile can't hang this.
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = try { parent.open_at_bytes(leaf, flags, 0)? } catch { e => fail mount_failure("openat", name, e.code) }
+    let data = try read_open_mounted(fd, name)
+    std.os.close_quiet(move fd)
+    data?
+}
+
+priv fn read_open_mounted(fd: std.os.Fd, name: str) -> Vec<u8> needs { std.os.Libc } fails { MountError } {
+    let out = std.bytes.Bytes.new()
+    try {
+        if !(std.sys.stat_meta(fd.fstat()?).kind is .File) { fail MountError { message: "refusing symlink or special file ${nova.protocol.go_quoted(name)}" } }
+        while out.len() <= DRIVE_FILE_LIMIT && out.read_from_fd_upto(fd, DRIVE_FILE_LIMIT + 1 - out.len())? > 0 {}
+    } catch {
+        std.os.Errno { code } => fail mount_failure("read", name, code),
+        _ => ?,
+    }
+    if out.len() > DRIVE_FILE_LIMIT { fail too_large(name) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Replaces a file in one step, and makes the folders it needs. Refuses to replace anything but a
+/// regular file.
+priv fn write_drive_file(root: std.os.DirFd, name: str, data: [u8]) needs { std.os.Libc, std.sys.Random } fails { MountError } {
+    let parent = open_parent_of(root, name, true)?
+    let done = try write_mounted(parent, last_part(name), name, data)
+    std.os.DirFd.close_quiet(move parent)
+    done?
+}
+
+priv fn write_mounted(parent: std.os.DirFd, leaf: str, name: str, data: [u8]) needs { std.os.Libc, std.sys.Random } fails { MountError } {
+    if (try check_mounted(parent, leaf, name)) is .Err(e) && !e.is_missing { fail e.clone() }
+    let tmp = ".tmp-${new_uuid() catch { e => fail MountError { message: e.text() } }}"
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = try { parent.open_at_bytes(tmp, flags, 0o600)? } catch { e => fail mount_failure("openat", tmp, e.code) }
+    let done: Result<(), std.os.Errno> = try std.os.write_all(fd, data)
+    let closed: Result<(), std.os.Errno> = try std.os.close(move fd)
+    if done is .Ok(_) { done = closed }
+    if done is .Ok(_) { done = try parent.rename_at_bytes(tmp, parent, leaf) }
+    if done is .Err(e) {
+        let _ = try parent.unlink_at(tmp, 0)
+        fail mount_failure("write", name, e.code)
+    }
+}
+
+/// Removes the empty folders above `name`, up to the first that has something.
+priv fn prune_drive_dirs(root: std.os.DirFd, name: str) needs { std.os.Libc } {
+    let parts = name.split("/")
+    let n = parts.len() - 1
+    while n > 0 {
+        let dir = std.text.join(parts.view_of()[0..n].to_vec(), "/")
+        let removed = try {
+            let parent = open_parent_of(root, dir, false)?
+            let done: Result<(), std.os.Errno> = try parent.unlink_at(parts[n - 1], std.os.AT_REMOVEDIR)
+            std.os.DirFd.close_quiet(move parent)
+            done is .Ok(_)
+        } catch { MountError { .. } => false }
+        if !removed { return }
+        n -= 1
+    }
+}
+
+/// Removes a file, unless it's gone already, and the folders it leaves empty.
+priv fn remove_drive_file(root: std.os.DirFd, name: str) needs { std.os.Libc } fails { MountError } {
+    match move (try open_parent_of(root, name, false)) {
+        .Err(e) => if !e.is_missing { fail e },
+        .Ok(parent) => {
+            let done = try remove_mounted(parent, last_part(name), name)
+            std.os.DirFd.close_quiet(move parent)
+            done?
+        },
+    }
+    prune_drive_dirs(root, name)
+}
+
+priv fn remove_mounted(parent: std.os.DirFd, leaf: str, name: str) needs { std.os.Libc } fails { MountError } {
+    if (try check_mounted(parent, leaf, name)) is .Err(e) {
+        if e.is_missing { return }
+        fail e
+    }
+    try { parent.unlink_at(leaf, 0)? } catch { e => if e.code != std.os.ENOENT { fail mount_failure("unlinkat", name, e.code) } }
+}
+
+/// Removes `name` with all it has. A link is removed itself, and never followed.
+priv fn remove_mount_tree(root: std.os.DirFd, name: str) needs { std.os.Libc } fails { MountError } {
+    try {
+        if std.sys.stat_meta(root.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?).kind is .Dir { root.remove_tree_at_bytes(name)? } else { root.unlink_at(name, 0)? }
+    } catch {
+        e => if e.code != std.os.ENOENT { fail mount_failure("unlinkat", name, e.code) },
+    }
+}
+
+/// What a folder of the mount has, by name.
+priv fn list_mounted(root: std.os.DirFd, rel: str) -> Vec<std.sys.DirEntry> needs { std.os.Libc } fails { MountError } {
+    let parent = open_parent_of(root, if rel.is_empty() { "." } else { "$rel/." }, false)?
+    let found: Result<Vec<std.sys.DirEntry>, std.os.Errno> = try parent.list_dir()
+    std.os.DirFd.close_quiet(move parent)
+    let entries = match found { .Ok(all) => all.clone(), .Err(e) => fail mount_failure("readdirent", if rel.is_empty() { "." } else { rel }, e.code) }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    entries
+}
+
+/// Goes through the files below a folder, those of a directory by name, without following links.
+priv struct MountWalk {
+    /// Still to visit, the next one last.
+    left: Vec<(str, bool)> = []
+}
+
+priv fn walk_into(mut w: MountWalk, root: std.os.DirFd, rel: str) needs { std.os.Libc } fails { MountError } {
+    let entries = list_mounted(root, rel)?
+    entries.reverse()
+    for e in entries { w.left.push((if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }, e.kind is .Dir)) }
+}
+
+/// Opens a thread's mount, `.nova/drive/<id>` in its work tree. With `ensure_ignored`, Git is told to
+/// leave all mounts alone first.
+priv fn open_drive_mount(cwd: str, id: str, create: bool, ensure_ignored: bool) -> std.os.DirFd needs { std.os.Libc, std.sys.Random } fails { MountError } {
+    let worktree = try { std.os.DirFd.open_dir(cwd)? } catch { e => fail mount_failure("open", cwd, e.code) }
+    let nova_dir: Result<std.os.DirFd, MountError> = try enter_mount(worktree, ".nova", ".nova", create)
+    std.os.DirFd.close_quiet(move worktree)
+    let inner = match move nova_dir { .Ok(d) => move d, .Err(e) => fail e }
+    let drive_dir: Result<std.os.DirFd, MountError> = try enter_mount(inner, "drive", "drive", create)
+    std.os.DirFd.close_quiet(move inner)
+    let drive = match move drive_dir { .Ok(d) => move d, .Err(e) => fail e }
+    let ignored: Result<(), MountError> = if ensure_ignored { try ignore_drive(drive) } else { .Ok(()) }
+    let mount: Result<std.os.DirFd, MountError> = if ignored is .Err(e) { .Err(e.clone()) } else { try enter_mount(drive, id, id, create) }
+    std.os.DirFd.close_quiet(move drive)
+    match move mount { .Ok(d) => move d, .Err(e) => fail e }
+}
+
+priv fn ignore_drive(drive: std.os.DirFd) needs { std.os.Libc, std.sys.Random } fails { MountError } {
+    let now = try read_drive_file(drive, ".gitignore")
+    if now is .Err(e) && !e.is_missing { fail e.clone() }
+    if now is .Ok(data) && data == std.bytes.of_str(DRIVE_IGNORE) { return }
+    write_drive_file(drive, ".gitignore", DRIVE_IGNORE)?
+}
