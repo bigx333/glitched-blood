@@ -405,6 +405,7 @@ static atomic_uint_fast64_t g_trace_win_seq = 0;
 struct UiMetal {
     bool                       encoded;        // UI_RENDER_SRGB_BLEND
     bool                       font_smoothing; // UI_RENDER_FONT_SMOOTHING
+    bool                       snap_edges;
     uint8_t                    glyph_shade;    // Of the run being shaped, 0 (dark) to 3; 0 without smoothing.
     UiShaderLane              *shaders; // App shaders (shader_mac.inc), made by the first frame with one.
     id<MTLDevice>              device;
@@ -6248,6 +6249,7 @@ uint64_t ui_metal_render_frame(
         uint32_t base_q_end = qn + part_base_q;
         uint32_t ov_q_start = base_q_end;
         qn = ov_q_start + ov_q_count;
+        if (m->snap_edges) snap_quads(qdst, qn, m->scale);
 
         // Overlay quads flagged QUAD_FROST frost what the base layer drew under them (border.w the opacity).
         FrostUniforms frost[MAX_FROSTED];
@@ -6278,6 +6280,7 @@ uint64_t ui_metal_render_frame(
         // The frame's own clips take slots 0..fb_cn, the ones StrokeInst/TriInst meta[0] name; the
         // clips shaped below for IconRuns and TextRuns follow them, so neither overwrites the other.
         if (fb_cn > 0u) memcpy(cdst, clips, (size_t)fb_cn * sizeof(ClipRect));
+        if (m->snap_edges) for (uint32_t i = 0; i < fb_cn; i++) snap_vec(&cdst[i].rect, m->scale);
 
         // Partition images, triangles, and canvas strokes into band-ordered base and overlay
         // layers before shaping icons/runs so each layer's full band mask and max_band are known.
@@ -6287,6 +6290,7 @@ uint64_t ui_metal_render_frame(
         ui_partition_images_banded(images, image_count, fb_cn, idst, slot->images.capacity,
                                    &base_i_count, &base_i_max_band, base_i_mask,
                                    &ov_i_count, &ov_i_max_band, ov_i_mask);
+        if (m->snap_edges) snap_images(idst, base_i_count + ov_i_count, m->scale);
         if (!shader_capture(m, ri, idst, base_i_count + ov_i_count, text_bytes, text_len)) return drop_frame(m);
 
         uint32_t base_t_count = 0u, base_t_max_band = 0u, ov_t_count = 0u, ov_t_max_band = 0u;

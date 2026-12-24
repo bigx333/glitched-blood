@@ -192,7 +192,9 @@ let raised = ui.Style { bg: .Some(accent), radius: 8.0, shadows: ui.Shadows.of([
 ui.set_render_options(ui.RenderOptions { srgb_blend: true, font_smoothing: true })   // needs { ui.RenderHost }
 ```
 
-Smoothing thickens shapes, so leave a font of icons out of it: `ui.set_face_smoothing(ICONS, false)`.
+`snap_edges: true` also puts the edges of boxes and images on whole pixels. Smoothing thickens shapes, so leave a font of icons out of it: `ui.set_face_smoothing(ICONS, false)`.
+
+A `ui.Gradient` takes an `angle` in CSS degrees there, with the parts of its line where it starts and ends: `ui.Gradient { from, to, angle: .Some(135.0), end: 0.8 }`.
 
 ## Shaders
 

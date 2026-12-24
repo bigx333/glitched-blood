@@ -6,6 +6,8 @@
 // with them set, once per process and mode.
 #define UI_RENDER_SRGB_BLEND     1u
 #define UI_RENDER_FONT_SMOOTHING 2u
+#define UI_RENDER_SNAP_EDGES     4u
+#define UI_FLAG_LOOSE            128u // A quad or image in a scaled group: its edges stay where they are.
 
 static _Atomic uint32_t g_render_options = 0u;
 static void shader_forget_text(UiMetal *m);
@@ -27,7 +29,42 @@ static id<MTLLibrary> paint_library(id<MTLDevice> dev, bool encoded, char *diag,
     return lib;
 }
 
-static inline bool quad_is_shadow(uint32_t kind) { return kind == 32u || kind == 33u; }
+// The kinds only UI_NOVA_PAINT draws: shadows and gradients at an angle.
+static inline bool quad_is_shadow(uint32_t kind) { return kind >= 32u && kind <= 34u; }
+
+// Moves the edges of `r` (x, y, w, h in points) to the nearest whole pixels, halves up. A thousandth
+// short of a half counts as one, so what moves by whole pixels keeps its shape.
+static inline void snap_edges(float r[4], float sc) {
+    if (!(r[2] > 0.0f) || !(r[3] > 0.0f)) return;
+    float x0 = floorf(r[0] * sc + 0.501f), y0 = floorf(r[1] * sc + 0.501f);
+    float x1 = floorf((r[0] + r[2]) * sc + 0.501f), y1 = floorf((r[1] + r[3]) * sc + 0.501f);
+    r[0] = x0 / sc;
+    r[1] = y0 / sc;
+    r[2] = (x1 - x0) / sc;
+    r[3] = (y1 - y0) / sc;
+}
+
+static void snap_vec(blood_f32x4 *v, float sc) {
+    float r[4] = { (*v)[0], (*v)[1], (*v)[2], (*v)[3] };
+    snap_edges(r, sc);
+    *v = (blood_f32x4){ r[0], r[1], r[2], r[3] };
+}
+
+static void snap_quads(QuadInst *q, uint32_t n, float sc) {
+    for (uint32_t i = 0; i < n; i++) {
+        if ((q[i].flags & UI_FLAG_LOOSE) != 0u) continue;
+        snap_vec(&q[i].rect, sc);
+        snap_vec(&q[i].clip, sc);
+    }
+}
+
+static void snap_images(ImageInst *im, uint32_t n, float sc) {
+    for (uint32_t i = 0; i < n; i++) {
+        if ((im[i].flags & UI_FLAG_LOOSE) != 0u) continue;
+        snap_vec(&im[i].rect, sc);
+        snap_vec(&im[i].clip, sc);
+    }
+}
 
 // The pipeline for shadows in a window that blends linearly, whose own library lacks them.
 static id<MTLRenderPipelineState> shadow_pipeline(UiMetal *m) {
@@ -78,6 +115,7 @@ bool ui_metal_set_options(UiMetal *m, uint32_t bits) {
         atomic_store(&m->offscreen_fresh, false);
         m->last_frame.valid = false;
     }
+    m->snap_edges = (bits & UI_RENDER_SNAP_EDGES) != 0u;
     // As AppKit, leave smoothing off for a user who turned it off.
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     bool allowed = ![defaults objectForKey:@"AppleFontSmoothing"] || [defaults integerForKey:@"AppleFontSmoothing"] != 0;

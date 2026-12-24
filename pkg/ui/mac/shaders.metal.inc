@@ -432,6 +432,25 @@ fragment QuadFOut quad_fs(
         return quad_mixed(out_col);
     }
 
+#if UI_NOVA_PAINT
+    // The same at any angle (kind 34): shadow.xy and shadow.z place a point along it, shadow.w is the rim.
+    if (q.kind == 34u) {
+        if (fill_cov <= 0.0005f) discard_fragment();
+        float t = clamp(dot(pt - (q.rect.xy + q.rect.zw * 0.5f), float2(q.shadow.xy)) + float(q.shadow.z), 0.0f, 1.0f);
+        float4 grad = mix(ui_out(float4(q.fill)), ui_out(float4(q.second_ink)), t);
+        float bw = float(q.border.x);
+        float ra = 0.0f;
+        if (bw > 0.01f && float(q.shadow.w) > 0.001f) {
+            float inner_cov = clamp(0.5f - (d + bw) / (2.0f * aa), 0.0f, 1.0f);
+            ra = clamp(float(q.shadow.w) * clamp(fill_cov - inner_cov, 0.0f, 1.0f), 0.0f, 1.0f);
+        }
+        float4 out_col = (float4(ra) + grad * max(fill_cov - ra, 0.0f)) * clip_cov;
+        if (out_col.a <= 0.0005f) discard_fragment();
+        out_col.rgb = mixed_dither(in.pos.xy, out_col);
+        return quad_mixed(out_col);
+    }
+#endif
+
     // Rounded 2-stop linear gradient (kind 5): fill -> second_ink, shadow.x > 0.5 vertical,
     // border.x + shadow.y optional inner rim.
     if (q.kind == 5u) {

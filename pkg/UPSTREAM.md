@@ -80,6 +80,13 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - Hook, `ui/mac/shell_mac.m`: `MacShell.app`; `UiMetalView` asks `app_mouse_down` first, doesn't pass a press on to AppKit's title bar when the app has drag places, and answers `mouseDownCanMoveWindow`; `app_window_opened` at the end of `blood_ui_open`; `shell_place_regions` in `blood_ui_present_frame`; the include after the menus, whose `g_edit_menu` and `g_close_menu_item` an app's menu bar replaces.
 - Hook, Blood: `Mark.place` in `ui/view.blood`, read in `ui/a11y.blood` and `ui/slab/memo.blood`; `is_clickable` is no longer private.
 
+### ui: gradients at any angle, edges on whole pixels, a bobbing drift
+
+- New: `ui/gpu/turned.blood` (quad kind 34 and the loose flag, 128). Tests: `ui/paint_options_tests.blood`, `ui/naming_tests.blood`.
+- Hook: `Gradient.angle`, `start` and `end` in `ui/gpu/abi.blood`; the kind in `ui/mac/shaders.metal.inc` behind `UI_NOVA_PAINT` (the library's hash is restamped), and in `ui/inspect/layout_lint.blood`; `emit_surface` in `ui/gpu/encode.blood`.
+- Hook: `RenderOptions.snap_edges`; `snap_quads`, `snap_images` and the clips in `encode_frame` of `ui/mac/metal_mac.m`, after each is copied; `loose_flag` wherever quads and images get their flags.
+- Hook: `Drift.Bob` in `ui/canvas.blood`.
+
 ### ui.app: other packages may depend on it
 
 - Hook: `ffi: Ffi {}` in `ui/app/package.blood`, without which its tests are refused as soon as a package depends on it (a dependent then needs `allow_ffi: true`), and `main` in `ui/app/guide_tests.blood` needs `ui.WindowHost` instead of providing it.
