@@ -1,0 +1,237 @@
+/// Telling viewers which files of a workspace changed, by scanning it again and again. A burst of
+/// changes comes as one message.
+namespace nova.workspace
+
+pub struct WatchOptions {
+    /// How long it must be quiet before changes are told, and the longest they are held back.
+    pub debounce_ms: u64 = 100
+    pub max_burst_ms: u64 = 1_000
+    /// A workspace with more folders is only scanned every `repair_ms`.
+    pub max_dirs: u64 = 8_000
+    pub repair_ms: u64 = 120_000
+    pub scan_ms: u64 = 75
+}
+
+/// One viewer of a workspace.
+@derive(Copy, Eq, Show)
+pub struct WatchId { priv id: u64 }
+
+/// Shared by all viewers. The daemon keeps [[Watches.run]] going.
+pub shareable service Watches {
+    /// Starts watching the folder `root`.
+    fn watch(root: str) -> WatchId fails { Error };
+    /// Waits for the next changes; `None` when the watch has ended. A viewer that falls behind loses
+    /// the oldest of 32 messages.
+    fn next(id: WatchId) -> Option<nova.protocol.FSChangeDelta>;
+    fn unwatch(id: WatchId);
+    /// Reports paths known to have changed, without waiting for a scan.
+    fn notify(root: str, paths: Vec<str>);
+    /// How many folders are watched.
+    fn root_count() -> u64;
+    /// Scans until cancelled, then ends all watches.
+    fn run();
+}
+
+priv const MAX_QUEUED: u64 = 32
+priv const NEXT_POLL_MS: u64 = 25
+priv const UNWATCHED_DIRS: [str; 3] = [".git", "node_modules", ".cache"]
+
+@derive(Copy, Eq)
+priv struct FileSig {
+    size: u64
+    modified_ns: i64
+    is_dir: bool
+}
+
+priv struct Tree {
+    files: Map<str, FileSig> = Map.new()
+    dirs: u64 = 0
+    overflow: bool = false
+}
+
+priv struct WatchedRoot {
+    root: str
+    tree: Tree
+    repaired_ns: u64
+    /// Changed paths not told yet, and when the first and last of them came.
+    pending: Set<str> = Set.new()
+    first_ns: u64 = 0
+    last_ns: u64 = 0
+}
+
+priv struct Viewer {
+    id: WatchId
+    root: str
+    queue: Vec<nova.protocol.FSChangeDelta> = []
+}
+
+priv struct Hub {
+    next_id: u64 = 1
+    closed: bool = false
+    roots: Vec<WatchedRoot> = []
+    viewers: Vec<Viewer> = []
+}
+
+pub layer Watches.Live(options: WatchOptions): Watches needs { std.sys.Clock, std.sys.Fs } {
+    let hub: std.sync.Mutex<Hub> = std.sync.Mutex.new<Hub>(Hub {})
+
+    fn watch(root: str) -> WatchId fails { Error } {
+        let path = eval_links(root)?
+        if !(stat_of(path) is .Some(st) && st.kind is .Dir) { fail other("invalid argument") }
+        let known = std.sync.Mutex.with(hub) { mut h => h.closed || h.roots.any({ r => r.root == path }) }
+        let tree = if known { Tree {} } else { scan_tree(path, options.max_dirs) }
+        let now = std.sys.Clock.now()
+        std.sync.Mutex.with(hub) { mut h =>
+            let id = WatchId { id: h.next_id }
+            h.next_id += 1
+            if !h.closed {
+                if !h.roots.any({ r => r.root == path }) {
+                    // When the last other viewer left meanwhile, the first scan finds everything new.
+                    h.roots.push(WatchedRoot { root: path.clone(), tree, repaired_ns: now })
+                }
+                h.viewers.push(Viewer { id, root: path.clone() })
+            }
+            id
+        }
+    }
+
+    fn next(id: WatchId) -> Option<nova.protocol.FSChangeDelta> {
+        loop {
+            let (there, delta) = std.sync.Mutex.with(hub) { mut h => take_next(mut h, id) }
+            if delta is .Some(_) || !there || std.tasks.scope_cancelled() { return delta }
+            std.sys.Clock.sleep(std.time.nanos(NEXT_POLL_MS * NS_PER_MS))
+        }
+    }
+
+    fn unwatch(id: WatchId) { std.sync.Mutex.with(hub) { mut h => drop_viewer(mut h, id) } }
+
+    fn notify(root: str, paths: Vec<str>) {
+        let path = canonical(root)
+        let now = std.sys.Clock.now()
+        std.sync.Mutex.with(hub) { mut h =>
+            for i in 0..h.roots.len() {
+                if h.roots[i].root != path { continue }
+                let changed: Vec<str> = []
+                for p in paths {
+                    let rel = p.trim()
+                    if rel.starts_with("/") { rel = rel[1..].clone() }
+                    if !rel.is_empty() { changed.push(rel) }
+                }
+                add_pending(mut h.roots[i], changed, now)
+            }
+        }
+    }
+
+    fn root_count() -> u64 { std.sync.Mutex.with(hub) { mut h => h.roots.len() } }
+
+    fn run() {
+        defer std.sync.Mutex.with(hub) { mut h => close_hub(mut h) }
+        let scan_at = std.sys.Clock.now()
+        while !std.tasks.scope_cancelled() {
+            let now = std.sys.Clock.now()
+            if now >= scan_at {
+                scan_at = now + options.scan_ms * NS_PER_MS
+                scan_all(hub, options, now)
+            }
+            std.sync.Mutex.with(hub) { mut h => flush_due(mut h, options, now) }
+            std.sys.Clock.sleep(std.time.nanos(std.num.clamp<u64>(options.scan_ms, 1, 25) * NS_PER_MS))
+        }
+    }
+}
+
+/// The viewer's next message, and whether it's still watching.
+priv fn take_next(mut h: Hub, id: WatchId) -> (bool, Option<nova.protocol.FSChangeDelta>) {
+    let at = h.viewers.find_index({ v => v.id == id }) ?? return (false, .None)
+    (true, h.viewers[at].queue.try_remove(0))
+}
+
+priv fn drop_viewer(mut h: Hub, id: WatchId) {
+    let at = h.viewers.find_index({ v => v.id == id }) ?? return
+    let gone = h.viewers.remove(at) ?? return
+    if !h.viewers.any({ v => v.root == gone.root }) { h.roots.retain { r => r.root != gone.root } }
+}
+
+priv fn close_hub(mut h: Hub) {
+    h.closed = true
+    h.roots.clear()
+    h.viewers.clear()
+}
+
+priv fn add_pending(mut r: WatchedRoot, paths: Vec<str>, now: u64) {
+    if r.pending.is_empty() { r.first_ns = now }
+    r.last_ns = now
+    for p in paths { r.pending.insert(p.clone()) }
+}
+
+/// Scans every folder without holding the lock.
+priv fn scan_all(hub: std.sync.Mutex<Hub>, o: WatchOptions, now: u64) needs { std.sys.Fs } {
+    let repair = o.repair_ms * NS_PER_MS
+    let due: Vec<str> = std.sync.Mutex.with(hub) { mut h =>
+        let out: Vec<str> = []
+        for r in h.roots { if !r.tree.overflow || now - std.num.min<u64>(r.repaired_ns, now) >= repair { out.push(r.root.clone()) } }
+        out
+    }
+    for root in due {
+        let tree = scan_tree(root, o.max_dirs)
+        std.sync.Mutex.with(hub) { mut h =>
+            if h.roots.find_index({ r => r.root == root }) is .Some(at) {
+                let changed = changes(h.roots[at].tree.files, tree.files)
+                let overflow = tree.overflow
+                h.roots[at].tree = tree
+                if overflow || now - std.num.min<u64>(h.roots[at].repaired_ns, now) >= repair { h.roots[at].repaired_ns = now }
+                if !changed.is_empty() || overflow { add_pending(mut h.roots[at], changed, now) }
+            }
+        }
+    }
+}
+
+/// Tells viewers about changes once it's been quiet, or for too long not.
+priv fn flush_due(mut h: Hub, o: WatchOptions, now: u64) {
+    for i in 0..h.roots.len() {
+        if h.roots[i].pending.is_empty() { continue }
+        let quiet = now - std.num.min<u64>(h.roots[i].last_ns, now) >= o.debounce_ms * NS_PER_MS
+        let long = now - std.num.min<u64>(h.roots[i].first_ns, now) >= o.max_burst_ms * NS_PER_MS
+        if !quiet && !long { continue }
+        let paths = h.roots[i].pending.items()
+        paths.sort()
+        h.roots[i].pending = Set.new()
+        let delta = nova.protocol.FSChangeDelta { root_path: h.roots[i].root.clone(), paths: nova.protocol.List.made(paths), overflow: h.roots[i].tree.overflow }
+        for v in 0..h.viewers.len() {
+            if h.viewers[v].root != delta.root_path { continue }
+            if h.viewers[v].queue.len() >= MAX_QUEUED { let _ = h.viewers[v].queue.try_remove(0) }
+            h.viewers[v].queue.push(delta.clone())
+        }
+    }
+}
+
+priv fn scan_tree(root: str, max_dirs: u64) -> Tree needs { std.sys.Fs } {
+    let out = Tree {}
+    let _ = scan_into(root, root, max_dirs, mut out)
+    out
+}
+
+/// Adds what's below `dir`; true once there are too many folders.
+priv fn scan_into(root: str, dir: str, max_dirs: u64, mut out: Tree) -> bool needs { std.sys.Fs } {
+    for e in entries_of(dir) {
+        let is_dir = e.kind is .Dir
+        if is_dir {
+            if is_one_of(UNWATCHED_DIRS, e.name) || is_forbidden_name(e.name) { continue }
+            out.dirs += 1
+            if out.dirs > max_dirs {
+                out.overflow = true
+                return true
+            }
+        }
+        let path = join(dir, e.name)
+        if (try std.sys.Fs.stat(path)) is .Ok(st) { out.files.insert(relative(root, path), FileSig { size: st.len, modified_ns: st.modified.ns, is_dir }) }
+        if is_dir && scan_into(root, path, max_dirs, mut out) { return true }
+    }
+    false
+}
+
+priv fn changes(was: Map<str, FileSig>, now: Map<str, FileSig>) -> Vec<str> {
+    let out: Vec<str> = []
+    now.for_each { path, sig => if !(was.get_cloned_str(path) is .Some(old) && old == sig) { out.push(path.clone()) } }
+    was.for_each { path, _ => if !now.contains_str(path) { out.push(path.clone()) } }
+    out
+}

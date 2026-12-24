@@ -1,0 +1,341 @@
+/// Finding files by name, and text in files.
+namespace nova.workspace
+
+/// How many workspaces' file lists are kept, and for how long after their last use.
+pub const MAX_LIVE_INDEXES: u64 = 7
+pub const INDEX_IDLE_MS: u64 = 900_000
+/// How long a search for text may take.
+pub const MIN_CONTENT_MS: u64 = 250
+pub const MAX_CONTENT_MS: u64 = 2_000
+/// The most of a line that is shown.
+pub const MAX_PREVIEW_BYTES: u64 = 512
+priv const DEFAULT_FILE_LIMIT: u64 = 50
+priv const DEFAULT_CONTENT_LIMIT: u64 = 100
+/// The longest line read from `rg`, as Go's scanner is set up.
+priv const MAX_RG_LINE: u64 = 1_048_576
+
+pub struct SearchOptions {
+    /// The daemon's folder, which is never searched.
+    pub data_dir: str = ""
+    /// The environment for `git` and `rg`, which are found on its `PATH`.
+    pub env: std.sys.EnvMap
+    /// ripgrep's name or path; `""` never uses it.
+    pub rg: str = "rg"
+    pub max_live: u64 = MAX_LIVE_INDEXES
+    pub idle_ms: u64 = INDEX_IDLE_MS
+    /// Between [[MIN_CONTENT_MS]] and [[MAX_CONTENT_MS]].
+    pub content_ms: u64 = MAX_CONTENT_MS
+}
+
+pub shareable service Search {
+    /// Files whose path has the query's letters in order, best first. An empty query lists all.
+    fn files(params: nova.protocol.SearchFilesParams) -> nova.protocol.SearchResult fails { Error };
+    /// Lines that contain the query or match it as a regular expression.
+    fn content(params: nova.protocol.SearchContentParams) -> nova.protocol.SearchResult fails { Error };
+    /// Forgets a workspace's file list.
+    fn invalidate(root: str);
+    /// How many file lists are kept.
+    fn live_indexes() -> u64;
+}
+
+/// The kept file lists, the last used first.
+priv struct Indexes { all: Vec<FileIndex> = [] }
+
+priv struct FileIndex {
+    root: str
+    files: Vec<str>
+    used_ns: u64
+}
+
+pub layer Search.Live(move options: SearchOptions): Search needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let data_dir: str = resolved_data_dir(options)
+    let kept: std.sync.Mutex<Indexes> = std.sync.Mutex.new<Indexes>(Indexes {})
+
+    fn files(params: nova.protocol.SearchFilesParams) -> nova.protocol.SearchResult fails { Error } {
+        let start = std.sys.Clock.now()
+        let all = index_of(kept, options, data_dir, search_root(data_dir, params.root_path)?, Limit {})?
+        pick_files(all, params, start)
+    }
+
+    fn content(params: nova.protocol.SearchContentParams) -> nova.protocol.SearchResult fails { Error } {
+        let root = search_root(data_dir, params.root_path)?
+        if params.query.trim().is_empty() { return nova.protocol.SearchResult { query: params.query.clone() } }
+        let start = std.sys.Clock.now()
+        let limit = within(Limit {}, std.num.clamp<u64>(options.content_ms, MIN_CONTENT_MS, MAX_CONTENT_MS))
+        if !options.rg.is_empty() && look_path(options.env, options.rg) is .Some(rg) {
+            match try search_with_rg(rg, options, data_dir, root, params, limit) {
+                .Ok(found) => return timed(found, params, start),
+                .Err(e) => if e.kind is .InvalidPattern { fail e.clone() },
+            }
+        }
+        // Compiled first, so a bad pattern fails before the files are listed.
+        let finder = Finder.new(params)?
+        timed(search_files(finder, data_dir, root, index_of(kept, options, data_dir, root, limit)?, params, limit), params, start)
+    }
+
+    fn invalidate(root: str) {
+        let key = canonical(root)
+        std.sync.Mutex.with(kept) { mut k => k.all.retain { i => i.root != key } }
+    }
+
+    fn live_indexes() -> u64 { std.sync.Mutex.with(kept) { mut k => k.all.len() } }
+}
+
+priv fn resolved_data_dir(o: SearchOptions) -> str needs { std.sys.Fs } { Files.new(o.data_dir).data_dir }
+
+/// The folder to search, resolved.
+priv fn search_root(data_dir: str, root: str) -> str needs { std.sys.Fs } fails { Error } {
+    let given = root.trim()
+    if given.is_empty() || is_unc(given) { fail forbidden() }
+    let found = eval_links(given)?
+    if is_blocked(data_dir, found) { fail forbidden() }
+    found
+}
+
+/// The files of `root`, from the kept list or listed now.
+priv fn index_of(kept: std.sync.Mutex<Indexes>, o: SearchOptions, data_dir: str, root: str, limit: Limit) -> Vec<str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+    let now = std.sys.Clock.now()
+    let idle = std.u64.saturating_mul(o.idle_ms, NS_PER_MS)
+    let known = std.sync.Mutex.with(kept) { mut k =>
+        k.all.retain { i => now - std.num.min<u64>(i.used_ns, now) < idle }
+        let hit = k.all.find({ i => i.root == root })
+        if hit is .Some(i) {
+            k.all.retain { other => other.root != root }
+            keep_first(mut k, FileIndex { used_ns: now, ..i.clone() }, o.max_live)
+        }
+        hit
+    }
+    if known is .Some(i) { return i.files.clone() }
+    let files = index_files(o, data_dir, root, MAX_INDEXED_FILES, limit)?
+    std.sync.Mutex.with(kept) { mut k =>
+        k.all.retain { i => i.root != root }
+        keep_first(mut k, FileIndex { root: root.clone(), files: files.clone(), used_ns: now }, o.max_live)
+    }
+    files
+}
+
+/// Puts `index` before the others and forgets those over `max`.
+priv fn keep_first(mut k: Indexes, index: FileIndex, max: u64) {
+    let all: Vec<FileIndex> = [index.clone()]
+    for i in k.all { if all.len() < max { all.push(i.clone()) } }
+    k.all = all
+}
+
+priv fn pick_files(all: Vec<str>, params: nova.protocol.SearchFilesParams, start: u64) -> nova.protocol.SearchResult needs { std.sys.Clock } {
+    let limit = if params.limit > 0 { params.limit.to_u64() } else { DEFAULT_FILE_LIMIT }
+    let q = std.text.lower(params.query.trim())
+    let out = nova.protocol.SearchResult { query: params.query.clone() }
+    if q.is_empty() {
+        out.truncated = all.len() > limit
+        out.files = all[..std.num.min<u64>(limit, all.len())].to_vec()
+    } else {
+        let found: Vec<(i64, str)> = []
+        for p in all { if fuzzy_score(q, p) is .Some(score) { found.push((score, p.clone())) } }
+        found.sort_by { a, b => b.0.cmp(a.0).then(a.1.len().cmp(b.1.len())).then(a.1.cmp(b.1)) }
+        out.truncated = found.len() > limit
+        for f in found { if out.files.len() < limit { out.files.push(f.1.clone()) } }
+    }
+    out.elapsed_ms = elapsed_ms(start)
+    out
+}
+
+priv fn elapsed_ms(start: u64) -> i64 needs { std.sys.Clock } { ((std.sys.Clock.now() - start) / NS_PER_MS).to_i64() }
+
+priv struct Found {
+    matches: Vec<nova.protocol.SearchMatch> = []
+    truncated: bool = false
+}
+
+priv fn timed(f: Found, params: nova.protocol.SearchContentParams, start: u64) -> nova.protocol.SearchResult needs { std.sys.Clock } {
+    nova.protocol.SearchResult { query: params.query.clone(), matches: f.matches.clone(), truncated: f.truncated, elapsed_ms: elapsed_ms(start) }
+}
+
+priv fn content_limit(params: nova.protocol.SearchContentParams) -> u64 { if params.limit > 0 { params.limit.to_u64() } else { DEFAULT_CONTENT_LIMIT } }
+
+/// Whether a match in `rel` may be shown: a file inside the workspace, also with its links resolved.
+priv fn may_show(data_dir: str, root: str, rel: str) -> bool needs { std.sys.Fs } {
+    let path = join(root, rel)
+    if !is_inside(root, path) || is_hidden(data_dir, root, path) { return false }
+    let to = eval_links(path) ?? return false
+    is_inside(root, to) && !is_hidden(data_dir, root, to)
+}
+
+priv fn preview(line: [u8]) -> str { lossy(line[..std.num.min<u64>(line.len(), MAX_PREVIEW_BYTES)]) }
+
+// ripgrep
+
+priv fn rg_args(data_dir: str, root: str, params: nova.protocol.SearchContentParams) -> Vec<str> {
+    let out: Vec<str> = ["--json", "--no-heading", "--color=never", "--max-filesize", "1M", "--glob", "!.git/**"]
+    if !params.case_sensitive { out.push("--ignore-case") }
+    if !params.regex { out.push("--fixed-strings") }
+    for g in params.globs {
+        if g.trim().is_empty() { continue }
+        out.push("--glob")
+        out.push(g.trim())
+    }
+    if !data_dir.is_empty() && is_inside(root, data_dir) && !is_inside(data_dir, root) {
+        let rel = escape_glob(relative(folded(root), folded(data_dir)))
+        let flag = if std.os.target() is .MacOs { "--iglob" } else { "--glob" }
+        for g in ["!/$rel", "!/$rel/**"] {
+            out.push(flag.clone())
+            out.push(g.clone())
+        }
+    }
+    out.push("--")
+    out.push(params.query.clone())
+    out.push(".")
+    out
+}
+
+priv fn escape_glob(path: str) -> str {
+    let out = path.replace("\\", "\\\\")
+    for c in ["*", "?", "[", "]", "{", "}"] { out = out.replace(c, "\\$c") }
+    out
+}
+
+@derive(nova.protocol.Wire)
+priv struct RgText { text: str = "" }
+
+@derive(nova.protocol.Wire)
+priv struct RgSpan { start: i64 = 0, end: i64 = 0 }
+
+@derive(nova.protocol.Wire)
+priv struct RgData {
+    path: RgText = RgText {}
+    lines: RgText = RgText {}
+    @nova.protocol.Wire(name: "line_number") line_number: i64 = 0
+    submatches: Vec<RgSpan> = []
+}
+
+@derive(nova.protocol.Wire)
+priv struct RgMessage {
+    @nova.protocol.Wire(name: "type") kind: str = ""
+    data: RgData = RgData {}
+}
+
+priv fn search_with_rg(rg: str, o: SearchOptions, data_dir: str, root: str, params: nova.protocol.SearchContentParams, limit: Limit) -> Found
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+    let argv: Vec<str> = [rg.clone()]
+    for a in rg_args(data_dir, root, params) { argv.push(a.clone()) }
+    let most = content_limit(params)
+    let out = Found {}
+    let rest = std.bytes.Bytes.new()
+    let ran = stream_program(argv, root, nova.lifecycle.child_env(o.env, []), limit, { chunk =>
+        rest.push_bytes(chunk)
+        let lines = rest.view_of()
+        let from: u64 = 0
+        let go_on = true
+        while go_on {
+            let end = std.bytes.find_byte(lines, from, lines.len(), '\n')
+            if end >= lines.len() { break }
+            go_on = add_rg_line(lines[from..end], data_dir, root, most, mut out)
+            from = end + 1
+        }
+        let left = lines[from..].to_vec()
+        rest.clear()
+        rest.push_bytes(left)
+        go_on && rest.len() < MAX_RG_LINE
+    })?
+    if is_over(limit) { out.truncated = true }
+    // 1 means that nothing matched.
+    if out.truncated || ran.code == 0 || ran.code == 1 { return out }
+    if std.text.lower(ran.stderr).contains("regex parse error") { fail invalid_pattern() }
+    if out.matches.is_empty() { fail other("exit status ${ran.code}") }
+    out
+}
+
+priv fn invalid_pattern() -> Error { err(.InvalidPattern, "workspace search: invalid search pattern") }
+
+/// Adds the match in one line of `rg --json`; false once there are enough.
+priv fn add_rg_line(line: [u8], data_dir: str, root: str, most: u64, mut out: Found) -> bool needs { std.sys.Fs } {
+    let msg = nova.protocol.decode<RgMessage>(lossy(line)) ?? return true
+    if msg.kind != "match" { return true }
+    let rel = msg.data.path.text
+    if rel.starts_with("./") { rel = rel[2..].clone() }
+    if !may_show(data_dir, root, rel) { return true }
+    if out.matches.len() >= most {
+        out.truncated = true
+        return false
+    }
+    let text = msg.data.lines.text
+    while text.ends_with("\n") || text.ends_with("\r") { text = text[..text.len() - 1].clone() }
+    let m = nova.protocol.SearchMatch { path: rel, line: msg.data.line_number, line_text: preview(text) }
+    if !msg.data.submatches.is_empty() {
+        m.match_start = msg.data.submatches[0].start
+        m.match_end = msg.data.submatches[0].end
+        m.column = m.match_start + 1
+    }
+    out.matches.push(m)
+    true
+}
+
+// Without ripgrep
+
+/// Finds the query in a line.
+priv struct Finder {
+    pattern: regex.Pike
+    /// Without `is_pattern`, the text to find instead.
+    is_pattern: bool
+    needle: str
+    fold: bool
+}
+
+priv fn Finder.new(params: nova.protocol.SearchContentParams) -> Finder fails { Error } {
+    let fold = !params.case_sensitive
+    let needle = if fold { std.text.lower(params.query) } else { params.query.clone() }
+    let text: str = if !params.regex { "-" } else if fold { "(?i)${params.query}" } else { params.query.clone() }
+    let pattern = match try regex.pike_unicode(text) { .Ok(p) => p, .Err(_) => fail invalid_pattern() }
+    Finder { pattern, is_pattern: params.regex, needle, fold }
+}
+
+/// The files with a match among `files`.
+priv fn search_files(finder: Finder, data_dir: str, root: str, files: Vec<str>, params: nova.protocol.SearchContentParams, limit: Limit) -> Found
+    needs { std.sys.Clock, std.sys.Fs } {
+    let most = content_limit(params)
+    let out = Found {}
+    let work = finder.pattern.work()
+    for rel in files {
+        if is_over(limit) {
+            out.truncated = true
+            break
+        }
+        if !params.globs.is_empty() && !matches_any(rel, params.globs) { continue }
+        if !may_show(data_dir, root, rel) { continue }
+        let (data, size) = read_regular(join(root, rel), MAX_TEXT_BYTES) ?? continue
+        if size > MAX_TEXT_BYTES || std.bytes.find_byte(data, 0, data.len(), 0) < data.len() { continue }
+        let number: i64 = 0
+        let from: u64 = 0
+        while from < data.len() {
+            let end = std.bytes.find_byte(data, from, data.len(), '\n')
+            let stop = if end > from && data[end - 1] == '\r' { end - 1 } else { end }
+            let line: [u8] = data[from..stop]
+            from = end + 1
+            number += 1
+            let span: Option<(u64, u64)> = if finder.is_pattern {
+                if regex.find_first_bytes(finder.pattern, mut work, line, 0) is .Some(s) { .Some((s.lo, s.hi)) } else { .None }
+            } else { find_text(finder, line) }
+            let (start, after) = span ?? continue
+            if out.matches.len() >= most {
+                out.truncated = true
+                return out
+            }
+            out.matches.push(nova.protocol.SearchMatch {
+                path: rel.clone(),
+                line: number,
+                column: start.to_i64() + 1,
+                line_text: preview(line),
+                match_start: start.to_i64(),
+                match_end: after.to_i64(),
+            })
+        }
+    }
+    out
+}
+
+priv fn find_text(f: Finder, line: [u8]) -> Option<(u64, u64)> {
+    let hay = lossy(line)
+    if f.fold { hay = std.text.lower(hay) }
+    let at = hay.find(f.needle) ?? return .None
+    .Some((at, at + f.needle.len()))
+}

@@ -1,0 +1,127 @@
+/// Compares with the Go package: `golden/calls.tsv` has what it answered, one call a line
+/// (`golden/generate.sh`). Its `file` lines describe the workspace that the calls look at.
+namespace nova.workspace
+
+priv struct Call {
+    name: str
+    args: std.json.Value
+    want: str
+}
+
+priv fn calls() -> Vec<Call> needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let out: Vec<Call> = []
+    for line in std.sys.Fs.read_text("app/workspace/golden/calls.tsv")?.split("\n") {
+        let f = line.split("\t")
+        if f.len() != 3 { continue }
+        out.push(Call { name: f[0].clone(), args: std.json.decode_value_bytes(f[1], std.json.MAX_DEPTH) ?? .Null, want: f[2].clone() })
+    }
+    out
+}
+
+priv fn arg(args: std.json.Value, i: u64) -> str {
+    match args.at_view(i) { .Some(.Str(text)) => text.clone(), .Some(.Number(n)) => n.text.clone(), .Some(v) => nova.protocol.encode(v), .None => "" }
+}
+
+priv fn number(args: std.json.Value, i: u64) -> i64 { std.text.parse_i64(arg(args, i)) ?? 0 }
+
+priv fn start_of(text: [u8], n: u64) -> str { lossy(text[..std.num.min<u64>(text.len(), n)]) }
+
+/// `[answer, message]`, as the recorder writes a result and its error.
+priv fn pair(value: str, message: str, home: str) -> str { "[$value,${nova.protocol.encode(message.replace(home, "HOME"))}]" }
+
+/// This package's answer to a call without a workspace.
+priv fn answer(call: Call) -> Option<str> needs { MimeTypes } {
+    let x = arg(call.args, 0)
+    let y = arg(call.args, 1)
+    .Some(match call.name {
+        "glob" => "${matches_any(y, [x])}",
+        "fuzzy" => match fuzzy_score(x, y) { .Some(score) => "[$score,true]", .None => "[0,false]" },
+        "mime" => {
+            let data = std.enc.base64_decode_vec(y, .Standard) ?? []
+            let mime = mime_of("/x/$x", data)
+            "[${nova.protocol.encode(mime)},${is_text(mime, data)}]"
+        }
+        "lsof" => nova.protocol.encode(nova.protocol.List { items: parse_lsof(x) }),
+        _ => return .None,
+    })
+}
+
+/// The answer to a call that looks at the workspace `root`.
+priv fn answer_in(call: Call, home: str, root: str) -> Option<str> needs { MimeTypes, std.sys.Host } {
+    let files = Files.new("$root/nova-data")
+    let x = arg(call.args, 0)
+    .Some(match call.name {
+        "list" => {
+            let rows: Vec<str> = []
+            let failed: str = ""
+            match try files.list(root, x, number(call.args, 1)) {
+                .Ok(found) => for e in found { rows.push("${e.path}|${e.name}|${e.is_dir}|${e.mode}|${!e.is_dir && e.size >= 0}") },
+                .Err(e) => failed = e.message.clone(),
+            }
+            pair(nova.protocol.encode(rows), failed, home)
+        }
+        "read" => match try files.read(root, x, number(call.args, 1)) {
+            .Ok(c) => pair(nova.protocol.encode(c), "", home),
+            .Err(e) => pair(nova.protocol.encode(nova.protocol.FileContent {}), e.message, home),
+        },
+        "resolve" => match try files.resolve(root, x, true) {
+            .Ok(p) => pair(nova.protocol.encode(p.replace(home, "HOME")), "", home),
+            .Err(e) => pair("\"\"", e.message, home),
+        },
+        "search_files" | "search_content" => return .Some(search_answer(call, home, root)),
+        _ => return .None,
+    })
+}
+
+priv fn search_answer(call: Call, home: str, root: str) -> str needs { std.sys.Host } {
+    let text = call.name == "search_content"
+    let options = SearchOptions { data_dir: "$root/nova-data", env: std.sys.Env.snapshot(), rg: if text { arg(call.args, 0) } else { "rg" } }
+    provide { Search.Live(options) } {
+        let res = nova.protocol.SearchResult {}
+        let failed: str = ""
+        let limited = false
+        if text {
+            let q = nova.protocol.decode<nova.protocol.SearchContentParams>(arg(call.args, 1)) ?? nova.protocol.SearchContentParams {}
+            q.root_path = root.clone()
+            limited = q.limit > 0 && arg(call.args, 0) == "rg"
+            match try Search.content(q) { .Ok(r) => res = r.clone(), .Err(e) => failed = e.message.clone() }
+        } else {
+            let q = nova.protocol.decode<nova.protocol.SearchFilesParams>(arg(call.args, 0)) ?? nova.protocol.SearchFilesParams {}
+            q.root_path = root.clone()
+            match try Search.files(q) { .Ok(r) => res = r.clone(), .Err(e) => failed = e.message.clone() }
+        }
+        res.elapsed_ms = 0
+        res.matches.sort_by { a, b => a.path.cmp(b.path).then(a.line.cmp(b.line)) }
+        // Which ones come first varies.
+        if limited { for i in 0..res.matches.len() { res.matches[i] = nova.protocol.SearchMatch {} } }
+        pair(nova.protocol.encode(res), failed, home)
+    }
+}
+
+test "answers as the Go package does" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("nova-ws")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = canonical(t.path())
+        let root = "$home/ws"
+        let compared: u64 = 0
+        let wrong: Vec<str> = []
+        // The system's table of types is the one of the Mac the answers were recorded on.
+        let same_types = std.os.target() is .MacOs
+        provide { MimeTypes.System } {
+            for call in calls()? {
+                if call.name == "file" {
+                    write_file_atomic("$root/${arg(call.args, 0)}", std.enc.base64_decode_vec(arg(call.args, 1), .Standard)?, 0o644)?
+                    continue
+                }
+                if call.name == "mime" && !same_types { continue }
+                let got = answer(call) ?? answer_in(call, home, root) ?? "no such call"
+                compared += 1
+                if got != call.want { wrong.push("${call.name} ${start_of(nova.protocol.encode(call.args), 200)}\n  go    ${start_of(call.want, 500)}\n  blood ${start_of(got, 500)}") }
+            }
+        }
+        if !wrong.is_empty() { std.sys.Stdio.eprintln(std.text.join(wrong, "\n")) }
+        assert wrong.len() == 0
+        assert compared > 100
+    }
+}

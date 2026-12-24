@@ -1,0 +1,150 @@
+/// Which paths a workspace may reach. A path is checked as text, then again with its links resolved.
+namespace nova.workspace
+
+/// Access to workspaces, except to the daemon's own folder.
+pub struct Files {
+    /// Resolved; `""` when there's none.
+    priv data_dir: str = ""
+}
+
+pub fn Files.new(data_dir: str) -> Files needs { std.sys.Fs } {
+    let dir = data_dir.trim()
+    Files { data_dir: if dir.is_empty() { "" } else { canonical(dir) } }
+}
+
+/// The absolute path of `rel` in the workspace `root`. A missing file is only fine with
+/// `allow_missing`. Fails for a path that leaves the workspace, also through links, and for `.git`
+/// and the daemon's folder.
+pub fn Files.resolve(f: Files, root: str, rel: str, allow_missing: bool) -> str needs { std.sys.Fs } fails { Error } {
+    let given = root.trim()
+    if given.is_empty() { fail other("workspace fs: rootPath is required") }
+    if is_unc(given) || is_unc(rel) { fail forbidden() }
+    let base = try { eval_links(given)? } catch { e => fail wrap("workspace fs: resolve root", e) }
+    if is_blocked(f.data_dir, base) { fail forbidden() }
+
+    let clean = rel.trim().replace("\\", "/")
+    if clean.starts_with("/") { fail path_escape() }
+    if clean.is_empty() || clean == "." { return base }
+    for part in clean.split("/") {
+        if part == ".." { fail path_escape() }
+        if is_forbidden_name(part) { fail forbidden() }
+    }
+    let joined = join(base, clean)
+    if !is_inside(base, joined) { fail path_escape() }
+    if is_blocked(f.data_dir, joined) { fail forbidden() }
+
+    let resolved = if allow_missing { eval_links_or_missing(joined)? } else { eval_links(joined)? }
+    if !is_inside(base, resolved) { fail path_escape() }
+    for part in relative(base, resolved).split("/") { if is_forbidden_name(part) { fail forbidden() } }
+    if is_blocked(f.data_dir, resolved) { fail forbidden() }
+    resolved
+}
+
+/// `filepath.Join`.
+priv fn join(base: str, rel: str) -> str { std.path.normalize("$base/$rel") }
+
+priv fn dir_of(path: str) -> str {
+    let dir = std.path.parent(path) ?? "."
+    if dir.is_empty() { "." } else { dir }
+}
+
+/// `filepath.Base`.
+priv fn base_name(path: str) -> str {
+    let clean = std.path.normalize(path)
+    if clean == "/" || clean == "." { return clean }
+    std.path.file_name(clean) ?? clean
+}
+
+/// `path` below `base`, which it's inside of; `.` for `base` itself.
+priv fn relative(base: str, path: str) -> str {
+    let above = parts_of(base).len()
+    let rest = parts_of(path)
+    if rest.len() <= above { "." } else { std.text.join(rest[above..].to_vec(), "/") }
+}
+
+priv fn parts_of(path: str) -> Vec<str> {
+    let out = path.split("/")
+    out.retain { p => !p.is_empty() }
+    out
+}
+
+/// `filepath.EvalSymlinks`: fails unless everything exists.
+priv fn eval_links(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let found = try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotDir { fail other("not a directory") }
+            fail io("lstat", path, kind)
+        }
+    }
+    // `Fs.resolve` accepts missing parts at the end.
+    if !is_there(found) {
+        while dir_of(found) != found && !is_there(dir_of(found)) { found = dir_of(found) }
+        fail io("lstat", found, .NotFound)
+    }
+    std.path.normalize(found)
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// `eval_links`, or for a missing file its nearest folder resolved with the rest added.
+priv fn eval_links_or_missing(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let missing = match try eval_links(path) {
+        .Ok(found) => return found.clone(),
+        .Err(e) => e.clone(),
+    }
+    if !(missing.kind is .NotFound) { fail missing }
+    let cur = std.path.normalize(path)
+    let rest: str = ""
+    loop {
+        let up = dir_of(cur)
+        if up == cur { fail missing }
+        rest = if rest.is_empty() { base_name(cur) } else { "${base_name(cur)}/$rest" }
+        if (try eval_links(up)) is .Ok(found) { return join(found, rest) }
+        cur = up
+    }
+}
+
+/// `path` with its links resolved, or only cleaned when it isn't there.
+priv fn canonical(path: str) -> str needs { std.sys.Fs } { eval_links(path) ?? std.path.normalize(path) }
+
+/// A network path, or text that can't be a path.
+priv fn is_unc(path: str) -> bool { path.contains("\0") || path.starts_with("//") || path.starts_with("\\\\") }
+
+/// Whether a file or folder may never be reached: `.git`, its short name on Windows (`GIT~1`), and
+/// names with an alternate data stream.
+priv fn is_forbidden_name(name: str) -> bool {
+    if name.contains(":") { return true }
+    let end = name.len()
+    while end > 0 && (name.byte(end - 1) == '.' || name.byte(end - 1) == ' ') { end -= 1 }
+    let lower = std.text.lower(name[..end])
+    if lower == ".git" { return true }
+    lower.starts_with("git~") && lower.len() > 4 && lower.skip_bytes(4, { c => std.text.is_ascii_digit(c) }) == lower.len()
+}
+
+/// Paths that differ only in case are the same on macOS.
+priv fn folded(path: str) -> str {
+    let clean = std.path.normalize(path)
+    if std.os.target() is .MacOs { std.text.lower(clean) } else { clean }
+}
+
+priv fn is_inside(root: str, path: str) -> bool {
+    let r = folded(root)
+    let p = folded(path)
+    p == r || (if r == "/" { p.starts_with("/") } else { p.starts_with("$r/") })
+}
+
+/// Whether `path` is the daemon's own: in its folder, but not in a scratch workspace
+/// (`scratch/<slug>`) or a managed worktree (`worktrees/<repo>/<slug>`).
+priv fn is_blocked(data_dir: str, path: str) -> bool {
+    if data_dir.is_empty() || !is_inside(data_dir, path) { return false }
+    let parts = relative(folded(data_dir), folded(path)).split("/")
+    if parts.len() >= 2 && parts[0] == "scratch" { return false }
+    if parts.len() >= 3 && parts[0] == "worktrees" { return false }
+    true
+}
+
+/// `is_blocked`, or anywhere in the daemon's folder when it lies in the folder being searched.
+priv fn is_hidden(data_dir: str, root: str, path: str) -> bool {
+    if is_blocked(data_dir, path) { return true }
+    !data_dir.is_empty() && is_inside(root, data_dir) && !is_inside(data_dir, root) && is_inside(data_dir, path)
+}

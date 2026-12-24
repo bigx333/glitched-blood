@@ -1,0 +1,126 @@
+/// Local servers a workspace's programs listen with.
+namespace nova.workspace
+
+priv const PORTS_MS: u64 = 3_000
+priv const PROBE_MS: u64 = 250
+
+/// Ports that programs on this machine listen on locally, those of the workspace first: started in
+/// its folder, or below one of its terminals.
+pub fn list_ports(env: std.sys.EnvMap, worktree: str, terminals: Vec<i64>) -> Vec<nova.protocol.ListeningPort>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+    let limit = within(Limit {}, PORTS_MS)
+    let out = parse_lsof(tool_output(env, ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcPn"], limit, true))
+    check_cancelled()?
+    if out.is_empty() { return out }
+    let pids: Vec<str> = []
+    for p in out { if p.pid > 0 && !pids.contains("${p.pid}") { pids.push("${p.pid}") } }
+    let cwds: Map<i64, str> = Map.new()
+    if !pids.is_empty() { cwds = parse_cwds(tool_output(env, ["lsof", "-a", "-p", std.text.join(pids, ","), "-d", "cwd", "-F", "pn"], limit, true)) }
+    let parents = parse_parents(tool_output(env, ["ps", "-eo", "pid=,ppid="], limit, false))
+    let root = if worktree.trim().is_empty() { "" } else { canonical(worktree) }
+    for i in 0..out.len() {
+        if cwds.get_cloned(out[i].pid) is .Some(cwd) { out[i].cwd = cwd }
+        out[i].workspace = is_below(out[i].pid, terminals, parents)
+            || (!root.is_empty() && !out[i].cwd.is_empty() && is_inside(root, canonical(out[i].cwd)))
+    }
+    out.sort_by { a, b => if a.workspace != b.workspace { if a.workspace { .Less } else { .Greater } } else { a.port.cmp(b.port) } }
+    out
+}
+
+/// What a tool printed, or `""`. lsof fails when it finds nothing, or only some things.
+priv fn tool_output(env: std.sys.EnvMap, argv: Vec<str>, limit: Limit, even_failed: bool) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let command = argv.clone()
+    command[0] = look_path(env, argv[0]) ?? return ""
+    let ran = run_program(command, "", nova.lifecycle.child_env(env, []), limit) ?? return ""
+    if ran.code == 0 || even_failed { lossy(ran.stdout) } else { "" }
+}
+
+/// Whether something answers on a local port.
+pub fn probe_port(port: i64) -> nova.protocol.PortsProbeResult needs { std.sys.Net } fails { Error } {
+    if port <= 0 || port > 65_535 { fail other("ports: invalid port $port") }
+    let out = nova.protocol.PortsProbeResult { url: "http://127.0.0.1:$port" }
+    match move (try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port.to_u16()), .Some(std.os.Timespec { sec: 0, nsec: (PROBE_MS * NS_PER_MS).to_i64() }))) {
+        .Ok(fd) => {
+            out.reachable = true
+            std.sys.Net.close_quiet(move fd)
+        }
+        .Err(_) => (),
+    }
+    out
+}
+
+/// Reads `lsof -F pcPn`: a line per value, after a letter for what it is.
+priv fn parse_lsof(raw: str) -> Vec<nova.protocol.ListeningPort> {
+    let out: Vec<nova.protocol.ListeningPort> = []
+    let pid: i64 = 0
+    let command: str = ""
+    for whole in raw.split("\n") {
+        let line = whole.trim()
+        if line.len() < 2 { continue }
+        if line.starts_with("p") {
+            pid = std.text.parse_i64(line[1..]) ?? 0
+            command = ""
+        } else if line.starts_with("c") { command = line[1..].clone() } else if line.starts_with("n") {
+            let address: str = line[1..].clone()
+            let (host, port) = parse_address(address) ?? continue
+            if !is_local(host) || out.any({ p => p.port == port }) { continue }
+            let shown: str = if host == "::1" { "localhost" } else { "127.0.0.1" }
+            out.push(nova.protocol.ListeningPort { port, host: shown.clone(), url: "http://$shown:$port", pid, command: command.clone() })
+        }
+    }
+    out
+}
+
+/// `host:port`, with the state after it ignored.
+priv fn parse_address(text: str) -> Option<(str, i64)> {
+    let space = text.find(" ") ?? 0
+    let addr: str = if space > 0 { text[..space].clone() } else { text.clone() }
+    let colon = addr.rfind(":") ?? return .None
+    let port = (try std.text.parse_i64(addr[colon + 1..])).ok()?
+    if port <= 0 || port > 65_535 { return .None }
+    let host: str = addr[..colon].clone()
+    while host.starts_with("[") || host.starts_with("]") { host = host[1..].clone() }
+    while host.ends_with("[") || host.ends_with("]") { host = host[..host.len() - 1].clone() }
+    .Some((host, port))
+}
+
+priv fn is_local(host: str) -> bool {
+    match host { "" | "*" | "0.0.0.0" | "::" | "::1" | "localhost" => true, _ => host.starts_with("127.") }
+}
+
+priv fn parse_cwds(raw: str) -> Map<i64, str> {
+    let out: Map<i64, str> = Map.new()
+    let pid: i64 = 0
+    for whole in raw.split("\n") {
+        let line = whole.trim()
+        if line.starts_with("p") { pid = std.text.parse_i64(line[1..]) ?? 0 }
+        if line.starts_with("n/") && pid > 0 {
+            let cwd: str = line[1..].clone()
+            out.insert(pid, std.path.normalize(cwd))
+        }
+    }
+    out
+}
+
+priv fn parse_parents(raw: str) -> Map<i64, i64> {
+    let out: Map<i64, i64> = Map.new()
+    for line in raw.split("\n") {
+        let f = line.split_whitespace()
+        if f.len() != 2 { continue }
+        out.insert(std.text.parse_i64(f[0]) ?? continue, std.text.parse_i64(f[1]) ?? continue)
+    }
+    out
+}
+
+/// Whether `pid` is one of `targets` or started below one.
+priv fn is_below(pid: i64, targets: Vec<i64>, parents: Map<i64, i64>) -> bool {
+    let at = pid
+    for _ in 0..32 {
+        if at <= 1 { return false }
+        if targets.contains(at) { return true }
+        let up = parents.get_cloned(at) ?? return false
+        if up == at { return false }
+        at = up
+    }
+    false
+}

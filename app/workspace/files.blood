@@ -1,0 +1,282 @@
+/// Reading and changing a workspace's files.
+namespace nova.workspace
+
+/// The longest text that is read for editing.
+pub const MAX_TEXT_BYTES: u64 = 1_048_576
+/// The longest file that is read for a preview.
+pub const MAX_MEDIA_BYTES: u64 = 8_388_608
+
+/// C calls the standard library doesn't have.
+pub shareable extern service System {
+    @target(os: "linux", os: "macos") priv fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown";
+    @target(os: "linux", os: "macos") priv fn stat(path: std.ffi.CStr, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "stat";
+    @target(os: "linux", os: "macos") priv fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
+}
+
+/// What's in the folder `rel` and `depth` levels below, folders first. `.git`, the daemon's folder
+/// and links that leave the workspace are left out.
+pub fn Files.list(f: Files, root: str, rel: str, depth: i64) -> Vec<nova.protocol.FileEntry> needs { std.sys.Fs } fails { Error } {
+    let base = try { eval_links(root)? } catch { e => fail wrap("workspace fs: resolve root", e) }
+    let start = f.resolve(base, rel, false)?
+    let kind = (stat_of(start) ?? fail io("stat", start, .NotFound)).kind
+    if !(kind is .Dir) { fail other("workspace fs: ${nova.protocol.go_quoted(rel)} is not a directory") }
+    let out: Vec<nova.protocol.FileEntry> = []
+    list_into(f, base, start, std.num.max<i64>(depth, 1), mut out)?
+    out.sort_by { a, b => if a.is_dir != b.is_dir { if a.is_dir { .Less } else { .Greater } } else { a.path.cmp(b.path) } }
+    out
+}
+
+priv fn list_into(f: Files, base: str, dir: str, depth: i64, mut out: Vec<nova.protocol.FileEntry>) needs { std.sys.Fs } fails { Error } {
+    check_cancelled()?
+    let found = std.sys.Fs.list(dir) catch { std.sys.IoError { kind, .. } => fail io("open", dir, kind) }
+    for e in found {
+        if is_forbidden_name(e.name) { continue }
+        let path = join(dir, e.name)
+        if is_blocked(f.data_dir, path) { continue }
+        if e.kind is .Symlink {
+            let to = eval_links(path) ?? continue
+            if !is_inside(base, to) || is_blocked(f.data_dir, to) { continue }
+        }
+        let st = std.sys.Fs.stat(path) ?? continue
+        out.push(file_entry(e.name, relative(base, path), st))
+        if st.kind is .Dir && depth > 1 && (try list_into(f, base, path, depth - 1, mut out)) is .Err(e2) && e2.kind is .Cancelled { fail e2 }
+    }
+}
+
+priv fn file_entry(name: str, rel: str, st: std.sys.Stat) -> nova.protocol.FileEntry {
+    nova.protocol.FileEntry {
+        name: name.clone(),
+        path: rel.clone(),
+        is_dir: st.kind is .Dir,
+        size: st.len.to_i64(),
+        mode: mode_text(st.mode),
+        mod_time: nova.protocol.Time.from_unix_nanos(st.modified.ns),
+    }
+}
+
+/// Go's `FileMode.String()`, such as `drwxr-xr-x`.
+priv fn mode_text(mode: u16) -> str {
+    let m = mode.to_u64()
+    let out: str = match m >> 12 {
+        4 => "d", 10 => "L", 6 => "D", 1 => "p", 12 => "S", 2 => "D", _ => "",
+    }
+    if m & 0o4000 != 0 { out.push("u") }
+    if m & 0o2000 != 0 { out.push("g") }
+    if m >> 12 == 2 { out.push("c") }
+    if m & 0o1000 != 0 { out.push("t") }
+    if out.is_empty() { out.push("-") }
+    for i in 0..9 { out.push(if m >> (8 - i) & 1 == 0 { "-" } else if i % 3 == 0 { "r" } else if i % 3 == 1 { "w" } else { "x" }) }
+    out
+}
+
+/// What `path` leads to, following links.
+priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+}
+
+pub fn Files.stat(f: Files, root: str, rel: str) -> nova.protocol.FileEntry needs { std.sys.Fs } fails { Error } {
+    let base = canonical(root)
+    let path = f.resolve(base, rel, false)?
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => fail io("lstat", path, kind) }
+    file_entry(base_name(path), relative(base, path), st)
+}
+
+/// Opens a regular file without following a link or waiting for a pipe.
+priv fn open_regular(path: str) -> (std.os.Fd, std.sys.Stat) needs { std.sys.Fs } fails { Error } {
+    let opened = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    let fd = match move opened { .Ok(fd) => fd, .Err(e) => fail io("open", path, e.kind) }
+    match try std.sys.Fs.stat_fd(fd) {
+        .Ok(st) => if st.kind is .File { return (move fd, st) },
+        .Err(_) => (),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    fail not_regular()
+}
+
+/// At most `max` bytes of a regular file, and its size.
+priv fn read_regular(path: str, max: u64) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { Error } {
+    let (fd, st) = open_regular(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    try { while out.len() < max && std.sys.Fs.read_some_max(fd, mut out, max - out.len())? > 0 {} } catch {
+        std.sys.IoError { kind, .. } => fail io("read", path, kind),
+    }
+    (std.bytes.Bytes.into_vec(move out), st.len)
+}
+
+/// Reads a file: text up to 1 MiB, anything else up to 8 MiB as base64, and no more than `max_bytes`
+/// when that's above zero.
+pub fn Files.read(f: Files, root: str, rel: str, max_bytes: i64) -> nova.protocol.FileContent needs { MimeTypes, std.sys.Fs } fails { Error } {
+    check_cancelled()?
+    let base = canonical(root)
+    let path = f.resolve(base, rel, false)?
+    let asked = if max_bytes > 0 { max_bytes.to_u64() } else { std.u64.MAX }
+    let cap = std.num.min<u64>(MAX_MEDIA_BYTES, asked)
+    let (data, size) = read_regular(path, cap + 1)?
+    let truncated = data.len() > cap
+    data.truncate(cap)
+    let mime = mime_of(path, data)
+    let text_cap = std.num.min<u64>(MAX_TEXT_BYTES, asked)
+    if is_text(mime, data) && data.len() > text_cap {
+        data.truncate(text_cap)
+        // Go decides before cutting, which can split a character.
+        return content_of(relative(base, path), mime, data, size.to_i64(), sha256_hex(data), true, true)
+    }
+    content_of(relative(base, path), mime, data, size.to_i64(), sha256_hex(data), truncated, is_text(mime, data))
+}
+
+priv fn content_of(path: str, mime: str, data: [u8], size: i64, sha256: str, truncated: bool, text: bool) -> nova.protocol.FileContent {
+    let out = nova.protocol.FileContent { path: path.clone(), kind: "binary", mime_type: mime.clone(), size, sha256: sha256.clone(), truncated }
+    if text {
+        out.kind = "text"
+        out.content = lossy(data)
+        for b in data { if b == '\n' { out.total_lines += 1 } }
+        if data.len() > 0 && data[data.len() - 1] != '\n' { out.total_lines += 1 }
+    } else { out.base64 = std.enc.base64_str(data, .Standard) }
+    out
+}
+
+priv fn sha256_hex(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+/// Replaces a file in one step, making missing folders. An existing file keeps its mode and owner.
+/// With `expected_sha`, fails with `Conflict` unless that is the digest of the file there now.
+pub fn Files.write(f: Files, root: str, rel: str, content: str, expected_sha: str) -> nova.protocol.FSWriteResult
+    needs { System, std.sys.Fs, std.sys.Random } fails { Error } {
+    check_cancelled()?
+    let path = f.resolve(root, rel, true)?
+    if expected_sha.is_empty() {
+        if (try std.sys.Fs.stat(path)) is .Ok(st) && !(st.kind is .File) { fail not_regular() }
+    } else {
+        let actual = match try read_regular(path, std.u64.MAX) {
+            .Ok(found) => sha256_hex(found.0),
+            .Err(e) => if e.kind is .NotFound { "" } else { fail e.clone() },
+        }
+        if actual != std.text.ascii_lower_str(expected_sha) {
+            fail Error {
+                kind: .Conflict,
+                message: "workspace fs: conflict writing ${nova.protocol.go_quoted(rel)} (expected sha $expected_sha, actual $actual)",
+                actual_sha: actual,
+            }
+        }
+    }
+    let dir = dir_of(path)
+    make_dirs(dir, 0o755)?
+    let old = stat_of(path)
+    let mode: Option<u32> = if old is .Some(st) && st.kind is .File { .Some((st.mode & 0o777).to_u32()) } else { .None }
+    let (fd, temp) = temp_file(dir, ".nova-write-")?
+    errdefer remove_quiet(temp)
+    let filled = try fill_file(fd, rel, if mode is .Some(_) { path } else { "" }, content, mode)
+    let closed = try std.sys.Fs.close(move fd)
+    filled?
+    if closed is .Err(e) { fail io("close", temp, e.kind) }
+    try { std.sys.Fs.rename(temp, path)? } catch { std.sys.IoError { kind, .. } => fail io("rename", temp, kind) }
+    nova.protocol.FSWriteResult { sha256: sha256_hex(content), size: content.len().to_i64() }
+}
+
+/// Gives `fd` the owner of the file `like`, unless that's empty, then `mode` and `data`.
+priv fn fill_file(fd: std.os.Fd, rel: str, like: str, data: [u8], mode: Option<u32>) needs { System, std.sys.Fs } fails { Error } {
+    if !like.is_empty() { keep_owner(fd, rel, like)? }
+    try {
+        if mode is .Some(m) { std.sys.set_file_mode(fd, m)? }
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch { std.sys.IoError { kind, .. } => fail io("write", rel, kind) }
+}
+
+priv fn keep_owner(fd: std.os.Fd, rel: str, like: str) needs { System } fails { Error } {
+    provide { std.mem.Arena } { copy_owner(fd, rel, like)? }
+}
+
+priv fn copy_owner(fd: std.os.Fd, rel: str, like: str) needs { System, std.mem.Arena } fails { Error } {
+    let was = std.sys.zero_stat()
+    let now = std.sys.zero_stat()
+    let path = std.ffi.CStr.from_str(like) ?? return
+    if (try System.stat(path, mut was)) is .Err(_) { return }
+    if (try System.fstat(fd.borrow().raw_fd(), mut now)) is .Err(_) { return }
+    let uid = std.sys.stat_uid(was)
+    let gid = std.sys.stat_gid(was)
+    if uid == std.sys.stat_uid(now) && gid == std.sys.stat_gid(now) { return }
+    try { let _ = System.fchown(fd.borrow().raw_fd(), uid, gid)? } catch {
+        std.os.Errno { code } => fail other("workspace fs: preserve ownership of ${nova.protocol.go_quoted(rel)}: ${system_text(std.sys.io_of(code, "").kind)}"),
+    }
+}
+
+/// Deletes a file or folder with all that's in it, but not the workspace itself.
+pub fn Files.delete(f: Files, root: str, rel: str) needs { std.sys.Fs } fails { Error } {
+    let base = canonical(root)
+    let path = f.resolve(base, rel, false)?
+    if path == base { fail forbidden() }
+    remove_all(path)?
+}
+
+/// Makes a folder and the missing ones above it.
+pub fn Files.make_dir(f: Files, root: str, rel: str) needs { std.sys.Fs } fails { Error } {
+    make_dirs(f.resolve(root, rel, true)?, 0o755)?
+}
+
+/// Moves a file or folder within the workspace.
+pub fn Files.rename(f: Files, root: str, from: str, to: str) needs { std.sys.Fs } fails { Error } {
+    let base = canonical(root)
+    let source = f.resolve(base, from, false)?
+    let target = f.resolve(base, to, true)?
+    if source == base || target == base { fail forbidden() }
+    make_dirs(dir_of(target), 0o755)?
+    try { std.sys.Fs.rename(source, target)? } catch { std.sys.IoError { kind, .. } => fail io("rename", "$source $target", kind) }
+}
+
+// Helpers
+
+priv fn make_dirs(path: str, mode: u32) needs { std.sys.Fs } fails { Error } {
+    nova.lifecycle.make_dirs(path, mode) catch { e => fail from_lifecycle(e) }
+}
+
+priv fn remove_all(path: str) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.remove_tree(path)? } catch { std.sys.IoError { kind, .. } => fail io("unlinkat", path, kind) }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+priv fn random_hex(n: u64) -> str needs { std.sys.Random } fails { Error } {
+    let raw = try { std.sys.Random.bytes(n)? } catch { std.os.Errno { code } => fail other("read random bytes: errno $code") }
+    std.enc.hex_str(raw)
+}
+
+/// A new file in `dir` that only its owner may read, and its path.
+priv fn temp_file(dir: str, prefix: str) -> (std.os.Fd, str) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let path = "$dir/$prefix${random_hex(8)?}"
+    match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)) {
+        .Ok(fd) => (move fd, path),
+        .Err(e) => fail io("open", path, e.kind),
+    }
+}
+
+/// Replaces the file at `path` in one step, making missing folders `0755`.
+pub fn write_file_atomic(path: str, data: [u8], mode: u32) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    make_dirs(dir_of(path), 0o755)?
+    nova.lifecycle.write_file_atomic(path, data, mode) catch { e => fail from_lifecycle(e) }
+}
+
+/// The file at `path`, whatever it is.
+priv fn read_whole(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail io("open", path, kind) }
+}
+
+/// `bytes` as text, with U+FFFD for each byte that isn't UTF-8, as Go's JSON has it.
+priv fn lossy(bytes: [u8]) -> str {
+    if std.bytes.is_valid_utf8(bytes) { return std.bytes.to_str(bytes) ?? "" }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 16)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let step = (try std.bytes.utf8_step(bytes, i)).ok() ?? 0
+        if step == 0 {
+            out.push_str("\u{FFFD}")
+            i += 1
+        } else {
+            out.push_bytes(bytes[i..i + step])
+            i += step
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn check_cancelled() fails { Error } { if std.tasks.scope_cancelled() { fail err(.Cancelled, "context canceled") } }

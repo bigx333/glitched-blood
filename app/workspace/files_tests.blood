@@ -1,0 +1,101 @@
+/// Ports `TestFSPathJailTraversalOptimisticSHAAndFIFO` and
+/// `TestFSScratchAndManagedWorktreeAllowedAndJailed`.
+namespace nova.workspace
+
+priv fn put(path: str, text: str, mode: u32 = 0o644) needs { std.sys.Fs, std.sys.Random } fails { Error } { write_file_atomic(path, text, mode)? }
+
+priv fn kind_of<T>(r: Result<T, Error>) -> Option<ErrorKind> { match r { .Ok(_) => .None, .Err(e) => .Some(e.kind) } }
+
+test "a workspace's files stay inside it" {
+    provide { std.sys.Host, System, MimeTypes.Builtin } {
+        let t = std.r#test.TempDir.with_prefix("nova-ws")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = "${t.path()}/root"
+        put("${t.path()}/outside/secret.txt", "top-secret")?
+        put("$root/.git/HEAD", "ref: refs/heads/main\n")?
+        put("$root/.nova-data/state.db", "x")?
+        std.sys.Fs.symlink("${t.path()}/outside/secret.txt", "$root/escape-link")?
+        std.sys.Fs.symlink("${t.path()}/outside", "$root/escape-dir")?
+        std.sys.Fs.symlink("${t.path()}/outside/new.txt", "$root/dangling")?
+        let files = Files.new("$root/.nova-data")
+
+        files.make_dir(root, "src/sub")?
+        let first = files.write(root, "src/sub/hello.txt", "line1\nline2\n", "")?
+        let read = files.read(root, "src/sub/hello.txt", 0)?
+        assert read.kind == "text" && read.content == "line1\nline2\n" && read.total_lines == 2 && read.sha256 == first.sha256
+        // Only its owner may read a new file.
+        assert (stat_of("$root/src/sub/hello.txt") ?? fail other("missing")).mode & 0o777 == 0o600
+
+        let refused = try files.write(root, "src/sub/hello.txt", "conflict", "0000000000000000")
+        assert refused is .Err(e) && e.kind is .Conflict && e.actual_sha == first.sha256
+        assert files.write(root, "src/sub/hello.txt", "updated\n", std.text.upper(first.sha256))?.sha256 != first.sha256
+        assert kind_of(try files.write(root, "gone.txt", "x", first.sha256)) == .Some(ErrorKind.Conflict)
+
+        put("$root/tool.sh", "#!/bin/sh\nexit 0\n", 0o755)?
+        let _ = files.write(root, "tool.sh", "#!/bin/sh\nexit 1\n", "")?
+        assert (stat_of("$root/tool.sh") ?? fail other("missing")).mode & 0o777 == 0o755
+
+        let bad: [(str, ErrorKind); 9] = [
+            ("../outside/secret.txt", .PathEscape), ("escape-link", .PathEscape), ("escape-dir/secret.txt", .PathEscape), (".git/HEAD", .Forbidden), (".GIT/HEAD", .Forbidden),
+            ("GIT~1/config", .Forbidden), ("//evil-host/share/file", .Forbidden), (".nova-data/state.db", .Forbidden), ("a:stream", .Forbidden),
+        ]
+        for (rel, kind) in bad {
+            assert kind_of(try files.read(root, rel, 0)) == .Some(kind)
+            assert kind_of(try files.write(root, rel, "x", "")) == .Some(kind)
+            assert kind_of(try files.delete(root, rel)) == .Some(kind)
+            assert kind_of(try files.rename(root, "tool.sh", rel)) == .Some(kind)
+        }
+        assert kind_of(try files.make_dir(root, "escape-dir/new")) == .Some(ErrorKind.PathEscape)
+        assert std.sys.Fs.read_text("${t.path()}/outside/secret.txt")? == "top-secret"
+        // A link whose file is missing isn't followed.
+        assert kind_of(try files.write(root, "dangling", "here", "")) == .Some(ErrorKind.NotRegularFile)
+        assert !std.sys.Fs.exists("${t.path()}/outside/new.txt")? && std.sys.Fs.stat("$root/dangling")?.kind is .Symlink
+        assert kind_of(try files.delete(root, "")) == .Some(ErrorKind.Forbidden) && kind_of(try files.rename(root, ".", "x")) == .Some(ErrorKind.Forbidden)
+
+        for e in files.list(root, "", 2)? { assert !e.path.contains(".git") && !e.path.contains(".nova-data") && !e.path.contains("escape") }
+
+        // A pipe without a writer must not hang the reader.
+        let made = run_program(["/usr/bin/mkfifo", "$root/pipe.fifo"], "", [], within(Limit {}, 5_000))?
+        assert made.code == 0
+        assert kind_of(try files.read(root, "pipe.fifo", 0)) == .Some(ErrorKind.NotRegularFile)
+        assert kind_of(try files.write(root, "pipe.fifo", "x", "")) == .Some(ErrorKind.NotRegularFile)
+
+        files.rename(root, "src/sub/hello.txt", "src/new/renamed.txt")?
+        assert files.stat(root, "src/new/renamed.txt")?.size == 8
+        files.delete(root, "src/new/renamed.txt")?
+        assert kind_of(try files.stat(root, "src/new/renamed.txt")) == .Some(ErrorKind.NotFound)
+        for e in std.sys.Fs.list(root)? { assert !e.name.starts_with(".nova-write-") }
+    }
+}
+
+test "scratch workspaces and worktrees in the daemon's folder are allowed, the rest isn't" {
+    provide { std.sys.Host, System, MimeTypes.Builtin } {
+        let t = std.r#test.TempDir.with_prefix("nova-ws")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = "${t.path()}/data"
+        put("$data/state.db", "sqlite")?
+        put("$data/scratch/other/secret.txt", "other-scratch")?
+        put("$data/secrets/token", "secret-token")?
+        make_dirs("$data/worktrees/repo/wt-1", 0o755)?
+        make_dirs("$data/scratch/scratch-abc", 0o755)?
+        let scratch = "$data/scratch/scratch-abc"
+        std.sys.Fs.symlink("$data/state.db", "$scratch/link-state")?
+        std.sys.Fs.symlink("$data/scratch/other/secret.txt", "$scratch/link-other")?
+        let files = Files.new(data)
+        for root in ["$scratch", "$data/worktrees/repo/wt-1"] {
+            files.make_dir(root, "nested/dir")?
+            let _ = files.write(root, "nested/dir/notes.md", "hello\nworld\n", "")?
+            assert files.read(root, "nested/dir/notes.md", 0)?.content == "hello\nworld\n"
+            let listed = files.list(root, "", 3)?
+            assert listed.any({ e => e.path == "nested/dir/notes.md" }) && !listed.any({ e => e.name.starts_with("link-") })
+            files.delete(root, "nested/dir/notes.md")?
+        }
+        for rel in ["../other/secret.txt", "../../state.db", "link-state", "link-other"] {
+            assert kind_of(try files.read(scratch, rel, 0)) == .Some(ErrorKind.PathEscape)
+        }
+        for root in ["$data", "$data/scratch", "$data/worktrees", "$data/worktrees/repo", "$data/secrets"] {
+            assert kind_of(try files.list(root, "", 2)) == .Some(ErrorKind.Forbidden)
+        }
+        assert kind_of(try files.read("$data/scratch", "other/secret.txt", 0)) == .Some(ErrorKind.Forbidden)
+    }
+}
