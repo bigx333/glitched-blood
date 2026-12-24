@@ -1,0 +1,445 @@
+/// Claude Code over `--input-format stream-json`: starting it, and what callers ask of it. What it
+/// says is read in `claude_lines.blood`.
+namespace nova.provider
+
+/// Images from this size on go as a path instead of inline.
+priv const CLAUDE_MAX_IMAGE: u64 = 4_194_304
+
+priv struct ClaudeBlock {
+    kind: str
+    tool_id: str
+    tool_name: str
+    /// The tool's input as far as it came.
+    input: str = ""
+}
+
+priv struct OpenTool {
+    id: str
+    name: str
+    kind: nova.protocol.TurnItemKind
+    touched_paths: Vec<str> = []
+    started_at: u64
+}
+
+/// A question Claude Code waits on.
+priv struct ClaudeRequest {
+    tool_name: str
+    /// `Null` when there was none.
+    input: std.json.Value
+    suggestions: Vec<std.json.Value>
+    request: nova.protocol.RuntimeRequest
+}
+
+/// Claude Code's own word on when it compacts, which beats the estimate from the settings.
+@derive(Copy)
+priv struct LiveCompact {
+    is_on: bool
+    threshold: i64
+    /// The "auto" window that the first turn will settle on.
+    window_ahead: i64
+}
+
+priv struct ClaudeState {
+    provider_session_id: str = ""
+    run_id: str = ""
+    turn_id: str = ""
+    message_id: str = ""
+    is_active: bool = false
+    /// The last turn's outcome, and its run if it went well.
+    last_outcome: str = ""
+    last_run_id: str = ""
+    tools: std.OrderedMap<str, OpenTool> = std.OrderedMap.new()
+    requests: std.OrderedMap<str, ClaudeRequest> = std.OrderedMap.new()
+    /// Tools the user always allows.
+    allowed: Set<str> = Set.new()
+    blocks: Map<i64, ClaudeBlock> = Map.new()
+    /// Messages whose text or thinking came in parts, so the whole isn't repeated.
+    streamed_text: Set<str> = Set.new()
+    streamed_thinking: Set<str> = Set.new()
+    /// The CLI's command IDs of steers, and which of them it reported as queued.
+    commands: Map<str, str> = Map.new()
+    queued: Set<str> = Set.new()
+    usage: nova.protocol.TokenUsage = nova.protocol.TokenUsage {}
+    cache: CacheState = CacheState {}
+    /// The prompt of this turn's last request, and the last one known at all.
+    prompt_tokens: i64 = 0
+    known_prompt_tokens: i64 = 0
+    cache_expires: nova.protocol.Time = nova.protocol.Time {}
+    /// The model the session runs, and its window; blank and 0 until the CLI tells.
+    model: str = ""
+    window: i64 = 0
+    live: Option<LiveCompact> = .None
+    /// What the last report of the context said.
+    told_compact_at: Option<i64> = .None
+    told_segments: Vec<nova.protocol.ContextSegment> = []
+    segments: Vec<nova.protocol.ContextSegment> = []
+    suggestions_on: bool = false
+}
+
+priv fn claude_permission_mode(mode: nova.protocol.PermissionMode) -> str {
+    match mode { .AutoEdit => "acceptEdits", .FullAccess => "bypassPermissions", .Plan => "plan", _ => "default" }
+}
+
+priv fn claude_effort(e: nova.protocol.ReasoningEffort) -> str {
+    let s = folded(e.text())
+    match s { "low" | "medium" | "high" | "xhigh" | "max" => s, _ => "" }
+}
+
+/// The arguments of a session.
+priv fn claude_args(m: ClaudeConfig, req: SessionRequest) -> Vec<str> {
+    let args = m.extra_args.clone()
+    for a in [
+        "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio",
+    ] { args.push(a.clone()) }
+    add_flag(mut args, "--resume", trimmed(req.provider_session_id))
+    add_flag(mut args, "--model", normalize_wire_model(req.model))
+    add_flag(mut args, "--effort", claude_effort(req.effort))
+    let is_fast = req.speed is .Fast | .Ultrafast
+    add_flag(mut args, "--settings", "{\"fastMode\":$is_fast}")
+    if req.disable_tools {
+        for a in ["--permission-mode", "plan", "--tools", "", "--strict-mcp-config", "--setting-sources", "user", "--disable-slash-commands"] { args.push(a.clone()) }
+    } else {
+        add_flag(mut args, "--permission-mode", claude_permission_mode(req.permission_mode))
+        if req.permission_mode is .FullAccess { args.push("--allow-dangerously-skip-permissions") }
+        add_flag(mut args, "--mcp-config", trimmed(req.mcp_config_path))
+        add_flag(mut args, "--plugin-dir", trimmed(req.skills.root))
+    }
+    add_flag(mut args, "--append-system-prompt", trimmed(req.system_prompt))
+    for a in req.extra_args { args.push(a.clone()) }
+    args
+}
+
+priv fn add_flag(mut args: Vec<str>, name: str, value: str) {
+    if value.is_empty() { return }
+    args.push(name.clone())
+    args.push(value.clone())
+}
+
+priv fn claude_start(c: Core, i: u64, m: ClaudeConfig, req: SessionRequest, events: std.sync.Sink<AgentEvent>) -> Session
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let given = m.extra_args.clone()
+    for a in req.extra_args { given.push(a.clone()) }
+    let cache = idle_settings(c.env, req.cwd, given, [m.env.clone(), req.env.clone()])
+    if req.resume_only {
+        if trimmed(req.provider_session_id).is_empty() { fail Error.with(.CompactDeclined, "missing claude session id for resume-only compaction") }
+        if !cache.is_idle_on || is_limited(c, i) { fail Error.of(.CompactDeclined) }
+    }
+    let bin = resolve_binary(c.env, m.binary_path, "claude")?
+    let cmd = Command { program: bin, args: claude_args(m, req), cwd: req.cwd.clone(), env: command_env(c.env, [m.env.clone(), req.env.clone()]) }
+    let pipes = start_cli(cmd, "claude cli")?
+    let state = ClaudeState { provider_session_id: req.provider_session_id.clone(), cache, suggestions_on: req.prompt_suggestions }
+    let s = try adopt(c, CLAUDE_DRIVER_ID, i, req, events, Driver { claude: [state] }, .Some(pipes), 0, m.heartbeat_ms)
+    match move s {
+        .Ok(session) => {
+            // Opens the control channel for approvals and interrupts, and brings the models.
+            let hello: Vec<(str, std.json.Value)> = [("subtype", text("initialize"))]
+            if req.prompt_suggestions { hello.push(("promptSuggestions", flag(true))) }
+            let first = claude_request(new_id("init_"), object(hello))
+            at(c, session).with { mut slot =>
+                let _ = try write_value(mut slot.link, first)
+                ask_context(mut slot.link)
+            }
+            ring(c)
+            session
+        },
+        .Err(e) => { abandon(pipes); fail e },
+    }
+}
+
+/// Whether the account is at or near its limit.
+priv fn is_limited(c: Core, i: u64) -> bool { c.adapters[i].shared.with { mut a => a.is_limited } }
+
+/// Asks for the CLI's own view of its context, without waiting; [[claude_context_answer]] reads it.
+priv fn ask_context(mut l: Link) needs { std.os.Libc, std.sys.Random } {
+    let _ = try write_value(mut l, claude_request(new_id("ctx_"), object([("subtype", text("get_context_usage")), ("detail", text("summary"))])))
+}
+
+priv fn is_claude(slot: Slot, s: Session) -> bool { has(slot, s) && !slot.driver.claude.is_empty() }
+
+// Turns
+
+priv fn claude_send_turn(c: Core, s: Session, input: TurnInput)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let turn_id = if input.turn_id.is_empty() { new_id("turn_") } else { input.turn_id.clone() }
+    let message_id = if input.message_id.is_empty() { new_id("msg_") } else { input.message_id.clone() }
+    let content = claude_content(input.text, input.attachments)
+    let payload = object([("type", text("user")), ("message", object([("role", text("user")), ("content", content)]))])
+    let sent = at(c, s).with { mut slot =>
+        if !is_claude(slot, s) || slot.link.closed { Result<(), Error>.Err(Error.of(.SessionClosed)) } else {
+            try claude_begin(mut slot.driver.claude[0], mut slot.link, trimmed(input.run_id), turn_id, message_id, payload)
+        }
+    }
+    ring(c)
+    if move sent is .Err(e) { fail e }
+}
+
+priv fn claude_begin(mut m: ClaudeState, mut l: Link, run_id: str, turn_id: str, message_id: str, payload: std.json.Value)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    m.run_id = if run_id.is_empty() { l.req.run_id.clone() } else { run_id.clone() }
+    m.turn_id = turn_id.clone()
+    m.message_id = message_id.clone()
+    m.is_active = true
+    m.blocks = Map.new()
+    m.prompt_tokens = 0
+    m.cache_expires = nova.protocol.Time {}
+    control_begin(mut l.control, turn_id)
+    match (try write_value(mut l, payload)) {
+        .Ok(_) => (),
+        .Err(e) => {
+            m.run_id = ""
+            m.turn_id = ""
+            m.is_active = false
+            control_end(mut l.control)
+            fail e.wrap("claude send turn")
+        },
+    }
+    emit(mut l, .TurnStarted(TurnStarted { turn_id: turn_id.clone(), message_id: message_id.clone() }))
+    if control_started(mut l.control, turn_id) { let _ = try write_interrupt(mut l) }
+}
+
+/// Interrupts, and has the CLI drop the steers it holds, so that they don't start a turn of their
+/// own after the stopped one. Each comes back as cancelled and is sent again.
+priv fn write_interrupt(mut l: Link) needs { std.os.Libc, std.sys.Random } fails { Error } {
+    let sent = try write_value(mut l, claude_request(new_id("int_"), object([("subtype", text("interrupt")), ("cancel_queued", flag(true))])))
+    if move sent is .Err(e) { fail e.wrap("claude interrupt") }
+}
+
+priv fn claude_interrupt(c: Core, s: Session) needs { std.os.Libc, std.sys.Random } fails { Error } {
+    let sent = at(c, s).with { mut slot => if is_claude(slot, s) { try write_interrupt(mut slot.link) } else { Result<(), Error>.Err(Error.of(.SessionClosed)) } }
+    ring(c)
+    if move sent is .Err(e) { fail e }
+}
+
+priv fn claude_steer(c: Core, s: Session, steer_id: str, body: str, attachments: Vec<TurnAttachment>)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    // In the ledger first: a CLI that dies now must not lose it.
+    let entry = record_steer_of(c, s, steer_id, body, attachments)
+    // The CLI ignores `steer_id`, but reports on a command by the UUID it came with.
+    let command = if is_uuid(entry.id) { entry.id.clone() } else { new_id("") }
+    let payload = object([
+        ("type", text("user")), ("uuid", text(command)), ("steer_id", text(entry.id)),
+        ("message", object([("role", text("user")), ("content", claude_content(body, entry.attachments))])),
+    ])
+    let sent = at(c, s).with { mut slot =>
+        if !is_claude(slot, s) { Result<(), Error>.Err(Error.of(.SessionClosed)) } else {
+            slot.driver.claude[0].commands.insert(command.clone(), entry.id.clone())
+            try write_value(mut slot.link, payload)
+        }
+    }
+    ring(c)
+    if move sent is .Err(e) { fail e.wrap("claude steer") }
+}
+
+/// Whether Go's `uuid.Validate` takes `s`.
+priv fn is_uuid(s: str) -> bool {
+    let t = s.clone()
+    if t.len() == 45 && lower(t).starts_with("urn:uuid:") { t = t[9..].clone() }
+    if t.len() == 38 && t.starts_with("{") && t.ends_with("}") { t = t[1..37].clone() }
+    let b: [u8] = t
+    if b.len() != 36 && b.len() != 32 { return false }
+    for i in 0..b.len() {
+        if b.len() == 36 && (i is 8 | 13 | 18 | 23) {
+            if b[i] != '-' { return false }
+        } else if !std.text.is_ascii_hexdigit(b[i]) { return false }
+    }
+    true
+}
+
+priv fn claude_set_suggestions(c: Core, s: Session, enabled: bool) needs { std.os.Libc, std.sys.Random } {
+    let request = claude_request(new_id("ps_"), object([("subtype", text("set_prompt_suggestions_paused")), ("paused", flag(!enabled))]))
+    at(c, s).with { mut slot =>
+        if is_claude(slot, s) {
+            slot.driver.claude[0].suggestions_on = enabled
+            let _ = try write_value(mut slot.link, request)
+        }
+    }
+    ring(c)
+}
+
+// What the user wrote, as content blocks
+
+priv fn text_block(s: str) -> std.json.Value { object([("type", text("text")), ("text", text(s))]) }
+
+/// The text, then images inline, and other files by their path.
+priv fn claude_content(body: str, attachments: Vec<TurnAttachment>) -> std.json.Value needs { std.sys.Fs } {
+    let (said, files) = inline_annotations(body, attachments)
+    let out: Vec<std.json.Value> = []
+    if !said.is_empty() { out.push(text_block(said)) }
+    for a in files {
+        if claude_image(a) is .Some(block) { out.push(block.clone()); continue }
+        let label = trimmed(a.filename)
+        if !a.path.is_empty() {
+            if label.is_empty() { label = base_name(a.path) }
+            out.push(text_block("[Attachment: $label (${a.path})]"))
+        } else if !label.is_empty() {
+            out.push(text_block("[Attachment: $label]"))
+        }
+    }
+    if out.is_empty() { out.push(text_block(said)) }
+    list(out)
+}
+
+priv fn claude_image(a: TurnAttachment) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let data = a.data.clone()
+    if data.is_empty() {
+        if a.path.is_empty() { return .None }
+        let mime = folded(a.mime_type)
+        let is_other = !mime.is_empty() && !mime.starts_with("image/") && !mime.starts_with("application/octet-stream")
+        if is_other && image_type(a.mime_type, a.filename, []).is_empty() { return .None }
+        data = small_file(a.path, CLAUDE_MAX_IMAGE - 1) ?? return .None
+    }
+    if data.is_empty() || data.len() >= CLAUDE_MAX_IMAGE { return .None }
+    let kind = image_type(a.mime_type, a.filename, data)
+    if kind.is_empty() { return .None }
+    .Some(object([
+        ("type", text("image")),
+        ("source", object([("type", text("base64")), ("media_type", text(kind)), ("data", text(std.enc.base64_str(data, .Standard)))])),
+    ]))
+}
+
+/// The type of an image Claude can see, from its MIME type, else its name, else its first bytes.
+priv fn image_type(mime: str, filename: str, data: [u8]) -> str {
+    let told = known_image(mime)
+    if !told.is_empty() { return told }
+    match lower(extension(trimmed(filename))) {
+        ".png" => "image/png",
+        ".jpg" | ".jpeg" => "image/jpeg",
+        ".gif" => "image/gif",
+        ".webp" => "image/webp",
+        _ => known_image(sniff_image(data)),
+    }
+}
+
+priv fn known_image(mime: str) -> str {
+    let m = folded(mime)
+    if (try std.text.split_once(m, ";")) is .Ok(p) { m = trimmed(p.before) }
+    match m { "image/jpg" => "image/jpeg", "image/png" | "image/jpeg" | "image/gif" | "image/webp" => m, _ => "" }
+}
+
+/// The type of an image by its first bytes, as Go's `http.DetectContentType`; blank for anything
+/// else.
+priv fn sniff_image(data: [u8]) -> str {
+    if begins(data, b"\x89PNG\x0d\x0a\x1a\x0a") { return "image/png" }
+    if begins(data, b"\xff\xd8\xff") { return "image/jpeg" }
+    if begins(data, b"GIF87a") || begins(data, b"GIF89a") { return "image/gif" }
+    if begins(data, b"BM") { return "image/bmp" }
+    if begins(data, b"\x00\x00\x01\x00") || begins(data, b"\x00\x00\x02\x00") { return "image/x-icon" }
+    if data.len() >= 14 && begins(data, b"RIFF") && begins(data[8..], b"WEBPVP") { return "image/webp" }
+    ""
+}
+
+priv fn begins(data: [u8], with: [u8]) -> bool { data.len() >= with.len() && std.slice.eq(data[0..with.len()], with) }
+
+// Answers
+
+priv fn claude_respond(c: Core, s: Session, id: str, resolution: std.json.Value) needs { std.os.Libc } fails { Error } {
+    let sent = at(c, s).with { mut slot =>
+        if !is_claude(slot, s) { Result<(), Error>.Err(Error.of(.SessionClosed)) } else { try claude_answer(mut slot.driver.claude[0], mut slot.link, id, resolution) }
+    }
+    ring(c)
+    if move sent is .Err(e) { fail e }
+}
+
+priv fn claude_answer(mut m: ClaudeState, mut l: Link, id: str, resolution: std.json.Value) needs { std.os.Libc } fails { Error } {
+    let asked = m.requests.remove(id) ?? fail Error.with(.RequestNotFound, id)
+    let decision = folded(member_string(resolution, "decision"))
+    let note = trimmed(member_string(resolution, "note"))
+    let body: Vec<(str, std.json.Value)> = []
+    if is_deny(decision) {
+        let why = note
+        if why.is_empty() {
+            why = if asked.request.kind is .Clarify { "The user dismissed the questions without answering." } else if decision == "later" || decision == "dismiss" { "Deferred by user" } else { "Denied by user" }
+        }
+        body = [("behavior", text("deny")), ("message", text(why))]
+    } else if asked.request.kind is .Clarify {
+        let input = if asked.input.is_null() { object([]) } else { asked.input.clone() }
+        if member(resolution, "answers") is .Some(answers) { input = with_member(input, "answers", clarify_answers(asked.request.questions, answers)) }
+        body = [("behavior", text("allow")), ("updatedInput", input)]
+    } else {
+        let input = member(resolution, "updatedInput") ?? if asked.input.is_null() { object([]) } else { asked.input.clone() }
+        body = [("behavior", text("allow")), ("updatedInput", input)]
+        let tool = trimmed(asked.tool_name)
+        if same_fold(asked.tool_name, "ExitPlanMode") {
+            let after: str = match l.req.permission_mode { .Supervised => "default", .FullAccess => "bypassPermissions", _ => "acceptEdits" }
+            body.push(("updatedPermissions", list([object([("type", text("setMode")), ("mode", text(after)), ("destination", text("session"))])])))
+        } else if decision == "always" {
+            let rule = trimmed(member_string(resolution, "rulePattern"))
+            if !tool.is_empty() { let _ = m.allowed.insert(tool.clone()) }
+            if !rule.is_empty() { let _ = m.allowed.insert(rule) }
+            if !asked.suggestions.is_empty() {
+                body.push(("updatedPermissions", list(asked.suggestions.clone())))
+            } else if !tool.is_empty() {
+                body.push(("updatedPermissions", list([object([
+                    ("type", text("addRules")), ("rules", list([object([("toolName", text(tool))])])), ("behavior", text("allow")), ("destination", text("session")),
+                ])])))
+            }
+        }
+    }
+    let sent = try write_value(mut l, control_answer(id, object(body)))
+    if move sent is .Err(e) { fail e.wrap("claude respond request") }
+}
+
+priv fn control_answer(id: str, body: std.json.Value) -> std.json.Value {
+    object([("type", text("control_response")), ("response", object([("subtype", text("success")), ("request_id", text(id)), ("response", body.clone())]))])
+}
+
+/// The user's answers as Claude Code's question tool wants them: by the question's text, with the
+/// labels of the options.
+priv fn clarify_answers(questions: Vec<nova.protocol.ClarifyQuestion>, raw: std.json.Value) -> std.json.Value {
+    let chosen = answer_lists(raw)
+    let out: Vec<(str, std.json.Value)> = []
+    if questions.is_empty() {
+        for m in chosen { out.push((m.0.clone(), if m.1.len() == 1 { text(m.1[0]) } else { texts(m.1) })) }
+        return object(out)
+    }
+    for q in questions {
+        let picked = answers_to(chosen, q)
+        let labels: Vec<str> = []
+        for p in picked {
+            let label = p.clone()
+            for o in q.options { if o.id == p && !o.id.is_empty() && !o.label.is_empty() { label = o.label.clone() } }
+            labels.push(label)
+        }
+        let key = if q.prompt.is_empty() { q.id.clone() } else { q.prompt.clone() }
+        out.push((key, if q.multi_select { texts(labels) } else { text(if labels.is_empty() { "" } else { labels[0].clone() }) }))
+    }
+    object(out)
+}
+
+/// The answers to a question, by its ID or else its text.
+priv fn answers_to(all: Vec<(str, Vec<str>)>, q: nova.protocol.ClarifyQuestion) -> Vec<str> {
+    for key in [q.id.clone(), q.prompt.clone()] {
+        for m in all { if m.0 == key && !m.1.is_empty() { return m.1.clone() } }
+    }
+    []
+}
+
+/// Answers by question, each as a list, whichever way they came.
+priv fn answer_lists(raw: std.json.Value) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    for m in nova.protocol.value_members(raw) {
+        match m.1 {
+            .Str(s) => if !s.is_empty() { out.push((m.0.clone(), [s.clone()])) },
+            .List { .. } => out.push((m.0.clone(), [as_string(x) for x in items_of(m.1)])),
+            .Object { .. } => if member(m.1, "answers") is .Some(inner) {
+                for n in answer_lists(object([("v", inner)])) { out.push((m.0.clone(), n.1.clone())) }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Asks a running session for the subscription's usage and waits for it.
+priv fn claude_ask_usage(c: Core, s: Session) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let id = new_id("usage_")
+    let asked = try ask(c, s, id, claude_usage_request(id), std.sys.Clock.now() + LIMIT_PROBE_NS)
+    match move asked {
+        .Ok(r) => see_limits(c, parse_claude_usage(r.text())),
+        .Err(e) => if e.kind is .Rpc { .. } { see_limits(c, claude_usage_failed()) } else { fail e },
+    }
+}

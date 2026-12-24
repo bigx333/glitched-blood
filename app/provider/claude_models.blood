@@ -1,0 +1,413 @@
+/// Whether Claude Code is there and signed in, and its models. All of it comes from the CLI: no
+/// model is made up here.
+namespace nova.provider
+
+pub struct ClaudeConfig {
+    /// The CLI's path; found as `claude` when blank.
+    pub binary_path: str = ""
+    /// Before all other arguments.
+    pub extra_args: Vec<str> = []
+    /// Limits each question to the CLI; `0` for the usual limits.
+    pub probe_timeout_ms: u64 = 0
+    pub heartbeat_ms: u64 = 0
+    /// Set over the daemon's environment.
+    pub env: Map<str, str> = Map.new()
+}
+
+pub fn claude_capabilities() -> nova.protocol.ProviderCapabilities {
+    nova.protocol.ProviderCapabilities {
+        streaming: true, reasoning: true, tool_use: true, images: true, steer_in_flight: true, steer_attachments: true, stop_turn_in_place: true,
+        resume_session: true, prewarm: true,
+        permission_modes: ["supervised", "auto_edit", "full_access", "plan"],
+        effort_levels: ["low", "medium", "high", "xhigh", "max"],
+        native_plan_mode: true, prompt_suggestions: true,
+    }
+}
+
+/// A model as the CLI's `initialize` answer lists it.
+@derive(nova.protocol.Wire)
+priv struct ClaudeModel {
+    value: str = ""
+    resolved_model: str = ""
+    display_name: str = ""
+    description: str = ""
+    supports_effort: bool = false
+    supported_effort_levels: Vec<str> = []
+}
+
+@derive(nova.protocol.Wire)
+priv struct ClaudeModelList { models: Vec<ClaudeModel> = [] }
+
+/// What the CLI offers: the models, its default, and what its short names stand for.
+priv struct ClaudeCatalog {
+    models: Vec<nova.protocol.ModelInfo> = []
+    default_model: str = ""
+    aliases: Map<str, str> = Map.new()
+}
+
+priv fn is_claude_alias(id: str) -> bool {
+    match canonical_model(id) { "default" | "opus" | "sonnet" | "haiku" | "fable" => true, _ => false }
+}
+
+priv fn claude_family(id: str) -> str {
+    let l = lower(id)
+    for family in ["fable", "opus", "sonnet", "haiku"] { if l.contains(family) { return family.clone() } }
+    "claude"
+}
+
+/// A model known by its ID only.
+priv fn bare_claude_model(id: str) -> nova.protocol.ModelInfo {
+    nova.protocol.ModelInfo {
+        id: id.clone(), provider_id: CLAUDE_DRIVER_ID, name: id.clone(), family: claude_family(id), supports_images: true, supports_effort: true,
+        speeds: [.Fast], enabled: true,
+    }
+}
+
+priv fn parse_claude_models(entries: Vec<ClaudeModel>) -> ClaudeCatalog {
+    let out = ClaudeCatalog {}
+    let labels: Map<str, str> = Map.new()
+    for e in entries {
+        let (value, resolved, name) = (trimmed(e.value), trimmed(e.resolved_model), trimmed(e.display_name))
+        if !value.is_empty() && !resolved.is_empty() { out.aliases.insert(lower(value), resolved.clone()) }
+        let is_itself = !value.is_empty() && !is_claude_alias(value) && (resolved.is_empty() || resolved == value)
+        if is_itself && !name.is_empty() && !labels.contains(value) { labels.insert(value, name) }
+    }
+    for e in entries {
+        let value = trimmed(e.value)
+        let id = first_non_empty([trimmed(e.resolved_model), value.clone()])
+        if id.is_empty() || is_claude_alias(id) { continue }
+        let is_default = same_fold(value, "default")
+        if is_default && out.default_model.is_empty() { out.default_model = id.clone() }
+        let name = claude_model_name(id, labels.lookup(id) ?? "", e)
+        let (input_cost, output_cost) = parse_pricing(e.description)
+        let supports_effort = e.supports_effort || !e.supported_effort_levels.is_empty()
+        match out.models.find_index({ m => m.id == id }) {
+            .Some(i) => {
+                // A row of its own names a model better than the "default" row does.
+                if !is_default && !name.is_empty() && name != id { out.models[i].name = name }
+                if out.models[i].input_cost_per1_m == 0.0 && input_cost > 0.0 {
+                    out.models[i].input_cost_per1_m = input_cost
+                    out.models[i].output_cost_per1_m = output_cost
+                }
+                if supports_effort { out.models[i].supports_effort = true }
+                if is_default && !out.models[i].tags.contains("default") { out.models[i].tags.push("default") }
+            },
+            .None => out.models.push(nova.protocol.ModelInfo {
+                id: id.clone(), provider_id: CLAUDE_DRIVER_ID, name, family: claude_family(id), supports_images: true, supports_effort, speeds: [.Fast],
+                input_cost_per1_m: input_cost, output_cost_per1_m: output_cost, enabled: true, tags: if is_default { ["default"] } else { [] },
+            }),
+        }
+    }
+    if !out.default_model.is_empty() { mark_default(mut out.models, out.default_model) }
+    out
+}
+
+/// The label, else the start of the description (`Opus 5.5 · Best for ...`), else the display name.
+priv fn claude_model_name(id: str, label: str, e: ClaudeModel) -> str {
+    if !label.is_empty() { return label.clone() }
+    let description = trimmed(e.description)
+    if (try std.text.split_once(description, "·")) is .Ok(parts) {
+        let head = trimmed(parts.before)
+        let l = lower(head)
+        if !head.is_empty() && !l.starts_with("use the default") && !l.starts_with("default") && head.len() <= 48 { return head }
+    }
+    let name = trimmed(e.display_name)
+    if !name.is_empty() && !lower(name).starts_with("default") { name } else { id.clone() }
+}
+
+/// The dollars per million tokens in `$4/$20 per Mtok`.
+priv fn parse_pricing(description: str) -> (f64, f64) {
+    let from = description.find("$$") ?? return (0.0, 0.0)
+    let rest: str = description[from + 1..].clone()
+    let parts = (try std.text.split_once(rest, "/")).ok() ?? return (0.0, 0.0)
+    let after = trimmed(parts.after)
+    if after.starts_with("$$") { after = after[1..].clone() }
+    let words = fields(after)
+    if words.is_empty() { return (0.0, 0.0) }
+    let last = words[0].clone()
+    while last.ends_with(",") || last.ends_with(".") || last.ends_with(")") { last = last[..last.len() - 1].clone() }
+    let input = std.num.parse_f64(trimmed(parts.before)) ?? return (0.0, 0.0)
+    let output = std.num.parse_f64(last) ?? return (0.0, 0.0)
+    (input, output)
+}
+
+/// Tags the default model, and puts it first.
+priv fn mark_default(mut models: Vec<nova.protocol.ModelInfo>, id: str) {
+    if id.is_empty() { return }
+    let at: Option<u64> = .None
+    for i in 0..models.len() {
+        models[i].tags = [t.clone() for t in models[i].tags if t != "default"]
+        if models[i].id == id {
+            models[i].tags.push("default")
+            at = .Some(i)
+        }
+    }
+    let i = at ?? return
+    while i > 0 {
+        models.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+priv fn claude_config_dir(h: HostEnv, m: ClaudeConfig) -> str {
+    let home = trimmed(h.lookup("HOME", [m.env.clone()]))
+    let dir = trimmed(h.lookup("CLAUDE_CONFIG_DIR", [m.env.clone()]))
+    if !dir.is_empty() { return from_home(dir, home) }
+    if home.is_empty() { "" } else { std.path.join(home, ".claude") }
+}
+
+@derive(nova.protocol.Wire)
+priv struct ModelSettings {
+    model: str = ""
+    env: Map<str, str> = Map.new()
+}
+
+/// The models the user's settings name: the default, and others. Reads nothing else of the file.
+priv fn configured_models(dir: str) -> (str, Vec<str>) needs { std.sys.Fs } {
+    if dir.is_empty() { return ("", []) }
+    let raw = std.sys.Fs.read_text(std.path.join(dir, "settings.json")) ?? return ("", [])
+    let s = nova.protocol.decode<ModelSettings>(raw) ?? return ("", [])
+    let main = trimmed(s.model)
+    if same_fold(main, "default") { main = "" }
+    let others: Vec<str> = []
+    for key in [
+        "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    ] {
+        let v = trimmed(s.env.lookup(key) ?? "")
+        if !v.is_empty() && !is_claude_alias(v) { others.push(v) }
+    }
+    (main, others)
+}
+
+/// The CLI's models and default, with the ones the user configured.
+priv fn discover_claude(c: Core, i: u64, m: ClaudeConfig, bin: str) -> ClaudeCatalog
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let (main, others) = configured_models(claude_config_dir(c.env, m))
+    let found = ask_claude(c, i, m, bin, false) ?? ClaudeCatalog {}
+    // The setting may be a short name.
+    let wanted = found.aliases.lookup(lower(main)) ?? ""
+    if wanted.is_empty() && !main.is_empty() && !is_claude_alias(main) { wanted = main }
+    let named: Vec<str> = [wanted.clone()]
+    for id in others { named.push(id.clone()) }
+    for one in named {
+        let id = normalize_wire_model(one)
+        if !id.is_empty() && !is_claude_alias(id) && !found.models.any({ x => x.id == id }) { found.models.push(bare_claude_model(id)) }
+    }
+    if !wanted.is_empty() { found.default_model = wanted }
+    mark_default(mut found.models, found.default_model)
+    found
+}
+
+/// Starts the CLI without hooks and MCP servers and asks for its models. It's also asked for the
+/// subscription's usage, which `wait_usage` waits for; otherwise it answers in the background, so
+/// that this never holds up the models.
+priv fn ask_claude(c: Core, i: u64, m: ClaudeConfig, bin: str, wait_usage: bool) -> ClaudeCatalog
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let args = m.extra_args.clone()
+    for a in [
+        "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}",
+        "--settings", "{\"disableAllHooks\":true}",
+    ] { args.push(a.clone()) }
+    let quiet: Map<str, str> = Map.new()
+    quiet.insert("CLAUDE_CODE_AUTO_CONNECT_IDE", "0")
+    quiet.insert("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL", "1")
+    let limit = if m.probe_timeout_ms > 0 { m.probe_timeout_ms } else { DEFAULT_DISCOVERY_MS }
+    let deadline = std.sys.Clock.now() + limit * 1_000_000
+    let s = start_question(c, i, .Claude, Command { program: bin.clone(), args, cwd: "", env: command_env(c.env, [m.env.clone(), quiet]) }, "claude discovery cli")?
+    let asked = try ask(c, s, "nova-init-probe", claude_request("nova-init-probe", object([("subtype", text("initialize"))])), deadline)
+    let raw = match move asked {
+        .Ok(r) => r,
+        .Err(e) => {
+            release_session(c, s)
+            // The CLI ended without an answer.
+            fail if e.kind == .SessionClosed { Error.failed("EOF") } else { e }
+        },
+    }
+    let list = raw.decode<ClaudeModelList>() ?? ClaudeModelList {}
+    let request = claude_usage_request("nova-usage-probe")
+    if wait_usage {
+        let usage = try ask(c, s, "nova-usage-probe", request, std.sys.Clock.now() + USAGE_GRACE_NS)
+        match move usage {
+            .Ok(r) => see_limits(c, parse_claude_usage(r.text())),
+            .Err(e) => if e.kind is .Rpc { .. } { see_limits(c, claude_usage_failed()) },
+        }
+        release_session(c, s)
+    } else {
+        ask_and_leave(c, s, "nova-usage-probe", request)
+    }
+    parse_claude_models(list.models)
+}
+
+priv fn claude_request(id: str, move request: std.json.Value) -> std.json.Value {
+    object([("type", text("control_request")), ("request_id", text(id)), ("request", request)])
+}
+
+priv fn claude_usage_request(id: str) -> std.json.Value {
+    claude_request(id, object([("subtype", text("get_usage")), ("skip_behaviors", flag(true))]))
+}
+
+priv fn probe_claude(c: Core, i: u64, m: ClaudeConfig) -> nova.protocol.ProviderInfo
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let info = nova.protocol.ProviderInfo {
+        id: CLAUDE_DRIVER_ID, name: "Claude Code", capabilities: claude_capabilities(), checked_at: .Some(nova.protocol.Time.now()),
+    }
+    let bin = match (try resolve_binary(c.env, m.binary_path, "claude")) {
+        .Ok(b) => b.clone(),
+        .Err(e) => {
+            set_models(c, i, [], "")
+            info.error = e.message.clone()
+            return info
+        },
+    }
+    info.binary_path = bin.clone()
+    info.available = true
+    let limit = if m.probe_timeout_ms > 0 { m.probe_timeout_ms } else { DEFAULT_PROBE_MS }
+    let version = run_briefly(c, bin, m.extra_args, ["--version"], m.env, limit)
+    if version.error is .Some(why) { info.error = "claude --version failed: $why" } else { info.version = first_line(version.output) }
+    let auth = run_briefly(c, bin, m.extra_args, ["auth", "status", "--json"], m.env, limit)
+    read_claude_auth(auth.output, mut info)
+    if auth.error is .Some(why) && !info.authenticated && info.error.is_empty() { info.error = first_non_empty([trimmed(auth.output), why.clone()]) }
+    if !info.authenticated {
+        set_models(c, i, [], "")
+        return info
+    }
+    let found = discover_claude(c, i, m, bin)
+    set_models(c, i, found.models, found.default_model)
+    info.models = with_windows(c, i, found.models)
+    info.default_model = found.default_model
+    info
+}
+
+priv fn first_line(text: str) -> str {
+    let t = trimmed(text)
+    match (try std.text.split_once(t, "\n")) { .Ok(p) => trimmed(p.before), .Err(_) => t }
+}
+
+/// What `auth status --json` says about the account.
+priv fn read_claude_auth(raw: str, mut info: nova.protocol.ProviderInfo) {
+    let v: std.json.Value = nova.protocol.decode<std.json.Value>(raw) ?? .Bool(false)
+    if !v.is_object() {
+        if !v.is_null() {
+            let l = lower(raw)
+            info.authenticated = l.contains("logged in") || l.contains("authenticated")
+        }
+        return
+    }
+    for key in ["loggedIn", "authenticated", "logged_in"] {
+        if v.get_view(key) is .Some(.Bool(b)) { info.authenticated = b; break }
+    }
+    info.account_label = first_text(v, ["email", "accountEmail", "account", "user"])
+    if info.account_label.is_empty() && member(v, "account") is .Some(account) { info.account_label = member_text(account, "email") ?? "" }
+    info.plan_label = first_text(v, ["subscriptionType", "plan", "planType", "billingType", "authMethod"])
+    if info.account_label.is_empty() { info.account_label = trimmed(member_text(v, "orgName") ?? "") }
+}
+
+/// The first of these members that's text and not blank.
+priv fn first_text(v: std.json.Value, keys: Vec<str>) -> str {
+    for key in keys {
+        let s = trimmed(member_text(v, key) ?? "")
+        if !s.is_empty() { return s }
+    }
+    ""
+}
+
+// The models an adapter knows
+
+priv fn set_models(c: Core, i: u64, models: Vec<nova.protocol.ModelInfo>, default_model: str) {
+    c.adapters[i].shared.with { mut a =>
+        a.models = models.clone()
+        a.default_model = trimmed(default_model)
+        a.is_loaded = true
+    }
+}
+
+/// Adds what a session reported to the known models.
+priv fn merge_models(c: Core, i: u64, found: ClaudeCatalog) {
+    if found.models.is_empty() { return }
+    c.adapters[i].shared.with { mut a =>
+        for m in found.models {
+            match a.models.find_index({ x => x.id == m.id }) { .Some(at) => a.models[at] = m.clone(), .None => a.models.push(m.clone()) }
+        }
+        if !found.default_model.is_empty() {
+            a.default_model = found.default_model.clone()
+            mark_default(mut a.models, found.default_model)
+        }
+        a.is_loaded = true
+    }
+}
+
+/// Remembers a model that a session runs and the list lacks.
+priv fn see_claude_model(c: Core, i: u64, model: str) {
+    let id = normalize_wire_model(model)
+    if id.is_empty() || is_claude_alias(id) { return }
+    c.adapters[i].shared.with { mut a =>
+        if !a.models.any({ m => m.id == id }) {
+            a.models.push(bare_claude_model(id))
+            if a.default_model.is_empty() { a.default_model = id.clone() }
+        }
+    }
+}
+
+priv fn claude_models(c: Core, i: u64, m: ClaudeConfig) -> Vec<nova.protocol.ModelInfo>
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let known = c.adapters[i].shared.with { mut a => if a.is_loaded { Option<Vec<nova.protocol.ModelInfo>>.Some(a.models.clone()) } else { Option<Vec<nova.protocol.ModelInfo>>.None } }
+    if known is .Some(all) { return with_windows(c, i, all) }
+    let found = match (try resolve_binary(c.env, m.binary_path, "claude")) { .Ok(bin) => discover_claude(c, i, m, bin), .Err(_) => ClaudeCatalog {} }
+    set_models(c, i, found.models, found.default_model)
+    with_windows(c, i, found.models)
+}
+
+// Context windows. The CLI tells a model's window only once a turn has run on it, so they're kept
+// with the models. `X` and `X[1m]` differ.
+
+priv fn window_key(id: str) -> str { folded(id) }
+
+priv fn with_windows(c: Core, i: u64, models: Vec<nova.protocol.ModelInfo>) -> Vec<nova.protocol.ModelInfo> {
+    let out = models.clone()
+    c.adapters[i].shared.with { mut a =>
+        for m in mut out { if a.windows.lookup(window_key(m.id)) is .Some(w) && w > 0 { m.context_window = w } }
+    }
+    out
+}
+
+/// Records windows; `true` if one is news.
+priv fn learn_windows(c: Core, i: u64, windows: Vec<(str, i64)>) -> bool {
+    c.adapters[i].shared.with { mut a =>
+        let is_news = false
+        for w in windows {
+            let key = window_key(w.0)
+            if key.is_empty() || w.1 <= 0 || a.windows.lookup(key) == .Some(w.1) { continue }
+            a.windows.insert(key, w.1)
+            is_news = true
+        }
+        is_news
+    }
+}
+
+/// The window known for a model, or 0.
+priv fn known_window(c: Core, i: u64, model: str) -> i64 {
+    let key = window_key(model)
+    if key.is_empty() { return 0 }
+    c.adapters[i].shared.with { mut a =>
+        let found = a.windows.lookup(key) ?? 0
+        if found == 0 { for m in a.models { if window_key(m.id) == key && m.context_window > 0 { found = m.context_window; break } } }
+        found
+    }
+}
+
+/// A kept or probed list with what sessions have reported since.
+priv fn freshen_claude(c: Core, i: u64, info: nova.protocol.ProviderInfo) -> nova.protocol.ProviderInfo {
+    let out = info.clone()
+    let (models, default_model) = c.adapters[i].shared.with { mut a => (a.models.clone(), a.default_model.clone()) }
+    if !models.is_empty() {
+        for m in models { if !out.models.any({ x => x.id == m.id }) { out.models.push(m.clone()) } }
+        if out.default_model.is_empty() { out.default_model = default_model }
+    }
+    out.models = with_windows(c, i, out.models)
+    out
+}

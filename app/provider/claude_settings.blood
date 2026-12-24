@@ -1,0 +1,327 @@
+/// When Claude Code compacts a conversation: while it's idle, and when it gets too long. Read from
+/// the same places and with the same precedence as Claude Code does.
+namespace nova.provider
+
+priv const IDLE_MIN_TOKENS: i64 = 200_000
+priv const IDLE_FLOOR_TOKENS: i64 = 100_000
+// Claude Code compacts at its window less room for the answer and a buffer. Measured on 2.1.337.
+priv const COMPACT_OUTPUT_RESERVE: i64 = 20_000
+priv const COMPACT_BUFFER: i64 = 13_000
+priv const COMPACT_RESERVE: i64 = 33_000
+priv const COMPACT_MIN_WINDOW: i64 = 100_000
+// With telemetry off, 2.1.339 gives a long-context model a smaller window by itself.
+priv const LONG_CONTEXT: i64 = 1_000_000
+priv const LONG_CONTEXT_WINDOW: i64 = 400_000
+priv const MAX_WINDOW: f64 = 4611686018427387903.0
+priv const HOUR_NS: i64 = 3_600_000_000_000
+
+/// The auto-compact windows of one settings source. `0` for a model means "auto".
+priv struct CompactLayer {
+    default_window: i64 = 0
+    model_windows: Map<str, i64> = Map.new()
+}
+
+/// Claude Code's auto-compact configuration. The empty one compacts at the model's window.
+priv struct CompactPolicy {
+    disabled: bool = false
+    /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, or 0.
+    env_window: i64 = 0
+    /// `--autocompact`; 0 means "auto".
+    arg_window: Option<i64> = .None
+    /// The settings sources, the strongest last.
+    layers: Vec<CompactLayer> = []
+    /// `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`, or 0.
+    percent: f64 = 0.0
+    /// The CLI's own cached windows per model, and those of a feature flag.
+    client_windows: Map<str, i64> = Map.new()
+    flag_windows: Map<str, i64> = Map.new()
+    telemetry_disabled: bool = false
+}
+
+/// What compacting depends on, and how long the prompt cache of the last request lasts.
+priv struct CacheState {
+    /// The settings let Claude Code compact while it's idle.
+    is_idle_on: bool = false
+    /// The least prompt that's worth it.
+    min_tokens: i64 = 0
+    ttl_ns: i64 = 0
+    policy: CompactPolicy = CompactPolicy {}
+}
+
+/// The threshold at a percentage of the window less the output reserve, never above `base`.
+priv fn at_percent(base: i64, percent: f64) -> i64 {
+    if base <= 0 || !(percent > 0.0 && percent <= 100.0) { return base }
+    let scaled = std.f64.floor((base + COMPACT_BUFFER).to_f64() * percent / 100.0).to_i64()
+    std.num.max<i64>(std.num.min<i64>(scaled, base), 0)
+}
+
+/// The prompt size at which Claude Code compacts a model with a window of `limit` tokens; 0 for
+/// never.
+priv fn compact_at(p: CompactPolicy, limit: i64, model: str) -> i64 {
+    if p.disabled || limit <= 0 { return 0 }
+    let window = std.num.min<i64>(compact_window(p, limit, model), limit)
+    at_percent(std.num.max<i64>(window - COMPACT_RESERVE, 0), p.percent)
+}
+
+/// The variable beats the argument, which beats the settings, where a model's own entry beats the
+/// general one.
+priv fn compact_window(p: CompactPolicy, limit: i64, model: str) -> i64 {
+    if p.env_window > 0 { return p.env_window }
+    if p.arg_window is .Some(w) { return if w > 0 { w } else { auto_window(p, limit, model) } }
+    let i = p.layers.len()
+    while i > 0 {
+        i -= 1
+        if lookup_model(p.layers[i].model_windows, model) is .Some(w) { return if w > 0 { w } else { auto_window(p, limit, model) } }
+        if p.layers[i].default_window > 0 { return p.layers[i].default_window }
+    }
+    auto_window(p, limit, model)
+}
+
+/// What "auto" comes to.
+priv fn auto_window(p: CompactPolicy, limit: i64, model: str) -> i64 {
+    if lookup_model(p.client_windows, model) is .Some(w) { return w }
+    if p.percent == 0.0 {
+        if lookup_model(p.flag_windows, model) is .Some(w) { return w }
+        if p.flag_windows.lookup("default") is .Some(w) { return w }
+        if p.telemetry_disabled && limit >= LONG_CONTEXT { return LONG_CONTEXT_WINDOW }
+    }
+    limit
+}
+
+/// A model ID for comparing, without the `[1m]` that `--model` takes and usage reports leave out.
+priv fn canonical_model(id: str) -> str {
+    let s = folded(id)
+    if s.ends_with("[1m]") { s[..s.len() - 4].clone() } else { s }
+}
+
+/// The names a per-model setting may use, the most specific first: the ID, the ID without its date,
+/// the family.
+priv fn model_keys(model: str) -> Vec<str> {
+    let id = canonical_model(model)
+    if id.is_empty() { return [] }
+    let keys = [id.clone()].to_vec()
+    if id.len() > 9 && id.byte(id.len() - 9) == '-' && is_all_digits(id[id.len() - 8..]) {
+        id = id[..id.len() - 9].clone()
+        keys.push(id.clone())
+    }
+    for family in ["opus", "sonnet", "haiku", "fable"] {
+        if id.starts_with("claude-$family-") { keys.push(family.clone()); break }
+    }
+    keys
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if c < '0' || c > '9' { return false } }
+    b.len() > 0
+}
+
+priv fn lookup_model(m: Map<str, i64>, model: str) -> Option<i64> {
+    for k in model_keys(model) { if m.lookup(k) is .Some(v) { return .Some(v) } }
+    .None
+}
+
+/// A window setting: a token count, or text such as `400000`, `400k`, `1m` or `auto`, which is 0.
+/// `None` for what Claude Code ignores.
+priv fn parse_window(raw: std.json.Value) -> Option<i64> {
+    let n: f64 = match raw {
+        .Number(_) => nova.protocol.value_number(raw) ?? 0.0,
+        .Str(t) => {
+            let s = folded(t)
+            if s == "auto" { return .Some(0) }
+            let times: f64 = 1.0
+            if s.ends_with("k") { times = 1000.0 } else if s.ends_with("m") { times = 1000000.0 }
+            if times > 1.0 { s = s[..s.len() - 1].clone() }
+            (std.num.parse_f64(s) ?? return .None) * times
+        },
+        _ => return .None,
+    }
+    if !(n > 0.0) || n > MAX_WINDOW { return .None }
+    .Some(std.num.max<i64>(COMPACT_MIN_WINDOW, n.to_i64()))
+}
+
+/// A map from models to token counts, without what's no count or too small.
+priv fn parse_model_windows(raw: std.json.Value) -> Map<str, i64> {
+    let out: Map<str, i64> = Map.new()
+    for m in nova.protocol.value_members(raw) {
+        let n = nova.protocol.value_number(m.1) ?? continue
+        if n >= COMPACT_MIN_WINDOW.to_f64() && n <= MAX_WINDOW { out.insert(canonical_model(m.0), n.to_i64()) }
+    }
+    out
+}
+
+@derive(nova.protocol.Wire)
+priv struct FlagWindows { windows: std.json.Value = .Null }
+
+@derive(nova.protocol.Wire)
+priv struct FeatureFlags { @nova.protocol.Wire(name: "tengu_glimmering_blanket") blanket: Option<FlagWindows> = .None }
+
+@derive(nova.protocol.Wire)
+priv struct ModelSetting { auto_compact_window: std.json.Value = .Null }
+
+/// The part of a Claude Code settings file that's read here.
+@derive(nova.protocol.Wire)
+priv struct ClaudeSettings {
+    idle_compaction: Option<bool> = .None
+    auto_compact_enabled: Option<bool> = .None
+    env: Map<str, str> = Map.new()
+    auto_compact_window: std.json.Value = .Null
+    model_settings: Map<str, ModelSetting> = Map.new()
+    // Only in `~/.claude.json`.
+    auto_compact_windows_cache: std.json.Value = .Null
+    cached_feature_flags: FeatureFlags = FeatureFlags {}
+    cached_growth_book_features: FeatureFlags = FeatureFlags {}
+}
+
+priv fn read_settings(path: str) -> Option<ClaudeSettings> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? return .None
+    (try nova.protocol.decode<ClaudeSettings>(text)).ok()
+}
+
+priv fn layer_of(s: ClaudeSettings) -> Option<CompactLayer> {
+    let layer = CompactLayer { default_window: parse_window(s.auto_compact_window) ?? 0 }
+    s.model_settings.for_each { model, ms => if parse_window(ms.auto_compact_window) is .Some(w) { layer.model_windows.insert(canonical_model(model), w) } }
+    if layer.default_window > 0 || layer.model_windows.len() > 0 { .Some(layer) } else { .None }
+}
+
+/// The values of `--name value` and `--name=value`, in order.
+priv fn flag_values(args: Vec<str>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..args.len() {
+        if args[i] == name && i + 1 < args.len() {
+            out.push(args[i + 1].clone())
+        } else if args[i].starts_with("$name=") {
+            out.push(args[i][name.len() + 1..].clone())
+        }
+    }
+    out
+}
+
+/// The settings given on the command line, as JSON or as a file.
+priv fn flag_settings(workspace: str, args: Vec<str>) -> Vec<ClaudeSettings> needs { std.sys.Fs } {
+    let out: Vec<ClaudeSettings> = []
+    for value in flag_values(args, "--settings") {
+        let raw = trimmed(value)
+        let found = if raw.starts_with("{") { (try nova.protocol.decode<ClaudeSettings>(raw)).ok() } else {
+            if !raw.is_empty() && !raw.starts_with("/") && !workspace.is_empty() { raw = std.path.join(workspace, raw) }
+            read_settings(raw)
+        }
+        if found is .Some(s) { out.push(s.clone()) }
+    }
+    out
+}
+
+/// A directory that may start with `~/`.
+priv fn from_home(dir: str, home: str) -> str {
+    if dir.starts_with("~/") && !home.is_empty() { std.path.join(home, dir[2..].clone()) } else { dir.clone() }
+}
+
+/// What the user configured, for a session in `workspace` with these arguments and environment.
+/// Later sources win: `~/.claude.json`, the user's settings, the workspace's, its local ones,
+/// `--settings`. The `env` of a source counts like a variable.
+priv fn idle_settings(h: HostEnv, workspace: str, args: Vec<str>, layers: Vec<Map<str, str>>) -> CacheState needs { std.sys.Fs } {
+    let env = h.vars.clone()
+    for l in layers { l.for_each { k, v => if !k.is_empty() { env.insert(k.clone(), v.clone()) } } }
+    let home = trimmed(env.lookup("HOME") ?? "")
+    let dir = trimmed(env.lookup("CLAUDE_CONFIG_DIR") ?? "")
+    let global_path = std.path.join(home, ".claude.json")
+    if dir.is_empty() { dir = std.path.join(home, ".claude") } else {
+        dir = from_home(dir, home)
+        global_path = std.path.join(dir, ".claude.json")
+    }
+
+    let is_idle_on = true
+    let is_auto_on = true
+    let p = CompactPolicy {}
+    let sources: Vec<ClaudeSettings> = []
+    if read_settings(global_path) is .Some(global) {
+        p.client_windows = parse_model_windows(global.auto_compact_windows_cache)
+        for f in [global.cached_feature_flags.clone(), global.cached_growth_book_features.clone()] {
+            let windows = match f.blanket { .Some(b) => parse_model_windows(b.windows), .None => Map.new<str, i64>() }
+            if windows.len() > 0 { p.flag_windows = windows; break }
+        }
+        // It holds no window of its own.
+        sources.push(ClaudeSettings { auto_compact_window: .Null, model_settings: Map.new(), ..global.clone() })
+    }
+    let paths: Vec<str> = [std.path.join(dir, "settings.json")]
+    let ws = trimmed(workspace)
+    if !ws.is_empty() {
+        paths.push(std.path.join(ws, ".claude/settings.json"))
+        paths.push(std.path.join(ws, ".claude/settings.local.json"))
+    }
+    for path in paths { if read_settings(path) is .Some(s) { sources.push(s.clone()) } }
+    for s in flag_settings(ws, args) { sources.push(s.clone()) }
+    for s in sources {
+        if layer_of(s) is .Some(l) { p.layers.push(l.clone()) }
+        is_idle_on = s.idle_compaction ?? is_idle_on
+        is_auto_on = s.auto_compact_enabled ?? is_auto_on
+        s.env.for_each { k, v => env.insert(k.clone(), v.clone()) }
+    }
+
+    p.disabled = !is_auto_on || is_on(env, "DISABLE_AUTO_COMPACT") || is_on(env, "DISABLE_COMPACT")
+    p.telemetry_disabled = is_on(env, "DISABLE_TELEMETRY")
+    p.env_window = parse_window(text(env.lookup("CLAUDE_CODE_AUTO_COMPACT_WINDOW") ?? "")) ?? 0
+    let percent = std.num.parse_f64(trimmed(env.lookup("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE") ?? "")) ?? 0.0
+    if percent > 0.0 && percent <= 100.0 { p.percent = percent }
+    for raw in flag_values(args, "--autocompact") { if parse_window(text(raw)) is .Some(w) { p.arg_window = .Some(w) } }
+
+    let min_tokens = IDLE_MIN_TOKENS
+    let set: Option<i64> = try std.num.parse_i64(trimmed(env.lookup("CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS") ?? ""))
+    if set is .Some(n) { min_tokens = std.num.max<i64>(IDLE_FLOOR_TOKENS, n) }
+    CacheState { is_idle_on: is_idle_on && !p.disabled, min_tokens, policy: p }
+}
+
+priv fn is_on(env: Map<str, str>, key: str) -> bool {
+    match folded(env.lookup(key) ?? "") { "1" | "t" | "true" | "yes" | "on" => true, _ => false }
+}
+
+/// `expires` if the session is worth compacting before then: idle compaction is on, the account has
+/// room, the cache is one of an hour, and the prompt is long enough. The zero time otherwise.
+priv fn compactable(s: CacheState, is_limited: bool, used: i64, expires: nova.protocol.Time) -> nova.protocol.Time {
+    if !s.is_idle_on || is_limited || s.ttl_ns != HOUR_NS || used < s.min_tokens { nova.protocol.Time {} } else { expires }
+}
+
+// Usage
+
+@derive(Copy, nova.protocol.Wire)
+priv struct CacheCreation {
+    @nova.protocol.Wire(name: "ephemeral_1h_input_tokens") one_hour: i64 = 0
+    @nova.protocol.Wire(name: "ephemeral_5m_input_tokens") five_minutes: i64 = 0
+}
+
+@derive(Copy, nova.protocol.Wire)
+priv struct ClaudeTokens {
+    @nova.protocol.Wire(name: "input_tokens") input: i64 = 0
+    @nova.protocol.Wire(name: "output_tokens") output: i64 = 0
+    @nova.protocol.Wire(name: "cache_read_input_tokens") cache_read: i64 = 0
+    @nova.protocol.Wire(name: "cache_creation_input_tokens") cache_write: i64 = 0
+    @nova.protocol.Wire(name: "cache_creation") creation: Option<CacheCreation> = .None
+}
+
+/// The tokens of a request, how much of them was the prompt, and how long that stays cached.
+@derive(Copy)
+priv struct UsageSeen {
+    usage: nova.protocol.TokenUsage
+    prompt_tokens: i64
+    ttl_ns: i64
+}
+
+/// Reads a `usage` object. `None` when it's missing or says nothing.
+priv fn parse_claude_tokens(raw: str, cost: f64) -> Option<UsageSeen> {
+    if raw.is_empty() { return .None }
+    let u = nova.protocol.decode<ClaudeTokens>(raw) ?? return .None
+    let prompt = u.input + u.cache_write + u.cache_read
+    if prompt + u.output == 0 && cost == 0.0 { return .None }
+    let ttl: i64 = 0
+    if u.creation is .Some(c) {
+        if c.one_hour > 0 && c.one_hour >= c.five_minutes { ttl = HOUR_NS } else if c.five_minutes > 0 { ttl = HOUR_NS / 12 }
+    }
+    .Some(UsageSeen {
+        usage: nova.protocol.TokenUsage {
+            input_tokens: u.input, output_tokens: u.output, cache_read_tokens: u.cache_read, cache_write_tokens: u.cache_write,
+            total_tokens: prompt + u.output, estimated_cost_usd: cost,
+        },
+        prompt_tokens: prompt,
+        ttl_ns: ttl,
+    })
+}

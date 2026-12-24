@@ -1,0 +1,167 @@
+/// CLIs started for a moment: to print something, or to answer a question before they're ended.
+namespace nova.provider
+
+/// How long usage may take once the models are there.
+priv const USAGE_GRACE_NS: u64 = 8_000_000_000
+priv const QUESTION_GRACE_MS: u64 = 300
+
+/// How a CLI frames its answers.
+@derive(Copy, Eq)
+priv enum Dialect { Claude, Codex, Acp }
+
+/// A CLI that only answers questions.
+@derive(Copy)
+priv struct QuestionState {
+    dialect: Dialect
+}
+
+/// Starts a CLI for questions, as a session of its own that reports nothing. Release it, or leave
+/// it with [[ask_and_leave]].
+priv fn start_question(c: Core, i: u64, dialect: Dialect, cmd: Command, what: str) -> Session
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    check_cancelled()?
+    let pipes = start_cli(cmd, what)?
+    let nobody: std.sync.Channel<AgentEvent> = std.sync.Channel.new<AgentEvent>(1)
+    std.sync.Channel.close(nobody)
+    let sink = nobody.sink()
+    let s = try adopt(c, c.adapters[i].id, i, SessionRequest {}, sink, Driver { question: [QuestionState { dialect }] }, .Some(pipes), QUESTION_GRACE_MS, 0)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move nobody)
+    match move s { .Ok(x) => x, .Err(e) => { abandon(pipes); fail e } }
+}
+
+/// Starts a CLI, with Go's words for what can go wrong.
+priv fn start_cli(cmd: Command, what: str) -> Pipes needs { std.os.Libc, std.sys.ProcSys } fails { Error } {
+    match (try launch(cmd)) {
+        .Ok(p) => p,
+        .Err(e) => fail Error.failed("start $what: fork/exec ${cmd.program}: ${errno_text(e.code)}"),
+    }
+}
+
+/// Ends a process nobody has taken over yet.
+priv fn abandon(p: Pipes) needs { std.os.Libc, std.sys.ProcSys } {
+    let _ = signal_group(p.pid, SIGKILL)
+    for fd in [p.stdin, p.stdout, p.stderr] { std.sys.close_raw(fd) }
+    let status = std.sys.SpawnStatus { value: 0 }
+    let _ = try std.sys.ProcSys.wait(p.pid, mut status, 0)
+}
+
+/// Sends a request that carries the ID `id`, and waits for its answer until `deadline`.
+priv fn ask(c: Core, s: Session, id: str, request: std.json.Value, deadline: u64) -> nova.protocol.RawJson
+    needs { std.os.Libc, std.sys.Clock } fails { Error }
+{
+    let inbox: std.sync.Channel<Reply> = std.sync.Channel.new<Reply>(1)
+    let sent = at(c, s).with { mut slot =>
+        if !has(slot, s) { Result<(), Error>.Err(Error.of(.SessionClosed)) } else {
+            expect(mut slot.link, id, .Caller(inbox.sink()), 0)
+            let r = try write_value(mut slot.link, request)
+            if r is .Err(_) { forget(mut slot.link, id) }
+            r
+        }
+    }
+    if move sent is .Err(e) {
+        std.sync.Channel.release(move inbox)
+        fail e
+    }
+    ring(c)
+    let now = std.sys.Clock.now()
+    let got = inbox.recv_timeout(if deadline > now { deadline - now } else { 0 })
+    std.sync.Channel.release(move inbox)
+    match move got {
+        .Ok(.Result(r)) => r,
+        .Ok(.Failed(e)) => fail e,
+        .Err(why) => {
+            at(c, s).with { mut slot => if has(slot, s) { forget(mut slot.link, id) } }
+            fail if std.tasks.scope_cancelled() { Error.of(.Cancelled) } else if why is .Timeout { Error.of(.TimedOut) } else { Error.of(.SessionClosed) }
+        },
+    }
+}
+
+/// Asks for the usage and doesn't wait: the answer goes to the store, and then the CLI is ended.
+priv fn ask_and_leave(c: Core, s: Session, id: str, request: std.json.Value) needs { std.os.Libc, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + USAGE_GRACE_NS
+    at(c, s).with { mut slot =>
+        if has(slot, s) {
+            slot.released = true
+            expect(mut slot.link, id, .Driver(ANSWER_USAGE), deadline)
+            if (try write_value(mut slot.link, request)) is .Err(_) { slot.link.wants_end = true }
+        }
+    }
+    ring(c)
+}
+
+priv const ANSWER_USAGE: u64 = 1
+
+/// The answer to [[ask_and_leave]]: that was all.
+priv fn question_reply(c: Core, q: QuestionState, mut l: Link, reply: Reply) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let update = usage_of(q.dialect, reply)
+    if update is .Some(u) { see_limits(c, u) }
+    l.wants_end = true
+}
+
+/// What an answer about usage says; `None` when there was no answer.
+priv fn usage_of(dialect: Dialect, reply: Reply) -> Option<LimitUpdate> {
+    match reply {
+        .Result(r) => .Some(if dialect == .Codex { parse_codex_limits_read(r.text()) } else { parse_claude_usage(r.text()) }),
+        .Failed(e) => match e.kind { .Rpc { .. } => .Some(if dialect == .Codex { codex_usage_failed() } else { claude_usage_failed() }), _ => .None },
+    }
+}
+
+/// Hands an answer to whoever asked, and returns it for the case that nobody waits.
+priv fn question_line(_q: QuestionState, mut l: Link, line: str) -> (Settled, Reply) { settle_control(mut l, line) }
+
+/// What a command printed, and Go's text for how it failed.
+priv struct Printed {
+    output: str = ""
+    error: Option<str> = .None
+}
+
+/// Runs a CLI that only prints something: its stdout, or its stderr if that's all there is.
+priv fn run_briefly(c: Core, bin: str, before: Vec<str>, args: Vec<str>, env: Map<str, str>, limit_ms: u64) -> Printed
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock }
+{
+    let all = before.clone()
+    for a in args { all.push(a.clone()) }
+    let p = match (try launch(Command { program: bin.clone(), args: all, cwd: "", env: command_env(c.env, [env.clone()]) })) {
+        .Ok(p) => p,
+        .Err(e) => return Printed { error: .Some("fork/exec $bin: ${errno_text(e.code)}") },
+    }
+    std.sys.close_raw(p.stdin)
+    let deadline = std.sys.Clock.now() + limit_ms * 1_000_000
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let is_open = true
+    let how: Option<std.sys.Exit> = .None
+    while is_open || how is .None {
+        let out_open = read_all(p.stdout, mut out)
+        is_open = read_all(p.stderr, mut err) || out_open
+        if how is .None && !is_open { how = reap(p.pid) }
+        if !is_open && how is .Some(_) { break }
+        if std.tasks.scope_cancelled() || std.sys.Clock.now() >= deadline {
+            let _ = signal_group(p.pid, SIGKILL)
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    std.sys.close_raw(p.stdout)
+    std.sys.close_raw(p.stderr)
+    if how is .None {
+        let status = std.sys.SpawnStatus { value: 0 }
+        let _ = try std.sys.ProcSys.wait(p.pid, mut status, 0)
+        how = .Some(std.sys.wait_exit(status.value))
+    }
+    Printed { output: go_lossy(if out.is_empty() { err.view_of() } else { out.view_of() }), error: exit_text(how ?? .Unknown) }
+}
+
+/// Reads what's there. `false` at the end.
+priv fn read_all(fd: i32, mut into: std.bytes.Bytes) -> bool needs { std.os.Libc } {
+    loop {
+        match (try read_ready(fd, mut into)) {
+            .Ok(.Some(0)) => break false,
+            .Ok(.Some(_)) => (),
+            .Ok(.None) => break true,
+            .Err(_) => break false,
+        }
+    }
+}

@@ -1,0 +1,321 @@
+/// Plays the scenarios in `golden/` and compares with what the Go package did: the arguments and
+/// stdin the CLI got, the results and the events. See `golden/README.md`.
+namespace nova.provider
+
+@derive(nova.protocol.Wire)
+priv struct GoldenConfig {
+    extra_args: Vec<str> = []
+    env: Map<str, str> = Map.new()
+    binary: str = ""
+}
+
+@derive(nova.protocol.Wire)
+priv struct GoldenResult {
+    argv: Vec<str> = []
+    stdin: Vec<str> = []
+    results: Vec<str> = []
+    events: Vec<str> = []
+}
+
+@derive(nova.protocol.Wire)
+priv struct GoldenScenario {
+    name: str = ""
+    driver: str = ""
+    script: str = ""
+    files: Map<str, str> = Map.new()
+    config: GoldenConfig = GoldenConfig {}
+    request: std.json.Value = .Null
+    steps: Vec<Vec<std.json.Value>> = []
+    golden: GoldenResult = GoldenResult {}
+}
+
+/// Masks what differs between runs, as the recorder does.
+priv fn masked(s: str, home: str) -> str { without_durations(mask_times(mask_uuids(s.replace(home, "@HOME@")))) }
+
+priv fn mask_uuids(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        if i + 36 <= b.len() && b[i + 8] == '-' && b[i + 13] == '-' && is_uuid(go_lossy(b[i..i + 36])) {
+            out.push_str("<uuid>")
+            i += 36
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    out.to_str() ?? s
+}
+
+priv fn mask_times(s: str) -> str {
+    let out = s.clone()
+    for key in ["timestamp", "createdAt", "queuedAt", "checkedAt", "updatedAt", "probedAt", "cacheExpires"] {
+        let mark = "\"$key\":\"2"
+        let from: u64 = 0
+        while (try out.find_from(mark, from)) is .Ok(at) {
+            let start = at + mark.len() - 1
+            let end = out.find_from("\"", start) ?? out.len()
+            let next: str = out[..start].clone()
+            next.push("<time>")
+            next.push(out[end..])
+            out = next
+            from = start
+        }
+    }
+    out
+}
+
+priv fn without_durations(s: str) -> str {
+    let out = s.clone()
+    while (try out.find(",\"durationMs\":")) is .Ok(at) {
+        let end = at + 14
+        while end < out.len() && std.text.is_ascii_digit(out.byte(end)) { end += 1 }
+        let next: str = out[..at].clone()
+        next.push(out[end..])
+        out = next
+    }
+    out
+}
+
+priv fn logged(path: str, home: str) -> Vec<str> needs { std.sys.Fs } {
+    let raw = go_lossy(std.sys.Fs.read(path) ?? [])
+    if raw.is_empty() { return [] }
+    if raw.ends_with("\n") { raw = raw[..raw.len() - 1].clone() }
+    masked(raw, home).split("\n")
+}
+
+/// What a scenario did, as far as it came, and where its session is.
+priv linear struct Player {
+    home: str
+    driver: str
+    session: Option<Session>
+    inbox: std.sync.Channel<AgentEvent>
+    out: GoldenResult
+    problem: str
+}
+
+/// Adds the next event that isn't a heartbeat; its kind, or nothing after eight seconds.
+priv fn next_golden(mut p: Player) -> str {
+    loop {
+        match move p.inbox.recv_timeout(8_000_000_000) {
+            .Ok(e) => {
+                if e.event is .Heartbeat(_) { continue }
+                if !(e.event is .Ended) { p.out.events.push(masked(e.json(), p.home)) }
+                return e.event.kind()
+            },
+            .Err(_) => {
+                p.problem = "nothing came"
+                return ""
+            },
+        }
+    }
+}
+
+priv fn note(mut p: Player, what: str, r: Result<(), Error>) {
+    let why: str = match r { .Ok(_) => "ok", .Err(e) => e.message.clone() }
+    p.out.results.push(masked("$what: $why", p.home))
+}
+
+priv fn at_home(v: std.json.Value, home: str) -> str { nova.protocol.encode(v).replace("@HOME@", home) }
+
+priv fn step_text(step: Vec<std.json.Value>, i: u64) -> str {
+    match step.get_view(i) { .Some(.Str(s)) => s.clone(), _ => "" }
+}
+
+priv fn play_step(mut p: Player, sc: GoldenScenario, step: Vec<std.json.Value>) needs { Providers, std.sys.Clock } {
+    let arg = if step.len() > 1 { at_home(step[1], p.home) } else { "null" }
+    let op = step_text(step, 0)
+    let s = p.session ?? Session {}
+    match op {
+        "start" => {
+            let req = nova.protocol.decode<SessionRequest>(at_home(sc.request, p.home)) ?? SessionRequest { cwd: "bad request" }
+            req.grace_ms = 300
+            match (try Providers.start_session(p.driver, req, p.inbox.sink())) {
+                .Ok(x) => { p.session = .Some(x); note(mut p, "start", .Ok(())) },
+                .Err(e) => note(mut p, "start", .Err(e.clone())),
+            }
+        },
+        "wait" => {
+            let want = step_text(step, 1)
+            while p.problem.is_empty() {
+                let kind = next_golden(mut p)
+                if kind == want { break }
+                if kind == "ended" { p.problem = "ended before $want" }
+            }
+        },
+        "end" => while p.problem.is_empty() && next_golden(mut p) != "ended" {},
+        "send" => {
+            let input = nova.protocol.decode<TurnInput>(arg) ?? TurnInput { text: "bad input" }
+            note(mut p, "send", try Providers.send_turn(s, input))
+        },
+        "steer" => {
+            let files = if step.len() > 3 { nova.protocol.decode<Vec<TurnAttachment>>(at_home(step[3], p.home)) ?? [] } else { Vec.new<TurnAttachment>() }
+            note(mut p, "steer", try Providers.steer(s, step_text(step, 1), step_text(step, 2), files))
+        },
+        "stop" => note(mut p, "stop", try Providers.stop_turn(s)),
+        "interrupt" => note(mut p, "interrupt", try Providers.interrupt(s)),
+        "respond" => note(mut p, "respond", try Providers.respond(s, step_text(step, 1), step[2])),
+        "suggest" => Providers.set_prompt_suggestions(s, step[1] is .Bool(true)),
+        "settle" => std.sys.Clock.sleep(std.time.millis(250)),
+        "close" => { Providers.close(s); note(mut p, "close", .Ok(())) },
+        "cancel" => Providers.cancel(s),
+        "drain" => {
+            let left = Providers.drain_steers(s)
+            p.out.results.push(masked("drain: ${if left.is_empty() { "null" } else { nova.protocol.encode(left) }}", p.home))
+        },
+        "session" => p.out.results.push("session: ${(Providers.status(s) ?? SessionStatus {}).provider_session_id}"),
+        "probe" => match (try Providers.probe(p.driver)) {
+            .Ok(x) => {
+                note(mut p, "probe", match x.error { .Some(e) => .Err(e.clone()), .None => Result<(), Error>.Ok(()) })
+                p.out.results.push(masked("probe: ${nova.protocol.encode(x.info)}", p.home))
+            },
+            .Err(e) => note(mut p, "probe", .Err(e.clone())),
+        },
+        "models" => match (try Providers.models(p.driver)) {
+            .Ok(all) => {
+                note(mut p, "models", .Ok(()))
+                p.out.results.push(masked("models: ${if all.is_empty() { "null" } else { nova.protocol.encode(all) }}", p.home))
+            },
+            .Err(e) => note(mut p, "models", .Err(e.clone())),
+        },
+        "limits" => p.out.results.push(masked("limits: ${nova.protocol.encode(Providers.rate_limits(""))}", p.home)),
+        "ask_limits" => note(mut p, "ask_limits", try Providers.ask_rate_limits(p.driver, step[1] is .Bool(true))),
+        _ => p.problem = "unknown step $op",
+    }
+}
+
+/// Plays one scenario in a home of its own.
+priv fn play(sc: GoldenScenario, base: str) -> (GoldenResult, str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
+    let t = std.r#test.TempDir.new_in(base, "case")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let home = std.sys.Fs.resolve(t.path())?
+    for f in sc.files.entries() {
+        let path = "$home/${f.0}"
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? home)?
+        std.sys.write_text(path, f.1.replace("@HOME@", home))?
+    }
+    std.sys.write_text("$home/fake", sc.script)?
+    make_program("$home/fake")?
+    let env: Map<str, str> = Map.new()
+    env.insert("HOME", home.clone())
+    env.insert("LOG", "$home/log")
+    for e in sc.config.env.entries() { env.insert(e.0.clone(), e.1.replace("@HOME@", home)) }
+    let bin = if sc.config.binary.is_empty() { "$home/fake" } else { sc.config.binary.replace("@HOME@", home) }
+    let host = test_env(home)
+    host.vars.insert("NOVA_HUB_TOKEN", "secret")
+    let adapter = golden_adapter(sc, bin, env)
+    let p = Player {
+        home: home.clone(), driver: sc.driver.clone(), session: .None, inbox: std.sync.Channel.new<AgentEvent>(256), out: GoldenResult {}, problem: "",
+    }
+    provide { Providers.Live(Options { env: host, adapters: [adapter] }) } {
+        scope {
+            let serving = fork { Providers.serve() ?? () }
+            for step in sc.steps { if p.problem.is_empty() { play_step(mut p, sc, step) } }
+            Providers.stop_serving()
+            serving.join_ok()
+        }
+    }
+    let Player { home: _, driver: _, session: _, inbox, out, problem } = move p
+    std.sync.Channel.release(move inbox)
+    sort_open(mut out.events)
+    out.argv = logged("$home/log.args", home)
+    out.stdin = logged("$home/log.in", home)
+    (out, problem)
+}
+
+/// Sorts neighbours of one kind that come from no line, as the recorder does: the original reports
+/// what's open at the end in no fixed order.
+priv fn sort_open(mut events: Vec<str>) {
+    let i: u64 = 0
+    while i < events.len() {
+        let j = i + 1
+        while j < events.len() && is_alike(events[i], events[j]) { j += 1 }
+        let run = events.slice(i, j)
+        run.sort()
+        for n in 0..run.len() { events[i + n] = run[n].clone() }
+        i = j
+    }
+}
+
+priv fn is_alike(a: str, b: str) -> bool {
+    for kind in ["tool_call_update", "runtime_request"] {
+        let start: str = "{\"kind\":\"$kind\""
+        if a.starts_with(start) && b.starts_with(start) && !a.contains(",\"raw\":") && !b.contains(",\"raw\":") { return true }
+    }
+    false
+}
+
+priv fn golden_adapter(sc: GoldenScenario, bin: str, env: Map<str, str>) -> AdapterConfig {
+    .Claude(ClaudeConfig { binary_path: bin.clone(), extra_args: sc.config.extra_args.clone(), env: env.clone(), probe_timeout_ms: 5_000 })
+}
+
+/// The first line where two recordings part, or blank.
+priv fn difference(what: str, got: Vec<str>, want: Vec<str>) -> str {
+    for i in 0..std.num.max<u64>(got.len(), want.len()) {
+        let (g, w) = (got.get_cloned(i) ?? "(nothing)", want.get_cloned(i) ?? "(nothing)")
+        if g != w { return "$what ${i + 1}\n    got  ${around(g, w)}\n    want ${around(w, g)}" }
+    }
+    ""
+}
+
+/// `s` from a little before it parts from `other`.
+priv fn around(s: str, other: str) -> str {
+    let a: [u8] = s
+    let b: [u8] = other
+    let at: u64 = 0
+    while at < a.len() && at < b.len() && a[at] == b[at] { at += 1 }
+    let from = if at > 80 { at - 80 } else { 0 }
+    go_lossy(a[from..std.num.min<u64>(a.len(), from + 400)])
+}
+
+/// Plays a file's scenarios, a few at a time, and returns what differs.
+priv fn play_file(path: str, base: str, only: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks }
+{
+    let all = nova.protocol.decode<Vec<GoldenScenario>>(std.sys.Fs.read_text(path) ?? "") ?? []
+    if all.is_empty() { return ["no scenarios in $path"] }
+    let found = std.tasks.for_n_bounded<str>(all.len(), 10, { i => if all[i].name.contains(only) { compared(all[i], base) } else { "" } })
+    [f.clone() for f in found if !f.is_empty()]
+}
+
+priv fn compared(sc: GoldenScenario, base: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks }
+{
+    let played: Option<(GoldenResult, str)> = try play(sc, base)
+    let (got, problem) = played ?? return "${sc.name}: couldn't set it up"
+    let out: str = ""
+    for d in [
+        difference("argument", got.argv, sc.golden.argv), difference("stdin line", got.stdin, sc.golden.stdin),
+        difference("result", got.results, sc.golden.results), difference("event", got.events, sc.golden.events), problem,
+    ] { if !d.is_empty() { out.push("\n  $d") } }
+    if out.is_empty() { "" } else { "${sc.name}:$out" }
+}
+
+/// Plays `golden/<name>.json`, prints what differs, and returns how many scenarios do. With
+/// `NOVA_GOLDEN` set, only the scenarios that have it in their name.
+priv fn golden_differences(name: str) -> u64
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let t = std.r#test.TempDir.with_prefix("nova-golden")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let wrong = play_file("app/provider/golden/$name.json", t.path(), std.sys.Env.var("NOVA_GOLDEN") ?? "")
+    for w in wrong { std.sys.Stdio.eprintln(w) }
+    wrong.len()
+}
+
+test "Claude Code does what the Go package does" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        assert golden_differences("claude")? == 0
+    }
+}
+
+test "random lines from Claude Code mean the same as in the Go package" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        assert golden_differences("claude_fuzz")? == 0
+    }
+}

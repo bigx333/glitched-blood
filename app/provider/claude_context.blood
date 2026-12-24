@@ -1,0 +1,246 @@
+/// How full a Claude Code session's context is, and when Claude Code will compact it.
+namespace nova.provider
+
+@derive(Copy, nova.protocol.Wire)
+priv struct ModelUsage { context_window: i64 = 0 }
+
+@derive(nova.protocol.Wire)
+priv struct ModelUsageFrame { model_usage: Map<str, ModelUsage> = Map.new() }
+
+/// Learns the main model's window from a result, which lists the subagents' models too.
+priv fn claude_model_usage(c: Core, mut m: ClaudeState, l: Link, line: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let all = (nova.protocol.decode<ModelUsageFrame>(line) ?? return).model_usage
+    if all.len() == 0 { return }
+    let model = normalize_wire_model(if m.model.is_empty() { l.req.model.clone() } else { m.model.clone() })
+    let want = canonical_model(model)
+    let is_named = !want.is_empty() && !is_claude_alias(want)
+    let main: str = ""
+    if is_named {
+        if all.contains(model) { main = model.clone() } else {
+            let ids = all.keys()
+            ids.sort()
+            for id in ids { if canonical_model(id) == want { main = id.clone(); break } }
+        }
+    } else if all.len() == 1 {
+        // The session's model is unknown, or a short name; a single entry is it.
+        main = all.keys()[0].clone()
+    }
+    let window = (all.lookup(main) ?? ModelUsage {}).context_window
+    if main.is_empty() || window <= 0 { return }
+    m.window = window
+    // The report leaves out `[1m]`, so the window is kept under the session's own name for it.
+    let key = if !model.is_empty() && !is_claude_alias(model) { model } else { main }
+    if learn_windows(c, l.adapter, [(key, window)]) { save_cache(c) }
+}
+
+@derive(nova.protocol.Wire)
+priv struct Iterations { iterations: Vec<nova.protocol.RawJson> = [] }
+
+/// The prompt at the end of a turn. A result adds up every request of the turn, so its last one
+/// counts, or else that of the last message.
+priv fn final_prompt(m: ClaudeState, raw: str) -> i64 {
+    let all = (nova.protocol.decode<Iterations>(raw) ?? Iterations {}).iterations
+    if !all.is_empty() && parse_claude_tokens(all[all.len() - 1].text(), 0.0) is .Some(u) && u.prompt_tokens > 0 { return u.prompt_tokens }
+    m.prompt_tokens
+}
+
+/// Reports the usage of one request. A subagent's prompt isn't this session's context.
+priv fn claude_tokens(c: Core, mut m: ClaudeState, mut l: Link, raw: str, is_subagent: bool) needs { std.sys.Clock } {
+    let u = parse_claude_tokens(raw, 0.0) ?? return
+    if is_subagent { u.prompt_tokens = 0 }
+    let _ = report_tokens(c, mut m, mut l, u)
+}
+
+/// The main model's window: what the CLI said, a million for `[1m]`, what's known from earlier
+/// sessions, or 0. It's never guessed.
+priv fn claude_limit(c: Core, m: ClaudeState, l: Link) -> i64 {
+    if m.window > 0 { return m.window }
+    let model = if m.model.is_empty() { l.req.model.clone() } else { m.model.clone() }
+    if folded(model).ends_with("[1m]") { LONG_CONTEXT } else { known_window(c, l.adapter, model) }
+}
+
+priv fn report_tokens(c: Core, mut m: ClaudeState, mut l: Link, seen: UsageSeen) -> nova.protocol.TokenUsage needs { std.sys.Clock } {
+    let u = seen.usage
+    let limit = claude_limit(c, m, l)
+    if u.input_tokens > 0 { m.usage.input_tokens = u.input_tokens }
+    if u.output_tokens > 0 { m.usage.output_tokens = u.output_tokens }
+    if u.cache_read_tokens > 0 { m.usage.cache_read_tokens = u.cache_read_tokens }
+    if u.cache_write_tokens > 0 { m.usage.cache_write_tokens = u.cache_write_tokens }
+    if u.estimated_cost_usd > 0.0 { m.usage.estimated_cost_usd = u.estimated_cost_usd }
+    m.usage.total_tokens = m.usage.input_tokens + m.usage.output_tokens + m.usage.cache_read_tokens + m.usage.cache_write_tokens
+
+    let update = UsageUpdate { usage: m.usage }
+    if seen.prompt_tokens > 0 {
+        let ttl = seen.ttl_ns
+        if ttl > 0 { m.cache.ttl_ns = ttl } else if u.cache_read_tokens > 0 { ttl = m.cache.ttl_ns } else { m.cache.ttl_ns = 0 }
+        if seen.prompt_tokens != m.prompt_tokens || (ttl > 0 && m.cache_expires.is_zero()) {
+            m.prompt_tokens = seen.prompt_tokens
+            m.known_prompt_tokens = seen.prompt_tokens
+            m.cache_expires = if ttl > 0 { nova.protocol.Time.now().add_nanos(ttl) } else { nova.protocol.Time {} }
+        }
+        update.cache_expires = compactable(m.cache, is_limited(c, l.adapter), m.prompt_tokens, m.cache_expires)
+        update.context_usage = .Some(claude_context(mut m, l, m.prompt_tokens, limit))
+    }
+    emit(mut l, .UsageUpdate(update))
+    m.usage
+}
+
+/// The context with a prompt of `prompt` tokens, remembered as told.
+priv fn claude_context(mut m: ClaudeState, l: Link, prompt: i64, limit: i64) -> nova.protocol.ContextUsage {
+    let u = nova.protocol.ContextUsage { used_tokens: prompt, segments: m.segments.clone() }
+    if limit > 0 {
+        let model = if m.model.is_empty() { l.req.model.clone() } else { m.model.clone() }
+        u.limit_tokens = limit
+        u.percent_used = std.num.min<f64>(prompt.to_f64() / limit.to_f64() * 100.0, 100.0)
+        u.compact_at_tokens = claude_compact_at(m, limit, model)
+        m.told_compact_at = .Some(u.compact_at_tokens)
+    }
+    m.told_segments = u.segments.clone()
+    u
+}
+
+/// The prompt size at which Claude Code will compact: its own word if it gave it, else what the
+/// settings come to.
+priv fn claude_compact_at(m: ClaudeState, limit: i64, model: str) -> i64 {
+    let live = m.live ?? return compact_at(m.cache.policy, limit, model)
+    if !live.is_on { return 0 }
+    let percent = m.cache.policy.percent
+    let at = live.threshold
+    // Before the first turn the threshold is still that of the full window.
+    if live.window_ahead > 0 && percent == 0.0 {
+        let window = if limit > 0 { std.num.min<i64>(live.window_ahead, limit) } else { live.window_ahead }
+        let ahead = std.num.max<i64>(window - COMPACT_RESERVE, 0)
+        if at <= 0 || ahead < at { at = ahead }
+    }
+    if at <= 0 { return 0 }
+    if limit > 0 && at >= limit { at = std.num.max<i64>(limit - COMPACT_RESERVE, 0) }
+    at_percent(at, percent)
+}
+
+@derive(Copy, nova.protocol.Wire)
+priv struct CompactMeta { @nova.protocol.Wire(name: "post_tokens") post_tokens: i64 = 0 }
+
+@derive(nova.protocol.Wire)
+priv struct CompactFrame {
+    @nova.protocol.Wire(name: "parent_tool_use_id") parent_tool_use_id: str = ""
+    @nova.protocol.Wire(name: "compact_metadata") meta: CompactMeta = CompactMeta {}
+}
+
+/// The context has shrunk. Reported now rather than with the next turn.
+priv fn claude_compacted(c: Core, mut m: ClaudeState, mut l: Link, line: str) needs { std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let f = nova.protocol.decode<CompactFrame>(line) ?? return
+    if !f.parent_tool_use_id.is_empty() { return }
+    // These described the longer context.
+    m.segments = []
+    if f.meta.post_tokens > 0 {
+        let limit = claude_limit(c, m, l)
+        m.prompt_tokens = f.meta.post_tokens
+        m.known_prompt_tokens = f.meta.post_tokens
+        report_context(c, mut m, mut l, m.prompt_tokens, limit)
+    }
+    ask_context(mut l)
+}
+
+priv fn report_context(c: Core, mut m: ClaudeState, mut l: Link, prompt: i64, limit: i64) needs { std.sys.Clock } {
+    let context = claude_context(mut m, l, prompt, limit)
+    emit(mut l, .UsageUpdate(UsageUpdate {
+        usage: m.usage, context_usage: .Some(context), cache_expires: compactable(m.cache, is_limited(c, l.adapter), m.prompt_tokens, m.cache_expires),
+    }))
+}
+
+@derive(nova.protocol.Wire)
+priv struct ContextCategory {
+    id: str = ""
+    name: str = ""
+    tokens: i64 = 0
+    /// "used" | "deferred" | "buffer" | "free", or blank in older CLIs.
+    kind: str = ""
+    is_deferred: bool = false
+}
+
+@derive(Copy, nova.protocol.Wire)
+priv struct MessageBreakdown { tool_call_tokens: i64 = 0, tool_result_tokens: i64 = 0 }
+
+@derive(nova.protocol.Wire)
+priv struct ContextAnswer {
+    is_auto_compact_enabled: Option<bool> = .None
+    auto_compact_threshold: i64 = 0
+    auto_window_ahead: i64 = 0
+    total_tokens: i64 = 0
+    categories: Vec<ContextCategory> = []
+    message_breakdown: Option<MessageBreakdown> = .None
+    api_usage: Option<ClaudeTokens> = .None
+}
+
+/// The answer to `get_context_usage`. Reported when it changes the threshold or the breakdown.
+priv fn claude_context_answer(c: Core, mut m: ClaudeState, mut l: Link, raw: str) needs { std.sys.Clock } {
+    let r = nova.protocol.decode<ContextAnswer>(raw) ?? return
+    // An older CLI doesn't tell, so the estimate stands.
+    let is_on = r.is_auto_compact_enabled ?? return
+    let limit = claude_limit(c, m, l)
+    m.live = .Some(LiveCompact { is_on, threshold: r.auto_compact_threshold, window_ahead: r.auto_window_ahead })
+    if !r.categories.is_empty() { m.segments = context_segments(r.categories, r.message_breakdown) }
+    // A resumed session knows its prompt only after a turn, and a command such as `/autocompact`
+    // has none.
+    if r.api_usage is .Some(u) {
+        let n = u.input + u.cache_write + u.cache_read
+        if n > 0 {
+            m.known_prompt_tokens = n
+            if m.prompt_tokens == 0 { m.prompt_tokens = n }
+        }
+    }
+    let prompt = m.prompt_tokens
+    if prompt <= 0 { prompt = m.known_prompt_tokens }
+    if prompt <= 0 && r.total_tokens > 0 && !r.categories.is_empty() { prompt = r.total_tokens }
+    if prompt <= 0 || limit <= 0 { return }
+    let (told, segments) = (m.told_compact_at, m.told_segments.clone())
+    let model = if m.model.is_empty() { l.req.model.clone() } else { m.model.clone() }
+    if told == .Some(claude_compact_at(m, limit, model)) && segments == m.segments { return }
+    report_context(c, mut m, mut l, prompt, limit)
+}
+
+/// The display bucket of a category, by its ID or its name.
+priv fn context_bucket(name: str) -> str {
+    match name {
+        "system_prompt" | "System prompt" => "system_prompt",
+        "system_tools" | "System tools" | "mcp_tools" | "MCP tools" | "mcp_instructions" | "MCP server instructions" => "tools",
+        "memory_files" | "Memory files" => "memory",
+        "skills" | "Skills" | "custom_agents" | "Custom agents" => "skills",
+        "messages" | "Messages" => "messages",
+        _ => "",
+    }
+}
+
+/// Whether a category takes up context. Older CLIs send no kind, so there the name tells.
+priv fn is_used(x: ContextCategory) -> bool {
+    if !x.kind.is_empty() { return x.kind == "used" }
+    let is_free = x.id == "free_space" || x.name == "Free space" || x.id == "autocompact_buffer" || x.name == "Autocompact buffer"
+    !(is_free || x.id.ends_with("_deferred") || x.name.ends_with("(deferred)"))
+}
+
+/// What the context is made of, in fixed parts, with tool calls taken out of the messages.
+priv fn context_segments(categories: Vec<ContextCategory>, split: Option<MessageBreakdown>) -> Vec<nova.protocol.ContextSegment> {
+    let sums: Map<str, i64> = Map.new()
+    let has_agents = false
+    for x in categories {
+        if x.tokens <= 0 || x.is_deferred || !is_used(x) { continue }
+        if x.id == "custom_agents" || x.name == "Custom agents" { has_agents = true }
+        let bucket = first_non_empty([context_bucket(x.id), context_bucket(x.name), "other"])
+        sums.insert(bucket.clone(), (sums.lookup(bucket) ?? 0) + x.tokens)
+    }
+    if split is .Some(s) {
+        let messages = sums.lookup("messages") ?? 0
+        let calls = std.num.min<i64>(std.num.max<i64>(s.tool_call_tokens + s.tool_result_tokens, 0), messages)
+        sums.insert("tool_calls", calls)
+        sums.insert("messages", messages - calls)
+    }
+    let out: Vec<nova.protocol.ContextSegment> = []
+    for b in [
+        ("system_prompt", "System prompt"), ("tools", "Tools"), ("memory", "Memory files"), ("skills", if has_agents { "Skills & subagents" } else { "Skills" }),
+        ("tool_calls", "Tool calls & results"), ("messages", "Messages"), ("other", "Other"),
+    ] {
+        let tokens = sums.lookup(b.0) ?? 0
+        if tokens > 0 { out.push(nova.protocol.ContextSegment { id: b.0.clone(), label: b.1.clone(), tokens }) }
+    }
+    out
+}

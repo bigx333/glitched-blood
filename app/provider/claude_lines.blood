@@ -1,0 +1,557 @@
+/// What Claude Code prints, one JSON object a line.
+namespace nova.provider
+
+/// The parts of a line, whatever its type.
+@derive(nova.protocol.Wire)
+priv struct ClaudeLine {
+    r#type: str = ""
+    subtype: str = ""
+    @nova.protocol.Wire(name: "session_id") session_id: str = ""
+    @nova.protocol.Wire(name: "steer_id") steer_id: str = ""
+    text: str = ""
+    model: str = ""
+    cwd: str = ""
+    tools: Vec<str> = []
+    event: nova.protocol.RawJson = nova.protocol.RawJson.none()
+    message: nova.protocol.RawJson = nova.protocol.RawJson.none()
+    @nova.protocol.Wire(name: "request_id") request_id: str = ""
+    request: nova.protocol.RawJson = nova.protocol.RawJson.none()
+    @nova.protocol.Wire(name: "is_error") is_error: bool = false
+    result: str = ""
+    error: str = ""
+    @nova.protocol.Wire(name: "total_cost_usd") cost: f64 = 0.0
+    usage: nova.protocol.RawJson = nova.protocol.RawJson.none()
+    /// Set on what a subagent's conversation says.
+    @nova.protocol.Wire(name: "parent_tool_use_id") parent_tool_use_id: str = ""
+}
+
+priv fn claude_line(c: Core, mut m: ClaudeState, mut l: Link, line: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    // Anything that isn't such an object is the CLI talking to itself.
+    let x = nova.protocol.decode<ClaudeLine>(line) ?? return
+    if !x.session_id.is_empty() { m.provider_session_id = x.session_id.clone() }
+    let is_subagent = !x.parent_tool_use_id.is_empty()
+    match x.r#type {
+        "system" => claude_system(c, mut m, mut l, x, line),
+        "stream_event" => claude_stream(c, mut m, mut l, x.event.text(), is_subagent, line),
+        "assistant" => claude_message(c, mut m, mut l, x.message.text(), is_subagent, line),
+        "user" => claude_tool_results(mut m, mut l, x, line),
+        "control_request" => claude_asks(mut m, mut l, x.request_id, x.request.text(), line),
+        "control_response" => claude_control_response(c, mut m, mut l, line),
+        "rate_limit_event" => claude_rate_limit(c, l.adapter, line),
+        "prompt_suggestion" => claude_suggestion(m, mut l, line),
+        "command_lifecycle" => claude_command(mut m, mut l, line),
+        "result" => claude_result(c, mut m, mut l, x, line),
+        _ => (),
+    }
+}
+
+@derive(nova.protocol.Wire)
+priv struct CommandFrame {
+    @nova.protocol.Wire(name: "command_uuid") command: str = ""
+    state: str = ""
+}
+
+/// Follows a steer. "queued" only means the CLI holds it; "started" that the conversation has it.
+/// One that's cancelled before that was never delivered, and has to be sent again.
+priv fn claude_command(mut m: ClaudeState, mut l: Link, line: str) needs { std.sys.Clock } {
+    let f = nova.protocol.decode<CommandFrame>(line) ?? return
+    let is_delivered = match f.state {
+        "queued" => {
+            if m.commands.contains(f.command) { let _ = m.queued.insert(f.command.clone()) }
+            return
+        },
+        "started" | "completed" => true,
+        "cancelled" | "discarded" | "refused" => false,
+        _ => return,
+    }
+    let id = m.commands.remove(f.command)
+    let _ = m.queued.remove(f.command)
+    let steer = control_ack(mut l.control, id ?? return) ?? return
+    if (id ?? "").is_empty() { return }
+    if is_delivered {
+        let turn_id = l.control.active_turn_id.clone()
+        emit_raw(mut l, line, .Steered(Steered { steer_id: steer.id.clone(), text: steer.text.clone(), turn_id }))
+    } else {
+        emit_raw(mut l, line, .SteerDropped(SteerDropped { steer: steer.clone(), state: f.state.clone() }))
+    }
+}
+
+priv fn claude_suggestion(m: ClaudeState, mut l: Link, line: str) needs { std.sys.Clock } {
+    if !m.suggestions_on || m.is_active || m.last_outcome != "settled" { return }
+    let v: std.json.Value = nova.protocol.decode<std.json.Value>(line) ?? return
+    let guess = sanitize_prompt_suggestion(member_text(v, "suggestion") ?? "")
+    if guess.is_empty() { return }
+    emit_from(mut l, m.last_run_id, raw_of(line), .PromptSuggestion(PromptSuggestion { run_id: m.last_run_id.clone(), text: guess }))
+}
+
+priv fn claude_rate_limit(c: Core, i: u64, line: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let (status, update) = parse_claude_limit_event(line)
+    match status {
+        "allowed" => c.adapters[i].shared.with { mut a => a.is_limited = false },
+        "allowed_warning" | "rejected" | "rate_limited" | "limited" => c.adapters[i].shared.with { mut a => a.is_limited = true },
+        _ => (),
+    }
+    if update is .Some(u) { see_limits(c, u) }
+}
+
+@derive(nova.protocol.Wire)
+priv struct ControlResponse {
+    subtype: str = ""
+    @nova.protocol.Wire(name: "request_id") request_id: str = ""
+    response: nova.protocol.RawJson = nova.protocol.RawJson.none()
+    error: std.json.Value = .Null
+}
+
+@derive(nova.protocol.Wire)
+priv struct ControlFrame {
+    r#type: str = ""
+    response: ControlResponse = ControlResponse {}
+}
+
+/// Hands a `control_response` to whoever asked, and returns it too.
+priv fn settle_control(mut l: Link, line: str) -> (Settled, Reply) {
+    let f = nova.protocol.decode<ControlFrame>(line) ?? ControlFrame {}
+    let reply = control_reply(f.response)
+    if f.r#type != "control_response" { return (.Unknown, reply) }
+    (settle(mut l, f.response.request_id, reply), reply)
+}
+
+priv fn control_reply(r: ControlResponse) -> Reply {
+    if r.subtype != "error" { return .Result(r.response.clone()) }
+    let why = trimmed(as_string(r.error))
+    .Failed(Error { kind: .Rpc { code: 0 }, message: if why.is_empty() { "claude initialize control_request failed" } else { why } })
+}
+
+priv fn claude_control_response(c: Core, mut m: ClaudeState, mut l: Link, line: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let f = nova.protocol.decode<ControlFrame>(line) ?? return
+    let r = f.response
+    if r.request_id.starts_with("ctx_") {
+        if r.subtype != "error" { claude_context_answer(c, mut m, mut l, r.response.text()) }
+        return
+    }
+    if !r.request_id.is_empty() {
+        let reply = control_reply(r)
+        match settle(mut l, r.request_id, reply) {
+            .Unknown => (),
+            .Done => return,
+            .Driver(_) => { if usage_of(.Claude, reply) is .Some(u) { see_limits(c, u) }; return },
+        }
+    }
+    if r.subtype == "error" { return }
+    merge_models(c, l.adapter, parse_claude_models((r.response.decode<ClaudeModelList>() ?? ClaudeModelList {}).models))
+}
+
+priv fn claude_system(c: Core, mut m: ClaudeState, mut l: Link, x: ClaudeLine, line: str) needs { std.os.Libc, std.sys.Clock, std.sys.Random } {
+    match x.subtype {
+        "init" | "" => {
+            merge_models(c, l.adapter, parse_claude_models((nova.protocol.decode<ClaudeModelList>(line) ?? ClaudeModelList {}).models))
+            if !x.model.is_empty() {
+                see_claude_model(c, l.adapter, x.model)
+                // The startup answer about the context came before the first init, and is this model's.
+                let is_switch = x.model != m.model && !m.model.is_empty()
+                if x.model != m.model { m.window = 0 }
+                m.model = x.model.clone()
+                if is_switch {
+                    m.live = .None
+                    m.segments = []
+                    ask_context(mut l)
+                }
+            }
+            let is_resumed = !l.req.provider_session_id.is_empty()
+            emit_raw(mut l, line, .SessionStarted(SessionStarted {
+                provider_id: CLAUDE_DRIVER_ID, provider_session_id: m.provider_session_id.clone(), model: x.model.clone(), tools: x.tools.clone(),
+                cwd: x.cwd.clone(), resumed: is_resumed,
+            }))
+        },
+        "compact_boundary" => claude_compacted(c, mut m, mut l, line),
+        "steered" | "steer_ack" => {
+            let done = Steered { steer_id: x.steer_id.clone(), text: x.text.clone() }
+            if control_ack(mut l.control, x.steer_id) is .Some(steer) {
+                done.steer_id = steer.id.clone()
+                if done.text.is_empty() { done.text = steer.text.clone() }
+            }
+            done.turn_id = l.control.active_turn_id.clone()
+            emit_raw(mut l, line, .Steered(done))
+        },
+        _ => (),
+    }
+}
+
+@derive(nova.protocol.Wire)
+priv struct StreamBlock { r#type: str = "", id: str = "", name: str = "" }
+
+@derive(nova.protocol.Wire)
+priv struct StreamDelta {
+    r#type: str = ""
+    text: str = ""
+    thinking: str = ""
+    @nova.protocol.Wire(name: "partial_json") partial_json: str = ""
+    @nova.protocol.Wire(name: "stop_reason") stop_reason: str = ""
+}
+
+@derive(nova.protocol.Wire)
+priv struct StreamMessage { id: str = "", usage: nova.protocol.RawJson = nova.protocol.RawJson.none() }
+
+@derive(nova.protocol.Wire)
+priv struct StreamEvent {
+    r#type: str = ""
+    index: i64 = 0
+    @nova.protocol.Wire(name: "content_block") block: StreamBlock = StreamBlock {}
+    delta: StreamDelta = StreamDelta {}
+    message: StreamMessage = StreamMessage {}
+    usage: nova.protocol.RawJson = nova.protocol.RawJson.none()
+}
+
+priv fn claude_stream(c: Core, mut m: ClaudeState, mut l: Link, raw: str, is_subagent: bool, line: str) needs { std.sys.Clock } {
+    let e = nova.protocol.decode<StreamEvent>(raw) ?? return
+    match e.r#type {
+        "message_start" => {
+            if !e.message.id.is_empty() { m.message_id = e.message.id.clone() }
+            claude_tokens(c, mut m, mut l, e.message.usage.text(), is_subagent)
+        },
+        "message_delta" => claude_tokens(c, mut m, mut l, e.usage.text(), is_subagent),
+        "content_block_start" => {
+            m.blocks.insert(e.index, ClaudeBlock { kind: e.block.r#type.clone(), tool_id: e.block.id.clone(), tool_name: e.block.name.clone() })
+            if e.block.r#type != "tool_use" { return }
+            let id = if e.block.id.is_empty() { "tool_${e.index}" } else { e.block.id.clone() }
+            let kind = classify_tool_kind(e.block.name)
+            m.tools.insert(id.clone(), OpenTool { id: id.clone(), name: e.block.name.clone(), kind: kind.clone(), started_at: std.sys.Clock.now() })
+            emit(mut l, .ToolCallUpdate(ToolCallUpdate { message_id: m.message_id.clone(), ..tool_update(id, e.block.name, kind, .Forming) }))
+        },
+        "content_block_delta" => claude_delta(mut m, mut l, e, line),
+        "content_block_stop" => {
+            let b = m.blocks.remove(e.index) ?? return
+            if b.kind != "tool_use" || b.tool_id.is_empty() { return }
+            let input = parse_object(b.input)
+            let u = tool_update(b.tool_id, b.tool_name, classify_tool_kind(b.tool_name), .Running)
+            u.input_summary = summarize_tool_input(b.tool_name, input, b.input)
+            u.input_json = b.input.clone()
+            u.touched_paths = touched_paths(input)
+            if m.tools.get_cloned(b.tool_id) is .Some(t) { m.tools.insert(b.tool_id.clone(), OpenTool { touched_paths: u.touched_paths.clone(), ..t.clone() }) }
+            emit(mut l, .ToolCallUpdate(u))
+        },
+        _ => (),
+    }
+}
+
+priv fn tool_update(id: str, name: str, kind: nova.protocol.TurnItemKind, phase: nova.protocol.TurnItemPhase) -> ToolCallUpdate {
+    ToolCallUpdate { item_id: id.clone(), tool_call_id: id.clone(), kind: kind.clone(), phase: phase.clone(), tool_name: name.clone(), title: name.clone() }
+}
+
+priv fn claude_delta(mut m: ClaudeState, mut l: Link, e: StreamEvent, line: str) needs { std.sys.Clock } {
+    let d = e.delta
+    match d.r#type {
+        "text_delta" => if !d.text.is_empty() {
+            if !m.message_id.is_empty() { let _ = m.streamed_text.insert(m.message_id.clone()) }
+            emit_raw(mut l, line, .TextDelta(TextDelta { message_id: m.message_id.clone(), index: e.index, delta: d.text.clone() }))
+        },
+        "thinking_delta" => if !d.thinking.is_empty() {
+            if !m.message_id.is_empty() { let _ = m.streamed_thinking.insert(m.message_id.clone()) }
+            emit_raw(mut l, line, .ReasoningDelta(TextDelta { message_id: m.message_id.clone(), index: e.index, delta: d.thinking.clone() }))
+        },
+        "input_json_delta" => {
+            let b = m.blocks.remove(e.index) ?? return
+            b.input.push(d.partial_json)
+            if !b.tool_id.is_empty() {
+                let u = tool_update(b.tool_id, b.tool_name, classify_tool_kind(b.tool_name), .Forming)
+                u.input_json = b.input.clone()
+                u.input_summary = truncate_preview(b.input, 200)
+                emit(mut l, .ToolCallUpdate(u))
+            }
+            m.blocks.insert(e.index, b)
+        },
+        _ => (),
+    }
+}
+
+@derive(nova.protocol.Wire)
+priv struct AssistantMessage {
+    id: str = ""
+    content: Vec<nova.protocol.RawJson> = []
+    usage: nova.protocol.RawJson = nova.protocol.RawJson.none()
+}
+
+@derive(nova.protocol.Wire)
+priv struct AssistantBlock {
+    r#type: str = ""
+    text: str = ""
+    thinking: str = ""
+    id: str = ""
+    name: str = ""
+    input: nova.protocol.RawJson = nova.protocol.RawJson.none()
+}
+
+/// A whole message. What came in parts already isn't reported again.
+priv fn claude_message(c: Core, mut m: ClaudeState, mut l: Link, raw: str, is_subagent: bool, line: str) needs { std.sys.Clock } {
+    if raw.is_empty() { return }
+    let msg = nova.protocol.decode<AssistantMessage>(raw) ?? return
+    if !msg.id.is_empty() { m.message_id = msg.id.clone() }
+    let id = m.message_id.clone()
+    let (has_text, has_thinking) = (m.streamed_text.contains(id), m.streamed_thinking.contains(id))
+    for i in 0..msg.content.len() {
+        let b = msg.content[i].decode<AssistantBlock>() ?? continue
+        match b.r#type {
+            "text" => if !has_text && !b.text.is_empty() {
+                emit_raw(mut l, line, .TextDelta(TextDelta { message_id: id.clone(), index: i.to_i64(), delta: b.text.clone(), done: true }))
+            },
+            "thinking" => if !has_thinking && !b.thinking.is_empty() {
+                emit_raw(mut l, line, .ReasoningDelta(TextDelta { message_id: id.clone(), index: i.to_i64(), delta: b.thinking.clone(), done: true }))
+            },
+            "tool_use" => {
+                let input = parse_object(b.input.text())
+                let kind = classify_tool_kind(b.name)
+                let u = tool_update(b.id, b.name, kind, .Running)
+                u.message_id = id.clone()
+                u.input_json = b.input.text()
+                u.input_summary = summarize_tool_input(b.name, input, u.input_json)
+                u.touched_paths = touched_paths(input)
+                let t = m.tools.get_cloned(b.id) ?? OpenTool { id: b.id.clone(), name: b.name.clone(), kind, started_at: std.sys.Clock.now() }
+                m.tools.insert(b.id.clone(), OpenTool { touched_paths: u.touched_paths.clone(), ..t.clone() })
+                emit_raw(mut l, line, .ToolCallUpdate(u))
+            },
+            _ => (),
+        }
+    }
+    claude_tokens(c, mut m, mut l, msg.usage.text(), is_subagent)
+}
+
+@derive(nova.protocol.Wire)
+priv struct ToolResult {
+    r#type: str = ""
+    @nova.protocol.Wire(name: "tool_use_id") tool_use_id: str = ""
+    content: nova.protocol.RawJson = nova.protocol.RawJson.none()
+    @nova.protocol.Wire(name: "is_error") is_error: bool = false
+}
+
+@derive(nova.protocol.Wire)
+priv struct UserMessage { content: nova.protocol.RawJson = nova.protocol.RawJson.none() }
+
+@derive(nova.protocol.Wire)
+priv struct TextPart { r#type: str = "", text: str = "" }
+
+priv fn claude_tool_results(mut m: ClaudeState, mut l: Link, x: ClaudeLine, line: str) needs { std.sys.Clock } {
+    if !x.steer_id.is_empty() {
+        let steer = control_ack(mut l.control, x.steer_id)
+        let said = match steer { .Some(s) => s.text.clone(), .None => "" }
+        let turn_id = l.control.active_turn_id.clone()
+        emit_raw(mut l, line, .Steered(Steered { steer_id: x.steer_id.clone(), text: said, turn_id }))
+    }
+    let msg = nova.protocol.decode<UserMessage>(x.message.text()) ?? return
+    for b in msg.content.decode<Vec<ToolResult>>() ?? [] {
+        if b.r#type != "tool_result" { continue }
+        let output = content_text(b.content.text())
+        let u = tool_update(b.tool_use_id, "", .ToolCall, .Done)
+        if m.tools.remove(b.tool_use_id) is .Some(t) {
+            u.kind = t.kind.clone()
+            u.tool_name = t.name.clone()
+            u.title = t.name.clone()
+            u.touched_paths = t.touched_paths.clone()
+            u.duration_ms = ((std.sys.Clock.now() - t.started_at) / 1_000_000).to_i64()
+        }
+        if u.kind is .Command && !output.is_empty() {
+            emit(mut l, .CommandOutputChunk(CommandOutputChunk {
+                item_id: b.tool_use_id.clone(), tool_call_id: b.tool_use_id.clone(), stream: "combined", chunk: output.clone(), finished: true,
+            }))
+        }
+        u.output_preview = truncate_preview(output, 500)
+        if b.is_error {
+            u.phase = .Failed
+            u.error = u.output_preview.clone()
+        }
+        emit_raw(mut l, line, .ToolCallUpdate(u))
+    }
+}
+
+/// The text of a content value: a string, or a list of parts. Anything else stays as it is.
+priv fn content_text(raw: str) -> str {
+    if (try nova.protocol.decode<str>(raw)) is .Ok(s) { return s.clone() }
+    let parts = nova.protocol.decode<Vec<TextPart>>(raw) ?? return raw.clone()
+    std.text.join([p.text.clone() for p in parts if !p.text.is_empty()], "\n")
+}
+
+// Questions
+
+priv fn claude_asks(mut m: ClaudeState, mut l: Link, request_id: str, raw: str, line: str) needs { std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let id = if request_id.is_empty() { new_id("req_") } else { request_id.clone() }
+    let v = parse_object(raw)
+    let subtype = member_text(v, "subtype") ?? ""
+    match subtype {
+        "" | "can_use_tool" | "ask_user_question" | "clarify" | "env_request" => (),
+        _ => {
+            // The CLI waits for an answer to every request, so an unknown one gets a refusal.
+            let _ = try write_value(mut l, object([("type", text("control_response")), ("response", object([
+                ("subtype", text("error")), ("request_id", text(id)), ("error", text("unsupported control request subtype: $subtype")),
+            ]))]))
+            return
+        },
+    }
+    let tool = member_text(v, "tool_name") ?? ""
+    let input: std.json.Value = match member(v, "input") { .Some(x) => if x.is_object() { x.clone() } else { .Null }, .None => .Null }
+    let is_question = same_fold(tool, "AskUserQuestion")
+    let is_plan = same_fold(tool, "ExitPlanMode")
+    if (subtype == "can_use_tool" || subtype.is_empty()) && !tool.is_empty() && !is_question && !is_plan && m.allowed.contains(tool) {
+        let same = if input.is_null() { object([]) } else { input.clone() }
+        let _ = try write_value(mut l, control_answer(id, object([("behavior", text("allow")), ("updatedInput", same)])))
+        return
+    }
+
+    let r = nova.protocol.RuntimeRequest {
+        id: id.clone(), thread_id: l.req.thread_id.clone(), run_id: l.req.run_id.clone(), tool_call_id: member_text(v, "tool_use_id") ?? "", kind: .Permission,
+        status: .Pending, title: trimmed(member_text(v, "title") ?? ""), description: trimmed(member_text(v, "description") ?? ""), tool_name: tool.clone(),
+        created_at: nova.protocol.Time.now(),
+    }
+    if subtype == "ask_user_question" || subtype == "clarify" || is_question { r.kind = .Clarify } else if subtype == "env_request" { r.kind = .EnvRequest }
+    if is_plan {
+        if r.title.is_empty() { r.title = "Approve plan" }
+        if r.description.is_empty() { r.description = "Claude wants to exit plan mode and start implementing." }
+    } else if r.title.is_empty() {
+        let shown = first_non_empty([trimmed(member_text(v, "display_name") ?? ""), trimmed(tool)])
+        r.title = if r.kind is .Clarify { "Claude has a question" } else if shown.is_empty() { "Permission requested" } else { "Allow $shown" }
+    }
+    let questions = match member(v, "questions") { .Some(q) => items_of(q), .None => Vec.new<std.json.Value>() }
+    if !input.is_null() {
+        r.command = member_string(input, "command")
+        r.target_path = first_non_empty([member_string(input, "file_path"), member_string(input, "path"), member_string(input, "notebook_path")])
+        if r.description.is_empty() {
+            r.description = trimmed(member_string(input, "description"))
+            if r.description.is_empty() && r.kind is .Permission {
+                let summary = trimmed(summarize_tool_input(tool, input, ""))
+                if summary != r.command && summary != r.target_path { r.description = summary }
+            }
+        }
+        if questions.is_empty() && member(input, "questions") is .Some(q) { questions = items_of(q) }
+    }
+    r.questions = parse_questions(questions)
+    if r.kind is .Clarify && (member_text(v, "title") ?? "").is_empty() && !questions.is_empty() {
+        let head = nova.protocol.decode<QuestionHead>(nova.protocol.encode(questions[0])) ?? QuestionHead {}
+        r.title = first_non_empty([trimmed(head.header), trimmed(head.title), r.title.clone()])
+    }
+    let suggestions = match member(v, "permission_suggestions") { .Some(x) => items_of(x), .None => Vec.new<std.json.Value>() }
+    m.requests.insert(id, ClaudeRequest { tool_name: tool, input, suggestions, request: r.clone() })
+    emit_raw(mut l, line, .RuntimeRequest(r))
+}
+
+@derive(nova.protocol.Wire)
+priv struct QuestionHead { header: str = "", title: str = "" }
+
+@derive(nova.protocol.Wire)
+priv struct WireQuestion {
+    id: str = ""
+    question_id: str = ""
+    question: str = ""
+    prompt: str = ""
+    text: str = ""
+    header: str = ""
+    multi_select: bool = false
+    @nova.protocol.Wire(name: "multi_select") multi_snake: bool = false
+    is_other: Option<bool> = .None
+    options: Vec<std.json.Value> = []
+}
+
+@derive(nova.protocol.Wire)
+priv struct WireOption {
+    id: str = ""
+    label: str = ""
+    value: str = ""
+    description: str = ""
+}
+
+/// Questions as the user sees them. IDs that are missing are made up from the position.
+priv fn parse_questions(all: Vec<std.json.Value>) -> Vec<nova.protocol.ClarifyQuestion> {
+    let out: Vec<nova.protocol.ClarifyQuestion> = []
+    for i in 0..all.len() {
+        let q = nova.protocol.decode<WireQuestion>(nova.protocol.encode(all[i])) ?? continue
+        let options: Vec<nova.protocol.ClarifyOption> = []
+        for j in 0..q.options.len() {
+            if q.options[j] is .Str(label) {
+                options.push(nova.protocol.ClarifyOption { id: "opt_${j + 1}", label: label.clone() })
+                continue
+            }
+            let o = nova.protocol.decode<WireOption>(nova.protocol.encode(q.options[j])) ?? continue
+            options.push(nova.protocol.ClarifyOption {
+                id: first_non_empty([trimmed(o.id), "opt_${j + 1}"]), label: first_non_empty([trimmed(o.label), trimmed(o.value)]), description: trimmed(o.description),
+            })
+        }
+        out.push(nova.protocol.ClarifyQuestion {
+            id: first_non_empty([trimmed(q.id), trimmed(q.question_id), "q_${i + 1}"]),
+            prompt: first_non_empty([trimmed(q.prompt), trimmed(q.question), trimmed(q.text)]),
+            multi_select: q.multi_select || q.multi_snake, allow_other: q.is_other ?? true, options,
+        })
+    }
+    out
+}
+
+// The end of a turn, and of the process
+
+priv fn claude_result(c: Core, mut m: ClaudeState, mut l: Link, x: ClaudeLine, line: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    claude_model_usage(c, mut m, l, line)
+    let total: Option<nova.protocol.TokenUsage> = .None
+    if parse_claude_tokens(x.usage.text(), x.cost) is .Some(seen) {
+        let u = seen
+        if u.prompt_tokens > 0 { u.prompt_tokens = final_prompt(m, x.usage.text()) }
+        total = .Some(report_tokens(c, mut m, mut l, u))
+    } else if x.cost > 0.0 {
+        m.usage.estimated_cost_usd = x.cost
+        total = .Some(m.usage)
+        emit(mut l, .UsageUpdate(UsageUpdate { usage: m.usage }))
+    }
+
+    let done = TurnCompleted { turn_id: m.turn_id.clone(), message_id: m.message_id.clone(), outcome: "settled", stop_reason: x.subtype.clone(), usage: total }
+    if x.subtype == "interrupted" || l.control.stop_requested {
+        done.outcome = "interrupted"
+    } else if x.is_error || x.subtype.starts_with("error") {
+        done.outcome = "error"
+        done.error = first_non_empty([x.error.clone(), x.result.clone(), x.subtype.clone()])
+    }
+    m.last_outcome = done.outcome.clone()
+    m.last_run_id = if done.outcome == "settled" { m.run_id.clone() } else { "" }
+    m.run_id = ""
+    m.turn_id = ""
+    m.is_active = false
+
+    // Steers the CLI holds run as its next turn. Each is reported once: a CLI may never end them.
+    let held: Set<str> = Set.new()
+    for command in m.queued.items_view() { let _ = held.insert(m.commands.lookup(command) ?? "") }
+    m.queued = Set.new()
+    for s in l.control.steers { if held.contains(s.id) { done.queued_steer_ids.push(s.id.clone()) } }
+
+    let phase: nova.protocol.TurnItemPhase = if x.is_error || x.subtype == "interrupted" { .Failed } else { .Done }
+    close_tools(mut m.tools, mut l, phase, "")
+    emit_raw(mut l, line, .TurnCompleted(done))
+    control_end(mut l.control)
+    // The turn may have settled the "auto" window or changed it by command.
+    ask_context(mut l)
+    if may_probe_limits(c, l.adapter) {
+        let id = new_id("usage_")
+        expect(mut l, id, .Driver(ANSWER_USAGE), std.sys.Clock.now() + LIMIT_PROBE_NS)
+        if (try write_value(mut l, claude_usage_request(id))) is .Err(_) { forget(mut l, id) }
+    }
+}
+
+/// Reports the tool calls that are still open as ended.
+priv fn close_tools(mut tools: std.OrderedMap<str, OpenTool>, mut l: Link, phase: nova.protocol.TurnItemPhase, error: str) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for i in 0..tools.len() {
+        let t = tools.value_at(i) ?? break
+        let u = tool_update(t.id, t.name, t.kind, phase)
+        u.duration_ms = ((now - t.started_at) / 1_000_000).to_i64()
+        u.error = error.clone()
+        emit(mut l, .ToolCallUpdate(u))
+    }
+    tools = std.OrderedMap.new()
+}
+
+priv fn claude_exit(mut m: ClaudeState, mut l: Link, how: std.sys.Exit) needs { std.sys.Clock } {
+    close_tools(mut m.tools, mut l, .Failed, "session exited before tool completed")
+    for i in 0..m.requests.len() {
+        let r = m.requests.value_at(i) ?? break
+        emit(mut l, .RuntimeRequest(nova.protocol.RuntimeRequest { status: .Canceled, ..r.request.clone() }))
+    }
+    m.requests = std.OrderedMap.new()
+    let (turn_id, message_id) = (m.turn_id.clone(), m.message_id.clone())
+    m.run_id = ""
+    m.turn_id = ""
+    m.is_active = false
+    m.last_outcome = ""
+    settle_turn(mut l, turn_id, message_id, how)
+}

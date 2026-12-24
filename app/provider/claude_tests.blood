@@ -1,0 +1,199 @@
+namespace nova.provider
+
+/// Writes `script` as the home's `claude`, and returns an environment that finds nothing else.
+priv fn install(home: str, name: str, script: str) -> HostEnv needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all("$home/bin")?
+    std.sys.write_text("$home/bin/$name", "#!/bin/sh\n$script")?
+    make_program("$home/bin/$name")?
+    test_env(home)
+}
+
+priv fn claude_options(home: str, env: HostEnv) -> Options {
+    Options { env: env.clone(), adapters: [.Claude(ClaudeConfig { heartbeat_ms: 30, probe_timeout_ms: 5_000 })], cache_path: "$home/data/cache.json" }
+}
+
+/// Answers the version, the sign-in and the models, and counts its starts.
+priv const SIGNED_IN: str = r#"echo x >> "$HOME/starts"
+case "$*" in *--version) echo 2.1; exit;; *--json) echo '{"loggedIn":true}'; exit;; esac
+answer() {
+  id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  echo "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$id\",\"response\":$1}}"
+}
+"#
+
+/// Reads nothing at first, so the pipe fills up. Then answers a message with its length.
+priv const SLOW_LISTENER: str = r#"sleep 0.3
+while IFS= read -r line; do
+  case "$line" in *'"type":"user"'*) echo "{\"type\":\"result\",\"subtype\":\"${#line}\"}";; esac
+done
+"#
+
+priv const COUNTER: str = r#"i=0
+while [ $i -lt 3000 ]; do
+  echo "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"$i\"}}}"
+  i=$((i+1))
+done
+"#
+
+priv const ONE_MODEL: str = r#"echo '{"type":"system","subtype":"init","model":"claude-opus-5-5[1m]"}'
+while IFS= read -r line; do
+  case "$line" in
+  *initialize*) answer '{"models":[{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus"}]}';;
+  *'"type":"user"'*) echo '{"type":"result","subtype":"success","modelUsage":{"claude-opus-5-5":{"contextWindow":900000}}}';;
+  esac
+done
+"#
+
+priv const TELLS_USAGE: str = r#"while IFS= read -r line; do
+  case "$line" in
+  *initialize*) answer '{}';;
+  *get_usage*) answer '{"rate_limits":{"five_hour":{"utilization":42}}}';;
+  esac
+done
+"#
+
+priv fn starts(home: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.read_text("$home/starts") ?? "").len() / 2 }
+
+test "a message larger than a pipe arrives whole, and heartbeats go on meanwhile" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("nova-claude")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.path().clone()
+        let env = install(home, "claude", SLOW_LISTENER)?
+        let body: str = "0123456789"
+        while body.len() < 3_000_000 {
+            let half = body.clone()
+            body.push(half)
+        }
+        provide { Providers.Live(claude_options(home, env)) } {
+            scope {
+                let serving = fork { Providers.serve() ?? () }
+                defer std.tasks.Task.cancel(move serving)
+                let inbox = inbox_new()
+                defer inbox_drop(move inbox)
+                let s = Providers.start_session("claude", SessionRequest { grace_ms: 200 }, inbox.events.sink())?
+                Providers.send_turn(s, TurnInput { text: body.clone(), turn_id: "T" })?
+                let beats: u64 = 0
+                let done = TurnCompleted {}
+                while done.outcome.is_empty() {
+                    match move inbox.events.recv_timeout(8_000_000_000) {
+                        .Ok(e) => match e.event {
+                            .Heartbeat(b) => { beats += 1; assert b.alive && b.pid > 0 && b.active_turn_id == "T" },
+                            .TurnCompleted(x) => done = x.clone(),
+                            _ => (),
+                        },
+                        .Err(_) => break,
+                    }
+                }
+                let around_it = r#"{"message":{"content":[{"text":"","type":"text"}],"role":"user"},"type":"user"}"#.len()
+                assert done.stop_reason == "${body.len() + around_it}" && beats >= 5
+                Providers.release(s)
+            }
+        }
+    }
+}
+
+test "a slow reader gets every event in order" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("nova-claude")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.path().clone()
+        let env = install(home, "claude", COUNTER)?
+        provide { Providers.Live(claude_options(home, env)) } {
+            scope {
+                let serving = fork { Providers.serve() ?? () }
+                defer std.tasks.Task.cancel(move serving)
+                let small = std.sync.Channel.new<AgentEvent>(1)
+                defer std.sync.Channel.release(move small)
+                let s = Providers.start_session("claude", SessionRequest {}, small.sink())?
+                std.sys.Clock.sleep(std.time.millis(150))
+                let next: u64 = 0
+                loop {
+                    match move small.recv_timeout(5_000_000_000) {
+                        .Ok(e) => match e.event {
+                            .TextDelta(d) => { assert d.delta == "$next"; next += 1 },
+                            .Ended => break,
+                            _ => (),
+                        },
+                        .Err(_) => break,
+                    }
+                }
+                assert next == 3000
+                Providers.release(s)
+            }
+        }
+    }
+}
+
+test "windows learned in a session are kept for the next start" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("nova-claude")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.path().clone()
+        let env = install(home, "claude", "$SIGNED_IN$ONE_MODEL")?
+        provide { Providers.Live(claude_options(home, env)) } {
+            scope {
+                let serving = fork { Providers.serve() ?? () }
+                defer std.tasks.Task.cancel(move serving)
+                assert !Providers.is_from_cache() && [m.id.clone() for m in Providers.providers()?[0].models] == ["claude-opus-5-5"]
+                let inbox = inbox_new()
+                defer inbox_drop(move inbox)
+                let s = Providers.start_session("claude", SessionRequest { grace_ms: 200 }, inbox.events.sink())?
+                Providers.send_turn(s, TurnInput { text: "x" })?
+                let _ = wait_for(inbox, "turn_completed")
+                Providers.release(s)
+            }
+        }
+        let before = starts(home)
+        provide { Providers.Live(claude_options(home, env)) } {
+            // Nothing is started for this, so nothing has to serve.
+            let kept = Providers.providers()?
+            assert Providers.is_from_cache() && [(m.id.clone(), m.context_window) for m in kept[0].models] == [("claude-opus-5-5", 0), ("claude-opus-5-5[1m]", 900_000)]
+        }
+        assert starts(home) == before
+    }
+}
+
+test "looking up usage starts the CLI only now and then" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("nova-claude")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.path().clone()
+        let env = install(home, "claude", "$SIGNED_IN$TELLS_USAGE")?
+        let core = core_new(claude_options(home, env))
+        let news = std.sync.Channel.unbounded<nova.protocol.ProviderRateLimits>()
+        let to = news.sink()
+        core.with { c => watch_limits(c, to) }
+        std.sync.Sink.release(move to)
+        scope {
+            let serving = fork { serve_shared(core) }
+            // It isn't known to be signed in, so it isn't started.
+            core.with { c => refresh_limits(c, "", true) }
+            assert starts(home) == 0
+            let _ = core.with { c => try refresh(c) }
+            assert news.recv_timeout(5_000_000_000) is .Ok(x) && x.windows[0].used_percent == .Some(42.0)
+            let probed = starts(home)
+            // That read the usage, so there's no other start for now.
+            core.with { c => forget_clock(c, false) }
+            core.with { c => refresh_limits(c, "claude", true) }
+            assert starts(home) == probed
+            core.with { c => forget_clock(c, true) }
+            core.with { c => refresh_limits(c, "claude", true) }
+            assert starts(home) == probed + 1
+            core.with { c => refresh_limits(c, "claude", true) }
+            assert starts(home) == probed + 1
+            core.with { c => stop_core(c) }
+            serving.join_ok()
+        }
+        std.sync.Channel.release(move news)
+        core_release(move core)
+    }
+}
+
+/// As if the last look at the usage, and with `spawns` the last start for it, were long ago.
+priv fn forget_clock(c: Core, spawns: bool) {
+    c.registry.with { mut r =>
+        let k = r.clocks.lookup("claude") ?? LimitClock {}
+        r.clocks.insert("claude", LimitClock { spawned_at: if spawns { .None } else { k.spawned_at } })
+    }
+}

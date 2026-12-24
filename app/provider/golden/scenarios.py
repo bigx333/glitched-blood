@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Writes the scenarios both packages play: scenarios.py claude|codex|acp > FILE. See README.md."""
+import json, sys
+
+# Every fake CLI logs its arguments and what it's told.
+HEAD = r'''#!/bin/sh
+for a in "$@"; do printf '%s\n' "[$a]"; done >> "$LOG.args"; echo -- >> "$LOG.args"
+say() { printf '%s\n' "$1"; }
+hear() { IFS= read -r line || exit "${1:-0}"; printf '%s\n' "$line" >> "$LOG.in"; }
+'''
+
+def J(v): return json.dumps(v, separators=(",", ":"), ensure_ascii=False)
+def q(s): return "'" + s.replace("'", "'\\''") + "'"
+def say(v): return "say " + q(v if isinstance(v, str) else J(v))
+
+# --- Claude Code ---
+
+MODELS = [
+    {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.5) · $4/$20 per Mtok", "supportsEffort": True, "supportedEffortLevels": ["low", "high"]},
+    {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus", "description": "Opus 5.5 · Best for everyday, complex tasks · $4/$20 per Mtok"},
+    {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · Most capable for hardest tasks", "supportsEffort": True},
+    {"value": "sonnet", "resolvedModel": "claude-sonnet-5-5", "displayName": "Sonnet", "description": "Sonnet 5.5 · Efficient · $0.10/$0.50, per Mtok"},
+    {"value": "claude-haiku-5-5", "displayName": "Haiku 5.5 <fast>", "description": ""},
+    {"value": "haiku", "description": "no resolved model"},
+]
+CONTEXT = {"isAutoCompactEnabled": True, "autoCompactThreshold": 967000, "autoWindowAhead": 400000, "totalTokens": 31000, "categories": [
+    {"id": "system_prompt", "name": "System prompt", "tokens": 3000, "kind": "used"}, {"id": "mcp_tools", "name": "MCP tools", "tokens": 7000, "kind": "used"},
+    {"id": "system_tools", "name": "System tools", "tokens": 8000, "kind": "used"}, {"id": "x", "name": "Custom agents", "tokens": 500}, {"id": "messages", "name": "Messages", "tokens": 9000},
+    {"id": "new_thing", "name": "New", "tokens": 40}, {"id": "free_space", "name": "Free space", "tokens": 900000}, {"id": "mcp_deferred", "name": "MCP (deferred)", "tokens": 5000}],
+    "messageBreakdown": {"toolCallTokens": 1000, "toolResultTokens": 3000}, "apiUsage": {"input_tokens": 10, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 30000}}
+USAGE = {"subscription_type": "max", "rate_limits_available": True, "rate_limits": {"five_hour": {"utilization": 42, "resets_at": "2099-01-01T00:00:00Z"}, "seven_day": {"utilization": 18.5, "resets_at": "2099-01-05T10:00:00+02:00"}}}
+
+def init(model="claude-opus-5-5", **more): return {"type": "system", "subtype": "init", "session_id": "sess-1", "model": model, "tools": ["Bash", "Read"], "cwd": "/w", **more}
+def stream(ev, **more): return {"type": "stream_event", "event": ev, "session_id": "sess-1", **more}
+def delta(i, **d): return stream({"type": "content_block_delta", "index": i, "delta": d})
+def result(subtype="success", **more): return {"type": "result", "subtype": subtype, "session_id": "sess-1", **more}
+def answer(body): return r'''{"type":"control_response","response":{"subtype":"success","request_id":"@ID@","response":%s}}''' % J(body)
+def ask(rid, **r): return {"type": "control_request", "request_id": rid, "request": r}
+
+def claude(turns, model="claude-opus-5-5", hello=None, models=MODELS, context=CONTEXT, usage=USAGE, before=""):
+    """A CLI that answers control requests, and plays turns[prompt] for each user message."""
+    s = HEAD + r'''
+[ -n "$AUTH_EXIT" ] || AUTH='{"loggedIn":true,"email":"dev@nova.local","subscriptionType":"max"}'
+case "$*" in
+*--version) echo "2.1.12 (Claude Code)"; echo more; exit 0;;
+*"auth status --json") say "$AUTH"; exit "${AUTH_EXIT:-0}";;
+esac
+reply() { say "$(printf '%s' "$1" | sed "s/@ID@/$id/g")"; }
+common() {
+  id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+  case "$line" in
+''' 
+    s += "  *'\"subtype\":\"initialize\"'*) reply " + q(answer({"models": models})) + ";;\n"
+    if context is not None: s += "  *'\"subtype\":\"get_context_usage\"'*) reply " + q(answer(context)) + ";;\n"
+    if usage is not None: s += "  *'\"subtype\":\"get_usage\"'*) reply " + q(answer(usage) if usage != "error" else '{"type":"control_response","response":{"subtype":"error","request_id":"@ID@","error":"Unknown subtype"}}') + ";;\n"
+    s += r'''  *) return 1;;
+  esac
+}
+# Waits for a line that matches, answering control requests meanwhile.
+until_line() { while :; do hear; case "$line" in *"$1"*) common; return 0;; esac; common; done; }
+command() { say "{\"type\":\"command_lifecycle\",\"command_uuid\":\"$1\",\"state\":\"$2\"}"; }
+''' + before + "\n" + (say(hello if hello is not None else init(model)) if hello is not False else "") + "\nwhile :; do\nhear\ncommon && continue\ncase \"$line\" in\n"
+    for prompt, body in turns.items():
+        s += "*'\"text\":\"" + prompt + "\"'*)\n" + "\n".join(b if isinstance(b, str) and not b.startswith("{") else say(b) for b in body) + "\n;;\n"
+    return s + "esac\ndone\n"
+
+ASK_APPROVAL = [
+    stream({"type": "message_start", "message": {"id": "msg_1", "usage": {"input_tokens": 120, "cache_read_input_tokens": 30, "cache_creation_input_tokens": 250000, "cache_creation": {"ephemeral_1h_input_tokens": 250000}}}}),
+    delta(0, type="thinking_delta", thinking="Checking <tests>..."), delta(1, type="text_delta", text="Running "), delta(1, type="text_delta", text=""), delta(1, type="text_delta", text="go test."),
+    stream({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "Bash"}}),
+    delta(2, type="input_json_delta", partial_json='{"command":'), delta(2, type="input_json_delta", partial_json='"go test ./..."}'), delta(9, type="input_json_delta", partial_json="lost"),
+    stream({"type": "content_block_stop", "index": 2}), stream({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 45}}),
+    ask("perm_1", subtype="can_use_tool", tool_name="Bash", tool_use_id="toolu_1", input={"command": "go test ./..."}, description="Run unit tests"),
+    "until_line perm_1",
+    {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "PASS\nok 0.12s\n", "is_error": False}, {"type": "text", "text": "x"}]}},
+    {"type": "assistant", "message": {"id": "msg_1", "content": [{"type": "text", "text": "Running go test."}, {"type": "thinking", "thinking": "Checking"}], "usage": {"input_tokens": 5, "output_tokens": 50, "cache_read_input_tokens": 250100}}},
+    {"type": "assistant", "parent_tool_use_id": "toolu_9", "message": {"id": "msg_sub", "content": [{"type": "tool_use", "id": "t_read", "name": "Read", "input": {"file_path": "/w/a & b.go", "limit": 5.0}}], "usage": {"input_tokens": 7, "output_tokens": 1}}},
+    {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t_read", "content": [{"type": "text", "text": "one"}, {"type": "image"}, {"type": "text", "text": "two"}], "is_error": True}]}},
+    result(is_error=False, total_cost_usd=0.0125, usage={"input_tokens": 1200, "output_tokens": 450, "cache_read_input_tokens": 500000, "iterations": [{"input_tokens": 1}, {"input_tokens": 9, "cache_read_input_tokens": 251000}]},
+           modelUsage={"claude-opus-5-5": {"contextWindow": 1000000}, "claude-haiku-5-5": {"contextWindow": 200000}}),
+]
+QUESTIONS = {"questions": [{"header": "Choice", "question": "Pick DB?", "options": [{"label": "SQLite", "description": "Local"}, "Postgres", {"value": "Other"}, 7], "multiSelect": False},
+                           {"id": "many", "prompt": "Which?", "multi_select": True, "isOther": False, "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]}, {"text": "Why?"}]}
+PERM = [
+    ask("req_ask", subtype="can_use_tool", tool_name="AskUserQuestion", tool_use_id="tu_ask", input=QUESTIONS), "until_line req_ask",
+    ask("req_b1", subtype="can_use_tool", tool_name="Bash", display_name="Shell", tool_use_id="b1", input={"command": "echo first"}), "until_line req_b1",
+    ask("req_b2", subtype="can_use_tool", tool_name="Bash", tool_use_id="b2", input={"command": "echo <second>", "n": 1.50, "z": None, "a": [1, 2e3]}), "until_line req_b2",
+    ask("req_w", subtype="can_use_tool", tool_name="Write", tool_use_id="w", input={"file_path": "/tmp/a.txt", "content": "hi"}, permission_suggestions=[{"type": "x"}]), "until_line req_w",
+    ask("req_e", subtype="can_use_tool", tool_name="Edit", tool_use_id="e", input={"path": "/tmp/b", "description": "Change it"}, permission_suggestions=[{"type": "addRules", "rules": [{"toolName": "Edit"}]}]), "until_line req_e",
+    ask("req_plan", subtype="can_use_tool", tool_name="ExitPlanMode", tool_use_id="p", input={"plan": "Do X"}), "until_line req_plan",
+    ask("req_env", subtype="env_request", title="Need a key", description="For the API"), "until_line req_env",
+    ask("req_odd", subtype="hook_callback", callback_id="x"), "until_line req_odd",
+    ask("req_none", tool_name="Task", input={"prompt": "x"}), "until_line req_none",
+    ask("req_g", subtype="can_use_tool", tool_name="Grep", input={"pattern": "TODO"}), "until_line req_g",
+    result(result="done"),
+]
+WORKING = delta(0, type="text_delta", text="working...")
+PNG = "\x89PNG"
+CRED = {"env": {"A": "from config", "NOVA_HUB_TOKEN": ""}}
+REQ = {"threadId": "thr", "runId": "run", "model": "claude-opus-5-5"}
+def sc(name, script, steps, request=REQ, files=None, config=None, driver="claude"):
+    out = {"name": name, "driver": driver, "script": script, "steps": steps, "request": request}
+    if files: out["files"] = files
+    if config: out["config"] = config
+    return out
+ANN = '{"kind":"browser-annotation","version":1,"page":"Shop","comment":"Make it red","screenshot":{"file":"shot.png","crop":{"x":0,"y":0,"width":1,"height":1}}}'
+
+def claude_scenarios():
+    yield sc("a turn with an approval", claude({"ask_approval": ASK_APPROVAL, "again": [{"type": "assistant", "message": {"id": "m2", "content": [{"type": "text", "text": "echo"}, {"type": "thinking", "thinking": "hm"}]}}, result(total_cost_usd=0.5)]}), [
+        ["start"], ["wait", "session_started"], ["session"], ["settle"], ["send", {"text": "ask_approval", "turnId": "T1", "messageId": "M1", "runId": " run-2 "}], ["wait", "runtime_request"],
+        ["respond", "nope", {"decision": "allow"}], ["respond", "perm_1", {"decision": "allow"}], ["respond", "perm_1", {"decision": "allow"}], ["wait", "turn_completed"], ["settle"],
+        ["send", {"text": "again", "turnId": "T2"}], ["wait", "turn_completed"], ["settle"], ["limits"], ["models"], ["close"], ["end"], ["send", {"text": "late"}], ["steer", "s", "late"], ["stop"], ["respond", "x", {}]],
+        files={".claude/settings.json": J({"env": {"CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS": "150000"}})})
+    yield sc("questions and permissions", claude({"perm": PERM}), [
+        ["start"], ["wait", "session_started"], ["send", {"text": "perm", "turnId": "T"}],
+        ["wait", "runtime_request"], ["respond", "req_ask", {"decision": "submit", "answers": {"q_1": ["opt_2"], "Which?": ["a", "b", "free text"], "q_3": "because"}}],
+        ["wait", "runtime_request"], ["respond", "req_b1", {"decision": "always", "rulePattern": "Glob"}],
+        ["wait", "runtime_request"], ["respond", "req_w", {"decision": "later"}],
+        ["wait", "runtime_request"], ["respond", "req_e", {"decision": "Always", "updatedInput": {"path": "/tmp/c"}}],
+        ["wait", "runtime_request"], ["respond", "req_plan", {"decision": "allow"}],
+        ["wait", "runtime_request"], ["respond", "req_env", {"decision": "deny", "note": "not now"}],
+        ["wait", "runtime_request"], ["respond", "req_none", {"decision": "deny"}],
+        ["wait", "runtime_request"], ["respond", "req_g", {}], ["wait", "turn_completed"], ["settle"], ["cancel"], ["end"]],
+        request={**REQ, "permissionMode": "supervised"})
+    yield sc("a question that's dismissed, and plan mode under full access", claude({"go": [
+        ask("a", subtype="ask_user_question", questions=[{"question": "Q?", "title": "Head"}]), "until_line '\"a\"'", ask("b", subtype="clarify", title="T"), "until_line '\"b\"'",
+        ask("p", subtype="can_use_tool", tool_name="ExitPlanMode"), "until_line '\"p\"'", result("error_during_execution", is_error=True, result="it broke")]}), [
+        ["start"], ["send", {"text": "go", "turnId": "T"}], ["wait", "runtime_request"], ["respond", "a", {"decision": "dismiss"}], ["wait", "runtime_request"], ["respond", "b", {"answers": {"x": {"answers": ["1"]}, "y": ["1", "2"]}}],
+        ["wait", "runtime_request"], ["respond", "p", {"decision": "allow"}], ["wait", "turn_completed"], ["settle"], ["cancel"], ["end"]], request={**REQ, "permissionMode": "full_access"})
+    yield sc("steers followed by command_lifecycle, and a stop", claude({"go": [WORKING, 'until_line steer_id; one=$uuid; command "$one" queued; command "$one" started', 'until_line steer_id; two=$uuid; command "$two" queued',
+        'until_line interrupt; command "$two" cancelled', result("interrupted"), 'command "$one" cancelled'], "next": [result()]}), [
+        ["start"], ["send", {"text": "go", "turnId": "T"}], ["wait", "text_delta"], ["steer", "steer_folded", "first"], ["wait", "steered"],
+        ["steer", "11111111-2222-4333-8444-555555555555", "second", [{"id": "att_1", "filename": "a.txt", "mimeType": "text/plain"}]], ["settle"], ["stop"], ["wait", "turn_completed"], ["settle"], ["drain"],
+        ["send", {"text": "next", "turnId": "T2"}], ["wait", "turn_completed"], ["settle"], ["cancel"], ["end"]])
+    yield sc("steers confirmed in older ways", claude({"go": [WORKING, "until_line steer_id", {"type": "system", "subtype": "steer_ack", "steer_id": "s1"}, "until_line steer_id", {"type": "user", "steer_id": "s2", "message": {"content": "text"}},
+        {"type": "system", "subtype": "steered", "steer_id": "unknown", "text": "who?"}, {"type": "user", "steer_id": "s9"}, result()]}), [
+        ["start"], ["send", {"text": "go", "turnId": "T"}], ["wait", "text_delta"], ["steer", "s1", "one"], ["wait", "steered"], ["steer", "s2", "two"], ["wait", "turn_completed"], ["drain"], ["settle"], ["cancel"], ["end"]])
+    yield sc("steers still queued at the result", claude({"go": [WORKING, 'until_line steer_id; command "$uuid" queued', "until_line steer_id", result()], "next": [result()]}), [
+        ["start"], ["send", {"text": "go", "turnId": "T"}], ["wait", "text_delta"], ["steer", "s1", "one"], ["settle"], ["steer", "s2", "two"], ["wait", "turn_completed"], ["settle"],
+        ["send", {"text": "next", "turnId": "T2"}], ["wait", "turn_completed"], ["drain"], ["settle"], ["cancel"], ["end"]])
+    yield sc("a crash with an open tool and an open question", claude({"go": [{"type": "assistant", "message": {"id": "m", "content": [{"type": "tool_use", "id": "open", "name": "Bash", "input": {"command": "sleep 999"}}]}},
+        ask("r", subtype="can_use_tool", tool_name="Bash", input={"command": "x"}), "until_line steer_id", "echo 'simulated  crash' >&2; exit 3"]}), [
+        ["start"], ["send", {"text": "go", "turnId": "T"}], ["wait", "runtime_request"], ["settle"], ["steer", "lost", "do not lose me"], ["end"], ["drain"]])
+    yield sc("an exit in the middle of a turn, without a failure", claude({"go": [WORKING, "exit 0"]}), [["start"], ["send", {"text": "go", "turnId": "T"}], ["end"]])
+    yield sc("an exit after a stop", claude({"go": [WORKING, "until_line interrupt; exit 1"]}), [["start"], ["send", {"text": "go", "turnId": "T"}], ["wait", "text_delta"], ["stop"], ["end"]])
+    yield sc("killed by a signal", claude({"go": [WORKING, "kill -9 $$"]}), [["start"], ["send", {"text": "go", "turnId": "T"}], ["end"]])
+    yield sc("cancelled in the middle of a turn", claude({"go": [WORKING, "until_line never"]}), [["start"], ["send", {"text": "go", "turnId": "T"}], ["wait", "text_delta"], ["settle"], ["cancel"], ["end"]])
+    yield sc("attachments", claude({"look": [result()], "": [result()]}), [
+        ["start"], ["wait", "session_started"], ["send", {"text": "look", "turnId": "T", "attachments": [
+            {"id": "1", "path": "@HOME@/shot.png", "filename": "shot.png", "mimeType": "image/png"}, {"id": "2", "path": "@HOME@/notes.txt", "mimeType": "text/plain"}, {"id": "3", "path": "@HOME@/a.annotation.json", "mimeType": "application/vnd.glitched-nova.annotation+json"},
+            {"id": "4", "path": "@HOME@/photo", "filename": " me.JPG "}, {"id": "5", "filename": "ghost.pdf"}, {"id": "6"}, {"id": "7", "path": "@HOME@/none.png", "mimeType": "image/png; x=1"}, {"id": "8", "path": "@HOME@/gif"}, {"id": "9", "path": "@HOME@/empty.png"}]}],
+        ["settle"], ["steer", "s", "", [{"path": "@HOME@/shot.png", "mimeType": "image/jpg"}]], ["settle"], ["cancel"], ["end"]],
+        files={"shot.png": "not really a png", "notes.txt": "hello", "a.annotation.json": ANN, "photo": "jpeg?", "gif": "GIF89a....", "empty.png": ""})
+    yield sc("predictions", claude({"go": [{"type": "prompt_suggestion", "suggestion": "too early"}, result(), {"type": "prompt_suggestion", "suggestion": " \"Run the tests\" "}, {"type": "prompt_suggestion", "suggestion": "none"}],
+        "bad": [result("error_max_turns"), {"type": "prompt_suggestion", "suggestion": "not after a failure"}], "off": [result(), "until_line paused", {"type": "prompt_suggestion", "suggestion": "Not now"}, "until_line '\"paused\":false'", {"type": "prompt_suggestion", "suggestion": "Now"}]}), [
+        ["start"], ["send", {"text": "go", "turnId": "T", "runId": "r9"}], ["wait", "prompt_suggestion"], ["send", {"text": "bad", "turnId": "T2"}], ["wait", "turn_completed"], ["settle"],
+        ["send", {"text": "off", "turnId": "T3"}], ["wait", "turn_completed"], ["suggest", False], ["settle"], ["suggest", True], ["wait", "prompt_suggestion"], ["settle"], ["cancel"], ["end"]],
+        request={**REQ, "promptSuggestions": True})
+    yield sc("the context: windows, compaction, another model", claude({
+        "one": [stream({"type": "message_start", "message": {"id": "a", "usage": {"input_tokens": 1000}}}), result(usage={"input_tokens": 5000}, modelUsage={"claude-sonnet-5-5": {"contextWindow": 200000}, "claude-haiku-5-5": {"contextWindow": 9}})],
+        "two": [{"type": "system", "subtype": "compact_boundary", "compact_metadata": {"post_tokens": 700}}, {"type": "system", "subtype": "compact_boundary", "compact_metadata": {}}, {"type": "system", "subtype": "compact_boundary", "parent_tool_use_id": "x", "compact_metadata": {"post_tokens": 5}}, result()],
+        "three": [init("claude-opus-5-5[1m]"), stream({"type": "message_start", "message": {"usage": {"input_tokens": 2000, "cache_read_input_tokens": 300000}}}), result()]}, model="claude-sonnet-5-5", context={**CONTEXT, "autoCompactThreshold": 150000, "autoWindowAhead": 0, "apiUsage": None}), [
+        ["start"], ["wait", "session_started"], ["settle"], ["send", {"text": "one", "turnId": "T1"}], ["wait", "turn_completed"], ["settle"], ["send", {"text": "two", "turnId": "T2"}], ["wait", "turn_completed"], ["settle"],
+        ["send", {"text": "three", "turnId": "T3"}], ["wait", "turn_completed"], ["settle"], ["models"], ["cancel"], ["end"]], request={"threadId": "thr", "model": "sonnet"})
+    yield sc("the context without the CLI's own word", claude({"one": [stream({"type": "message_start", "message": {"id": "a", "usage": {"input_tokens": 1000}}}), result(modelUsage={"claude-opus-5-5-20261010": {"contextWindow": 1000000}})],
+        "two": [stream({"type": "message_start", "message": {"id": "a", "usage": {"input_tokens": 1001}}}), result()]}, model="claude-opus-5-5-20261010", context={"totalTokens": 5}, usage="error"), [
+        ["start"], ["send", {"text": "one", "turnId": "T1"}], ["wait", "turn_completed"], ["send", {"text": "two", "turnId": "T1"}], ["wait", "turn_completed"], ["settle"], ["limits"], ["cancel"], ["end"]],
+        files={".claude.json": J({"cachedFeatureFlags": {"tengu_glimmering_blanket": {"windows": {"default": 500000}}}}), "ws/.claude/settings.json": J({"modelSettings": {"opus": {"autoCompactWindow": "300k"}}}), "ws/.claude/settings.local.json": J({"env": {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "50"}})},
+        request={**REQ, "cwd": "@HOME@/ws"})
+    yield sc("limits in passing", claude({"go": [{"type": "rate_limit_event", "rate_limit_info": {"status": "allowed_warning", "rateLimitType": "seven_day", "utilization": 0.83, "resetsAt": 4102444800}}, {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour", "isUsingOverage": True}},
+        stream({"type": "message_start", "message": {"id": "a", "usage": {"input_tokens": 250000, "cache_creation": {"ephemeral_1h_input_tokens": 1}}}}), {"type": "rate_limit_event", "status": "allowed"},
+        stream({"type": "message_start", "message": {"id": "a", "usage": {"input_tokens": 250001, "cache_read_input_tokens": 1}}}), result()]}, usage=None), [
+        ["start"], ["send", {"text": "go", "turnId": "T"}], ["wait", "turn_completed"], ["settle"], ["limits"], ["cancel"], ["end"]])
+    yield sc("lines that aren't what they should be", claude({"go": ["echo 'plain text'; echo; echo '[1]'; echo '{\"type\":5}'", r"printf '{\"type\":\"assistant\",\"message\":{\"id\":\"u\",\"content\":[{\"type\":\"text\",\"text\":\"a\377\302b\"}]}}\n'",
+        {"type": "assistant", "message": {"id": "v", "content": "text"}}, {"type": "assistant", "message": {"id": "w", "content": [{"type": "text", "text": 5}, {"type": "text", "text": "é\u2028<&>"}]}}, {"type": "stream_event"}, {"type": "user"}, {"type": "unknown"},
+        {"TYPE": "assistant", "Message": {"ID": "x", "content": [{"type": "tool_use", "id": "t", "name": "mcp__a__b", "input": "str"}]}}, {"type": "result", "result": {"an": "object"}},
+        "printf '%s' '" + J(result("success", is_error=True, error="why")) + "'; exit 0"]}, hello=False), [["start"], ["send", {"text": "go", "turnId": "T"}], ["end"]])
+    long = "x" * 700 + "é" * 300
+    yield sc("long output", claude({"go": [{"type": "assistant", "message": {"id": "m", "content": [{"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": long}}]}}, {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t", "is_error": True, "content": long + "y" * 200000}]}}, result()]}), [
+        ["start"], ["send", {"text": "go", "turnId": "T"}], ["wait", "turn_completed"], ["settle"], ["cancel"], ["end"]])
+    quiet = [["start"], ["wait", "session_started"], ["settle"], ["cancel"], ["end"]]
+    yield sc("arguments: everything", claude({}), quiet, request={**REQ, "providerSessionId": " old ", "model": " claude-fable-5-2 ", "effort": "XHigh", "speed": "ultrafast", "permissionMode": "full_access", "mcpConfigPath": "/mcp.json",
+        "skills": {"root": "/skills", "list": [{"name": "a", "path": "/x"}]}, "systemPrompt": " be\nbrief ", "extraArgs": ["--x", ""], "cwd": "@HOME@/ws", "env": {"A": "from request", "B": "b"}}, files={"ws/f": ""}, config={"extraArgs": ["--first"], "env": {"A": "from config"}})
+    yield sc("arguments: no tools", claude({}), quiet, request={"disableTools": True, "permissionMode": "full_access", "mcpConfigPath": "/mcp.json", "skills": {"root": "/skills"}, "model": "CLI Default", "effort": "minimal", "speed": "fast"})
+    yield sc("arguments: nothing", claude({}), quiet, request={})
+    yield sc("arguments: plan", claude({}), quiet, request={"permissionMode": "plan", "effort": "max"})
+    yield sc("arguments: edits", claude({}), quiet, request={"permissionMode": "auto_edit", "model": "auto"})
+    yield sc("compacting only: no session", claude({}), [["start"]], request={"resumeOnly": True})
+    yield sc("compacting only: switched off", claude({}), [["start"]], request={"resumeOnly": True, "providerSessionId": "s", "cwd": "@HOME@/ws"}, files={"ws/.claude/settings.json": J({"idleCompaction": False})})
+    yield sc("compacting only: allowed", claude({}), quiet, request={"resumeOnly": True, "providerSessionId": "s"})
+    yield sc("no CLI", claude({}), [["start"], ["probe"], ["models"]], config={"binary": "@HOME@/missing"})
+    yield sc("a CLI that can't run", claude({}), [["start"]], config={"binary": "@HOME@/plain"}, files={"plain": "x"})
+    yield sc("a directory that isn't there", claude({}), [["start"]], request={"cwd": "@HOME@/gone"})
+    yield sc("probe", claude({}, usage=None), [["models"], ["probe"], ["models"], ["limits"]])
+    yield sc("probe: configured models", claude({}), [["probe"], ["settle"], ["limits"]], files={".claude/settings.json": J({"model": "Fable", "env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "gateway/custom-opus", "ANTHROPIC_MODEL": "opus", "ANTHROPIC_SMALL_FAST_MODEL": "claude-haiku-5-5"}})})
+    yield sc("probe: a model of one's own", claude({}, models=[]), [["probe"], ["settle"]], files={"cfg/settings.json": J({"model": "my-model"})}, config={"env": {"CLAUDE_CONFIG_DIR": "~/cfg"}})
+    yield sc("probe: signed out", claude({}), [["probe"], ["models"]], config={"env": {"AUTH": '{"loggedIn":false,"account":{"email":"x@y"},"orgName":"Org","planType":" team "}', "AUTH_EXIT": "1"}})
+    yield sc("probe: plain text", claude({}), [["probe"], ["settle"]], config={"env": {"AUTH": "You are Logged In as me", "AUTH_EXIT": "0"}})
+    yield sc("probe: broken", HEAD + 'echo "no luck" >&2; exit 7\n', [["probe"], ["ask_limits", True]])
+    yield sc("usage without a session", claude({}), [["ask_limits", False], ["limits"], ["ask_limits", True], ["limits"]])
+    yield sc("usage refused", claude({}, usage="error"), [["ask_limits", True], ["limits"]])
+    yield sc("usage through a session", claude({"go": [result()]}), [["start"], ["wait", "session_started"], ["ask_limits", False], ["limits"], ["settle"], ["cancel"], ["end"]])
+
+# --- Random lines ---
+
+import os, random
+
+def claude_fuzz():
+    r = random.Random(int(os.environ.get("SEED", "1")))
+    pick = r.choice
+    ids = ["t1", "t2", "t3", ""]
+    msgs = ["m1", "m2", "m3", ""]
+    odd = [None, 5, "x", [], {}, True]
+    def maybe(d, p=.85): return {k: v for k, v in d.items() if r.random() < p}
+    def spoil(d):
+        "Now and then a value of the wrong type."
+        if r.random() < .06 and d: d[pick(list(d))] = pick(odd)
+        return d
+    def usage(): return pick([None, spoil(maybe({"input_tokens": pick([0, 10, 90000]), "output_tokens": pick([0, 5, 70]), "cache_read_input_tokens": pick([0, 100000, 250000]), "cache_creation_input_tokens": pick([0, 7]), "cache_creation": pick([None, {"ephemeral_1h_input_tokens": 5}, {"ephemeral_5m_input_tokens": 5}])}, .7))])
+    def tool_input(): return pick([{}, {"command": "ls -la"}, {"file_path": "/w/a.go", "x": 1}, {"path": " p ", "paths": ["q", 3]}, "text", None, {"description": "Do <it>"}, {"questions": QUESTIONS["questions"]}, {"command": 5, "notebook_path": "/n"}])
+    names = ["Bash", "Read", "Edit", "mcp__a__b", "AskUserQuestion", "ExitPlanMode", "", "Task"]
+    models = ["claude-opus-5-5", "claude-opus-5-5[1m]", "claude-sonnet-5-5", "opus", ""]
+    def block(): return spoil(pick([{"type": "text", "text": pick(["", "hello", "é\n"])}, {"type": "thinking", "thinking": pick(["", "hm"])}, {"type": "tool_use", "id": pick(ids), "name": pick(names), "input": tool_input()}, {"type": "image"}]))
+    def content(): return pick(["plain", None, "", [{"type": "text", "text": "a"}, {"type": "x"}, {"type": "text", "text": "b"}], [{"type": "text", "text": 5}], {"k": "<v>"}, "out " * 200])
+    def event():
+        i = pick([0, 1, 2])
+        return spoil(pick([
+            {"type": "message_start", "message": maybe({"id": pick(msgs), "usage": usage()})}, {"type": "message_delta", "delta": {"stop_reason": "x"}, "usage": usage()}, {"type": "message_stop"},
+            {"type": "content_block_start", "index": i, "content_block": maybe({"type": pick(["tool_use", "tool_use", "text"]), "id": pick(ids), "name": pick(names)}, .95)},
+            {"type": "content_block_delta", "index": i, "delta": pick([{"type": "text_delta", "text": pick(["", "chunk "])}, {"type": "thinking_delta", "thinking": pick(["", "think "])}, {"type": "input_json_delta", "partial_json": pick(["{\"command\":", "\"ls\"}", "{}", "\\"])}, {"type": "signature_delta"}])},
+            {"type": "content_block_stop", "index": i}]))
+    def line():
+        k = r.random()
+        if k < .36: d = {"type": "stream_event", "event": event()}
+        elif k < .50: d = {"type": "assistant", "message": spoil(maybe({"id": pick(msgs), "content": pick([[block() for _ in range(r.randint(0, 3))], "text"]) if r.random() < .1 else [block() for _ in range(r.randint(0, 3))], "usage": usage()}, .92))}
+        elif k < .62: d = {"type": "user", "message": spoil({"role": "user", "content": pick([[spoil(maybe({"type": "tool_result", "tool_use_id": pick(ids), "content": content(), "is_error": pick([True, False])}, .93)) for _ in range(r.randint(0, 2))], "said"])})}
+        elif k < .68: d = {"type": "control_request", "request_id": pick(["r1", "r2", "r3"]), "request": spoil(maybe({"subtype": pick(["can_use_tool", "can_use_tool", "clarify", "env_request", "odd", ""]), "tool_name": pick(names), "display_name": pick(["", "Nice"]), "tool_use_id": "tu", "input": tool_input(), "title": pick(["", " Title "]), "description": pick(["", "Why"]), "questions": pick([None, [{"question": "Q", "header": pick(["", "H"])}, 5]])}, .8))}
+        elif k < .72: d = {"type": "system", "subtype": pick(["init", "", "status"]), "model": pick(models), "tools": pick([None, ["A"]]), "cwd": pick(["", "/w"])}
+        elif k < .78: d = {"type": "system", "subtype": "compact_boundary", "compact_metadata": pick([{"post_tokens": pick([0, 900, 150000])}, None])}
+        elif k < .82: d = {"type": "rate_limit_event", "rate_limit_info": {"status": pick(["allowed", "rejected", "allowed_warning", "x"]), "rateLimitType": pick(["five_hour", "x"]), "utilization": .5}}
+        elif k < .85: d = {"type": "prompt_suggestion", "suggestion": pick(["Do it", "none", 5])}
+        elif k < .87: d = {"type": "command_lifecycle", "command_uuid": pick(["x", ""]), "state": pick(["queued", "started", "cancelled"])}
+        elif k < .92:
+            c = json.loads(J(CONTEXT)); c = maybe(c, .85); c["autoWindowAhead"] = pick([0, 400000, 900000]); c["autoCompactThreshold"] = pick([0, 167000, 967000]); c["isAutoCompactEnabled"] = pick([True, True, False, None])
+            d = {"type": "control_response", "response": {"subtype": pick(["success", "success", "error"]), "request_id": pick(["ctx_1", "ctx_2", "other", ""]), "response": c}}
+        else: d = result(pick(["success", "success", "interrupted", "error_max_turns"]), **spoil(maybe({"is_error": pick([True, False]), "result": pick(["", "done"]), "error": pick(["", "bad"]), "total_cost_usd": pick([0, .25]), "usage": usage(), "modelUsage": pick([None, {"claude-opus-5-5": {"contextWindow": 200000}}, {"claude-opus-5-5": {"contextWindow": 1000000}, "claude-sonnet-5-5": {"contextWindow": 200000}}])}, .7)))
+        if r.random() < .12: d["parent_tool_use_id"] = "sub"
+        if r.random() < .1: d["session_id"] = pick(["s1", "s2", ""])
+        return J(spoil(d) if r.random() < .3 else d)
+    for n in range(int(os.environ.get("COUNT", "24"))):
+        body = HEAD + "say " + q(J(init(pick(models)))) + "\nuntil=1\nwhile :; do hear; case \"$line\" in *'\"type\":\"user\"'*) break;; esac; done\ncat <<'EOF_LINES'\n" + "\n".join(line() for _ in range(int(os.environ.get("LINES_EACH", "70")))) + "\nEOF_LINES\nexit " + pick(["0", "3"]) + "\n"
+        yield sc("random lines %d" % n, body, [["start"], ["wait", "session_started"], ["send", {"text": "go", "turnId": "T", "messageId": "M"}], ["end"], ["limits"], ["models"]],
+                 request=maybe({**REQ, "promptSuggestions": True, "permissionMode": "supervised"}), files={".claude/settings.json": J(pick([{}, {"autoCompactWindow": "300k"}, {"env": {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "60"}}]))})
+
+if __name__ == "__main__":
+    which = {"claude": claude_scenarios, "claude_fuzz": claude_fuzz}
+    print("[")
+    print(",\n".join(J(s) for s in which[sys.argv[1]]()))
+    print("]")

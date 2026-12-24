@@ -1,0 +1,401 @@
+// Records what the Go package does in the scenarios of scenarios.py: the arguments and stdin a CLI
+// gets, and the events and results the caller gets. See golden/README.md.
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type goldenScenario struct {
+	Name   string            `json:"name"`
+	Driver string            `json:"driver"`
+	Script string            `json:"script"`
+	Files  map[string]string `json:"files"`
+	Config struct {
+		ExtraArgs []string          `json:"extraArgs"`
+		Env       map[string]string `json:"env"`
+		Binary    string            `json:"binary"`
+	} `json:"config"`
+	Request json.RawMessage     `json:"request"`
+	Steps   [][]json.RawMessage `json:"steps"`
+	Golden  *goldenResult       `json:"golden,omitempty"`
+}
+
+type goldenResult struct {
+	Argv    []string `json:"argv"`
+	Stdin   []string `json:"stdin"`
+	Results []string `json:"results"`
+	Events  []string `json:"events"`
+}
+
+var (
+	goldenUUID = regexp.MustCompile(`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
+	goldenTime = regexp.MustCompile(`"(timestamp|createdAt|queuedAt|checkedAt|updatedAt|probedAt|cacheExpires)":"(2[0-9]{3})-[^"]*"`)
+	goldenDur  = regexp.MustCompile(`,"durationMs":[0-9]+`)
+)
+
+func goldenNormal(s, home string) string {
+	s = strings.ReplaceAll(s, home, "@HOME@")
+	s = goldenUUID.ReplaceAllString(s, "<uuid>")
+	s = goldenTime.ReplaceAllString(s, `"$1":"<time>"`)
+	return goldenDur.ReplaceAllString(s, "")
+}
+
+// The package reports what's open at the end in the order of a map. Neighbours of one kind that
+// come from no line are sorted.
+func goldenSort(events []string) {
+	same := func(a, b string) bool {
+		for _, k := range []string{"tool_call_update", "runtime_request"} {
+			p := `{"kind":"` + k + `"`
+			if strings.HasPrefix(a, p) && strings.HasPrefix(b, p) && !strings.Contains(a, `,"raw":`) && !strings.Contains(b, `,"raw":`) {
+				return true
+			}
+		}
+		return false
+	}
+	for i := 0; i < len(events); {
+		j := i + 1
+		for j < len(events) && same(events[i], events[j]) {
+			j++
+		}
+		sort.Strings(events[i:j])
+		i = j
+	}
+}
+
+func goldenLines(path, home string) []string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return []string{}
+	}
+	return strings.Split(strings.TrimSuffix(goldenNormal(string(raw), home), "\n"), "\n")
+}
+
+func goldenRun(t *testing.T, sc goldenScenario) *goldenResult {
+	home, _ := filepath.EvalSymlinks(t.TempDir())
+	at := func(s string) string { return strings.ReplaceAll(s, "@HOME@", home) }
+	must := func(err error) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, body := range sc.Files {
+		p := filepath.Join(home, name)
+		must(os.MkdirAll(filepath.Dir(p), 0o755))
+		must(os.WriteFile(p, []byte(at(body)), 0o644))
+	}
+	bin := filepath.Join(home, "fake")
+	must(os.WriteFile(bin, []byte(sc.Script), 0o755))
+	if sc.Config.Binary != "" {
+		bin = at(sc.Config.Binary)
+	}
+	env := map[string]string{"HOME": home, "LOG": filepath.Join(home, "log")}
+	for k, v := range sc.Config.Env {
+		env[k] = at(v)
+	}
+	var ad ProviderAdapter
+	switch sc.Driver {
+	case "claude":
+		ad = NewClaudeAdapter(ClaudeConfig{BinaryPath: bin, ExtraArgs: sc.Config.ExtraArgs, Env: env, ProbeTimeout: 5 * time.Second})
+	case "codex":
+		ad = NewCodexAdapter(CodexConfig{BinaryPath: bin, ExtraArgs: sc.Config.ExtraArgs, Env: env, ProbeTimeout: 5 * time.Second})
+	case "antigravity":
+		ad = NewAntigravityAdapter(AntigravityConfig{BinaryPath: bin, ExtraArgs: sc.Config.ExtraArgs, Env: env, ProbeTimeout: 5 * time.Second, ModelDiscoveryTimeout: 5 * time.Second})
+	}
+	reg := NewRegistry(ad)
+	ctx := context.Background()
+	out := &goldenResult{Events: []string{}, Results: []string{}}
+	var sess Session
+	ctrl := NewTurnControl(ctx)
+	note := func(what string, err error) {
+		s := what + ": ok"
+		if err != nil {
+			s = what + ": " + err.Error()
+		}
+		out.Results = append(out.Results, goldenNormal(s, home))
+	}
+	next := func() (AgentEvent, bool) {
+		for {
+			select {
+			case ev, ok := <-sess.Events():
+				if !ok {
+					return ev, false
+				}
+				if ev.Kind == EventHeartbeat {
+					continue
+				}
+				b, err := json.Marshal(ev)
+				must(err)
+				out.Events = append(out.Events, goldenNormal(string(b), home))
+				return ev, true
+			case <-time.After(8 * time.Second):
+				t.Fatalf("%s: nothing came after %v", sc.Name, out.Events)
+			}
+		}
+	}
+	for _, step := range sc.Steps {
+		var op string
+		must(json.Unmarshal(step[0], &op))
+		arg := func(i int, into any) { must(json.Unmarshal([]byte(at(string(step[i]))), into)) }
+		switch op {
+		case "start":
+			var req SessionRequest
+			if len(sc.Request) > 0 {
+				must(json.Unmarshal([]byte(at(string(sc.Request))), &req))
+			}
+			s, err := ad.StartSession(ctx, req, ctrl)
+			ctrl.SetKillGrace(300 * time.Millisecond)
+			note("start", err)
+			if err == nil {
+				sess = s
+			}
+		case "wait":
+			var kind string
+			arg(1, &kind)
+			for {
+				ev, ok := next()
+				if !ok {
+					t.Fatalf("%s: ended before %s: %v", sc.Name, kind, out.Events)
+				}
+				if string(ev.Kind) == kind {
+					break
+				}
+			}
+		case "end":
+			for {
+				if _, ok := next(); !ok {
+					break
+				}
+			}
+		case "send":
+			var in TurnInput
+			arg(1, &in)
+			note("send", sess.SendTurn(ctx, in))
+		case "steer":
+			var id, text string
+			var atts []TurnAttachment
+			arg(1, &id)
+			arg(2, &text)
+			if len(step) > 3 {
+				arg(3, &atts)
+			}
+			note("steer", sess.Steer(ctx, id, text, atts))
+		case "stop":
+			note("stop", ctrl.StopTurn(ctx))
+		case "interrupt":
+			note("interrupt", sess.StopTurn(ctx))
+		case "respond":
+			var id string
+			var res map[string]any
+			arg(1, &id)
+			arg(2, &res)
+			note("respond", sess.RespondRequest(ctx, id, res))
+		case "suggest":
+			var on bool
+			arg(1, &on)
+			sess.(PromptSuggestionController).SetPromptSuggestionsEnabled(on)
+		case "settle":
+			time.Sleep(250 * time.Millisecond)
+		case "close":
+			note("close", sess.Close())
+		case "cancel":
+			ctrl.Cancel()
+		case "drain":
+			b, _ := json.Marshal(ctrl.DrainSteers())
+			out.Results = append(out.Results, "drain: "+goldenNormal(string(b), home))
+		case "session":
+			out.Results = append(out.Results, "session: "+goldenNormal(sess.ProviderSessionID(), home))
+		case "probe":
+			info, err := reg.ProbeOne(ctx, ad.DriverID())
+			note("probe", err)
+			b, _ := json.Marshal(info)
+			out.Results = append(out.Results, "probe: "+goldenNormal(string(b), home))
+		case "models":
+			m, err := reg.Models(ctx, ad.DriverID())
+			note("models", err)
+			b, _ := json.Marshal(m)
+			out.Results = append(out.Results, "models: "+goldenNormal(string(b), home))
+		case "limits":
+			b, _ := json.Marshal(reg.RateLimitSnapshot(""))
+			out.Results = append(out.Results, "limits: "+goldenNormal(string(b), home))
+		case "ask_limits":
+			var spawn bool
+			arg(1, &spawn)
+			note("ask_limits", ad.(RateLimitProber).ProbeRateLimits(ctx, spawn))
+		default:
+			t.Fatalf("unknown step %q", op)
+		}
+	}
+	if sess != nil {
+		go func() {
+			for range sess.Events() {
+			}
+		}()
+		_ = sess.Close()
+	}
+	goldenSort(out.Events)
+	out.Argv = goldenLines(filepath.Join(home, "log.args"), home)
+	out.Stdin = goldenLines(filepath.Join(home, "log.in"), home)
+	return out
+}
+
+func TestGoldenRecord(t *testing.T) {
+	path := os.Getenv("GOLDEN")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Skip("set GOLDEN to the scenario file")
+	}
+	var all []goldenScenario
+	if err := json.Unmarshal(raw, &all); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("all", func(t *testing.T) {
+		for i := range all {
+			t.Run(all[i].Name, func(t *testing.T) {
+				t.Parallel()
+				all[i].Golden = goldenRun(t, all[i])
+			})
+		}
+	})
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	fmt.Fprint(f, "[\n")
+	for i, sc := range all {
+		b, _ := json.Marshal(sc)
+		if i > 0 {
+			fmt.Fprint(f, ",\n")
+		}
+		fmt.Fprint(f, string(b))
+	}
+	fmt.Fprint(f, "\n]\n")
+}
+
+// Runs one pure function on a made-up input.
+func pureRun(t *testing.T, fn string, in json.RawMessage) any {
+	into := func(v any) {
+		if err := json.Unmarshal(in, v); err != nil {
+			t.Fatalf("%s %s: %v", fn, in, err)
+		}
+	}
+	switch fn {
+	case "policy":
+		var p struct {
+			Files map[string]string
+			Args  []string
+			Env   map[string]string
+			WS    string
+			Limit int64
+			Model string
+		}
+		into(&p)
+		home := t.TempDir()
+		at := func(s string) string { return strings.ReplaceAll(s, "@HOME@", home) }
+		for name, body := range p.Files {
+			f := filepath.Join(home, name)
+			_ = os.MkdirAll(filepath.Dir(f), 0o755)
+			_ = os.WriteFile(f, []byte(body), 0o644)
+		}
+		env := map[string]string{"HOME": home}
+		for k, v := range p.Env {
+			env[k] = at(v)
+		}
+		st := claudeIdleSettings(at(p.WS), p.Args, env)
+		return []any{st.idle, st.min, st.compactAt(p.Limit, p.Model)}
+	case "suggestion":
+		var s string
+		into(&s)
+		return SanitizePromptSuggestion(s)
+	case "models":
+		var m []claudeWireModel
+		into(&m)
+		models, def, aliases := parseClaudeInitializeModels(m)
+		return []any{models, def, aliases}
+	case "claude_event":
+		u, status, ok := parseClaudeRateLimitEvent(in)
+		return []any{status, ok, u}
+	case "claude_usage":
+		return parseClaudeUsageResponse(in)
+	case "codex_updated":
+		u, ok := parseCodexRateLimitsUpdated(in)
+		return []any{ok, u}
+	case "codex_read":
+		return parseCodexRateLimitsRead(in)
+	case "tool":
+		var p []json.RawMessage
+		into(&p)
+		var name string
+		var input map[string]any
+		_ = json.Unmarshal(p[0], &name)
+		_ = json.Unmarshal(p[1], &input)
+		raw, _ := json.Marshal(input)
+		return []any{classifyToolKind(name), summarizeToolInput(name, input, string(raw)), summarizeToolInput(name, input, ""), extractTouchedPaths(input), asString(input["command"]), asString(input["path"])}
+	case "image":
+		var p []string
+		into(&p)
+		raw := []byte{}
+		for _, r := range p[2] {
+			raw = append(raw, byte(r))
+		}
+		return normalizeImageMediaType(p[0], p[1], raw)
+	case "segments":
+		var p struct {
+			Categories       []claudeContextCategory
+			MessageBreakdown *claudeMessageBreakdown
+		}
+		into(&p)
+		return parseClaudeContextSegments(p.Categories, p.MessageBreakdown)
+	case "tokens":
+		m, ok := parseClaudeUsageMeta(in, 0)
+		return []any{ok, m.Usage, m.PromptTokens, int64(m.CacheTTL)}
+	case "uuid":
+		var s string
+		into(&s)
+		return uuid.Validate(s) == nil
+	}
+	t.Fatalf("unknown function %q", fn)
+	return nil
+}
+
+func TestPureRecord(t *testing.T) {
+	path := os.Getenv("PURE")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Skip("set PURE to the input file")
+	}
+	var all [][]json.RawMessage
+	if err := json.Unmarshal(raw, &all); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	out.WriteString("[\n")
+	for i, c := range all {
+		var fn string
+		_ = json.Unmarshal(c[0], &fn)
+		b, err := json.Marshal(pureRun(t, fn, c[1]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i > 0 {
+			out.WriteString(",\n")
+		}
+		fmt.Fprintf(&out, "[%s,%s,%s]", c[0], c[1], b)
+	}
+	out.WriteString("\n]\n")
+	if err := os.WriteFile(path, []byte(out.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
