@@ -1,0 +1,337 @@
+/// The Overview's state: the thread's children and crew, its todos, and polling its project's pull
+/// requests.
+namespace nova.ui.panes
+
+@derive(Eq)
+pub enum OverviewMsg {
+    /// Opens a tool beside this tab
+    Tool(nova.ui.state.PaneKind),
+    /// Opens a child, a side thread or a crew member
+    Child(str),
+    CaptainIssues,
+    Pull(str),
+    Volume(str),
+    Children { seq: u64, children: Result<Vec<nova.protocol.Thread>, nova.ui.backend.CallError>, crew: Option<Result<Vec<nova.protocol.Thread>, nova.ui.backend.CallError>> },
+    RetryCrew,
+    /// Shows or hides the field for a new todo
+    NewTodo,
+    TodoText(str),
+    AddTodo,
+    CheckTodo { id: str, at: u64, on: bool },
+    DeleteTodo { id: str, at: u64 },
+    TodosSaved(Result<nova.protocol.Thread, nova.ui.backend.CallError>),
+    /// Shows or hides the merged and closed pull requests
+    ToggleClosed,
+    PullsListed { project_id: str, created: u64, reply: Result<nova.protocol.PRListResult, nova.ui.backend.CallError> },
+    Controls(nova.ui.prcontrols.Msg),
+    /// Handled by the area, which keeps every section
+    Artifacts(nova.ui.artifacts.Msg),
+}
+
+@derive(Eq)
+pub enum OverviewJob {
+    /// `crew` asks for a Captain's crew too
+    Children { thread_id: str, seq: u64, crew: bool },
+    SaveTodos { thread_id: str, todos: Vec<nova.protocol.TodoItem> },
+    ListPulls { project_id: str, created: u64 },
+}
+
+/// One Overview tab.
+@derive(std.Default)
+priv struct Overview {
+    loading: bool = false
+    loaded: bool = false
+    /// The threads' revision that `children` and `crew` were fetched at
+    seq: u64 = 0
+    children: Vec<nova.protocol.Thread> = []
+    /// A Captain's crew as this pane fetched it, until the shared roster has it
+    crew: Vec<nova.protocol.Thread> = []
+    crew_loaded: bool = false
+    crew_error: str = ""
+    show_closed: bool = false
+    adding: bool = false
+    todo: str = ""
+    /// Whether it was in view, and polled for pull requests, since it last came into view
+    shown: bool = false
+}
+
+priv const CALL_LIMIT: std.time.Duration = std.time.Duration { ns: 15_000_000_000 }
+
+/// How often an Overview in the active window lists its project's pull requests again, so that
+/// merges made elsewhere show up.
+priv const PULLS_EVERY: i64 = 60_000_000_000
+/// How old the list must be for an Overview that comes into view to fetch it, so that clicking
+/// through threads doesn't run `gh` for each.
+priv const PULLS_RESHOWN: i64 = 15_000_000_000
+
+priv fn is_captain(th: nova.protocol.Thread) -> bool { th.kind == .Captain || th.captain_meta is .Some(_) }
+
+/// How long to wait after a number of failures in a row: 5 s, doubling to 2 minutes.
+priv fn retry_delay(failures: u64) -> i64 {
+    let d: i64 = 5_000_000_000
+    let i: u64 = 1
+    while i < failures && d < 120_000_000_000 { d *= 2; i += 1 }
+    std.num.min(d, 120_000_000_000)
+}
+
+/// When a list of pull requests is next due; at or before `now` means now. `came` is whether the
+/// pane has just come into view.
+priv fn pulls_due(ps: nova.ui.state.PullsSync, now: nova.protocol.Time, came: bool) -> nova.protocol.Time {
+    if ps.retry_at is .Some(at) && now < at { return at }
+    if ps.failures > 0 { return now }
+    let .Some(last) = ps.fetched_at else { return now }
+    if now.sub(last) >= (if came { PULLS_RESHOWN } else { PULLS_EVERY }) { now } else { last.add_nanos(PULLS_EVERY) }
+}
+
+/// The project whose pull requests the thread's Overview polls, or `""` for none.
+priv fn polled_project(app: nova.ui.state.AppState, thread_id: str) -> str {
+    let .Some(th) = app.find_thread(thread_id) else { return "" }
+    if th.project_id == "" || app.is_remote_host(host_of(app, thread_id)) { return "" }
+    let ps = app.pulls_sync(th.project_id)
+    if ps.loading || ps.stopped { return "" }
+    // The first list comes whatever the window's state, since there is nothing to show before it.
+    let first = ps.fetched_at is .None && ps.failures == 0
+    if first || app.focused { th.project_id.clone() } else { "" }
+}
+
+priv fn sync_overview(mut app: nova.ui.state.AppState, mut o: Overview, at: At, mut cx: nova.ui.state.Cx<OverviewMsg, OverviewJob>) {
+    let .Some(th) = app.find_thread(at.thread_id) else { return }
+    if !reads_wait(app, at.thread_id) && !o.loading {
+        let captain = is_captain(th)
+        if !o.loaded || o.seq != app.threads_seq || (captain && !o.crew_loaded && o.crew_error == "") {
+            o.loading = true
+            // The live area keeps the shared roster fresh, so the pane needn't fetch it as well.
+            cx.run(.Children { thread_id: at.thread_id.clone(), seq: app.threads_seq, crew: captain && !app.captain_rosters.has(at.thread_id) })
+        }
+    }
+    let project_id = polled_project(app, at.thread_id)
+    if project_id != "" {
+        let ps = app.pulls_sync(project_id)
+        let due = pulls_due(ps, app.now, !o.shown)
+        o.shown = true
+        if due <= app.now {
+            ps.loading = true
+            app.project_pulls.insert(project_id.clone(), ps)
+            app.touch(.Data)
+            cx.run(.ListPulls { project_id, created: app.pulls_created })
+        }
+    }
+    let owned = linked_pulls_of(app, o, at.thread_id)
+    for x in owned { if is_pull_open(x.pull.state) { nova.ui.prcontrols.load(mut app, if x.owner is .Some(c) { c.id } else { at.thread_id }, x.pull) } }
+}
+
+/// When the Overview next polls, on the clock of `now_ns`.
+priv fn overview_due(app: nova.ui.state.AppState, at: At, now_ns: u64) -> Option<u64> {
+    let project_id = polled_project(app, at.thread_id)
+    if project_id == "" { return .None }
+    let wait = pulls_due(app.pulls_sync(project_id), app.now, false).sub(app.now)
+    .Some(now_ns + std.num.max(wait, 0).to_u64())
+}
+
+priv fn on_overview(mut app: nova.ui.state.AppState, mut o: Overview, at: At, move msg: OverviewMsg, mut cx: nova.ui.state.Cx<OverviewMsg, OverviewJob>) {
+    match move msg {
+        .Tool(kind) => open_beside(mut app, at, nova.ui.state.PaneTab { kind }),
+        .Child(id) => {
+            let th: Option<nova.protocol.Thread> = known_child(app, o, at.thread_id, id)
+            let kind: nova.ui.state.PaneKind = if th is .Some(x) && x.kind == .SideThread { .SideThread } else { .Task }
+            let title = if th is .Some(x) && x.title != "" { x.title.clone() } else { "Task $id" }
+            open_beside(mut app, at, nova.ui.state.PaneTab { kind, title, resource_id: id })
+        },
+        .CaptainIssues => open_beside(mut app, at, nova.ui.state.PaneTab { kind: .CaptainIssues, title: "Captain issues", resource_id: at.thread_id.clone() }),
+        .Pull(id) => {
+            let title = match app.pulls.find_index({ p => p.id == id }) { .Some(i) => "PR #${app.pulls[i].number}", .None => "PR" }
+            open_beside(mut app, at, nova.ui.state.PaneTab { kind: .Pull, title, resource_id: id })
+        },
+        .Volume(id) => open_beside(mut app, at, nova.ui.state.PaneTab { kind: .Files, title: "Files", resource_id: id }),
+        .Children { seq, children, crew } => {
+            o.loading = false
+            o.loaded = true
+            o.seq = seq
+            if children is .Ok(list) { o.children = list.clone() }
+            match crew {
+                .Some(.Ok(list)) => { o.crew = list.clone(); o.crew_error = ""; o.crew_loaded = true },
+                .Some(.Err(e)) => o.crew_error = "$e",
+                .None => if app.captain_rosters.has(at.thread_id) { o.crew_loaded = true; o.crew_error = "" },
+            }
+        },
+        .RetryCrew => { o.crew_error = ""; o.loaded = false },
+        .NewTodo => {
+            o.adding = !o.adding
+            if o.adding && app.pane_place(at.thread_id, .Overview) is .Some(place) { cx.cmds.focus(place.child(at.tab).child("overview").child("scroll").child("todos").child("new").child("text")) }
+        },
+        .TodoText(text) => o.todo = text,
+        .AddTodo => {
+            let title = nova.ui.state.trimmed(o.todo)
+            if title == "" { return }
+            let item = nova.protocol.TodoItem { id: "todo-${app.now.unix_nanos()}", title, status: "pending" }
+            if change_todos(mut app, at.thread_id, mut cx, { mut list => list.push(item.clone()) }) { o.todo = ""; o.adding = false }
+        },
+        .CheckTodo { id, at: i, on } => {
+            let _ = change_todos(mut app, at.thread_id, mut cx) { mut list => if todo_index(list, id, i) is .Some(k) { list[k].status = if on { "completed" } else { "pending" } } }
+        },
+        .DeleteTodo { id, at: i } => {
+            let _ = change_todos(mut app, at.thread_id, mut cx) { mut list => if todo_index(list, id, i) is .Some(k) { let _ = list.try_remove(k) } }
+        },
+        .TodosSaved(reply) => match reply {
+            .Ok(th) => if th.id != "" && th.todos.len() > 0 { let _ = app.update_thread(at.thread_id) { mut x => x.todos = th.todos.clone() } },
+            .Err(.Unavailable) => {},
+            .Err(e) => { let _ = app.toast(.Error, "Failed to save todos", "$e") },
+        },
+        .ToggleClosed => o.show_closed = !o.show_closed,
+        .PullsListed { project_id, created, reply } => pulls_listed(mut app, project_id, created, reply),
+        .Controls(m) => nova.ui.prcontrols.on(mut app, move m),
+        .Artifacts(_) => {},
+    }
+}
+
+/// Where a todo is now: agents rewrite the list, so its place alone could name another one.
+priv fn todo_index(list: [nova.protocol.TodoItem], id: str, at: u64) -> Option<u64> {
+    if at < list.len() && list[at].id == id { return .Some(at) }
+    if id == "" { .None } else { list.find_index({ x => x.id == id }) }
+}
+
+/// Changes the thread's todos here at once, and saves them.
+priv fn change_todos(mut app: nova.ui.state.AppState, thread_id: str, mut cx: nova.ui.state.Cx<OverviewMsg, OverviewJob>, change: |mut Vec<nova.protocol.TodoItem>| -> ()) -> bool {
+    let todos = match app.find_thread(thread_id) { .Some(th) => th.todos.clone(), .None => return false }
+    change(mut todos)
+    let _ = app.update_thread(thread_id) { mut th => th.todos = todos.clone() }
+    cx.run(.SaveTodos { thread_id: thread_id.clone(), todos: move todos })
+    true
+}
+
+priv fn pulls_listed(mut app: nova.ui.state.AppState, project_id: str, created: u64, reply: Result<nova.protocol.PRListResult, nova.ui.backend.CallError>) {
+    let ps = nova.ui.state.PullsSync { loading: false, ..app.pulls_sync(project_id) }
+    match reply {
+        .Err(e) => {
+            // Without `gh`, signed out of it, or without a repository on GitHub, asking again is no use.
+            if e.is_permanent() || (e is .Rpc { code, retryable, .. } && code == "unavailable" && !retryable) { ps.failures = 0; ps.stopped = true }
+            else { ps.failures += 1; ps.retry_at = .Some(app.now.add_nanos(retry_delay(ps.failures))) }
+        },
+        .Ok(r) => {
+            ps.failures = 0
+            // A pull request made meanwhile may be missing from this list. The next one replaces.
+            if created != app.pulls_created { app.merge_pulls(r.pulls.items) }
+            else { app.replace_repo_pulls(project_id, r.pulls.items); ps.stopped = false; ps.fetched_at = .Some(app.now) }
+        },
+    }
+    app.project_pulls.insert(project_id.clone(), ps)
+    app.touch(.Data)
+}
+
+priv fn run_overview(move job: OverviewJob) -> OverviewMsg needs { nova.ui.backend.Backend } {
+    match move job {
+        .Children { thread_id, seq, crew } => {
+            let params = nova.protocol.IDParams { id: thread_id }
+            // Each has a limit of its own, so that slow children can't starve the crew.
+            let r: Result<nova.protocol.ThreadChildrenResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_THREAD_CHILDREN, params, CALL_LIMIT)
+            let children: Result<Vec<nova.protocol.Thread>, nova.ui.backend.CallError> = match r { .Ok(x) => .Ok(x.children.items.clone()), .Err(e) => .Err(e.clone()) }
+            let found: Option<Result<Vec<nova.protocol.Thread>, nova.ui.backend.CallError>> = .None
+            if crew {
+                let r: Result<nova.protocol.ThreadListResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_CAPTAIN_CREW_LIST, params, CALL_LIMIT)
+                found = .Some(match r { .Ok(x) => .Ok(x.threads.items.clone()), .Err(e) => .Err(e.clone()) })
+            }
+            .Children { seq, children, crew: found }
+        },
+        .SaveTodos { thread_id, todos } => {
+            let reply: Result<nova.protocol.Thread, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_THREAD_UPDATE, nova.protocol.ThreadUpdateParams { id: thread_id, todos: .Some(todos) }, CALL_LIMIT)
+            .TodosSaved(reply)
+        },
+        .ListPulls { project_id, created } => {
+            // Limited, so that a `gh` that hangs still leads to another try.
+            let reply: Result<nova.protocol.PRListResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_PR_LIST, nova.protocol.PRListParams { project_id: project_id.clone() }, std.time.seconds(30))
+            .PullsListed { project_id, created, reply }
+        },
+    }
+}
+
+/// The threads under `parent` that aren't archived, by ID. A fetched copy wins over a cached one.
+priv fn children_of(app: nova.ui.state.AppState, o: Overview, parent: str) -> Vec<nova.protocol.Thread> {
+    let out: Vec<nova.protocol.Thread> = []
+    let seen: Set<str> = Set.new()
+    for t in o.children { if t.parent_thread_id == parent { let _ = seen.insert(t.id.clone()); if !t.archived && t.id != parent { out.push(t.clone()) } } }
+    for t in app.subagents { if t.parent_thread_id == parent && seen.insert(t.id.clone()) && fetched(o, t.id) is .None && !t.archived && t.id != parent { out.push(t.clone()) } }
+    for t in app.threads { if t.parent_thread_id == parent && seen.insert(t.id.clone()) && fetched(o, t.id) is .None && !t.archived && t.id != parent { out.push(t.clone()) } }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+priv fn fetched(o: Overview, id: str) -> Option<u64> { o.children.find_index({ t => t.id == id }) }
+
+/// The threads listed under "Subagents & tasks": the direct children but a Captain's crew, which has
+/// a list of its own.
+priv fn subagents_of(app: nova.ui.state.AppState, o: Overview, thread_id: str) -> Vec<nova.protocol.Thread> {
+    let crew: Set<str> = Set.new()
+    if app.find_thread(thread_id) is .Some(th) && th.captain_meta is .Some(m) { for id in m.crew_ids { let _ = crew.insert(id.clone()) } }
+    for t in o.crew { let _ = crew.insert(t.id.clone()) }
+    children_of(app, o, thread_id).filter({ t => !crew.contains(t.id) && t.captain_id != thread_id })
+}
+
+/// A thread that one of the Overview's lists shows.
+priv fn known_child(app: nova.ui.state.AppState, o: Overview, thread_id: str, id: str) -> Option<nova.protocol.Thread> {
+    if fetched(o, id) is .Some(i) { return .Some(o.children[i].clone()) }
+    if app.find_thread(id) is .Some(t) { return .Some(t.to_owned()) }
+    for t in app.captain_rosters.of(thread_id) { if t.id == id { return .Some(t.clone()) } }
+    for t in o.crew { if t.id == id { return .Some(t.clone()) } }
+    .None
+}
+
+/// A Captain's crew. The shared roster is the better one: answers and requests change it in place.
+priv fn crew_of(app: nova.ui.state.AppState, o: Overview, th: nova.protocol.Thread) -> nova.ui.state.Crew {
+    if app.captain_rosters.has(th.id) { app.captain_crew(th) } else { nova.ui.state.resolve_crew(th, o.crew, app.threads) }
+}
+
+/// A pull request on an Overview, and the crew thread that owns it; `.None` for the thread itself.
+@derive(Eq)
+priv struct LinkedPull { pull: nova.protocol.PullRequest, owner: Option<nova.protocol.Thread> = .None }
+
+/// A Captain's direct children and crew, from every list there is: subagents among the crew are only
+/// in the fetched ones. A cached copy wins.
+priv fn pull_owners(app: nova.ui.state.AppState, o: Overview, captain: nova.protocol.Thread) -> Vec<nova.protocol.Thread> {
+    let member: Set<str> = Set.new()
+    if captain.captain_meta is .Some(m) { for id in m.crew_ids { let _ = member.insert(id.clone()) } }
+    for t in o.children { let _ = member.insert(t.id.clone()) }
+    for t in o.crew { let _ = member.insert(t.id.clone()) }
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert("")
+    let _ = seen.insert(captain.id.clone())
+    let out: Vec<nova.protocol.Thread> = []
+    for list in [app.threads.view_of(), o.children.view_of(), o.crew.view_of()] {
+        for t in list {
+            if !seen.contains(t.id) && (member.contains(t.id) || t.parent_thread_id == captain.id || t.captain_id == captain.id) {
+                let _ = seen.insert(t.id.clone())
+                out.push(t.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Whether a pull request is a thread's: the hub linked it there, or it comes from its branch.
+priv fn owns(thread_id: str, branch: str, project_id: str, p: nova.protocol.PullRequest) -> bool {
+    if p.linked_thread_id != "" { return p.linked_thread_id == thread_id }
+    if branch == "" || p.head_branch != branch { return false }
+    p.project_id == "" || project_id == "" || p.project_id == project_id
+}
+
+/// The pull requests of a thread and, for a Captain, its crew: open ones first, then the latest.
+priv fn linked_pulls_of(app: nova.ui.state.AppState, o: Overview, thread_id: str) -> Vec<LinkedPull> {
+    let own = app.find_thread(thread_id)
+    let (branch, project_id) = match own { .Some(t) => (t.branch.clone(), t.project_id.clone()), .None => ("", "") }
+    let crew: Vec<nova.protocol.Thread> = match own { .Some(t) => if is_captain(t) { pull_owners(app, o, t) } else { [] }, .None => [] }
+    let out: Vec<LinkedPull> = []
+    for p in app.pulls {
+        if owns(thread_id, branch, project_id, p) { out.push(LinkedPull { pull: p.clone() }); continue }
+        if crew.find_index({ c => owns(c.id, c.branch, c.project_id, p) }) is .Some(i) { out.push(LinkedPull { pull: p.clone(), owner: .Some(crew[i].clone()) }) }
+    }
+    out.sort_by { a, b =>
+        let (x, y) = (is_pull_open(a.pull.state), is_pull_open(b.pull.state))
+        if x != y { if x { Ordering.Less } else { Ordering.Greater } } else { b.pull.updated_at.cmp(a.pull.updated_at) }
+    }
+    out
+}
+
+/// The volumes of the thread, its project and the user.
+priv fn volumes_of(app: nova.ui.state.AppState, thread_id: str) -> Vec<nova.protocol.DriveVolume> {
+    let project_id = match app.find_thread(thread_id) { .Some(t) => t.project_id.clone(), .None => "" }
+    app.drive_volumes.filter({ x => x.scope_id == thread_id || (project_id != "" && x.scope_id == project_id) || x.scope == .User })
+}

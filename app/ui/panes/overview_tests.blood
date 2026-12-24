@@ -1,0 +1,227 @@
+/// The Overview's lists, and how it polls for pull requests. Ports `overview_*_test.go`.
+namespace nova.ui.panes
+
+priv fn child(id: str, parent: str, archived: bool = false) -> nova.protocol.Thread { nova.protocol.Thread { id: id.clone(), parent_thread_id: parent.clone(), archived } }
+priv fn ids(list: [nova.protocol.Thread]) -> Vec<str> { [t.id.clone() for t in list] }
+
+test "children come from the cache and the hub, the hub's copy first, without archived ones" {
+    let app = nova.ui.state.AppState.new()
+    app.threads = [child("p", ""), child("live-cached", "p"), child("archived-cached", "p", true), child("unarchived", "p", true), child("other", "elsewhere")]
+    let o = Overview { children: [child("live-fetched", "p"), child("archived-fetched", "p", true), child("unarchived", "p"), child("grand", "live-fetched"), child("grand-archived", "live-fetched", true)] }
+    assert ids(subagents_of(app, o, "p")) == ["live-cached", "live-fetched", "unarchived"]
+    assert ids(children_of(app, o, "live-fetched")) == ["grand"]
+    app.threads = [child("a", "p", true)]
+    assert subagents_of(app, Overview { children: [child("b", "p", true)] }, "p").is_empty()
+}
+
+test "a Captain's crew isn't among its subagents" {
+    let app = nova.ui.state.AppState.new()
+    app.threads = [
+        nova.protocol.Thread { id: "cap", kind: .Captain, captain_meta: .Some(nova.protocol.CaptainMeta { crew_ids: ["named"] }) }
+        child("side", "cap"), child("named", "cap"), nova.protocol.Thread { captain_id: "cap", ..child("by-captain", "cap") }
+    ]
+    let o = Overview { children: [child("in-roster", "cap"), child("task", "cap")], crew: [child("in-roster", "")] }
+    assert ids(subagents_of(app, o, "cap")) == ["side", "task"]
+}
+
+priv fn branch(id: str, branch: str) -> nova.protocol.Thread { nova.protocol.Thread { branch: branch.clone(), ..thread(id) } }
+
+priv fn pull(number: i64, state: nova.protocol.PullState, branch: str, linked: str, age: i64) -> nova.protocol.PullRequest {
+    nova.protocol.PullRequest { id: "r#$number", number, title: "Change", state: state.clone(), head_branch: branch.clone(), linked_thread_id: linked.clone(), project_id: "proj", updated_at: nova.protocol.Time.from_unix(1_796_000_000 - age) }
+}
+
+priv fn crew_app() -> nova.ui.state.AppState {
+    let app = nova.ui.state.AppState.new()
+    app.threads = [
+        nova.protocol.Thread { kind: .Captain, captain_meta: .Some(nova.protocol.CaptainMeta { crew_ids: ["listed"] }), ..branch("cap", "captain") }
+        nova.protocol.Thread { captain_id: "cap", ..branch("steer", "51-steer") }
+        branch("listed", "60-listed")
+        nova.protocol.Thread { parent_thread_id: "cap", ..branch("child", "61-child") }
+        branch("stranger", "70-stranger")
+    ]
+    app.pulls = [
+        // The hub linked it by its commit; its branch has another name than the thread's.
+        pull(51, .Open, "fix/steer", "steer", 10_800), pull(60, .Merged, "60-listed", "", 0), pull(61, .Draft, "61-child", "", 3600)
+        pull(70, .Open, "70-stranger", "stranger", 0)
+        nova.protocol.PullRequest { id: "other#9", project_id: "proj-other", ..pull(9, .Open, "60-listed", "", 0) }
+    ]
+    app
+}
+
+priv fn numbers(list: [LinkedPull]) -> Vec<i64> { [x.pull.number for x in list] }
+
+test "a Captain sees its crew's pull requests, open ones first; the others see their own" {
+    let app = crew_app()
+    let all = linked_pulls_of(app, Overview {}, "cap")
+    assert numbers(all) == [61, 51, 60]
+    assert all[1].owner is .Some(th) && th.id == "steer"
+    assert numbers(linked_pulls_of(app, Overview {}, "steer")) == [51]
+    assert numbers(linked_pulls_of(app, Overview {}, "stranger")) == [70]
+    // A link counts for more than the name of a branch.
+    app.pulls[3].head_branch = "60-listed"
+    assert numbers(linked_pulls_of(app, Overview {}, "cap")) == [61, 51, 60]
+}
+
+test "crew that only the roster and the hub's children know own pull requests too" {
+    let app = crew_app()
+    app.threads.retain({ t => t.id == "cap" || t.id == "stranger" })
+    let o = Overview { children: [nova.protocol.Thread { parent_thread_id: "cap", ..branch("child", "61-child") }], crew: [branch("steer", "51-steer"), branch("listed", "60-listed")] }
+    assert numbers(linked_pulls_of(app, o, "cap")) == [61, 51, 60]
+}
+
+test "retries wait 5 seconds, and twice as long each time up to 2 minutes" {
+    let s: i64 = 1_000_000_000
+    assert retry_delay(1) == 5 * s && retry_delay(2) == 10 * s && retry_delay(3) == 20 * s && retry_delay(10) == 120 * s
+}
+
+priv fn feature(state: nova.protocol.PullState) -> nova.protocol.PRListResult {
+    nova.protocol.PRListResult { pulls: nova.protocol.List { items: [nova.protocol.PullRequest { repo_full_name: "o/r", ..pull(7, state, "", "t1", 0) }] } }
+}
+
+/// How often the hub was asked for the list.
+priv fn lists() -> u64 needs { nova.ui.backend.Scripted } {
+    let n: u64 = 0
+    for c in nova.ui.backend.Scripted.calls() { if c.method == nova.protocol.METHOD_PR_LIST { n += 1 } }
+    n
+}
+
+test "a visible Overview lists every minute, and one shown again after 15 seconds" {
+    provide { nova.ui.backend.Backend.Memory } {
+        nova.ui.backend.answer(nova.protocol.METHOD_PR_LIST, feature(.Open))
+        let b = bench([thread("t1"), thread("t2")])
+        b.work()
+        assert lists() == 1 && numbers(linked_pulls_of(b.app, Overview {}, "t1")) == [7]
+        assert b.due() == .Some(b.now_ns + 60_000_000_000)
+        b.wait(59)
+        b.work()
+        assert lists() == 1
+        b.wait(1)
+        b.work()
+        assert lists() == 2
+        // Hidden, it doesn't.
+        b.show("tab-files")
+        assert b.due() is .None
+        b.wait(10)
+        b.show("tab-overview")
+        b.work()
+        assert lists() == 2
+        b.show("tab-files")
+        b.wait(5)
+        b.show("tab-overview")
+        b.work()
+        assert lists() == 3
+        // Another thread of the project shares the list.
+        b.app.open_thread("t2")
+        b.sync()
+        b.work()
+        assert lists() == 3
+    }
+}
+
+test "only the first list comes while the window is in the back" {
+    provide { nova.ui.backend.Backend.Memory } {
+        nova.ui.backend.refuse(nova.protocol.METHOD_PR_LIST, .Rpc { code: "unavailable", message: "gh down", retryable: true })
+        let b = bench([])
+        b.app.focused = false
+        b.app.threads = [thread("t1")]
+        b.app.open_thread("t1")
+        b.sync()
+        assert no_pulls_text(b.app, "t1") == "Loading pull requests…"
+        b.work()
+        assert lists() == 1 && no_pulls_text(b.app, "t1") == "Couldn't load pull requests." && b.due() is .None
+        b.wait(600)
+        b.work()
+        assert lists() == 1
+        b.app.focused = true
+        b.sync()
+        b.work()
+        assert lists() == 2 && b.due() == .Some(b.now_ns + 10_000_000_000)
+    }
+}
+
+test "an error that asking again can't fix ends the polling" {
+    for code in ["unauthorized", "unavailable"] {
+        provide { nova.ui.backend.Backend.Memory } {
+            nova.ui.backend.refuse(nova.protocol.METHOD_PR_LIST, .Rpc { code: code.clone(), message: "no" })
+            let b = bench([thread("t1")])
+            b.work()
+            b.wait(3600)
+            b.show("tab-files")
+            b.show("tab-overview")
+            b.work()
+            assert lists() == 1 && b.due() is .None
+        }
+    }
+}
+
+test "a pull request made while the list was on its way stays, and a fresh list follows" {
+    provide { nova.ui.backend.Backend.Memory } {
+        nova.ui.backend.answer(nova.protocol.METHOD_PR_LIST, feature(.Open))
+        let b = bench([thread("t1")])
+        b.app.add_created_pull(nova.protocol.PullRequest { repo_full_name: "o/r", ..pull(8, .Open, "", "t1", 0) })
+        let jobs = std.mem.replace(mut b.jobs, [])
+        for j in jobs { b.send(run(j.clone())) }
+        assert b.app.pulls.len() == 2
+        b.work()
+        assert lists() == 2 && numbers(linked_pulls_of(b.app, Overview {}, "t1")) == [7]
+    }
+}
+
+test "todos change at once and are saved, the last one's removal too" {
+    provide { nova.ui.backend.Backend.Memory } {
+        let b = bench([nova.protocol.Thread { todos: [nova.protocol.TodoItem { id: "a", title: "One", status: "pending" }], ..thread("t1") }])
+        let at = b.overview()
+        b.send(.Overview { at: at.clone(), msg: .CheckTodo { id: "a", at: 0, on: true } })
+        assert b.app.threads[0].todos[0].status == "completed"
+        b.send(.Overview { at: at.clone(), msg: .NewTodo })
+        b.send(.Overview { at: at.clone(), msg: .TodoText("  Two ") })
+        b.send(.Overview { at: at.clone(), msg: .AddTodo })
+        assert b.app.threads[0].todos.len() == 2 && b.app.threads[0].todos[1].title == "Two"
+        // The agent has reordered them meanwhile.
+        b.send(.Overview { at: at.clone(), msg: .DeleteTodo { id: "a", at: 1 } })
+        assert b.app.threads[0].todos.len() == 1 && b.app.threads[0].todos[0].title == "Two"
+        let last = b.app.threads[0].todos[0].id.clone()
+        b.send(.Overview { at, msg: .DeleteTodo { id: last, at: 0 } })
+        nova.ui.backend.refuse(nova.protocol.METHOD_THREAD_UPDATE, .Lost { message: "gone" })
+        b.work()
+        let saved = nova.ui.backend.Scripted.calls().filter({ c => c.method == nova.protocol.METHOD_THREAD_UPDATE })
+        assert saved.len() == 4 && saved[3].params.text().contains("\"todos\":[]")
+        assert b.app.toasts.len() > 0 && b.app.toasts[0].title == "Failed to save todos"
+    }
+}
+
+test "a Captain's crew is fetched unless the shared roster has it, and a failure can be retried" {
+    provide { nova.ui.backend.Backend.Memory } {
+        let cap = nova.protocol.Thread { kind: .Captain, captain_meta: .Some(nova.protocol.CaptainMeta { crew_ids: ["a", "b"] }), ..thread("cap") }
+        nova.ui.backend.answer(nova.protocol.METHOD_THREAD_CHILDREN, nova.protocol.ThreadChildrenResult {})
+        nova.ui.backend.refuse(nova.protocol.METHOD_CAPTAIN_CREW_LIST, .Lost { message: "gone" })
+        nova.ui.backend.answer(nova.protocol.METHOD_CAPTAIN_CREW_LIST, nova.protocol.ThreadListResult { threads: nova.protocol.List { items: [thread("a"), thread("b")] } })
+        let b = bench([cap.clone()])
+        b.work()
+        let o = b.s.overviews.get_cloned_str(b.overview().key()) ?? Overview {}
+        assert o.crew_error == "gone" && !o.crew_loaded
+        b.send(.Overview { at: b.overview(), msg: .RetryCrew })
+        b.work()
+        let o = b.s.overviews.get_cloned_str(b.overview().key()) ?? Overview {}
+        assert o.crew_loaded && ids(crew_of(b.app, o, cap).members) == ["a", "b"]
+        let asked = nova.ui.backend.Scripted.calls().filter({ c => c.method == nova.protocol.METHOD_CAPTAIN_CREW_LIST }).len()
+        b.app.captain_rosters.put("cap", [thread("a")])
+        b.app.threads_seq += 1
+        b.app.touch(.Threads)
+        b.sync()
+        b.work()
+        assert nova.ui.backend.Scripted.calls().filter({ c => c.method == nova.protocol.METHOD_CAPTAIN_CREW_LIST }).len() == asked
+    }
+}
+
+test "rows open beside the Overview, and a closed tab is forgotten" {
+    let b = bench([thread("t1"), nova.protocol.Thread { kind: .SideThread, parent_thread_id: "t1", ..thread("side-1") }])
+    let at = b.overview()
+    b.send(.Overview { at: at.clone(), msg: .Child("side-1") })
+    let l = b.app.layout("t1")
+    assert l.pane("side") is .Some(p) && p.tabs[p.tabs.len() - 1].kind == .SideThread && p.tabs[p.tabs.len() - 1].resource_id == "side-1"
+    assert b.s.overviews.len() == 1
+    let _ = b.app.close_pane_tab("t1", "side", "tab-overview")
+    b.sync()
+    assert b.s.overviews.len() == 0
+}
