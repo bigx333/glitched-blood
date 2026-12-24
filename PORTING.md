@@ -23,6 +23,14 @@ Goal: the same product. Same UI, same wire protocol, same database, same CLI and
    - Blood refuses to run if any package in the workspace fails to load, even one you don't name. So build, check and test in a private copy: `cd "$(tools/scratch.sh <area> <your paths>)"`. It holds everyone's committed code plus your live files; rerun it after each edit. Edit and commit in the shared checkout only.
    - `workspace.blood` finds new packages by itself. `package.lock` should not need changes.
 
+## Traps we have hit
+
+- A channel closes when its last `sink()` is released. Whoever reads from a changing set of senders holds a sink of its own, or it goes deaf when the last sender leaves.
+- `blood check` can pass where `blood build` refuses (`unsupported ownership: UseUninit`), for example with two `fork` sites in one function and a layer that holds state. Build a small program with your layers now and then.
+- Looking at shared state, then clearing a flag in a second locked step, loses whatever arrives in between. Do both under one lock, or look again after clearing.
+- A blocked task holds a thread, and there are 16 per core. One task owns many sockets, processes or sessions; don't give each its own waiting task.
+- A cancelled task can't write to the store. Work that must finish runs detached from its caller.
+
 ## Layout
 
 One package per directory, `Package { name: "nova.<name>" }`, namespace `nova.<name>`, dependencies as plain workspace `Dep`s. Any `Dep` that leads to a package with C code (`ui`, `ui.desktop`, `pty`, our own `ffi` packages) needs `allow_ffi: true`; leaving it out breaks that package for everyone.
