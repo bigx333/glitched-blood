@@ -497,6 +497,81 @@ static int secure_real(void) {
     return key && on && off && again && hidden ? 0 : 1;
 }
 
+// ---- Resizing by an edge ------------------------------------------------------------------------
+
+// Posts a left button event at `p` on the screen.
+static void post_screen(NSWindow *win, NSEventType type, NSPoint p, NSEventModifierFlags flags) {
+    [NSApp postEvent:[NSEvent mouseEventWithType:type location:[win convertPointFromScreen:p] modifierFlags:flags
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:win.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1.0f] atStart:NO];
+}
+
+// One turn of an app's loop: the size it hears, or zeros, having drawn a frame of that size.
+static NSSize resize_turn(uint64_t host) {
+    HostEvent evs[32];
+    NSSize got = NSZeroSize;
+    uint64_t n = blood_ui_poll(host, 5, evs, 32);
+    for (uint64_t i = 0; i < n; i++) if (evs[i].kind == 2u) got = NSMakeSize(evs[i].a / 16.0, evs[i].b / 16.0);
+    if (got.width > 0.0) {
+        QuadInst q[2] = { { .rect = { 0, 0, (float)got.width, (float)got.height }, .fill = { .02f, .05f, .2f, 1 } },
+                          { .rect = { (float)got.width - 40, (float)got.height - 40, 40, 40 }, .fill = { 1, .4f, .1f, 1 } } };
+        (void)blood_ui_present_frame(host, q, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0, 0);
+    }
+    return got;
+}
+
+// Shows a window, never in front of the app in use, and drags its edges: `nova_smoke --resize [ms]`,
+// waiting `ms` at each step to be looked at. AppKit follows no edge of a hidden window.
+static bool resize_real(int ms) {
+    uint64_t host = open_hidden(400, 300);
+    CHECK(host != 0u, "open");
+    CHECK(blood_ui_set_min_size(host, 300, 200) == 1u, "min size");
+    NSWindow *win = window_of(host);
+    NSRect vis = NSScreen.mainScreen.visibleFrame;
+    [win setFrame:NSMakeRect(NSMinX(vis) + 200, NSMinY(vis) + 200, 400, 300) display:YES];
+    [win orderFrontRegardless];
+    for (int i = 0; i < 10; i++) (void)resize_turn(host);
+    struct { NSPoint grab, by; NSEventModifierFlags flags; NSRect want; const char *name; } drags[] = {
+        { { 399, 1 }, { 50, -30 }, 0, { { 0, -30 }, { 450, 330 } }, "bottom right" },
+        { { 1, 150 }, { -40, 25 }, 0, { { -40, 0 }, { 440, 300 } }, "left" },
+        { { 200, 299 }, { 9, 45 }, 0, { { 0, 0 }, { 400, 345 } }, "top" },
+        { { 399, 150 }, { -900, 0 }, 0, { { 0, 0 }, { 300, 300 } }, "right, past the least" },
+        { { 1, 150 }, { 900, 0 }, 0, { { 100, 0 }, { 300, 300 } }, "left, past the least" },
+        { { 399, 150 }, { 30, 0 }, NSEventModifierFlagOption, { { -30, 0 }, { 460, 300 } }, "right with Option" },
+    };
+    for (size_t d = 0; d < sizeof(drags) / sizeof(drags[0]); d++) {
+        NSRect f = NSMakeRect(NSMinX(vis) + 200, NSMinY(vis) + 200, 400, 300);
+        [win setFrame:f display:YES];
+        for (int i = 0; i < 6; i++) (void)resize_turn(host);
+        NSPoint at = NSMakePoint(f.origin.x + drags[d].grab.x, f.origin.y + drags[d].grab.y);
+        post_screen(win, NSEventTypeLeftMouseDown, at, drags[d].flags);
+        for (int i = 0; i < 4; i++) (void)resize_turn(host);
+        // Each step of the drag is a turn of its own, that hears the size and draws it.
+        int heard = 0;
+        for (int step = 1; step <= 5; step++) {
+            post_screen(win, NSEventTypeLeftMouseDragged, NSMakePoint(at.x + drags[d].by.x * step / 5, at.y + drags[d].by.y * step / 5), drags[d].flags);
+            NSSize got = NSZeroSize;
+            for (int i = 0; i < 4 && got.width == 0.0; i++) got = resize_turn(host);
+            if (got.width > 0.0) {
+                heard++;
+                CHECK(NSEqualSizes(got, win.frame.size), "%s: heard %s of %s", drags[d].name, NSStringFromSize(got).UTF8String, NSStringFromSize(win.frame.size).UTF8String);
+            }
+            if (ms > 0) CFRunLoopRunInMode(kCFRunLoopDefaultMode, ms / 1000.0, false);
+        }
+        NSRect want = NSOffsetRect(drags[d].want, f.origin.x, f.origin.y);
+        CHECK(NSEqualRects(win.frame, want), "%s: %s, not %s", drags[d].name, NSStringFromRect(win.frame).UTF8String, NSStringFromRect(want).UTF8String);
+        CHECK(heard >= 1 && (d > 2 || heard == 5), "%s: heard %d sizes", drags[d].name, heard);
+        post_screen(win, NSEventTypeLeftMouseUp, NSMakePoint(at.x + drags[d].by.x, at.y + drags[d].by.y), drags[d].flags);
+        for (int i = 0; i < 4; i++) (void)resize_turn(host);
+        // Let go, it no longer follows, and the next press is an ordinary one.
+        post_screen(win, NSEventTypeLeftMouseDragged, NSMakePoint(at.x + 120, at.y + 80), 0);
+        for (int i = 0; i < 4; i++) (void)resize_turn(host);
+        CHECK(NSEqualRects(win.frame, want) && !win.inLiveResize, "%s: after letting go: %s", drags[d].name, NSStringFromRect(win.frame).UTF8String);
+    }
+    blood_ui_close(host);
+    printf("resize=ok\n");
+    return true;
+}
+
 static int second_instance(const char *name) {
     NSMutableData *args = [NSMutableData data];
     put_u32(args, 2);
@@ -521,6 +596,7 @@ int main(int argc, char **argv) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         if (argc == 2 && strcmp(argv[1], "--secure-exit") == 0) return secure_exit();
+        if (argc >= 2 && strcmp(argv[1], "--resize") == 0) return resize_real(argc > 2 ? atoi(argv[2]) : 0) ? 0 : 1;
         if (argc == 2 && strcmp(argv[1], "--secure-real") == 0) return secure_real();
         bool ok = check_pointer();
         ok = check_text_style() && ok;

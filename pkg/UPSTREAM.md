@@ -107,10 +107,16 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - `Reply.Note(msg)` on a `Down`: the app hears of the press, and it is routed again past what the app then took away. Hooks: the variant and `INPUT_REPLY_NOTE` in `ui/view.blood`; `press_again`, `InputDriver.noted` and the two `Down` arms of `AfterInputProbe` in `ui/step.blood`; `Routing.past_retired`, read by `Scene.pick` and `pick_input_below` in `ui/routing/routes.blood` and cleared in `step_begin`.
 - A node marked `View.decorative` is no Tab stop: `has_decorative_mark` in `ui/routing/projection.blood`, asked in `push_region`.
 
+### ui: windows resized from the app's own loop (macOS)
+
+- New: `ui/mac/resize_mac.inc`. AppKit follows a dragged edge in a loop of its own, where a view can be laid out again but not drawn anew. `resize_begin` ends that loop as it starts, with a release posted ahead of the real events, and `resize_event` and `resize_apply` follow the drag from `blood_ui_poll`. Upstream's live relayout still serves resizes that don't start with a press on an edge.
+- Hook, `ui/mac/shell_mac.m`: `viewWillStartLiveResize`, the first branch of the mouse dispatch and the end of its loop in `blood_ui_poll_impl`.
+- `nova_smoke --resize [ms]`, by hand, shows a window behind the app in use and drags its edges with events of its own.
+
 ### ui.app: other packages may depend on it
 
 - Hook: `ffi: Ffi {}` in `ui/app/package.blood`, without which its tests are refused as soon as a package depends on it (a dependent then needs `allow_ffi: true`), and `main` in `ui/app/guide_tests.blood` needs `ui.WindowHost` instead of providing it.
 
-### Known upstream test failure here
+### Files kept for upstream's tests
 
-`ui.rounded_clip_tests.rounded_clip_abi_nested_hit_and_metal` reads `tools/ui-preview/build.sh`, which we don't vendor.
+- `tools/ui-preview/build.sh`, unchanged from `v0.0.22`: `ui/rounded_clip_tests.blood` reads it. The preview itself isn't vendored.

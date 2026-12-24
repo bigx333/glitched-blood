@@ -1174,6 +1174,7 @@ static inline const UiOverlayRect *shell_overlay_rects_locked(const MacShell *s)
 
 #include "surface_order_mac.inc"
 #include "secure_mac.inc"
+#include "resize_mac.inc"
 
 static bool shell_overlay_has_hits(MacShell *s) {
     if (!s) return false;
@@ -1445,8 +1446,13 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
 
 - (void)viewWillStartLiveResize {
     [super viewWillStartLiveResize];
-    BORROW_SHELL(s, self.shellHandle);
-    if (s) s->in_live_resize = true;
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (!s) return;
+        s->in_live_resize = true;
+        if (s->is_panel) return;
+    }
+    resize_begin(self.shellHandle, self.window);
 }
 
 - (void)viewDidEndLiveResize {
@@ -2944,7 +2950,9 @@ static uint64_t blood_ui_poll_impl(
                     double inv_ui = (dst->ui_scale > 0.0f) ? (1.0 / (double)dst->ui_scale) : 1.0;
                     bool has_sibling = shell_has_sibling_above_metal(dst);
                     bool overlay_active = dst->overlay_metal_view && !dst->overlay_metal_view.isHidden;
-                    if (shell_alt_button(dst, e) != 0u && shell_route_alt_button(dst, e, has_sibling, overlay_active)) {
+                    if (resize_event(dst_handle, e)) {
+                        // Applied once the loop below has seen every event.
+                    } else if (shell_alt_button(dst, e) != 0u && shell_route_alt_button(dst, e, has_sibling, overlay_active)) {
                         if (t == NSEventTypeRightMouseDown || t == NSEventTypeOtherMouseDown || t == NSEventTypeLeftMouseDown) {
                             NSWindow *win = dst->window;
                             NSView *mv = dst->metal_view;
@@ -3240,6 +3248,7 @@ static uint64_t blood_ui_poll_impl(
             }
             e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
         }
+        resize_apply();
         [NSApp updateWindows];
     }
 
