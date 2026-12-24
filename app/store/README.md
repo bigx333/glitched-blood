@@ -32,11 +32,15 @@ A package that depends on this one needs `allow_ffi: true` on its `Dep`, and `ff
 | `artifact_files.blood`, `artifact_duration.blood` | Drop directories, safe reads, validation, recording lengths |
 | `settings.blood` | Raw settings by key |
 | `launches.blood` | Launches. The example to copy for a model file |
+| `threads.blood`, `captains.blood`, `folders.blood` | Threads and forks, captains and crew, folders and tags |
+| `runs.blood`, `messages.blood`, `turn_items.blood`, `requests.blood`, `queue.blood`, `checkpoints.blood`, `reply_actions.blood` | What a thread's turns leave behind |
+| `subagents.blood`, `subagent_peers.blood` | Subagent drafts, trees and reports, and those that run on another host |
 | `hosts.blood` | Hosts, remote tokens, pairing codes, sandboxes |
 | `drive.blood`, `attachments.blood`, `memory.blood` | Versioned volumes, attachment metadata, memory topics |
 | `accountpool.blood` | Pool accounts, quotas, affinity and configuration. Never credentials: `app/accountpool` has those |
 | `pr_autopilot.blood`, `visuals.blood` | A thread's pull request, and its published visuals |
 | `artifacts.blood` | Thread artifacts: saving, scanning, serving, deleting |
+| `probe/threads/` | `compare.sh`: random scripts of the calls on threads and subagents here and in the original, comparing results and rows |
 | `probe/services/` | `compare.sh`: the same calls on those six areas here and in the original, comparing results, rows and files |
 | `probe/` | `store-probe` and `compare.sh`, which checks the store against `reference/nova-go` |
 
