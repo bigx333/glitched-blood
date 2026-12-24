@@ -1,0 +1,116 @@
+/// Going on in a new assistant message, so that the conversation keeps its order: below a message the
+/// user steered, or below a card that landed while the agent spoke.
+namespace nova.orchestrator
+
+/// A card landed in the thread at `at`: the next output goes below it. `run_id` is the card's run, and
+/// a card of another run than the active one doesn't count.
+priv fn mark_interleaved(c: Core, thread_id: str, run_id: str, at: nova.protocol.Time) {
+    c.state.with { mut st =>
+        let .Some(i) = current_index(st, thread_id) else { return }
+        if st.sessions[i].run_id.is_empty() || (!run_id.is_empty() && run_id != st.sessions[i].run_id) { return }
+        st.sessions[i].split_before_output = true
+        if at.after(st.sessions[i].interleaved_at) { st.sessions[i].interleaved_at = at }
+    }
+}
+
+/// Runs before output is recorded. Call it only for output that isn't empty, or it would leave an
+/// empty message.
+priv fn split_below_card(c: Core, sid: u64, secrets: Map<str, str>) needs { Deps } {
+    let due = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<(ActiveSession, bool)>.None }
+        if !st.sessions[i].split_before_output { return .None }
+        let s = st.sessions[i].clone()
+        st.sessions[i].split_before_output = false
+        st.sessions[i].interleaved_at = nova.protocol.Time {}
+        if s.run_id.is_empty() || s.message_id.is_empty() { return .None }
+        // Text held back doesn't count: it may be the start of a secret, and goes to the next message.
+        let empty = s.text.is_empty() && s.reasoning.is_empty() && s.message_items == 0
+        .Some((s, empty))
+    }
+    let .Some((s, empty)) = due else { return }
+    let at = nova.store.now()
+    if !s.interleaved_at.is_zero() && !at.after(s.interleaved_at) { at = s.interleaved_at.add_nanos(1) }
+    if empty { move_message(s, at); return }
+    let next = (try streaming_message(s, s.run_id, at)).ok()
+    let .Some(next_id) = next else { return }
+    let done = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<(str, str)>.None }
+        if st.sessions[i].run_id != s.run_id || st.sessions[i].message_id != s.message_id { return .None }
+        .Some(turn_page(mut st.sessions[i], next_id, at))
+    }
+    let .Some((text, reasoning)) = done else {
+        // The turn settled meanwhile.
+        let _ = try nova.store.write(sql"DELETE FROM messages WHERE id = $next_id")
+        return
+    }
+    save_output(s, s.message_id, "complete", nova.secrets.redact(text, secrets), nova.secrets.redact(reasoning, secrets), .None)
+    send_text(s, s.message_id, "", at)
+    hint_split(s, next_id)
+}
+
+/// Makes `next_id` the message that streams, and gives what the last one had.
+priv fn turn_page(mut s: ActiveSession, next_id: str, at: nova.protocol.Time) -> (str, str) {
+    let out = (std.mem.replace<str>(mut s.text, ""), std.mem.replace<str>(mut s.reasoning, ""))
+    s.message_id = next_id.clone()
+    s.message_items = 0
+    s.last_flush = at
+    out
+}
+
+priv fn hint_split(s: ActiveSession, next_id: str) needs { Deps } {
+    let scopes = scopes_of("", s.thread_id, s.run_id)
+    hint(nova.protocol.TABLE_MESSAGES, .Update, s.message_id, scopes)
+    hint(nova.protocol.TABLE_MESSAGES, .Insert, next_id, scopes)
+}
+
+/// Moves a message nothing has streamed into to `at`.
+priv fn move_message(s: ActiveSession, at: nova.protocol.Time) needs { Deps } {
+    let ns = at.unix_nanos()
+    if (try nova.store.write(sql"UPDATE messages SET created_at = $ns, updated_at = $ns WHERE id = ${s.message_id}")) is .Ok(_) {
+        hint(nova.protocol.TABLE_MESSAGES, .Update, s.message_id, scopes_of("", s.thread_id, s.run_id))
+    }
+}
+
+/// The provider has taken a steer: what follows answers it, in a message below the user's. Items keep
+/// the message they were opened under.
+priv fn split_at_steer(c: Core, sid: u64, steer_id: str, secrets: Map<str, str>) needs { Deps } {
+    let at = nova.store.now()
+    let due = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<(ActiveSession, bool)>.None }
+        let s = st.sessions[i].clone()
+        let only_notification = s.notification_steers.contains(steer_id) && !s.pending_split
+        if only_notification || s.run_id.is_empty() || s.message_id.is_empty() || s.split_steers.contains(steer_id) {
+            let latest = if s.pending_steers.is_empty() { "" } else { s.pending_steers[s.pending_steers.len() - 1].clone() }
+            if latest == steer_id && !s.pending_split { clear_pending_steers(mut st.sessions[i]) }
+            return .None
+        }
+        // The other waiting steers get the same reply.
+        mark_answered(mut st.sessions[i], steer_id)
+        clear_pending_steers(mut st.sessions[i])
+        let empty = s.text.is_empty() && s.reasoning.is_empty() && s.text_held.is_empty() && s.reasoning_held.is_empty() && s.message_items == 0
+        .Some((s, empty))
+    }
+    let .Some((s, empty)) = due else { return }
+    if empty { move_message(s, at); return }
+    let next = (try streaming_message(s, s.run_id, at)).ok()
+    let .Some(next_id) = next else { return }
+    let done = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<(str, str, str, str)>.None }
+        if st.sessions[i].run_id != s.run_id || st.sessions[i].message_id != s.message_id { return .None }
+        let tail = nova.secrets.redact(std.mem.replace<str>(mut st.sessions[i].text_held, ""), secrets)
+        let reasoning_tail = nova.secrets.redact(std.mem.replace<str>(mut st.sessions[i].reasoning_held, ""), secrets)
+        st.sessions[i].split_before_output = false
+        st.sessions[i].interleaved_at = nova.protocol.Time {}
+        let (text, reasoning) = turn_page(mut st.sessions[i], next_id, at)
+        .Some(("$text$tail", "$reasoning$reasoning_tail", tail, reasoning_tail))
+    }
+    let .Some((text, reasoning, tail, reasoning_tail)) = done else {
+        // The turn settled meanwhile, and the reply has nowhere to go.
+        delete_message(s.thread_id, s.run_id, next_id)
+        return
+    }
+    save_output(s, s.message_id, "complete", nova.secrets.redact(text, secrets), nova.secrets.redact(reasoning, secrets), .None)
+    if !reasoning_tail.is_empty() { send_reasoning(s, s.message_id, reasoning_tail, at) }
+    send_text(s, s.message_id, tail, at)
+    hint_split(s, next_id)
+}

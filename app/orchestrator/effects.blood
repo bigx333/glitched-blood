@@ -1,0 +1,165 @@
+/// Side effects a commit leaves in the outbox: talking to the provider, checkpoints, titles. Each
+/// thread's run in order, one at a time.
+namespace nova.orchestrator
+
+pub const EFFECT_START: str = "provider_turn.start"
+pub const EFFECT_STEER: str = "provider_turn.steer"
+pub const EFFECT_INTERRUPT: str = "provider_turn.interrupt"
+pub const EFFECT_RESPOND: str = "runtime_request.respond"
+pub const EFFECT_CHECKPOINT: str = "checkpoint.capture"
+pub const EFFECT_TITLE: str = "thread_title.generate"
+
+@derive(Eq, nova.protocol.Wire)
+priv struct TurnStart {
+    thread_id: str = ""
+    run_id: str = ""
+    user_message_id: str = ""
+    text: str = ""
+    @nova.protocol.Wire(omitempty: true) attachment_ids: Vec<str> = []
+    provider_id: str = ""
+    model_id: str = ""
+    @nova.protocol.Wire(omitempty: true) effort: str = ""
+    @nova.protocol.Wire(omitempty: true) speed: str = ""
+    @nova.protocol.Wire(omitempty: true) permission_mode: str = ""
+    run_ordinal: i64 = 0
+    @nova.protocol.Wire(omitempty: true) notification: bool = false
+    @nova.protocol.Wire(omitempty: true) cwd_override: str = ""
+}
+
+@derive(Eq, nova.protocol.Wire)
+priv struct TurnSteer {
+    thread_id: str = ""
+    steer_id: str = ""
+    text: str = ""
+    @nova.protocol.Wire(omitempty: true) attachment_ids: Vec<str> = []
+    @nova.protocol.Wire(omitempty: true) notification: bool = false
+}
+
+@derive(Eq, nova.protocol.Wire)
+priv struct TurnInterrupt {
+    thread_id: str = ""
+    teardown: bool = false
+}
+
+@derive(Eq, nova.protocol.Wire)
+priv struct RequestAnswer {
+    thread_id: str = ""
+    request_id: str = ""
+    resolution: nova.protocol.RuntimeRequestResolution = nova.protocol.RuntimeRequestResolution {}
+}
+
+@derive(Eq, nova.protocol.Wire)
+priv struct CheckpointCapture {
+    thread_id: str = ""
+    run_id: str = ""
+    turn_index: i64 = 0
+    worktree_path: str = ""
+}
+
+@derive(Eq, nova.protocol.Wire)
+priv struct TitleGenerate {
+    thread_id: str = ""
+    prompt: str = ""
+}
+
+priv fn payload_of<T: nova.protocol.Wire>(ef: nova.store.OutboxEffect) -> T fails { nova.store.Error } {
+    ef.payload.decode<T>() catch { e => fail nova.store.Error.Other("effect ${ef.kind}: $e") }
+}
+
+priv fn run_effect(c: Core, ef: nova.store.OutboxEffect) needs { Deps } fails { nova.store.Error } {
+    match ef.kind {
+        k if k == EFFECT_START => start_provider_turn(c, payload_of<TurnStart>(ef)?)?,
+        k if k == EFFECT_STEER => steer_provider_turn(c, payload_of<TurnSteer>(ef)?)?,
+        k if k == EFFECT_INTERRUPT => {
+            let p = payload_of<TurnInterrupt>(ef)?
+            stop_session(c, p.thread_id, p.teardown)
+        },
+        k if k == EFFECT_RESPOND => {
+            let p = payload_of<RequestAnswer>(ef)?
+            answer_session(c, p.thread_id, p.request_id, p.resolution)
+        },
+        k if k == EFFECT_CHECKPOINT => capture_checkpoint(c, payload_of<CheckpointCapture>(ef)?)?,
+        k if k == EFFECT_TITLE => generate_title(payload_of<TitleGenerate>(ef)?)?,
+        // One from a newer version. Trying again wouldn't help.
+        _ => (),
+    }
+}
+
+/// Runs what is due for a thread until nothing is left.
+priv fn run_effects(c: Core, thread_id: str) needs { Deps } {
+    loop {
+        if is_closed(c) { return }
+        let due = (try nova.store.claim_outbox_effects(thread_id, 8, nova.store.now())).ok() ?? []
+        if due.is_empty() { return }
+        for ef in due {
+            if (try run_effect(c, ef)) is .Err(e) {
+                let backoff = std.num.max<i64>(ef.attempts, 1) * 250_000_000
+                let _ = try nova.store.fail_outbox_effect(ef.id, e.text(), backoff)
+            } else {
+                let _ = try nova.store.complete_outbox_effect(ef.id)
+            }
+        }
+    }
+}
+
+/// Finds effects that are due although nobody announced them: after a restart, or for a retry.
+priv fn scan_outbox(c: Core) needs { Deps } {
+    let pending = (try nova.store.list_outbox_effects("", .Some(.Pending))).ok() ?? []
+    if pending.is_empty() { return }
+    let at = nova.store.now()
+    let seen: Set<str> = Set.new()
+    for ef in pending { if !ef.available_at.after(at) && seen.insert(ef.thread_id.clone()) { wake_effects(c, ef.thread_id) } }
+}
+
+priv fn generate_title(p: TitleGenerate) needs { Deps } fails { nova.store.Error } {
+    let thread = nova.store.get_thread(p.thread_id) catch { nova.store.Error.NotFound(_) => return, _ => ? }
+    if !should_auto_title(thread.title) { return }
+    let title = local_title(p.prompt)
+    if !title.is_empty() { let _ = set_title(thread.id, title)? }
+}
+
+/// Snapshots the work tree after a turn and records what the turn changed.
+priv fn capture_checkpoint(c: Core, p: CheckpointCapture) needs { Deps } fails { nova.store.Error } {
+    if !c.config.checkpoints || p.worktree_path.is_empty() { return }
+    if (try nova.git.Git.checkout_identity(p.worktree_path)) is .Err(e) && e.is_not_repo() { return }
+    let snapshots = nova.git.Snapshots { data_dir: nova.store.Store.data_dir() }
+    let shot = try snapshots.capture(nova.git.CaptureParams {
+        thread_id: p.thread_id.clone(), run_id: p.run_id.clone(), turn_index: p.turn_index, worktree_path: p.worktree_path.clone(), priority: .Background,
+    })
+    let cp = match shot { .Ok(res) => res.checkpoint.clone(), .Err(e) => { if e.is_not_repo() { return }; fail other("$e") } }
+
+    let from = cp.base_sha.clone()
+    let stores: Vec<str> = if cp.store_path.is_empty() { [] } else { [cp.store_path.clone()] }
+    let before = (try nova.store.list_checkpoints(p.thread_id)).ok() ?? []
+    if !before.is_empty() {
+        let last = before[before.len() - 1].clone()
+        if !last.tree_sha.is_empty() { from = last.tree_sha.clone() }
+        if !last.store_path.is_empty() && last.store_path != cp.store_path { stores.push(last.store_path) }
+    }
+    let stat = nova.protocol.DiffStat {}
+    let changed: Vec<str> = []
+    if !from.is_empty() && !cp.tree_sha.is_empty() && from != cp.tree_sha {
+        if (try snapshots.diff_trees(p.worktree_path, stores, from, cp.tree_sha, "")) is .Ok(bundle) {
+            stat = bundle.diff.diff_stat
+            changed = [f.path.clone() for f in bundle.diff.files.items]
+        }
+    }
+    cp.stats = .Some(stat)
+    let saved = nova.store.create_checkpoint(cp)?
+    let _ = try nova.store.create_turn_diff(p.thread_id, nova.protocol.TurnDiff {
+        turn_index: p.turn_index, run_id: p.run_id.clone(), checkpoint_id: saved.id.clone(), from_sha: from, to_sha: saved.tree_sha.clone(), stats: stat,
+        changed_paths: changed.clone(), created_at: nova.store.now(),
+    })
+    let _ = try nova.store.update_thread_diff_stat(p.thread_id, .Some(stat))
+    let thread = (try nova.store.get_thread(p.thread_id)).ok() ?? nova.protocol.Thread {}
+    let scopes = scopes_of(thread.project_id, p.thread_id, p.run_id)
+    hint(nova.protocol.TABLE_CHECKPOINTS, .Insert, saved.id, scopes)
+    hint(nova.protocol.TABLE_TURN_DIFFS, .Insert, saved.id, scopes)
+    send_delta(nova.protocol.DeltaEvent {
+        kind: .GitChange, thread_id: p.thread_id.clone(), run_id: p.run_id.clone(),
+        git_change: .Some(nova.protocol.GitChangeDelta {
+            project_id: thread.project_id.clone(), worktree_path: p.worktree_path.clone(), branch: thread.branch.clone(), head_sha: saved.base_sha.clone(), cause: "turn",
+            diff_stat: .Some(stat), dirty_paths: changed,
+        }),
+    })
+}

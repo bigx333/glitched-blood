@@ -1,0 +1,403 @@
+/// Steers and the turns that answer them.
+///
+/// A steered message is stored when it's sent, and messages sort by time, so the reply has to go into
+/// an assistant message made after it. The reply starts inside the running turn, when the provider
+/// confirms the steer or output of a later provider message arrives; or, with Claude, in a turn of its
+/// own after the provider already reported the first one done. A run that settled with a steer still
+/// unanswered is held open for that follow-up turn.
+namespace nova.orchestrator
+
+priv fn follow_up_index(st: State, id: u64) -> Option<u64> {
+    if id == 0 { return .None }
+    for i in 0..st.follow_ups.len() { if st.follow_ups[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Makes `f` what the session waits for, and gives its id.
+priv fn arm_follow_up(c: Core, mut st: State, at: u64, move f: FollowUp, now: u64) -> u64 {
+    let id = take_id(mut st)
+    f.id = id
+    // One the provider has started ends by itself: its timer only catches a start no turn follows.
+    let (wait, job): (u64, Job) = if f.started { (c.config.turn_watchdog_ms, .WatchdogExpired(id)) } else { (c.config.follow_up_window_ms, .FollowUpExpired(id)) }
+    if !f.attaching { f.timer = set_timer(mut st, now + wait * 1_000_000, job) }
+    st.follow_ups.push(move f)
+    st.sessions[at].follow_up = id
+    id
+}
+
+/// Disarms the session's follow-up. One whose settle is still attaching its end stays known, so that
+/// settle finds out and finishes the run itself.
+priv fn take_follow_up(mut st: State, at: u64) -> Option<FollowUp> {
+    let id = st.sessions[at].follow_up
+    st.sessions[at].follow_up = 0
+    let .Some(i) = follow_up_index(st, id) else { return .None }
+    let f = st.follow_ups[i].clone()
+    drop_timer(mut st, f.timer)
+    if !f.attaching { st.follow_ups.retain({ x => x.id != id }) }
+    .Some(f)
+}
+
+/// Ends the wait of a session, publishing the end of the run that was held.
+priv fn finish_follow_up(c: Core, sid: u64, drain: bool) needs { Deps } {
+    let taken = c.state.with { mut st => match session_index(st, sid) { .Some(i) => take_follow_up(mut st, i), .None => Option<FollowUp>.None } }
+    if taken is .Some(f) { if f.finish is .Some(end) { finish_run(c, end, drain, 0) } }
+}
+
+priv fn finish_thread_follow_up(c: Core, thread_id: str) needs { Deps } {
+    let sid = c.state.with { mut st => match current_index(st, thread_id) { .Some(i) => st.sessions[i].id, .None => 0 } }
+    if sid != 0 { finish_follow_up(c, sid, false) }
+}
+
+/// Ends the wait only if it's still for `id`.
+priv fn finish_follow_up_if(c: Core, sid: u64, id: u64, drain: bool) needs { Deps } {
+    let taken = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<FollowUp>.None }
+        if st.sessions[i].follow_up == id { take_follow_up(mut st, i) } else { .None }
+    }
+    if taken is .Some(f) { if f.finish is .Some(end) { finish_run(c, end, drain, 0) } }
+}
+
+/// The session that waits for follow-up `id`, and the follow-up.
+priv fn waiting_session(st: State, id: u64) -> Option<(u64, FollowUp)> {
+    let .Some(f) = follow_up_index(st, id) else { return .None }
+    for i in 0..st.sessions.len() { if st.sessions[i].follow_up == id { return .Some((i, st.follow_ups[f].clone())) } }
+    .None
+}
+
+/// The provider didn't answer in time.
+priv fn expire_follow_up(c: Core, id: u64) needs { Deps } {
+    let out = c.state.with { mut st =>
+        let .Some((i, f)) = waiting_session(st, id) else { return Option<(FollowUp, bool)>.None }
+        if f.opening || f.started { return .None }
+        let drain = !st.sessions[i].closed && !st.closed
+        let _ = take_follow_up(mut st, i)
+        .Some((f, drain))
+    }
+    if out is .Some((f, drain)) { if f.finish is .Some(end) { finish_run(c, end, drain, 0) } }
+}
+
+/// The provider said it started a turn, and nothing came of it.
+priv fn expire_watchdog(c: Core, id: u64) needs { Deps } {
+    let out = c.state.with { mut st =>
+        let .Some((i, f)) = waiting_session(st, id) else { return Option<(u64, u64)>.None }
+        if f.opening { return .None }
+        let _ = take_follow_up(mut st, i)
+        .Some((st.sessions[i].id, f.stop_epoch))
+    }
+    if out is .Some((sid, epoch)) { drain_after_provider_turn(c, sid, epoch) }
+}
+
+/// The provider started a turn while no run was active, as Claude does when a background task wakes
+/// it. The thread is busy from now on, and the first output opens a run. A turn without output leaves
+/// none behind.
+priv fn arm_provider_turn(c: Core, mut st: State, at: u64, now: nova.protocol.Time, clock: u64) {
+    let epoch = st.stop_epochs.lookup(st.sessions[at].thread_id) ?? 0
+    let run_id = if late_answer(c, st.sessions[at], now) { st.sessions[at].settled_run_id.clone() } else { "" }
+    let f = FollowUp { id: 0, started: true, stop_epoch: epoch, run_id }
+    st.sessions[at].run_stop_epoch = epoch
+    let _ = arm_follow_up(c, mut st, at, move f, clock)
+}
+
+/// Whether output now answers steers of the settled run that were only taken as answered.
+priv fn late_answer(c: Core, s: ActiveSession, now: nova.protocol.Time) -> bool {
+    !s.inferred_run_id.is_empty() && s.inferred_run_id == s.settled_run_id && now.sub(s.settled_at) <= (c.config.follow_up_window_ms * 1_000_000).to_i64()
+}
+
+// --- Steers ---
+
+priv fn clear_pending_steers(mut s: ActiveSession) {
+    s.pending_steers = []
+    s.pending_split = false
+    s.pending_base = ""
+}
+
+/// Records a steer that is about to be written. In a running turn it waits for the reply's first
+/// output, after one for the follow-up turn. Notifications don't split the reply, but their follow-up
+/// turn counts too.
+priv fn arm_steer(c: Core, sid: u64, steer_id: str, notification: bool) needs { Deps } {
+    let clock = std.sys.Clock.now()
+    let armed = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return false }
+        if st.sessions[i].split_steers.contains(steer_id) { return false }
+        if notification { st.sessions[i].notification_steers.push(steer_id.clone()) }
+        if st.sessions[i].run_id.is_empty() {
+            if follow_up_index(st, st.sessions[i].follow_up) is .Some(f) {
+                st.follow_ups[f].extra_steers.push(steer_id.clone())
+                return false
+            }
+            if st.sessions[i].settled_run_id.is_empty() || st.sessions[i].closed { return false }
+            let f = FollowUp { id: 0, run_id: st.sessions[i].settled_run_id.clone(), steer_id: steer_id.clone() }
+            let _ = arm_follow_up(c, mut st, i, move f, clock)
+            return true
+        }
+        add_pending_steer(mut st.sessions[i], steer_id, !notification)
+        false
+    }
+    if armed { ring(c) }
+}
+
+priv fn add_pending_steer(mut s: ActiveSession, steer_id: str, split: bool) {
+    if s.pending_steers.is_empty() { s.pending_base = s.last_provider_message.clone() }
+    s.pending_steers.push(steer_id.clone())
+    if split { s.pending_split = true }
+}
+
+priv fn remove_pending_steer(mut s: ActiveSession, steer_id: str) {
+    s.pending_steers.retain({ id => id != steer_id })
+    if s.pending_steers.is_empty() { clear_pending_steers(mut s); return }
+    let split = false
+    for id in s.pending_steers { if !s.notification_steers.contains(id) { split = true } }
+    s.pending_split = split
+}
+
+/// Forgets a steer the provider refused. If a settled run was held for it alone, that run ends and
+/// drains the queue. Then this gives a ticket: queue the steer only after [[is_draining]] says that the
+/// drain has taken its message, or it would send the steer right away. 0 is no need to wait.
+priv fn disarm_steer(c: Core, sid: u64, steer_id: str) -> u64 needs { Deps } {
+    let out = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<(RunEnd, u64)>.None }
+        remove_pending_steer(mut st.sessions[i], steer_id)
+        let .Some(f) = follow_up_index(st, st.sessions[i].follow_up) else { return .None }
+        st.follow_ups[f].extra_steers.retain({ id => id != steer_id })
+        if st.follow_ups[f].steer_id != steer_id { return .None }
+        if !st.follow_ups[f].extra_steers.is_empty() {
+            st.follow_ups[f].steer_id = st.follow_ups[f].extra_steers.remove(0) ?? ""
+            return .None
+        }
+        st.follow_ups[f].drain_on_finish = true
+        let taken = take_follow_up(mut st, i)
+        let end = if taken is .Some(x) { x.finish.clone() } else { Option<RunEnd>.None }
+        let .Some(e) = end else { return .None }
+        let ticket = take_id(mut st)
+        let _ = st.draining.insert(ticket)
+        .Some((e.clone(), ticket))
+    }
+    let .Some((end, ticket)) = out else { return 0 }
+    finish_run(c, end, true, ticket)
+    ticket
+}
+
+priv fn is_draining(c: Core, ticket: u64) -> bool { ticket != 0 && c.state.with { mut st => st.draining.contains(ticket) } }
+
+/// Waits for a drain. It only needs the thread's lock and one look at the queue.
+priv fn wait_for_drain(c: Core, ticket: u64) needs { std.sys.Clock } {
+    while is_draining(c, ticket) && !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(2)) }
+}
+
+/// `steer_id` and every waiting steer are answered: confirmations that come later don't split again.
+priv fn mark_answered(mut s: ActiveSession, steer_id: str) {
+    s.split_steers.push(steer_id.clone())
+    for id in s.pending_steers { s.split_steers.push(id.clone()) }
+}
+
+/// Whether the steer was a notification's. It leaves the ledger, so that is forgotten.
+priv fn take_ledger_notification(c: Core, sid: u64, steer_id: str) -> bool {
+    c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return false }
+        let found = st.sessions[i].ledger_notifications.contains(steer_id)
+        st.sessions[i].ledger_notifications.retain({ id => id != steer_id })
+        found
+    }
+}
+
+/// Whether the running turn's steer was only taken as answered.
+priv fn was_inferred(s: ActiveSession, steer_id: str) -> bool {
+    !s.inferred_run_id.is_empty() && s.run_id == s.inferred_run_id && s.inferred_steers.contains(steer_id)
+}
+
+/// The provider confirmed a steer.
+priv fn steer_confirmed(c: Core, sid: u64, steer_id: str, secrets: Map<str, str>) needs { Deps } {
+    let _ = take_ledger_notification(c, sid, steer_id)
+    c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return }
+        // It was answered in this run after all, so late output doesn't reopen it.
+        if was_inferred(st.sessions[i], steer_id) {
+            st.sessions[i].inferred_run_id = ""
+            st.sessions[i].inferred_steers = []
+        }
+        // Between turns it means that the follow-up turn is starting with it. That turn's own result
+        // ends the wait, however long its first output takes.
+        if st.sessions[i].run_id.is_empty() {
+            if follow_up_index(st, st.sessions[i].follow_up) is .Some(f) {
+                st.follow_ups[f].extra_steers.retain({ id => id != steer_id })
+                st.follow_ups[f].started = true
+                let timer = st.follow_ups[f].timer
+                drop_timer(mut st, timer)
+                mark_answered(mut st.sessions[i], steer_id)
+            }
+        }
+    }
+    split_at_steer(c, sid, steer_id, secrets)
+    clear_steer(c, steer_id)
+}
+
+/// Output of another provider message than the one that streamed when a steer was written answers that
+/// steer. That is a guess: the message may have been on its way already.
+priv fn note_provider_message(c: Core, sid: u64, provider_message: str, secrets: Map<str, str>) needs { Deps } {
+    if provider_message.is_empty() { return }
+    let split = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<str>.None }
+        st.sessions[i].last_provider_message = provider_message.clone()
+        if st.sessions[i].pending_steers.is_empty() || st.sessions[i].run_id.is_empty() { return .None }
+        if st.sessions[i].pending_base.is_empty() { st.sessions[i].pending_base = provider_message.clone() }
+        if st.sessions[i].pending_base == provider_message { return .None }
+        infer_answered(mut st.sessions[i])
+    }
+    if split is .Some(steer_id) { split_at_steer(c, sid, steer_id, secrets) }
+}
+
+/// Takes the waiting steers as answered. Gives the latest if the reply has to be split for it.
+priv fn infer_answered(mut s: ActiveSession) -> Option<str> {
+    let latest = s.pending_steers[s.pending_steers.len() - 1].clone()
+    s.inferred_run_id = s.run_id.clone()
+    for id in s.pending_steers { s.inferred_steers.push(id.clone()) }
+    if s.pending_split { return .Some(latest) }
+    mark_answered(mut s, latest)
+    clear_pending_steers(mut s)
+    .None
+}
+
+/// Waits for the turn that answers steers queued behind one that failed. That run is over, so the
+/// reply opens a new one.
+priv fn await_answer_run(c: Core, sid: u64, steers: Vec<str>) needs { Deps } {
+    let clock = std.sys.Clock.now()
+    c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return }
+        if st.sessions[i].follow_up != 0 || !st.sessions[i].run_id.is_empty() || st.sessions[i].closed { return }
+        let rest = steers.clone()
+        let first = rest.remove(0) ?? ""
+        let _ = arm_follow_up(c, mut st, i, FollowUp { id: 0, steer_id: first, extra_steers: rest }, clock)
+    }
+    ring(c)
+}
+
+// --- The follow-up turn ---
+
+/// Output arrived although no run is active: reopens the run it answers, or opens a new one. The
+/// output goes into a new assistant message, and the turn's own end settles the run.
+priv fn open_follow_up(c: Core, sid: u64) needs { Deps } {
+    let at = nova.store.now()
+    let begun = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<(ActiveSession, FollowUp)>.None }
+        if !st.sessions[i].run_id.is_empty() || st.sessions[i].closed { return .None }
+        if st.sessions[i].follow_up == 0 && late_answer(c, st.sessions[i], at) {
+            // The run had finished, so there's no end left to publish.
+            let id = take_id(mut st)
+            st.follow_ups.push(FollowUp { id, run_id: st.sessions[i].settled_run_id.clone() })
+            st.sessions[i].follow_up = id
+        }
+        let .Some(f) = follow_up_index(st, st.sessions[i].follow_up) else { return .None }
+        if st.follow_ups[f].opening { return .None }
+        st.sessions[i].inferred_run_id = ""
+        st.sessions[i].inferred_steers = []
+        // It stays armed while the message is written, so new input can't start a turn meanwhile.
+        st.follow_ups[f].opening = true
+        let timer = st.follow_ups[f].timer
+        drop_timer(mut st, timer)
+        mark_answered(mut st.sessions[i], st.follow_ups[f].steer_id)
+        .Some((st.sessions[i].clone(), st.follow_ups[f].clone()))
+    }
+    let .Some((s, f)) = begun else { return }
+
+    let run_id = f.run_id.clone()
+    let new_ordinal: i64 = 0
+    if run_id.is_empty() {
+        match (try open_run(s, at)) {
+            .Ok(run) => { run_id = run.id.clone(); new_ordinal = run.ordinal },
+            .Err(_) => { finish_follow_up_if(c, sid, f.id, true); return },
+        }
+    }
+    let msg = (try streaming_message(s, run_id, at)).ok()
+    let .Some(message_id) = msg else {
+        if new_ordinal > 0 { delete_run(run_id) }
+        finish_follow_up_if(c, sid, f.id, true)
+        return
+    }
+    let base = if (try nova.store.get_run(run_id)) is .Ok(run) { run.usage } else { Option<nova.protocol.TokenUsage>.None }
+    let turn_id = (try new_uuid()).ok() ?? ""
+    Seams.before_follow_up_reopen()
+
+    let claimed = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return false }
+        if st.sessions[i].follow_up != f.id || !st.sessions[i].run_id.is_empty() || st.sessions[i].closed { return false }
+        let now = take_follow_up(mut st, i) ?? f.clone()
+        reopen(mut st.sessions[i], now, run_id, message_id, turn_id, base, new_ordinal, at)
+        nova.provider.Providers.begin_turn(st.sessions[i].session, turn_id)
+        nova.provider.Providers.mark_turn_started(st.sessions[i].session, turn_id)
+        true
+    }
+    if !claimed {
+        // A new turn, a stop or the session's end took it, and finished its run.
+        delete_message(s.thread_id, run_id, message_id)
+        if new_ordinal > 0 { delete_run(run_id) }
+        finish_follow_up_if(c, sid, f.id, false)
+        return
+    }
+    sync_keep_awake(c)
+    clear_prompt_suggestion(c, s.thread_id)
+    let _ = try nova.store.update_run_status(run_id, .Running, nova.store.RunUpdate { provider_session_id: if s.isolated { "" } else { s.provider_session_id.clone() } })
+    let _ = try nova.store.update_thread_runtime_state(s.thread_id, .Working, run_id, false)
+    let scopes = scopes_of("", s.thread_id, run_id)
+    hint(nova.protocol.TABLE_MESSAGES, .Insert, message_id, scopes)
+    hint(nova.protocol.TABLE_THREADS, .Update, s.thread_id, scopes)
+    let ordinal = if new_ordinal > 0 { new_ordinal } else { s.turn_ordinal }
+    nova.server.engine.Realtime.publish(run_start_event(nova.protocol.Run {
+        id: run_id.clone(), thread_id: s.thread_id.clone(), ordinal, provider_id: s.provider_id.clone(), model_id: s.model_id.clone(),
+    }, at))
+    send_delta(nova.protocol.DeltaEvent {
+        kind: .TurnStart, thread_id: s.thread_id.clone(), run_id: run_id.clone(), timestamp: at,
+        turn_start: .Some(nova.protocol.TurnStartDelta { turn_id, message_id }),
+    })
+}
+
+priv fn reopen(mut s: ActiveSession, f: FollowUp, run_id: str, message_id: str, turn_id: str, base: Option<nova.protocol.TokenUsage>, new_ordinal: i64, at: nova.protocol.Time) {
+    if new_ordinal > 0 { s.turn_ordinal = new_ordinal }
+    s.run_id = run_id.clone()
+    s.message_id = message_id.clone()
+    s.turn_id = turn_id.clone()
+    if f.started { s.run_stop_epoch = f.stop_epoch }
+    s.base_usage = base
+    clear_output(mut s, at)
+    // Those written meanwhile may be answered later in this turn, or by turns of their own.
+    for id in f.extra_steers {
+        s.pending_steers.push(id.clone())
+        if !s.notification_steers.contains(id) { s.pending_split = true }
+    }
+}
+
+/// A run without a user message, for a turn the provider started.
+priv fn open_run(s: ActiveSession, at: nova.protocol.Time) -> nova.protocol.Run needs { Deps } fails { nova.store.Error } {
+    let run = new_run(s.thread_id, new_uuid()?, Execution { provider_id: s.provider_id.clone(), model_id: s.model_id.clone() }, at)
+    let _ = nova.store.write(run_insert(run))?
+    run
+}
+
+priv fn delete_run(id: str) needs { Deps } { let _ = try nova.store.write(sql"DELETE FROM runs WHERE id = $id") }
+
+/// Stores an empty assistant message to stream into, and gives its id.
+priv fn streaming_message(s: ActiveSession, run_id: str, at: nova.protocol.Time) -> str needs { Deps } fails { nova.store.Error } {
+    let id = new_uuid()?
+    let _ = nova.store.create_message(nova.protocol.Message {
+        id: id.clone(), thread_id: s.thread_id.clone(), run_id: run_id.clone(), role: .Assistant, status: "streaming", model_id: s.model_id.clone(), created_at: at, updated_at: at,
+    })?
+    id
+}
+
+/// Deletes a message made for output that went elsewhere.
+priv fn delete_message(thread_id: str, run_id: str, id: str) needs { Deps } {
+    if (try nova.store.write(sql"DELETE FROM messages WHERE id = $id")) is .Ok(_) { hint(nova.protocol.TABLE_MESSAGES, .Delete, id, scopes_of("", thread_id, run_id)) }
+}
+
+priv fn add_usage(a: Option<nova.protocol.TokenUsage>, b: Option<nova.protocol.TokenUsage>) -> Option<nova.protocol.TokenUsage> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(nova.protocol.TokenUsage {
+        input_tokens: x.input_tokens + y.input_tokens,
+        output_tokens: x.output_tokens + y.output_tokens,
+        cache_read_tokens: x.cache_read_tokens + y.cache_read_tokens,
+        cache_write_tokens: x.cache_write_tokens + y.cache_write_tokens,
+        reasoning_tokens: x.reasoning_tokens + y.reasoning_tokens,
+        total_tokens: x.total_tokens + y.total_tokens,
+        estimated_cost_usd: x.estimated_cost_usd + y.estimated_cost_usd,
+    })
+}

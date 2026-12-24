@@ -1,0 +1,208 @@
+/// Commands on whole threads: stop, compact, fork, roll back and name them.
+namespace nova.orchestrator
+
+/// Where a thread's agent works: its worktree, else its project, else the daemon's directory.
+priv fn thread_dir(t: nova.protocol.Thread) -> str needs { Deps } {
+    let dir = project_dir(t)
+    if dir.is_empty() { nova.store.Store.data_dir() } else { dir }
+}
+
+/// [[thread_dir]], or nothing for a thread without a worktree or project.
+priv fn project_dir(t: nova.protocol.Thread) -> str needs { Deps } {
+    let dir = trimmed(t.worktree_path)
+    if !dir.is_empty() || t.project_id.is_empty() { return dir }
+    match (try nova.store.get_project(t.project_id)) { .Ok(p) => trimmed(p.root_path), .Err(_) => "" }
+}
+
+priv fn stop_thread(c: Core, command_id: str, p: nova.protocol.ThreadStopParams) needs { Deps } fails { nova.store.Error } {
+    if is_blank(p.thread_id) { fail .InvalidInput("threadId is required") }
+    let slot = hold(c, p.thread_id)
+    defer unhold(c, slot)
+    c.threads[slot].with { mut _held => stop_held(c, command_id, p)? }
+}
+
+priv fn stop_held(c: Core, command_id: str, p: nova.protocol.ThreadStopParams) needs { Deps } fails { nova.store.Error } {
+    let id = p.thread_id.clone()
+    before_input(c, id)
+    let target = nova.store.get_thread(id)?
+    cancel_subagent_wake(c, id)
+    finish_thread_follow_up(c, id)
+    let preparing = stop_autopilot_work(c, id)
+
+    let at = nova.store.now()
+    let payload = nova.protocol.encode(TurnInterrupt { thread_id: id.clone(), teardown: p.teardown })
+    let _ = commit(c, nova.store.CommitRequest {
+        command_id: command_id.clone(), command_type: "thread.stop", thread_id: id.clone(),
+        statements: [nova.store.stop_pr_autopilot(id, preparing, at)],
+        effects: [effect_now(id, EFFECT_INTERRUPT, payload, at)],
+    }, [])?
+    if !preparing.is_empty() { hint(nova.protocol.TABLE_PR_AUTOPILOT, .Update, id, scopes_of("", id, "")) }
+
+    // Last, while the lock is still held: a turn accepted before or during the stop must not drain
+    // the queue once this returns.
+    defer bump_stop_epoch(c, id)
+
+    // Now as well as in the effect, whose lane may be waiting for a session that is starting.
+    stop_session(c, id, p.teardown)
+    if target.subagent.is_some() && !target.active_run_id.is_empty() && (p.teardown || !has_active_run(c, id)) {
+        // A cold start may have no session that would report the interruption.
+        nova.store.update_run_status(target.active_run_id, .Interrupted, nova.store.RunUpdate { completed_at: .Some(at) })?
+        subagent_run_ended(c, id, target.active_run_id, .Interrupted)
+        hint_thread(target)
+    }
+}
+
+/// Marks where the context was compacted, and estimates what is left of it.
+priv fn compact_thread(c: Core, command_id: str, p: nova.protocol.ThreadCompactParams) needs { Deps } fails { nova.store.Error } {
+    if is_blank(p.thread_id) { fail .InvalidInput("threadId is required") }
+    let slot = hold(c, p.thread_id)
+    defer unhold(c, slot)
+    c.threads[slot].with { mut _held => compact_held(c, command_id, p)? }
+}
+
+priv fn compact_held(c: Core, command_id: str, p: nova.protocol.ThreadCompactParams) needs { Deps } fails { nova.store.Error } {
+    before_input(c, p.thread_id)
+    let thread = nova.store.get_thread(p.thread_id)?
+    let at = nova.store.now()
+    let ns = at.unix_nanos()
+    let id = new_uuid()?
+    let note = if is_blank(p.instructions) { "Context compacted" } else { "Context compacted: ${trimmed(p.instructions)}" }
+    let parts: Vec<nova.protocol.ContentPart> = [nova.protocol.ContentPart { r#type: "compact", text: note.clone() }]
+    let usage = thread.context_usage ?? nova.protocol.ContextUsage { limit_tokens: 200_000 }
+    usage.used_tokens = usage.used_tokens / 3
+    if usage.limit_tokens > 0 { usage.percent_used = usage.used_tokens.to_f64() / usage.limit_tokens.to_f64() * 100.0 }
+    usage.last_compacted_at = .Some(at)
+    let _ = commit(c, nova.store.CommitRequest {
+        command_id: command_id.clone(), command_type: "thread.compact", thread_id: thread.id.clone(),
+        statements: [
+            sql"INSERT INTO messages (
+					id, thread_id, run_id, role, status, text, reasoning, parts_json, attachments_json,
+					parent_id, edit_of_message_id, version_group_id, version_index, is_active,
+					branch_id, model_id, usage_json, created_at, updated_at
+				) VALUES ($id, ${thread.id}, '', 'system', 'complete', $note, '', ${nova.protocol.encode(parts)}, NULL, '', '', $id, 1, 1, '', '', NULL, $ns, $ns)",
+            sql"UPDATE threads SET context_usage_json = ${nova.protocol.encode(usage)}, updated_at = $ns WHERE id = ${thread.id}",
+        ],
+    }, [hint_event(nova.protocol.TABLE_MESSAGES, .Insert, id, scopes_of(thread.project_id, thread.id, ""), at)])?
+}
+
+priv fn fork_thread(c: Core, _command_id: str, p: nova.protocol.ThreadForkParams) -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
+    if is_blank(p.thread_id) { fail .InvalidInput("threadId is required") }
+    let slot = hold(c, p.thread_id)
+    defer unhold(c, slot)
+    c.threads[slot].with { mut _held => fork_held(c, p)? }
+}
+
+/// Creates a managed worktree for a thread and stores it.
+priv fn worktree_for(t: nova.protocol.Thread, project: nova.protocol.Project) -> nova.protocol.Worktree needs { Deps } fails { nova.git.Error } {
+    let made = nova.git.Worktrees.ensure(nova.git.EnsureWorktreeParams {
+        repo_path: project.root_path.clone(), project_id: project.id.clone(), thread_id: t.id.clone(), name: t.title.clone(), base_branch: project.default_branch.clone(),
+    })?
+    (try nova.store.upsert_worktree(made)).ok() ?? made
+}
+
+priv fn fork_held(c: Core, p: nova.protocol.ThreadForkParams) -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
+    preempt_idle_compaction(c, p.thread_id)
+    thread_changed(c, p.thread_id)
+    let forked = nova.store.fork_thread(p)?
+    if p.new_worktree && !forked.project_id.is_empty() {
+        let project = (try nova.store.get_project(forked.project_id)).ok() ?? nova.protocol.Project {}
+        if !project.root_path.is_empty() {
+            if (try worktree_for(forked, project)) is .Ok(wt) {
+                let place = nova.store.ThreadWorkspace { worktree_path: wt.path.clone(), worktree_mode: "worktree", branch: wt.branch.clone() }
+                let _ = try nova.store.update_thread_worktree(forked.id, place)
+                forked.worktree_path = wt.path.clone()
+                forked.worktree_mode = "worktree"
+                forked.branch = wt.branch.clone()
+                hint(nova.protocol.TABLE_WORKTREES, .Insert, wt.id, scopes_of(forked.project_id, forked.id, ""))
+            }
+        }
+    }
+    hint(nova.protocol.TABLE_THREADS, .Insert, forked.id, nova.protocol.HintScopes { root_thread_id: p.thread_id.clone(), ..scopes_of(forked.project_id, forked.id, "") })
+    forked
+}
+
+priv fn rollback_thread(c: Core, _command_id: str, p: nova.protocol.ThreadRollbackParams) needs { Deps } fails { nova.store.Error } {
+    if is_blank(p.thread_id) || is_blank(p.checkpoint_id) { fail .InvalidInput("threadId and checkpointId are required") }
+    let slot = hold(c, p.thread_id)
+    defer unhold(c, slot)
+    c.threads[slot].with { mut _held => rollback_held(c, p)? }
+}
+
+/// Puts the tracked files back. Known behaviour of the original: files created after the checkpoint
+/// stay, because `read-tree --reset -u` only touches what the index knows.
+priv fn rollback_held(c: Core, p: nova.protocol.ThreadRollbackParams) needs { Deps } fails { nova.store.Error } {
+    before_input(c, p.thread_id)
+    let thread = nova.store.get_thread(p.thread_id)?
+    let cp = nova.store.get_checkpoint(p.checkpoint_id)?
+    if cp.thread_id != thread.id { fail .InvalidInput("checkpoint does not belong to thread") }
+    stop_session(c, thread.id, true)
+
+    let dir = thread.worktree_path.clone()
+    if dir.is_empty() { dir = project_root(thread) }
+    if c.config.checkpoints && !dir.is_empty() && !cp.tree_sha.is_empty() {
+        let env: Vec<(str, str)> = if cp.store_path.is_empty() { [] } else { [("GIT_ALTERNATE_OBJECT_DIRECTORIES", cp.store_path.clone())] }
+        let _ = nova.git.Git.run_env(dir, .Interactive, env, ["read-tree", "--reset", "-u", cp.tree_sha.clone()]) catch {
+            e => fail other("restore checkpoint tree ${cp.tree_sha}: $e")
+        }
+    }
+    nova.store.delete_checkpoints_after(thread.id, cp.turn_index)?
+    let scopes = scopes_of(thread.project_id, thread.id, "")
+    hint(nova.protocol.TABLE_CHECKPOINTS, .Delete, cp.id, scopes)
+    hint(nova.protocol.TABLE_TURN_DIFFS, .Delete, cp.id, scopes)
+    hint(nova.protocol.TABLE_THREADS, .Update, thread.id, scopes)
+    send_delta(nova.protocol.DeltaEvent {
+        kind: .GitChange, thread_id: thread.id.clone(),
+        git_change: .Some(nova.protocol.GitChangeDelta {
+            project_id: thread.project_id.clone(), worktree_path: dir, branch: thread.branch.clone(), head_sha: cp.base_sha.clone(), cause: "rollback",
+        }),
+    })
+}
+
+priv fn project_root(t: nova.protocol.Thread) -> str needs { Deps } {
+    if t.project_id.is_empty() { return "" }
+    match (try nova.store.get_project(t.project_id)) { .Ok(p) => p.root_path.clone(), .Err(_) => "" }
+}
+
+/// Names the thread after its first prompt.
+priv fn regenerate_title(_c: Core, thread_id: str) -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
+    let thread = nova.store.get_thread(thread_id)?
+    let page = nova.store.list_messages(nova.protocol.MessageListParams { thread_id: thread_id.clone(), limit: 50 })?
+    let seed = thread.title.clone()
+    for m in page.messages.items {
+        if m.role == .User && !is_blank(m.text) {
+            seed = m.text.clone()
+            break
+        }
+    }
+    let title = local_title(seed)
+    set_title(thread_id, if title.is_empty() { "New Thread" } else { title })?
+}
+
+priv fn set_title(thread_id: str, title: str) -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
+    let updated = nova.store.update_thread(nova.protocol.ThreadUpdateParams { id: thread_id.clone(), title: .Some(title.clone()), title_custom: .Some(false) })?
+    hint_thread(updated)
+    updated
+}
+
+/// Imports new files from the thread's drop directory. Making that directory is part of it, so this
+/// runs before each turn too.
+priv fn scan_thread_artifacts(_c: Core, thread: nova.protocol.Thread) -> nova.protocol.ArtifactListResult needs { Deps } fails { nova.store.Error } {
+    let t = thread.clone()
+    if t.worktree_path.is_empty() && !t.project_id.is_empty() { t.worktree_path = nova.store.get_project(t.project_id)?.root_path }
+    let res = nova.store.scan_thread_artifacts(t)?
+    for a in res.artifacts.items { hint(nova.protocol.TABLE_THREAD_ARTIFACTS, .Insert, a.id, scopes_of(a.project_id, a.thread_id, "")) }
+    res
+}
+
+priv fn mcp_config_file(thread_id: str) -> Option<str> needs { Deps } {
+    let dir = nova.store.Store.data_dir()
+    let name = trimmed(thread_id)
+    if is_blank(dir) || name.is_empty() || name.contains("/") || name is "." | ".." { return .None }
+    .Some(std.path.join(std.path.join(dir, "mcp-configs"), "$name.json"))
+}
+
+/// What a deleted thread leaves outside the database.
+priv fn forget_thread(_c: Core, thread_id: str) needs { Deps } {
+    if mcp_config_file(thread_id) is .Some(path) { let _ = try std.sys.Fs.remove(path) }
+    if !is_blank(thread_id) { let _ = try nova.secrets.Vault.delete(thread_id) }
+}

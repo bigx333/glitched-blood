@@ -1,0 +1,626 @@
+/// Handing a run to the provider: finding or starting the session, and stopping it.
+namespace nova.orchestrator
+
+/// What a turn needs to know of the session it goes to, after the session itself may be gone.
+@derive(Copy)
+priv struct SessionRef {
+    id: u64
+    session: nova.provider.Session
+}
+
+priv fn effort_of(p: TurnStart) -> nova.protocol.ReasoningEffort { nova.protocol.ReasoningEffort.from_text(p.effort) }
+priv fn speed_of(p: TurnStart) -> nova.protocol.ModelSpeed { nova.protocol.ModelSpeed.from_text(p.speed) }
+priv fn permission_of(p: TurnStart) -> nova.protocol.PermissionMode { nova.protocol.PermissionMode.from_text(p.permission_mode) }
+
+priv fn start_provider_turn(c: Core, p: TurnStart) needs { Deps } fails { nova.store.Error } {
+    let thread = nova.store.get_thread(p.thread_id)?
+    if thread.subagent.is_some() && thread.active_run_id != p.run_id { return }
+    if p.notification && cancel_stopped_autopilot_run(c, thread, p.run_id) { return }
+    if !nova.provider.Providers.drivers().contains(p.provider_id) {
+        let name = nova.protocol.go_quoted(p.provider_id)
+        fail_run(c, thread, p.run_id, "", "provider $name not registered: unknown provider: $name")
+        return
+    }
+    let cwd = if p.cwd_override.is_empty() { thread_dir(thread) } else { p.cwd_override.clone() }
+    let started = try ensure_session(c, thread, p, cwd)
+    let ref = match started { .Ok(r) => r, .Err(e) => { fail_run(c, thread, p.run_id, "", e.text()); return } }
+    // A stop can also arrive while the provider starts up.
+    if p.notification && cancel_stopped_autopilot_run(c, thread, p.run_id) { return }
+
+    let at = nova.store.now()
+    let msg = nova.protocol.Message {
+        id: new_uuid()?, thread_id: thread.id.clone(), run_id: p.run_id.clone(), role: .Assistant, status: "streaming", model_id: p.model_id.clone(),
+        created_at: at, updated_at: at,
+    }
+    if (try nova.store.create_message(msg)) is .Err(e) {
+        fail_run(c, thread, p.run_id, "", e.text())
+        return
+    }
+    dispatch_turn(c, thread, cwd, ref, ResumeRetry { payload: p.clone(), assistant_message_id: msg.id, turn_id: new_uuid()? }, false)
+}
+
+/// Why a turn can't go to its session.
+@derive(Copy, Eq)
+priv enum Claim {
+    /// It's the session's running turn now. `handoff` asks for a summary of what came before.
+    Taken { handoff: bool }
+    /// The run was stopped or replaced meanwhile.
+    Refused
+    /// The session ended first.
+    Gone
+}
+
+/// Sends the turn, on a new session once more if the resumed one turns out to be gone.
+priv fn dispatch_turn(c: Core, thread: nova.protocol.Thread, cwd: str, ref: SessionRef, turn: ResumeRetry, retried: bool) needs { Deps } {
+    let p = turn.payload.clone()
+    // A follow-up turn that this one raced with is over: settle it, or publish the end of the run
+    // that still waited for one. Neither may drain the queue, which would race this turn.
+    let superseded = c.state.with { mut st =>
+        match session_index(st, ref.id) { .Some(i) => !st.sessions[i].run_id.is_empty() && st.sessions[i].run_id != p.run_id, .None => false }
+    }
+    finish_follow_up(c, ref.id, false)
+    if superseded {
+        settle_turn(c, ref.id, TurnEnd { outcome: "settled" }, false)
+        finish_follow_up(c, ref.id, false)
+    }
+    if !retried && p.cwd_override.is_empty() { mount_drive(c, thread) }
+
+    // The last look at stops and the claim are one step under the thread's lock, so a stop either
+    // comes before the turn or finds one it can interrupt.
+    let slot = hold(c, thread.id)
+    let claim = c.threads[slot].with { mut _held => claim_turn(c, thread, ref, turn, retried) }
+    unhold(c, slot)
+    if claim == .Refused {
+        abort_message(turn.assistant_message_id)
+        return
+    }
+    if claim == .Gone {
+        turn_not_sent(c, thread, cwd, ref, turn, retried, "provider session closed")
+        return
+    }
+
+    sync_keep_awake(c)
+    clear_prompt_suggestion(c, thread.id)
+    let (session_name, isolated) = c.state.with { mut st =>
+        match session_index(st, ref.id) { .Some(i) => (st.sessions[i].provider_session_id.clone(), st.sessions[i].isolated), .None => ("", false) }
+    }
+    let _ = try nova.store.update_run_status(p.run_id, .Running, nova.store.RunUpdate { provider_session_id: if isolated { "" } else { session_name } })
+
+    // Links come from this message only, not from an agent's notification or older messages.
+    let text = if p.notification { p.text.clone() } else { with_linked_threads(thread.id, p.text) }
+    if claim is .Taken { handoff } && handoff {
+        let summary = handoff_preamble(c, thread, p, turn.assistant_message_id)
+        if !summary.is_empty() { text = if is_blank(text) { summary } else { "$summary\n\n---\n\nCurrent user message:\n$text" } }
+    }
+    let attachments = turn_attachments(p.attachment_ids)
+    if nova.provider.Providers.status(ref.session) is .Some(s) && s.stop_requested {
+        settle_turn(c, ref.id, TurnEnd { outcome: "interrupted" }, true)
+        return
+    }
+    let sent = try nova.provider.Providers.send_turn(ref.session, nova.provider.TurnInput {
+        run_id: p.run_id.clone(), turn_id: turn.turn_id.clone(), message_id: turn.assistant_message_id.clone(), text, attachments, model: p.model_id.clone(),
+        effort: effort_of(p), speed: speed_of(p),
+    })
+    if sent is .Err(e) { turn_not_sent(c, thread, cwd, ref, turn, retried, e.message) }
+}
+
+priv fn claim_turn(c: Core, thread: nova.protocol.Thread, ref: SessionRef, turn: ResumeRetry, retried: bool) -> Claim needs { Deps } {
+    let p = turn.payload.clone()
+    if thread.subagent.is_some() {
+        let fresh = (try nova.store.get_thread(thread.id)).ok()
+        if !(fresh is .Some(t) && !t.archived && t.active_run_id == p.run_id) { return .Refused }
+    }
+    if p.notification && cancel_stopped_autopilot_run(c, thread, p.run_id) { return .Refused }
+    let at = nova.store.now()
+    let late: Option<FollowUp> = .None
+    let claim = c.state.with { mut st =>
+        let epoch = st.stop_epochs.lookup(thread.id) ?? 0
+        let .Some(i) = session_index(st, ref.id) else { return Claim.Gone }
+        if st.sessions[i].closed { return Claim.Gone }
+        // One the provider started since the look before belongs to this turn.
+        late = take_follow_up(mut st, i)
+        let handoff = begin_turn(mut st.sessions[i], turn, retried, epoch, at)
+        nova.provider.Providers.begin_turn(ref.session, turn.turn_id)
+        Claim.Taken { handoff }
+    }
+    if late is .Some(f) { if f.finish is .Some(end) { finish_run(c, end, false, 0) } }
+    claim
+}
+
+/// Makes the turn the session's running one. Returns whether it should carry a summary.
+priv fn begin_turn(mut s: ActiveSession, turn: ResumeRetry, retried: bool, epoch: u64, at: nova.protocol.Time) -> bool {
+    s.run_id = turn.payload.run_id.clone()
+    s.message_id = turn.assistant_message_id.clone()
+    s.turn_id = turn.turn_id.clone()
+    s.run_stop_epoch = epoch
+    if !turn.payload.cwd_override.is_empty() { s.isolated = true }
+    s.turn_ordinal = turn.payload.run_ordinal
+    clear_output(mut s, at)
+    s.context = .None
+    s.cache_expires = nova.protocol.Time {}
+    s.item_ordinal = 0
+    s.split_steers = []
+    s.notification_steers = []
+    s.base_usage = .None
+    s.inferred_run_id = ""
+    s.inferred_steers = []
+    let unproven = !s.resumed_from.is_empty() && !s.resume_confirmed && !retried
+    s.resume_retry = if unproven { .Some(turn.clone()) } else { .None }
+    s.resume_retried = !unproven && retried
+    let handoff = s.handoff_needed && s.resumed_from.is_empty()
+    if handoff { s.handoff_needed = false }
+    handoff
+}
+
+/// Forgets what the last message streamed, for a new one.
+priv fn clear_output(mut s: ActiveSession, at: nova.protocol.Time) {
+    s.text = ""
+    s.reasoning = ""
+    s.text_held = ""
+    s.reasoning_held = ""
+    s.last_flush = at
+    s.usage = .None
+    s.open_items = []
+    s.open_requests = []
+    s.message_items = 0
+    s.split_before_output = false
+    s.interleaved_at = nova.protocol.Time {}
+    s.last_provider_message = ""
+    clear_pending_steers(mut s)
+}
+
+/// The provider refused the turn, or its session is gone. If that was a resumed session, its id is
+/// stale and the turn goes to a new one, once.
+priv fn turn_not_sent(c: Core, thread: nova.protocol.Thread, cwd: str, ref: SessionRef, turn: ResumeRetry, retried: bool, why: str) needs { Deps } {
+    let stale = c.state.with { mut st =>
+        let .Some(i) = session_index(st, ref.id) else { return Option<str>.None }
+        let resumed = st.sessions[i].resumed_from.clone()
+        // Whoever handled the session's end may have taken the run already.
+        if retried || resumed.is_empty() || st.sessions[i].resume_confirmed || st.closed || st.sessions[i].run_id != turn.payload.run_id { return Option<str>.None }
+        let key = stale_key(thread.id, st.sessions[i].provider_id, resumed)
+        let _ = st.stale.insert(key)
+        drop_turn(mut st.sessions[i])
+        st.sessions[i].detached = true
+        .Some(resumed)
+    }
+    let known = c.state.with { mut st => session_index(st, ref.id).is_some() }
+    if stale is .None || std.tasks.scope_cancelled() {
+        if known { settle_turn(c, ref.id, TurnEnd { outcome: "error", error: why.clone() }, true) } else { fail_run(c, thread, turn.payload.run_id, turn.assistant_message_id, why) }
+        return
+    }
+    nova.provider.Providers.cancel(ref.session)
+    sync_keep_awake(c)
+    match (try ensure_session(c, thread, turn.payload, cwd)) {
+        .Ok(fresh) => dispatch_turn(c, thread, cwd, fresh, turn, true),
+        .Err(e) => fail_run(c, thread, turn.payload.run_id, turn.assistant_message_id, e.text()),
+    }
+}
+
+/// The session's turn moves to another session.
+priv fn drop_turn(mut s: ActiveSession) {
+    s.run_id = ""
+    s.message_id = ""
+    s.turn_id = ""
+    s.resume_retry = .None
+    s.resume_retried = true
+}
+
+/// If a resumed session ended before its first output, runs its turn again on a new one. Returns
+/// whether it did.
+priv fn try_resume_fallback(c: Core, sid: u64) -> bool needs { Deps } {
+    let taken = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<(ResumeRetry, nova.provider.Session)>.None }
+        let s = st.sessions[i].clone()
+        if st.closed || s.run_id.is_empty() || s.resumed_from.is_empty() || s.resume_confirmed || s.resume_retried { return .None }
+        if !s.text.is_empty() || !s.reasoning.is_empty() || !s.open_items.is_empty() || s.item_ordinal > 0 { return .None }
+        let .Some(retry) = s.resume_retry else { return .None }
+        if nova.provider.Providers.status(s.session) is .Some(now) && (now.stop_requested || now.is_cancelled) { return .None }
+        let key = stale_key(s.thread_id, s.provider_id, s.resumed_from)
+        let out = (retry.clone(), s.session)
+        let _ = st.stale.insert(key)
+        drop_turn(mut st.sessions[i])
+        st.sessions[i].detached = true
+        nova.provider.Providers.end_turn(out.1)
+        .Some(out)
+    }
+    let .Some((retry, session)) = taken else { return false }
+    sync_keep_awake(c)
+    push_job(c, .RetryTurn { retry: retry.clone(), old: session })
+    true
+}
+
+/// Runs a turn again whose resumed session was gone.
+priv fn retry_turn(c: Core, turn: ResumeRetry, old: nova.provider.Session) needs { Deps } {
+    nova.provider.Providers.cancel(old)
+    if is_closed(c) { return }
+    let p = turn.payload.clone()
+    let thread = (try nova.store.get_thread(p.thread_id)).ok()
+    let .Some(t) = thread else { return }
+    let cwd = if p.cwd_override.is_empty() { thread_dir(t) } else { p.cwd_override.clone() }
+    if p.notification && cancel_stopped_autopilot_run(c, t, p.run_id) {
+        abort_message(turn.assistant_message_id)
+        return
+    }
+    match (try ensure_session(c, t, p, cwd)) {
+        .Ok(fresh) => dispatch_turn(c, t, cwd, fresh, turn, true),
+        .Err(e) => fail_run(c, t, p.run_id, turn.assistant_message_id, e.text()),
+    }
+}
+
+// --- Sessions ---
+
+priv fn stale_key(thread_id: str, provider_id: str, session: str) -> str { "$thread_id\n$provider_id\n${trimmed(session)}" }
+
+priv fn is_stale(c: Core, thread_id: str, provider_id: str, session: str) -> bool {
+    !is_blank(session) && c.state.with { mut st => st.stale.contains(stale_key(thread_id, provider_id, session)) }
+}
+
+/// The provider session of the thread's latest run with this provider that can still be resumed.
+priv fn resumable_session(c: Core, thread_id: str, provider_id: str) -> str needs { Deps } {
+    let runs = (try nova.store.list_runs(thread_id)).ok() ?? []
+    runs.reverse()
+    for r in runs {
+        let name = trimmed(r.provider_session_id)
+        if r.provider_id == provider_id && !name.is_empty() && !is_stale(c, thread_id, provider_id, name) { return name }
+    }
+    ""
+}
+
+/// The servers of a thread's agent, written to its MCP configuration file.
+priv struct SessionMcp {
+    path: str = ""
+    codex_args: Vec<str> = []
+    /// Changes with the configuration, "" when it couldn't be written.
+    hash: str = ""
+}
+
+priv fn prepare_mcp(thread: nova.protocol.Thread) -> SessionMcp needs { Deps } {
+    let .Some(path) = mcp_config_file(thread.id) else { return SessionMcp {} }
+    let all = (try nova.store.list_mcp_servers(nova.protocol.MCPListParams {})).ok() ?? []
+    // A project's server replaces a global one of the same name.
+    let servers: Vec<NamedServer> = []
+    for project in [false, true] {
+        for s in all {
+            let mine = if project { !thread.project_id.is_empty() && s.project_id == thread.project_id } else { s.scope is "" | "global" && s.project_id.is_empty() }
+            let name = first_of([trimmed(s.name), s.id.clone()])
+            if s.enabled && mine && !name.is_empty() { servers.push(NamedServer { name, server: s.clone() }) }
+        }
+    }
+    let made = try Surroundings.mcp_config(servers, thread)
+    let config = match made { .Ok(m) => m, .Err(e) => { log("MCP configuration of ${thread.id}: ${e.text()}"); return SessionMcp {} } }
+    if (try write_private(path, config.claude_json)) is .Err(_) { return SessionMcp { codex_args: config.codex_args.clone() } }
+    let h = std.crypto.Sha256.new()
+    h.update(config.claude_json)
+    for arg in config.codex_args {
+        h.update([0u8])
+        h.update(arg)
+    }
+    SessionMcp { path, codex_args: config.codex_args.clone(), hash: std.enc.hex_str(h.finish()) }
+}
+
+/// Replaces a file only the user may read, in a directory only the user may enter.
+priv fn write_private(path: str, text: str) needs { Deps } fails { nova.store.Error } {
+    let dir = std.path.parent(path) ?? "."
+    nova.lifecycle.make_dirs(dir, 0o700) catch { e => fail other("$e") }
+    nova.lifecycle.write_file_atomic(path, std.bytes.of_str(text), 0o600) catch { e => fail other("$e") }
+}
+
+priv fn stage_skills(thread: nova.protocol.Thread, cwd: str) -> nova.provider.SessionSkills needs { Deps } {
+    let disabled: Vec<str> = []
+    for sk in (try nova.store.list_skills(nova.protocol.SkillListParams {})).ok() ?? [] {
+        if sk.enabled || (!sk.project_id.is_empty() && sk.project_id != thread.project_id) { continue }
+        for name in [folded(sk.name), skill_dir_name(sk.source_path)] { if !name.is_empty() { disabled.push(name.clone()) } }
+    }
+    Surroundings.stage_skills(cwd, trimmed(project_root(thread)), disabled)
+}
+
+/// The lower-case name of the directory a `SKILL.md` is in.
+priv fn skill_dir_name(source_path: str) -> str {
+    if source_path.is_empty() { return "" }
+    let parts = std.path.normalize(source_path).split("/")
+    if parts.len() < 2 { "" } else { std.text.lower(parts[parts.len() - 2]) }
+}
+
+priv fn same_dir(a: str, b: str) -> bool { std.path.normalize(a) == std.path.normalize(b) }
+
+/// Variables for the agent: the user's, without those the vault hands over as files.
+priv fn session_env(thread: nova.protocol.Thread) -> Map<str, str> needs { Deps } {
+    let env = (try nova.store.resolve_env_vars(thread.project_id, thread.id)).ok() ?? Map.new()
+    let _ = try nova.secrets.Vault.seed_thread(thread.id, thread.project_id)
+    if (try nova.secrets.Vault.prepare(thread.id)) is .Ok(_) {
+        for name in nova.secrets.Vault.redact_values(thread.id).keys() { let _ = env.remove(name) }
+        let root = nova.secrets.Vault.root()
+        if nova.secrets.claude_env_path(root, thread.id) is .Some(path) { env.insert("CLAUDE_ENV_FILE", path) }
+        if nova.secrets.env_script_path(root, thread.id) is .Some(path) { env.insert("NOVA_SECRETS_ENV", path) }
+    }
+    env
+}
+
+priv fn provider_error(e: nova.provider.Error) -> nova.store.Error { .Other(e.message.clone()) }
+
+/// Whether the session runs as the turn wants it. Claude takes its speed and effort at the start.
+priv fn fits_turn(s: ActiveSession, p: TurnStart) -> bool {
+    let settings = p.provider_id != "claude" || (s.speed == speed_of(p) && s.effort == effort_of(p))
+    !s.closed && settings && s.provider_id == p.provider_id && s.model_id == p.model_id && s.permission_mode == permission_of(p)
+}
+
+/// The thread's live session if it still fits the turn, else a new one that resumes the thread's
+/// last provider session.
+priv fn ensure_session(c: Core, thread: nova.protocol.Thread, p: TurnStart, cwd: str) -> SessionRef needs { Deps } fails { nova.store.Error } {
+    let isolated = !cwd.is_empty() && !same_dir(cwd, thread_dir(thread))
+    if !isolated { let _ = try scan_thread_artifacts(c, thread) }
+    let mcp = prepare_mcp(thread)
+    let skills = stage_skills(thread, cwd)
+    let pool = nova.server.engine.Hooks.session_routing(p.provider_id, thread.id)
+
+    let (fit, old) = c.state.with { mut st =>
+        let .Some(i) = current_index(st, thread.id) else { return (Option<SessionRef>.None, Option<ActiveSession>.None) }
+        let ref = SessionRef { id: st.sessions[i].id, session: st.sessions[i].session }
+        let same_place = st.sessions[i].cwd == cwd && st.sessions[i].isolated == isolated
+        if same_place && fits_turn(st.sessions[i], p) && st.sessions[i].mcp_hash == mcp.hash && st.sessions[i].skills_root == skills.root && st.sessions[i].pool_signature == pool.signature {
+            st.sessions[i].speed = speed_of(p)
+            st.sessions[i].effort = effort_of(p)
+            return (.Some(ref), .None)
+        }
+        let copy = st.sessions[i].clone()
+        st.sessions[i].detached = true
+        (.None, .Some(copy))
+    }
+    if fit is .Some(ref) { return ref }
+    let prior: str = ""
+    if old is .Some(s) {
+        if s.provider_id == p.provider_id && !s.isolated && !isolated && !is_stale(c, thread.id, p.provider_id, s.provider_session_id) { prior = trimmed(s.provider_session_id) }
+        nova.provider.Providers.cancel(s.session)
+    }
+
+    let caps = (try nova.provider.Providers.capabilities(p.provider_id)).ok() ?? nova.protocol.ProviderCapabilities {}
+    let resume = if isolated || !caps.resume_session { "" } else { first_of([resumable_session(c, thread.id, p.provider_id), prior]) }
+    let env = session_env(thread)
+    for (name, value) in pool.env { env.insert(name.clone(), value.clone()) }
+    let req = nova.provider.SessionRequest {
+        thread_id: thread.id.clone(), provider_session_id: resume.clone(), cwd: cwd.clone(), model: p.model_id.clone(), effort: effort_of(p), speed: speed_of(p),
+        permission_mode: permission_of(p), system_prompt: session_prompt(c, thread, cwd, isolated), mcp_config_path: mcp.path.clone(),
+        codex_mcp_args: mcp.codex_args.clone(), skills: skills.clone(), env, extra_args: pool.extra_args.clone(),
+        prompt_suggestions: c.state.with({ mut st => st.upkeep.suggestions }) && may_suggest(thread), is_captain: thread.kind == .Captain,
+    }
+    let begun = try nova.provider.Providers.start_session(p.provider_id, req, c.inbox.sink())
+    if begun is .Err(_) && !resume.is_empty() && !std.tasks.scope_cancelled() {
+        // The session to resume may have expired.
+        c.state.with { mut st => { let _ = st.stale.insert(stale_key(thread.id, p.provider_id, resume)) } }
+        resume = ""
+        req.provider_session_id = ""
+        begun = try nova.provider.Providers.start_session(p.provider_id, req, c.inbox.sink())
+    }
+    let session = match begun { .Ok(s) => s, .Err(e) => fail provider_error(e) }
+    let name = (nova.provider.Providers.status(session) ?? nova.provider.SessionStatus {}).provider_session_id
+    let id = c.state.with { mut st =>
+        let id = take_id(mut st)
+        st.sessions.push(ActiveSession {
+            id, thread_id: thread.id.clone(), provider_id: p.provider_id.clone(), model_id: p.model_id.clone(), effort: effort_of(p), speed: speed_of(p),
+            permission_mode: permission_of(p), cwd: cwd.clone(), provider_session_id: name, mcp_hash: mcp.hash.clone(), skills_root: skills.root.clone(),
+            pool_signature: pool.signature.clone(), session, isolated, managed_subagent: thread.subagent.is_some(), resumed_from: resume.clone(),
+            handoff_needed: !isolated && resume.is_empty(),
+        })
+        id
+    }
+    adopt_reports(c, session, id)
+    SessionRef { id, session }
+}
+
+/// Interrupts the thread's turn, or ends its session for good.
+priv fn stop_session(c: Core, thread_id: str, teardown: bool) needs { Deps } {
+    let session = c.state.with { mut st =>
+        let .Some(i) = current_index(st, thread_id) else { return Option<nova.provider.Session>.None }
+        if teardown { st.sessions[i].detached = true }
+        .Some(st.sessions[i].session)
+    }
+    let .Some(s) = session else {
+        // Nothing runs, whatever the row says.
+        let _ = try nova.store.update_thread_runtime_state(thread_id, .Idle, "", false)
+        return
+    }
+    if teardown { nova.provider.Providers.cancel(s) } else { let _ = try nova.provider.Providers.stop_turn(s) }
+}
+
+/// Whether nothing of the session's last turn can still end the next one. A follow-up the provider
+/// has started has no run until its first output, but it ends with a result of its own.
+priv fn is_settled(c: Core, sid: u64) -> bool {
+    c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return true }
+        let s: view ActiveSession = st.sessions[i]
+        if s.closed { return true }
+        let running = false
+        for f in st.follow_ups { if f.id == s.follow_up && f.started { running = true } }
+        s.run_id.is_empty() && !s.settling && !running
+    }
+}
+
+/// Stops the turn and waits until it has settled: the provider's late end of the old turn would
+/// otherwise end the next one. A provider that never ends it loses its session.
+priv fn interrupt_and_settle(c: Core, thread_id: str) needs { Deps } {
+    let sid = c.state.with { mut st => match current_index(st, thread_id) { .Some(i) => st.sessions[i].id, .None => 0 } }
+    stop_session(c, thread_id, false)
+    if sid == 0 { return }
+    let give_up = std.sys.Clock.now() + c.config.interrupt_settle_ms * 1_000_000
+    while !is_settled(c, sid) {
+        if std.tasks.scope_cancelled() { return }
+        if std.sys.Clock.now() >= give_up {
+            stop_session(c, thread_id, true)
+            while c.state.with({ mut st => session_index(st, sid).is_some() }) && !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(5)) }
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+// --- Steering ---
+
+/// Writes a steer into the running turn, or finds it another way to the agent.
+priv fn steer_provider_turn(c: Core, p: TurnSteer) needs { Deps } fails { nova.store.Error } {
+    let done = try deliver_steer(c, p)
+    // From here a waiting steer is in the session's ledger, or it was sent again or queued.
+    if !steer_in_ledger(c, p.thread_id, p.steer_id) { clear_steer(c, p.steer_id) }
+    done?
+}
+
+priv fn deliver_steer(c: Core, p: TurnSteer) needs { Deps } fails { nova.store.Error } {
+    let live = c.state.with { mut st =>
+        let .Some(i) = current_index(st, p.thread_id) else { return Option<(SessionRef, str)>.None }
+        if st.sessions[i].closed { return .None }
+        if p.notification { st.sessions[i].ledger_notifications.push(p.steer_id.clone()) }
+        .Some((SessionRef { id: st.sessions[i].id, session: st.sessions[i].session }, st.sessions[i].run_id.clone()))
+    }
+    let .Some((ref, run_id)) = live else {
+        let _ = send_quietly(c, p.thread_id, p.text, p.attachment_ids, "auto", steer_mode(p.notification))?
+        return
+    }
+    let attachments = turn_attachments(p.attachment_ids)
+    let _ = nova.provider.Providers.record_steer(ref.session, p.steer_id, p.text, attachments)
+    arm_steer(c, ref.id, p.steer_id, p.notification)
+    // The ledger keeps the user's words. The context is added again whenever they are sent again.
+    let text = if p.notification { p.text.clone() } else { with_linked_threads(p.thread_id, p.text) }
+    let sent = try nova.provider.Providers.steer(ref.session, p.steer_id, text, attachments)
+    let .Err(e) = sent else { return }
+    // Queue it only behind what the drain of a held run takes, so that drain can't send it.
+    wait_for_drain(c, disarm_steer(c, ref.id, p.steer_id))
+    if e.kind != .Unsupported { fail provider_error(e) }
+    if (try queue_refused_steer(c, p, run_id)) is .Err(q) {
+        // It stays in the ledger, and is sent again when the session ends.
+        log("queue unsupported steer ${p.steer_id} for thread ${p.thread_id}: ${q.text()}")
+        fail q
+    }
+    let _ = nova.provider.Providers.ack_steer(ref.session, p.steer_id)
+    let _ = take_ledger_notification(c, ref.id, p.steer_id)
+}
+
+priv fn steer_mode(notification: bool) -> str { if notification { NOTIFICATION } else { STEER_AGAIN } }
+
+priv fn may_succeed_later(e: nova.store.Error) -> bool { e is .Sqlite { .. } | .Other(_) }
+
+/// Queues a steer the provider can't take. Only queueing is tried again, never the steer. A failed
+/// attempt may have been stored after all, and the turn may have ended and taken it: so a retry has
+/// the same id, and only counts while the run is still active.
+priv fn queue_refused_steer(c: Core, p: TurnSteer, run_id: str) needs { Deps } fails { nova.store.Error } {
+    let qm = nova.protocol.QueuedMessage {
+        id: "qm_${p.steer_id}", thread_id: p.thread_id.clone(), text: p.text.clone(), attachments: resolve_attachments(p.attachment_ids), mode: steer_mode(p.notification),
+    }
+    let tries: u64 = 0
+    loop {
+        let done = try Seams.enqueue(qm, if tries == 0 { "" } else { run_id })
+        match done {
+            .Ok(saved) => {
+                hint(nova.protocol.TABLE_QUEUED_MESSAGES, .Insert, saved.id, scopes_of("", p.thread_id, ""))
+                return
+            },
+            .Err(e) => {
+                tries += 1
+                if tries > 2 || run_id.is_empty() || !may_succeed_later(e) { fail e.clone() }
+            },
+        }
+        std.sys.Clock.sleep(std.time.millis((tries * c.config.steer_retry_ms).to_i64()))
+        if std.tasks.scope_cancelled() { fail .Canceled }
+    }
+}
+
+/// Queues a steer nobody took for the next turn. It keeps the user message it had.
+priv fn queue_steer_again(thread_id: str, steer_id: str, text: str, attachment_ids: Vec<str>, mode: str) needs { Deps } fails { nova.store.Error } {
+    let saved = nova.store.enqueue_message(nova.protocol.QueuedMessage {
+        id: "qm_$steer_id", thread_id: thread_id.clone(), text: text.clone(), attachments: resolve_attachments(attachment_ids), mode: mode.clone(),
+    }) catch { e => { log("queue undelivered steer $steer_id for thread $thread_id: ${e.text()}"); fail e } }
+    hint(nova.protocol.TABLE_QUEUED_MESSAGES, .Insert, saved.id, scopes_of("", thread_id, ""))
+}
+
+// --- Runs that never got a turn ---
+
+priv fn abort_message(id: str) needs { Deps } {
+    if id.is_empty() { return }
+    let found = (try nova.store.get_message(id)).ok()
+    let .Some(m) = found else { return }
+    if (try nova.store.update_message(nova.protocol.Message { status: "aborted", ..m.clone() })) is .Ok(_) {
+        hint(nova.protocol.TABLE_MESSAGES, .Update, id, scopes_of("", m.thread_id, m.run_id))
+    }
+}
+
+/// Ends a run whose turn couldn't start, and shows why in the conversation.
+priv fn fail_run(c: Core, given: nova.protocol.Thread, run_id: str, assistant_message_id: str, why: str) needs { Deps } {
+    let at = nova.store.now()
+    let error = nova.secrets.redact(why, nova.secrets.Vault.redact_values(given.id))
+    let thread = given.clone()
+    if given.subagent.is_some() {
+        let slot = hold(c, given.id)
+        let fresh = c.threads[slot].with { mut _held =>
+            let now = (try nova.store.get_thread(given.id)).ok()
+            if !(now is .Some(t) && !t.archived && t.active_run_id == run_id) { return Option<nova.protocol.Thread>.None }
+            record_failure(given.id, run_id, error, at)
+            now
+        }
+        unhold(c, slot)
+        let .Some(t) = fresh else {
+            abort_message(assistant_message_id)
+            return
+        }
+        thread = t.clone()
+    } else {
+        record_failure(given.id, run_id, error, at)
+    }
+    sync_keep_awake(c)
+    let shown = show_run_error(thread.id, thread.model_id, run_id, error, at)
+    let scopes = scopes_of(thread.project_id, thread.id, run_id)
+    if shown is .Some(m) {
+        send_delta(nova.protocol.DeltaEvent {
+            kind: .TextDelta, thread_id: thread.id.clone(), run_id: run_id.clone(), timestamp: at,
+            text: .Some(nova.protocol.TextDelta { message_id: m.id.clone(), delta: m.text.clone(), done: true }),
+        })
+        send_delta(nova.protocol.DeltaEvent {
+            kind: .TurnEnd, thread_id: thread.id.clone(), run_id: run_id.clone(), timestamp: at,
+            turn_end: .Some(nova.protocol.TurnEndDelta { message_id: m.id.clone(), outcome: "error" }),
+        })
+    }
+    send_delta(nova.protocol.DeltaEvent {
+        kind: .RunEnd, thread_id: thread.id.clone(), run_id: run_id.clone(), timestamp: at,
+        run_end: .Some(nova.protocol.RunEndDelta { run_id: run_id.clone(), status: .Failed, error: error.clone() }),
+    })
+    if shown is .Some(m) { hint(nova.protocol.TABLE_MESSAGES, m.op, m.id, scopes) }
+    hint(nova.protocol.TABLE_THREADS, .Update, thread.id, scopes)
+    run_ended(c, thread.id, run_id, .Failed, error)
+}
+
+priv fn record_failure(thread_id: str, run_id: str, error: str, at: nova.protocol.Time) needs { Deps } {
+    let _ = try nova.store.update_run_status(run_id, .Failed, nova.store.RunUpdate { error: error.clone(), completed_at: .Some(at) })
+    let _ = try nova.store.update_thread_runtime_state_if_run(thread_id, run_id, .Error, "", false)
+}
+
+/// The assistant message that says why a run failed.
+priv struct ShownError {
+    id: str
+    text: str
+    op: nova.protocol.HintOp
+}
+
+priv fn run_error_text(error: str) -> str {
+    let text = trimmed(error)
+    if text.is_empty() { text = "run failed" }
+    if text.starts_with("⚠") { text } else { "⚠ $text" }
+}
+
+/// Puts the error in the run's empty assistant message, or in a new one. Nothing if the run has an
+/// answer already.
+priv fn show_run_error(thread_id: str, model_id: str, run_id: str, error: str, at: nova.protocol.Time) -> Option<ShownError> needs { Deps } {
+    let text = run_error_text(error)
+    if !run_id.is_empty() {
+        let page = (try nova.store.list_messages(nova.protocol.MessageListParams { thread_id: thread_id.clone(), limit: 20 })).ok() ?? nova.protocol.MessageListResult {}
+        let last: Option<nova.protocol.Message> = .None
+        for m in page.messages.items { if m.run_id == run_id && m.role == .Assistant { last = .Some(m.clone()) } }
+        if last is .Some(m) {
+            if !is_blank(m.text) { return .None }
+            let filled = nova.protocol.Message { status: "error", text: text.clone(), model_id: first_of([m.model_id.clone(), model_id.clone()]), ..m.clone() }
+            return if (try nova.store.update_message(filled)) is .Ok(_) { .Some(ShownError { id: m.id.clone(), text, op: .Update }) } else { .None }
+        }
+    }
+    let id = (try new_uuid()).ok() ?? ""
+    let made = try nova.store.create_message(nova.protocol.Message {
+        id: id.clone(), thread_id: thread_id.clone(), run_id: run_id.clone(), role: .Assistant, status: "error", text: text.clone(), model_id: model_id.clone(),
+        created_at: at, updated_at: at,
+    })
+    if made is .Ok(_) { .Some(ShownError { id, text, op: .Insert }) } else { .None }
+}

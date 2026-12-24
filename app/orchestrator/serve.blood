@@ -1,0 +1,349 @@
+/// The engine's tasks. Threads and sessions don't have any of their own: work is queued as jobs, and a
+/// few workers take them.
+namespace nova.orchestrator
+
+/// Something for a worker to do.
+priv enum Job {
+    /// Handle what a session has reported.
+    Reports(u64)
+    /// Run a thread's due effects.
+    Effects(str)
+    ScanOutbox
+    Drain(DrainPlan)
+    Requeue(Requeue)
+    SendSteers(Vec<SteerBatch>)
+    RetryTurn { retry: ResumeRetry, old: nova.provider.Session }
+    FollowUpExpired(u64)
+    WatchdogExpired(u64)
+    /// Work of the parts that aren't the core.
+    Part(PartJob)
+}
+
+/// Starting a provider's process can take minutes, so such jobs have workers of their own. The quick
+/// ones include the reports that a slow one may be waiting for.
+priv fn is_slow(j: Job) -> bool { j is .Effects(_) | .RetryTurn { .. } | .SendSteers(_) || (j is .Part(p) && part_is_slow(p)) }
+
+priv struct Lane {
+    /// A job for it is queued or running.
+    busy: bool = false
+    /// More came in meanwhile.
+    again: bool = false
+}
+
+priv struct WorkState {
+    quick: std.VecDeque<Job> = std.VecDeque.new()
+    slow: std.VecDeque<Job> = std.VecDeque.new()
+    /// Threads with effects to run, or running.
+    lanes: Map<str, Lane> = Map.new()
+    quick_workers: u64 = 0
+    slow_workers: u64 = 0
+    idle_quick: u64 = 0
+    idle_slow: u64 = 0
+    /// Workers that went home, for [[serve]] to collect.
+    left: Vec<u64> = []
+    /// Reports not handled yet.
+    unhandled: u64 = 0
+    is_serving: bool = false
+    has_reader: bool = false
+}
+
+priv const MAX_QUICK: u64 = 24
+priv const MAX_SLOW: u64 = 32
+/// How long a worker waits for its next job.
+priv const IDLE_NS: u64 = 5_000_000_000
+/// With this many reports waiting, providers have to wait too.
+priv const MAX_UNHANDLED: u64 = 20_000
+
+/// Has [[serve]] look at things now.
+priv fn ring(c: Core) { let _ = c.bell.try_send(0) }
+
+priv fn push_job(c: Core, move job: Job) {
+    let slow = is_slow(job)
+    let hire = c.state.with { mut st =>
+        if slow { st.work.slow.push_back(move job) } else { st.work.quick.push_back(move job) }
+        if slow { st.work.slow.len() > st.work.idle_slow } else { st.work.quick.len() > st.work.idle_quick }
+    }
+    let _ = if slow { c.slow_tokens.try_send(0) } else { c.quick_tokens.try_send(0) }
+    if hire { ring(c) }
+}
+
+/// Runs `job` at `at` on the monotonic clock, unless [[drop_timer]] comes first. Ring the bell after.
+priv fn set_timer(mut st: State, at: u64, move job: Job) -> u64 {
+    let id = take_id(mut st)
+    st.timers.push(Timer { id, at, job: move job })
+    id
+}
+
+priv fn drop_timer(mut st: State, id: u64) { if id != 0 { st.timers.retain({ t => t.id != id }) } }
+
+/// Queues what is due, and gives how long until the next.
+priv fn run_timers(c: Core, now: u64) -> u64 {
+    let due: Vec<Job> = []
+    let next = c.state.with { mut st =>
+        let next = std.u64.MAX
+        let later: Vec<Timer> = []
+        for t in st.timers {
+            if t.at <= now { due.push(t.job.clone()) } else { next = std.num.min<u64>(next, t.at); later.push(t.clone()) }
+        }
+        st.timers = later
+        next
+    }
+    for j in due { push_job(c, j.clone()) }
+    if next == std.u64.MAX { next } else { std.u64.saturating_sub(next, now) }
+}
+
+/// Has a worker run the thread's effects. Before [[serve]] they wait in the outbox, which it searches
+/// when it starts.
+priv fn wake_effects(c: Core, thread_id: str) {
+    let start = c.state.with { mut st =>
+        if !st.work.is_serving || st.closed { return false }
+        let lane = st.work.lanes.lookup(thread_id) ?? Lane {}
+        let first = !lane.busy
+        st.work.lanes.insert(thread_id.clone(), Lane { busy: true, again: !first })
+        first
+    }
+    if start { push_job(c, .Effects(thread_id.clone())) }
+}
+
+priv fn run_lane(c: Core, thread_id: str) needs { Deps } {
+    loop {
+        run_effects(c, thread_id)
+        let more = c.state.with { mut st =>
+            let lane = st.work.lanes.lookup(thread_id) ?? Lane {}
+            if lane.again && !st.closed {
+                st.work.lanes.insert(thread_id.clone(), Lane { busy: true })
+                return true
+            }
+            let _ = st.work.lanes.remove(thread_id)
+            false
+        }
+        if !more { return }
+    }
+}
+
+/// Files a report under its session, and has a worker look at it unless one does already.
+priv fn take_report(c: Core, move ev: nova.provider.AgentEvent, clock: u64) {
+    let wake = c.state.with { mut st =>
+        let at: Option<u64> = .None
+        for i in 0..st.reports.len() { if st.reports[i].session == ev.session { at = .Some(i) } }
+        let i = at ?? st.reports.len()
+        if at is .None { st.reports.push(Reports { session: ev.session }) }
+        if st.reports[i].id == 0 && ev.event is .Ended { st.reports[i].ended_at = clock }
+        st.reports[i].waiting.push(move ev)
+        if st.reports[i].id == 0 || st.reports[i].busy { return 0u64 }
+        st.reports[i].busy = true
+        st.reports[i].id
+    }
+    if wake != 0 { push_job(c, .Reports(wake)) }
+}
+
+/// Gives a session that was started its [[ActiveSession]], and has its first reports handled.
+priv fn adopt_reports(c: Core, session: nova.provider.Session, id: u64) {
+    let wake = c.state.with { mut st =>
+        for r in mut st.reports {
+            if r.session == session {
+                r.id = id
+                r.busy = !r.waiting.is_empty()
+                return r.busy
+            }
+        }
+        st.reports.push(Reports { session, id })
+        false
+    }
+    if wake { push_job(c, .Reports(id)) }
+}
+
+priv fn waiting_reports_count(c: Core) -> u64 {
+    c.state.with { mut st =>
+        let n: u64 = 0
+        for r in st.reports { n += r.waiting.len() }
+        n
+    }
+}
+
+/// Sorts what the providers report until the inbox closes.
+priv fn read_inbox(c: Core) needs { std.sys.Clock } {
+    let seen: u64 = 0
+    while (try c.inbox.recv()) is .Ok(ev) {
+        take_report(c, ev, std.sys.Clock.now())
+        seen += 1
+        if seen % 256 == 0 { while waiting_reports_count(c) > MAX_UNHANDLED { std.sys.Clock.sleep(std.time.millis(5)) } }
+    }
+}
+
+priv fn run_job(c: Core, job: Job) needs { Deps } {
+    match job {
+        .Reports(sid) => handle_reports(c, sid),
+        .Effects(thread_id) => run_lane(c, thread_id),
+        .ScanOutbox => scan_outbox(c),
+        .Drain(p) => run_drain(c, p),
+        .Requeue(r) => requeue_steer(c, r),
+        .SendSteers(batches) => for b in batches { let _ = try send_quietly(c, b.thread_id, b.text, b.attachment_ids, "auto", b.mode) },
+        .RetryTurn { retry, old } => retry_turn(c, retry, old),
+        .FollowUpExpired(id) => expire_follow_up(c, id),
+        .WatchdogExpired(id) => expire_watchdog(c, id),
+        .Part(p) => run_part(c, p),
+    }
+}
+
+/// Takes jobs of one kind until there have been none for a while.
+priv fn work(c: Core, number: u64, slow: bool) needs { Deps } {
+    loop {
+        let job = c.state.with { mut st => if slow { st.work.slow.pop_front() } else { st.work.quick.pop_front() } }
+        if job is .Some(j) { run_job(c, j); continue }
+        c.state.with { mut st => if slow { st.work.idle_slow += 1 } else { st.work.idle_quick += 1 } }
+        let rang = if slow { c.slow_tokens.recv_timeout(IDLE_NS) } else { c.quick_tokens.recv_timeout(IDLE_NS) }
+        let stay = c.state.with { mut st =>
+            if slow { st.work.idle_slow -= 1 } else { st.work.idle_quick -= 1 }
+            let more = if slow { !st.work.slow.is_empty() } else { !st.work.quick.is_empty() }
+            // A token without a job is one that another worker's look had already covered.
+            if more || rang is .Ok(_) { return true }
+            if slow { st.work.slow_workers -= 1 } else { st.work.quick_workers -= 1 }
+            st.work.left.push(number)
+            false
+        }
+        if !stay { return }
+    }
+}
+
+/// A worker's number is a new id times three plus its role: a `fork` can only take plain numbers along.
+priv const READER: u64 = 0
+priv const QUICK: u64 = 1
+priv const SLOW: u64 = 2
+
+/// The workers to start now.
+priv fn hire(c: Core) -> Vec<u64> {
+    c.state.with { mut st =>
+        let out: Vec<u64> = []
+        if !st.work.has_reader {
+            st.work.has_reader = true
+            out.push(take_id(mut st) * 3 + READER)
+        }
+        let quick: u64 = 0
+        while st.work.quick.len() > st.work.idle_quick + quick && st.work.quick_workers < MAX_QUICK {
+            quick += 1
+            st.work.quick_workers += 1
+            out.push(take_id(mut st) * 3 + QUICK)
+        }
+        let slow: u64 = 0
+        while st.work.slow.len() > st.work.idle_slow + slow && st.work.slow_workers < MAX_SLOW {
+            slow += 1
+            st.work.slow_workers += 1
+            out.push(take_id(mut st) * 3 + SLOW)
+        }
+        out
+    }
+}
+
+priv fn staff_member(c: Core, number: u64) needs { Deps } {
+    // What the providers report has to be sorted even when every worker is busy.
+    if number % 3 == READER { read_inbox(c) } else { work(c, number, number % 3 == SLOW) }
+}
+
+priv struct Worker {
+    number: u64
+    task: std.tasks.Task<(), std.tasks.NoError>
+}
+
+/// Runs the engine until [[stop]], and then ends the providers too. Fork it once, beside
+/// `nova.provider.Providers.serve`. Every session is over when it returns.
+pub fn serve() needs { Deps } { Host.with_core { c => run_engine(c) } }
+
+/// Ends [[serve]]. Runs in progress end as aborted.
+pub fn stop() needs { Host } {
+    Host.with_core { c =>
+        c.state.with { mut st => st.closed = true }
+        ring(c)
+    }
+}
+
+priv fn run_engine(c: Core) needs { Deps } {
+    c.state.with { mut st => st.work.is_serving = true }
+    start_parts(c)
+    push_job(c, .ScanOutbox)
+    scope {
+        let staff: Vec<Worker> = Vec.new_linear<Worker>()
+        let next_scan = std.sys.Clock.now() + c.config.poll_ms * 1_000_000
+        let stopping = false
+        loop {
+            // The only `fork`: the compiler can't build a function with two over layers that hold state.
+            for number in hire(c) { staff.push_linear(Worker { number, task: fork { staff_member(c, number) } }) }
+            dismiss(c, mut staff)
+            let now = std.sys.Clock.now()
+            let wait = if is_closed(c) { std.u64.MAX } else { run_timers(c, now) }
+            if std.tasks.scope_cancelled() {
+                // Nothing can be stored or waited for any more.
+                c.state.with { mut st => st.closed = true }
+                break
+            }
+            if is_closed(c) {
+                if !stopping {
+                    stopping = true
+                    begin_stop(c)
+                }
+                if is_done(c) { break }
+                wait = 5_000_000
+            } else {
+                if now >= next_scan {
+                    push_job(c, .ScanOutbox)
+                    next_scan = now + c.config.poll_ms * 1_000_000
+                }
+                wait = std.num.min<u64>(wait, std.u64.saturating_sub(next_scan, now))
+            }
+            if wait > 0 { let _ = c.bell.recv_timeout(wait) }
+        }
+        c.inbox.close()
+        c.quick_tokens.close()
+        c.slow_tokens.close()
+        for w in move staff {
+            let Worker { number: _, task } = move w
+            task.join_ok()
+        }
+    }
+    end_stop(c)
+}
+
+/// Joins the workers that went home.
+priv fn dismiss(c: Core, mut staff: Vec<Worker>) needs { std.tasks.Tasks } {
+    let left = c.state.with { mut st => std.mem.replace<Vec<u64>>(mut st.work.left, []) }
+    for number in left {
+        for i in 0..staff.len() {
+            if staff[i].number == number {
+                let Worker { number: _, task } = staff.swap_remove(i) ?? return
+                task.join_ok()
+                break
+            }
+        }
+    }
+}
+
+/// Ends the sessions, and then the providers, which also ends what waits for one to start. The workers
+/// go on until they have handled the sessions' last reports.
+priv fn begin_stop(c: Core) needs { Deps } {
+    stop_parts(c)
+    let sessions = c.state.with { mut st =>
+        for s in mut st.sessions { s.detached = true }
+        for a in mut st.asides { a.is_cancelled = true }
+        [(s.id, s.thread_id.clone(), s.session) for s in st.sessions]
+    }
+    for (id, thread_id, session) in sessions {
+        finish_follow_up(c, id, false)
+        let _ = try nova.store.write_shutdown_marker(thread_id)
+        nova.provider.Providers.cancel(session)
+    }
+    nova.provider.Providers.stop_serving()
+}
+
+/// Whether every session has ended and nothing is left to do.
+priv fn is_done(c: Core) -> bool {
+    c.state.with { mut st =>
+        let quick = st.work.quick.is_empty() && st.work.quick_workers == st.work.idle_quick
+        let slow = st.work.slow.is_empty() && st.work.slow_workers == st.work.idle_slow
+        st.sessions.is_empty() && quick && slow
+    }
+}
+
+priv fn end_stop(c: Core) needs { Deps } {
+    let _ = try nova.store.RunJournal.flush_all()
+    Surroundings.clear_staged_skills()
+}

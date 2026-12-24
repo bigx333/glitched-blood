@@ -1,0 +1,143 @@
+/// Questions to a provider beside a thread's own session: silent compactions, predictions and reviews.
+/// Each has a session of its own, which the thread never sees.
+namespace nova.orchestrator
+
+priv struct SideSession {
+    id: u64
+    key: str
+    session: Option<nova.provider.Session> = .None
+    is_cancelled: bool = false
+}
+
+priv struct SideQuestion {
+    /// Names it for [[cancel_aside]].
+    key: str
+    provider_id: str
+    req: nova.provider.SessionRequest
+    turn: nova.provider.TurnInput
+    timeout_ms: u64
+    /// Whether any tool call or error ends it, not only a fatal one.
+    is_strict: bool = false
+    /// Ends it once the answer is longer than this many bytes.
+    max_text: u64 = std.u64.MAX
+}
+
+priv struct SideAnswer {
+    text: str = ""
+    context: Option<nova.protocol.ContextUsage> = .None
+    /// The turn's outcome, once it has ended.
+    outcome: Option<str> = .None
+    /// The agent wanted a permission or an answer, which was refused, or did what `is_strict` rules out.
+    has_strayed: bool = false
+    is_too_long: bool = false
+    /// By [[cancel_aside]], or because the time was up.
+    is_cancelled: bool = false
+    /// Why the session or its turn couldn't start, or what ended it.
+    error: Option<nova.provider.Error> = .None
+}
+
+/// Starts a session, sends it the turn, and waits for the end of that. For slow jobs only: it takes
+/// as long as the provider does. `is_wanted` is asked once more when the session is up, before
+/// anything is sent.
+priv fn ask_aside(c: Core, q: SideQuestion, is_wanted: () -> bool) -> SideAnswer needs { Deps } {
+    let until = std.sys.Clock.now() + q.timeout_ms * 1_000_000
+    let id = c.state.with { mut st =>
+        let id = take_id(mut st)
+        st.asides.push(SideSession { id, key: q.key.clone(), is_cancelled: st.closed })
+        id
+    }
+    let events = std.sync.Channel.new<nova.provider.AgentEvent>(256)
+    let out = SideAnswer {}
+    match (try nova.provider.Providers.start_session(q.provider_id, q.req, events.sink())) {
+        .Err(e) => out.error = .Some(e),
+        .Ok(session) => {
+            let cancelled = c.state.with { mut st =>
+                for s in mut st.asides { if s.id == id { s.session = .Some(session); return s.is_cancelled } }
+                true
+            }
+            if !cancelled && is_wanted() {
+                match (try nova.provider.Providers.send_turn(session, q.turn)) {
+                    .Err(e) => out.error = .Some(e),
+                    .Ok(_) => out = read_answer(events, session, q, until),
+                }
+            }
+            nova.provider.Providers.cancel(session)
+            loop {
+                match (try events.recv()) {
+                    .Ok(ev) => if ev.event is .Ended { break },
+                    .Err(_) => break,
+                }
+            }
+            nova.provider.Providers.release(session)
+        },
+    }
+    std.sync.Channel.release(move events)
+    let cancelled = c.state.with { mut st =>
+        let was = false
+        for s in st.asides { if s.id == id { was = s.is_cancelled } }
+        st.asides.retain({ s => s.id != id })
+        was
+    }
+    if cancelled { out.is_cancelled = true }
+    out
+}
+
+priv fn read_answer(events: std.sync.Channel<nova.provider.AgentEvent>, session: nova.provider.Session, q: SideQuestion, until: u64) -> SideAnswer needs { Deps } {
+    let out = SideAnswer {}
+    loop {
+        let now = std.sys.Clock.now()
+        let got = if now < until { events.recv_timeout(until - now).ok() } else { Option<nova.provider.AgentEvent>.None }
+        let .Some(ev) = got else {
+            out.is_cancelled = true
+            return out
+        }
+        match ev.event {
+            .TextDelta(d) => {
+                out.text.push(d.delta)
+                if out.text.len() > q.max_text {
+                    out.is_too_long = true
+                    return out
+                }
+            },
+            .ToolCallUpdate(_) => if q.is_strict {
+                out.has_strayed = true
+                return out
+            },
+            .UsageUpdate(u) => if u.context_usage is .Some(_) { out.context = u.context_usage.clone() },
+            .RuntimeRequest(r) => {
+                let refusal = nova.protocol.decode<std.json.Value>("{\"decision\":\"deny\"}") ?? std.json.Value.Null
+                let _ = try nova.provider.Providers.respond(session, r.id, refusal)
+                out.has_strayed = true
+                return out
+            },
+            .Error(e) => if e.fatal || q.is_strict {
+                out.error = .Some(nova.provider.Error { kind: .Failed, message: e.message.clone() })
+                return out
+            },
+            .TurnCompleted(t) => {
+                out.outcome = .Some(t.outcome.clone())
+                return out
+            },
+            .Ended => return out,
+            _ => {},
+        }
+    }
+}
+
+/// Has the sessions of `key` end soon. Returns whether there was one.
+priv fn cancel_aside(c: Core, key: str) -> bool needs { Deps } {
+    let found = c.state.with { mut st =>
+        let out: Vec<Option<nova.provider.Session>> = []
+        for s in mut st.asides {
+            if s.key == key {
+                s.is_cancelled = true
+                out.push(s.session)
+            }
+        }
+        out
+    }
+    for s in found { if s is .Some(session) { nova.provider.Providers.cancel(session) } }
+    !found.is_empty()
+}
+
+priv fn is_asking_aside(c: Core, key: str) -> bool { c.state.with { mut st => st.asides.any({ s => s.key == key }) } }

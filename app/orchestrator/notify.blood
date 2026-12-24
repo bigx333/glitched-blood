@@ -1,0 +1,295 @@
+/// Reaching a thread's agent without a user message: notification cards, wakes, and steers that have
+/// to be sent again.
+namespace nova.orchestrator
+
+priv const NOTIFICATION: str = nova.protocol.QUEUED_MESSAGE_MODE_NOTIFICATION
+priv const STEER_AGAIN: str = nova.protocol.QUEUED_MESSAGE_MODE_STEER_REDISPATCH
+
+/// What a card keeps of the notification, as its input and `meta`.
+@derive(nova.protocol.Wire)
+priv struct CardInput {
+    @nova.protocol.Wire(omitempty: true) from_thread_id: str = ""
+    @nova.protocol.Wire(omitempty: true) from_title: str = ""
+    @nova.protocol.Wire(omitempty: true) state: str = ""
+    @nova.protocol.Wire(omitempty: true) status: str = ""
+    @nova.protocol.Wire(omitempty: true) summary: str = ""
+    @nova.protocol.Wire(omitempty: true) branch: str = ""
+    @nova.protocol.Wire(omitempty: true) worktree_path: str = ""
+    @nova.protocol.Wire(omitempty: true) error: str = ""
+    @nova.protocol.Wire(omitempty: true) run_id: str = ""
+    @nova.protocol.Wire(omitempty: true) reports: Vec<nova.server.engine.CrewCompletion> = []
+}
+
+/// Longer error texts are cut on cards and in wakes.
+priv const MAX_SUMMARY_CHARS: u64 = 600
+
+/// `s`, or its start with an ellipsis when it has more than `max` characters.
+priv fn first_chars(s: str, max: u64) -> str {
+    if std.text.char_count(s) <= max { return s.clone() }
+    let out: str = ""
+    let n: u64 = 1
+    for ch in s.chars() {
+        if n >= max { break }
+        out.push_char(ch)
+        n += 1
+    }
+    "${std.text.trim_end(out)}…"
+}
+
+priv fn deliver_notification(c: Core, p: nova.server.engine.AgentNotification) -> nova.server.engine.AgentNotificationResult needs { Deps } fails { nova.store.Error } {
+    notify(c, p, false)?
+}
+
+/// Delivers the reports a thread's subagents have ready. They are read, shown and marked as read
+/// together with the run that carries them.
+priv fn deliver_subagent_reports(c: Core, parent_id: str) needs { Deps } {
+    if (try notify(c, nova.server.engine.AgentNotification { target_thread_id: parent_id.clone() }, true)) is .Err(e) {
+        log("deliver subagent reports to $parent_id: ${e.text()}")
+    }
+}
+
+priv fn notify(c: Core, p: nova.server.engine.AgentNotification, reports: bool) -> nova.server.engine.AgentNotificationResult needs { Deps } fails { nova.store.Error } {
+    let target_id = trimmed(p.target_thread_id)
+    if target_id.is_empty() { fail .InvalidInput("targetThreadId is required") }
+    let delivery = folded(p.delivery)
+    if delivery.is_empty() { delivery = "queue" }
+    if !(delivery is "auto" | "queue" | "steer" | "interrupt") { fail .InvalidInput("invalid delivery mode ${nova.protocol.go_quoted(delivery)}") }
+    let slot = hold(c, target_id)
+    defer unhold(c, slot)
+    c.threads[slot].with { mut _held => notify_held(c, target_id, delivery, p, reports)? }
+}
+
+/// The batch of reports that waits for `target`, and the writes that mark it as read.
+priv fn waiting_reports(target: nova.protocol.Thread) -> Option<(nova.server.engine.AgentNotification, Vec<sql.Query>)> needs { Deps } fails { nova.store.Error } {
+    let reports = nova.store.pending_subagent_reports(target.id)?
+    if reports.is_empty() { return .None }
+    let items: Vec<nova.server.engine.CrewCompletion> = []
+    for r in reports {
+        let child = nova.store.get_thread(r.thread_id)?
+        let .Some(a) = child.subagent else { fail .NotFound("") }
+        if child.archived || child.parent_thread_id != target.id { fail .NotFound("") }
+        let one = crew_completion(child, r.report_run_id, r.report_status, r.report_error)
+        if !r.snippet.is_empty() { one.summary = r.snippet.clone() }
+        if !a.path.is_empty() { one.title = "${nova.protocol.subagent_label(a.path)} · ${one.title}" }
+        items.push(one)
+    }
+    .Some((crew_batch(target.id, false, items), nova.store.subagent_wake_projections(target.id, reports, nova.store.now())))
+}
+
+priv fn notification_title(p: nova.server.engine.AgentNotification) -> str {
+    let given = trimmed(p.title)
+    if !given.is_empty() { return given }
+    let sender = first_of([trimmed(p.from_title), trimmed(p.from_thread_id), "Agent"])
+    if !is_blank(p.status) { return "Agent ${trimmed(p.status)}: $sender" }
+    if !is_blank(p.state) { return "Agent update (${trimmed(p.state)}): $sender" }
+    "Agent notification: $sender"
+}
+
+priv fn notification_card(target: nova.protocol.Thread, p: nova.server.engine.AgentNotification, title: str, preview: str) -> nova.protocol.TurnItem
+    needs { Deps } fails { nova.store.Error }
+{
+    let at = nova.store.now()
+    let from_id = trimmed(p.from_thread_id)
+    let error = trimmed(p.error)
+    let input = nova.protocol.encode(CardInput {
+        from_thread_id: from_id.clone(), from_title: trimmed(p.from_title), state: trimmed(p.state), status: trimmed(p.status),
+        summary: first_chars(trimmed(p.summary), MAX_TOOL_PREVIEW), branch: trimmed(p.branch), worktree_path: trimmed(p.worktree_path),
+        error: first_chars(error, MAX_SUMMARY_CHARS), run_id: trimmed(p.source_run_id), reports: p.reports.clone(),
+    })
+    let failed = folded(p.status) == "failed" || folded(p.state) == "failed" || !error.is_empty()
+    nova.protocol.TurnItem {
+        id: nova.store.new_id("ntf_")?, thread_id: target.id.clone(), kind: .Notification, phase: if failed { .Failed } else { .Done },
+        tool_name: "agent_notification", title: title.clone(), input_summary: input.clone(), output_preview: preview.clone(), sub_thread_id: from_id,
+        error: first_chars(error, MAX_SUMMARY_CHARS), meta: nova.protocol.RawJson.parse(input) ?? nova.protocol.RawJson.none(), created_at: at, updated_at: at,
+    }
+}
+
+priv fn notify_held(c: Core, target_id: str, given_delivery: str, given: nova.server.engine.AgentNotification, reports: bool) -> nova.server.engine.AgentNotificationResult
+    needs { Deps } fails { nova.store.Error }
+{
+    preempt_idle_compaction(c, target_id)
+    thread_changed(c, target_id)
+    let stored = nova.store.get_thread(target_id)?
+    if stored.archived || stored.archived_at.is_some() { fail .InvalidInput("target thread ${stored.id} is archived") }
+    if stored.subagent is .Some(a) && a.status == .Draft { fail .InvalidInput("start the draft first") }
+
+    let p = given.clone()
+    let extra: Vec<sql.Query> = []
+    if reports {
+        if !stored.active_run_id.is_empty() || thread_busy(c, stored) || stored.status == .Waiting { return nova.server.engine.AgentNotificationResult {} }
+        let .Some((batch, reads)) = waiting_reports(stored)? else { return nova.server.engine.AgentNotificationResult {} }
+        p = batch.clone()
+        extra = reads.clone()
+    }
+    let title = notification_title(p)
+    let preview = first_chars(first_of([trimmed(p.preview), trimmed(p.summary), trimmed(p.error), title.clone()]), MAX_TOOL_PREVIEW)
+    let card = notification_card(stored, p, title, preview)?
+    if p.skip_wake { return nova.server.engine.AgentNotificationResult { item: show_card(c, stored, card)? } }
+    let wake = trimmed(p.wake_prompt)
+    if wake.is_empty() { wake = notification_wake_prompt(p, title, preview) }
+
+    let (run, target) = resolve_execution(stored, nova.protocol.MessageSendParams {})
+    if thread_busy(c, target) {
+        if reports { return nova.server.engine.AgentNotificationResult {} }
+        let delivery = if target.subagent.is_some() && given_delivery != "interrupt" { "queue" } else { given_delivery.clone() }
+        if delivery == "auto" { delivery = if can_steer(c, target.id, []) { "steer" } else { "queue" } }
+        match delivery {
+            "queue" => {
+                let item = show_card(c, target, card)?
+                return nova.server.engine.AgentNotificationResult { item, result: queue_wake(c, target, wake, [], NOTIFICATION)? }
+            },
+            "steer" => {
+                card.run_id = target.active_run_id.clone()
+                let item = show_card(c, target, card)?
+                steer_quietly(c, target, wake, [], true)?
+                return nova.server.engine.AgentNotificationResult { item }
+            },
+            // The original waits for the interrupted turn only with a subagent.
+            _ => if target.subagent.is_some() { interrupt_for_new_turn(c, target)? } else { stop_session(c, target.id, false) },
+        }
+    }
+
+    let run_id = new_uuid()?
+    card.run_id = run_id.clone()
+    let start = QuietTurn { run_id, text: wake, notification: true }
+    if !extra.is_empty() {
+        // The card, the reports' state and the run stand or fall together.
+        extra.push(nova.store.turn_item_projection(card))
+        let result = start_quietly_held(c, target, start, run, extra)?
+        publish_card(c, target, card)
+        return nova.server.engine.AgentNotificationResult { item: card, result }
+    }
+    let item = show_card(c, target, card)?
+    nova.server.engine.AgentNotificationResult { item, result: start_quietly_held(c, target, start, run, [])? }
+}
+
+/// Sends text to a thread's agent like [[send_message]], without storing a user message. `mode` marks
+/// the message if it has to queue. Does nothing for an archived thread or an empty text.
+priv fn send_quietly(c: Core, given_id: str, given_text: str, attachment_ids: Vec<str>, given_delivery: str, mode: str) -> nova.protocol.MessageSendResult
+    needs { Deps } fails { nova.store.Error }
+{
+    let thread_id = trimmed(given_id)
+    let text = trimmed(given_text)
+    if thread_id.is_empty() || (text.is_empty() && attachment_ids.is_empty()) { return nova.protocol.MessageSendResult {} }
+    let slot = hold(c, thread_id)
+    defer unhold(c, slot)
+    c.threads[slot].with { mut _held => send_quietly_held(c, thread_id, text, attachment_ids, folded(given_delivery), mode)? }
+}
+
+priv fn send_quietly_held(c: Core, thread_id: str, text: str, attachment_ids: Vec<str>, given_delivery: str, mode: str) -> nova.protocol.MessageSendResult
+    needs { Deps } fails { nova.store.Error }
+{
+    preempt_idle_compaction(c, thread_id)
+    thread_changed(c, thread_id)
+    let stored = nova.store.get_thread(thread_id)?
+    if stored.archived || stored.archived_at.is_some() { return nova.protocol.MessageSendResult {} }
+    let (run, target) = resolve_execution(stored, nova.protocol.MessageSendParams {})
+    if thread_busy(c, target) {
+        let delivery = if target.subagent.is_some() && given_delivery != "interrupt" { "queue" } else { given_delivery.clone() }
+        if !(delivery is "queue" | "steer" | "interrupt") { delivery = if can_steer(c, target.id, attachment_ids) { "steer" } else { "queue" } }
+        match delivery {
+            "queue" => return queue_wake(c, target, text, attachment_ids, mode)?,
+            "steer" => {
+                steer_quietly(c, target, text, attachment_ids, mode == NOTIFICATION)?
+                return nova.protocol.MessageSendResult {}
+            },
+            _ => interrupt_for_new_turn(c, target)?,
+        }
+    }
+    let start = QuietTurn { run_id: new_uuid()?, text: text.clone(), attachment_ids: attachment_ids.clone(), notification: mode == NOTIFICATION }
+    start_quietly_held(c, target, start, run, [])?
+}
+
+priv fn show_card(c: Core, target: nova.protocol.Thread, card: nova.protocol.TurnItem) -> nova.protocol.TurnItem needs { Deps } fails { nova.store.Error } {
+    let saved = nova.store.upsert_turn_item(card)?
+    publish_card(c, target, saved)
+    saved
+}
+
+priv fn publish_card(c: Core, target: nova.protocol.Thread, card: nova.protocol.TurnItem) needs { Deps } {
+    mark_interleaved(c, target.id, card.run_id, card.created_at)
+    send_delta(nova.protocol.DeltaEvent {
+        kind: .ToolActivity, thread_id: target.id.clone(), run_id: card.run_id.clone(),
+        tool_activity: .Some(nova.protocol.ToolActivityDelta {
+            item_id: card.id.clone(), kind: card.kind.clone(), phase: card.phase.clone(), title: card.title.clone(), tool_name: card.tool_name.clone(),
+            input: card.input_summary.clone(), preview: card.output_preview.clone(), error: card.error.clone(),
+        }),
+    })
+    hint(nova.protocol.TABLE_TURN_ITEMS, .Insert, card.id, scopes_of(target.project_id, target.id, card.run_id))
+}
+
+priv fn queue_wake(c: Core, thread: nova.protocol.Thread, text: str, attachment_ids: Vec<str>, mode: str) -> nova.protocol.MessageSendResult
+    needs { Deps } fails { nova.store.Error }
+{
+    queue_row(c, thread, text, attachment_ids, mode, nova.store.CommitRequest { command_type: "notification.queue" })?
+}
+
+/// Steers text without a user message: a notification, or a user's steer that is sent again, whose
+/// reply still goes below the message it had.
+priv fn steer_quietly(c: Core, thread: nova.protocol.Thread, text: str, attachment_ids: Vec<str>, notification: bool) needs { Deps } fails { nova.store.Error } {
+    let at = nova.store.now()
+    let ns = at.unix_nanos()
+    let payload = nova.protocol.encode(TurnSteer {
+        thread_id: thread.id.clone(), steer_id: new_uuid()?, text: text.clone(), attachment_ids: attachment_ids.clone(), notification,
+    })
+    let _ = commit(c, nova.store.CommitRequest {
+        command_type: "notification.steer", thread_id: thread.id.clone(),
+        statements: [sql"UPDATE threads SET last_message_at = $ns, updated_at = $ns WHERE id = ${thread.id}"],
+        effects: [effect_now(thread.id, EFFECT_STEER, payload, at)],
+    }, [])?
+}
+
+/// A turn without a user message.
+priv struct QuietTurn {
+    run_id: str
+    text: str = ""
+    attachment_ids: Vec<str> = []
+    notification: bool = false
+    /// Where to work instead of in the thread's directory. Such a session is never resumed.
+    cwd: str = ""
+}
+
+priv fn start_quietly_held(c: Core, thread: nova.protocol.Thread, q: QuietTurn, how: Execution, extra: Vec<sql.Query>) -> nova.protocol.MessageSendResult
+    needs { Deps } fails { nova.store.Error }
+{
+    let at = nova.store.now()
+    let ns = at.unix_nanos()
+    let run = new_run(thread.id, q.run_id, how, at)
+    let start = TurnStart {
+        thread_id: thread.id.clone(), run_id: run.id.clone(), text: q.text.clone(), attachment_ids: q.attachment_ids.clone(), provider_id: how.provider_id.clone(),
+        model_id: how.model_id.clone(), effort: how.effort.text(), speed: how.speed.text(), permission_mode: how.permission.text(), run_ordinal: run.ordinal,
+        notification: q.notification, cwd_override: q.cwd.clone(),
+    }
+    let statements: Vec<sql.Query> = [
+        run_insert(run),
+        sql"UPDATE threads
+				        SET status = ${"working"}, active_run_id = ${run.id}, needs_attention = 0,
+				            provider_id = ${how.provider_id}, model_id = ${how.model_id}, effort = ${how.effort.text()}, speed = ${how.speed.text()}, permission_mode = ${how.permission.text()},
+				            settled = 0, disposition = 'open', snoozed_until = NULL,
+				            last_message_at = $ns, updated_at = $ns
+				        WHERE id = ${thread.id}",
+    ]
+    for more in extra { statements.push(more.clone()) }
+    let effects: Vec<nova.store.EffectInput> = [effect_now(thread.id, EFFECT_START, nova.protocol.encode(start), at)]
+    let _ = commit(c, nova.store.CommitRequest { command_type: "notification.wake", thread_id: thread.id.clone(), statements, effects }, [
+        hint_event(nova.protocol.TABLE_THREADS, .Update, thread.id, scopes_of(thread.project_id, thread.id, run.id), at),
+        run_start_event(run, at),
+    ])?
+    nova.protocol.MessageSendResult { run: .Some(run) }
+}
+
+priv fn notification_wake_prompt(p: nova.server.engine.AgentNotification, title: str, preview: str) -> str {
+    let out: str = "[Agent notification]\n"
+    if !title.is_empty() { out.push("Title: $title\n") }
+    let from = first_of([p.from_title.clone(), p.from_thread_id.clone()])
+    if !from.is_empty() {
+        if !p.from_thread_id.is_empty() && from != p.from_thread_id { out.push("From: $from (${p.from_thread_id})\n") } else { out.push("From: $from\n") }
+    }
+    if !p.state.is_empty() { out.push("State: ${p.state}\n") }
+    if !p.status.is_empty() { out.push("Status: ${p.status}\n") }
+    if !p.branch.is_empty() { out.push("Branch: ${p.branch}\n") }
+    if !p.worktree_path.is_empty() { out.push("Worktree: ${p.worktree_path}\n") }
+    if !p.error.is_empty() { out.push("Error: ${first_chars(p.error, MAX_SUMMARY_CHARS)}\n") }
+    if !preview.is_empty() && preview != title { out.push("Summary:\n$preview\n") }
+    trimmed(out)
+}

@@ -1,0 +1,472 @@
+/// What a provider session reports, turned into rows and live updates. One session's reports are
+/// handled in order, by one worker at a time.
+namespace nova.orchestrator
+
+/// How often streaming text is stored.
+priv const FLUSH_NS: i64 = 120_000_000
+/// Bytes of output kept on an item, and characters of a card.
+priv const MAX_TOOL_PREVIEW: u64 = 4096
+
+/// A session's reports that wait to be handled.
+priv struct Reports {
+    session: nova.provider.Session
+    /// The [[ActiveSession]], 0 until it's known: a session reports before starting it has returned.
+    id: u64 = 0
+    waiting: Vec<nova.provider.AgentEvent> = []
+    /// A worker is on it.
+    busy: bool = false
+    /// When it ended without anyone having claimed it.
+    ended_at: u64 = 0
+}
+
+/// Where the session's output goes now.
+priv struct Place {
+    thread_id: str
+    provider_id: str
+    model_id: str
+    run_id: str
+    message_id: str
+}
+
+priv fn session_of(c: Core, sid: u64) -> Option<nova.provider.Session> {
+    c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<nova.provider.Session>.None }
+        .Some(st.sessions[i].session)
+    }
+}
+
+priv fn place_of(c: Core, sid: u64) -> Option<Place> {
+    c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<Place>.None }
+        let s: view ActiveSession = st.sessions[i]
+        .Some(Place { thread_id: s.thread_id.clone(), provider_id: s.provider_id.clone(), model_id: s.model_id.clone(), run_id: s.run_id.clone(), message_id: s.message_id.clone() })
+    }
+}
+
+/// Handles what the session has reported so far.
+priv fn handle_reports(c: Core, sid: u64) needs { Deps } {
+    loop {
+        let batch = c.state.with { mut st =>
+            for r in mut st.reports {
+                if r.id == sid {
+                    if r.waiting.is_empty() { r.busy = false }
+                    return std.mem.replace<Vec<nova.provider.AgentEvent>>(mut r.waiting, [])
+                }
+            }
+            Vec.new<nova.provider.AgentEvent>()
+        }
+        if batch.is_empty() { return }
+        for ev in batch {
+            if ev.event is .Ended {
+                session_ended(c, sid)
+                return
+            }
+            handle_report(c, sid, ev)
+        }
+    }
+}
+
+priv fn redacted(ev: nova.provider.AgentEvent, secrets: Map<str, str>) -> nova.provider.AgentEvent {
+    if secrets.is_empty() { return ev.clone() }
+    let out = ev.clone()
+    if !ev.raw.is_none() { out.raw = nova.protocol.RawJson.parse(nova.secrets.redact_json(ev.raw.text(), secrets)) ?? nova.protocol.RawJson.none() }
+    out.event = match ev.event {
+        .TextDelta(d) => .TextDelta(nova.provider.TextDelta { delta: nova.secrets.redact(d.delta, secrets), ..d.clone() }),
+        .ReasoningDelta(d) => .ReasoningDelta(nova.provider.TextDelta { delta: nova.secrets.redact(d.delta, secrets), ..d.clone() }),
+        .ToolCallUpdate(t) => .ToolCallUpdate(nova.provider.ToolCallUpdate {
+            title: nova.secrets.redact(t.title, secrets), input_summary: nova.secrets.redact(t.input_summary, secrets), input_json: nova.secrets.redact(t.input_json, secrets),
+            output_preview: nova.secrets.redact(t.output_preview, secrets), error: nova.secrets.redact(t.error, secrets), ..t.clone()
+        }),
+        .CommandOutputChunk(o) => .CommandOutputChunk(nova.provider.CommandOutputChunk { chunk: nova.secrets.redact(o.chunk, secrets), ..o.clone() }),
+        .Error(e) => .Error(nova.provider.ErrorEvent { message: nova.secrets.redact(e.message, secrets), ..e.clone() }),
+        .TurnCompleted(t) => .TurnCompleted(nova.provider.TurnCompleted { error: nova.secrets.redact(t.error, secrets), ..t.clone() }),
+        .PromptSuggestion(p) => .PromptSuggestion(nova.provider.PromptSuggestion { text: nova.secrets.redact(p.text, secrets), ..p.clone() }),
+        same => same.clone(),
+    }
+    out
+}
+
+priv fn handle_report(c: Core, sid: u64, given: nova.provider.AgentEvent) needs { Deps } {
+    let .Some(place) = place_of(c, sid) else { return }
+    let at = if given.timestamp.is_zero() { nova.store.now() } else { given.timestamp }
+    let secrets = nova.secrets.Vault.redact_values(place.thread_id)
+    let ev = redacted(given, secrets)
+    if !(ev.event is .CommandOutputChunk(_) | .Heartbeat(_)) {
+        let _ = try nova.store.RunJournal.append(place.thread_id, nova.store.JournalEntry {
+            kind: nova.store.JOURNAL_EVENT, run_id: place.run_id.clone(), payload: .Some(nova.protocol.RawJson.parse(ev.json()) ?? nova.protocol.RawJson.none()), timestamp: at,
+        })
+    }
+    match ev.event {
+        .SessionStarted(x) => session_started(c, sid, place, x.provider_session_id, at),
+        .TurnStarted(x) => turn_started(c, sid, place, x.turn_id, at),
+        .TextDelta(d) => add_text(c, sid, d, false, secrets, at),
+        .ReasoningDelta(d) => add_text(c, sid, d, true, secrets, at),
+        .ToolCallUpdate(t) => update_item(c, sid, t, secrets, at),
+        .CommandOutputChunk(o) => add_command_output(c, sid, place, o, secrets, at),
+        .RuntimeRequest(r) => take_request(c, sid, place, r, at),
+        .Steered(x) => {
+            if session_of(c, sid) is .Some(session) { let _ = nova.provider.Providers.ack_steer(session, x.steer_id) }
+            steer_confirmed(c, sid, x.steer_id, secrets)
+        },
+        .SteerDropped(x) => steer_dropped(c, sid, place, x.steer),
+        .UsageUpdate(u) => update_usage(c, sid, place, u),
+        .Error(e) => if e.fatal && !try_resume_fallback(c, sid) { settle_turn(c, sid, TurnEnd { outcome: "error", error: e.message.clone() }, true) },
+        .TurnCompleted(t) => turn_completed(c, sid, t),
+        .PromptSuggestion(p) => take_suggestion(c, place.thread_id, first_of([p.run_id.clone(), given.run_id.clone()]), p.text),
+        // A sign of life. A silent provider is never taken for a stuck one.
+        .Heartbeat(_) | .Ended => (),
+    }
+}
+
+priv fn session_started(c: Core, sid: u64, place: Place, name: str, at: nova.protocol.Time) needs { Deps } {
+    let clock = std.sys.Clock.now()
+    let isolated = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return true }
+        st.sessions[i].provider_session_id = name.clone()
+        // Before a session has ended a turn this is its handshake, or the turn about to be sent.
+        if st.sessions[i].run_id.is_empty() && st.sessions[i].follow_up == 0 && st.sessions[i].turn_ended && !st.sessions[i].closed {
+            arm_provider_turn(c, mut st, i, at, clock)
+        }
+        st.sessions[i].isolated
+    }
+    ring(c)
+    if !place.run_id.is_empty() && !isolated {
+        let _ = try nova.store.update_run_status(place.run_id, .Running, nova.store.RunUpdate { provider_session_id: name.clone() })
+    }
+}
+
+priv fn turn_started(c: Core, sid: u64, place: Place, given: str, at: nova.protocol.Time) needs { Deps } {
+    let turn_id = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return given.clone() }
+        let id = if given.is_empty() { st.sessions[i].turn_id.clone() } else { given.clone() }
+        nova.provider.Providers.mark_turn_started(st.sessions[i].session, id)
+        id
+    }
+    send_delta(nova.protocol.DeltaEvent {
+        kind: .TurnStart, thread_id: place.thread_id.clone(), run_id: place.run_id.clone(), timestamp: at,
+        turn_start: .Some(nova.protocol.TurnStartDelta { turn_id, message_id: place.message_id.clone() }),
+    })
+}
+
+/// Output shows that a resumed session is really there.
+priv fn confirm_resume(mut s: ActiveSession) {
+    s.resume_confirmed = true
+    s.resume_retry = .None
+}
+
+/// Adds text that may continue a secret: gives what can be shown, and keeps the rest.
+priv fn show_redacted(mut held: str, more: str, secrets: Map<str, str>, done: bool) -> str {
+    let all = "$held$more"
+    if secrets.is_empty() {
+        held = ""
+        return all
+    }
+    let (shown, kept) = nova.secrets.redact_stream(all, secrets, done)
+    held = kept
+    shown
+}
+
+/// More of the answer, or of the reasoning.
+priv fn add_text(c: Core, sid: u64, d: nova.provider.TextDelta, reasoning: bool, secrets: Map<str, str>, at: nova.protocol.Time) needs { Deps } {
+    open_follow_up(c, sid)
+    note_provider_message(c, sid, d.message_id, secrets)
+    if !d.delta.is_empty() { split_below_card(c, sid, secrets) }
+    let shown: str = ""
+    let now = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<(ActiveSession, bool)>.None }
+        confirm_resume(mut st.sessions[i])
+        if reasoning {
+            shown = show_redacted(mut st.sessions[i].reasoning_held, d.delta, secrets, d.done)
+            st.sessions[i].reasoning.push(shown)
+        } else {
+            shown = show_redacted(mut st.sessions[i].text_held, d.delta, secrets, d.done)
+            st.sessions[i].text.push(shown)
+        }
+        let flush = d.done || at.sub(st.sessions[i].last_flush) >= FLUSH_NS
+        if flush { st.sessions[i].last_flush = at }
+        // The text is only copied when it's stored.
+        let s = if flush { st.sessions[i].clone() } else { without_text(st.sessions[i]) }
+        .Some((s, flush))
+    }
+    let .Some((s, flush)) = now else { return }
+    if flush && !s.message_id.is_empty() {
+        save_output(s, s.message_id, "streaming", nova.secrets.redact(s.text, secrets), nova.secrets.redact(s.reasoning, secrets), .None)
+    }
+    if shown.is_empty() && !d.done { return }
+    let delta = nova.protocol.DeltaEvent { kind: .TextDelta, thread_id: s.thread_id.clone(), run_id: s.run_id.clone(), timestamp: at }
+    if reasoning {
+        delta.kind = .ReasoningDelta
+        delta.reasoning = .Some(nova.protocol.ReasoningDelta { message_id: s.message_id.clone(), index: d.index, delta: shown, done: d.done })
+    } else {
+        delta.text = .Some(nova.protocol.TextDelta { message_id: s.message_id.clone(), index: d.index, delta: shown, done: d.done })
+    }
+    send_delta(delta)
+}
+
+/// Enough of the session to name where output goes.
+priv fn without_text(s: ActiveSession) -> ActiveSession {
+    ActiveSession {
+        id: s.id, thread_id: s.thread_id.clone(), provider_id: s.provider_id.clone(), model_id: s.model_id.clone(), effort: s.effort.clone(), speed: s.speed.clone(),
+        permission_mode: s.permission_mode.clone(), cwd: "", provider_session_id: "", session: s.session, run_id: s.run_id.clone(), message_id: s.message_id.clone(),
+    }
+}
+
+priv fn update_item(c: Core, sid: u64, t: nova.provider.ToolCallUpdate, secrets: Map<str, str>, at: nova.protocol.Time) needs { Deps } {
+    open_follow_up(c, sid)
+    note_provider_message(c, sid, t.message_id, secrets)
+    let known = c.state.with { mut st => match session_index(st, sid) { .Some(i) => item_index(st.sessions[i], t.item_id).is_some(), .None => true } }
+    if !known { split_below_card(c, sid, secrets) }
+    let changed = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<nova.protocol.TurnItem>.None }
+        confirm_resume(mut st.sessions[i])
+        .Some(apply_update(mut st.sessions[i], t, at))
+    }
+    let .Some(item) = changed else { return }
+    let _ = try nova.store.upsert_turn_item(item)
+    if item.phase is .Done | .Failed { end_command(item) }
+    send_delta(nova.protocol.DeltaEvent {
+        kind: .ToolActivity, thread_id: item.thread_id.clone(), run_id: item.run_id.clone(), timestamp: at,
+        tool_activity: .Some(nova.protocol.ToolActivityDelta {
+            item_id: item.id.clone(), tool_call_id: item.tool_call_id.clone(), kind: item.kind.clone(), phase: item.phase.clone(), title: item.title.clone(),
+            tool_name: item.tool_name.clone(), input: item.input_summary.clone(), preview: item.output_preview.clone(), error: item.error.clone(),
+            duration_ms: item.duration_ms, touched_paths: item.touched_paths.clone(),
+        }),
+    })
+    hint(nova.protocol.TABLE_TURN_ITEMS, .Update, item.id, scopes_of("", item.thread_id, item.run_id))
+}
+
+/// Whoever watches the command's output hears that it's over.
+priv fn end_command(item: nova.protocol.TurnItem) needs { Deps } {
+    nova.server.engine.Realtime.append_command(nova.server.engine.CommandChunk {
+        thread_id: item.thread_id.clone(), item_id: item.id.clone(), finished: true, exit_code: item.exit_code,
+    })
+}
+
+priv fn item_index(s: ActiveSession, id: str) -> Option<u64> {
+    for i in 0..s.open_items.len() { if s.open_items[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Applies what an update says to its item, which is opened with the first and closed with the last.
+priv fn apply_update(mut s: ActiveSession, t: nova.provider.ToolCallUpdate, at: nova.protocol.Time) -> nova.protocol.TurnItem {
+    let known = item_index(s, t.item_id)
+    let i = known ?? s.open_items.len()
+    if known is .None {
+        s.message_items += 1
+        s.item_ordinal += 1
+        s.open_items.push(nova.protocol.TurnItem {
+            id: t.item_id.clone(), thread_id: s.thread_id.clone(), run_id: s.run_id.clone(), message_id: s.message_id.clone(), ordinal: s.item_ordinal, created_at: at,
+        })
+    }
+    let item = s.open_items[i].clone()
+    if !t.kind.text().is_empty() { item.kind = t.kind.clone() }
+    if !t.phase.text().is_empty() { item.phase = t.phase.clone() }
+    if !t.tool_call_id.is_empty() { item.tool_call_id = t.tool_call_id.clone() }
+    if !t.tool_name.is_empty() { item.tool_name = t.tool_name.clone() }
+    if !t.title.is_empty() { item.title = t.title.clone() }
+    if !t.input_summary.is_empty() { item.input_summary = t.input_summary.clone() }
+    if !t.output_preview.is_empty() { item.output_preview = last_bytes(t.output_preview, MAX_TOOL_PREVIEW) }
+    if !t.touched_paths.is_empty() { item.touched_paths = t.touched_paths.clone() }
+    if t.exit_code is .Some(code) { item.exit_code = .Some(code) }
+    if t.duration_ms > 0 { item.duration_ms = t.duration_ms }
+    if !t.error.is_empty() { item.error = t.error.clone() }
+    item.updated_at = at
+    s.open_items[i] = item.clone()
+    if item.phase is .Done | .Failed { s.open_items.retain({ x => x.id != t.item_id }) }
+    item
+}
+
+/// The end of `s`, at most `max` bytes and from a whole character on.
+priv fn last_bytes(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let from = s.len() - max
+    while !s.is_char_boundary(from) { from += 1 }
+    let tail: view str = s[from..]
+    tail.to_owned()
+}
+
+/// Output of a running command goes to the journal and to whoever watches, never to the database.
+priv fn add_command_output(c: Core, sid: u64, place: Place, o: nova.provider.CommandOutputChunk, secrets: Map<str, str>, at: nova.protocol.Time) needs { Deps } {
+    let span = nova.store.JournalSpan {}
+    if !o.chunk.is_empty() { span = (try nova.store.append_tool_output(place.thread_id, place.run_id, o.item_id, o.stream, o.chunk)).ok() ?? span }
+    c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return }
+        let .Some(n) = item_index(st.sessions[i], o.item_id) else { return }
+        let item = st.sessions[i].open_items[n].clone()
+        if item.journal_offset == 0 && span.offset > 0 { item.journal_offset = span.offset }
+        item.journal_length += span.length
+        if !o.chunk.is_empty() { item.output_preview = nova.secrets.redact(last_bytes("${item.output_preview}${o.chunk}", MAX_TOOL_PREVIEW), secrets) }
+        st.sessions[i].open_items[n] = item
+    }
+    nova.server.engine.Realtime.append_command(nova.server.engine.CommandChunk {
+        thread_id: place.thread_id.clone(), item_id: o.item_id.clone(), source: o.stream.clone(), text: o.chunk.clone(), offset: o.offset, finished: o.finished, exit_code: o.exit_code,
+    })
+    send_delta(nova.protocol.DeltaEvent {
+        kind: .CommandOutput, thread_id: place.thread_id.clone(), run_id: place.run_id.clone(), timestamp: at,
+        command_output: .Some(nova.protocol.CommandOutputDelta {
+            item_id: o.item_id.clone(), stream: o.stream.clone(), chunk: o.chunk.clone(), offset: o.offset, finished: o.finished, exit_code: o.exit_code,
+        }),
+    })
+}
+
+/// The agent asks something, or takes a question back.
+priv fn take_request(c: Core, sid: u64, place: Place, given: nova.protocol.RuntimeRequest, at: nova.protocol.Time) needs { Deps } {
+    let r = given.clone()
+    if r.id.is_empty() { r.id = (try new_uuid()).ok() ?? "" }
+    r.thread_id = place.thread_id.clone()
+    if r.run_id.is_empty() { r.run_id = place.run_id.clone() }
+    if r.status.text().is_empty() { r.status = .Pending }
+    if r.created_at.is_zero() { r.created_at = at }
+    let asked = r.status == .Pending
+    c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return }
+        st.sessions[i].open_requests.retain({ x => x.id != r.id })
+        if asked { st.sessions[i].open_requests.push(r.clone()) }
+    }
+    if asked {
+        if (try nova.store.create_runtime_request(r)) is .Ok(saved) { r = saved }
+        clear_prompt_suggestion(c, place.thread_id)
+        let _ = try nova.store.update_thread_runtime_state(place.thread_id, .Waiting, place.run_id, true)
+    } else if (try nova.store.get_runtime_request(r.id)) is .Ok(now) && now.status == .Pending {
+        let _ = try nova.store.dismiss_runtime_request(r.id)
+    }
+    let run_id = if asked { place.run_id.clone() } else { r.run_id.clone() }
+    hint(nova.protocol.TABLE_RUNTIME_REQUESTS, if asked { .Insert } else { .Update }, r.id, scopes_of("", place.thread_id, run_id))
+    send_delta(nova.protocol.DeltaEvent {
+        kind: .RuntimeRequest, thread_id: place.thread_id.clone(), run_id, timestamp: at, runtime_request: .Some(nova.protocol.RuntimeRequestDelta { request: r }),
+    })
+}
+
+/// The provider threw a steer away because of a stop, its end or a refusal. None of these should start
+/// work again, so the steer waits in the queue. A run held for its answer ends first, and the steer is
+/// queued only after that run's drain, which would send it right away.
+priv fn steer_dropped(c: Core, sid: u64, place: Place, steer: nova.provider.RoutedSteer) needs { Deps } {
+    if is_closed(c) { return }
+    let mode = steer_mode(take_ledger_notification(c, sid, steer.id))
+    let ticket = disarm_steer(c, sid, steer.id)
+    clear_steer(c, steer.id)
+    let again = Requeue { sid, thread_id: place.thread_id.clone(), steer: steer.clone(), mode, ticket }
+    if is_draining(c, ticket) { push_job(c, .Requeue(again)) } else { requeue_steer(c, again) }
+}
+
+priv struct Requeue {
+    sid: u64
+    thread_id: str
+    steer: nova.provider.RoutedSteer
+    mode: str
+    ticket: u64
+}
+
+priv fn requeue_steer(c: Core, r: Requeue) needs { Deps } {
+    if is_draining(c, r.ticket) {
+        // The drain waits for the thread's lock. Look again soon.
+        let clock = std.sys.Clock.now()
+        c.state.with { mut st => { let _ = set_timer(mut st, clock + 5_000_000, .Requeue(r.clone())) } }
+        ring(c)
+        return
+    }
+    let ids = [a.id.clone() for a in r.steer.attachments]
+    if (try queue_steer_again(r.thread_id, r.steer.id, r.steer.text, ids, r.mode)) is .Ok(_) { return }
+    // Back into the ledger: the end of the session sends it again.
+    if session_of(c, r.sid) is .Some(s) { let _ = nova.provider.Providers.record_steer(s, r.steer.id, r.steer.text, r.steer.attachments) }
+}
+
+priv fn update_usage(c: Core, sid: u64, place: Place, u: nova.provider.UsageUpdate) needs { Deps } {
+    let tell = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return false }
+        note_usage(mut st.sessions[i], u)
+    }
+    if u.context_usage is .None { return }
+    let _ = try nova.store.update_thread_context_usage(place.thread_id, u.context_usage.clone())
+    if tell {
+        let project = match (try nova.store.get_thread(place.thread_id)) { .Ok(t) => t.project_id, .Err(_) => "" }
+        hint(nova.protocol.TABLE_THREADS, .Update, place.thread_id, scopes_of(project, place.thread_id, ""))
+    }
+}
+
+/// Remembers the usage. Returns whether clients need a hint of their own: the end of a turn tells
+/// them, but not what changes between turns, or a new compaction threshold during one.
+priv fn note_usage(mut s: ActiveSession, u: nova.provider.UsageUpdate) -> bool {
+    s.usage = .Some(u.usage)
+    let before = s.context.clone()
+    let threshold = s.last_compact_at
+    let tell = false
+    if u.context_usage is .Some(now) {
+        let same = before is .Some(b) && b.used_tokens == now.used_tokens && b.limit_tokens == now.limit_tokens && b.compact_at_tokens == now.compact_at_tokens && b.segments == now.segments
+        let moved = now.limit_tokens > 0 && threshold is .Some(t) && t != now.compact_at_tokens
+        tell = !same && (s.run_id.is_empty() || moved)
+        s.context = .Some(now.clone())
+        if now.limit_tokens > 0 { s.last_compact_at = .Some(now.compact_at_tokens) }
+    }
+    if !u.cache_expires.is_zero() {
+        s.cache_expires = u.cache_expires.utc()
+    } else if s.provider_id == "claude" && (u.context_usage.is_some() || u.usage.input_tokens > 0 || u.usage.cache_read_tokens > 0 || u.usage.cache_write_tokens > 0) {
+        s.cache_expires = nova.protocol.Time {}
+    }
+    tell
+}
+
+/// The provider answers the steers it still holds in a turn of its own after this one. After a clean
+/// end they stay pending, so the settle holds the run open for that turn, even if later output made
+/// them look answered. After a failure the reply opens a new run.
+priv fn turn_completed(c: Core, sid: u64, t: nova.provider.TurnCompleted) needs { Deps } {
+    let failed = t.outcome == "error"
+    if failed && try_resume_fallback(c, sid) { return }
+    if !t.queued_steer_ids.is_empty() && !failed {
+        c.state.with { mut st =>
+            let .Some(i) = session_index(st, sid) else { return }
+            for id in t.queued_steer_ids { if !st.sessions[i].pending_steers.contains(id) { st.sessions[i].pending_steers.push(id.clone()) } }
+            st.sessions[i].inferred_run_id = ""
+            st.sessions[i].inferred_steers = []
+        }
+    }
+    settle_turn(c, sid, TurnEnd { outcome: t.outcome.clone(), error: t.error.clone(), usage: t.usage }, true)
+    if !t.queued_steer_ids.is_empty() && failed { await_answer_run(c, sid, t.queued_steer_ids) }
+}
+
+/// Steers sent again together.
+priv struct SteerBatch {
+    thread_id: str
+    text: str
+    attachment_ids: Vec<str>
+    mode: str
+}
+
+/// The session is over and has reported everything. Its turn moves to a new session or ends, and
+/// steers it never confirmed are sent again, so that no message is lost.
+priv fn session_ended(c: Core, sid: u64) needs { Deps } {
+    let known = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<(str, nova.provider.Session, bool)>.None }
+        st.sessions[i].closed = true
+        .Some((st.sessions[i].thread_id.clone(), st.sessions[i].session, !st.sessions[i].run_id.is_empty()))
+    }
+    let .Some((thread_id, session, active)) = known else { return }
+    if !(active && try_resume_fallback(c, sid)) {
+        c.state.with { mut st => if session_index(st, sid) is .Some(i) { st.sessions[i].detached = true } }
+        if active { settle_turn(c, sid, TurnEnd { outcome: "aborted", error: "provider session exited unexpectedly" }, true) } else { sync_keep_awake(c) }
+        // One that ends between turns reports no turn's end, so a run it held ends here.
+        finish_follow_up(c, sid, false)
+        if !is_closed(c) { send_steers_again(c, sid, thread_id, nova.provider.Providers.drain_steers(session)) }
+    }
+    c.state.with { mut st =>
+        st.sessions.retain({ s => s.id != sid })
+        st.reports.retain({ r => r.id != sid })
+    }
+    nova.provider.Providers.release(session)
+}
+
+/// Users' steers and notifications go separately, so that a notification never shows in the queue.
+priv fn send_steers_again(c: Core, sid: u64, thread_id: str, steers: Vec<nova.provider.RoutedSteer>) needs { Deps } {
+    let batches: Vec<SteerBatch> = [
+        SteerBatch { thread_id: thread_id.clone(), text: "", attachment_ids: [], mode: STEER_AGAIN },
+        SteerBatch { thread_id: thread_id.clone(), text: "", attachment_ids: [], mode: NOTIFICATION },
+    ]
+    for r in steers {
+        clear_steer(c, r.id)
+        let i: u64 = if take_ledger_notification(c, sid, r.id) { 1 } else { 0 }
+        if !is_blank(r.text) { batches[i].text = if batches[i].text.is_empty() { r.text.clone() } else { "${batches[i].text}\n\n${r.text}" } }
+        for a in r.attachments { batches[i].attachment_ids.push(a.id.clone()) }
+    }
+    batches.retain({ b => !b.text.is_empty() || !b.attachment_ids.is_empty() })
+    if !batches.is_empty() { push_job(c, .SendSteers(batches)) }
+}

@@ -1,0 +1,103 @@
+/// User steers the provider holds until its current step is over. Until it takes one, clients show its
+/// message as waiting and offer to interrupt for it.
+namespace nova.orchestrator
+
+priv fn track_steer(c: Core, steer_id: str, m: SteerMessage) { c.state.with { mut st => st.steer_messages.insert(steer_id.clone(), m.clone()) } }
+
+priv fn untrack_steer(c: Core, steer_id: str) { c.state.with { mut st => { let _ = st.steer_messages.remove(steer_id) } } }
+
+priv fn hint_steer(m: SteerMessage) needs { Deps } { hint(nova.protocol.TABLE_MESSAGES, .Update, m.message_id, scopes_of("", m.thread_id, "")) }
+
+/// The steer's message no longer waits.
+priv fn clear_steer(c: Core, steer_id: str) needs { Deps } {
+    let gone = c.state.with { mut st => st.steer_messages.remove(steer_id) }
+    if gone is .Some(m) { hint_steer(m) }
+}
+
+/// Whether the thread's live session still holds the steer unconfirmed.
+priv fn steer_in_ledger(c: Core, thread_id: str, steer_id: str) -> bool needs { nova.provider.Providers } {
+    let live = live_session(c, thread_id)
+    let .Some(s) = live else { return false }
+    for r in nova.provider.Providers.pending_steers(s.session) { if r.id == steer_id { return true } }
+    false
+}
+
+priv fn live_session(c: Core, thread_id: str) -> Option<SessionRef> {
+    c.state.with { mut st =>
+        let .Some(i) = current_index(st, thread_id) else { return Option<SessionRef>.None }
+        if st.sessions[i].closed { .None } else { .Some(SessionRef { id: st.sessions[i].id, session: st.sessions[i].session }) }
+    }
+}
+
+priv fn pending_steers(c: Core, thread_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    c.state.with { mut st => st.steer_messages.for_each { _id, m => if m.thread_id == thread_id { out.push(m.message_id.clone()) } } }
+    out
+}
+
+priv fn find_steer(c: Core, thread_id: str, message_id: str) -> Option<(str, SteerMessage)> {
+    let out: Option<(str, SteerMessage)> = .None
+    c.state.with { mut st =>
+        st.steer_messages.for_each { id, m => if m.thread_id == thread_id && m.message_id == message_id { out = .Some((id.clone(), m.clone())) } }
+    }
+    out
+}
+
+/// Sends a waiting steer now: takes it back from the provider, interrupts the turn, and sends its text
+/// as the next one under the same user message. One the provider took already is left alone.
+/// `still_pending` says that nothing was interrupted and it goes on waiting.
+priv fn interrupt_steer(c: Core, given_thread: str, given_message: str) -> nova.protocol.MessageInterruptSteerResult needs { Deps } fails { nova.store.Error } {
+    let thread_id = trimmed(given_thread)
+    let message_id = trimmed(given_message)
+    let .Some((steer_id, m)) = find_steer(c, thread_id, message_id) else { return nova.protocol.MessageInterruptSteerResult {} }
+    let .Some(run_id) = take_back_steer(c, thread_id, steer_id) else {
+        // The provider took it, which clears the entry, or its effect hasn't written it yet.
+        let still = find_steer(c, thread_id, message_id).is_some()
+        if still { hint_steer(m) }
+        return nova.protocol.MessageInterruptSteerResult { still_pending: still }
+    }
+    untrack_steer(c, steer_id)
+    hint_steer(m)
+    let sent = try send_taken_steer(c, m)
+    if sent is .Ok(res) && (res.run.is_some() || res.queued.is_some()) { return nova.protocol.MessageInterruptSteerResult { message_send_result: res.clone() } }
+    // It wasn't delivered, or the thread is archived. Give it back, so the message isn't lost.
+    let still = restore_steer(c, thread_id, steer_id, run_id, m)
+    let _ = sent?
+    nova.protocol.MessageInterruptSteerResult { still_pending: still }
+}
+
+priv fn send_taken_steer(c: Core, m: SteerMessage) -> nova.protocol.MessageSendResult needs { Deps } fails { nova.store.Error } {
+    Seams.before_interrupt_steer_send()?
+    send_quietly(c, m.thread_id, m.text, m.attachment_ids, "interrupt", STEER_AGAIN)?
+}
+
+/// Removes a steer from the ledger, so that the interrupt doesn't send or queue it a second time. Gives
+/// the run it was written into, or nothing if the provider confirmed or dropped it or never had it.
+priv fn take_back_steer(c: Core, thread_id: str, steer_id: str) -> Option<str> needs { Deps } {
+    let .Some(s) = live_session(c, thread_id) else { return .None }
+    let run_id = c.state.with { mut st => match session_index(st, s.id) { .Some(i) => st.sessions[i].run_id.clone(), .None => "" } }
+    if nova.provider.Providers.ack_steer(s.session, steer_id) is .None { return .None }
+    let _ = take_ledger_notification(c, s.id, steer_id)
+    let _ = disarm_steer(c, s.id, steer_id)
+    .Some(run_id)
+}
+
+/// Undoes [[take_back_steer]]. While its turn still runs the provider goes on holding the steer;
+/// otherwise it waits in the queue. Returns whether it's waiting for the provider again.
+priv fn restore_steer(c: Core, thread_id: str, steer_id: str, run_id: str, m: SteerMessage) -> bool needs { Deps } {
+    if live_session(c, thread_id) is .Some(s) && !run_id.is_empty() {
+        let same = c.state.with { mut st => match session_index(st, s.id) { .Some(i) => st.sessions[i].run_id == run_id, .None => false } }
+        if same {
+            let _ = nova.provider.Providers.record_steer(s.session, steer_id, m.text, turn_attachments(m.attachment_ids))
+            arm_steer(c, s.id, steer_id, false)
+            track_steer(c, steer_id, m)
+            hint_steer(m)
+            return true
+        }
+    }
+    if (try queue_steer_again(thread_id, steer_id, m.text, m.attachment_ids, STEER_AGAIN)) is .Err(e) {
+        log("restore interrupted steer $steer_id for thread $thread_id: ${e.text()}")
+    }
+    hint_steer(m)
+    false
+}

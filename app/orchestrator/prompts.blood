@@ -1,0 +1,240 @@
+/// The system prompt: Nova's own part, the role, and the instructions found around the thread. Its
+/// texts are the original's, byte for byte; `probe/prompts` compares them.
+namespace nova.orchestrator
+
+priv const MAX_INSTRUCTION_BYTES: u64 = 16_384
+priv const MAX_MEMORY_BYTES: u64 = 16_384
+priv const MAX_MEMORY_TOPICS: u64 = 24
+priv const MAX_RULE_FILES: u64 = 32
+
+/// Instructions with the files they came from.
+priv struct Instructions {
+    sections: Vec<str> = []
+    files: Vec<str> = []
+}
+
+/// An instruction file's text, cut to 16 KiB. Nothing if there's none, "" for a blank one.
+priv fn clean_instructions(raw: Option<str>) -> Option<str> {
+    let .Some(given) = raw else { return .None }
+    let text = trimmed(given)
+    if text.len() <= MAX_INSTRUCTION_BYTES { return .Some(text) }
+    .Some("${trimmed(text[0..text.floor_char_boundary(MAX_INSTRUCTION_BYTES)])}\n...(truncated)")
+}
+
+priv fn add_section(mut into: Instructions, file: str, heading: str, body: str) {
+    into.files.push(file.clone())
+    if !body.is_empty() { into.sections.push("## $heading\n$body") }
+}
+
+priv fn add_rules(mut into: Instructions, dir: str, rules: str) needs { Deps } {
+    let entries = (try std.sys.Fs.list(std.path.join(dir, rules))).ok() ?? []
+    let names: Vec<str> = []
+    for e in entries { if !(e.kind is .Dir) && !e.name.starts_with(".") { names.push(e.name.clone()) } }
+    names.sort()
+    names.truncate(MAX_RULE_FILES)
+    for name in names {
+        let path = "$rules/$name"
+        if clean_instructions(Surroundings.workspace_text(dir, path, MAX_INSTRUCTION_BYTES + 1)) is .Some(body) { add_section(mut into, path, "Workspace Rule ($path)", body) }
+    }
+}
+
+/// The captain whose Drive documents a thread gets, and whether it only gets those for crew.
+priv fn captain_of(t: nova.protocol.Thread) -> Option<(nova.protocol.Thread, bool)> needs { Deps } {
+    if t.kind == .Captain { return .Some((t.clone(), false)) }
+    if t.captain_id.is_empty() || t.captain_id == t.id { return .None }
+    // Without its row the captain's volumes are still found by its id.
+    .Some(((try nova.store.get_thread(t.captain_id)).ok() ?? nova.protocol.Thread { id: t.captain_id.clone() }, true))
+}
+
+priv fn add_captain_docs(mut into: Instructions, t: nova.protocol.Thread) needs { Deps } {
+    let .Some((captain, crew)) = captain_of(t) else { return }
+    let volumes: Vec<str> = []
+    if captain.captain_meta is .Some(m) && !is_blank(m.volume_id) { volumes.push(trimmed(m.volume_id)) }
+    let own = (try nova.store.list_drive_volumes(nova.protocol.DriveVolumeListParams { scope: .Captain, scope_id: captain.id.clone() })).ok() ?? []
+    for v in own { if !v.id.is_empty() && !volumes.contains(v.id) { volumes.push(v.id.clone()) } }
+    let docs = [("AGENTS.md", "Captain Instructions (Drive AGENTS.md)", false), ("CREW.md", "Captain Crew Rules (Drive CREW.md)", true), ("NOTES.md", "Captain Working Notes (Drive NOTES.md)", false)]
+    let loaded: Vec<str> = []
+    for volume in volumes {
+        for (path, label, for_crew) in docs {
+            if loaded.contains(path) || (crew && !for_crew) { continue }
+            if clean_instructions(Surroundings.drive_text(volume, path)) is .Some(body) {
+                loaded.push(path.clone())
+                add_section(mut into, "captain-drive/$path", label, body)
+            }
+        }
+    }
+}
+
+priv fn load_instructions(t: nova.protocol.Thread, cwd: str) -> Instructions needs { Deps } {
+    let out = Instructions {}
+    let data = trimmed(nova.store.Store.data_dir())
+    if !data.is_empty() {
+        for name in ["AGENTS.md", "CLAUDE.md"] {
+            let found = clean_instructions(read_start(std.path.join(data, name), MAX_INSTRUCTION_BYTES + 1))
+            if found is .Some(body) { add_section(mut out, "global/$name", "Global Instructions ($name)", body) }
+        }
+    }
+    let dir = if is_blank(cwd) { "" } else { std.path.normalize(cwd) }
+    if !dir.is_empty() && (data.is_empty() || dir != std.path.normalize(data)) {
+        for name in ["AGENTS.md", "CLAUDE.md"] {
+            let found = clean_instructions(Surroundings.workspace_text(dir, name, MAX_INSTRUCTION_BYTES + 1))
+            if found is .Some(body) { add_section(mut out, name, "Workspace Instructions ($name)", body) }
+        }
+        add_rules(mut out, dir, ".nova/rules")
+        add_rules(mut out, dir, ".cursor/rules")
+        if is_file(std.path.join(dir, "README.md")) { out.files.push("README.md") }
+    }
+    add_captain_docs(mut out, t)
+    out
+}
+
+priv fn memory_applies(m: nova.protocol.MemoryTopic, project_id: str) -> bool {
+    if m.forgotten { return false }
+    let here = !project_id.is_empty() && m.project_id == project_id
+    match m.scope {
+        .User => true,
+        .Project | .ProjectUser => here,
+        .Unknown(s) => s.is_empty() && (m.project_id.is_empty() || here),
+    }
+}
+
+/// The memory topics for a project, from files and then from the database, each once.
+priv fn active_memories(project_id: str) -> Vec<nova.protocol.MemoryTopic> needs { Deps } {
+    let all = Surroundings.memory_files()
+    for m in (try nova.store.list_memory_topics(nova.protocol.MemoryListParams {})).ok() ?? [] { all.push(m.clone()) }
+    let seen: Set<str> = Set.new()
+    let out: Vec<nova.protocol.MemoryTopic> = []
+    for m in all {
+        if !memory_applies(m, project_id) { continue }
+        let key = if m.id.is_empty() { "${m.scope.text()}:${m.project_id}:${m.file}:${m.title}" } else { m.id.clone() }
+        if seen.insert(key) { out.push(m.clone()) }
+    }
+    out
+}
+
+priv fn memory_section(topics: Vec<nova.protocol.MemoryTopic>) -> str {
+    let out: str = "## Memory"
+    let written: u64 = 0
+    for m in topics {
+        if written >= MAX_MEMORY_TOPICS { break }
+        let title = first_of([trimmed(m.title), trimmed(m.file)])
+        let body = trimmed(m.body)
+        let about = trimmed(m.description)
+        if title.is_empty() && body.is_empty() && about.is_empty() { continue }
+        let entry: str = "\n\n### $title"
+        if !m.scope.text().is_empty() { entry.push(" (${m.scope.text()})") }
+        if !about.is_empty() { entry.push("\n$about") }
+        if !body.is_empty() { entry.push("\n$body") }
+        if out.len() + entry.len() > MAX_MEMORY_BYTES && written > 0 { break }
+        out.push(entry)
+        written += 1
+    }
+    if written == 0 { "" } else { out }
+}
+
+/// The first `find` in `s` replaced.
+priv fn replace_first(s: str, find: str, by: str) -> str {
+    let .Ok(at) = try s.find(find) else { return s.clone() }
+    "${s[0..at]}$by${s[at + find.len()..]}"
+}
+
+priv fn captain_prompt(t: nova.protocol.Thread, prefs: nova.protocol.AppPreferences) -> str {
+    let name = first_of([trimmed(t.title), t.id.clone()])
+    let meta = t.captain_meta ?? nova.protocol.CaptainMeta {}
+    let alias = if is_blank(meta.alias) { "" } else { " (alias `${trimmed(meta.alias)}`)" }
+    if !is_blank(prefs.captain_prompt) { return "Captain identity: **$name**$alias.\n\n${trimmed(prefs.captain_prompt)}" }
+    replace_first(nova.protocol.DEFAULT_CAPTAIN_ROLE_PROMPT, "You are a persistent Nova Captain", "You are **$name**$alias, a persistent Nova Captain")
+}
+
+priv fn crew_prompt(captain: nova.protocol.Thread, prefs: nova.protocol.AppPreferences) -> str {
+    let label = if is_blank(captain.title) { captain.id.clone() } else { "${trimmed(captain.title)} (`${captain.id}`)" }
+    if captain.captain_meta is .Some(m) && !is_blank(m.alias) { label.push(" [alias: `${trimmed(m.alias)}`]") }
+    if !is_blank(prefs.crew_prompt) { return "Parent Captain: **$label**.\n\n${trimmed(prefs.crew_prompt)}" }
+    replace_first(nova.protocol.DEFAULT_CREW_ROLE_PROMPT, "operating under your Captain.", "operating under Captain **$label**.")
+}
+
+priv fn system_prompt(c: Core, t: nova.protocol.Thread, prefs: nova.protocol.AppPreferences, found: Instructions, memories: Vec<nova.protocol.MemoryTopic>, isolated: bool) -> str
+    needs { Deps }
+{
+    let parts: Vec<str> = [base_prompt(t, isolated)]
+    if !isolated {
+        let mount = drive_prompt(c, t)
+        if !mount.is_empty() { parts.push(mount) }
+    }
+    if t.kind == .Subagent && t.captain_id.is_empty() {
+        parts.push(subagent_prompt(t))
+    } else if t.kind == .Captain {
+        parts.push(captain_prompt(t, prefs))
+    } else if !t.captain_id.is_empty() && t.captain_id != t.id {
+        if (try nova.store.get_thread(t.captain_id)) is .Ok(captain) { parts.push(crew_prompt(captain, prefs)) }
+    }
+    if !is_blank(prefs.global_instructions) { parts.push(trimmed(prefs.global_instructions)) }
+    for s in found.sections { parts.push(s.clone()) }
+    if t.captain_meta is .Some(m) && !is_blank(m.system_note) { parts.push(trimmed(m.system_note)) }
+    let memory = memory_section(memories)
+    if !memory.is_empty() { parts.push(memory) }
+    std.text.join(parts, "\n\n")
+}
+
+/// The prompt for a new session. In the thread's own directory it's what the preview shows.
+priv fn session_prompt(c: Core, t: nova.protocol.Thread, cwd: str, isolated: bool) -> str needs { Deps } {
+    if !isolated { if (try context_preview(c, t.id)) is .Ok(p) { return p.system_prompt } }
+    let prefs = (try nova.store.get_preferences()).ok() ?? nova.protocol.AppPreferences {}
+    system_prompt(c, t, prefs, load_instructions(t, cwd), active_memories(t.project_id), isolated)
+}
+
+priv fn context_preview(c: Core, thread_id: str) -> nova.protocol.ThreadContextPreviewResult needs { Deps } fails { nova.store.Error } {
+    let t = nova.store.get_thread(thread_id)?
+    let prefs = (try nova.store.get_preferences()).ok() ?? nova.protocol.AppPreferences {}
+    let cwd = project_dir(t)
+    let found = load_instructions(t, cwd)
+    let memories = active_memories(t.project_id)
+    let skills: Vec<str> = []
+    if !cwd.is_empty() { for sk in Surroundings.discover_skills(cwd, t.project_id) { if sk.enabled { skills.push(sk.name.clone()) } } }
+    for sk in (try nova.store.list_skills(nova.protocol.SkillListParams { project_id: t.project_id.clone() })).ok() ?? [] { if sk.enabled { skills.push(sk.name.clone()) } }
+    nova.protocol.ThreadContextPreviewResult {
+        system_prompt: system_prompt(c, t, prefs, found, memories, false), files: found.files.clone(), skills, memory_count: memories.len().to_i64(),
+    }
+}
+
+/// At most this many linked threads are described to the agent.
+priv const MAX_LINKED_THREADS: u64 = 10
+
+/// `text` with a block that tells the agent which other threads it links to and how to read them. Only
+/// the provider gets the block: the stored message keeps the user's words.
+priv fn with_linked_threads(thread_id: str, text: str) -> str needs { Deps } {
+    let lines: Vec<str> = []
+    for id in nova.protocol.extract_thread_link_ids(text) {
+        if id == thread_id { continue }
+        if lines.len() == MAX_LINKED_THREADS { break }
+        let found = (try nova.store.get_thread(id)).ok()
+        let .Some(t) = found else { continue }
+        if t.id == thread_id { continue }
+        let fields: Vec<str> = ["thread_id: ${t.id}"]
+        if !t.code.is_empty() { fields.push("code: ${t.code}") }
+        fields.push("title: ${nova.protocol.go_quoted(one_line(t.title))}")
+        fields.push("kind: ${t.kind.text()}")
+        fields.push("status: ${t.status.text()}")
+        if !t.project_id.is_empty() {
+            if (try nova.store.get_project(t.project_id)) is .Ok(p) && !p.name.is_empty() { fields.push("project: ${nova.protocol.go_quoted(p.name)}") }
+        }
+        if !t.branch.is_empty() { fields.push("branch: ${t.branch}") }
+        lines.push("- ${std.text.join(fields, " | ")}")
+    }
+    if lines.is_empty() { return text.clone() }
+    let block = "<linked_threads>\nThe user linked these Glitched Nova threads. Read one with `thread_get` (`thread_id`, `include_messages: true`), and use `thread_read_item` for truncated items.\n${std.text.join(lines, "\n")}\n</linked_threads>"
+    if is_blank(text) { block } else { "$text\n\n$block" }
+}
+
+/// Go's `strings.Join(strings.Fields(s), " ")`.
+priv fn one_line(s: str) -> str {
+    let out: str = ""
+    let gap = false
+    for ch in s.chars() {
+        if nova.protocol.is_space(ch) { gap = !out.is_empty(); continue }
+        if gap { out.push(" ") }
+        gap = false
+        out.push_char(ch)
+    }
+    out
+}

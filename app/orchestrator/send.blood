@@ -1,0 +1,347 @@
+/// Taking a user's message: start a turn, steer the running one, or queue.
+namespace nova.orchestrator
+
+/// How a turn runs, once the message, the thread, the preferences and the defaults were asked.
+priv struct Execution {
+    provider_id: str = ""
+    model_id: str = ""
+    effort: nova.protocol.ReasoningEffort = .Default
+    speed: nova.protocol.ModelSpeed = .Standard
+    permission: nova.protocol.PermissionMode = .Supervised
+}
+
+priv fn default_provider() -> str needs { Deps } {
+    let drivers = nova.provider.Providers.drivers()
+    for want in ["claude", "codex", "antigravity", nova.provider.MOCK_DRIVER_ID] { if drivers.contains(want) { return want.clone() } }
+    if drivers.is_empty() { "claude" } else { drivers[0].clone() }
+}
+
+priv fn default_model(provider_id: str) -> str needs { Deps } {
+    let models = (try nova.provider.Providers.models(provider_id)).ok() ?? []
+    if models.is_empty() { "" } else { models[0].id.clone() }
+}
+
+/// Decides how to run a turn, with `p`'s settings first, and stores what changed for the thread. A
+/// snoozed or settled thread opens again. Returns the thread as it is then.
+priv fn resolve_execution(thread: nova.protocol.Thread, p: nova.protocol.MessageSendParams) -> (Execution, nova.protocol.Thread) needs { Deps } {
+    let prefs = (try nova.store.get_preferences()).ok() ?? nova.protocol.AppPreferences {}
+    let provider_id = first_of([p.provider_id.clone(), thread.provider_id.clone(), prefs.default_provider_id.clone()])
+    if provider_id.is_empty() { provider_id = default_provider() }
+    let model_id = first_of([p.model_id.clone(), thread.model_id.clone(), prefs.default_model_id.clone()])
+    if model_id.is_empty() { model_id = default_model(provider_id) }
+    let effort = p.effort.clone()
+    if effort.text().is_empty() { effort = thread.effort.clone() }
+    if effort.text().is_empty() { effort = prefs.default_effort.clone() }
+    let speed = if p.speed.text().is_empty() { thread.speed.clone() } else { p.speed.clone() }
+    let permission = p.permission_mode.clone()
+    if thread.subagent is .Some(a) && a.placement == .Shared { permission = .Plan }
+    if permission.text().is_empty() { permission = thread.permission_mode.clone() }
+    if permission.text().is_empty() { permission = prefs.default_permissions.clone() }
+    if permission.text().is_empty() { permission = .Supervised }
+    let run = Execution { provider_id, model_id, effort, speed, permission }
+
+    let reopen = thread.disposition is .Snoozed | .Settled || thread.settled || thread.snoozed_until.is_some()
+    let same = run.provider_id == thread.provider_id && run.model_id == thread.model_id && run.effort == thread.effort && run.speed == thread.speed
+        && run.permission == thread.permission_mode
+    if same && !reopen { return (run, thread.clone()) }
+    let up = nova.protocol.ThreadUpdateParams {
+        id: thread.id.clone(), provider_id: .Some(run.provider_id.clone()), model_id: .Some(run.model_id.clone()), effort: .Some(run.effort.clone()),
+        speed: .Some(run.speed.clone()), permission_mode: .Some(run.permission.clone()),
+    }
+    if reopen {
+        up.disposition = .Some(.Open)
+        up.clear_snooze = true
+    }
+    let now = (try nova.store.update_thread(up)).ok() ?? thread.clone()
+    if reopen { hint_thread(now) }
+    (run, now)
+}
+
+/// A turn is in flight that new input should steer into or queue behind. A thread that only waits on
+/// a card left open after its turn isn't busy: steering there would run the provider outside any run.
+priv fn thread_busy(c: Core, t: nova.protocol.Thread) -> bool {
+    t.status == .Working || c.state.with { mut st =>
+        match current_index(st, t.id) { .Some(i) => !st.sessions[i].run_id.is_empty() || st.sessions[i].follow_up != 0, .None => false }
+    }
+}
+
+priv fn has_active_run(c: Core, thread_id: str) -> bool {
+    c.state.with { mut st => match current_index(st, thread_id) { .Some(i) => !st.sessions[i].run_id.is_empty(), .None => false } }
+}
+
+/// Whether the thread's live session can take a message into its turn. Asks the session's provider,
+/// which may not be the message's. One that can't take attachments doesn't get a message with some.
+priv fn can_steer(c: Core, thread_id: str, attachment_ids: Vec<str>) -> bool needs { Deps } {
+    let provider_id = c.state.with { mut st =>
+        match current_index(st, thread_id) {
+            .Some(i) => if st.sessions[i].closed || st.sessions[i].managed_subagent { "" } else { st.sessions[i].provider_id.clone() },
+            .None => "",
+        }
+    }
+    if provider_id.is_empty() { return false }
+    let caps = (try nova.provider.Providers.capabilities(provider_id)).ok() ?? nova.protocol.ProviderCapabilities {}
+    caps.steer_in_flight && (attachment_ids.is_empty() || caps.steer_attachments)
+}
+
+priv fn send_message(c: Core, command_id: str, p: nova.protocol.MessageSendParams) -> nova.protocol.MessageSendResult needs { Deps } fails { nova.store.Error } {
+    send_as(c, command_id, p, .None)?
+}
+
+/// [[send_message]], for a user message that is stored already if `existing` has one.
+priv fn send_as(c: Core, command_id: str, p: nova.protocol.MessageSendParams, existing: Option<nova.protocol.Message>) -> nova.protocol.MessageSendResult
+    needs { Deps } fails { nova.store.Error }
+{
+    if is_blank(p.thread_id) { fail .InvalidInput("threadId is required") }
+    if is_blank(p.text) && p.attachment_ids.is_empty() { fail .InvalidInput("message text or attachment is required") }
+    let slot = hold(c, p.thread_id)
+    defer unhold(c, slot)
+    c.threads[slot].with { mut _held => send_held(c, command_id, p, existing)? }
+}
+
+/// Input of any kind ends a silent compaction and the guess at the next message.
+priv fn before_input(c: Core, thread_id: str) needs { Deps } {
+    preempt_idle_compaction(c, thread_id)
+    clear_prompt_suggestion(c, thread_id)
+    thread_changed(c, thread_id)
+}
+
+priv fn send_held(c: Core, command_id: str, given: nova.protocol.MessageSendParams, existing: Option<nova.protocol.Message>) -> nova.protocol.MessageSendResult
+    needs { Deps } fails { nova.store.Error }
+{
+    before_input(c, given.thread_id)
+    if !command_id.is_empty() {
+        if (try nova.store.get_receipt(command_id)) is .Ok(.Some(_)) {
+            let page = (try nova.store.list_messages(nova.protocol.MessageListParams { thread_id: given.thread_id.clone(), limit: 2 })).ok()
+            let last = if page is .Some(got) { got.messages.items.get_cloned(std.u64.saturating_sub(got.messages.items.len(), 1)) } else { Option<nova.protocol.Message>.None }
+            return nova.protocol.MessageSendResult { message: last }
+        }
+    }
+    let stored = nova.store.get_thread(given.thread_id)?
+    if stored.subagent is .Some(a) && a.status == .Draft { fail .InvalidInput("start the draft with subagent.start") }
+    let (run, thread) = resolve_execution(stored, given)
+
+    let delivery = folded(given.delivery)
+    if delivery.is_empty() { delivery = "auto" }
+    if existing.is_some() { delivery = "interrupt" }
+    if thread_busy(c, thread) {
+        // A managed subagent's turns are atomic and end in a report, so its input always queues.
+        if thread.subagent.is_some() && delivery != "interrupt" { delivery = "queue" }
+        match delivery {
+            "queue" => return enqueue_held(c, command_id, thread, given)?,
+            "interrupt" => interrupt_for_new_turn(c, thread)?,
+            _ => {
+                if can_steer(c, thread.id, given.attachment_ids) { return steer_held(c, command_id, thread, given)? }
+                return enqueue_held(c, command_id, thread, given)?
+            },
+        }
+    }
+    start_turn_held(c, command_id, thread, given, run, existing, [])?
+}
+
+/// Ends the running turn, and with a subagent also a run that is still starting its session.
+priv fn interrupt_for_new_turn(c: Core, thread: nova.protocol.Thread) needs { Deps } fails { nova.store.Error } {
+    interrupt_and_settle(c, thread.id)
+    if thread.subagent is .None { return }
+    bump_stop_epoch(c, thread.id)
+    // A cold start has no turn that could settle this run.
+    if !thread.active_run_id.is_empty() {
+        nova.store.update_run_status(thread.active_run_id, .Interrupted, nova.store.RunUpdate { completed_at: .Some(nova.store.now()) })?
+    }
+}
+
+priv fn enqueue_held(c: Core, command_id: str, thread: nova.protocol.Thread, p: nova.protocol.MessageSendParams) -> nova.protocol.MessageSendResult
+    needs { Deps } fails { nova.store.Error }
+{
+    let reset = sql"UPDATE threads SET subagent_report_turns=0 WHERE id=${thread.id}"
+    let req = nova.store.CommitRequest { command_id: command_id.clone(), command_type: "message.queue", statements: [reset] }
+    queue_row(c, thread, p.text, p.attachment_ids, "queue", req)?
+}
+
+/// Adds a queued message to what `req` commits.
+priv fn queue_row(c: Core, thread: nova.protocol.Thread, text: str, attachment_ids: Vec<str>, mode: str, req: nova.store.CommitRequest) -> nova.protocol.MessageSendResult
+    needs { Deps } fails { nova.store.Error }
+{
+    let at = nova.store.now()
+    let waiting = (try nova.store.list_queued_messages(thread.id)).ok() ?? []
+    let attachments = resolve_attachments(attachment_ids)
+    let qm = nova.protocol.QueuedMessage {
+        id: new_uuid()?, thread_id: thread.id.clone(), text: text.clone(), attachments, mode: mode.clone(), position: waiting.len().to_i64(), created_at: at,
+    }
+    let statements = req.statements.clone()
+    statements.push(sql"INSERT INTO queued_messages (id, thread_id, text, attachments_json, mode, position, created_at)
+				        VALUES (${qm.id}, ${qm.thread_id}, ${qm.text}, ${attachments_json(qm.attachments)}, ${qm.mode}, ${qm.position}, ${at.unix_nanos()})")
+    let full = nova.store.CommitRequest { command_id: req.command_id.clone(), command_type: req.command_type.clone(), thread_id: thread.id.clone(), statements }
+    let _ = commit(c, full, [hint_event(nova.protocol.TABLE_QUEUED_MESSAGES, .Insert, qm.id, scopes_of(thread.project_id, thread.id, ""), at)])?
+    nova.protocol.MessageSendResult { queued: .Some(qm) }
+}
+
+priv fn effect_now(thread_id: str, kind: str, payload: str, at: nova.protocol.Time) -> nova.store.EffectInput {
+    nova.store.EffectInput { thread_id: thread_id.clone(), kind: kind.clone(), payload: payload.clone(), max_attempts: 1, available_at: at }
+}
+
+/// Stores a steered user message and has it written into the running turn.
+priv fn steer_held(c: Core, command_id: str, thread: nova.protocol.Thread, p: nova.protocol.MessageSendParams) -> nova.protocol.MessageSendResult
+    needs { Deps } fails { nova.store.Error }
+{
+    let at = nova.store.now()
+    let steer_id = new_uuid()?
+    let msg = nova.protocol.Message {
+        id: new_uuid()?, thread_id: thread.id.clone(), run_id: thread.active_run_id.clone(), role: .User, status: "complete", text: p.text.clone(),
+        attachments: resolve_attachments(p.attachment_ids), created_at: at, updated_at: at,
+    }
+    let ids = [a.id.clone() for a in msg.attachments]
+    let payload = nova.protocol.encode(TurnSteer { thread_id: thread.id.clone(), steer_id: steer_id.clone(), text: p.text.clone(), attachment_ids: ids.clone() })
+    // Before the commit, because the provider may confirm the steer before the commit returns.
+    track_steer(c, steer_id, SteerMessage { thread_id: thread.id.clone(), message_id: msg.id.clone(), text: p.text.clone(), attachment_ids: ids })
+    let ns = at.unix_nanos()
+    let req = nova.store.CommitRequest {
+        command_id: command_id.clone(), command_type: "message.steer", thread_id: thread.id.clone(),
+        statements: [
+            sql"INSERT INTO messages (
+					id, thread_id, run_id, role, status, text, reasoning, parts_json, attachments_json,
+					parent_id, edit_of_message_id, version_group_id, version_index, is_active,
+					branch_id, model_id, usage_json, created_at, updated_at
+				) VALUES (${msg.id}, ${msg.thread_id}, ${msg.run_id}, ${"user"}, ${msg.status}, ${msg.text}, '', NULL, ${attachments_json(msg.attachments)}, '', '', ${msg.id}, 1, 1, '', '', NULL, $ns, $ns)",
+            sql"UPDATE threads SET subagent_report_turns=0,last_message_at = $ns, updated_at = $ns WHERE id = ${thread.id}",
+        ],
+        effects: [effect_now(thread.id, EFFECT_STEER, payload, at)],
+    }
+    let done = try commit(c, req, [hint_event(nova.protocol.TABLE_MESSAGES, .Insert, msg.id, scopes_of(thread.project_id, thread.id, thread.active_run_id), at)])
+    // Without a steer on its way nothing else would clear it.
+    match done { .Ok(res) => if res.duplicate { untrack_steer(c, steer_id) }, .Err(_) => untrack_steer(c, steer_id) }
+    let _ = done?
+    nova.protocol.MessageSendResult { message: .Some(msg) }
+}
+
+priv fn next_ordinal(thread_id: str) -> i64 needs { Deps } { ((try nova.store.list_runs(thread_id)).ok() ?? []).len().to_i64() + 1 }
+
+priv fn run_insert(run: nova.protocol.Run) -> sql.Query {
+    sql"INSERT INTO runs (
+					id, thread_id, ordinal, provider_id, provider_session_id, model_id,
+					status, error, usage_json, started_at, completed_at
+				) VALUES (${run.id}, ${run.thread_id}, ${run.ordinal}, ${run.provider_id}, '', ${run.model_id}, ${run.status.text()}, '', NULL, ${run.started_at.unix_nanos()}, NULL)"
+}
+
+priv fn new_run(thread_id: str, run_id: str, run: Execution, at: nova.protocol.Time) -> nova.protocol.Run needs { Deps } {
+    nova.protocol.Run {
+        id: run_id.clone(), thread_id: thread_id.clone(), ordinal: next_ordinal(thread_id), provider_id: run.provider_id.clone(), model_id: run.model_id.clone(),
+        status: .Starting, started_at: at,
+    }
+}
+
+priv fn run_start_event(run: nova.protocol.Run, at: nova.protocol.Time) -> nova.protocol.RealtimeEvent {
+    delta_event(nova.protocol.DeltaEvent {
+        kind: .RunStart, thread_id: run.thread_id.clone(), run_id: run.id.clone(), timestamp: at,
+        run_start: .Some(nova.protocol.RunStartDelta { run_id: run.id.clone(), ordinal: run.ordinal, provider_id: run.provider_id.clone(), model_id: run.model_id.clone() }),
+    })
+}
+
+/// Commits a new run with its user message, and has the provider start on it. `extra` commits along.
+priv fn start_turn_held(
+    c: Core, command_id: str, thread: nova.protocol.Thread, p: nova.protocol.MessageSendParams, how: Execution, existing: Option<nova.protocol.Message>,
+    extra: Vec<sql.Query>,
+) -> nova.protocol.MessageSendResult needs { Deps } fails { nova.store.Error } {
+    let at = nova.store.now()
+    let ns = at.unix_nanos()
+    let run = new_run(thread.id, new_uuid()?, how, at)
+    let msg = nova.protocol.Message {}
+    let store_message = sql.frag("")
+    if existing is .Some(m) {
+        msg = nova.protocol.Message { run_id: run.id.clone(), updated_at: at, ..m.clone() }
+        store_message = sql"UPDATE messages SET run_id = ${run.id}, updated_at = $ns WHERE id = ${m.id}"
+    } else {
+        msg = nova.protocol.Message {
+            id: new_uuid()?, thread_id: thread.id.clone(), run_id: run.id.clone(), role: .User, status: "complete", text: p.text.clone(),
+            attachments: resolve_attachments(p.attachment_ids), model_id: how.model_id.clone(), created_at: at, updated_at: at,
+        }
+        store_message = sql"INSERT INTO messages (
+				id, thread_id, run_id, role, status, text, reasoning, parts_json, attachments_json,
+				parent_id, edit_of_message_id, version_group_id, version_index, is_active,
+				branch_id, model_id, usage_json, created_at, updated_at
+			) VALUES (${msg.id}, ${msg.thread_id}, ${msg.run_id}, ${"user"}, ${msg.status}, ${msg.text}, '', NULL, ${attachments_json(msg.attachments)}, '', '', ${msg.id}, 1, 1, '', ${msg.model_id}, NULL, $ns, $ns)"
+    }
+    let start = TurnStart {
+        thread_id: thread.id.clone(), run_id: run.id.clone(), user_message_id: msg.id.clone(), text: p.text.clone(), attachment_ids: p.attachment_ids.clone(),
+        provider_id: how.provider_id.clone(), model_id: how.model_id.clone(), effort: how.effort.text(), speed: how.speed.text(), permission_mode: how.permission.text(),
+        run_ordinal: run.ordinal,
+    }
+    let effects: Vec<nova.store.EffectInput> = [effect_now(thread.id, EFFECT_START, nova.protocol.encode(start), at)]
+    if should_auto_title(thread.title) && !is_blank(p.text) {
+        let title = nova.protocol.encode(TitleGenerate { thread_id: thread.id.clone(), prompt: p.text.clone() })
+        effects.push(nova.store.EffectInput { replay_safe: true, max_attempts: 3, ..effect_now(thread.id, EFFECT_TITLE, title, at) })
+    }
+    let statements: Vec<sql.Query> = [
+        run_insert(run),
+        store_message,
+        sql"UPDATE threads
+				        SET status = ${"working"}, active_run_id = ${run.id}, needs_attention = 0,
+				            provider_id = ${how.provider_id}, model_id = ${how.model_id}, effort = ${how.effort.text()}, speed = ${how.speed.text()}, permission_mode = ${how.permission.text()},
+				            subagent_report_turns=0, settled = 0, disposition = 'open', snoozed_until = NULL,
+				            last_message_at = $ns, updated_at = $ns
+				        WHERE id = ${thread.id}",
+    ]
+    for q in extra { statements.push(q.clone()) }
+    let scopes = scopes_of(thread.project_id, thread.id, run.id)
+    let _ = commit(c, nova.store.CommitRequest { command_id: command_id.clone(), command_type: "message.send", thread_id: thread.id.clone(), statements, effects }, [
+        hint_event(nova.protocol.TABLE_MESSAGES, if existing.is_some() { .Update } else { .Insert }, msg.id, scopes, at),
+        hint_event(nova.protocol.TABLE_THREADS, .Update, thread.id, scopes, at),
+        run_start_event(run, at),
+    ])?
+    nova.protocol.MessageSendResult { message: .Some(msg), run: .Some(run) }
+}
+
+priv fn steer_message(c: Core, command_id: str, p: nova.protocol.MessageSendParams) -> nova.protocol.MessageSendResult needs { Deps } fails { nova.store.Error } {
+    send_message(c, command_id, nova.protocol.MessageSendParams { delivery: "steer", ..p.clone() })?
+}
+
+priv fn edit_message(c: Core, command_id: str, p: nova.protocol.MessageEditParams) -> nova.protocol.MessageSendResult needs { Deps } fails { nova.store.Error } {
+    let slot = hold(c, p.thread_id)
+    defer unhold(c, slot)
+    let edited = c.threads[slot].with { mut _held => nova.store.edit_message_version(p)? }
+    hint(nova.protocol.TABLE_MESSAGES, .Update, edited.id, scopes_of("", p.thread_id, ""))
+    if edited.role != .User { return nova.protocol.MessageSendResult { message: .Some(edited) } }
+    let again = nova.protocol.MessageSendParams { thread_id: p.thread_id.clone(), text: p.text.clone(), delivery: "interrupt" }
+    let res = send_as(c, command_id, again, .Some(edited.clone()))?
+    if !(res.message is .Some(m) && m.id == edited.id) { res.message = .Some(edited) }
+    res
+}
+
+priv fn retry_message(c: Core, command_id: str, p: nova.protocol.MessageRetryParams) -> nova.protocol.MessageSendResult needs { Deps } fails { nova.store.Error } {
+    let msg = nova.store.get_message(p.message_id)?
+    let text = msg.text.clone()
+    if msg.role != .User {
+        // The thread's last prompt, which needn't be the one before this message.
+        let page = (try nova.store.list_messages(nova.protocol.MessageListParams { thread_id: p.thread_id.clone(), limit: 200 })).ok() ?? nova.protocol.MessageListResult {}
+        for m in page.messages.items { if m.role == .User { text = m.text.clone() } }
+    }
+    send_message(c, command_id, nova.protocol.MessageSendParams { thread_id: p.thread_id.clone(), text, model_id: p.model_id.clone(), delivery: "interrupt" })?
+}
+
+priv fn queue_cancel(c: Core, _command_id: str, thread_id: str, item_id: str) needs { Deps } fails { nova.store.Error } {
+    let slot = hold(c, thread_id)
+    defer unhold(c, slot)
+    c.threads[slot].with { mut _held => nova.store.delete_queued_message(thread_id, item_id)? }
+    hint(nova.protocol.TABLE_QUEUED_MESSAGES, .Delete, item_id, scopes_of("", thread_id, ""))
+}
+
+priv fn take_queued(thread_id: str, item_id: str) -> nova.protocol.QueuedMessage needs { Deps } fails { nova.store.Error } {
+    for item in nova.store.list_queued_messages(thread_id)? {
+        if item.id == item_id {
+            nova.store.delete_queued_message(thread_id, item_id)?
+            hint(nova.protocol.TABLE_QUEUED_MESSAGES, .Delete, item_id, scopes_of("", thread_id, ""))
+            return item.clone()
+        }
+    }
+    fail .NotFound("")
+}
+
+priv fn queue_send_now(c: Core, command_id: str, thread_id: str, item_id: str) -> nova.protocol.MessageSendResult needs { Deps } fails { nova.store.Error } {
+    let slot = hold(c, thread_id)
+    defer unhold(c, slot)
+    let item = c.threads[slot].with { mut _held => take_queued(thread_id, item_id)? }
+    let ids = [a.id.clone() for a in item.attachments]
+    // Interrupting is only the fallback, since it ends the turn.
+    let delivery = if can_steer(c, thread_id, ids) { "steer" } else { "interrupt" }
+    if item.mode == nova.protocol.QUEUED_MESSAGE_MODE_STEER_REDISPATCH { return send_quietly(c, thread_id, item.text, ids, delivery, item.mode)? }
+    send_message(c, command_id, nova.protocol.MessageSendParams { thread_id: thread_id.clone(), text: item.text.clone(), attachment_ids: ids, delivery })?
+}

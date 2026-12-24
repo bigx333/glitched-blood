@@ -1,0 +1,433 @@
+/// Ending a turn. Every way it can end comes through here, so no message keeps streaming, no tool
+/// call stays open and no request waits for an answer nobody will use.
+namespace nova.orchestrator
+
+priv struct TurnEnd {
+    /// `settled`, `interrupted`, `aborted`, or anything else for a failure.
+    outcome: str = ""
+    error: str = ""
+    usage: Option<nova.protocol.TokenUsage> = .None
+}
+
+priv fn ended_well(outcome: str) -> bool { outcome is "settled" | "completed" | "" }
+
+/// What is left to do for a run that has settled: to publish its end, run the hooks and drain the
+/// queue. A run held for a follow-up turn keeps it until then.
+priv struct RunEnd {
+    thread: nova.protocol.Thread
+    run_id: str
+    provider_id: str
+    model_id: str
+    cwd: str
+    status: nova.protocol.RunStatus
+    error: str
+    needs_attention: bool
+    /// Of the thread when the run began.
+    stop_epoch: u64
+    managed: bool
+    event: nova.protocol.DeltaEvent
+}
+
+/// The turn as it was when it ended.
+priv struct Ending {
+    session: ActiveSession
+    trailing_text: str
+    trailing_reasoning: str
+    /// The follow-up the run is held for, or 0.
+    follow_up: u64
+}
+
+/// How an outcome shows on the run, its message, the turn's end and the thread.
+priv struct EndStates {
+    run: nova.protocol.RunStatus
+    message: str
+    turn: str
+    thread: nova.protocol.ThreadStatus
+}
+
+priv fn end_states(outcome: str) -> EndStates {
+    if ended_well(outcome) { return EndStates { run: .Completed, message: "complete", turn: "settled", thread: .Idle } }
+    match outcome {
+        "interrupted" => EndStates { run: .Interrupted, message: "aborted", turn: "aborted", thread: .Idle },
+        "aborted" => EndStates { run: .Aborted, message: "aborted", turn: "aborted", thread: .Idle },
+        _ => EndStates { run: .Failed, message: "error", turn: "error", thread: .Error },
+    }
+}
+
+/// Settles the session's turn. `drain` is false when the caller is about to start a turn itself, which
+/// the queue must not race.
+priv fn settle_turn(c: Core, sid: u64, given: TurnEnd, drain: bool) needs { Deps } {
+    let known = c.state.with { mut st =>
+        match session_index(st, sid) { .Some(i) => (st.sessions[i].thread_id.clone(), st.sessions[i].run_id.is_empty()), .None => ("", false) }
+    }
+    let (thread_id, idle) = known
+    if thread_id.is_empty() { return }
+    let secrets = nova.secrets.Vault.redact_values(thread_id)
+    let end = TurnEnd { error: nova.secrets.redact(given.error, secrets), ..given.clone() }
+    if idle { settle_without_run(c, sid, end, drain); return }
+    let clock = std.sys.Clock.now()
+    let at = nova.store.now()
+    let ending = c.state.with { mut st => end_turn(c, mut st, sid, end, drain, secrets, at, clock) }
+    // Someone else settled it first.
+    let .Some(x) = ending else { return }
+    record_end(c, sid, x, end, drain, at, secrets)
+}
+
+/// The end of a turn that never opened a run: the run that waited for it is over now.
+priv fn settle_without_run(c: Core, sid: u64, end: TurnEnd, drain: bool) needs { Deps } {
+    let taken = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<FollowUp>.None }
+        let f = take_follow_up(mut st, i)
+        // Until the run's end is published, so that an interrupt doesn't start the next turn before.
+        if f is .Some(x) && x.finish.is_some() { st.sessions[i].settling = true }
+        f
+    }
+    let .Some(f) = taken else { return }
+    if f.finish is .Some(run) {
+        // An interrupted one was stopped for input that starts a turn of its own.
+        finish_run(c, run, drain && end.outcome != "interrupted", 0)
+        c.state.with { mut st => if session_index(st, sid) is .Some(i) { st.sessions[i].settling = false } }
+    } else if drain && ended_well(end.outcome) {
+        drain_after_provider_turn(c, sid, f.stop_epoch)
+    }
+}
+
+/// Takes the turn off its session, and holds its run open if a steer is still unanswered.
+priv fn end_turn(c: Core, mut st: State, sid: u64, end: TurnEnd, drain: bool, secrets: Map<str, str>, at: nova.protocol.Time, clock: u64) -> Option<Ending> needs { nova.provider.Providers } {
+    let .Some(i) = session_index(st, sid) else { return .None }
+    if st.sessions[i].run_id.is_empty() { return .None }
+    let s = st.sessions[i].clone()
+    let trailing_text = nova.secrets.redact(s.text_held, secrets)
+    let trailing_reasoning = nova.secrets.redact(s.reasoning_held, secrets)
+    s.text = nova.secrets.redact("${s.text}$trailing_text", secrets)
+    s.reasoning = nova.secrets.redact("${s.reasoning}$trailing_reasoning", secrets)
+    if end.usage is .Some(_) { s.usage = end.usage }
+
+    leave_turn(mut st.sessions[i])
+    if ended_well(end.outcome) {
+        st.sessions[i].resume_confirmed = true
+        st.sessions[i].settled_run_id = s.run_id.clone()
+        st.sessions[i].settled_at = at
+    }
+    let held: u64 = 0
+    if drain && !s.pending_steers.is_empty() && ended_well(end.outcome) && !s.closed {
+        let rest = s.pending_steers.clone()
+        let first = rest.remove(0) ?? ""
+        held = arm_follow_up(c, mut st, i, FollowUp { id: 0, run_id: s.run_id.clone(), steer_id: first, extra_steers: rest, attaching: true }, clock)
+    }
+    nova.provider.Providers.end_turn(s.session)
+    .Some(Ending { session: s, trailing_text, trailing_reasoning, follow_up: held })
+}
+
+priv fn leave_turn(mut s: ActiveSession) {
+    s.run_id = ""
+    s.message_id = ""
+    s.turn_id = ""
+    s.turn_ended = true
+    s.settling = true
+    s.resume_retry = .None
+    s.settled_run_id = ""
+    s.text_held = ""
+    s.reasoning_held = ""
+    s.base_usage = .None
+    s.open_items = []
+    s.open_requests = []
+    clear_pending_steers(mut s)
+}
+
+/// Writes down a turn's end and tells clients.
+priv fn record_end(c: Core, sid: u64, x: Ending, end: TurnEnd, drain: bool, at: nova.protocol.Time, secrets: Map<str, str>) needs { Deps } {
+    sync_keep_awake(c)
+    let s = x.session.clone()
+    let states = end_states(end.outcome)
+    let (message_id, error_op) = settle_message(x, end, states, at)
+    settle_items(s, end, states, at)
+    settle_requests(s, at)
+    let (thread, needs_attention) = settle_rows(c, s, end, states, at)
+    record_usage(s, thread, at)
+    let _ = try nova.store.RunJournal.append(s.thread_id, nova.store.JournalEntry {
+        kind: nova.store.JOURNAL_DONE, run_id: s.run_id.clone(), timestamp: at,
+        payload: .Some(nova.protocol.RawJson.of(DoneMark { error: end.error.clone(), outcome: states.turn.clone(), status: states.run.text() })),
+    })
+
+    let total = add_usage(s.base_usage, s.usage)
+    let run_end = nova.protocol.DeltaEvent {
+        kind: .RunEnd, thread_id: s.thread_id.clone(), run_id: s.run_id.clone(), timestamp: at,
+        run_end: .Some(nova.protocol.RunEndDelta { run_id: s.run_id.clone(), status: states.run.clone(), error: end.error.clone(), usage: total }),
+    }
+    let events: Vec<nova.protocol.RealtimeEvent> = [delta_event(nova.protocol.DeltaEvent {
+        kind: .TurnEnd, thread_id: s.thread_id.clone(), run_id: s.run_id.clone(), timestamp: at,
+        turn_end: .Some(nova.protocol.TurnEndDelta { turn_id: s.turn_id.clone(), message_id: message_id.clone(), outcome: states.turn.clone(), usage: s.usage }),
+    })]
+    // A held run ends when its follow-up turn does.
+    if x.follow_up == 0 { events.push(delta_event(run_end)) }
+    let scopes = scopes_of(thread.project_id, s.thread_id, s.run_id)
+    events.push(hint_event(nova.protocol.TABLE_THREADS, .Update, s.thread_id, scopes, at))
+    let effects: Vec<nova.store.EffectInput> = []
+    if c.config.checkpoints && !s.cwd.is_empty() && !s.isolated {
+        // Later, because hashing a large work tree must not hold up the end of the turn.
+        let shot = nova.protocol.encode(CheckpointCapture { thread_id: s.thread_id.clone(), run_id: s.run_id.clone(), turn_index: s.turn_ordinal, worktree_path: s.cwd.clone() })
+        effects.push(nova.store.EffectInput { replay_safe: true, max_attempts: 3, ..effect_now(s.thread_id, EFFECT_CHECKPOINT, shot, at) })
+    }
+    let _ = try commit(c, nova.store.CommitRequest { thread_id: s.thread_id.clone(), effects }, events)
+    if error_op is .Some(op) { hint(nova.protocol.TABLE_MESSAGES, op, message_id, scopes) }
+    c.state.with { mut st => if session_index(st, sid) is .Some(i) { st.sessions[i].settling = false } }
+
+    let run = RunEnd {
+        thread, run_id: s.run_id.clone(), provider_id: s.provider_id.clone(), model_id: s.model_id.clone(), cwd: s.cwd.clone(), status: states.run.clone(),
+        error: end.error.clone(), needs_attention, stop_epoch: s.run_stop_epoch, managed: s.managed_subagent, event: run_end,
+    }
+    if x.follow_up == 0 { after_run(c, run, drain, 0) } else { hold_run(c, sid, x.follow_up, run) }
+}
+
+/// The journal's last entry of a turn.
+@derive(nova.protocol.Wire)
+priv struct DoneMark {
+    error: str = ""
+    outcome: str = ""
+    status: str = ""
+}
+
+/// Gives the armed follow-up the run's end to publish. If someone took the follow-up meanwhile, the
+/// run ends now, draining the queue only for a refused steer.
+priv fn hold_run(c: Core, sid: u64, id: u64, run: RunEnd) needs { Deps } {
+    Seams.before_follow_up_finish_set()
+    let clock = std.sys.Clock.now()
+    let taken = c.state.with { mut st =>
+        let .Some(f) = follow_up_index(st, id) else { return Option<bool>.Some(false) }
+        let armed = match session_index(st, sid) { .Some(i) => st.sessions[i].follow_up == id, .None => false }
+        if armed {
+            st.follow_ups[f].finish = .Some(run.clone())
+            st.follow_ups[f].attaching = false
+            if !st.follow_ups[f].started {
+                let timer = set_timer(mut st, clock + c.config.follow_up_window_ms * 1_000_000, .FollowUpExpired(id))
+                st.follow_ups[f].timer = timer
+            }
+            return .None
+        }
+        let drain = st.follow_ups[f].drain_on_finish
+        st.follow_ups.retain({ x => x.id != id })
+        .Some(drain)
+    }
+    ring(c)
+    if taken is .Some(drain) { finish_run(c, run, drain, 0) }
+}
+
+/// Sends what the redaction held back, and stores the final message. A run that failed before it said
+/// anything shows its error instead.
+priv fn settle_message(x: Ending, end: TurnEnd, states: EndStates, at: nova.protocol.Time) -> (str, Option<nova.protocol.HintOp>) needs { Deps } {
+    let s: view ActiveSession = x.session
+    let id = s.message_id.clone()
+    let text = s.text.clone()
+    let trailing = x.trailing_text.clone()
+    let op: Option<nova.protocol.HintOp> = .None
+    if states.run == .Failed && is_blank(text) && !is_blank(end.error) {
+        if !id.is_empty() {
+            text = run_error_text(end.error)
+            trailing = text.clone()
+            op = .Some(.Update)
+        } else if show_run_error(s.thread_id, s.model_id, s.run_id, end.error, at) is .Some(shown) {
+            id = shown.id.clone()
+            text = shown.text.clone()
+            trailing = text.clone()
+            op = .Some(shown.op.clone())
+        }
+    }
+    if !trailing.is_empty() { send_text(s, id, trailing, at) }
+    if !x.trailing_reasoning.is_empty() { send_reasoning(s, id, x.trailing_reasoning, at) }
+    if !id.is_empty() && op != .Some(.Insert) { save_output(s, id, states.message, text, s.reasoning, s.usage) }
+    (id, op)
+}
+
+/// The last text of a message.
+priv fn send_text(s: ActiveSession, message_id: str, text: str, at: nova.protocol.Time) needs { Deps } {
+    send_delta(nova.protocol.DeltaEvent {
+        kind: .TextDelta, thread_id: s.thread_id.clone(), run_id: s.run_id.clone(), timestamp: at,
+        text: .Some(nova.protocol.TextDelta { message_id: message_id.clone(), delta: text.clone(), done: true }),
+    })
+}
+
+priv fn send_reasoning(s: ActiveSession, message_id: str, text: str, at: nova.protocol.Time) needs { Deps } {
+    send_delta(nova.protocol.DeltaEvent {
+        kind: .ReasoningDelta, thread_id: s.thread_id.clone(), run_id: s.run_id.clone(), timestamp: at,
+        reasoning: .Some(nova.protocol.ReasoningDelta { message_id: message_id.clone(), delta: text.clone(), done: true }),
+    })
+}
+
+/// Stores what an assistant message has so far.
+priv fn save_output(s: ActiveSession, id: str, status: str, text: str, reasoning: str, usage: Option<nova.protocol.TokenUsage>) needs { Deps } {
+    let _ = try nova.store.update_message(nova.protocol.Message {
+        id: id.clone(), status: status.clone(), text: text.clone(), reasoning: reasoning.clone(), model_id: s.model_id.clone(), usage,
+    })
+}
+
+priv fn settle_items(s: ActiveSession, end: TurnEnd, states: EndStates, at: nova.protocol.Time) needs { Deps } {
+    let failed = states.run != .Completed
+    for open in s.open_items {
+        let item = open.clone()
+        item.phase = if failed { .Failed } else { .Done }
+        if failed && item.error.is_empty() { item.error = first_of([end.error.clone(), "turn ended before tool completed"]) }
+        item.updated_at = at
+        let _ = try nova.store.upsert_turn_item(item)
+        end_command(item)
+        send_delta(nova.protocol.DeltaEvent {
+            kind: .ToolActivity, thread_id: s.thread_id.clone(), run_id: s.run_id.clone(), timestamp: at,
+            tool_activity: .Some(nova.protocol.ToolActivityDelta {
+                item_id: item.id.clone(), kind: item.kind.clone(), phase: item.phase.clone(), title: item.title.clone(), tool_name: item.tool_name.clone(),
+                preview: item.output_preview.clone(), error: item.error.clone(),
+            }),
+        })
+    }
+}
+
+priv fn settle_requests(s: ActiveSession, at: nova.protocol.Time) needs { Deps } {
+    for open in s.open_requests {
+        let now = (try nova.store.get_runtime_request(open.id)).ok()
+        let .Some(r) = now else { continue }
+        if r.status != .Pending { continue }
+        let _ = try nova.store.dismiss_runtime_request(r.id)
+        let gone = nova.protocol.RuntimeRequest { status: .Dismissed, resolved_at: .Some(at), ..r.clone() }
+        send_delta(nova.protocol.DeltaEvent {
+            kind: .RuntimeRequest, thread_id: s.thread_id.clone(), run_id: s.run_id.clone(), timestamp: at,
+            runtime_request: .Some(nova.protocol.RuntimeRequestDelta { request: gone }),
+        })
+    }
+}
+
+/// Updates the run and its thread. Gives the thread, and whether a card still waits for the user.
+priv fn settle_rows(c: Core, s: ActiveSession, end: TurnEnd, states: EndStates, at: nova.protocol.Time) -> (nova.protocol.Thread, bool) needs { Deps } {
+    let waiting = (pending_requests(s.thread_id) ?? 0) > 0
+    let status: nova.protocol.ThreadStatus = if waiting && states.thread == .Idle { .Waiting } else { states.thread.clone() }
+    let thread = (try nova.store.get_thread(s.thread_id)).ok() ?? nova.protocol.Thread {}
+    if !s.isolated { flush_drive(c, thread, s.run_id) }
+    let superseded = !thread.active_run_id.is_empty() && thread.active_run_id != s.run_id
+    // Before the run's update makes the thread idle, so nobody sees it idle and still snoozed.
+    if !superseded && (thread.disposition == .Snoozed || thread.snoozed_until.is_some()) {
+        let up = nova.protocol.ThreadUpdateParams { id: s.thread_id.clone(), disposition: .Some(.Open), clear_snooze: true }
+        if (try nova.store.update_thread(up)) is .Ok(t) { thread = t }
+    }
+    let _ = try nova.store.update_run_status(s.run_id, states.run, nova.store.RunUpdate {
+        provider_session_id: if s.isolated { "" } else { s.provider_session_id.clone() }, error: end.error.clone(), usage: add_usage(s.base_usage, s.usage),
+        completed_at: .Some(at),
+    })
+    let _ = try nova.store.update_thread_runtime_state_if_run(s.thread_id, s.run_id, status, "", waiting)
+    if !superseded {
+        let _ = try nova.store.update_thread_last_turn_ended_at(s.thread_id, at)
+        let expires: Option<nova.protocol.Time> = if states.run == .Completed && !s.cache_expires.is_zero() { .Some(s.cache_expires) } else { .None }
+        let _ = try nova.store.update_thread_cache_expires(s.thread_id, expires)
+    }
+    (thread, waiting)
+}
+
+priv fn record_usage(s: ActiveSession, thread: nova.protocol.Thread, at: nova.protocol.Time) needs { Deps } {
+    let .Some(given) = s.usage else { return }
+    if given.total_tokens <= 0 && given.input_tokens <= 0 && given.output_tokens <= 0 { return }
+    let u = given
+    if u.total_tokens == 0 { u.total_tokens = u.input_tokens + u.output_tokens + u.reasoning_tokens }
+    let _ = try nova.store.record_usage(nova.store.UsageRecord {
+        thread_id: s.thread_id.clone(), run_id: s.run_id.clone(), project_id: thread.project_id.clone(), provider_id: s.provider_id.clone(),
+        model_id: s.model_id.clone(), usage: u, recorded_at: at,
+    })
+}
+
+// --- After the run ---
+
+/// Publishes the end of a run that was held for a follow-up turn, and does what comes after it.
+priv fn finish_run(c: Core, run: RunEnd, drain: bool, ticket: u64) needs { Deps } {
+    let _ = try commit(c, nova.store.CommitRequest { thread_id: run.thread.id.clone() }, [delta_event(run.event)])
+    after_run(c, run, drain, ticket)
+}
+
+/// Tells whoever waits for runs to end.
+priv fn run_ended(c: Core, thread_id: str, run_id: str, status: nova.protocol.RunStatus, error: str) needs { Deps } {
+    automation_run_ended(c, thread_id, status, error)
+    subagent_run_ended(c, thread_id, run_id, status)
+    reactor_run_ended(c, thread_id, run_id, status, error)
+    autopilot_run_ended(c, thread_id, run_id, status)
+    nova.server.engine.Hooks.run_ended(thread_id, run_id, status, error)
+}
+
+/// The hooks, the compaction plan and, with `drain`, the next queued message. `ticket` is released once
+/// that message was taken. See [[disarm_steer]].
+priv fn after_run(c: Core, run: RunEnd, drain: bool, ticket: u64) needs { Deps } {
+    run_ended(c, run.thread.id, run.run_id, run.status, run.error)
+    thread_changed(c, run.thread.id)
+    if drain && run.status == .Completed && !is_closed(c) {
+        push_job(c, .Drain(DrainPlan {
+            thread_id: run.thread.id.clone(), project_id: run.thread.project_id.clone(), after_run_id: run.run_id.clone(), stop_epoch: run.stop_epoch,
+            managed: run.managed, ticket, run: .Some(run.clone()),
+        }))
+        return
+    }
+    release_ticket(c, ticket)
+    Seams.after_run_finish()
+}
+
+priv fn release_ticket(c: Core, ticket: u64) { if ticket != 0 { c.state.with { mut st => { let _ = st.draining.remove(ticket) } } } }
+
+/// Dispatching a thread's next queued message.
+priv struct DrainPlan {
+    thread_id: str
+    project_id: str
+    /// The run whose end asked for it, or nothing.
+    after_run_id: str = ""
+    stop_epoch: u64 = 0
+    managed: bool = false
+    ticket: u64 = 0
+    run: Option<RunEnd> = .None
+}
+
+/// Input that was queued while a turn the provider started held the thread would otherwise wait for
+/// some later turn.
+priv fn drain_after_provider_turn(c: Core, sid: u64, stop_epoch: u64) needs { Deps } {
+    let known = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<(str, bool)>.None }
+        if st.sessions[i].closed || st.closed { return .None }
+        .Some((st.sessions[i].thread_id.clone(), st.sessions[i].managed_subagent))
+    }
+    let .Some((thread_id, managed)) = known else { return }
+    let thread = (try nova.store.get_thread(thread_id)).ok()
+    let .Some(t) = thread else { return }
+    push_job(c, .Drain(DrainPlan { thread_id, project_id: t.project_id.clone(), stop_epoch, managed }))
+}
+
+/// Whether a managed subagent may go on with its queue: nobody stopped or replaced the run since.
+priv fn may_drain(c: Core, p: DrainPlan) -> bool needs { Deps } {
+    if !p.managed { return true }
+    if stop_epoch(c, p.thread_id) != p.stop_epoch { return false }
+    let thread = (try nova.store.get_thread(p.thread_id)).ok()
+    if !(thread is .Some(t) && !t.archived && t.active_run_id.is_empty() && t.status != .Working) { return false }
+    if p.after_run_id.is_empty() { return true }
+    let run = (try nova.store.get_run(p.after_run_id)).ok()
+    run is .Some(r) && r.status == .Completed
+}
+
+/// Takes the next queued message and sends it. The lock makes a send that saw the thread busy queue
+/// its message before this looks. A subagent's message is also sent under it.
+priv fn run_drain(c: Core, p: DrainPlan) needs { Deps } {
+    let slot = hold(c, p.thread_id)
+    let next = c.threads[slot].with { mut _held =>
+        if is_closed(c) || !may_drain(c, p) { return Option<nova.protocol.QueuedMessage>.None }
+        let taken = (try nova.store.dequeue_next_message(p.thread_id)).ok() ?? Option<nova.protocol.QueuedMessage>.None
+        if taken is .Some(m) && p.managed { send_queued(c, m, true) }
+        taken
+    }
+    unhold(c, slot)
+    if next is .Some(m) { hint(nova.protocol.TABLE_QUEUED_MESSAGES, .Delete, m.id, scopes_of(p.project_id, p.thread_id, "")) }
+    release_ticket(c, p.ticket)
+    if p.run is .Some(run) {
+        if next is .None && !run.needs_attention { suggest_after_run(c, run) }
+        Seams.after_run_finish()
+    }
+    if next is .Some(m) && !p.managed { send_queued(c, m, false) }
+}
+
+priv fn send_queued(c: Core, m: nova.protocol.QueuedMessage, held: bool) needs { Deps } {
+    let ids = [a.id.clone() for a in m.attachments]
+    if m.mode == NOTIFICATION || m.mode == STEER_AGAIN {
+        let _ = if held { try send_quietly_held(c, m.thread_id, trimmed(m.text), ids, "auto", m.mode) } else { try send_quietly(c, m.thread_id, m.text, ids, "auto", m.mode) }
+        return
+    }
+    let p = nova.protocol.MessageSendParams { thread_id: m.thread_id.clone(), text: m.text.clone(), attachment_ids: ids, delivery: "auto" }
+    let _ = if held { try send_held(c, "", p, .None) } else { try send_message(c, "", p) }
+}

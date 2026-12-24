@@ -1,0 +1,153 @@
+namespace nova.orchestrator
+
+/// How a test's daemon differs from the usual one.
+priv struct Rig {
+    turns: Vec<nova.provider.MockTurn> = []
+    config: Config = Config { poll_ms: 20 }
+}
+
+/// Runs one case against a daemon of its own, in a temporary directory, with the mock provider. A
+/// closure couldn't use the daemon's services, so cases are functions, named here.
+priv fn run_case(name: str) needs { nova.provider.System, nova.store.sqlite.LibSqlite, std.sys.Host, std.tasks.Tasks } fails { nova.store.Error, nova.store.sqlite.Failure, std.sys.IoError } {
+    let rig = match name {
+        "stopped in a turn" | "a question aside" => Rig { turns: [nova.provider.MockTurn { text: ["half an ", "answer"], wait_until_stopped: true }] },
+        _ => Rig {},
+    }
+    let tmp = std.r#test.TempDir.with_prefix("nova-engine")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    let git_env = nova.git.HostEnv.capture()
+    provide {
+        nova.store.sqlite.Open(nova.store.db_path(dir), .{}), nova.store.Store.Live(dir), nova.store.RunJournal.Live(std.path.join(dir, "journals"), .{}),
+        nova.provider.Providers.Live(mock_options(rig.turns)), nova.secrets.Vault.Live(nova.secrets.under(dir)),
+        nova.git.Git.Live(nova.git.Options { env: git_env.clone() }), nova.git.Worktrees.Live(nova.git.WorktreeOptions { env: git_env.clone(), data_dir: dir.clone() }),
+        nova.rpc.Server.Live(nova.rpc.ServerConfig {}), nova.server.engine.Realtime.Live, nova.server.engine.Hooks.None,
+        Surroundings.Missing, Seams.None, Host.Live(rig.config), Engine.Live,
+    } {
+        let done = scope {
+            let providers = fork { nova.provider.Providers.serve() ?? () }
+            let engine = fork { serve() }
+            let done = try the_case(name)
+            stop()
+            engine.join_ok()
+            providers.join_ok()
+            done
+        }
+        done?
+        Host.with_core { c => assert_nothing_left(c) }
+        if name == "stopped in a turn" { after_stop()? }
+    }
+}
+
+priv fn the_case(name: str) needs { Deps, nova.server.engine.Engine } fails { nova.store.Error } {
+    match name {
+        "first turn" => case_first_turn()?,
+        "stopped in a turn" => case_stopped_in_a_turn()?,
+        "a question aside" => case_question_aside()?,
+        _ => fail missing("case $name"),
+    }
+}
+
+priv fn mock_options(turns: Vec<nova.provider.MockTurn>) -> nova.provider.Options {
+    nova.provider.Options {
+        env: nova.provider.HostEnv.sealed([("PATH", "/nonexistent"), ("HOME", "/nonexistent")]),
+        adapters: [.Mock(nova.provider.MockConfig { turns: turns.clone() })],
+    }
+}
+
+priv fn mock_thread(title: str) -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
+    nova.store.create_thread(nova.protocol.ThreadCreateParams { title: title.clone(), provider_id: "mock", model_id: "mock-fast" })?
+}
+
+/// Waits up to 5 seconds for the thread's newest assistant message to have `status`.
+priv fn await_reply(thread_id: str, status: str) -> nova.protocol.Message needs { Deps } fails { nova.store.Error } {
+    let last = nova.protocol.Message {}
+    for _ in 0..1000 {
+        for m in nova.store.list_messages(nova.protocol.MessageListParams { thread_id: thread_id.clone() })?.messages.items { if m.role == .Assistant { last = m.clone() } }
+        if last.status == status { return last }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    last
+}
+
+priv fn case_first_turn() needs { Deps, nova.server.engine.Engine } fails { nova.store.Error } {
+    let t = mock_thread("New Thread")?
+    let sent = nova.server.engine.Engine.send_message("cmd-1", nova.protocol.MessageSendParams { thread_id: t.id.clone(), text: "please say hello to everyone" })?
+    assert sent.run.is_some()
+    let reply = await_reply(t.id, "complete")?
+    assert reply.text == "mock reply: please say hello to everyone"
+    let done = nova.store.get_thread(t.id)?
+    assert done.status == .Idle && done.active_run_id == ""
+    assert done.title == "Say hello to everyone"
+}
+
+test "engine: a message starts a turn, streams the reply and settles the run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("first turn")? }
+}
+
+/// What the running turn's reply has so far.
+priv fn said_so_far(thread_id: str) -> str needs { Deps } {
+    let out: str = ""
+    Host.with_core { c => out = text_of(c, thread_id) }
+    out
+}
+
+priv fn text_of(c: Core, thread_id: str) -> str {
+    c.state.with { mut st =>
+        let .Some(i) = current_index(st, thread_id) else { return "" }
+        st.sessions[i].text.clone()
+    }
+}
+
+priv fn assert_nothing_left(c: Core) {
+    c.state.with { mut st =>
+        assert st.sessions.is_empty() && st.asides.is_empty()
+        assert st.work.quick.is_empty() && st.work.slow.is_empty()
+    }
+}
+
+priv fn case_stopped_in_a_turn() needs { Deps, nova.server.engine.Engine } fails { nova.store.Error } {
+    let t = mock_thread("Long work")?
+    let _ = nova.server.engine.Engine.send_message("cmd-1", nova.protocol.MessageSendParams { thread_id: t.id.clone(), text: "go" })?
+    for _ in 0..1000 {
+        if said_so_far(t.id) == "half an answer" { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail other("the turn never began")
+}
+
+/// The engine is gone, and what the run had said is kept.
+priv fn after_stop() needs { Deps } fails { nova.store.Error } {
+    for t in nova.store.list_threads(nova.protocol.ThreadListParams {})?.threads.items {
+        assert t.status == .Idle && t.active_run_id == ""
+        let runs = nova.store.list_runs(t.id)?
+        assert runs.len() == 1 && runs[0].status == .Aborted
+        let messages = nova.store.list_messages(nova.protocol.MessageListParams { thread_id: t.id.clone() })?.messages.items
+        assert messages.len() == 2 && messages[1].text == "half an answer" && messages[1].status == "aborted"
+    }
+}
+
+test "engine: stopping it ends a running turn as aborted and keeps its text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("stopped in a turn")? }
+}
+
+priv fn case_question_aside() needs { Deps } fails { nova.store.Error } {
+    Host.with_core { c =>
+        let q = SideQuestion {
+            key: "k", provider_id: "mock", req: nova.provider.SessionRequest { thread_id: "t", model: "mock-fast" }, turn: nova.provider.TurnInput { text: "hm?" }, timeout_ms: 100,
+        }
+        let late = ask_aside(c, q, { => true })
+        assert late.is_cancelled && late.outcome is .None && late.text == "half an answer"
+        let unwanted = ask_aside(c, q, { => false })
+        assert !unwanted.is_cancelled && unwanted.text == ""
+        q.max_text = 5
+        assert ask_aside(c, q, { => true }).is_too_long
+        q.provider_id = "nobody"
+        assert ask_aside(c, q, { => true }).error is .Some(_)
+        assert !cancel_aside(c, "k") && !is_asking_aside(c, "k")
+    }
+}
+
+test "engine: a question aside gets its answer, a deadline and a limit, and leaves nothing behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("a question aside")? }
+}

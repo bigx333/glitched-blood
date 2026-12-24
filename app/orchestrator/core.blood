@@ -1,0 +1,196 @@
+/// The engine's state. One mutex guards all of it, held for moments only: never across the store,
+/// the provider's process or a file. `README.md` describes how the parts work together.
+namespace nova.orchestrator
+
+/// How long a settled run waits for the provider to answer a steer it left unanswered.
+pub const DEFAULT_FOLLOW_UP_WINDOW_MS: u64 = 15_000
+/// Long enough for the first output of any real turn: it only catches a start no turn follows.
+pub const DEFAULT_TURN_WATCHDOG_MS: u64 = 600_000
+
+/// Threads that can be locked at once. A lock is only held or awaited by a running task, and there
+/// are never this many.
+priv const THREAD_LOCKS: u64 = 1024
+
+pub struct Config {
+    /// Whether turns end with a checkpoint of the work tree, and rollbacks restore one.
+    pub checkpoints: bool = true
+    /// How often the outbox is searched for effects that are due again.
+    pub poll_ms: u64 = 200
+    pub follow_up_window_ms: u64 = DEFAULT_FOLLOW_UP_WINDOW_MS
+    pub turn_watchdog_ms: u64 = DEFAULT_TURN_WATCHDOG_MS
+    /// How long an interrupted turn may take to end before its session is torn down.
+    pub interrupt_settle_ms: u64 = 15_000
+    /// Before the first retry of queueing a steer the provider refused; twice that before the second.
+    pub steer_retry_ms: u64 = 50
+}
+
+/// Holds the engine's state for [[Engine.Live]] and [[serve]]. Provide it once.
+pub shareable service Host {
+    fn with_core(body: (Core) -> ())
+}
+
+pub layer Host.Live(move config: Config): Host {
+    let core: std.sync.Shared<Core> = core_new(config)
+    defer core_release(move core)
+    fn with_core(body: (Core) -> ()) { core.with(body) }
+}
+
+/// Everything the engine calls.
+pub bundle Deps = {
+    Host, Surroundings, Seams, nova.server.engine.Realtime, nova.server.engine.Hooks, nova.store.sqlite.Sqlite, nova.store.Store, nova.store.RunJournal,
+    nova.provider.Providers, nova.secrets.Vault, nova.git.Git, nova.git.Worktrees,
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc,
+}
+
+pub struct Core {
+    priv config: Config
+    priv state: std.sync.Mutex<State>
+    /// See [[hold]].
+    priv threads: Vec<std.sync.Mutex<u8>>
+    /// What every provider session reports.
+    priv inbox: std.sync.Channel<nova.provider.AgentEvent>
+    /// Has [[serve]] look at timers and workers again.
+    priv bell: std.sync.Channel<u8>
+    /// One token per queued job, for the workers of each kind.
+    priv quick_tokens: std.sync.Channel<u8>
+    priv slow_tokens: std.sync.Channel<u8>
+}
+
+priv struct LockSlot {
+    key: str = ""
+    refs: u64 = 0
+}
+
+priv struct Timer {
+    id: u64
+    at: u64
+    job: Job
+}
+
+/// A user steer the provider hasn't taken yet, by steer id in [[State.steer_messages]].
+priv struct SteerMessage {
+    thread_id: str
+    message_id: str
+    text: str
+    attachment_ids: Vec<str>
+}
+
+priv struct State {
+    /// The threads' live sessions, and replaced ones until they are over.
+    sessions: Vec<ActiveSession> = []
+    /// Reports that wait for their session's worker.
+    reports: Vec<Reports> = []
+    follow_ups: Vec<FollowUp> = []
+    next_id: u64 = 0
+    /// Grows with every stop of a thread, so that work accepted before one can tell.
+    stop_epochs: Map<str, u64> = Map.new()
+    /// Provider sessions that couldn't be resumed, as [[stale_key]].
+    stale: Set<str> = Set.new()
+    steer_messages: Map<str, SteerMessage> = Map.new()
+    /// Settled runs whose queue drain hasn't taken its message yet. See [[disarm_steer]].
+    draining: Set<u64> = Set.new()
+    locks: Vec<LockSlot>
+    timers: Vec<Timer> = []
+    work: WorkState = WorkState {}
+    closed: bool = false
+    asides: Vec<SideSession> = []
+    // Each part's own, declared in the file named after it.
+    crew: CrewState = CrewState {}
+    pulls: PullsState = PullsState {}
+    upkeep: UpkeepState = UpkeepState {}
+}
+
+priv fn core_new(move config: Config) -> std.sync.Shared<Core> {
+    let threads: Vec<std.sync.Mutex<u8>> = Vec.new_linear<std.sync.Mutex<u8>>()
+    for _ in 0..THREAD_LOCKS { threads.push_linear(std.sync.Mutex.new<u8>(0)) }
+    std.sync.Shared.new<Core>(Core {
+        config,
+        state: std.sync.Mutex.new<State>(State { locks: [LockSlot {} for _ in 0..THREAD_LOCKS] }),
+        threads,
+        inbox: std.sync.Channel.new<nova.provider.AgentEvent>(1024),
+        bell: std.sync.Channel.new<u8>(1),
+        quick_tokens: std.sync.Channel.unbounded<u8>(),
+        slow_tokens: std.sync.Channel.unbounded<u8>(),
+    })
+}
+
+priv fn core_release(move shared: std.sync.Shared<Core>) {
+    std.sync.Shared.release_with(move shared) { move c =>
+        let Core { config: _, state, threads, inbox, bell, quick_tokens, slow_tokens } = move c
+        let _ = std.sync.Mutex.into_inner(move state)
+        threads.drain_with { move m => { let _ = std.sync.Mutex.into_inner(move m) } }
+        std.sync.Channel.release(move inbox)
+        std.sync.Channel.release(move bell)
+        std.sync.Channel.release(move quick_tokens)
+        std.sync.Channel.release(move slow_tokens)
+    }
+}
+
+priv fn is_closed(c: Core) -> bool { c.state.with { mut st => st.closed } }
+
+/// A number no other session, follow-up or timer has.
+priv fn take_id(mut st: State) -> u64 {
+    st.next_id += 1
+    st.next_id
+}
+
+// --- One command at a time per thread ---
+
+/// Picks the lock for `key`, usually a thread's id. Take it with `c.threads[slot].with`, and give the
+/// slot back with [[unhold]]. Unlike a wait on a channel, this one doesn't end when the calling task
+/// is cancelled.
+///
+///     let slot = hold(c, id)
+///     defer unhold(c, slot)
+///     c.threads[slot].with { mut _held => stop_held(c, id)? }
+///
+/// Functions that need the thread's lock held by their caller end in `_held`. Don't take a second
+/// one while holding one, and don't wait for a queued job that takes the same one.
+priv fn hold(c: Core, key: str) -> u64 {
+    c.state.with { mut st =>
+        let free: Option<u64> = .None
+        for i in 0..st.locks.len() {
+            if st.locks[i].refs == 0 { if free is .None { free = .Some(i) } } else if st.locks[i].key == key { st.locks[i].refs += 1; return i }
+        }
+        assert free is .Some(_)
+        let i = free ?? 0
+        st.locks[i] = LockSlot { key: key.clone(), refs: 1 }
+        i
+    }
+}
+
+priv fn unhold(c: Core, slot: u64) { c.state.with { mut st => st.locks[slot].refs -= 1 } }
+
+priv fn stop_epoch(c: Core, thread_id: str) -> u64 { c.state.with { mut st => st.stop_epochs.lookup(thread_id) ?? 0 } }
+
+priv fn bump_stop_epoch(c: Core, thread_id: str) {
+    c.state.with { mut st =>
+        let next = (st.stop_epochs.lookup(thread_id) ?? 0) + 1
+        st.stop_epochs.insert(thread_id.clone(), next)
+    }
+}
+
+// --- Small things ---
+
+/// Go's `strings.TrimSpace`, owned.
+priv fn trimmed(s: str) -> str { nova.protocol.trim_space(s).to_owned() }
+
+priv fn is_blank(s: str) -> bool { nova.protocol.trim_space(s).is_empty() }
+
+/// The first of `all` that isn't blank, as it is.
+priv fn first_of(all: [str]) -> str {
+    for s in all { if !is_blank(s) { return s.clone() } }
+    ""
+}
+
+priv fn folded(s: str) -> str { std.text.lower(trimmed(s)) }
+
+priv fn new_uuid() -> str needs { std.sys.Random } fails { nova.store.Error } { nova.store.new_id("")? }
+
+priv fn other(message: str) -> nova.store.Error { .Other(message.clone()) }
+
+/// The error of `e` with `what` before it, as Go's `fmt.Errorf("what: %w", err)`.
+priv fn wrap(what: str, e: nova.store.Error) -> nova.store.Error { .Other("$what: ${e.text()}") }
+
+/// Says on stderr what went wrong where nobody can be told.
+priv fn log(message: str) needs { Seams } { Seams.log("orchestrator: $message") }

@@ -1,0 +1,185 @@
+/// Questions, approvals and requests for secrets that wait for the user.
+namespace nova.orchestrator
+
+priv fn request_event(r: nova.protocol.RuntimeRequest, at: nova.protocol.Time) -> nova.protocol.RealtimeEvent {
+    delta_event(nova.protocol.DeltaEvent {
+        kind: .RuntimeRequest, thread_id: r.thread_id.clone(), run_id: r.run_id.clone(), timestamp: at,
+        runtime_request: .Some(nova.protocol.RuntimeRequestDelta { request: r.clone() }),
+    })
+}
+
+/// The `.env` file a caller named only in its raw payload.
+@derive(nova.protocol.Wire)
+priv struct EnvFileHint {
+    env_file: str = ""
+    @nova.protocol.Wire(name: "env_file") env_file_snake: str = ""
+}
+
+priv fn create_request(c: Core, p: nova.protocol.RequestCreateParams) -> nova.protocol.RuntimeRequest needs { Deps } fails { nova.store.Error } {
+    let thread_id = trimmed(p.thread_id)
+    if thread_id.is_empty() { fail .InvalidInput("threadId is required") }
+    let kind: nova.protocol.RuntimeRequestKind = if p.kind.text().is_empty() { .Clarify } else { p.kind.clone() }
+    if kind is .Unknown(name) { fail .InvalidInput("invalid request kind ${nova.protocol.go_quoted(name)}") }
+    let thread = nova.store.get_thread(thread_id)?
+    let title = trimmed(p.title)
+    if title.is_empty() { title = if kind == .Clarify { "Clarification needed" } else { "Action required" } }
+    let env_file = trimmed(p.env_file)
+    if env_file.is_empty() && !p.payload.is_none() {
+        if (try p.payload.decode<EnvFileHint>()) is .Ok(h) { env_file = if is_blank(h.env_file) { trimmed(h.env_file_snake) } else { trimmed(h.env_file) } }
+    }
+    let run_id = trimmed(p.run_id)
+    if run_id.is_empty() { run_id = thread.active_run_id.clone() }
+    let at = nova.store.now()
+    let created = nova.store.create_runtime_request(nova.protocol.RuntimeRequest {
+        thread_id: thread_id.clone(), run_id: run_id.clone(), tool_call_id: trimmed(p.tool_call_id), kind, status: .Pending, title,
+        description: trimmed(p.description), tool_name: trimmed(p.tool_name), env_file, questions: p.questions.clone(), env_fields: p.env_fields.clone(), created_at: at,
+    })?
+    clear_prompt_suggestion(c, thread_id)
+    hint(nova.protocol.TABLE_RUNTIME_REQUESTS, .Insert, created.id, scopes_of(thread.project_id, thread_id, run_id))
+    hint_thread(thread)
+    nova.server.engine.Realtime.publish(request_event(created, at))
+    created
+}
+
+priv fn vault_error(what: str, e: nova.secrets.Error) -> nova.store.Error { .Other("$what: $e") }
+
+/// Stores submitted secrets, and returns the resolution without them: their names, and where the
+/// agent finds the files.
+priv fn keep_secrets(req: nova.protocol.RuntimeRequest, thread: nova.protocol.Thread, given: nova.protocol.RuntimeRequestResolution) -> nova.protocol.RuntimeRequestResolution
+    needs { Deps } fails { nova.store.Error }
+{
+    let out = given.clone()
+    let values = given.env_values
+    if values.len() > 0 {
+        let names = values.keys()
+        for name in names { if !nova.secrets.valid_env_name(name) { fail .InvalidInput("invalid environment variable name ${nova.protocol.go_quoted(name)}") } }
+        names.sort()
+        let cwd = if req.env_file.is_empty() { "" } else { thread_dir(thread) }
+        if !req.env_file.is_empty() {
+            let _ = nova.secrets.env_file(cwd, req.env_file) catch { e => fail nova.store.Error.InvalidInput("$e") }
+        }
+        nova.secrets.Vault.put(req.thread_id, values) catch { e => fail vault_error("save thread secrets", e) }
+        if given.env_scope == .Project && !thread.project_id.is_empty() {
+            nova.secrets.Vault.put_project(thread.project_id, values) catch { e => fail vault_error("save project secrets", e) }
+        } else if given.env_scope == .Global {
+            nova.secrets.Vault.put_global(values) catch { e => fail vault_error("save global secrets", e) }
+        }
+        if !req.env_file.is_empty() {
+            out.env_file_path = nova.secrets.write_dotenv_in_workspace(cwd, req.env_file, values) catch {
+                e => fail vault_error("write env file ${nova.protocol.go_quoted(req.env_file)}", e)
+            }
+        }
+        out.saved_keys = names.clone()
+        let root = nova.secrets.Vault.root()
+        out.env_script_path = nova.secrets.env_script_path(root, req.thread_id) ?? ""
+        for name in names { if nova.secrets.secret_path(root, req.thread_id, name) is .Some(path) { out.secret_files.insert(name.clone(), path) } }
+    }
+    // Values never reach the database, the clients or the model, not even in the user's note.
+    if !out.note.is_empty() {
+        if values.len() > 0 { out.note = nova.secrets.redact(out.note, values) }
+        out.note = nova.secrets.redact(out.note, nova.secrets.Vault.redact_values(req.thread_id))
+    }
+    out.env_values = Map.new()
+    out
+}
+
+/// Known behaviour of the original: a clarify request that is answered twice resolves twice, and
+/// each answer may start a turn. The user was asked whether to keep that.
+priv fn respond_request(c: Core, command_id: str, p: nova.protocol.RequestResolveParams) -> nova.protocol.RuntimeRequest needs { Deps } fails { nova.store.Error } {
+    if is_blank(p.id) { fail .InvalidInput("request id is required") }
+    let existing = nova.store.get_runtime_request(p.id)?
+    let slot = hold(c, existing.thread_id)
+    defer unhold(c, slot)
+    c.threads[slot].with { mut _held => respond_held(c, command_id, existing, p)? }
+}
+
+priv fn is_refusal(decision: str) -> bool { decision is "cancel" | "deny" | "rejected" }
+
+priv fn respond_held(c: Core, command_id: str, existing: nova.protocol.RuntimeRequest, p: nova.protocol.RequestResolveParams) -> nova.protocol.RuntimeRequest
+    needs { Deps } fails { nova.store.Error }
+{
+    let thread = (try nova.store.get_thread(existing.thread_id)).ok() ?? nova.protocol.Thread {}
+    let resolution = if existing.kind == .EnvRequest { keep_secrets(existing, thread, p.resolution)? } else { p.resolution.clone() }
+    let at = nova.store.now()
+    let decision = folded(resolution.decision)
+    let dismissed = decision is "later" | "dismiss" || (existing.kind == .Clarify && is_refusal(decision))
+    let status: nova.protocol.RuntimeRequestStatus = if dismissed { .Dismissed } else { .Resolved }
+    let resolved = nova.protocol.RuntimeRequest { status: status.clone(), resolution: .Some(resolution.clone()), resolved_at: .Some(at), ..existing.clone() }
+    let id = resolved.id.clone()
+    let thread_id = resolved.thread_id.clone()
+    let scopes = scopes_of(thread.project_id, thread_id, resolved.run_id)
+    let answer = nova.protocol.encode(RequestAnswer { thread_id: thread_id.clone(), request_id: id.clone(), resolution: resolution.clone() })
+    let _ = commit(c, nova.store.CommitRequest {
+        command_id: command_id.clone(), command_type: "request.resolve", thread_id: thread_id.clone(),
+        statements: [
+            sql"UPDATE runtime_requests
+				        SET status = ${status.text()}, resolution_json = ${nova.protocol.encode(resolution)}, resolved_at = ${at.unix_nanos()}
+				        WHERE id = $id",
+            sql"UPDATE threads
+				        SET status = CASE
+				                WHEN EXISTS (SELECT 1 FROM runtime_requests WHERE thread_id = $thread_id AND status = 'pending' AND id != $id) THEN 'waiting'
+				                WHEN active_run_id != '' THEN 'working'
+				                ELSE 'idle'
+				            END,
+				            needs_attention = CASE
+				                WHEN EXISTS (SELECT 1 FROM runtime_requests WHERE thread_id = $thread_id AND status = 'pending' AND id != $id) THEN 1
+				                ELSE 0
+				            END,
+				            updated_at = ${at.unix_nanos()}
+				        WHERE id = $thread_id",
+        ],
+        effects: [effect_now(thread_id, EFFECT_RESPOND, answer, at)],
+    }, [
+        hint_event(nova.protocol.TABLE_RUNTIME_REQUESTS, .Update, id, scopes, at),
+        hint_event(nova.protocol.TABLE_THREADS, .Update, thread_id, scopes, at),
+        request_event(resolved, at),
+    ])?
+    // At once as well. The effect that follows finds the request answered.
+    answer_session(c, thread_id, id, resolution)
+    if resolved.kind != .Clarify || is_refusal(folded(p.resolution.decision)) || folded(p.resolution.decision) is "dismiss" | "later" {
+        schedule_subagent_wake(c, thread_id)
+    }
+    resolved
+}
+
+priv fn dismiss_request(c: Core, _command_id: str, request_id: str) -> nova.protocol.RuntimeRequest needs { Deps } fails { nova.store.Error } {
+    let existing = nova.store.get_runtime_request(request_id)?
+    let slot = hold(c, existing.thread_id)
+    defer unhold(c, slot)
+    c.threads[slot].with { mut _held => dismiss_held(c, request_id)? }
+}
+
+priv fn pending_requests(thread_id: str) -> Option<u64> needs { Deps } {
+    let found = try nova.store.list_runtime_requests(nova.protocol.RequestListParams { thread_id: thread_id.clone(), status: .Pending })
+    match found { .Ok(all) => .Some(all.len()), .Err(_) => .None }
+}
+
+priv fn dismiss_held(c: Core, request_id: str) -> nova.protocol.RuntimeRequest needs { Deps } fails { nova.store.Error } {
+    nova.store.dismiss_runtime_request(request_id)?
+    let updated = nova.store.get_runtime_request(request_id)?
+    let thread_id = updated.thread_id.clone()
+    let thread = (try nova.store.get_thread(thread_id)).ok() ?? nova.protocol.Thread {}
+    if pending_requests(thread_id) == .Some(0) {
+        let working = !thread.active_run_id.is_empty() || has_active_run(c, thread_id)
+        let _ = try nova.store.update_thread_runtime_state(thread_id, if working { .Working } else { .Idle }, thread.active_run_id, false)
+        if !working { schedule_subagent_wake(c, thread_id) }
+    }
+    answer_session(c, thread_id, request_id, nova.protocol.RuntimeRequestResolution { decision: "deny", note: "dismissed by user" })
+    let scopes = scopes_of(thread.project_id, thread_id, updated.run_id)
+    hint(nova.protocol.TABLE_RUNTIME_REQUESTS, .Update, updated.id, scopes)
+    hint(nova.protocol.TABLE_THREADS, .Update, thread_id, scopes)
+    nova.server.engine.Realtime.publish(request_event(updated, nova.store.now()))
+    updated
+}
+
+/// Gives the live session the user's answer. One that no longer waits for it doesn't mind.
+priv fn answer_session(c: Core, thread_id: str, request_id: str, resolution: nova.protocol.RuntimeRequestResolution) needs { Deps } {
+    let session = c.state.with { mut st =>
+        let .Some(i) = current_index(st, thread_id) else { return Option<nova.provider.Session>.None }
+        st.sessions[i].open_requests.retain({ r => r.id != request_id })
+        .Some(st.sessions[i].session)
+    }
+    let .Some(s) = session else { return }
+    let raw = nova.protocol.decode<std.json.Value>(nova.protocol.encode(resolution)) ?? std.json.Value.Null
+    let _ = try nova.provider.Providers.respond(s, request_id, raw)
+}
