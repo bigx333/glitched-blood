@@ -1,0 +1,179 @@
+/// Who may call the daemon, and pairing new clients with it.
+namespace nova.server
+
+/// The tokens of this start, and those that paired clients were given.
+pub layer DaemonAuth: nova.rpc.Auth needs { Facts, nova.store.Db } {
+    fn validate(token: str) -> Option<nova.protocol.Scope> {
+        let own = nova.lifecycle.validate_token_scope(token, Facts.tokens())
+        if own is .Some(_) { return own }
+        let rec = (try nova.store.validate_remote_token(token)).ok() ?? .None
+        match rec {
+            .Some(r) => .Some(if r.scope.text().is_empty() { .Full } else { r.scope.clone() }),
+            .None => .None,
+        }
+    }
+    fn remote_enabled() -> bool {
+        if Facts.config().tokens is .Some(_) { return true }
+        !((try nova.store.list_remote_tokens(false)).ok() ?? []).is_empty()
+    }
+}
+
+/// `/healthz`, pairing and `POST /api/shutdown`.
+pub layer DaemonHttp: nova.rpc.Daemon needs {
+    Facts, nova.server.engine.Engine, nova.server.engine.Realtime, nova.ptyhost.Terminals, nova.rpc.Server, nova.store.Db, std.sys.Process,
+} {
+    fn health() -> nova.rpc.Health {
+        let h = health_status()
+        nova.rpc.Health { ready: h.ready, json: nova.protocol.encode(h) }
+    }
+    fn redeem(body: str) -> nova.rpc.Redeemed {
+        let p = nova.protocol.decode<nova.protocol.HostPairRedeemParams>(body) catch {
+            e => return nova.rpc.Redeemed.Invalid("invalid json body: ${e.format()}"),
+        }
+        try { nova.rpc.Redeemed.Ok(nova.protocol.encode(redeem_code(p)?)) } catch {
+            nova.store.PairingCodeSpent.Expired => .Expired,
+            nova.store.PairingCodeSpent.Redeemed => .Used,
+            nova.lifecycle.Error { message, .. } => .Failed(message),
+            e => match e {
+                .NotFound(_) => .NotFound,
+                .InvalidInput(_) => .Invalid(e.text()),
+                _ => .Failed(e.text()),
+            },
+        }
+    }
+    fn revoke_pairing() -> bool {
+        if (try nova.store.revoke_active_pairing_codes(nova.protocol.Time.now())) is .Err(_) { return false }
+        Facts.set_pairing_until(.None)
+        true
+    }
+    fn shutdown() { nova.rpc.Server.stop() }
+}
+
+/// Reads from the store until when a new client can pair.
+pub fn refresh_pairing() needs { Facts, nova.store.Db } {
+    if (try nova.store.active_pairing_expiry(nova.protocol.Time.now())) is .Ok(until) { Facts.set_pairing_until(until) }
+}
+
+priv fn local_host_changed() needs { nova.server.engine.Realtime, nova.store.Db } {
+    hint(nova.protocol.TABLE_HOSTS, .Update, "local", .{ host_id: "local" })
+}
+
+/// Trades a pairing code for a token of its own.
+priv fn redeem_code(p: nova.protocol.HostPairRedeemParams) -> nova.protocol.HostPairRedeemResult
+    needs { Facts, nova.server.engine.Realtime, nova.rpc.Server, nova.store.Db }
+    fails { nova.store.Error, nova.store.PairingCodeSpent, nova.lifecycle.Error } {
+    let code = nova.lifecycle.normalize_pairing_code(p.code)
+    if code.is_empty() { fail nova.store.Error.InvalidInput("pairing code is required") }
+    let pc = nova.store.redeem_pairing_code(code)?
+    refresh_pairing()
+    nova.rpc.Server.reset_pairing_failures()
+    local_host_changed()
+    let token = nova.lifecycle.generate_token()?
+    let _ = nova.store.create_remote_token(first_text([p.label.clone(), pc.label, "paired-host"]), token, .Full)?
+    let c = Facts.config()
+    nova.protocol.HostPairRedeemResult {
+        host_id: Facts.host_id(),
+        name: first_text([c.hostname, Facts.host_id()]),
+        token,
+        platform: nova.git.host_os(),
+        arch: nova.git.host_arch(),
+        version: c.version,
+        protocol_version: nova.rpc.PROTOCOL_VERSION.to_i64(),
+        capabilities: capabilities(),
+    }
+}
+
+/// The first of `texts` that isn't blank, trimmed.
+priv fn first_text(texts: Vec<str>) -> str {
+    for t in texts { if !nova.protocol.trim_space(t).is_empty() { return nova.protocol.trim_space(t).to_owned() } }
+    ""
+}
+
+priv const MAX_PAIRING_TTL_SECONDS: i64 = 900
+
+priv fn create_code(p: nova.protocol.HostPairCreateParams) -> nova.protocol.HostPairCode
+    needs { Facts, nova.server.engine.Realtime, nova.rpc.Server, nova.store.Db }
+    fails { nova.store.Error, nova.lifecycle.Error } {
+    if p.ttl_seconds > MAX_PAIRING_TTL_SECONDS { fail nova.store.Error.InvalidInput("ttlSeconds must not exceed $MAX_PAIRING_TTL_SECONDS") }
+    let made = nova.lifecycle.generate_pairing_code(p.ttl_seconds * 1000)?
+    let pc = nova.store.create_pairing_code(nova.protocol.HostPairCode {
+        code: made.code,
+        host_id: Facts.host_id(),
+        label: nova.protocol.trim_space(p.label).to_owned(),
+        http_url: http_url(),
+        ws_url: ws_url(),
+        created_at: nova.protocol.Time.from_unix_nanos(made.created_at.ns),
+        expires_at: nova.protocol.Time.from_unix_nanos(made.expires_at.ns),
+    })?
+    let until = Facts.pairing_until()
+    if until is .None || (until ?? .{}).before(pc.expires_at) { Facts.set_pairing_until(.Some(pc.expires_at)) }
+    nova.rpc.Server.reset_pairing_failures()
+    local_host_changed()
+    pc
+}
+
+priv fn lifecycle_error(e: nova.lifecycle.Error) -> nova.rpc.Error {
+    nova.rpc.Error.new(match e.kind { .NotFound => nova.rpc.CODE_NOT_FOUND, .Cancelled => nova.rpc.CODE_CANCELED, _ => nova.rpc.CODE_INTERNAL }, e.message)
+}
+
+/// Pairing codes of this daemon: `host.pairCreate`, `host.pairRevoke` and `host.pairRedeem`.
+pub layer PairingRpc: nova.rpc.Methods needs { nova.rpc.Methods, Facts, nova.server.engine.Realtime, nova.rpc.Server, nova.store.Db } {
+    fn register(mut r: nova.rpc.Registry) {
+        r.unary("host.pairCreate")
+        r.unary("host.pairRevoke")
+        r.unary("host.pairRedeem")
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        match ctx.method {
+            "host.pairCreate" => {
+                let p = nova.rpc.decode_params<nova.protocol.HostPairCreateParams>(params)?
+                nova.protocol.encode(try { create_code(p)? } catch {
+                    nova.lifecycle.Error { kind, message } => fail lifecycle_error(.{ kind, message }),
+                    e => fail store_error(e),
+                })
+            },
+            "host.pairRevoke" => {
+                let revoked = nova.store.revoke_active_pairing_codes(nova.protocol.Time.now()) catch { e => fail store_error(e) }
+                Facts.set_pairing_until(.None)
+                local_host_changed()
+                nova.protocol.encode(nova.protocol.HostPairRevokeResult { ok: true, revoked })
+            },
+            "host.pairRedeem" => {
+                let p = nova.rpc.decode_params<nova.protocol.HostPairRedeemParams>(params)?
+                nova.protocol.encode(try { redeem_code(p)? } catch {
+                    nova.store.PairingCodeSpent.Expired => fail spent_error(.Expired),
+                    nova.store.PairingCodeSpent.Redeemed => fail spent_error(.Redeemed),
+                    nova.lifecycle.Error { kind, message } => fail lifecycle_error(.{ kind, message }),
+                    e => fail store_error(e),
+                })
+            },
+            _ => nova.rpc.Methods.call(ctx, params)?,
+        }
+    }
+    ..
+}
+
+/// `daemon.*`.
+pub layer DaemonRpc: nova.rpc.Methods needs {
+    nova.rpc.Methods, Facts, nova.server.engine.Engine, nova.ptyhost.Terminals, nova.git.Worktrees, nova.rpc.Server, std.sys.Clock, std.sys.Fs, std.sys.Process,
+} {
+    fn register(mut r: nova.rpc.Registry) {
+        r.unary("daemon.info")
+        r.unary("daemon.health")
+        r.unary("daemon.shutdown")
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        match ctx.method {
+            "daemon.info" => nova.protocol.encode(daemon_info()),
+            "daemon.health" => nova.protocol.encode(health_status()),
+            "daemon.shutdown" => {
+                nova.rpc.Server.stop()
+                ok_result()
+            },
+            _ => nova.rpc.Methods.call(ctx, params)?,
+        }
+    }
+    ..
+}

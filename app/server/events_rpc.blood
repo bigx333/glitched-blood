@@ -1,0 +1,79 @@
+/// `subscribe.events`, `subscribe.thread` and `subscribe.commandOutput`.
+namespace nova.server
+
+/// A client that missed more than this loads a snapshot instead.
+priv const RESUME_MAX_EVENTS: u64 = 128
+priv const RESUME_MAX_BYTES: u64 = 1_048_576
+
+/// Registers the stream, then sends what it missed since `after_seq`, then live events.
+priv fn open_feed(s: nova.rpc.Stream, thread_id: str, after_seq: i64, filter: nova.server.engine.EventFilter)
+    needs { nova.server.engine.Realtime, nova.store.Db } fails { nova.store.Error } {
+    // Registered first, so that no event falls between the stored ones and the live ones.
+    nova.server.engine.Realtime.subscribe(s, filter)
+    errdefer nova.server.engine.Realtime.closed(s)
+    let high_water = nova.store.high_water_seq()?
+    let replay: Vec<nova.protocol.RealtimeEvent> = []
+    if after_seq > 0 && after_seq < high_water {
+        let page = nova.store.list_events_after(thread_id, after_seq, RESUME_MAX_EVENTS, RESUME_MAX_BYTES)?
+        if page.truncated {
+            replay.push(nova.protocol.RealtimeEvent {
+                r#type: .Hint,
+                hint: .Some(nova.protocol.HintEvent {
+                    seq: high_water,
+                    table: if thread_id.is_empty() { nova.protocol.TABLE_PROJECTS } else { nova.protocol.TABLE_THREADS },
+                    op: .Update,
+                    entity_id: thread_id.clone(),
+                    scopes: .{ thread_id: thread_id.clone() },
+                    timestamp: nova.protocol.Time.now(),
+                }),
+            })
+        } else {
+            for se in page.events {
+                if nova.server.engine.stored_event(se) is .Some(ev) { if filter.matches(ev) { replay.push(ev.clone()) } }
+            }
+        }
+    }
+    nova.server.engine.Realtime.start(s, high_water, replay)
+}
+
+pub layer EventsRpc: nova.rpc.Methods needs { nova.rpc.Methods, nova.server.engine.Realtime, nova.store.Db } {
+    fn register(mut r: nova.rpc.Registry) {
+        let name = "subscribe.events"
+        r.add(nova.rpc.Method { name: name.clone(), scope: nova.protocol.required_scope(name), kind: .Stream, barrier: true })
+        r.stream("subscribe.thread")
+        r.stream("subscribe.commandOutput")
+        nova.rpc.Methods.register(mut r)
+    }
+    fn open(ctx: nova.rpc.Ctx, params: str) -> nova.rpc.Opened fails { nova.rpc.Error } {
+        match ctx.method {
+            "subscribe.events" => {
+                let p = nova.rpc.decode_params<nova.protocol.SubscribeEventsParams>(params)?
+                let hints_only = !p.tables.is_empty()
+                open_feed(ctx.stream, "", p.after_seq, .{ host_id: p.host_id, project_id: p.project_id, tables: p.tables, hints_only }) catch { e => fail store_error(e) }
+                .Live
+            },
+            "subscribe.thread" => {
+                let p = nova.rpc.decode_params<nova.protocol.SubscribeThreadParams>(params)?
+                if nova.protocol.trim_space(p.thread_id).is_empty() { fail invalid_request("threadId is required") }
+                open_feed(ctx.stream, p.thread_id, p.after_seq, .{ thread_id: p.thread_id.clone() }) catch { e => fail store_error(e) }
+                .Live
+            },
+            "subscribe.commandOutput" => {
+                let p = nova.rpc.decode_params<nova.protocol.SubscribeCommandOutputParams>(params)?
+                if nova.protocol.trim_space(p.thread_id).is_empty() || nova.protocol.trim_space(p.item_id).is_empty() { fail invalid_request("threadId and itemId are required") }
+                nova.server.engine.Realtime.watch_command(ctx.stream, p.thread_id, p.item_id)
+                .Live
+            },
+            _ => nova.rpc.Methods.open(ctx, params)?,
+        }
+    }
+    fn ready(s: nova.rpc.Stream) {
+        nova.server.engine.Realtime.ready(s)
+        nova.rpc.Methods.ready(s)
+    }
+    fn closed(s: nova.rpc.Stream) {
+        nova.server.engine.Realtime.closed(s)
+        nova.rpc.Methods.closed(s)
+    }
+    ..
+}

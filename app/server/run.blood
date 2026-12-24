@@ -1,0 +1,150 @@
+/// Starting the daemon and shutting it down.
+namespace nova.server
+
+pub enum StartError {
+    /// Another daemon has the data directory.
+    Owned(str),
+    Failed(str),
+}
+
+/// Forked beside the server. Each part ends when [[stop_parts]] tells it to.
+priv fn stop_parts() needs { nova.server.engine.Realtime, nova.ptyhost.Terminals, Facts, std.sys.Fs } {
+    Facts.set_ready(false)
+    let _ = try nova.ptyhost.Terminals.close_all()
+    nova.server.engine.Realtime.stop()
+    let _ = try nova.lifecycle.remove_daemon_info(Facts.config().data_dir)
+}
+
+/// Stops the server on SIGINT and SIGTERM.
+priv fn stop_on_signal(signals: std.sys.SignalWatcher) needs { std.sys.Signals, nova.rpc.Server } {
+    while !nova.rpc.Server.is_stopping() {
+        if (try std.sys.Signals.wait(signals, .Some(200_000_000))) is .Ok(.Some(_)) { nova.rpc.Server.stop() }
+    }
+}
+
+priv fn listen_as_asked(c: DaemonConfig) -> nova.rpc.Listener needs { nova.rpc.Server, nova.rpc.Auth, std.sys.Stdio } fails { StartError } {
+    let made = if c.fall_back { try nova.rpc.listen_or_free(c.listen) } else { try nova.rpc.listen(c.listen) }
+    match made {
+        .Ok(l) => {
+            if c.fall_back && l.addr != c.listen && !c.listen.ends_with(":0") { std.sys.Stdio.eprintln("novad: listen ${c.listen} failed (address already in use); falling back to ${l.addr}") }
+            l.clone()
+        },
+        .Err(e) => fail StartError.Failed("$e"),
+    }
+}
+
+priv fn announce(c: DaemonConfig) needs { Facts, nova.git.Worktrees, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { StartError } {
+    let _ = try std.sys.Fs.resolve(c.data_dir)
+    nova.lifecycle.write_daemon_info(c.data_dir, nova.lifecycle.DaemonInfo { daemon: daemon_info() }) catch { e => fail StartError.Failed("write daemon.json: ${e.message}") }
+}
+
+priv bundle Serving = {
+    Facts, nova.git.Worktrees, nova.ptyhost.Terminals, nova.rpc.Auth, nova.rpc.Daemon, nova.rpc.Methods, nova.rpc.Routes, nova.rpc.Server,
+    nova.server.engine.Realtime, nova.store.Db, nova.store.RunJournal, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.ProcSys,
+    std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+}
+
+/// Serves until the server stops, or can't go on: then it stops itself and says why.
+priv fn serve_rpc() -> Option<str> needs { Serving } {
+    let done = try nova.rpc.serve()
+    nova.rpc.Server.stop()
+    if done is .Err(e) { .Some("$e") } else { .None }
+}
+
+/// Listens, writes `daemon.json`, says where it listens, and serves until told to stop.
+priv fn serve(c: DaemonConfig) needs { Serving } fails { StartError } {
+    let l = listen_as_asked(c)?
+    Facts.set_listening(l.addr, nova.protocol.Time.now())
+    announce(c)?
+    refresh_pairing()
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail StartError.Failed("watch signals: ${e.kind.message()}") }
+    let failure: Option<str> = scope {
+        let journal = fork { nova.store.RunJournal.flush_loop() }
+        let events = fork { nova.server.engine.Realtime.serve() }
+        let terminals = fork { let _ = try nova.ptyhost.Terminals.serve() }
+        let server = fork { serve_rpc() }
+        Facts.set_ready(true)
+        let _ = try std.sys.Stdio.write_out("novad ${c.version} listening on ${http_url()} (hostId=${Facts.host_id()}, dataDir=${c.data_dir}, pid=${std.sys.Process.pid()})\n")
+        stop_on_signal(signals)
+        let served = server.join_ok()
+        stop_parts()
+        events.join_ok()
+        terminals.join_ok()
+        journal.cancel()
+        served
+    }
+    std.sys.Signals.close(move signals) ?? ()
+    if failure is .Some(e) { fail StartError.Failed(e) }
+}
+
+/// The handlers over the services they need, and the daemon that serves them.
+priv fn with_handlers(c: DaemonConfig, host_id: str, tokens: nova.lifecycle.TokenPair)
+    needs {
+        nova.store.Db, nova.store.Store, nova.store.RunJournal, nova.ptyhost.System, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
+        std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+    } fails { StartError } {
+    let env = nova.git.HostEnv { vars: c.env.clone() }
+    provide {
+        nova.rpc.Server.Live(nova.rpc.ServerConfig {}), nova.server.engine.Realtime.Live, nova.server.engine.Engine.Missing,
+        Facts.Live(c, host_id, tokens), DaemonAuth, DaemonHttp,
+        nova.git.Git.Live(nova.git.Options { env: env.clone() }),
+        nova.git.Worktrees.Live(nova.git.WorktreeOptions { env: env.clone(), data_dir: c.data_dir.clone() }),
+        nova.ptyhost.Terminals.Live(nova.ptyhost.Options { env: c.env.clone() }),
+        nova.rpc.Methods.None, DaemonRpc, PairingRpc, EventsRpc,
+        nova.rpc.Routes.None,
+    } {
+        serve(c)?
+    }
+}
+
+priv fn with_store(c: DaemonConfig)
+    needs {
+        nova.store.sqlite.LibSqlite, nova.ptyhost.System, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+        std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+    } fails { StartError } {
+    let host_id = nova.lifecycle.ensure_host_id(c.data_dir) catch { e => fail StartError.Failed("ensure host-id: ${e.message}") }
+    let tokens = match c.tokens {
+        .Some(t) => t.clone(),
+        .None => nova.lifecycle.rotate_tokens(c.data_dir) catch { e => fail StartError.Failed("rotate tokens: ${e.message}") },
+    }
+    let ran: Result<Result<(), StartError>, nova.store.Error> = try {
+        provide { nova.store.sqlite.Open(nova.store.db_path(c.data_dir), .{}) } {
+            try with_open_store(c, host_id, tokens)
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail StartError.Failed("open store: $path: ${kind.message()}"),
+        e => fail StartError.Failed("open store: ${nova.store.from_sqlite(e).text()}"),
+    }
+    match ran {
+        .Err(e) => fail StartError.Failed("open store: ${e.text()}"),
+        .Ok(.Err(e)) => fail e.clone(),
+        .Ok(.Ok(_)) => (),
+    }
+}
+
+priv fn with_open_store(c: DaemonConfig, host_id: str, tokens: nova.lifecycle.TokenPair) -> Result<(), StartError>
+    needs {
+        nova.store.sqlite.Sqlite, nova.ptyhost.System, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+        std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+    } fails { nova.store.Error } {
+    provide { nova.store.Store.Live(c.data_dir), nova.store.RunJournal.Live(std.path.join(c.data_dir, "journals"), .{}) } {
+        try with_handlers(c, host_id, tokens)
+    }
+}
+
+/// Runs the daemon on `c.data_dir` until SIGINT, SIGTERM or `daemon.shutdown`.
+///
+/// Unlike the original it takes the lock before it opens the database, so a second daemon never
+/// migrates under a running one.
+pub fn run_daemon(c: DaemonConfig)
+    needs {
+        nova.store.sqlite.LibSqlite, nova.ptyhost.System, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+        std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+    } fails { StartError } {
+    let lock = nova.lifecycle.acquire_lock(c.data_dir) catch {
+        e => if e.kind is .LockHeld { .. } { fail StartError.Owned("daemon already running for ${c.data_dir}: ${e.message}") } else { fail StartError.Failed(e.message) },
+    }
+    let ran = try with_store(c)
+    let _ = try lock.release()
+    if ran is .Err(e) { fail e }
+}
