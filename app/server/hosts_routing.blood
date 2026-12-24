@@ -1,0 +1,676 @@
+/// Which daemon a call is for. This layer is on top of the others: it relays what belongs to another
+/// host, adds what the other hosts have to lists of everything, and leaves the rest to the handlers
+/// below, which only know this machine.
+namespace nova.server
+
+pub bundle Routing = {
+    HostTools, Launches, nova.server.engine.Engine, nova.ptyhost.Terminals, nova.workspace.DriveFiles,
+}
+
+/// A string member of the parameters, "" when it isn't there.
+priv fn field(params: str, name: str) -> str {
+    if params.is_empty() { return "" }
+    trimmed(std.json.Cursor.new(params).str_or(name, "") ?? "")
+}
+
+priv fn add_member(mut out: std.bytes.Bytes, name: str, json: str) {
+    if out.len() > 1 { out.push_byte(',') }
+    std.json.push_str(mut out, name)
+    out.push_byte(':')
+    out.push_str(json)
+}
+
+/// The parameters with another `hostId`, or without one.
+priv fn with_host(params: str, host_id: str) -> str {
+    let v = std.json.Value.parse(if params.is_empty() { "{}" } else { params }) ?? return params.clone()
+    if !v.is_object() { return params.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    if !host_id.is_empty() { add_member(mut out, "hostId", nova.protocol.encode(host_id)) }
+    if v is .Object { keys, values, .. } { for i in 0..keys.len() { if keys[i] != "hostId" { add_member(mut out, keys[i], values[i].encode()) } } }
+    out.push_byte('}')
+    out.to_str() ?? params.clone()
+}
+
+priv fn online_hosts() -> Vec<nova.protocol.Host> needs { nova.hosts.Hosts } {
+    [h.clone() for h in nova.hosts.Hosts.list(.{}) ?? [] if !h.is_local && h.enabled && h.status is .Online]
+}
+
+priv fn relay(host_id: str, method: str, params: str) -> str needs { nova.hosts.Hosts } fails { nova.rpc.Error } {
+    nova.hosts.Hosts.relay(host_id, method, params) catch { e => fail e.to_rpc() }
+}
+
+/// A relayed call's answer as a `T`.
+priv fn relay_as<T: nova.protocol.Wire>(host_id: str, method: str, params: str) -> T needs { nova.hosts.Hosts } fails { nova.rpc.Error } {
+    let raw = relay(host_id, method, params)?
+    nova.protocol.decode<T>(if raw.is_empty() { "null" } else { raw }) catch { e => fail internal_error("decode proxied $method response from $host_id: ${e.format()}") }
+}
+
+// --- Finding the host ---
+
+/// `raw` if it names another host.
+priv fn named_host(raw: str) -> str needs { nova.hosts.Hosts } { if raw.is_empty() || nova.hosts.Hosts.is_local(raw) { "" } else { raw.clone() } }
+
+/// Asks each host for something until one has it.
+priv fn ask_hosts(kind: FarKind, id: str, method: str) -> str needs { Routing } {
+    for h in online_hosts() {
+        let got = nova.hosts.Hosts.relay(h.id, method, "{\"id\":${nova.protocol.encode(id)}}") ?? continue
+        if kind == .Thread {
+            if (try nova.protocol.decode<nova.protocol.Thread>(got)) is .Ok(t) { FarIndex.note_thread(t, h.id) }
+        }
+        FarIndex.note(kind, id, h.id)
+        return h.id.clone()
+    }
+    ""
+}
+
+priv fn host_of_thread(id: str) -> str needs { Routing } {
+    if id.is_empty() { return "" }
+    if (try nova.store.get_thread(id)) is .Ok(t) {
+        // A subagent elsewhere has a row here too, which follows it.
+        if t.subagent is .Some(s) { if !(s.status is .Draft) { return named_host(t.host_id) } }
+        return ""
+    }
+    let known = FarIndex.find(.Thread, id)
+    if known.is_empty() { ask_hosts(.Thread, id, "thread.get") } else { known }
+}
+
+priv fn host_of_project(id: str) -> str needs { Routing } {
+    if id.is_empty() || (try nova.store.get_project(id)) is .Ok(_) { return "" }
+    let known = FarIndex.find(.Project, id)
+    if known.is_empty() { ask_hosts(.Project, id, "project.get") } else { known }
+}
+
+priv fn host_of_request(id: str) -> str needs { Routing } {
+    if id.is_empty() || (try nova.store.get_runtime_request(id)) is .Ok(_) { return "" }
+    let known = FarIndex.find(.Request, id)
+    if known.is_empty() { ask_hosts(.Request, id, "request.get") } else { known }
+}
+
+priv fn host_of_terminal(id: str) -> str needs { Routing } {
+    if id.is_empty() || (nova.ptyhost.Terminals.list("") ?? []).any({ t => t.id == id }) { return "" }
+    let known = FarIndex.find(.Terminal, id)
+    if !known.is_empty() { return known }
+    for h in online_hosts() {
+        let l = relay_as<nova.protocol.TerminalListResult>(h.id, "terminal.list", "{}") ?? continue
+        for t in l.sessions.items { FarIndex.note(.Terminal, t.id, h.id) }
+        if l.sessions.items.any({ t => t.id == id }) { return h.id.clone() }
+    }
+    ""
+}
+
+priv fn host_of_worktree(id: str) -> str needs { Routing } {
+    if id.is_empty() || (try nova.store.get_worktree(id)) is .Ok(_) { return "" }
+    for h in online_hosts() {
+        let l = relay_as<nova.protocol.WorktreeListResult>(h.id, "worktree.list", "{\"includeArchived\":true}") ?? continue
+        if l.worktrees.items.any({ w => w.id == id }) { return h.id.clone() }
+    }
+    ""
+}
+
+priv fn host_of_volume(id: str) -> str needs { Routing } {
+    if id.is_empty() { return "" }
+    let here: Option<nova.protocol.DriveVolume> = try nova.workspace.get_volume(id)
+    if here is .Some(_) { return "" }
+    let known = FarIndex.find(.Volume, id)
+    if !known.is_empty() { return known }
+    for h in online_hosts() {
+        let l = relay_as<nova.protocol.DriveVolumeListResult>(h.id, "drive.volumeList", "{}") ?? continue
+        for v in l.volumes.items { FarIndex.note(.Volume, v.id, h.id) }
+        if l.volumes.items.any({ v => v.id == id }) { return h.id.clone() }
+    }
+    ""
+}
+
+priv fn host_of_scope(scope: str, id: str) -> str needs { Routing } {
+    match scope {
+        "captain" | "thread" => host_of_thread(id),
+        "project" => host_of_project(id),
+        "" => first_text([host_of_thread(id), host_of_project(id)]),
+        _ => "",
+    }
+}
+
+/// How a method says where it belongs.
+priv enum Place {
+    Here,
+    /// The host it names.
+    Host,
+    /// The host it names, or that of the first of these it has: a project or thread, by member.
+    HostOr { project: str, thread: str },
+    Thread(str),
+    AnyThread(Vec<str>),
+    Project(str),
+    Worktree,
+    Terminal(str),
+    Request,
+    Artifact,
+    Scope,
+    Volume(str),
+}
+
+priv fn place_of(method: str) -> Place {
+    match method {
+        "project.list" | "project.create" | "project.findCheckouts" | "project.clone" | "project.searchGitHub" | "project.browseDirs" | "project.inspectDir" | "worktree.installRift"
+        | "fs.list" | "fs.read" | "fs.write" | "fs.delete" | "fs.mkdir" | "fs.rename" | "fs.stat" | "search.files" | "search.content" | "search.global" | "ports.probe"
+        | "provider.list" | "provider.probe" | "provider.models" | "provider.capabilities" | "provider.prewarm" | "provider.checkUpdates" | "provider.updateCLI" | "provider.rateLimits"
+        | "subscribe.fs" | "subscribe.git" => .Host,
+        "project.get" | "project.update" | "project.delete" | "project.restore" | "project.setupGet" => .Project("id"),
+        "project.setupUpdate" | "pr.autopilot.list" => .Project("projectId"),
+        "worktree.list" | "thread.list" => .HostOr { project: "projectId", thread: "" },
+        "worktree.ensure" => .HostOr { project: "projectId", thread: "threadId" },
+        "worktree.archive" | "worktree.restore" | "worktree.delete" => .Worktree,
+        "thread.create" => .HostOr { project: "projectId", thread: "captainId" },
+        "captain.create" => .HostOr { project: "projectId", thread: "" },
+        "thread.get" | "thread.update" | "thread.delete" | "thread.archive" | "thread.pin" | "thread.settle" | "thread.markRead" | "thread.children" | "thread.regenerateTitle"
+        | "thread.contextPreview" | "thread.promptSuggestion" | "message.queueList" | "captain.update" | "captain.demote" | "captain.crewList" | "git.turns" | "git.checkpoints" => .Thread("id"),
+        "thread.fork" | "thread.stop" | "thread.compact" | "thread.rollback" | "thread.readToolOutput" | "thread.notify" | "message.list" | "message.send" | "message.steer"
+        | "message.edit" | "message.retry" | "message.switchVersion" | "message.queueCancel" | "message.queueSendNow" | "message.interruptSteer" | "request.list" | "request.create"
+        | "captain.promoteThread" | "artifact.scan" | "artifact.save" | "artifact.attachPR" | "drive.syncMount" | "pr.autopilot.get" | "pr.autopilot.set" | "pr.autopilot.trigger"
+        | "reply_action.list" | "reply_action.press" | "subscribe.thread" | "subscribe.commandOutput" => .Thread("threadId"),
+        "thread.createSide" => .Thread("parentThreadId"),
+        "captain.crewAdd" | "captain.crewRemove" => .AnyThread(["captainId", "threadId"]),
+        "captain.crewMove" => .AnyThread(["fromCaptainId", "toCaptainId", "threadId"]),
+        "request.get" | "request.resolve" | "request.dismiss" => .Request,
+        "terminal.list" | "terminal.create" | "git.status" | "git.branches" | "git.checkout" | "git.diff" | "git.commit" | "git.push" | "git.log" | "ports.list" => .HostOr { project: "", thread: "threadId" },
+        "terminal.write" | "terminal.resize" | "terminal.attach" => .Terminal("terminalId"),
+        "terminal.close" => .Terminal("id"),
+        "artifact.list" => .Scope,
+        "artifact.get" | "artifact.delete" => .Artifact,
+        "drive.volumeList" | "drive.volumeCreate" => .Scope,
+        "drive.tree" | "drive.read" | "drive.write" | "drive.delete" | "drive.restore" => .Volume("volumeId"),
+        "drive.versions" => .Volume("id"),
+        _ => .Here,
+    }
+}
+
+/// The host a call belongs to, or "" for this one.
+priv fn target_of(method: str, params: str) -> str needs { Routing } {
+    match place_of(method) {
+        .Here => "",
+        .Host => named_host(field(params, "hostId")),
+        .HostOr { project, thread } => {
+            let host = field(params, "hostId")
+            if !named_host(host).is_empty() { return host }
+            // `worktree.ensure` looks for the project even when the caller said "here".
+            if !host.is_empty() && method != "worktree.ensure" { return "" }
+            if !project.is_empty() {
+                let at = host_of_project(field(params, project))
+                if !at.is_empty() { return at }
+            }
+            if thread.is_empty() { "" } else { host_of_thread(field(params, thread)) }
+        },
+        .Thread(name) => host_of_thread(field(params, name)),
+        .AnyThread(names) => {
+            for n in names {
+                let at = host_of_thread(field(params, n))
+                if !at.is_empty() { return at }
+            }
+            ""
+        },
+        .Project(name) => host_of_project(field(params, name)),
+        .Worktree => host_of_worktree(field(params, "id")),
+        .Terminal(name) => host_of_terminal(field(params, name)),
+        .Request => host_of_request(field(params, "id")),
+        .Artifact => FarIndex.find(.Artifact, field(params, "id")),
+        .Scope => {
+            if method != "artifact.list" { return host_of_scope(field(params, "scope"), field(params, "scopeId")) }
+            let thread = field(params, "threadId")
+            if thread.is_empty() { host_of_project(field(params, "projectId")) } else { host_of_thread(thread) }
+        },
+        .Volume(name) => host_of_volume(field(params, name)),
+    }
+}
+
+// --- Relaying a call ---
+
+/// A thread on another host, for what an agent may do with it.
+priv fn far_thread(host_id: str, id: str) -> nova.protocol.Thread needs { nova.hosts.Hosts } fails { nova.rpc.Error } {
+    relay_as<nova.protocol.Thread>(host_id, "thread.get", "{\"id\":${nova.protocol.encode(id)}}") catch { _ => fail forbidden("cannot verify remote thread ceiling") }
+}
+
+/// Keeps an agent's token from doing on another host what it may not do here.
+priv fn hold_agent(method: str, params: str, host_id: str) -> str needs { Routing } fails { nova.rpc.Error } {
+    match method {
+        "thread.create" => {
+            let p = nova.rpc.decode_params<nova.protocol.ThreadCreateParams>(params)?
+            if !trimmed(p.worktree_path).is_empty() { fail forbidden("agent cannot set arbitrary worktreePath on remote host") }
+            let ceiling: nova.protocol.PermissionMode = .Supervised
+            let parent = trimmed(first_text([p.parent_thread_id.clone(), p.captain_id.clone()]))
+            if !parent.is_empty() {
+                let at = host_of_thread(parent)
+                let up = if at.is_empty() { nova.store.get_thread(parent) catch { _ => fail forbidden("parent thread ${nova.protocol.go_quoted(parent)} not found") } } else {
+                    relay_as<nova.protocol.Thread>(at, "thread.get", "{\"id\":${nova.protocol.encode(parent)}}") catch { _ => fail forbidden("parent thread ${nova.protocol.go_quoted(parent)} not found") }
+                }
+                if !trimmed(up.permission_mode.text()).is_empty() { ceiling = up.permission_mode.clone() }
+            }
+            p.permission_mode = within_ceiling(ceiling, if trimmed(p.permission_mode.text()).is_empty() { ceiling } else { p.permission_mode })?
+            nova.protocol.encode(p)
+        },
+        "captain.create" => {
+            let p = nova.rpc.decode_params<nova.protocol.CaptainCreateParams>(params)?
+            if !trimmed(p.worktree_path).is_empty() { fail forbidden("agent cannot set arbitrary worktreePath on remote host") }
+            p.permission_mode = if trimmed(p.permission_mode.text()).is_empty() { .Supervised } else { within_ceiling(.Supervised, p.permission_mode)? }
+            nova.protocol.encode(p)
+        },
+        "thread.update" => {
+            let p = nova.rpc.decode_params<nova.protocol.ThreadUpdateParams>(params)?
+            let path = trimmed(p.worktree_path ?? "")
+            if p.permission_mode is .None && path.is_empty() { return params.clone() }
+            let now = far_thread(host_id, p.id)?
+            if p.permission_mode is .Some(asked) {
+                if trimmed(asked.text()).is_empty() { fail forbidden("agent cannot clear thread permissionMode") }
+                p.permission_mode = .Some(within_ceiling(now.permission_mode, asked)?)
+            }
+            if !path.is_empty() && path != trimmed(now.worktree_path) { fail forbidden("agent cannot set arbitrary worktreePath on remote host") }
+            nova.protocol.encode(p)
+        },
+        "message.send" => {
+            let p = nova.rpc.decode_params<nova.protocol.MessageSendParams>(params)?
+            if trimmed(p.permission_mode.text()).is_empty() { return params.clone() }
+            p.permission_mode = within_ceiling(far_thread(host_id, p.thread_id)?.permission_mode, p.permission_mode)?
+            nova.protocol.encode(p)
+        },
+        "drive.syncMount" => {
+            if field(params, "action") != "flush" { fail forbidden("agent may only flush a Captain mount") }
+            params.clone()
+        },
+        _ => params.clone(),
+    }
+}
+
+/// Calls whose answers list things, which the other host takes for a question about itself alone.
+priv fn asks_for_list(method: str) -> bool {
+    match method {
+        "project.list" | "worktree.list" | "thread.list" | "terminal.list" | "provider.rateLimits" | "provider.checkUpdates" | "provider.updateCLI" => true,
+        _ => false,
+    }
+}
+
+priv fn far_threads(given: Vec<nova.protocol.Thread>, host_id: str) -> Vec<nova.protocol.Thread> needs { FarIndex } {
+    let out: Vec<nova.protocol.Thread> = []
+    for t in given {
+        out.push(.{ host_id: host_id.clone(), ..t.clone() })
+        FarIndex.note_thread(t, host_id)
+    }
+    out
+}
+
+/// Relays a call and says in the answer which host things are on.
+priv fn relay_call(host_id: str, method: str, given: str) -> str needs { Routing } fails { nova.rpc.Error } {
+    let params = with_host(given, if asks_for_list(method) { "local" } else { "" })
+    match method {
+        "project.get" | "project.create" | "project.update" | "project.restore" => {
+            let p = relay_as<nova.protocol.Project>(host_id, method, params)?
+            FarIndex.note(.Project, p.id, host_id)
+            p.host_id = host_id.clone()
+            nova.protocol.encode(p)
+        },
+        "project.list" => {
+            let r = relay_as<nova.protocol.ProjectListResult>(host_id, method, params)?
+            for p in mut r.projects.items { p.host_id = host_id.clone(); FarIndex.note(.Project, p.id, host_id) }
+            nova.protocol.encode(r)
+        },
+        "project.clone" => relay_clone(host_id, params, field(given, "launchId"))?,
+        "worktree.ensure" | "worktree.archive" | "worktree.restore" => {
+            let w = relay_as<nova.protocol.Worktree>(host_id, method, params)?
+            w.host_id = host_id.clone()
+            nova.protocol.encode(w)
+        },
+        "worktree.list" => {
+            let r = relay_as<nova.protocol.WorktreeListResult>(host_id, method, params)?
+            for w in mut r.worktrees.items { w.host_id = host_id.clone() }
+            nova.protocol.encode(r)
+        },
+        "thread.get" | "thread.create" | "thread.archive" | "thread.fork" | "thread.createSide" | "thread.update" | "thread.pin" | "thread.settle" | "thread.markRead"
+        | "thread.regenerateTitle" | "captain.create" | "captain.update" | "captain.promoteThread" | "captain.demote" => {
+            let t = relay_as<nova.protocol.Thread>(host_id, method, params)?
+            if t.kind.text().is_empty() && method.starts_with("captain.") { t.kind = if method == "captain.demote" { .Thread } else { .Captain } }
+            t.host_id = host_id.clone()
+            FarIndex.note_thread(t, host_id)
+            nova.protocol.encode(t)
+        },
+        "thread.delete" => {
+            let raw = relay(host_id, method, params)?
+            FarIndex.forget(.Thread, field(params, "id"))
+            raw
+        },
+        "thread.list" | "captain.crewList" => {
+            let r = relay_as<nova.protocol.ThreadListResult>(host_id, method, params)?
+            r.threads.items = far_threads(r.threads.items, host_id)
+            nova.protocol.encode(r)
+        },
+        "thread.children" => {
+            let r = relay_as<nova.protocol.ThreadChildrenResult>(host_id, method, params)?
+            r.children.items = far_threads(r.children.items, host_id)
+            nova.protocol.encode(r)
+        },
+        "message.list" => {
+            let raw = relay(host_id, method, params)?
+            if (try nova.protocol.decode<nova.protocol.MessageListResult>(raw)) is .Ok(r) { for q in r.requests { FarIndex.note(.Request, q.id, host_id) } }
+            raw
+        },
+        "request.list" => {
+            let r = relay_as<nova.protocol.RequestListResult>(host_id, method, params)?
+            for q in r.requests.items { FarIndex.note(.Request, q.id, host_id) }
+            nova.protocol.encode(r)
+        },
+        "request.create" => {
+            let q = relay_as<nova.protocol.RuntimeRequest>(host_id, method, params)?
+            FarIndex.note(.Request, q.id, host_id)
+            nova.protocol.encode(q)
+        },
+        "terminal.create" => {
+            let t = relay_as<nova.protocol.TerminalSession>(host_id, method, params)?
+            FarIndex.note(.Terminal, t.id, host_id)
+            t.host_id = host_id.clone()
+            nova.protocol.encode(t)
+        },
+        "terminal.list" => {
+            let r = relay_as<nova.protocol.TerminalListResult>(host_id, method, params)?
+            for t in mut r.sessions.items { t.host_id = host_id.clone(); FarIndex.note(.Terminal, t.id, host_id) }
+            nova.protocol.encode(r)
+        },
+        "terminal.close" => {
+            let raw = relay(host_id, method, params)?
+            FarIndex.forget(.Terminal, field(params, "id"))
+            raw
+        },
+        "ports.list" => {
+            let r = relay_as<nova.protocol.PortsListResult>(host_id, method, params)?
+            for l in mut r.ports.items { l.host_id = host_id.clone() }
+            nova.protocol.encode(r)
+        },
+        "artifact.list" | "artifact.scan" | "artifact.attachPR" => {
+            let r = relay_as<nova.protocol.ArtifactListResult>(host_id, method, params)?
+            for a in r.artifacts.items { FarIndex.note(.Artifact, a.id, host_id) }
+            nova.protocol.encode(r)
+        },
+        "artifact.get" | "artifact.save" => {
+            let r = relay_as<nova.protocol.ArtifactGetResult>(host_id, method, params)?
+            FarIndex.note(.Artifact, r.artifact.id, host_id)
+            nova.protocol.encode(r)
+        },
+        "artifact.delete" => {
+            let raw = relay(host_id, method, params)?
+            FarIndex.forget(.Artifact, field(params, "id"))
+            raw
+        },
+        "drive.volumeList" => {
+            let r = relay_as<nova.protocol.DriveVolumeListResult>(host_id, method, params)?
+            for v in r.volumes.items { FarIndex.note(.Volume, v.id, host_id) }
+            nova.protocol.encode(r)
+        },
+        "drive.volumeCreate" => {
+            let v = relay_as<nova.protocol.DriveVolume>(host_id, method, params)?
+            FarIndex.note(.Volume, v.id, host_id)
+            nova.protocol.encode(v)
+        },
+        "provider.list" | "provider.probe" => {
+            let r = relay_as<nova.protocol.ProviderListResult>(host_id, method, params)?
+            r.providers.items = far_providers(r.providers.items, host_id)
+            nova.protocol.encode(r)
+        },
+        "provider.models" => {
+            let r = relay_as<nova.protocol.ProviderModelsResult>(host_id, method, params)?
+            for m in mut r.models.items { m.host_id = host_id.clone() }
+            nova.protocol.encode(r)
+        },
+        "provider.capabilities" => {
+            let r = relay_as<nova.protocol.ProviderCapabilitiesResult>(host_id, method, params)?
+            for p in mut r.providers.items { for m in mut p.models { m.host_id = host_id.clone() } }
+            nova.protocol.encode(r)
+        },
+        "provider.rateLimits" => {
+            let r = relay_as<nova.protocol.ProviderRateLimitsResult>(host_id, method, params)?
+            for l in mut r.providers.items { l.host_id = host_id.clone() }
+            nova.protocol.encode(r)
+        },
+        "provider.checkUpdates" => {
+            let r = relay_as<nova.protocol.ProviderCheckUpdatesResult>(host_id, method, params)?
+            r.updates = nova.protocol.List.made(far_updates(r.updates.items, host_id, host_name(host_id)))
+            nova.protocol.encode(r)
+        },
+        "provider.updateCLI" => {
+            let r = relay_as<nova.protocol.ProviderUpdateCLIResult>(host_id, method, params)?
+            r.status.host_id = host_id.clone()
+            let name = host_name(host_id)
+            if !name.is_empty() { r.status.host_name = name }
+            nova.protocol.encode(r)
+        },
+        "reply_action.press" => {
+            let r = relay_as<nova.protocol.ReplyActionPressResult>(host_id, method, params)?
+            if r.thread is .Some(t) {
+                FarIndex.note_thread(t, host_id)
+                r.thread = .Some(.{ host_id: host_id.clone(), ..t.clone() })
+            }
+            nova.protocol.encode(r)
+        },
+        _ => relay(host_id, method, params)?,
+    }
+}
+
+priv fn host_name(host_id: str) -> str needs { nova.hosts.Hosts } { (nova.hosts.Hosts.get(.{ id: host_id.clone() }) ?? .{}).name }
+
+priv fn far_providers(given: Vec<nova.protocol.ProviderInfo>, host_id: str) -> Vec<nova.protocol.ProviderInfo> {
+    let out = given.clone()
+    for p in mut out {
+        p.host_id = host_id.clone()
+        for m in mut p.models { m.host_id = host_id.clone() }
+    }
+    out
+}
+
+priv fn far_updates(given: Vec<nova.protocol.CLIUpdateStatus>, host_id: str, name: str) -> Vec<nova.protocol.CLIUpdateStatus> {
+    let out = given.clone()
+    for u in mut out {
+        u.host_id = host_id.clone()
+        if !name.is_empty() { u.host_name = name.clone() }
+    }
+    out
+}
+
+/// Clones on another host, and reports the step for a launch here. Errors don't show the URL's secrets.
+priv fn relay_clone(host_id: str, params: str, launch_id: str) -> str needs { Routing } fails { nova.rpc.Error } {
+    let p = nova.rpc.decode_params<nova.protocol.ProjectCloneParams>(params)?
+    p.launch_id = ""
+    let url = nova.git.normalize_clone_url(p.remote_url)
+    p.remote_url = url.clone()
+    let shown = nova.protocol.SetupProgressDelta { step: "clone_repo", label: "Cloning repository" }
+    setup_progress(launch_id, .{ detail: "Cloning ${nova.git.redact_url(url)}…", phase: "running", ..shown.clone() })
+    match try relay_as<nova.protocol.ProjectCloneResult>(host_id, "project.clone", nova.protocol.encode(p)) {
+        .Ok(r) => {
+            setup_progress(launch_id, .{ detail: "Repository cloned", phase: "done", ..shown.clone() })
+            if r.project is .Some(made) { FarIndex.note(.Project, made.id, host_id) }
+            nova.protocol.encode(r)
+        },
+        .Err(e) => {
+            let err = nova.rpc.Error { message: nova.git.scrub_secrets(e.message, nova.git.url_secrets(url)), ..e.clone() }
+            setup_progress(launch_id, .{ phase: "error", error: err.message.clone(), ..shown.clone() })
+            fail err
+        },
+    }
+}
+
+// --- Lists of everything ---
+
+/// Adds what the other hosts have to this one's answer. A host that can't be asked is left out.
+priv fn merged(method: str, given: str, here: str) -> str needs { Routing } fails { nova.rpc.Error } {
+    if !field(given, "hostId").is_empty() && method != "captain.list" { return here.clone() }
+    let params = with_host(given, "local")
+    match method {
+        "project.list" => {
+            let all_ = nova.protocol.decode<nova.protocol.ProjectListResult>(here) ?? return here.clone()
+            for h in online_hosts() {
+                let r = relay_as<nova.protocol.ProjectListResult>(h.id, method, params) ?? continue
+                for p in r.projects.items { FarIndex.note(.Project, p.id, h.id); all_.projects.items.push(.{ host_id: h.id.clone(), ..p.clone() }) }
+            }
+            nova.protocol.encode(all_)
+        },
+        "worktree.list" => {
+            if !field(given, "projectId").is_empty() { return here.clone() }
+            let all_ = nova.protocol.decode<nova.protocol.WorktreeListResult>(here) ?? return here.clone()
+            for h in online_hosts() {
+                let r = relay_as<nova.protocol.WorktreeListResult>(h.id, method, params) ?? continue
+                for w in r.worktrees.items { all_.worktrees.items.push(.{ host_id: h.id.clone(), ..w.clone() }) }
+            }
+            nova.protocol.encode(all_)
+        },
+        "thread.list" => {
+            let all_ = nova.protocol.decode<nova.protocol.ThreadListResult>(here) ?? return here.clone()
+            for h in online_hosts() {
+                let r = relay_as<nova.protocol.ThreadListResult>(h.id, method, params) ?? continue
+                all_.total += r.total
+                for t in far_threads(r.threads.items, h.id) {
+                    // A subagent elsewhere is in this host's list already.
+                    if all_.threads.items.any({ x => x.id == t.id }) { all_.total -= 1 } else { all_.threads.items.push(t.clone()) }
+                }
+            }
+            nova.protocol.encode(all_)
+        },
+        "captain.list" => {
+            let all_ = nova.protocol.decode<nova.protocol.CaptainListResult>(here) ?? return here.clone()
+            for h in online_hosts() {
+                let r = relay_as<nova.protocol.ThreadListResult>(h.id, "thread.list", "{\"hostId\":\"local\",\"kind\":\"captain\"}") ?? continue
+                for t in far_threads(r.threads.items, h.id) {
+                    let c = t.clone()
+                    if c.kind.text().is_empty() { c.kind = .Captain }
+                    if !all_.captains.items.any({ x => x.id == c.id }) { all_.captains.items.push(c) }
+                }
+            }
+            nova.protocol.encode(all_)
+        },
+        "terminal.list" => {
+            if !field(given, "threadId").is_empty() { return here.clone() }
+            let all_ = nova.protocol.decode<nova.protocol.TerminalListResult>(here) ?? return here.clone()
+            for h in online_hosts() {
+                let r = relay_as<nova.protocol.TerminalListResult>(h.id, method, params) ?? continue
+                for t in r.sessions.items { FarIndex.note(.Terminal, t.id, h.id); all_.sessions.items.push(.{ host_id: h.id.clone(), ..t.clone() }) }
+            }
+            nova.protocol.encode(all_)
+        },
+        "request.list" => {
+            if !field(given, "threadId").is_empty() { return here.clone() }
+            let all_ = nova.protocol.decode<nova.protocol.RequestListResult>(here) ?? return here.clone()
+            for h in nova.hosts.Hosts.list(.{}) ?? [] {
+                if h.is_local || !h.enabled { continue }
+                // Clients say whose questions they can't see.
+                let r: Option<nova.protocol.RequestListResult> = if h.status is .Online { (try relay_as<nova.protocol.RequestListResult>(h.id, method, with_host(given, ""))).ok() } else { .None }
+                if r is .Some(far) {
+                    for q in far.requests.items { FarIndex.note(.Request, q.id, h.id); all_.requests.items.push(q.clone()) }
+                } else { all_.failed_host_ids.push(h.id.clone()) }
+            }
+            nova.protocol.encode(all_)
+        },
+        "drive.volumeList" => {
+            if !field(given, "scopeId").is_empty() { return here.clone() }
+            let all_ = nova.protocol.decode<nova.protocol.DriveVolumeListResult>(here) ?? return here.clone()
+            for h in online_hosts() {
+                let r = relay_as<nova.protocol.DriveVolumeListResult>(h.id, method, with_host(given, "")) ?? continue
+                for v in r.volumes.items {
+                    FarIndex.note(.Volume, v.id, h.id)
+                    if !all_.volumes.items.any({ x => x.id == v.id }) { all_.volumes.items.push(v.clone()) }
+                }
+            }
+            nova.protocol.encode(all_)
+        },
+        "provider.list" => {
+            let all_ = nova.protocol.decode<nova.protocol.ProviderListResult>(here) ?? return here.clone()
+            for h in online_hosts() {
+                let r = relay_as<nova.protocol.ProviderListResult>(h.id, method, params) ?? continue
+                for p in far_providers(r.providers.items, h.id) { all_.providers.items.push(p.clone()) }
+            }
+            nova.protocol.encode(all_)
+        },
+        "provider.rateLimits" => {
+            let all_ = nova.protocol.decode<nova.protocol.ProviderRateLimitsResult>(here) ?? return here.clone()
+            for h in online_hosts() {
+                let r = relay_as<nova.protocol.ProviderRateLimitsResult>(h.id, method, params) ?? continue
+                for l in r.providers.items { all_.providers.items.push(.{ host_id: h.id.clone(), ..l.clone() }) }
+            }
+            nova.protocol.encode(all_)
+        },
+        "provider.checkUpdates" => {
+            let all_ = nova.protocol.decode<nova.protocol.ProviderCheckUpdatesResult>(here) ?? return here.clone()
+            for h in online_hosts() {
+                let r = relay_as<nova.protocol.ProviderCheckUpdatesResult>(h.id, method, params) ?? continue
+                for u in far_updates(r.updates.items, h.id, h.name) { all_.updates.items.push(u.clone()) }
+            }
+            nova.protocol.encode(all_)
+        },
+        _ => here.clone(),
+    }
+}
+
+priv fn lists_everything(method: str) -> bool {
+    match method {
+        "project.list" | "worktree.list" | "thread.list" | "captain.list" | "terminal.list" | "request.list" | "drive.volumeList" | "provider.list" | "provider.rateLimits" | "provider.checkUpdates" => true,
+        _ => false,
+    }
+}
+
+/// Moves a thread to another host.
+priv fn move_thread(params: str) -> str needs { Routing, nova.hosts.Moving } fails { nova.rpc.Error } {
+    let p = nova.rpc.decode_params<nova.protocol.ThreadMoveHostParams>(params)?
+    if p.force_stop {
+        // A turn here would go on writing into what is being moved.
+        if nova.server.engine.Engine.has_active_run(p.thread_id) { nova.server.engine.Engine.stop_thread("", .{ thread_id: p.thread_id.clone(), teardown: true }) catch { e => fail store_error(e) } }
+    }
+    let r = nova.hosts.move_thread(p) catch { e => fail e.to_rpc() }
+    if !named_host(r.target_host_id).is_empty() && !r.target_thread.id.is_empty() {
+        r.target_thread.host_id = r.target_host_id.clone()
+        FarIndex.note_thread(r.target_thread, r.target_host_id)
+    }
+    let t = r.target_thread.clone()
+    hint(nova.protocol.TABLE_THREADS, .Insert, t.id, .{ host_id: r.target_host_id.clone(), project_id: t.project_id.clone(), thread_id: t.id.clone() })
+    if p.archive_source && !r.source_thread_id.is_empty() {
+        hint(nova.protocol.TABLE_THREADS, .Update, r.source_thread_id, .{ host_id: r.source_host_id.clone(), thread_id: r.source_thread_id.clone() })
+    }
+    nova.protocol.encode(r)
+}
+
+/// An artifact no known host has: here, or on the first one that knows it.
+priv fn find_far_artifact(method: str, params: str) -> Option<str> needs { Routing } fails { nova.rpc.Error } {
+    for h in online_hosts() {
+        let r = relay_as<nova.protocol.ArtifactGetResult>(h.id, "artifact.get", params) ?? continue
+        if r.artifact.id.is_empty() { continue }
+        FarIndex.note(.Artifact, r.artifact.id, h.id)
+        return .Some(if method == "artifact.get" { nova.protocol.encode(r) } else { relay_call(h.id, method, params)? })
+    }
+    .None
+}
+
+priv fn route_call(ctx: nova.rpc.Ctx, params: str) -> str needs { nova.rpc.Methods, Routing, nova.hosts.Moving } fails { nova.rpc.Error } {
+    let m = ctx.method
+    if m == "thread.moveHost" { return move_thread(params)? }
+    let host = target_of(m, params)
+    if m == "project.searchGitHub" && !host.is_empty() {
+        // Its own `gh` is only asked if it's signed in; else this machine's finds the same repositories.
+        if (try relay_as<nova.protocol.ProjectSearchGitHubResult>(host, m, with_host(params, ""))) is .Ok(r) { if r.gh_available && r.gh_authenticated { return nova.protocol.encode(r) } }
+        return nova.rpc.Methods.call(ctx, params)?
+    }
+    if !host.is_empty() { return relay_call(host, m, if ctx.scope is .Agent { hold_agent(m, params, host)? } else { params })? }
+    match try nova.rpc.Methods.call(ctx, params) {
+        .Ok(here) => if lists_everything(m) { merged(m, params, here)? } else { here.clone() },
+        .Err(e) => {
+            if e.code == nova.rpc.CODE_NOT_FOUND && (m == "artifact.get" || m == "artifact.delete") { if find_far_artifact(m, params)? is .Some(got) { return got.clone() } }
+            fail e.clone()
+        },
+    }
+}
+
+/// Puts the hosts over every handler below.
+pub layer HostRouting: nova.rpc.Methods needs { nova.rpc.Methods, Viewers, Routing, nova.hosts.Moving } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_slow(mut r, [], ["thread.moveHost"])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } { route_call(ctx, params)? }
+    fn open(ctx: nova.rpc.Ctx, params: str) -> nova.rpc.Opened fails { nova.rpc.Error } {
+        let host = target_of(ctx.method, params)
+        if host.is_empty() { return nova.rpc.Methods.open(ctx, params)? }
+        Viewers.show(ctx.stream, .Far { host_id: host, method: ctx.method.clone(), params: with_host(params, "") })?
+        .Live
+    }
+    ..
+}

@@ -1,5 +1,5 @@
 /// The agent CLIs: whether they are there, their models, how much of a subscription is used, their
-/// updates, and going on by itself after a usage limit.
+/// updates, the sessions they kept on this machine, and going on by itself after a usage limit.
 namespace nova.server
 
 /// What the daemon remembers about the CLIs until it ends.
@@ -132,6 +132,13 @@ priv fn provider_call(method: str, params: str) -> str needs { ProviderTools } f
             nova.protocol.encode(nova.protocol.ProviderCheckUpdatesResult { updates: nova.protocol.List.made(cli_updates(p.force)) })
         },
         "provider.updateCLI" => nova.protocol.encode(update_cli(nova.rpc.decode_params<nova.protocol.ProviderUpdateCLIParams>(params)?)?),
+        "import.scan" => {
+            let p = nova.rpc.decode_params<nova.protocol.ImportScanParams>(params)?
+            let found = nova.provider.discover_sessions(nova.provider.ImporterOptions { home: home_dir(), sources: p.sources, imported: imported_sessions() })?
+            CliState.remember(found)
+            nova.protocol.encode(nova.protocol.ImportScanResult { candidates: nova.protocol.List.made(found) })
+        },
+        "import.run" => nova.protocol.encode(import_sessions(nova.rpc.decode_params<nova.protocol.ImportRunParams>(params)?)),
         _ => fail unknown_method(method),
     }
 }
@@ -273,6 +280,57 @@ priv fn look_at_providers() needs { ProviderTools } {
     if (try nova.provider.Providers.refresh()) is .Ok(after) { if nova.protocol.encode(before) != nova.protocol.encode(after) { providers_hint("all") } }
 }
 
+// --- Sessions of the CLIs ---
+
+priv const IMPORTED_SETTING: str = "imported_sessions"
+
+/// The ids and paths of the sessions that were imported before.
+priv fn imported_sessions() -> Vec<str> needs { nova.store.Db } {
+    let raw = nova.store.get_setting_raw(IMPORTED_SETTING) ?? return []
+    nova.protocol.decode<Vec<str>>(raw) ?? []
+}
+
+/// Stores one session as a thread and gives its id.
+priv fn import_session(c: nova.protocol.ImportCandidate, project_id: str) -> str needs { nova.server.engine.Realtime, nova.store.Db, std.sys.Fs, std.sys.Random } fails { nova.rpc.Error } {
+    let s = nova.provider.read_session(c) catch { e => fail internal_error("parse ${c.id}: ${e.message}") }
+    let project = project_id.clone()
+    if project.is_empty() && !c.project_path.is_empty() {
+        if (try nova.store.get_project_by_root_path(c.project_path)) is .Ok(p) { project = p.id.clone() }
+    }
+    let th = nova.store.create_thread(.{
+        kind: .Thread, project_id: project, title: s.thread.title.clone(), provider_id: s.thread.provider_id.clone(), model_id: s.thread.model_id.clone(),
+        worktree_path: c.project_path.clone(), worktree_mode: "checkout",
+    }) catch { e => fail internal_error("create thread ${c.id}: ${e.text()}") }
+    // A message or step that can't be stored is left out; the rest of the session is still worth having.
+    for m in s.messages { let _ = (try nova.store.create_message(.{ thread_id: th.id.clone(), ..m.clone() })).ok() }
+    for i in s.turn_items { let _ = (try nova.store.upsert_turn_item(.{ thread_id: th.id.clone(), ..i.clone() })).ok() }
+    hint(nova.protocol.TABLE_THREADS, .Insert, th.id, .{ project_id: th.project_id.clone(), thread_id: th.id.clone() })
+    th.id
+}
+
+priv fn import_sessions(p: nova.protocol.ImportRunParams) -> nova.protocol.ImportResult needs { ProviderTools } {
+    let done = imported_sessions()
+    let res = nova.protocol.ImportResult {}
+    for id in p.candidate_ids.items {
+        let .Some(c) = CliState.candidate(id) else {
+            res.errors.push("candidate ${nova.protocol.go_quoted(id)} not found (run import.scan first)")
+            continue
+        }
+        if done.contains(c.id) || done.contains(c.source_path) { res.skipped_count += 1; continue }
+        match try import_session(c, p.project_id) {
+            .Ok(thread_id) => {
+                done.push(c.id.clone())
+                done.push(c.source_path.clone())
+                res.imported_count += 1
+                res.thread_ids.push(thread_id.clone())
+            },
+            .Err(e) => res.errors.push(e.message.clone()),
+        }
+    }
+    nova.store.set_setting_raw(IMPORTED_SETTING, nova.protocol.encode(nova.protocol.List.made(done))) ?? ()
+    res
+}
+
 // --- Going on after a usage limit ---
 
 /// A reset further out than a week and a day isn't the end of a session's or week's window.
@@ -339,15 +397,15 @@ pub fn publish_rate_limits() needs { nova.provider.Providers, nova.server.engine
     std.sync.Channel.release(move inbox)
 }
 
-/// `provider.*`.
+/// `provider.*` and `import.*`.
 pub layer ProviderRpc: nova.rpc.Methods needs { nova.rpc.Methods, ProviderTools } {
     fn register(mut r: nova.rpc.Registry) {
-        register_slow(mut r, ["provider.list", "provider.models", "provider.capabilities", "provider.rateLimits", "provider.checkUpdates"],
-            ["provider.probe", "provider.setModelFlags", "provider.prewarm", "provider.updateCLI"])
+        register_slow(mut r, ["provider.list", "provider.models", "provider.capabilities", "provider.rateLimits", "provider.checkUpdates", "import.scan"],
+            ["provider.probe", "provider.setModelFlags", "provider.prewarm", "provider.updateCLI", "import.run"])
         nova.rpc.Methods.register(mut r)
     }
     fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
-        if !ctx.method.starts_with("provider.") { return nova.rpc.Methods.call(ctx, params)? }
+        if !ctx.method.starts_with("provider.") && !ctx.method.starts_with("import.") { return nova.rpc.Methods.call(ctx, params)? }
         try { provider_call(ctx.method, params)? } catch {
             nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
             e => fail provider_error(e),

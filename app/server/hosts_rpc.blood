@@ -1,0 +1,262 @@
+/// The other daemons this one works with: their secrets, their events, and `host.*`.
+namespace nova.server
+
+// --- Secrets ---
+
+@derive(nova.protocol.Wire)
+priv struct StoredSecret {
+    @nova.protocol.Wire(omitempty: true) token: str = "",
+    @nova.protocol.Wire(omitempty: true) extra_headers: Map<str, str> = Map.new(),
+    @nova.protocol.Wire(omitempty: true) token_header: str = "",
+}
+
+priv fn secret_file(data_dir: str) -> str { std.path.join(data_dir, "host-secrets.json") }
+
+priv fn read_secrets(data_dir: str) -> Map<str, StoredSecret> needs { std.sys.Fs } fails { nova.hosts.Error } {
+    let path = secret_file(data_dir)
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { return Map.new() } else { fail nova.hosts.Error.Other("open $path: ${os_reason(kind)}") },
+        _ => fail nova.hosts.Error.Other("read $path: not text"),
+    }
+    if nova.protocol.trim_space(raw).is_empty() { return Map.new() }
+    nova.protocol.decode<Map<str, StoredSecret>>(raw) catch { e => fail nova.hosts.Error.Other(e.format()) }
+}
+
+priv fn write_secrets(data_dir: str, all_: Map<str, StoredSecret>) needs { std.sys.Fs, std.sys.Random } fails { nova.hosts.Error } {
+    let path = secret_file(data_dir)
+    if all_.is_empty() {
+        if is_file(path) { std.sys.Fs.remove(path) catch { e => fail nova.hosts.Error.Other("remove $path: ${os_reason(e.kind)}") } }
+        return
+    }
+    let text = "${std.json.format_pretty(nova.protocol.encode(all_)) ?? "{}"}\n"
+    nova.lifecycle.write_file_atomic(path, std.bytes.of_str(text), 0o600) catch { e => fail nova.hosts.Error.Other(e.message) }
+}
+
+/// Tokens and headers of hosts in `host-secrets.json`, which only the user can read.
+pub layer HostSecretFile(data_dir: str): nova.hosts.HostSecrets needs { std.sys.Fs, std.sys.Random } {
+    /// Held while the file is read or changed.
+    let file: std.sync.Mutex<u8> = std.sync.Mutex.new<u8>(0)
+
+    fn lookup(host_id: str) -> Option<nova.hosts.HostSecret> {
+        let read: Result<Map<str, StoredSecret>, nova.hosts.Error> = file.with { mut _m => try read_secrets(data_dir) }
+        let .Ok(all_) = read else { return .None }
+        let .Some(s) = all_.lookup_str(trimmed(host_id)) else { return .None }
+        .Some(nova.hosts.HostSecret { token: s.token.clone(), extra_headers: s.extra_headers.clone(), token_header: s.token_header.clone() })
+    }
+    fn save(host_id: str, secret: nova.hosts.HostSecret) fails { nova.hosts.Error } {
+        let id = trimmed(host_id)
+        if id.is_empty() { return }
+        let done: Result<(), nova.hosts.Error> = file.with { mut _m =>
+            let all_ = read_secrets(data_dir) ?? Map.new()
+            all_.insert(id, StoredSecret { token: trimmed(secret.token), extra_headers: secret.extra_headers.clone(), token_header: trimmed(secret.token_header) })
+            try write_secrets(data_dir, all_)
+        }
+        if done is .Err(e) { fail e.clone() }
+    }
+    fn delete(host_id: str) {
+        file.with { mut _m =>
+            let all_ = read_secrets(data_dir) ?? return
+            if all_.remove(trimmed(host_id)) is .Some(_) { let _ = try write_secrets(data_dir, all_) }
+        }
+    }
+}
+
+// --- Where things are ---
+
+/// Something that may be on another host.
+@derive(Copy, Eq, Hash)
+pub enum FarKind { Thread, Project, Terminal, Request, Volume, Artifact }
+
+/// What this daemon has seen on other hosts, so that a later call about it goes there at once.
+pub shareable service FarIndex {
+    fn note(kind: FarKind, id: str, host_id: str)
+    /// The host, or "" when it isn't known.
+    fn find(kind: FarKind, id: str) -> str
+    fn forget(kind: FarKind, id: str)
+    /// Remembers a thread and what it is. Fields that the answer left out stay as they were.
+    fn note_thread(t: nova.protocol.Thread, host_id: str)
+    fn thread(id: str) -> Option<nova.protocol.Thread>
+    /// Every remembered thread of a host.
+    fn threads_of(host_id: str) -> Vec<nova.protocol.Thread>
+    /// Forgets everything below a captain and gives the ids.
+    fn forget_crew(host_id: str, captain_id: str) -> Vec<str>
+    fn forget_host(host_id: str)
+}
+
+priv struct FarState { places: Map<(FarKind, str), str>, threads: Map<str, nova.protocol.Thread> }
+
+priv fn far_state() -> std.sync.Mutex<FarState> { std.sync.Mutex.new<FarState>(FarState { places: Map.new(), threads: Map.new() }) }
+
+priv fn drop_crew(mut st: FarState, host_id: str, captain_id: str) -> Vec<str> {
+    let above: Vec<str> = [captain_id.clone()]
+    let gone: Vec<str> = []
+    loop {
+        let more: Vec<str> = []
+        for t in st.threads.values_view() {
+            if !host_id.is_empty() && t.host_id != host_id { continue }
+            if !above.contains(t.id) && (above.contains(t.captain_id) || above.contains(t.parent_thread_id)) { more.push(t.id.clone()) }
+        }
+        if more.is_empty() { break }
+        for id in more {
+            let _ = st.threads.remove(id)
+            let _ = st.places.remove((FarKind.Thread, id.clone()))
+            above.push(id.clone())
+            gone.push(id.clone())
+        }
+    }
+    gone
+}
+
+pub layer FarIndex.Live: FarIndex {
+    let state: std.sync.Mutex<FarState> = far_state()
+    fn note(kind: FarKind, id: str, host_id: str) {
+        if id.is_empty() || host_id.is_empty() { return }
+        state.with { mut st =>
+            st.places.insert((kind, id.clone()), host_id.clone())
+            if kind == .Thread { if st.threads.index_of_str_opt(id) is .Some(i) { st.threads.with_value_mut(i) { mut t => t.host_id = host_id.clone() } } }
+        }
+    }
+    fn find(kind: FarKind, id: str) -> str { state.with { mut st => st.places.lookup((kind, id.clone())) ?? "" } }
+    fn forget(kind: FarKind, id: str) {
+        state.with { mut st =>
+            let _ = st.places.remove((kind, id.clone()))
+            if kind == .Thread { let _ = st.threads.remove(id) }
+        }
+    }
+    fn note_thread(t: nova.protocol.Thread, host_id: str) {
+        if t.id.is_empty() || host_id.is_empty() { return }
+        state.with { mut st =>
+            let kept = t.clone()
+            if st.threads.get_view(t.id) is .Some(old) {
+                if kept.kind.text().is_empty() { kept.kind = old.kind.clone() }
+                if trimmed(kept.title).is_empty() { kept.title = old.title.clone() }
+            }
+            kept.host_id = host_id.clone()
+            st.places.insert((FarKind.Thread, t.id.clone()), host_id.clone())
+            st.threads.insert(t.id.clone(), kept)
+        }
+    }
+    fn thread(id: str) -> Option<nova.protocol.Thread> { state.with { mut st => st.threads.lookup_str(id) } }
+    fn threads_of(host_id: str) -> Vec<nova.protocol.Thread> { state.with { mut st => [t.clone() for t in st.threads.values_view() if t.host_id == host_id] } }
+    fn forget_crew(host_id: str, captain_id: str) -> Vec<str> { state.with { mut st => if captain_id.is_empty() { [] } else { drop_crew(mut st, host_id, captain_id) } } }
+    fn forget_host(host_id: str) {
+        state.with { mut st =>
+            for t in st.threads.values() { if t.host_id == host_id { let _ = st.threads.remove(t.id) } }
+            for (key, at) in st.places.entries() { if at == host_id { let _ = st.places.remove(key) } }
+        }
+    }
+}
+
+// --- Events of other daemons ---
+
+/// Passes on what happens on a peer, and says how busy this daemon is.
+pub layer DaemonHostHooks: nova.hosts.HostHooks needs {
+    FarIndex, Launches, nova.ptyhost.Terminals, nova.server.engine.Engine, nova.server.engine.Realtime, nova.store.Db,
+} {
+    fn event(ev: nova.protocol.RealtimeEvent) { publish_far_event(ev) }
+    fn local_status() -> nova.hosts.LocalStatus {
+        let running: i64 = 0
+        for t in nova.ptyhost.Terminals.list("") ?? [] { if t.running { running += 1 } }
+        nova.hosts.LocalStatus { active_runs: nova.server.engine.Engine.active_runs(), active_terminals: running, capabilities: capabilities() }
+    }
+}
+
+/// The peer numbers its events by its own log. Without the number none is taken for an old one of
+/// this daemon's, and no client's place in this log moves.
+priv fn publish_far_event(given: nova.protocol.RealtimeEvent) needs { FarIndex, Launches, nova.server.engine.Realtime, nova.store.Db } {
+    let ev = given.clone()
+    if ev.hint is .Some(given_hint) {
+        let h = given_hint.clone()
+        // Launches of another daemon belong to its own clients.
+        if h.table == nova.protocol.TABLE_LAUNCHES { return }
+        h.seq = 0
+        if h.table == nova.protocol.TABLE_THREADS && h.op is .Delete { FarIndex.forget(.Thread, trimmed(h.entity_id)) }
+        ev.hint = .Some(h)
+    }
+    if ev.delta is .Some(given_delta) {
+        let d = given_delta.clone()
+        if d.kind is .Launch { return }
+        if d.setup_progress is .Some(step) { if Launches.set_step(step.launch_id, step) { return } }
+        d.seq = 0
+        if d.notification is .Some(n) { if !d.host_id.is_empty() && d.host_id != "local" { let _ = (try nova.store.create_notification(n.notification)).ok() } }
+        ev.delta = .Some(d)
+    }
+    nova.server.engine.Realtime.publish(ev)
+}
+
+// --- host.* ---
+
+pub bundle HostTools = { FarIndex, nova.hosts.Hosts, nova.server.engine.Realtime, nova.store.Db }
+
+priv fn host_changed(h: nova.protocol.Host, op: nova.protocol.HintOp) -> str needs { nova.server.engine.Realtime, nova.store.Db } {
+    hint(nova.protocol.TABLE_HOSTS, op, h.id, .{ host_id: h.id.clone() })
+    nova.protocol.encode(h)
+}
+
+priv fn host_call(method: str, params: str) -> str needs { HostTools } fails { nova.hosts.Error, nova.rpc.Error } {
+    match method {
+        "host.list" => nova.protocol.encode(nova.protocol.HostListResult { hosts: nova.protocol.List.made(nova.hosts.Hosts.list(nova.rpc.decode_params<nova.protocol.HostListParams>(params)?)?) }),
+        "host.get" => nova.protocol.encode(nova.hosts.Hosts.get(nova.rpc.decode_params<nova.protocol.HostGetParams>(params)?)?),
+        "host.add" => host_changed(nova.hosts.Hosts.add(nova.rpc.decode_params<nova.protocol.HostAddParams>(params)?)?, .Insert),
+        "host.update" => host_changed(nova.hosts.Hosts.update(nova.rpc.decode_params<nova.protocol.HostUpdateParams>(params)?)?, .Update),
+        "host.remove" => {
+            let p = nova.rpc.decode_params<nova.protocol.HostRemoveParams>(params)?
+            if p.delete_sandbox { fail nova.rpc.Error.new(nova.rpc.CODE_UNSUPPORTED, "not implemented: deleting a host's sandbox") }
+            nova.hosts.Hosts.remove(p.id)?
+            FarIndex.forget_host(p.id)
+            hint(nova.protocol.TABLE_HOSTS, .Delete, p.id, .{ host_id: p.id.clone() })
+            ok_result()
+        },
+        "host.test" => {
+            let t = nova.hosts.Hosts.try_host(nova.rpc.decode_params<nova.protocol.HostTestParams>(params)?)
+            if t.error is .Some(e) { if e.root() is .NotFound(_) { fail e.clone() } }
+            nova.protocol.encode(t.result)
+        },
+        "host.connect" => host_changed(nova.hosts.Hosts.connect(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?, .Update),
+        "host.disconnect" => host_changed(nova.hosts.Hosts.disconnect(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?, .Update),
+        "host.discoverTailscale" => nova.protocol.encode(nova.hosts.Hosts.discover_tailscale(nova.rpc.decode_params<nova.protocol.HostDiscoverTailscaleParams>(params)?)?),
+        _ => fail unknown_method(method),
+    }
+}
+
+/// `host.pairRedeem` with the address of another daemon, to pair with that one.
+@derive(nova.protocol.Wire)
+priv struct FarRedeemParams {
+    code: str = "",
+    label: str = "",
+    address: str = "",
+    http_url: str = "",
+    name: str = "",
+}
+
+priv fn redeem_far(p: FarRedeemParams, address: str) -> str needs { HostTools } fails { nova.hosts.Error } {
+    let (h, token) = nova.hosts.Hosts.redeem(address, p.code, first_text([p.name.clone(), p.label.clone()]))?
+    hint(nova.protocol.TABLE_HOSTS, .Insert, h.id, .{ host_id: h.id.clone() })
+    nova.protocol.encode(nova.protocol.HostPairRedeemResult {
+        host_id: h.id.clone(), name: h.name.clone(), http_url: h.http_url.clone(), ws_url: h.ws_url.clone(), token, platform: h.platform.clone(), arch: h.arch.clone(),
+        version: h.version.clone(), protocol_version: h.protocol_version, capabilities: h.capabilities.clone(),
+    })
+}
+
+/// `host.*`, over [[PairingRpc]].
+pub layer HostRpc: nova.rpc.Methods needs { nova.rpc.Methods, HostTools } {
+    fn register(mut r: nova.rpc.Registry) {
+        register_calls(mut r, ["host.get"], [])
+        register_slow(mut r, ["host.list", "host.test", "host.discoverTailscale"], ["host.add", "host.update", "host.remove", "host.connect", "host.disconnect"])
+        nova.rpc.Methods.register(mut r)
+    }
+    fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
+        let m = ctx.method
+        if m == "host.pairRedeem" {
+            let p = nova.rpc.decode_params<FarRedeemParams>(params)?
+            let address = first_text([p.http_url.clone(), p.address.clone()])
+            if !address.is_empty() { return redeem_far(p, address) catch { e => fail e.to_rpc() } }
+        }
+        if !m.starts_with("host.") || m.starts_with("host.pair") { return nova.rpc.Methods.call(ctx, params)? }
+        try { host_call(m, params)? } catch {
+            nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+            e => fail e.to_rpc(),
+        }
+    }
+    ..
+}
