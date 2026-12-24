@@ -1,0 +1,558 @@
+/// Checks an HTML visual and makes it self-contained.
+namespace nova.visual
+
+/// How local images are found.
+@derive(Eq, Show)
+pub struct PrepareHTMLOptions {
+    /// Directories images may be read from.
+    pub allowed_roots: Vec<str> = [],
+    /// Whether an image that can't be read refuses the page.
+    pub strict_images: bool = false,
+}
+
+/// A normalized, self-contained page.
+@derive(Eq, Show)
+pub struct PreparedHTML {
+    pub html: str = "",
+    pub bytes: i64 = 0,
+    pub warnings: Vec<str> = [],
+    pub missing_images: Vec<str> = [],
+    pub inlined_images: i64 = 0,
+}
+
+/// Validates and normalizes an HTML visual: rejects viewport-height CSS units, inlines verified
+/// local images as data URIs, warns on external scripts, and ensures a full HTML document shell.
+pub fn prepare_html(raw: str, opts: PrepareHTMLOptions) -> PreparedHTML needs { std.sys.Fs } fails { Error } {
+    if nova.protocol.trim_space(raw) == "" { fail Error { message: "html content is empty" } }
+    if raw.len().to_i64() > MAX_HTML_BYTES {
+        fail Error { message: "html content size ${raw.len()} bytes exceeds limit of $MAX_HTML_BYTES bytes" }
+    }
+    reject_viewport_height_units(raw)?
+    let inliner: ImageInliner = ImageInliner { roots: real_roots(opts.allowed_roots), strict: opts.strict_images }
+    let warnings: Vec<str> = []
+    let html: str = rewrite_document(raw, mut inliner, mut warnings)?
+    if !has_html_root(html) {
+        html = "<!doctype html><html><head><meta charset=\"utf-8\"></head><body>$html</body></html>"
+    }
+    let bytes: i64 = html.len().to_i64()
+    PreparedHTML { html, bytes, warnings, missing_images: inliner.missing.clone(), inlined_images: inliner.inlined }
+}
+
+// --- Scanning ---
+
+priv fn is_space_byte(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 }
+priv fn is_tag_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '-' || c == ':' || c == '_' }
+priv fn is_css_ident_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c >= 0x80 }
+
+/// Whether `word`, which is ASCII, is at `at` in any letter case.
+priv fn has_fold_prefix_at(b: [u8], at: u64, word: str) -> bool {
+    let w: [u8] = word
+    if at + w.len() > b.len() { return false }
+    for i in 0..w.len() { if std.text.ascii_lower(b[at + i]) != std.text.ascii_lower(w[i]) { return false } }
+    true
+}
+
+priv fn count_lines(b: [u8]) -> i64 {
+    let n: i64 = 0
+    for c in b { if c == '\n' { n += 1 } }
+    n
+}
+
+/// The offset after the comment that starts at `at`, or `.None` if it never ends.
+priv fn skip_comment(doc: str, at: u64) -> Option<u64> { .Some((doc.find_from("-->", at + 4) ?? return .None) + 3) }
+
+/// An attribute's name in lower case and where it and its value are.
+priv struct Attr {
+    name: str,
+    from: u64,
+    to: u64,
+    value_from: u64 = 0,
+    value_to: u64 = 0,
+    value_line: i64 = 0,
+}
+
+/// A tag's attributes, the offset after the tag, and the line that is on.
+priv struct Tag {
+    attrs: Vec<Attr> = [],
+    end: u64 = 0,
+    line: i64 = 0,
+}
+
+priv fn skip_space(b: [u8], from: u64, mut line: i64) -> u64 {
+    let i: u64 = from
+    while i < b.len() && is_space_byte(b[i]) {
+        if b[i] == '\n' { line += 1 }
+        i += 1
+    }
+    i
+}
+
+/// Reads the attributes from `from`, which is after the tag's name and on `line`.
+priv fn parse_tag_attributes(doc: str, from: u64, line: i64) -> Tag {
+    let b: [u8] = doc
+    let n: u64 = b.len()
+    let attrs: Vec<Attr> = []
+    let at_line: i64 = line
+    let i: u64 = from
+    while i < n {
+        i = skip_space(b, i, mut at_line)
+        if i >= n { break }
+        if b[i] == '>' { return Tag { attrs, end: i + 1, line: at_line } }
+        if b[i] == '/' && i + 1 < n && b[i + 1] == '>' { return Tag { attrs, end: i + 2, line: at_line } }
+        let start: u64 = i
+        while i < n && !is_space_byte(b[i]) && b[i] != '=' && b[i] != '>' && b[i] != '/' { i += 1 }
+        if i == start { i += 1; continue }
+        let name: str = std.text.ascii_lower_str(doc[start..i].clone())
+        i = skip_space(b, i, mut at_line)
+        if i >= n || b[i] != '=' {
+            attrs.push(Attr { name, from: start, to: i, value_line: at_line })
+            continue
+        }
+        i = skip_space(b, i + 1, mut at_line)
+        if i >= n {
+            attrs.push(Attr { name, from: start, to: n, value_line: at_line })
+            break
+        }
+        let value_line: i64 = at_line
+        let value_from: u64 = i
+        let value_to: u64 = i
+        if b[i] == '"' || b[i] == '\'' {
+            let quote: u8 = b[i]
+            i += 1
+            value_from = i
+            while i < n && b[i] != quote {
+                if b[i] == '\n' { at_line += 1 }
+                i += 1
+            }
+            value_to = i
+            if i < n { i += 1 }
+        } else {
+            while i < n && !is_space_byte(b[i]) && b[i] != '>' { i += 1 }
+            value_to = i
+        }
+        attrs.push(Attr { name, from: start, to: i, value_from, value_to, value_line })
+    }
+    Tag { attrs, end: n, line: at_line }
+}
+
+/// Where the body that starts at `from` ends, and the offset after its closing `tag`.
+priv fn find_closing_tag(doc: str, from: u64, tag: str) -> (u64, u64) {
+    let b: [u8] = doc
+    let n: u64 = b.len()
+    for i in from..n {
+        if b[i] != '<' || i + 1 >= n || b[i + 1] != '/' || !has_fold_prefix_at(b, i + 2, tag) { continue }
+        let after: u64 = i + 2 + tag.len()
+        if after < n && !is_space_byte(b[after]) && b[after] != '>' { continue }
+        for j in after..n { if b[j] == '>' { return (i, j + 1) } }
+        return (i, n)
+    }
+    (n, n)
+}
+
+/// The end of the tag's name, if a tag starts at `at`.
+priv fn tag_name_end(b: [u8], at: u64) -> Option<u64> {
+    if b[at] != '<' || at + 1 >= b.len() || !std.text.is_ascii_alpha(b[at + 1]) { return .None }
+    let end: u64 = at + 1
+    while end < b.len() && is_tag_byte(b[end]) { end += 1 }
+    .Some(end)
+}
+
+priv fn has_html_root(doc: str) -> bool {
+    let b: [u8] = doc
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '<' { i += 1; continue }
+        if std.text.matches_at(doc, i, "<!--") {
+            i = skip_comment(doc, i) ?? return false
+            continue
+        }
+        if has_fold_prefix_at(b, i, "<html") {
+            let after: u64 = i + 5
+            if after >= b.len() || is_space_byte(b[after]) || b[after] == '>' || b[after] == '/' { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+// --- Viewport-height units ---
+
+/// Scans <style> blocks and inline style attributes with 1-based line numbers, skipping HTML
+/// comments and <script> bodies.
+priv fn reject_viewport_height_units(doc: str) fails { Error } {
+    let b: [u8] = doc
+    let n: u64 = b.len()
+    let i: u64 = 0
+    let line: i64 = 1
+    while i < n {
+        if std.text.matches_at(doc, i, "<!--") {
+            let next: u64 = skip_comment(doc, i) ?? return
+            line += count_lines(b[i..next])
+            i = next
+            continue
+        }
+        let .Some(name_end) = tag_name_end(b, i) else {
+            if b[i] == '\n' { line += 1 }
+            i += 1
+            continue
+        }
+        let name: str = std.text.ascii_lower_str(doc[i + 1..name_end].clone())
+        let tag: Tag = parse_tag_attributes(doc, name_end, line)
+        for attr in tag.attrs {
+            if attr.name == "style" { check_css_units(b[attr.value_from..attr.value_to], attr.value_line)? }
+        }
+        line = tag.line
+        i = tag.end
+        if name == "style" || name == "script" {
+            let (body_end, close_end) = find_closing_tag(doc, i, name)
+            if name == "style" { check_css_units(b[i..body_end], line)? }
+            line += count_lines(b[i..close_end])
+            i = close_end
+        }
+    }
+}
+
+/// The offset after the quoted string that starts at `from`.
+priv fn skip_css_string(css: [u8], from: u64, mut line: i64) -> u64 {
+    let quote: u8 = css[from]
+    let i: u64 = from + 1
+    while i < css.len() {
+        if css[i] == '\\' && i + 1 < css.len() {
+            if css[i + 1] == '\n' { line += 1 }
+            i += 2
+            continue
+        }
+        if css[i] == '\n' { line += 1 }
+        i += 1
+        if css[i - 1] == quote { break }
+    }
+    i
+}
+
+/// The offset after the `*/` of the comment at `from`, or `.None` if it never ends.
+priv fn skip_css_comment(css: [u8], from: u64) -> Option<u64> {
+    let i: u64 = from + 2
+    while i + 1 < css.len() {
+        if css[i] == '*' && css[i + 1] == '/' { return .Some(i + 2) }
+        i += 1
+    }
+    .None
+}
+
+priv fn starts_url(css: [u8], at: u64) -> bool {
+    (at == 0 || !is_css_ident_byte(css[at - 1])) && has_fold_prefix_at(css, at, "url(")
+}
+
+priv fn check_css_units(css: [u8], start_line: i64) fails { Error } {
+    let n: u64 = css.len()
+    let i: u64 = 0
+    let line: i64 = start_line
+    while i < n {
+        let c: u8 = css[i]
+        if c == '/' && i + 1 < n && css[i + 1] == '*' {
+            let next: u64 = skip_css_comment(css, i) ?? return
+            line += count_lines(css[i..next])
+            i = next
+            continue
+        }
+        if c == '"' || c == '\'' { i = skip_css_string(css, i, mut line); continue }
+        // The argument of url(..) can be a file name like 100vh.png.
+        if starts_url(css, i) {
+            i = skip_space(css, i + 4, mut line)
+            if i < n && (css[i] == '"' || css[i] == '\'') { i = skip_css_string(css, i, mut line) }
+            while i < n {
+                if css[i] == '\n' { line += 1 }
+                i += 1
+                if css[i - 1] == ')' { break }
+            }
+            continue
+        }
+        let number: bool = std.text.is_ascii_digit(c) || (c == '.' && i + 1 < n && std.text.is_ascii_digit(css[i + 1]))
+        if number && can_start_number(css, i) {
+            let j: u64 = i
+            while j < n && std.text.is_ascii_digit(css[j]) { j += 1 }
+            if j + 1 < n && css[j] == '.' && std.text.is_ascii_digit(css[j + 1]) {
+                j += 1
+                while j < n && std.text.is_ascii_digit(css[j]) { j += 1 }
+            }
+            while j < n && (css[j] == ' ' || css[j] == '\t') { j += 1 }
+            let unit_from: u64 = j
+            while j < n && is_css_ident_byte(css[j]) { j += 1 }
+            let unit: str = std.text.ascii_lower_str(std.text.from_utf8_lossy(css[unit_from..j]))
+            match unit {
+                "vh" | "svh" | "lvh" | "dvh" | "vb" | "vmax" => fail Error {
+                    message: "line $line: viewport-height CSS unit ${nova.protocol.go_quoted(unit)} is not allowed; avoid viewport-height CSS units like vh/dvh; inline visuals auto-size to content height and vh causes infinite resize loops",
+                },
+                _ => {},
+            }
+            i = j
+            continue
+        }
+        if c == '\n' { line += 1 }
+        i += 1
+    }
+}
+
+priv fn can_start_number(css: [u8], at: u64) -> bool {
+    if at == 0 { return true }
+    if css[at - 1] == '-' { return at == 1 || !is_css_ident_byte(css[at - 2]) }
+    !is_css_ident_byte(css[at - 1])
+}
+
+// --- Rewriting ---
+
+priv fn rewrite_document(doc: str, mut inliner: ImageInliner, mut warnings: Vec<str>) -> str needs { std.sys.Fs } fails { Error } {
+    let b: [u8] = doc
+    let n: u64 = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    // Everything from `kept` on is copied when something before `i` changes, or at the end.
+    let kept: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if std.text.matches_at(doc, i, "<!--") {
+            i = skip_comment(doc, i) ?? break
+            continue
+        }
+        let .Some(name_end) = tag_name_end(b, i) else { i += 1; continue }
+        let name: str = std.text.ascii_lower_str(doc[i + 1..name_end].clone())
+        let tag: Tag = parse_tag_attributes(doc, name_end, 1)
+        if name == "script" {
+            for attr in tag.attrs {
+                if attr.name != "src" { continue }
+                let src: str = nova.protocol.trim_space(unescape_html(doc[attr.value_from..attr.value_to])).to_owned()
+                if is_external_script(src) {
+                    warnings.push("external script ${nova.protocol.go_quoted(src)} is blocked by sandbox CSP; prefer self-contained inline JS, SVG, or Canvas")
+                }
+            }
+            i = find_closing_tag(doc, tag.end, "script").1
+            continue
+        }
+        if name == "style" {
+            let (body_end, close_end) = find_closing_tag(doc, tag.end, "style")
+            if rewrite_css(b[tag.end..body_end], mut inliner)? is .Some(css) {
+                out.push_bytes(b[kept..tag.end])
+                out.push_bytes(css)
+                kept = body_end
+            }
+            i = close_end
+            continue
+        }
+        for attr in tag.attrs {
+            if (name == "img" || name == "source") && attr.name == "src" {
+                let src: str = nova.protocol.trim_space(unescape_html(doc[attr.value_from..attr.value_to])).to_owned()
+                if inliner.inline_ref(src)? is .Some(uri) {
+                    out.push_bytes(b[kept..attr.from])
+                    out.push_str("src=\"")
+                    out.push_str(uri)
+                    out.push_byte('"')
+                    kept = attr.to
+                }
+            } else if attr.name == "style" {
+                if rewrite_css(b[attr.value_from..attr.value_to], mut inliner)? is .Some(css) {
+                    out.push_bytes(b[kept..attr.value_from])
+                    out.push_bytes(css)
+                    kept = attr.value_to
+                }
+            }
+        }
+        i = tag.end
+    }
+    out.push_bytes(b[kept..n])
+    out.to_str() ?? std.text.from_utf8_lossy(out)
+}
+
+/// `css` with its local images inlined, or `.None` when there are none.
+priv fn rewrite_css(css: [u8], mut inliner: ImageInliner) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Error } {
+    let n: u64 = css.len()
+    let out = std.bytes.Bytes.new()
+    let kept: u64 = 0
+    let i: u64 = 0
+    let line: i64 = 0
+    while i < n {
+        if css[i] == '/' && i + 1 < n && css[i + 1] == '*' {
+            i = skip_css_comment(css, i) ?? break
+            continue
+        }
+        if css[i] == '"' || css[i] == '\'' { i = skip_css_string(css, i, mut line); continue }
+        if !starts_url(css, i) { i += 1; continue }
+        let start: u64 = i
+        let j: u64 = skip_space(css, i + 4, mut line)
+        let from: u64 = j
+        let to: u64 = j
+        if j < n && (css[j] == '"' || css[j] == '\'') {
+            let quote: u8 = css[j]
+            from = j + 1
+            j = from
+            while j < n && css[j] != quote { j += if css[j] == '\\' && j + 1 < n { 2 } else { 1 } }
+            to = j
+            if j < n { j += 1 }
+            j = skip_space(css, j, mut line)
+            if j < n && css[j] == ')' { j += 1 }
+        } else {
+            while j < n && css[j] != ')' { j += 1 }
+            to = j
+            if j < n { j += 1 }
+        }
+        let ref: str = nova.protocol.trim_space(unescape_html(std.text.from_utf8_lossy(css[from..to]))).to_owned()
+        let r: [u8] = ref
+        if r.len() >= 2 && (r[0] == '"' || r[0] == '\'') && r[r.len() - 1] == r[0] {
+            ref = nova.protocol.trim_space(ref[1..ref.len() - 1]).to_owned()
+        }
+        if inliner.inline_ref(ref)? is .Some(uri) {
+            // Base64 data URIs are safe unquoted in url(..), so quotes can't clash with style="..".
+            out.push_bytes(css[kept..start])
+            out.push_str("url(")
+            out.push_str(uri)
+            out.push_byte(')')
+            kept = j
+        }
+        i = j
+    }
+    if kept == 0 { return .None }
+    out.push_bytes(css[kept..n])
+    .Some(out)
+}
+
+priv fn is_external_script(src: str) -> bool {
+    has_fold_prefix_at(src, 0, "http://") || has_fold_prefix_at(src, 0, "https://") || src.starts_with("//")
+}
+
+// --- Local images ---
+
+priv struct ImageInliner {
+    /// Without symbolic links.
+    roots: Vec<str>,
+    strict: bool,
+    missing: Vec<str> = [],
+    inlined: i64 = 0,
+    total_bytes: i64 = 0,
+}
+
+priv fn real_roots(allowed: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    for r in allowed {
+        let root: str = nova.protocol.trim_space(r).to_owned()
+        if root != "" { roots.push(std.path.resolve(root) ?? std.path.normalize(root)) }
+    }
+    roots
+}
+
+/// Reports `ref` as missing, which only strict mode refuses.
+priv fn skip_missing(mut inliner: ImageInliner, ref: str, why: str) -> Option<str> fails { Error } {
+    inliner.missing.push(ref.clone())
+    if inliner.strict { fail Error { message: why.clone() } }
+    .None
+}
+
+/// The data URI for `ref` if it names a local image.
+priv fn ImageInliner.inline_ref(mut inliner: ImageInliner, ref: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    if !is_local_ref(ref) { return .None }
+    let .Some(local) = local_image_path(ref) else { return .None }
+    let named: str = nova.protocol.go_quoted(ref)
+    let path: str = match find_image(inliner.roots, local) {
+        .Found(path) => path.clone(),
+        .Outside => return skip_missing(mut inliner, ref, "local image $named resolves outside allowed roots")?,
+        .Missing(why) => return skip_missing(mut inliner, ref, "local image $named: $why")?,
+    }
+    let st: std.sys.Stat = std.sys.Fs.stat(path) catch {
+        e => return skip_missing(mut inliner, ref, "open local image $named: $e")?,
+    }
+    if st.kind != .File { return skip_missing(mut inliner, ref, "local image $named is not a regular file")? }
+    if st.len.to_i64() > MAX_INLINE_IMAGE_BYTES {
+        fail Error { message: "local image $named size ${st.len} bytes exceeds inline limit of $MAX_INLINE_IMAGE_BYTES bytes" }
+    }
+    let data: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, MAX_INLINE_IMAGE_BYTES.to_u64()) catch {
+        e => return skip_missing(mut inliner, ref, "open local image $named: $e")?,
+    }
+    let mime: str = match sniff_raster(data) {
+        .Some(format) => mime_of(format),
+        .None => if is_svg(data) { "image/svg+xml" } else {
+            fail Error { message: "local image $named failed image magic-byte validation (expected PNG, JPEG, GIF, WebP, or SVG)" }
+        },
+    }
+    let size: i64 = data.len().to_i64()
+    if inliner.total_bytes + size > MAX_TOTAL_INLINED_BYTES {
+        fail Error { message: "inlining $named would exceed total inlined image limit of $MAX_TOTAL_INLINED_BYTES bytes" }
+    }
+    inliner.total_bytes += size
+    inliner.inlined += 1
+    .Some("data:$mime;base64,${std.enc.base64_str(data, .Standard)}")
+}
+
+priv enum ImagePath { Found(str), Outside, Missing(str) }
+
+priv fn find_image(roots: Vec<str>, local: str) -> ImagePath needs { std.sys.Fs } {
+    if roots.len() == 0 { return .Outside }
+    if std.path.is_abs(local) {
+        let .Some(real) = real_path(local) else { return .Missing("not found") }
+        for root in roots { if is_within(real, root) { return .Found(real) } }
+        return .Outside
+    }
+    for root in roots {
+        let candidate: str = std.path.normalize("$root/$local")
+        if (try std.sys.Fs.stat(candidate)) is .Err(_) { continue }
+        let .Some(real) = real_path(candidate) else { return .Missing("broken symlink") }
+        return if is_within(real, root) { .Found(real) } else { .Outside }
+    }
+    .Missing("not found")
+}
+
+/// `path` without symbolic links, if it exists.
+priv fn real_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    let real: str = std.path.resolve(path) ?? return .None
+    if (try std.sys.Fs.stat(real)) is .Err(_) { return .None }
+    .Some(real)
+}
+
+priv fn is_within(path: str, root: str) -> bool { path == root || root == "/" || path.starts_with("$root/") }
+
+priv fn is_local_ref(ref: str) -> bool {
+    if ref == "" || ref.starts_with("#") || ref.starts_with("//") { return false }
+    for prefix in ["http:", "https:", "data:", "blob:", "novavisual:", "mailto:", "javascript:"] {
+        if has_fold_prefix_at(ref, 0, prefix) { return false }
+    }
+    true
+}
+
+priv fn local_image_path(ref: str) -> Option<str> {
+    if has_fold_prefix_at(ref, 0, "file://") {
+        let url: nova.protocol.Url = nova.protocol.parse_url(ref) ?? return .None
+        return if url.path == "" { .None } else { .Some(url.path.clone()) }
+    }
+    let b: [u8] = ref
+    let end: u64 = 0
+    while end < b.len() && b[end] != '?' && b[end] != '#' { end += 1 }
+    if end == 0 { .None } else { .Some(ref[0..end].clone()) }
+}
+
+/// Whether `data` is text whose first element is <svg>.
+priv fn is_svg(data: [u8]) -> bool {
+    if data.len() == 0 { return false }
+    for c in data { if c == 0 { return false } }
+    let s: str = std.text.from_utf8_slice(data) ?? return false
+    let i: u64 = if data.len() >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { 3 } else { 0 }
+    loop {
+        i = s.len() - trim_start_len(s[i..])
+        if has_fold_prefix_at(data, i, "<?xml") {
+            i = (s.find_from("?>", i) ?? return false) + 2
+        } else if std.text.matches_at(s, i, "<!--") {
+            i = (s.find_from("-->", i) ?? return false) + 3
+        } else if has_fold_prefix_at(data, i, "<!doctype") {
+            i = (s.find_from(">", i) ?? return false) + 1
+        } else {
+            if !has_fold_prefix_at(data, i, "<svg") || i + 4 >= data.len() { return false }
+            return is_space_byte(data[i + 4]) || data[i + 4] == '>' || data[i + 4] == '/'
+        }
+    }
+}
+
+/// The length of `s` without its leading white space.
+priv fn trim_start_len(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        if !nova.protocol.is_space(d.c) { break }
+        i += d.len
+    }
+    s.len() - i
+}
