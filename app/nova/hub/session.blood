@@ -1,0 +1,133 @@
+/// One connection to a hub: its client, and the events it passes on. [[Manager.serve]] runs it from
+/// [[run_sessions]] until it is stopped.
+namespace nova.hub
+
+priv struct Session {
+    /// The window's count of hub switches it belongs to
+    epoch: u64,
+    cache_key: str,
+    access: Access,
+    client: nova.rpc.Client,
+    /// Set once the window shows the hub; events follow.
+    go: std.sync.WaitFlag,
+    /// Set when it is to end: from then on it says nothing.
+    over: std.sync.WaitFlag,
+    /// Set once nothing of it runs any more
+    ended: std.sync.WaitFlag,
+}
+
+priv fn session_new(epoch: u64, cache_key: str, access: Access) -> std.sync.Shared<Session> {
+    std.sync.Shared.new<Session>(Session {
+        epoch,
+        cache_key: cache_key.clone(),
+        access: access.clone(),
+        client: nova.rpc.Client.new(nova.rpc.ClientConfig {}),
+        go: std.sync.WaitFlag.new(),
+        over: std.sync.WaitFlag.new(),
+        ended: std.sync.WaitFlag.new(),
+    })
+}
+
+priv fn session_release(move s: std.sync.Shared<Session>) {
+    std.sync.Shared.release_with<Session>(move s) { move s =>
+        let Session { epoch: _, cache_key: _, access: _, client, go, over, ended } = move s
+        client.release()
+        go.close()
+        over.close()
+        ended.close()
+    }
+}
+
+/// Ends a session and waits until nothing of it runs, whatever happens to the calling task.
+priv fn session_stop(s: Session) {
+    s.over.notify_all()
+    s.client.close()
+    while !s.ended.wait_timeout(1_000_000_000) {}
+}
+
+/// Runs the sessions one after the other, until the manager closes.
+priv fn run_sessions(c: Core) needs { Audience, Machine } {
+    while move (try c.sessions.recv()) is .Ok(s) {
+        s.with { x => run_session(c, x) }
+        session_release(move s)
+    }
+}
+
+/// Finds the hub before every connection, as a local daemon may have moved to another port or need
+/// starting again.
+priv layer Reach(c: Core, s: Session): nova.rpc.Bootstrap needs { Machine } {
+    fn load() -> nova.rpc.Endpoint fails { nova.rpc.ClientError } {
+        match s.access {
+            .Remote { address, token, header, host_id } => provide { http.Client.Reactor(nova.rpc.hub_http_config()) } { remote_endpoint(address, token, header, host_id)? },
+            .Local => {
+                let found = c.daemon.with { mut m => provide { http.ClientFetch(nova.lifecycle.MANAGER_HTTP) } { try m.bootstrap() } }
+                match found {
+                    .Ok(b) => nova.rpc.Endpoint { http_url: b.http_url.clone(), ws_url: b.ws_url.clone(), token: b.token.clone(), ticket: b.ticket.clone() },
+                    .Err(e) => fail .Answer(e.message.clone()),
+                }
+            },
+        }
+    }
+}
+
+priv fn remote_endpoint(address: str, token: str, header: str, host_id: str) -> nova.rpc.Endpoint needs { http.Client } fails { nova.rpc.ClientError } {
+    provide { nova.rpc.Bootstrap.Remote(address, token, header, host_id) } { nova.rpc.Bootstrap.load()? }
+}
+
+/// Shows the link going up and down.
+priv layer LinkWatch(s: Session): nova.rpc.ClientEvents needs { Audience } {
+    fn state_changed(state: nova.rpc.ClientState) {
+        if s.over.is_set() { return }
+        Audience.tell(.Link(match state { .Connected => .Connected, .Connecting | .Reconnecting => .Reconnecting, .Disconnected => .Disconnected }))
+    }
+    // The event stream breaks with the link, and says so itself once it is back.
+    fn reconnected() {}
+}
+
+/// Connects and stays connected until the session is stopped.
+priv fn run_session(c: Core, s: Session) needs { Audience, Machine } {
+    provide { Reach(c, s), LinkWatch(s) } {
+        scope {
+            let all = std.tasks.scope_token()
+            let events = fork { pass_events(s) }
+            let _ = try s.client.run()
+            all.cancel()
+            events.join_ok()
+        }
+    }
+    s.ended.notify_all()
+}
+
+/// Passes the hub's events on. After a break it asks for those it missed, as far as the hub still
+/// has them.
+priv fn pass_events(s: Session) needs { Audience, std.sys.Clock } {
+    if !s.go.wait_cancel(.None) { return }
+    let last: i64 = 0
+    let gap = false
+    while !std.tasks.scope_cancelled() && !s.over.is_set() {
+        if !(s.client.state() is .Connected) {
+            let _ = s.over.wait_cancel(.Some(100_000_000))
+            continue
+        }
+        match move (try nova.client.subscribe_events(s.client, nova.protocol.SubscribeEventsParams { after_seq: last })) {
+            .Err(_) => gap = true,
+            .Ok(stream) => {
+                Audience.tell(.StreamStarted { gap })
+                while (try nova.client.next_item<nova.protocol.RealtimeEvent>(stream)) is .Ok(.Some(ev)) {
+                    if s.over.is_set() { break }
+                    last = std.num.max<i64>(last, seq_of(ev))
+                    Audience.tell(.Event(ev))
+                }
+                stream.close()
+                gap = true
+            },
+        }
+        let _ = s.over.wait_cancel(.Some(250_000_000))
+    }
+}
+
+priv fn seq_of(ev: nova.protocol.RealtimeEvent) -> i64 {
+    let a = match ev.hint { .Some(h) => h.seq, .None => 0 }
+    let b = match ev.delta { .Some(d) => d.seq, .None => 0 }
+    std.num.max<i64>(a, b)
+}

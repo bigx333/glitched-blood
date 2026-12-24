@@ -1,0 +1,103 @@
+/// Making this machine one of the active hub's, so that threads there can run here.
+namespace nova.hub
+
+/// The address other machines reach this one's daemon at.
+priv struct OwnAddress { http: str, listen: str, transport: nova.protocol.HostTransport }
+
+/// What lets the hub in: a one-time code, or a token.
+priv struct Credential { code: str = "", token: str = "" }
+
+priv fn join_hub(c: Core, listen: str) -> nova.protocol.Host needs { Machine, nova.client.ProviderCache } fails { nova.ui.backend.CallError } {
+    let (epoch, remote, connected) = c.now.with { mut n => (n.epoch, n.hub.kind is .Remote, n.session is .Some(_)) }
+    if !remote { fail lost("connect to a remote VPS hub before pairing this MacBook as a peer") }
+    if !connected { fail lost("active VPS hub is not connected: backend unavailable") }
+    let at = own_address(c, trim(listen))?
+    if nova.lifecycle.is_loopback_listen_addr(at.listen) { fail lost("refusing to register loopback address ${nova.protocol.go_quoted(at.http)} as a remote peer; use a Tailscale or LAN address") }
+    let reachable = (try probe(at.http, "", 2_000)) is .Ok(_)
+    let key = if reachable { running_credential(c, at)? } else { start_for_others(c, at)? }
+    let raw = call_hub(c, epoch, nova.protocol.METHOD_HOST_ADD, nova.protocol.RawJson.of(nova.protocol.HostAddParams {
+        name: c.options.label.clone(), kind: .Machine, transport: at.transport.clone(), address: at.http.clone(), http_url: at.http.clone(), token: key.token.clone(), pair_code: key.code.clone(),
+    }), std.time.seconds(20)) catch { e => fail lost("register MacBook peer on VPS hub: $e") }
+    raw.decode<nova.protocol.Host>() catch { _ => fail lost("VPS hub returned empty host record") }
+}
+
+priv fn remote_token_path(c: Core) -> str { std.path.join(c.options.paths.data_dir, nova.lifecycle.REMOTE_TOKEN_FILE_NAME) }
+
+/// `listen`, or this machine's name on Tailscale.
+priv fn own_address(c: Core, listen: str) -> OwnAddress needs { Machine } fails { nova.ui.backend.CallError } {
+    if listen != "" {
+        let a = nova.rpc.normalize_hub_address(listen) catch { e => fail lost("invalid peer listen address ${nova.protocol.go_quoted(listen)}: ${e.message}") }
+        let u = nova.protocol.parse_url(a.http) ?? nova.protocol.Url {}
+        return OwnAddress { http: a.http.clone(), listen: u.host.clone(), transport: .Direct }
+    }
+    let port = c.options.paths.port
+    if (try nova.lifecycle.read_daemon_info(c.options.paths.data_dir)) is .Ok(info) && info.port > 0 { port = info.port }
+    if port <= 0 { port = nova.lifecycle.default_port(c.options.paths.mode) }
+    let found = try { provide { http.Client.Reactor(nova.rpc.hub_http_config()) } { nova.hosts.discover_tailscale(nova.hosts.TailscaleOptions { env: c.options.env.clone() })? } }
+    let name = match found { .Ok(r) => trim(r.self_dns_name), .Err(_) => "" }
+    if name == "" {
+        let why = match found { .Err(e) => " ($e)", .Ok(r) => if trim(r.warning) == "" { "" } else { " (${trim(r.warning)})" } }
+        fail lost("Tailscale address unavailable on this MacBook$why. Start Tailscale or run: nova daemon --listen <tailscale-ip>:$port --remote-token-file ${remote_token_path(c)}")
+    }
+    OwnAddress { http: "http://$name:$port", listen: "$name:$port", transport: .Tailscale }
+}
+
+/// For a daemon others already reach: a pairing code it makes, or else its token.
+priv fn running_credential(c: Core, at: OwnAddress) -> Credential needs { Machine } fails { nova.ui.backend.CallError } {
+    let code = own_pair_code(c)
+    if code != "" { return Credential { code } }
+    for path in [remote_token_path(c), c.options.paths.token_file.clone()] {
+        let token = nova.lifecycle.read_token(path) ?? ""
+        if token != "" { return Credential { token } }
+    }
+    fail lost("local daemon is reachable at ${at.http}, but no remote token was found at ${remote_token_path(c)} or ${nova.lifecycle.ENV_REMOTE_TOKEN}")
+}
+
+/// Asks this machine's daemon for a pairing code. Empty when it gives none.
+priv fn own_pair_code(c: Core) -> str needs { Machine } {
+    let info = nova.lifecycle.read_daemon_info(c.options.paths.data_dir) ?? return ""
+    let token = nova.lifecycle.read_token(c.options.paths.token_file) ?? return ""
+    let endpoint = nova.rpc.Endpoint { http_url: info.daemon.http_url.clone(), ws_url: info.daemon.ws_url.clone(), token }
+    provide { nova.rpc.Bootstrap.Static(endpoint), nova.rpc.ClientEvents.None } {
+        let client = nova.rpc.Client.new(nova.rpc.ClientConfig {})
+        let code: str = scope {
+            let running = fork { let _ = try client.run() }
+            let made = try pair_code(client)
+            client.close()
+            running.join_ok()
+            match made { .Ok(code) => code.clone(), .Err(_) => "" }
+        }
+        client.release()
+        code
+    }
+}
+
+priv fn pair_code(client: nova.rpc.Client) -> str needs { std.sys.Clock } fails { nova.rpc.ClientError } {
+    client.wait_connected(5_000)?
+    let made = nova.client.host_pair_create(client, nova.protocol.HostPairCreateParams { label: "VPS Hub Peer", ttl_seconds: 120 }, 5_000)?
+    trim(made.code)
+}
+
+/// Starts the daemon so that others reach it, with a token made before it opens a port. One that runs
+/// for this machine only is left alone, and the user told how to restart it.
+priv fn start_for_others(c: Core, at: OwnAddress) -> Credential needs { Machine } fails { nova.ui.backend.CallError } {
+    let token_path = remote_token_path(c)
+    if (try nova.lifecycle.read_daemon_info(c.options.paths.data_dir)) is .Ok(info) && info.daemon.http_url != "" {
+        let u = nova.protocol.parse_url(info.daemon.http_url) ?? nova.protocol.Url {}
+        if nova.lifecycle.is_loopback_listen_addr(u.host) && (try probe(info.daemon.http_url, "", 1_500)) is .Ok(_) {
+            fail lost("local daemon is running in loopback-only mode (${info.daemon.http_url}) and not reachable at ${at.http}; restart it with: nova daemon --listen ${at.listen} --remote-token-file $token_path")
+        }
+    }
+    let token = nova.lifecycle.read_token(token_path) ?? ""
+    if token == "" {
+        token = nova.lifecycle.generate_token() catch { e => fail lost("generate local remote token: $e") }
+        nova.lifecycle.write_remote_token(token_path, token) catch { e => fail lost("write local remote token $token_path: $e") }
+    }
+    let args: Vec<str> = ["daemon", "--data-dir", c.options.paths.data_dir.clone(), "--listen", at.listen.clone(), "--remote-token-file", token_path.clone()]
+    let up = c.daemon.with { mut m =>
+        m.options.args = .Some(args.clone())
+        provide { http.ClientFetch(nova.lifecycle.MANAGER_HTTP) } { try m.ensure_running() }
+    }
+    if up is .Err(e) { fail lost("start local daemon on ${at.listen}: ${e.message} (you can also start it manually with: nova daemon --listen ${at.listen} --remote-token-file $token_path)") }
+    Credential { token }
+}

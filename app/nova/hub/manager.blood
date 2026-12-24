@@ -1,0 +1,515 @@
+/// Which hub the app talks to: connecting, switching, adding and removing hubs, and making this
+/// machine one of the active hub's.
+namespace nova.hub
+
+/// Everything the manager uses of the machine.
+pub bundle Machine = { Network, std.sys.Fs, std.sys.Process }
+
+/// Told what happens to the connection, in order. The window sends it on to its live area.
+pub shareable service Audience {
+    fn tell(move news: nova.ui.live.News)
+}
+
+/// The hub to start with, when the command line or the environment names one.
+@derive(Eq)
+pub struct Launch {
+    /// A URL, or the id or name of a saved hub
+    pub hub: str
+    pub pair_code: str = ""
+    pub token_file: str = ""
+    /// The variable said to hold the token, and what it holds
+    pub token_env: str = ""
+    pub named_token: str = ""
+    /// What `NOVA_HUB_TOKEN` holds
+    pub env_token: str = ""
+    pub token_header: str = ""
+}
+
+pub struct Options {
+    pub paths: nova.lifecycle.Paths
+    /// The build an idle local daemon should be of
+    pub build_id: str = ""
+    /// The daemon's program; this one when empty
+    pub program: str = ""
+    /// This machine, as other hubs see it
+    pub label: str = "Glitched Nova Desktop"
+    pub platform: str = ""
+    pub arch: str = ""
+    /// Where `tailscale` is looked for
+    pub env: nova.git.HostEnv
+    /// The environment a daemon started here gets
+    pub daemon_env: std.sys.EnvMap
+}
+
+/// What the window can show before anything is connected.
+pub struct Known {
+    pub hubs: Vec<nova.ui.backend.HubProfile>
+    pub active_id: str
+    /// What the active hub offered last time
+    pub providers: Vec<nova.protocol.ProviderInfo>
+}
+
+pub shareable service Manager {
+    fn known() -> Known
+    /// Connects to the hub `launch` names, or to the one used last. Says how it went to the audience.
+    fn start(launch: Option<Launch>)
+    /// Runs the connections. Returns once [[close]] was called.
+    fn serve()
+    /// The computer may have slept: checks the connection, and makes a new one if it's dead.
+    fn check_link()
+    /// Ends the connection and [[serve]]. The local daemon goes on unless `stop_daemon`.
+    fn close(stop_daemon: bool)
+}
+
+/// How a session gets to its hub.
+@derive(Eq)
+priv enum Access {
+    Local,
+    Remote { address: str, token: str, header: str, host_id: str },
+}
+
+priv struct Now {
+    /// The window's count of hub switches, as it will be once it has heard everything
+    epoch: u64 = 0,
+    session: Option<std.sync.Shared<Session>> = .None,
+    /// The hub shown, connected or not
+    hub: nova.client.HubProfile = nova.client.local_hub_profile(),
+    /// The hub is one given at the start and not saved.
+    unsaved: bool = false,
+}
+
+priv struct Core {
+    options: Options,
+    /// Held while the hub changes
+    turn: std.sync.Mutex<u8>,
+    now: std.sync.Mutex<Now>,
+    daemon: std.sync.Mutex<nova.lifecycle.DaemonManager>,
+    /// Sessions for [[Manager.serve]] to run
+    sessions: std.sync.Channel<std.sync.Shared<Session>>,
+}
+
+priv fn core_new(move o: Options) -> std.sync.Shared<Core> {
+    let daemon = nova.lifecycle.DaemonManager.with_env(nova.lifecycle.ManagerOptions { paths: o.paths.clone(), binary_path: o.program.clone(), expected_build_id: o.build_id.clone() }, o.daemon_env.clone())
+    std.sync.Shared.new<Core>(Core {
+        options: move o,
+        turn: std.sync.Mutex.new<u8>(0),
+        now: std.sync.Mutex.new<Now>(Now {}),
+        daemon: std.sync.Mutex.new<nova.lifecycle.DaemonManager>(move daemon),
+        sessions: std.sync.Channel.unbounded<std.sync.Shared<Session>>(),
+    })
+}
+
+priv fn core_release(move c: std.sync.Shared<Core>) needs { std.sys.Fs, std.sys.Process } {
+    std.sync.Shared.release_with<Core>(move c) { move c =>
+        let Core { options: _, turn, now, daemon, sessions } = move c
+        let _ = std.sync.Mutex.into_inner(move turn)
+        let Now { session, .. } = std.sync.Mutex.into_inner(move now)
+        if move session is .Some(s) { session_release(move s) }
+        nova.lifecycle.DaemonManager.close(std.sync.Mutex.into_inner(move daemon))
+        std.sync.Channel.close_drain(move sessions) { move s => session_release(move s) }
+    }
+}
+
+pub layer Manager.Live(move options: Options): Manager, nova.ui.backend.Link, nova.ui.backend.Hubs
+    needs { Audience, Machine, nova.client.HubStore, nova.client.ProviderCache }
+{
+    let core: std.sync.Shared<Core> = core_new(move options)
+    defer core_release(move core)
+
+    fn known() -> Known { core.with { c => known_hubs(c) } }
+    fn start(launch: Option<Launch>) { core.with { c => start_with(c, launch) } }
+    fn serve() { core.with { c => run_sessions(c) } }
+    fn check_link() { core.with { c => if move current(c) is .Some(s) { let _ = s.with { x => try x.client.probe_or_reconnect(5_000) }; session_release(move s) } } }
+    fn close(stop_daemon: bool) { core.with { c => close_all(c, stop_daemon) } }
+
+    fn call_on(hub: u64, method: str, params: nova.protocol.RawJson, limit: std.time.Duration) -> nova.protocol.RawJson fails { nova.ui.backend.CallError } {
+        settle(core.with { c => try call_hub(c, hub, method, params, limit) })?
+    }
+    fn download_on(hub: u64, id: str, version: i64) -> nova.ui.backend.Download fails { nova.ui.backend.CallError } {
+        settle(core.with { c => try download(c, hub, id, version) })?
+    }
+
+    fn list() -> Vec<nova.ui.backend.HubProfile> fails { nova.ui.backend.CallError } { settle(core.with { c => try list_hubs(c) })? }
+    fn switch(id: str) fails { nova.ui.backend.CallError } { settle(core.with { c => switch_in_turn(c, id) })? }
+    fn add(p: nova.ui.backend.HubConnect) -> nova.ui.backend.HubProfile fails { nova.ui.backend.CallError } { settle(core.with { c => try add_hub(c, p) })? }
+    fn check(p: nova.ui.backend.HubConnect) -> nova.ui.backend.HubProfile fails { nova.ui.backend.CallError } { check_hub(p)? }
+    fn remove(id: str) fails { nova.ui.backend.CallError } { settle(core.with { c => remove_in_turn(c, id) })? }
+    fn join(listen: str) -> nova.protocol.Host fails { nova.ui.backend.CallError } { settle(core.with { c => join_in_turn(c, listen) })? }
+    // Looking for hubs belongs to the original's mobile app; its desktop app has neither.
+    fn discover() -> nova.ui.backend.HubSearch fails { nova.ui.backend.CallError } { fail .Unavailable }
+    fn set_tailscale_key(_key: str) fails { nova.ui.backend.CallError } { fail .Unavailable }
+}
+
+priv fn settle<T>(move r: Result<T, nova.ui.backend.CallError>) -> T fails { nova.ui.backend.CallError } { match move r { .Ok(x) => x, .Err(e) => fail e } }
+
+priv fn lost(message: str) -> nova.ui.backend.CallError { .Lost { message: message.clone() } }
+
+// --- The list ---
+
+/// A saved hub as the window shows it.
+priv fn view_of(c: Core, p: nova.client.HubProfile, active: bool) -> nova.ui.backend.HubProfile needs { std.sys.Fs } {
+    let local = p.kind is .Local
+    let name = trim(p.name)
+    let out = nova.ui.backend.HubProfile {
+        id: p.id.clone(),
+        name: if local && (name == "" || name.eq_ignore_ascii_case("local")) { "Local machine" } else { name },
+        kind: if local { .Local } else { .Remote },
+        address: p.address.clone(),
+        token_header: p.token_header.clone(),
+        host_id: p.host_id.clone(),
+        hostname: p.hostname.clone(),
+        platform: p.platform.clone(),
+        arch: p.arch.clone(),
+        version: p.version.clone(),
+        active,
+    }
+    if local {
+        // So that it can be recognised among the active hub's machines.
+        out.host_id = nova.lifecycle.read_host_id(c.options.paths.data_dir) ?? out.host_id
+        out.hostname = c.options.label.clone()
+        out.platform = c.options.platform.clone()
+        out.arch = c.options.arch.clone()
+    }
+    out
+}
+
+/// Every hub with the active one marked; a hub that isn't saved comes first.
+priv fn views(c: Core) -> (Vec<nova.ui.backend.HubProfile>, str) needs { nova.client.HubStore, std.sys.Fs } fails { nova.client.HubStoreError } {
+    let saved = nova.client.HubStore.list()?
+    let (unsaved, hub) = c.now.with { mut n => (n.unsaved, n.hub.clone()) }
+    let active: str = if unsaved { hub.id.clone() } else { saved.active_id.clone() }
+    let out: Vec<nova.ui.backend.HubProfile> = []
+    if unsaved { out.push(view_of(c, hub, true)) }
+    for p in saved.profiles { out.push(view_of(c, p, !unsaved && p.id == active)) }
+    (out, active)
+}
+
+priv fn list_hubs(c: Core) -> Vec<nova.ui.backend.HubProfile> needs { nova.client.HubStore, std.sys.Fs } fails { nova.ui.backend.CallError } {
+    let found = views(c) catch { e => fail lost("$e") }
+    found.0.clone()
+}
+
+priv fn no_hubs() -> Vec<nova.ui.backend.HubProfile> { [] }
+priv fn local_only() -> Vec<nova.ui.backend.HubProfile> { [nova.ui.backend.HubProfile.local()] }
+
+/// Shows the list as it is now.
+priv fn tell_hubs(c: Core) needs { Audience, nova.client.HubStore, std.sys.Fs } {
+    if (try views(c)) is .Ok(found) { Audience.tell(.Hubs { list: found.0.clone(), active_id: found.1.clone() }) }
+}
+
+/// Under which a hub's providers are remembered. One that isn't saved goes by its address.
+priv fn cache_key(p: nova.client.HubProfile) -> str { if p.id == UNSAVED_ID && p.address != "" { p.address.clone() } else { p.id.clone() } }
+
+priv const UNSAVED_ID: str = "adhoc-remote"
+
+priv fn known_hubs(c: Core) -> Known needs { nova.client.HubStore, nova.client.ProviderCache, std.sys.Fs } {
+    let (hubs, active_id) = match try views(c) { .Ok(found) => found.clone(), .Err(_) => (local_only(), nova.client.LOCAL_HUB_ID) }
+    Known { hubs, active_id: active_id.clone(), providers: nova.client.ProviderCache.load(active_id) }
+}
+
+// --- Connecting ---
+
+// Only one of these at a time: each takes several steps the next must not cut into.
+priv bundle Changing = { Audience, Machine, nova.client.HubStore, nova.client.ProviderCache }
+
+priv fn start_with(c: Core, launch: Option<Launch>) needs { Changing } { c.turn.with { mut _t => first_connection(c, launch) } }
+priv fn close_all(c: Core, stop_daemon: bool) needs { Machine } { c.turn.with { mut _t => end_all(c, stop_daemon) } }
+priv fn switch_in_turn(c: Core, id: str) -> Result<(), nova.ui.backend.CallError> needs { Changing } { c.turn.with { mut _t => try switch_to(c, id) } }
+priv fn remove_in_turn(c: Core, id: str) -> Result<(), nova.ui.backend.CallError> needs { Changing } { c.turn.with { mut _t => try remove_hub(c, id) } }
+priv fn join_in_turn(c: Core, listen: str) -> Result<nova.protocol.Host, nova.ui.backend.CallError> needs { Machine, nova.client.ProviderCache } { c.turn.with { mut _t => try join_hub(c, listen) } }
+
+priv fn first_connection(c: Core, launch: Option<Launch>) needs { Audience, Machine, nova.client.HubStore, nova.client.ProviderCache } {
+    match try first_hub(launch, c.options.label) {
+        .Ok((hub, token, unsaved)) => { let _ = try connect(c, hub, token, unsaved, false) },
+        .Err(e) => {
+            let (list, active_id) = match try views(c) { .Ok(found) => found.clone(), .Err(_) => (no_hubs(), "") }
+            Audience.tell(.Failed { list, active_id, error: "$e" })
+        },
+    }
+}
+
+/// The hub to start with, a token given for it, and whether it isn't a saved one.
+priv fn first_hub(launch: Option<Launch>, label: str) -> (nova.client.HubProfile, str, bool) needs { Machine, nova.client.HubStore } fails { nova.ui.backend.CallError } {
+    let .Some(o) = launch else {
+        let active = nova.client.HubStore.active() catch { e => fail lost("load active hub profile: $e") }
+        return (active, "", false)
+    }
+    let asked = trim(o.hub)
+    let code = trim(o.pair_code)
+    if code == "" && !asked.contains("://") && (try nova.client.HubStore.resolve(asked)) is .Ok(.Some(p)) {
+        return (p.clone(), if p.kind is .Local { "" } else { launch_token(o, .Some(p))? }, false)
+    }
+    let address = nova.rpc.normalize_hub_address(asked) catch { e => fail lost("invalid --hub address: ${e.message}") }
+    let http = address.http.clone()
+    if code != "" {
+        let got = pair_with(http, code, "", o.token_header, label) catch { e => fail lost("redeem pairing code for $http: $e") }
+        let saved = nova.client.HubStore.save(got.profile, got.token) catch { e => fail lost("save paired hub profile: $e") }
+        nova.client.HubStore.set_active(saved.id) catch { e => fail lost("activate paired hub: $e") }
+        return (saved, got.token.clone(), false)
+    }
+    let known = saved_at(http)
+    let token = launch_token(o, known)?
+    if known is .Some(p) {
+        let mine = p.clone()
+        if trim(o.token_header) != "" { mine.token_header = trim(o.token_header) }
+        return (mine, token, false)
+    }
+    let health = probe(http, "") catch { e => fail lost("probe remote hub $http: $e") }
+    let name = host_of(http)
+    (nova.client.HubProfile {
+        id: UNSAVED_ID, name: name.clone(), kind: .Remote, address: http, token_header: trim(o.token_header), host_id: health.host_id.clone(), hostname: name,
+        platform: health.platform.clone(), arch: health.arch.clone(), version: health.version.clone(),
+    }, token, true)
+}
+
+/// The token given at the start, or the one saved with the hub.
+priv fn launch_token(o: Launch, saved: Option<nova.client.HubProfile>) -> str needs { nova.client.HubStore, std.sys.Fs } fails { nova.ui.backend.CallError } {
+    let file = trim(o.token_file)
+    if file != "" { return nova.lifecycle.read_token(file) catch { e => fail lost("read --hub-token-file $file: $e") } }
+    if trim(o.token_env) != "" {
+        if trim(o.named_token) == "" { fail lost("hub token environment variable ${trim(o.token_env)} is empty") }
+        return trim(o.named_token)
+    }
+    if trim(o.env_token) != "" { return trim(o.env_token) }
+    if saved is .Some(p) && p.id != "" && p.kind is .Remote && (try nova.client.HubStore.token_for(p.id)) is .Ok(.Some(t)) && trim(t) != "" { return trim(t) }
+    fail lost("remote hub token not configured (provide --hub-pair, --hub-token-env, --hub-token-file, or NOVA_HUB_TOKEN)")
+}
+
+/// The saved hub at an address.
+priv fn saved_at(http: str) -> Option<nova.client.HubProfile> needs { nova.client.HubStore } {
+    let saved = nova.client.HubStore.list() ?? return .None
+    saved.profiles.find({ p => p.kind is .Remote && trimmed_end(p.address).eq_ignore_ascii_case(trimmed_end(http)) })
+}
+
+priv fn trimmed_end(address: str) -> str {
+    let out = address.clone()
+    while out.ends_with("/") { out = out[..out.len() - 1].clone() }
+    out
+}
+
+/// Makes `hub` the one the app talks to. The audience hears each step, and why it failed.
+priv fn connect(c: Core, hub: nova.client.HubProfile, given_token: str, unsaved: bool, reset: bool)
+    needs { Audience, Machine, nova.client.HubStore, nova.client.ProviderCache } fails { nova.ui.backend.CallError } {
+    Audience.tell(.Switching)
+    // Nothing of the old hub may be heard once the new one is shown.
+    stop_session(c)
+    c.now.with { mut n =>
+        n.hub = hub.clone()
+        n.unsaved = unsaved
+        if reset { n.epoch += 1 }
+    }
+    let (list, active_id) = match try views(c) { .Ok(found) => found.clone(), .Err(_) => (no_hubs(), hub.id.clone()) }
+    Audience.tell(.Target { list: list.clone(), active_id: active_id.clone(), reset, providers: nova.client.ProviderCache.load(cache_key(hub)) })
+    let session = try open_session(c, hub, given_token)
+    let s = match move session {
+        .Ok(s) => s,
+        .Err(e) => {
+            if std.tasks.scope_cancelled() { Audience.tell(.GaveUp) } else { Audience.tell(.Failed { list, active_id, error: "$e" }) }
+            fail e
+        },
+    }
+    if hub.kind is .Remote { s.with { x => note_visit(c, x, hub, unsaved) } }
+    let mine = s.share()
+    c.now.with { mut n => if move std.mem.replace<Option<std.sync.Shared<Session>>>(mut n.session, .Some(move mine)) is .Some(old) { session_release(move old) } }
+    let (now_list, now_active) = match try views(c) { .Ok(found) => found.clone(), .Err(_) => (list, active_id) }
+    Audience.tell(.Attached { list: now_list, active_id: now_active })
+    s.with { x => x.go.notify_all() }
+    session_release(move s)
+}
+
+/// Finds out how to reach the hub and connects.
+priv fn open_session(c: Core, hub: nova.client.HubProfile, given_token: str) -> std.sync.Shared<Session>
+    needs { Audience, Machine, nova.client.HubStore } fails { nova.ui.backend.CallError } {
+    let access: Access = if hub.kind is .Local {
+        // A remote hub never starts a daemon here.
+        let up = c.daemon.with { mut m => provide { http.ClientFetch(nova.lifecycle.MANAGER_HTTP) } { try m.ensure_running() } }
+        if up is .Err(e) { fail lost(e.message) }
+        .Local
+    } else {
+        let token = trim(given_token)
+        if token == "" { token = (nova.client.HubStore.token_for(hub.id) ?? .None) ?? "" }
+        if trim(token) == "" { fail lost("missing credentials for remote hub ${nova.protocol.go_quoted(first_of([hub.name.clone(), hub.address.clone()]))}; re-pair or provide a token") }
+        .Remote { address: hub.address.clone(), token, header: trim(hub.token_header), host_id: hub.host_id.clone() }
+    }
+    let epoch = c.now.with { mut n => n.epoch }
+    let s = session_new(epoch, cache_key(hub), access)
+    match move c.sessions.try_send(s.share()) {
+        .Ok(_) => (),
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            session_release(move item)
+            session_release(move s)
+            fail lost("the app is closing")
+        },
+    }
+    let up = s.with { x => try x.client.wait_connected(CONNECT_MS) }
+    if up is .Err(e) {
+        s.with { x => session_stop(x) }
+        session_release(move s)
+        fail lost(match e { .Dial(why) => why.clone(), _ => "$e" })
+    }
+    s
+}
+
+priv const CONNECT_MS: u64 = 60_000
+
+/// Remembers what a remote hub says of itself, and when it was visited.
+priv fn note_visit(c: Core, s: Session, hub: nova.client.HubProfile, unsaved: bool) needs { nova.client.HubStore, std.sys.Clock } {
+    let info: nova.protocol.DaemonInfo = nova.client.daemon_info(s.client, 5_000) ?? return
+    let p = hub.clone()
+    if p.host_id == "" { p.host_id = trim(info.host_id) }
+    p.platform = first_of([info.platform.clone(), p.platform.clone()])
+    p.arch = first_of([info.arch.clone(), p.arch.clone()])
+    p.version = first_of([info.version.clone(), p.version.clone()])
+    p.last_connected_at = nova.protocol.Time.now()
+    if !unsaved { p = nova.client.HubStore.save(p, "") ?? p.clone() }
+    c.now.with { mut n => n.hub = p.clone() }
+}
+
+/// Ends the connection, if there is one, and waits until nothing of it runs.
+priv fn stop_session(c: Core) {
+    let old = c.now.with { mut n => std.mem.replace<Option<std.sync.Shared<Session>>>(mut n.session, .None) }
+    if move old is .Some(s) {
+        s.with { x => session_stop(x) }
+        session_release(move s)
+    }
+}
+
+priv fn end_all(c: Core, stop_daemon: bool) needs { Machine } {
+    stop_session(c)
+    c.sessions.close()
+    if stop_daemon { let _ = c.daemon.with { mut m => provide { http.ClientFetch(nova.lifecycle.MANAGER_HTTP) } { try m.stop() } } }
+}
+
+/// The connection in use.
+priv fn current(c: Core) -> Option<std.sync.Shared<Session>> { c.now.with { mut n => match n.session { .Some(s) => .Some(s.share()), .None => .None } } }
+
+// --- Calls ---
+
+/// The connection to the hub a job was ordered for. None when the window has moved on, or before it
+/// is connected.
+priv fn session_for(c: Core, hub: u64) -> std.sync.Shared<Session> fails { nova.ui.backend.CallError } {
+    if move current(c) is .Some(s) {
+        if s.with({ x => x.epoch }) == hub { return s }
+        session_release(move s)
+    }
+    fail .Unavailable
+}
+
+priv fn call_hub(c: Core, hub: u64, method: str, params: nova.protocol.RawJson, limit: std.time.Duration) -> nova.protocol.RawJson
+    needs { nova.client.ProviderCache } fails { nova.ui.backend.CallError } {
+    let s = session_for(c, hub)?
+    let ms = std.num.max<i64>(limit.ns / 1_000_000, 1).to_u64()
+    let (r, key) = s.with { x => (try x.client.call(method, params.text(), ms), x.cache_key.clone()) }
+    session_release(move s)
+    let json = match r {
+        .Ok(text) => text.clone(),
+        .Err(.Rpc(e)) => fail .Rpc { code: e.code.clone(), message: e.message.clone(), retryable: e.retryable },
+        .Err(e) => fail lost("$e"),
+    }
+    if json == "" { return nova.protocol.RawJson.none() }
+    let raw = nova.protocol.RawJson.parse(json) catch { _ => fail lost("$method: the hub's answer could not be read") }
+    if method == nova.protocol.METHOD_PROVIDER_LIST && (try raw.decode<nova.protocol.ProviderListResult>()) is .Ok(list) && list.providers.items.len() > 0 {
+        // For the next start. Not being able to keep them is no reason to fail.
+        let _ = try nova.client.ProviderCache.save(key, list.providers.items)
+    }
+    raw
+}
+
+priv fn download(c: Core, hub: u64, id: str, version: i64) -> nova.ui.backend.Download needs { Machine } fails { nova.ui.backend.CallError } {
+    let s = session_for(c, hub)?
+    let at = s.with { x => x.client.endpoint() }
+    session_release(move s)
+    let .Some(e) = at else { fail .Unavailable }
+    let (bytes, mime_type) = try { provide { http.Client.Reactor(nova.rpc.hub_http_config()) } { nova.client.visual_download(e, id, version)? } } catch {
+        nova.rpc.HubError.Status { op, status, message } => fail .Rpc { code: if status == 404 { "not_found" } else if status == 403 { "forbidden" } else if status == 401 { "unauthorized" } else { "internal" }, message: "$op: HTTP $status $message" },
+        err => fail lost("$err"),
+    }
+    nova.ui.backend.Download { bytes, mime_type }
+}
+
+// --- Changing the list ---
+
+priv fn switch_to(c: Core, id: str) needs { Audience, Machine, nova.client.HubStore, nova.client.ProviderCache } fails { nova.ui.backend.CallError } {
+    let want = trim(id)
+    if want == "" { fail lost("client: hub profile not found: empty hub id") }
+    let found = nova.client.HubStore.get(want) catch { e => fail lost("$e") }
+    if found is .None { found = nova.client.HubStore.resolve(want) catch { e => fail lost("$e") } }
+    let .Some(hub) = found else { fail lost("client: hub profile not found: $want") }
+    nova.client.HubStore.set_active(hub.id) catch { e => fail lost("$e") }
+    connect(c, hub, "", false, true)?
+}
+
+/// Reaches a hub with what the user gave, saves it, and does with it what they asked.
+priv fn add_hub(c: Core, p: nova.ui.backend.HubConnect) -> nova.ui.backend.HubProfile
+    needs { Audience, Machine, nova.client.HubStore, nova.client.ProviderCache } fails { nova.ui.backend.CallError } {
+    let address = nova.rpc.normalize_hub_address(p.address) catch { e => fail lost(e.message) }
+    let http = address.http.clone()
+    let got = if trim(p.pairing_code) != "" {
+        pair_with(http, p.pairing_code, p.name, p.token_header, c.options.label) catch { e => fail lost("$e") }
+    } else if trim(p.token) != "" {
+        verify(http, p.token, p.name, p.token_header) catch { e => fail lost("$e") }
+    } else { fail lost("enter a pairing code or bearer token") }
+    settle(c.turn.with { mut _t => try keep_hub(c, p, http, got) })?
+}
+
+priv fn keep_hub(c: Core, p: nova.ui.backend.HubConnect, http: str, got: Reached) -> nova.ui.backend.HubProfile
+    needs { Audience, Machine, nova.client.HubStore, nova.client.ProviderCache } fails { nova.ui.backend.CallError } {
+    let hub = got.profile.clone()
+    if saved_at(http) is .Some(old) {
+        hub.id = old.id.clone()
+        if hub.name == "" { hub.name = old.name.clone() }
+    }
+    let saved = nova.client.HubStore.save(hub, got.token) catch { e => fail lost("$e") }
+    if p.activate {
+        switch_to(c, saved.id)?
+        let latest = (nova.client.HubStore.get(saved.id) ?? .None) ?? saved.clone()
+        return view_of(c, latest, true)
+    }
+    if p.register_peer { add_machine(c, saved, got.token, p.transport) }
+    tell_hubs(c)
+    view_of(c, saved, false)
+}
+
+/// Makes a hub just saved a machine of the active hub too. The pairing code is spent, so it goes with
+/// the token that came of it.
+priv fn add_machine(c: Core, hub: nova.client.HubProfile, token: str, transport: nova.protocol.HostTransport) needs { Audience, nova.client.ProviderCache } {
+    let title: str = "Peer not registered"
+    let epoch = c.now.with { mut n => n.epoch }
+    let how: nova.protocol.HostTransport = if transport.text() != "" { transport.clone() } else {
+        let host = host_of(hub.address)
+        if std.text.lower(host).ends_with(".ts.net") || host.starts_with("100.") { .Tailscale } else { .Direct }
+    }
+    let p = nova.protocol.HostAddParams {
+        name: hub.name.clone(), kind: .Machine, transport: how, address: hub.address.clone(), http_url: hub.address.clone(), token: token.clone(), token_header: hub.token_header.clone(),
+    }
+    match try call_hub(c, epoch, nova.protocol.METHOD_HOST_ADD, nova.protocol.RawJson.of(p), std.time.seconds(20)) {
+        .Ok(raw) => if (try raw.decode<nova.protocol.Host>()) is .Ok(h) { Audience.tell(.HostAdded(h.clone())) },
+        .Err(.Unavailable) => Audience.tell(.Warn { title, body: "Saved as Hub only; active Hub is not connected to register peer." }),
+        .Err(e) => Audience.tell(.Warn { title, body: "Saved ${hub.name} as a Hub, but peer registration on active Hub failed: $e" }),
+    }
+}
+
+/// Reaches a hub without saving it or using up a pairing code.
+priv fn check_hub(p: nova.ui.backend.HubConnect) -> nova.ui.backend.HubProfile needs { Machine } fails { nova.ui.backend.CallError } {
+    let address = nova.rpc.normalize_hub_address(p.address) catch { e => fail lost(e.message) }
+    let http = address.http.clone()
+    let host = host_of(http)
+    let hub = if trim(p.token) != "" {
+        let got = verify(http, p.token, p.name, p.token_header) catch { e => fail lost("$e") }
+        got.profile.clone()
+    } else {
+        let h = probe(http, "") catch { e => fail lost("$e") }
+        nova.client.HubProfile { name: first_of([p.name.clone(), host.clone()]), host_id: h.host_id.clone(), platform: h.platform.clone(), arch: h.arch.clone(), version: h.version.clone() }
+    }
+    nova.ui.backend.HubProfile {
+        name: hub.name.clone(), kind: .Remote, address: http, token_header: hub.token_header.clone(), host_id: hub.host_id.clone(), hostname: host,
+        platform: hub.platform.clone(), arch: hub.arch.clone(), version: hub.version.clone(),
+    }
+}
+
+priv fn remove_hub(c: Core, raw: str) needs { Audience, Machine, nova.client.HubStore, nova.client.ProviderCache } fails { nova.ui.backend.CallError } {
+    let id = trim(raw)
+    let was_active = c.now.with({ mut n => n.hub.id == id }) || ((try nova.client.HubStore.active()) is .Ok(p) && p.id == id)
+    nova.client.HubStore.delete(id) catch { e => fail lost("$e") }
+    if was_active { switch_to(c, nova.client.LOCAL_HUB_ID)? } else { tell_hubs(c) }
+}
