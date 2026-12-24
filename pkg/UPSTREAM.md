@@ -7,6 +7,10 @@ They live at the path upstream uses so their manifests need no edits. Every loca
 
 New files are ours alone; "hook" marks an edit to an upstream file to carry over on a rebase.
 
+### http: taking a WebSocket client apart
+
+- Hook, `http/client/ws_client.blood`: `WsConn.into_parts` and the private `socket_into_duplex`, at the end of the file. `app/rpc` needs the transport, the protocol state and the events already decoded to watch the socket together with a `std.sys.Waker` in one poller.
+
 ### ui: right and middle mouse buttons (macOS)
 
 - New: `ui/context.blood` (`View.on_context`, `View.on_middle_click`), `ui/context_tests.blood`, `ui/mac/pointer_mac.inc`, `ui/mac/nova_smoke_mac.m`, `ui/nova_mac_tests.blood`.
@@ -43,6 +47,13 @@ Backported from upstream `origin/dev` (`7d6d509`), same fields, defaults and wir
 
 - New: `ui/slab/wrap.blood` (`View.wrap`), `ui/wrap_tests.blood`.
 - Hook: `Kind.Wrap` in `ui/slab/slab.blood`; one arm in each pass of `ui/slab/layout.blood`; the kind lists in `ui/a11y.blood` and `ui/slab/memo_layout.blood`.
+
+### ui: names, placeholders, eased turns and the ellipsis
+
+- New: `ui/ease.blood` (`Bezier`), `ui/naming_tests.blood`.
+- Hook: `View.name` and `View.placeholder` in `ui/view.blood`, over `Mark.name` and `Mark.hint`; read in `ui/a11y.blood`, `ui/gpu/encode.blood` (`field_hint`) and `ui/slab/memo.blood`.
+- Hook: `Drift.Turn` in `ui/canvas.blood`.
+- Hook, `ui/mac/metal_mac.m`: text ends in an ellipsis past `UI_TRUNCATE_SLACK` (0.05 pt), not a whole point.
 
 ### Known upstream test failure here
 

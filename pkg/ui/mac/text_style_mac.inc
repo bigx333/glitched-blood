@@ -12,6 +12,10 @@
 #define UI_TEXT_KEY_NEGATIVE (1024u << 8)
 #define UI_RUN_UNTRIMMED     0x80000000u
 
+// Text wider than its box by more than this ends in an ellipsis. It covers the rounding of a hugged
+// width; upstream allows a whole point.
+#define UI_TRUNCATE_SLACK    0.05
+
 static inline uint32_t run_style_bits(const TextRun *tr) {
     if ((tr->align & (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) != (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) return 0u;
     uint32_t lane = 0u;

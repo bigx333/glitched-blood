@@ -178,7 +178,7 @@ static UiShaderText *shader_text(UiMetal *m, UiShaderLane *lane, const ImageInst
     if (str) CFRelease(str);
     if (!line) { CFRelease(font); return nil; }
     double tw = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
-    if (tw > (double)run.rect[2] + 1.0 && run.rect[2] > 20.0f) {
+    if (tw > (double)run.rect[2] + UI_TRUNCATE_SLACK && run.rect[2] > 20.0f) {
         CTLineRef cut = copy_truncated(m, NULL, line, font, run.rect[2], &tw);
         if (cut) { CFRelease(line); line = cut; }
     }

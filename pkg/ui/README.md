@@ -140,6 +140,7 @@ With `col_rev` and `row_rev`, change `rev` whenever anything inside changes, inc
 | `v.button(key, label, msg)` | a button that sends `msg` |
 | `v.toggle(key, label, checked, on_toggle)` | an on/off button. `on_toggle` is a plain function; `v.toggle_on` takes a closure. |
 | `v.field(key, label, value, spec, send)` | a single-line text field. `spec` is a `ui.FieldSpec`, and `send` turns the new text into a message. |
+| `v.placeholder(text, color)` | right after a field: what it shows while empty, in place of its label |
 | `v.text_field(key, label, field, spec, send)` | a text field that keeps a `ui.TextField` with undo and selection. `send` gets a `ui.FieldChange`. |
 | `v.editor(key, label, doc, owner)` | a multi-line editor over a `ui.SharedDocument` |
 | `v.image(key, size, image)`, `v.icon(key, name, size, spec)` | an image or an icon |
@@ -225,6 +226,10 @@ ui.kit.button(mut v, "save", "Save", ui.kit.ButtonStyle { kind: .Primary }, .Dar
 ```
 
 It also has accordions, avatars, badges, cards, checkboxes, dialogs, dividers, drawers, menus, popovers, progress bars and meters, radio groups, segmented controls, selects, skeletons, sliders, spinners, tabs, toasts and tooltips.
+
+## Screen readers
+
+Text and buttons speak their own text and a field its label. `v.name(text)` names anything else, such as a row of icons or an image, and `v.describe(flags, value)` adds a value and state such as `ui.CHECKED`. Like `v.on_click`, both go first inside a container or right after a node.
 
 ## Commands
 

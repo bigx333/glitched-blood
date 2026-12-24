@@ -3247,7 +3247,7 @@ static bool try_emit_fast_single_line(
         CTFontRef rf = NULL;
         if (!cp_glyph_lookup(m, font, font_id, has_color, tr->face >= FACE_USER, cp, &entry, &rf)) return false;
         double tw = (double)entry.advance;
-        if (!self_clipped_scroll && tw > (double)tr->rect[2] + 1.0 && tr->rect[2] > 20.0f) return false;
+        if (!self_clipped_scroll && tw > (double)tr->rect[2] + UI_TRUNCATE_SLACK && tr->rect[2] > 20.0f) return false;
         float ox = 0.0f, by = 0.0f;
         single_line_origin(tr, trim_cap, al, tw, asc, desc, cap, &ox, &by);
         *out_ok = emit_glyph_inst(m, rf, entry.res_font_id, entry.single_bin != 0u, false, entry.glyph,
@@ -3276,7 +3276,7 @@ static bool try_emit_fast_single_line(
             pen += (double)entry.advance;
             single_bin = entry.single_bin != 0u;
         }
-        if (!self_clipped_scroll && pen > (double)tr->rect[2] + 1.0 && tr->rect[2] > 20.0f) return false;
+        if (!self_clipped_scroll && pen > (double)tr->rect[2] + UI_TRUNCATE_SLACK && tr->rect[2] > 20.0f) return false;
         float ox = 0.0f, by = 0.0f;
         single_line_origin(tr, trim_cap, al, pen, asc, desc, cap, &ox, &by);
         float gy_px = by * sc;
@@ -3826,7 +3826,7 @@ static bool shape_runs_to_glyphs(
             CTLineRef line = copy_label(m, font, tr, text_bytes + tr->byte_off, &tw, &slot);
             if (line) {
                 CTLineRef draw_line = line;
-                if (!self_clipped_scroll && tw > tr->rect[2] + 1.0 && tr->rect[2] > 20.0) {
+                if (!self_clipped_scroll && tw > tr->rect[2] + UI_TRUNCATE_SLACK && tr->rect[2] > 20.0) {
                     double cut_w = tw;
                     CTLineRef trunc = copy_truncated(m, slot, line, font, tr->rect[2], &cut_w);
                     if (trunc) { draw_line = trunc; tw = cut_w; }
