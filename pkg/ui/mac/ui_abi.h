@@ -53,6 +53,14 @@ uint32_t blood_mac_register_material(uint64_t host, uint32_t slot, const char *m
 // UI_RENDER_* bits (mac/paint_mac.inc) for one window, or with host 0 for those opened later.
 uint64_t blood_ui_set_render_options(uint64_t host, uint64_t bits);
 uint64_t blood_ui_set_face_smoothing(uint64_t face, uint64_t on);
+// The app and its windows on the desktop (mac/app_mac.inc, app_host.blood).
+uint64_t blood_ui_set_window_chrome(uint64_t host, const float *v, uint64_t n);
+uint64_t blood_ui_set_app_menu(const uint8_t *packet, uint64_t len);
+uint64_t blood_ui_set_tray(const uint8_t *packet, uint64_t len);
+uint64_t blood_ui_first_instance(const uint8_t *name, uint64_t name_len, const uint8_t *args, uint64_t args_len);
+uint64_t blood_ui_activate_app(void);
+int32_t  blood_ui_app_event_fd(void);
+uint64_t blood_ui_app_event_next(uint8_t *out, uint64_t cap);
 // App shaders (mac/shader_mac.inc): 0, or 1 plus the length of the message in `err`.
 uint64_t blood_ui_shader_set(uint64_t slot, const uint8_t *msl, uint64_t len, uint8_t *err, uint64_t cap);
 

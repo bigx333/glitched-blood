@@ -5,8 +5,10 @@
 #endif
 #import <Cocoa/Cocoa.h>
 #include <math.h>
+#include <objc/runtime.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include "ui_abi.h"
 #include "../ui_clips.h"
 
@@ -206,6 +208,186 @@ static bool check_text_style(void) {
     return true;
 }
 
+// ---- The app and its windows ------------------------------------------------------------------
+
+static int g_drags, g_zooms;
+
+// Stands in for NSWindow's, which would ask the window server to follow a mouse nobody pressed.
+@interface NSWindow (NovaSmoke)
+- (void)novaDrag:(NSEvent *)e;
+- (void)novaZoom:(id)sender;
+@end
+@implementation NSWindow (NovaSmoke)
+- (void)novaDrag:(NSEvent *)e { (void)e; g_drags++; }
+- (void)novaZoom:(id)sender { (void)sender; g_zooms++; }
+@end
+
+// A left press as AppKit hands it to the view: it gives a hidden window none.
+static void press(uint64_t host, double x, double y, NSInteger clicks) {
+    NSView *mv = metal_view_of(host);
+    [mv mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:[mv convertPoint:NSMakePoint(x, y) toView:nil]
+        modifierFlags:0 timestamp:0 windowNumber:mv.window.windowNumber context:nil eventNumber:0 clickCount:clicks pressure:1]];
+}
+
+typedef struct { uint32_t kind, count; uint64_t host; double num[6]; char text[4][256]; } AppEvent;
+
+// Runs the main loop until an event of `kind` comes, for two seconds at most.
+static bool next_app_event(uint32_t kind, AppEvent *out) {
+    uint8_t buf[4096];
+    for (int i = 0; i < 100; i++) {
+        uint64_t n;
+        while ((n = blood_ui_app_event_next(buf, sizeof(buf))) != 0u) {
+            memset(out, 0, sizeof(*out));
+            memcpy(out, buf, 64);
+            const uint8_t *at = buf + 64;
+            for (uint32_t k = 0; k < out->count && k < 4u; k++) {
+                uint32_t len;
+                memcpy(&len, at, 4);
+                memcpy(out->text[k], at + 4, MIN(len, 255u));
+                at += 4 + len;
+            }
+            if (out->kind == kind) return true;
+        }
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
+    }
+    return false;
+}
+
+static void put_u32(NSMutableData *d, uint32_t x) { [d appendBytes:&x length:4]; }
+static void put_text(NSMutableData *d, const char *s) { put_u32(d, (uint32_t)strlen(s)); [d appendBytes:s length:strlen(s)]; }
+static void put_item(NSMutableData *d, const char *ident, const char *label, const char *keys, uint32_t flags) {
+    put_u32(d, 0); put_u32(d, flags);
+    put_text(d, ident); put_text(d, label); put_text(d, keys); put_text(d, "");
+}
+
+static ImageInst place(float kind, uint32_t tag, float x, float y, float w, float h) {
+    return (ImageInst){ .rect = { x, y, w, h }, .clip = { x, y, w, h }, .uv = { kind }, .image = 0x20000000u | tag, .flags = 2u };
+}
+
+static NSPoint light_at(NSWindow *win, NSWindowButton which) {
+    NSView *b = [win standardWindowButton:which];
+    NSRect r = [b convertRect:b.bounds toView:nil];
+    return NSMakePoint(r.origin.x, win.frame.size.height - NSMaxY(r));
+}
+
+@interface NovaDrag : NSObject
+@property(nonatomic) NSPasteboard *draggingPasteboard;
+@property(nonatomic) NSPoint draggingLocation;
+@end
+@implementation NovaDrag
+@end
+
+static bool check_app(const char *self_path) {
+    method_exchangeImplementations(class_getInstanceMethod(NSWindow.class, @selector(performWindowDragWithEvent:)),
+                                   class_getInstanceMethod(NSWindow.class, @selector(novaDrag:)));
+    method_exchangeImplementations(class_getInstanceMethod(NSWindow.class, @selector(performZoom:)),
+                                   class_getInstanceMethod(NSWindow.class, @selector(novaZoom:)));
+    AppEvent ev;
+    CHECK(blood_ui_app_event_fd() >= 0, "event fd");
+    NSRect screen = NSScreen.mainScreen.visibleFrame;
+    float chrome[13] = { 1, 14, 13, 1, 0.05f, 0.05f, 0.06f, 1, (float)screen.origin.x + 40, (float)screen.origin.y + 40, 640, 420, 0 };
+    CHECK(blood_ui_set_window_chrome(0, chrome, 13) == 1u, "default chrome");
+    uint64_t host = open_hidden(500, 300);
+    CHECK(host != 0u, "open");
+    NSWindow *win = window_of(host);
+    CHECK(NSEqualRects(win.frame, NSMakeRect(screen.origin.x + 40, screen.origin.y + 40, 640, 420)), "frame %s", NSStringFromRect(win.frame).UTF8String);
+    NSPoint at = light_at(win, NSWindowCloseButton);
+    CHECK(fabs(at.x - 14) < 0.01 && fabs(at.y - 13) < 0.01, "close button at %.1f,%.1f", at.x, at.y);
+    double gap = light_at(win, NSWindowMiniaturizeButton).x - at.x;
+    [win setFrame:NSMakeRect(screen.origin.x + 60, screen.origin.y + 50, 700, 460) display:YES];
+    win.title = @"another";
+    CHECK(next_app_event(5, &ev), "frame event");
+    CHECK(ev.host == host && ev.num[0] == screen.origin.x + 60 && ev.num[2] == 700 && ev.num[3] == 460 && ev.num[5] == 0, "told frame");
+    at = light_at(win, NSWindowCloseButton);
+    CHECK(fabs(at.x - 14) < 0.01 && fabs(at.y - 13) < 0.01, "close button after resizing at %.1f,%.1f", at.x, at.y);
+    CHECK(fabs(light_at(win, NSWindowZoomButton).x - at.x - 2 * gap) < 0.01, "zoom button");
+    // A second window takes the buttons but not the frame, and a frame off every screen is centered.
+    uint64_t other = open_hidden(500, 300);
+    CHECK(window_of(other).frame.size.width == 500, "second window's width %.0f", window_of(other).frame.size.width);
+    chrome[8] = -90000;
+    CHECK(blood_ui_set_window_chrome(other, chrome, 13) == 1u && NSIntersectsRect(window_of(other).frame, screen), "off screen");
+    blood_ui_close(other);
+
+    // A press on the bar drags the window, on the control over it is a click, and below neither.
+    drain(host);
+    ImageInst places[3] = { place(1, 0, 0, 0, 700, 40), place(2, 0, 100, 0, 60, 40), place(3, 7, 0, 100, 200, 50) };
+    QuadInst paper = { .rect = { 0, 0, 700, 460 }, .fill = { 1, 1, 1, 1 } };
+    (void)blood_ui_present_frame(host, &paper, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, places, 3, NULL, 0, 0, 0);
+    HostEvent got[8];
+    press(host, 300, 20, 1);
+    uint32_t n = collect_pointer(host, got, 8);
+    CHECK(g_drags == 1 && n == 2u && got[0].kind == 4u && got[1].kind == 5u && got[1].a == 300 * 16, "drag: %d, %u events", g_drags, n);
+    press(host, 120, 20, 1);
+    press(host, 300, 60, 1);
+    n = collect_pointer(host, got, 8);
+    CHECK(g_drags == 1 && n == 2u && got[1].kind == 4u, "control and below: %d, %u events", g_drags, n);
+    press(host, 300, 20, 2);
+    (void)collect_pointer(host, got, 8);
+    CHECK(g_drags == 1 && g_zooms <= 1, "double click");
+
+    // Files over the place that takes them, then dropped.
+    NovaDrag *drag = [NovaDrag new];
+    drag.draggingPasteboard = [NSPasteboard pasteboardWithUniqueName];
+    [drag.draggingPasteboard writeObjects:@[[NSURL fileURLWithPath:@"/tmp/one two.txt"], [NSURL fileURLWithPath:@"/tmp/b.png"]]];
+    NSView *mv = metal_view_of(host);
+    CHECK([mv.registeredDraggedTypes containsObject:NSPasteboardTypeFileURL], "registered");
+    drag.draggingLocation = [mv convertPoint:NSMakePoint(50, 60) toView:nil];
+    CHECK([mv draggingEntered:(id)drag] == NSDragOperationNone, "outside");
+    drag.draggingLocation = [mv convertPoint:NSMakePoint(50, 120) toView:nil];
+    CHECK([mv draggingUpdated:(id)drag] == NSDragOperationCopy, "inside");
+    CHECK(next_app_event(6, &ev) && ev.num[0] == 7, "files over");
+    CHECK([mv performDragOperation:(id)drag], "drop");
+    CHECK(next_app_event(7, &ev) && ev.num[0] == 7 && ev.num[2] == 120 && ev.count == 2u, "dropped");
+    CHECK(strcmp(ev.text[0], "/tmp/one two.txt") == 0 && strcmp(ev.text[1], "/tmp/b.png") == 0, "paths %s, %s", ev.text[0], ev.text[1]);
+    [drag.draggingPasteboard releaseGlobally];
+
+    // The menu bar: a shortcut picks an item, one that is off does nothing.
+    NSMutableData *bar = [NSMutableData data];
+    put_u32(bar, 4);
+    put_u32(bar, 3); put_u32(bar, 0);
+    put_u32(bar, 2); put_u32(bar, 0); put_text(bar, "File"); put_u32(bar, 3);
+    put_item(bar, "file.new", "New", "cmd+n", 0);
+    put_u32(bar, 1); put_u32(bar, 0);
+    put_item(bar, "file.reopen", "Reopen", "cmd+shift+t", 2);
+    put_u32(bar, 4); put_u32(bar, 0);
+    put_u32(bar, 5); put_u32(bar, 0);
+    CHECK(blood_ui_set_app_menu(bar.bytes, bar.length) == 1u, "menu");
+    CHECK(blood_ui_set_app_menu(bar.bytes, bar.length - 9u) == 0u, "cut packet");
+    CHECK(NSApp.mainMenu.itemArray.count == 4u && [NSApp.mainMenu.itemArray[1].submenu.itemArray[2] state] == NSControlStateValueOn, "menu items");
+    for (int i = 0; i < 2; i++) {
+        NSEvent *key = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:NSEventModifierFlagCommand | (i ? NSEventModifierFlagShift : 0) timestamp:0 windowNumber:win.windowNumber
+            context:nil characters:i ? @"T" : @"n" charactersIgnoringModifiers:i ? @"T" : @"n" isARepeat:NO keyCode:i ? 17 : 45];
+        [NSApp postEvent:key atStart:NO];
+        drain(host);
+        CHECK(next_app_event(1, &ev) && strcmp(ev.text[0], i ? "file.reopen" : "file.new") == 0, "picked %s", ev.text[0]);
+    }
+
+    [(id<NSApplicationDelegate>)NSApp.delegate application:NSApp openURLs:@[[NSURL URLWithString:@"nova://thread/42"]]];
+    CHECK(next_app_event(2, &ev) && strcmp(ev.text[0], "nova://thread/42") == 0, "url %s", ev.text[0]);
+
+    // Another process asks for the name this one has.
+    char name[64];
+    snprintf(name, sizeof(name), "nova-smoke-%d", getpid());
+    CHECK(blood_ui_first_instance((const uint8_t *)name, strlen(name), NULL, 0) == 1u, "first");
+    NSTask *second = [NSTask launchedTaskWithExecutableURL:[NSURL fileURLWithPath:@(self_path)]
+        arguments:@[@"--second", @(name)] error:nil terminationHandler:nil];
+    CHECK(next_app_event(3, &ev) && ev.count == 2u && strcmp(ev.text[1], "nova://thread/7") == 0, "second instance");
+    [second waitUntilExit];
+    CHECK(second.terminationStatus == 0, "second instance's answer");
+    blood_ui_close(host);
+    printf("app=ok ");
+    return true;
+}
+
+static int second_instance(const char *name) {
+    NSMutableData *args = [NSMutableData data];
+    put_u32(args, 2);
+    put_text(args, "nova");
+    put_text(args, "nova://thread/7");
+    return blood_ui_first_instance((const uint8_t *)name, strlen(name), args.bytes, args.length) == 0u ? 0 : 1;
+}
+
 // nova_smoke --measure FONT_FILE SIZE KEY TEXT: a width by hand, in a registered face.
 static int measure_file(char **argv) {
     uint64_t host = blood_ui_open(100, 100, (const uint8_t *)"m", 1, UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON);
@@ -218,10 +400,12 @@ static int measure_file(char **argv) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc == 6 && strcmp(argv[1], "--measure") == 0) return measure_file(argv + 2);
+        if (argc == 3 && strcmp(argv[1], "--second") == 0) return second_instance(argv[2]);
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         bool ok = check_pointer();
         ok = check_text_style() && ok;
+        ok = check_app(argv[0]) && ok;
         printf("done=%d\n", ok);
         return ok ? 0 : 1;
     }

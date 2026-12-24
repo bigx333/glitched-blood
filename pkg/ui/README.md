@@ -216,6 +216,18 @@ page.show(mut v, "page", .Fill, .Fill)
 
 `show` goes in `draw`. A page follows its node's place, clip, corners, opacity and scale, and leaves the window in a frame that doesn't show it, keeping its state until `close`. It covers what the window draws around it; `Style.overlay` content covers the page, and a page inside an overlay goes on top. What pages do arrives through `ui.webview.next_event()`: declare `sh.fd(ui.webview.event_fd(), .Pages)` and read until it has none. `eval`, `snapshot` and requests for the app's own `schemes` are answered there too.
 
+## The window and the desktop
+
+On macOS, [`app_host.blood`](app_host.blood) (`needs { ui.AppHost }`) covers what surrounds the content. Before the first window opens:
+
+```blood
+if !ui.first_instance("com.example.app", args) { return 0 }
+ui.set_window_chrome(ui.WindowChrome { buttons_at: .Some((14.0, 13.0)), background: .Some(t.bg), frame: saved })
+ui.set_app_menu([.Role { role: .App }, .Submenu { label: "File", items: [.Item { id: "new", label: "New", keys: "cmd+n" }] }, .Role { role: .Edit }])
+```
+
+In `draw`, `v.window_drag()` makes a box move the window except where a control lies over it, and `v.drop_files(tag)` lets files be dropped on one. `ui.next_app_event()` tells picked menu items, opened links, a second launch, coming to the front, frames to save and dropped files: declare `sh.fd(ui.app_event_fd(), .AppEvents)` and read until it has none. `ui.set_tray` puts an icon and menu in the menu bar.
+
 ## Clicks and keys
 
 `v.on_click(msg)` makes the preceding leaf or container clickable, by pointer and by keyboard. Call it either first inside a container or immediately after the container closes to make the whole container clickable. `v.key(key, mods, msg)` adds a shortcut.

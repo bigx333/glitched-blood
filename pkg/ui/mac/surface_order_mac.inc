@@ -15,3 +15,7 @@ static NSView *surface_top_below_overlay(NSView *root) {
     for (NSView *v in root.subviews) if (!surface_is_overlay(v)) top = v;
     return top;
 }
+
+// app_mac.inc
+static bool app_owns_drag(uint64_t handle);
+static bool app_mouse_down(uint64_t handle, NSEvent *e);

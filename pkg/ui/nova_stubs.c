@@ -16,3 +16,15 @@ uint64_t blood_ui_set_render_options(uint64_t host, uint64_t bits) {
     (void)host; (void)bits;
     return 0;
 }
+
+uint64_t blood_ui_set_window_chrome(uint64_t host, const float *v, uint64_t n) { (void)host; (void)v; (void)n; return 0; }
+uint64_t blood_ui_set_app_menu(const uint8_t *packet, uint64_t len) { (void)packet; (void)len; return 0; }
+uint64_t blood_ui_set_tray(const uint8_t *packet, uint64_t len) { (void)packet; (void)len; return 0; }
+// With nothing to tell the other process, every one is the first.
+uint64_t blood_ui_first_instance(const uint8_t *name, uint64_t name_len, const uint8_t *args, uint64_t args_len) {
+    (void)name; (void)name_len; (void)args; (void)args_len;
+    return 1;
+}
+uint64_t blood_ui_activate_app(void) { return 0; }
+int32_t blood_ui_app_event_fd(void) { return -1; }
+uint64_t blood_ui_app_event_next(uint8_t *out, uint64_t cap) { (void)out; (void)cap; return 0; }

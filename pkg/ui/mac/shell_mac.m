@@ -85,7 +85,10 @@ typedef struct HotkeySlot {
     EventHotKeyRef ref;
 } HotkeySlot;
 
+@class UiAppWindow;
+
 typedef struct MacShell {
+    UiAppWindow       *app; // Its chrome, regions and frame (app_mac.inc).
     bool               headless;
     bool               custom_headless;
     const char        *png_path;
@@ -1393,7 +1396,10 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
 }
 #endif
 
+- (BOOL)mouseDownCanMoveWindow { return app_owns_drag(self.shellHandle) ? NO : [super mouseDownCanMoveWindow]; }
+
 - (void)mouseDown:(NSEvent *)e {
+    if (app_mouse_down(self.shellHandle, e)) return;
     {
         BORROW_SHELL(s, self.shellHandle);
         if (s && !s->is_panel) {
@@ -1409,7 +1415,8 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
             });
         }
     }
-    [super mouseDown:e];
+    // Left to AppKit, a press on a control in the title bar strip would drag the window.
+    if (!app_owns_drag(self.shellHandle)) [super mouseDown:e];
 }
 
 - (void)updateTrackingAreas {
@@ -2078,6 +2085,7 @@ static void detach_appkit(MacShell *s) {
     s->overlay_metal_view = nil;
     s->left_drag_sibling = nil;
     s->pointer_on_sibling = false;
+    s->app = nil;
     s->metal_view = nil;
     s->vibrancy = nil;
     s->content_bg = nil;
@@ -2224,6 +2232,8 @@ static void ensure_app_initialized(NSString *title) {
     }
     g_app_inited = true;
 }
+
+#include "app_mac.inc"
 
 static NSWindowLevel ns_window_level(uint64_t level) {
     switch (level) {
@@ -2498,6 +2508,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             }
         }
     }
+    @autoreleasepool { app_window_opened(s); }
     if (!start_hidden) blood_ui_set_visible(handle, 1);
     return handle;
 }
@@ -3419,7 +3430,8 @@ uint64_t blood_ui_present_frame(
     if (!offscreen_only && !s->headless) {
         if (on_main) {
             @autoreleasepool {
-                shell_place_surfaces(s, images + img_n, all_images - img_n);
+                shell_place_views(s, images + img_n, all_images - img_n);
+                shell_place_regions(s, images + img_n, all_images - img_n);
                 bool has_sib = shell_has_sibling_above_metal(s);
                 bool want_ov = has_sib && (shell_overlay_has_hits(s)
                     || frame_has_overlay(quads, qn, tris, tn, icons, ic_n, runs, rn, strokes, sn, images, img_n));

@@ -7,6 +7,7 @@
 
 #define UI_IMAGE_SURFACE      0x20000000u
 #define UI_SURFACE_CLIP_RADII 1u
+#define UI_SURFACE_REGION     2u // A place of app_mac.inc: `image` holds its tag, `uv[0]` its kind.
 #define UI_SURFACE_CAP        256u
 
 static _Atomic(UiSurfacePlacer) g_surface_placer;
@@ -21,7 +22,23 @@ static uint32_t surface_split(const ImageInst *images, uint32_t n) {
     return n;
 }
 
-static void shell_place_surfaces(MacShell *s, const ImageInst *at, uint32_t n) {
+static void shell_place_regions(MacShell *s, const ImageInst *at, uint32_t n) {
+    if (s->is_panel || !s->metal_view) return;
+    NSMutableData *regions = nil;
+    double scale = s->ui_scale > 0.0f ? (double)s->ui_scale : 1.0;
+    for (uint32_t i = 0u; i < n; i++) {
+        if ((at[i].flags & UI_SURFACE_REGION) == 0u) continue;
+        AppRegion r = {
+            .rect = NSMakeRect(at[i].rect[0] * scale, at[i].rect[1] * scale, at[i].rect[2] * scale, at[i].rect[3] * scale),
+            .kind = (uint32_t)at[i].uv[0], .tag = at[i].image & ~0xE0000000u, .overlay = (at[i].flags & 4u) != 0u,
+        };
+        if (!regions) regions = [NSMutableData data];
+        [regions appendBytes:&r length:sizeof(r)];
+    }
+    app_set_regions(s, regions);
+}
+
+static void shell_place_views(MacShell *s, const ImageInst *at, uint32_t n) {
     UiSurfacePlacer place = atomic_load(&g_surface_placer);
     NSView *root = s->window.contentView;
     if (!place || !root || !s->metal_view) return;
@@ -31,6 +48,7 @@ static void shell_place_surfaces(MacShell *s, const ImageInst *at, uint32_t n) {
     uint32_t m = 0u;
     for (uint32_t i = 0u; i < n && m < UI_SURFACE_CAP; i++) {
         const ImageInst *in = &at[i];
+        if ((in->flags & UI_SURFACE_REGION) != 0u) continue;
         if ((in->flags & UI_SURFACE_CLIP_RADII) != 0u) {
             if (m > 0u) for (int c = 0; c < 4; c++) out[m - 1u].clip_radii[c] = (float)(in->uv[c] * k);
             continue;

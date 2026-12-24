@@ -70,8 +70,15 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 
 - New package `ui/webview/` (`ui.webview`), `ui/examples/nova/pages.blood`, `ui/mac/ui_surface.h`, `ui/mac/surface_mac.inc`, `ui/mac/surface_order_mac.inc`, `ui/gpu/surface_images.blood`.
 - A frame carries its `View.surface` placements as its last images, marked by bit 29 of `image`. `blood_ui_present_frame` cuts them off before anything counts or draws images and hands them to the package that registered with `UiSurfaceHost`. No host ABI struct, `WindowHost` call or run loop changed.
-- Hook, `ui/mac/shell_mac.m`: the includes; `surface_split` and `shell_place_surfaces` in `blood_ui_present_frame`; `surface_top_below_overlay` in `sync_overlay_metal_view_in` and `surface_is_overlay` in `shell_overlay_blocks_view`, so a page inside an overlay stays above it; the wheel branch asks `surface_passes_wheel`.
+- Hook, `ui/mac/shell_mac.m`: the includes; `surface_split` and `shell_place_views` in `blood_ui_present_frame`; `surface_top_below_overlay` in `sync_overlay_metal_view_in` and `surface_is_overlay` in `shell_overlay_blocks_view`, so a page inside an overlay stays above it; the wheel branch asks `surface_passes_wheel`.
 - Hook, Blood: `SurfacePlacement.opacity` and `scale` in `ui/window/surface.blood`; `emit_surfaces` at the end of `encode_gpu`, and room for it in `reserve`.
+
+### ui: window chrome, menus, status item, links, dropped files, single instance (macOS)
+
+- New: `ui/app_host.blood` (`AppHost`), `ui/app_host_tests.blood`, `ui/mac/app_mac.inc`; `check_app` in `ui/mac/nova_smoke_mac.m`; the calls in `ui/nova_stubs.c`.
+- Places that drag the window or take files travel in the frame as surfaces do, with `UI_SURFACE_REGION` in `flags` (`emit_places` in `ui/gpu/surface_images.blood`).
+- Hook, `ui/mac/shell_mac.m`: `MacShell.app`; `UiMetalView` asks `app_mouse_down` first, doesn't pass a press on to AppKit's title bar when the app has drag places, and answers `mouseDownCanMoveWindow`; `app_window_opened` at the end of `blood_ui_open`; `shell_place_regions` in `blood_ui_present_frame`; the include after the menus, whose `g_edit_menu` and `g_close_menu_item` an app's menu bar replaces.
+- Hook, Blood: `Mark.place` in `ui/view.blood`, read in `ui/a11y.blood` and `ui/slab/memo.blood`; `is_clickable` is no longer private.
 
 ### ui.app: other packages may depend on it
 
