@@ -1,0 +1,142 @@
+# app/ui
+
+The desktop window. One package per area, joined by `window`:
+
+| Package | What it is |
+|---|---|
+| `backend` | The services jobs use: `Backend` (calls to the hub), `Desk` (the Mac), `Hubs`. `Backend.Memory` scripts them in tests |
+| `state` | `AppState`: what more than one area reads, and the rules that keep it right |
+| `shell`, `tile`, `composer`, `thread`, `visuals`, `panes`, `pages`, `settings` | The areas |
+| `window` | `Root`: every area's state, message and job in one; where each view goes; the loop and its worker threads |
+| `fixture`, `demo` | The original gallery's data, and the window over it without a hub |
+| `usage`, `wind` | Drawing used by areas, without state of its own |
+
+## An area
+
+`<area>/area.blood` has the same names everywhere, which is all `window` knows:
+
+| Name | |
+|---|---|
+| `Msg` | What the area's controls send and its jobs return |
+| `Job` | Work off the UI thread |
+| `State` | What only this area reads |
+| `on(app, s, msg, cx)` | Handles a message. The only place that changes state. Never blocks |
+| `hear(app, s, event, cx)` | Hears an `Event` another area told |
+| `sync(app, s, cx)` | Runs after every message: loads what came into view. Keep it cheap: compare `app.rev([...])` with the last one seen |
+| `next_frame(app, s, now_ns)` | When the area next moves by itself. `.None` at rest, so the window sleeps |
+| `run(job)` | Does a job on a worker thread and returns a message |
+
+Views are plain functions in the area's other files: `draw(app, s, t, …, mut v: ui.View<Msg>)`. They read, and never change anything.
+
+Add a file per screen, with a `Msg`, `State` and `Job` of its own when it's large, and nest them: `Msg.Pulls(pulls.Msg)`.
+
+## Add something
+
+The Threads page gets a filter, and a button that archives a thread. In `pages/area.blood`:
+
+```blood
+pub enum Msg { …, Filter(str), Archive(str), Archived { id: str, reply: Result<nova.protocol.Thread, nova.ui.backend.CallError> } }
+pub enum Job { …, Archive(str) }
+pub struct State { …, pub filter: str = "" }
+
+// in `on`
+.Filter(text) => s.filter = text.clone(),
+.Archive(id) => cx.run(.Archive(id.clone())),
+.Archived { reply, .. } => if reply is .Err(e) { let _ = app.toast(.Error, "Could not archive the thread", "$e") },
+
+// in `run`
+.Archive(id) => {
+    let reply: Result<nova.protocol.Thread, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_THREAD_ARCHIVE, …, nova.ui.backend.default_limit())
+    .Archived { id, reply }
+}
+```
+
+In the view:
+
+```blood
+t.field(mut v, "filter", s.filter, .{ label: "Filter threads", placeholder: "Filter threads..." }) { move text => .Filter(move text) }
+t.button(mut v, "archive", .{ label: "Archive" }, .Archive(th.id.clone()))
+```
+
+Nothing changes in `window`. `thread/area.blood` is a complete small example with a job.
+
+- **Shared or local?** State that another area reads goes in `AppState`, with a function there that changes it and calls `app.touch(.Domain)`. Everything else stays in the area's `State`.
+- **Callbacks.** Where the original kept a function in its state (`OnConfirm`, `OnAction`, `RetryFn`), put an `Event` there: `app.ask(Modal { …, confirm: .DeleteThreads(ids) })`. When the user says yes, every area hears it. `app.tell(event)` tells the other areas something directly.
+- **Shared calls** (send, launch, rename, preferences) are `nova.ui.state.Job`s, ordered with `app.order(…)`.
+- **Hub switches.** A reply from the hub before is dropped. `cx.run_any_hub` delivers it anyway; use it only for what isn't about the hub.
+- **The Mac.** Add a function to `Desk` rather than calling an API from a view or `on`.
+- **Focus.** `cx.cmds.focus(id)`. `nova.ui.state.place(…)` and `app.pane_place(…)` give the ID an area's keys start from. A control not drawn yet gets the focus once it is.
+- **Shortcuts** go in `state/shortcuts.blood` and `shell/shortcuts.blood`. A dialog over the window turns off keys declared below it, so `window` declares these above everything.
+- **Clock.** `app.now` is the wall clock, for ages; `t.now_ns` is for motion. Nothing else reads a clock.
+- **Look.** `t` carries the colors, reduced motion and, in pictures, a frozen clock. Switching light and dark is only a different `t`.
+
+## Speed
+
+- Long lists must be virtual (`v.list`). Laying out all of a 2,000-message chat took 168 ms a frame; the last 30 messages, about 6 ms on a machine under heavy load.
+- `v.col_rev(key, app.rev([.Threads]), box)` keeps a subtree until what it reads changes. Memos inside an area run uncached, because areas draw in a scope: only a memo around the whole scope, in `window/draw.blood`, works. Measured, that saves about 0.1 ms per keystroke and nothing per frame, so there are none yet.
+- `nova.ui.demo --latency` types into the composer with 500 threads and 2,000 messages. Build it without `--dev`.
+
+What each area reads, for a memo or for `sync`:
+
+| Area | Parts of `AppState` (`Domain`) |
+|---|---|
+| shell: tabs, sidebar | `Nav`, `Sidebar`, `Threads`, `Messages` (requests waiting), `Data` (projects, folders, tags, limits) |
+| shell: overlays, banner | `Palette`, `Modal`, `Toasts`, `Connection`, `Threads`, `Data` |
+| tile | `Tiles`, `Threads` |
+| composer | `Nav`, `Threads`, `Messages`, `Data` (providers, models, preferences, limits) |
+| thread | `Messages`, `Threads`, `Data` (preferences) |
+| panes | `Tiles`, `Threads`, `Messages`, `Data`, `Artifacts` |
+| pages | `Nav`, `Threads`, `Data`, `Artifacts` |
+| settings | `Nav`, `Data`, `Theme`, `Connection` |
+
+`Theme` is in all of them. `Wind` is only for the backdrop.
+
+## Build, test and look
+
+```sh
+cd "$(tools/scratch.sh <area> app/ui/<area>)"
+export BLOOD_DB=/tmp/nova-port/<area>/store
+blood test app/ui/<area>
+blood build nova.gallery.main --dev -o /tmp/nova-port/<area>/gallery
+blood build nova.ui.demo.main --dev -o /tmp/nova-port/<area>/demo
+cd <repo>
+/tmp/nova-port/<area>/gallery --dump --only issues /tmp/nova-port/<area>/out     # then nova.parity, see app/parity/README.md
+/tmp/nova-port/<area>/demo th-chat                                              # a real window; --light, or no thread for Home
+```
+
+All 39 app scenes of the original are in `app/gallery/app_scenes.blood`, with its data, clock and input. A scene that can't find a label it clicks fails the run and names it; scenes 7, 11, 28 and 42 do until those controls exist.
+
+**Add a scene:** a line there, numbered from 90 if the original has none:
+
+```blood
+g.scene(95, "threads-filtered", { dark => d.scene(dark) }) { mut s => go(mut s, .Threads); s.click("Filter threads"); s.type_text("relay") }
+```
+
+`change(mut s) { mut app => … }` sets up shared state. `fixture/data.json` comes from the original (`fixture/original/dump.sh`); answers to other calls go in `ANSWERS` in `fixture/fixture.blood`. A call without one fails, as in the original's gallery.
+
+**Test an area** by calling `on` and reading the state, or draw it with `ui.Scene`, as `window/window_tests.blood` does for the whole window.
+
+## The rest of the port
+
+Lines are Go without tests. Each task owns its packages, and only those.
+
+| # | Task | Packages | From `internal/ui` | Lines | Scenes |
+|---|---|---|---|---|---|
+| 1 | Shell | `shell`, `tile` | `shell/*` except `desktop.go`; `tile/*` | 11,000 | 27, 29, 30; the sidebar and tabs in all |
+| 2 | Composer and Home | `composer` | `thread/`: `composer*`, `model_picker`, `effort_slider`, `access_fx`, `context_meter`, `launch_pickers`, `home*`, `takeovers`, `ratelimits`, `nova_tokens`, `boat`, `haptic*` | 12,100 | 1, 2, 28, 42 |
+| 3 | Timeline and visuals | `thread`, `visuals` | `thread/`: `timeline`, `visual_entries`, `chat_toc`, `thread_links`, `shell_code_actions`, `reply_actions`; `visuals/*` | 12,300 | 3 to 8 |
+| 4 | Panes | `panes`, new `artifacts`, `prcontrols` | `panes/*`, `artifacts/*`, `prcontrols/*` | 11,100 | 31 to 33 |
+| 5 | Settings | `settings` | `pages/settings*`, `pages/boat*`, `boatauth/*` | 8,800 | 23 to 26 |
+| 6 | Pages | `pages` | the rest of `pages/*` | 9,500 | 9 to 22, 34 to 38 |
+
+What they need from each other, to be built first by its owner:
+
+- 2 gives 1 the launch pickers (`launch_pickers.go`), for the New Captain dialog.
+- 3 gives 4 the visual views (`visuals.draw…`), for previews and the lightbox. Both change `visuals.State` only through its functions.
+- 4 gives 6 `artifacts` and `prcontrols`, for a pull request's page.
+- 1 gives 5 the shortcut recorder's texts. Parsing and formatting them is already in `state`.
+- 2 and 3 share a chat: `window/draw.blood` puts the composer under the timeline. "Edit this message", quotes and annotations go through `state` (`chat_quotes`) or an `Event`.
+
+Shared files: `state`, `backend`, `window`, `fixture` and `app/gallery/app_scenes.blood`. Adding a field, `Event` or `Desk` function there is fine if it's small: commit it by itself, right away. Ask before changing what exists.
+
+Not in the table: `shell/desktop.go` (822 lines: menu bar, tray, notifications, quitting with runs active) goes with the program in `app/nova`, and `internal/ui/mobile` (12,100 lines) needs a decision. `usage` and `wind` are done.
