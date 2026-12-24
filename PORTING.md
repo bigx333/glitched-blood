@@ -24,6 +24,7 @@ Goal: the same product. Same UI, same wire protocol, same database, same CLI and
    - `cd` there in every command, or use absolute paths. Your session starts in the original's directory, which is read-only for you.
    - Edit only files in directories you own. Never run `git stash`, `reset`, `checkout`, `restore`, `clean`, `rebase`, `commit -a` or `add -A`, and don't switch branches.
    - Commit only your paths, often, and only when they compile: `git add <your paths> && git commit -m "..." -- <your paths>`. If `index.lock` exists, wait and retry; never delete it. Don't push.
+   - To commit a change in files where somebody else has unfinished edits, make it a patch against HEAD, test it in a scratch copy, then run `tools/commit-patch.sh PATCH "message"`. It commits the patch alone and leaves their edits in place. Tell the owner.
    - Use your own compiler store: `export BLOOD_DB=/tmp/nova-port/<area>/store`. Put build output and scratch files in `/tmp/nova-port/<area>/`.
    - Blood refuses to run if any package in the workspace fails to load, even one you don't name. So build, check and test in a private copy: `cd "$(tools/scratch.sh <area> <your paths>)"`. It holds everyone's committed code plus your live files; rerun it after each edit. Edit and commit in the shared checkout only.
    - `workspace.blood` finds new packages by itself. `package.lock` should not need changes.

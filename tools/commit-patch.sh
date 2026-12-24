@@ -1,0 +1,27 @@
+#!/bin/bash
+# Commits a patch into a checkout where others have unfinished edits in the same files:
+#   tools/commit-patch.sh PATCH "commit message"
+# The commit is HEAD plus the patch, nothing else. The live files get the patch too, beside the edits
+# that are there. If it fits neither, nothing changes. Test the patch on HEAD first (tools/scratch.sh).
+set -euo pipefail
+[ $# -eq 2 ] || { sed -n '2,6p' "$0" >&2; exit 2; }
+patch=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1") message=$2
+cd "$(dirname "$0")/.."
+work=$(mktemp -d /tmp/nova-port/commit-patch.XXXXXX)
+git apply --numstat "$patch" | cut -f3 > "$work/files"
+while read -r f; do
+  if [ -e "$f" ]; then mkdir -p "$work/before/$(dirname "$f")"; cp -p "$f" "$work/before/$f"; fi
+  git diff --cached --quiet -- "$f" || { echo "someone has staged $f" >&2; exit 1; }
+done < "$work/files"
+old=$(git rev-parse HEAD)
+GIT_INDEX_FILE="$work/index" git read-tree "$old"
+GIT_INDEX_FILE="$work/index" git apply --cached "$patch" || { echo "it doesn't fit HEAD" >&2; exit 1; }
+tree=$(GIT_INDEX_FILE="$work/index" git write-tree)
+git apply --check "$patch" || { echo "it doesn't fit the live files, which are unchanged" >&2; exit 1; }
+new=$(printf '%s\n' "$message" | git commit-tree "$tree" -p "$old")
+# Fails, and changes nothing, if somebody has committed in the meantime.
+git update-ref -m "commit: ${message%%$'\n'*}" refs/heads/main "$new" "$old"
+git apply "$patch"
+while read -r f; do git reset -q -- "$f"; done < "$work/files"
+git log --oneline -1
+echo "the live files as they were: $work/before"
