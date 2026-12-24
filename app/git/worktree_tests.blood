@@ -1,0 +1,229 @@
+namespace nova.git
+
+/// The entry of `Worktrees.list` at `path`.
+priv fn listed_at(repo: str, path: str) -> nova.protocol.Worktree
+    needs { Worktrees, Git, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    for wt in Worktrees.list(repo)? {
+        if wt.path == path { return wt.clone() }
+    }
+    fail .Other { message: "$path isn't listed" }
+}
+
+test "worktrees are created, reused, archived, found and deleted" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = canonical_path(tmp.path())
+        let dir = "$root/src/repo"
+        let env = test_env()
+        provide { Git.Live(Options { env: env.clone() }), Worktrees.Live(WorktreeOptions { env, data_dir: "$root/data" }) } {
+            init_repo(dir)?
+            assert is_dir(Worktrees.ensure_scratch("thread-scratch")?)
+
+            let params = EnsureWorktreeParams { repo_path: dir.clone(), project_id: "proj-1", thread_id: "thread-42", name: "feat-login", base_branch: "main" }
+            let wt = Worktrees.ensure(params)?
+            assert wt.branch == "glitched-nova/feat-login" && wt.id == "wt_repo_feat-login"
+            assert wt.path == "$root/data/worktrees/repo/feat-login"
+            assert Worktrees.ensure(params)?.path == wt.path
+            assert Git.checkout_identity(wt.path)?.is_worktree
+
+            // Archiving is recorded outside the worktree.
+            Worktrees.archive(wt.path)?
+            let marker = "${wt.path}/${ARCHIVE_MARKER_FILE}"
+            assert !path_exists(marker)
+            let shown = listed_at(dir, wt.path)?
+            assert shown.archived_at is .Some(_) && !shown.dirty && shown.disk_bytes > 0
+            assert Git.status(wt.path)?.clean
+            Worktrees.restore(wt.path)?
+            assert listed_at(dir, wt.path)?.archived_at is .None
+
+            // The old in-worktree marker still counts, and stays visible as the file it is.
+            let settings = Worktrees.settings()
+            let record = archive_file(settings, wt.path)
+            std.sys.Fs.remove(record)?
+            let legacy = "{\"archivedAt\":\"${nova.protocol.Time.now().text()}\"}"
+            std.sys.write_text(marker, legacy)?
+            let old = listed_at(dir, wt.path)?
+            assert old.archived_at is .Some(_) && old.dirty
+            assert Git.status(wt.path)?.untracked == [ARCHIVE_MARKER_FILE]
+            assert Git.diff_uncommitted(wt.path, "")?.files.items[0].path == ARCHIVE_MARKER_FILE
+            Worktrees.restore(wt.path)?
+            assert path_exists(marker)
+            assert listed_at(dir, wt.path)?.archived_at is .None
+            std.sys.Fs.remove(record)?
+
+            // The same name with other keys is the user's file.
+            std.sys.write_text(marker, "{\"archivedAt\":\"2026-01-02T03:04:05Z\",\"notes\":\"keep me\"}")?
+            assert listed_at(dir, wt.path)?.archived_at is .None
+            std.sys.Fs.remove(marker)?
+
+            // A marker that's a symlink to an endless device isn't followed.
+            std.sys.Fs.symlink("/dev/zero", marker)?
+            assert listed_at(dir, wt.path)?.archived_at is .None
+            std.sys.Fs.remove(marker)?
+
+            // A committed marker belongs to the user too.
+            std.sys.write_text(marker, legacy)?
+            let _ = run_git(wt.path, ["add", "--", ARCHIVE_MARKER_FILE])?
+            let _ = run_git(wt.path, ["commit", "-m", "track legacy marker"])?
+            assert listed_at(dir, wt.path)?.archived_at is .None
+            Worktrees.archive(wt.path)?
+            assert path_exists(marker)
+            Worktrees.restore(wt.path)?
+            let _ = run_git(wt.path, ["rm", "-q", "--", ARCHIVE_MARKER_FILE])?
+            let _ = run_git(wt.path, ["commit", "-m", "remove legacy marker"])?
+
+            let checkouts = Git.find_checkouts(["$root/src"], "WIDGET", 3)?
+            assert checkouts.len() == 1 && checkouts[0].path == dir && checkouts[0].repo_full_name == "acme/widget"
+            assert Git.find_checkouts([root.clone()], "", 1)?.is_empty()
+            assert Git.find_checkouts([root.clone()], "", 0)?.len() == 2
+
+            // A delete git refuses keeps the archive record.
+            Worktrees.archive(wt.path)?
+            std.sys.write_text("${wt.path}/user-work.txt", "keep me\n")?
+            assert (try Worktrees.delete(dir, wt.path, false, true)) is .Err(_)
+            assert archive_time(settings, wt.path)? is .Some(_)
+            std.sys.Fs.remove("${wt.path}/user-work.txt")?
+
+            // Nova's own old marker alone doesn't block a delete.
+            std.sys.write_text(marker, legacy)?
+            Worktrees.delete(dir, wt.path, false, true)?
+            assert !path_exists(wt.path) && !path_exists(record)
+            assert std.sys.Fs.list("$root/data/worktrees/repo")?.is_empty()
+            let primary = try Worktrees.delete(dir, dir, true, false)
+            assert primary is .Err(e) && "$e" == "git worktree: refusing to delete primary repository checkout"
+        }
+    }
+}
+
+test "the archive record has Go's shape" {
+    let at = nova.protocol.Time.from_unix(1_767_225_600)
+    assert nova.protocol.encode(ArchiveRecord { archived_at: at })
+        == "{\"archivedAt\":\"2026-01-01T00:00:00Z\",\"restoredAt\":\"0001-01-01T00:00:00Z\"}"
+    assert parse_archive("{}") is .None
+    assert parse_archive("[]") is .None
+    assert parse_archive("{\"restoredAt\":\"2026-01-01T00:00:00Z\"}") is .Some(r) && archived_since(r) is .None
+}
+
+/// A stand-in for rift that logs its calls and copies directories.
+priv fn fake_rift(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    write_script("$dir/rift", """
+        #!/bin/sh
+        set -eu
+        LOG='$dir/rift.log'
+        LIST='$dir/rift.list'
+        printf '%s | %s\\n' "$$PWD" "$$*" >> "$$LOG"
+        cmd="$${1:-}"
+        shift || true
+        case "$$cmd" in
+          init) echo root-id-1 > "$$PWD/.rift"; echo '[hook] init ok' >&2 ;;
+          create)
+            name=; into=
+            while [ "$$#" -gt 0 ]; do
+              case "$$1" in --name) name="$$2"; shift 2 ;; --into) into="$$2"; shift 2 ;; *) shift ;; esac
+            done
+            dest="$$into/$$name"
+            mkdir -p "$$dest"
+            cp -R "$$PWD/." "$$dest/"
+            git -C "$$dest" checkout --detach HEAD >/dev/null 2>&1
+            printf 'ws-%s\\n' "$$name" > "$$dest/.rift"
+            printf '%s\\n' "$$dest" >> "$$LIST"
+            echo '[hook] post-create' >&2
+            printf '%s\\n\\n' "$$dest" ;;
+          list) if [ -f "$$LIST" ]; then cat "$$LIST"; fi ;;
+          remove)
+            rm -rf "$$1"
+            grep -Fvx "$$1" "$$LIST" > "$$LIST.tmp" || true
+            mv "$$LIST.tmp" "$$LIST" ;;
+          *) exit 2 ;;
+        esac
+        """)?
+    "$dir/rift"
+}
+
+test "rift copies keep uncommitted work, are listed once, and are deleted through rift" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = canonical_path(tmp.path())
+        let dir = "$root/repo"
+        let rift = fake_rift("$root/bin")?
+        let env = test_env()
+        provide { Git.Live(Options { env: env.clone() }), Worktrees.Live(WorktreeOptions { env, data_dir: "$root/data" }) } {
+            init_repo(dir)?
+            let _ = run_git(dir, ["branch", "existing-feat"])?
+            std.sys.write_text("$dir/README.md", "# Widget\nline 2\ndirty line\n")?
+            std.sys.write_text("$dir/staged.txt", "staged content\n")?
+            let _ = run_git(dir, ["add", "staged.txt"])?
+            std.sys.write_text("$dir/untracked.txt", "untracked content\n")?
+            Worktrees.set_rift_binary(rift)
+            assert !Worktrees.settings().use_rift && Worktrees.rift_available()
+
+            // Off by default: a plain worktree, and rift never runs.
+            let plain = Worktrees.ensure(EnsureWorktreeParams { repo_path: dir.clone(), name: "std-slot", branch: "feat/std" })?
+            assert !has_rift_marker(plain.path) && !path_exists("$root/bin/rift.log")
+
+            Worktrees.set_use_rift(true)
+            let params = EnsureWorktreeParams { repo_path: dir.clone(), name: "slot-1", branch: "feat/rift-new", base_branch: "main" }
+            let one = Worktrees.ensure(params)?
+            assert one.branch == "feat/rift-new" && one.dirty && one.repo_path == dir && has_rift_marker(one.path)
+            let st = Git.status(one.path)?
+            assert st.staged == ["staged.txt"] && st.modified == ["README.md"] && st.untracked.contains("untracked.txt")
+            assert Worktrees.ensure(params)?.path == one.path
+            let calls = std.sys.Fs.read_text("$root/bin/rift.log")?
+            assert calls.contains("init --here") && std.text.count(calls, "create --name slot-1 --into $root/data/worktrees/repo\n") == 1
+            let two = Worktrees.ensure(EnsureWorktreeParams { name: "slot-2", branch: "existing-feat", ..params.clone() })?
+            assert two.branch == "existing-feat" && two.dirty
+            let native = Worktrees.ensure(EnsureWorktreeParams { name: "clean", branch: "feat/clean", no_rift: true, ..params.clone() })?
+            assert !native.dirty
+
+            // With rift off again, the repository's marker still brings its copies into the list.
+            Worktrees.set_use_rift(false)
+            let list = std.sys.Fs.read_text("$root/bin/rift.list")?
+            std.sys.write_text("$root/bin/rift.list", "$list${one.path}\n${plain.path}\n$root/ghost\n")?
+            Worktrees.archive(one.path)?
+            let paths: Vec<str> = Worktrees.list(dir)?.map { w => w.path.clone() }
+            paths.sort()
+            assert paths == [native.path.clone(), one.path.clone(), two.path.clone(), plain.path.clone(), dir.clone()]
+            let shown = listed_at(dir, one.path)?
+            assert shown.archived_at is .Some(_) && shown.branch == "feat/rift-new" && shown.dirty
+
+            Worktrees.delete(dir, one.path, false, false)?
+            assert !path_exists(one.path)
+            assert std.sys.Fs.read_text("$root/bin/rift.log")?.contains("remove ${one.path}")
+            Worktrees.set_use_rift(true)
+            assert Worktrees.ensure(params)?.archived_at is .None
+            Worktrees.delete(dir, plain.path, true, true)?
+            assert !std.sys.Fs.read_text("$root/bin/rift.log")?.contains("remove ${plain.path}")
+        }
+    }
+}
+
+test "without rift, only forced deletes of its copies work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = canonical_path(tmp.path())
+        let dir = "$root/repo"
+        let env = test_env()
+        provide { Git.Live(Options { env: env.clone() }), Worktrees.Live(WorktreeOptions { env: env.clone(), data_dir: "$root/data" }) } {
+            init_repo(dir)?
+            assert resolve_rift_binary(env, "$root/missing/rift") is .None
+            Worktrees.set_use_rift(true)
+            Worktrees.set_rift_binary("$root/missing/rift")
+            assert !Worktrees.rift_available()
+            let failed = try Worktrees.ensure(EnsureWorktreeParams { repo_path: dir.clone(), name: "x" })
+            assert failed is .Err(e) && e is .RiftNotFound && "$e".contains("npm install -g rift-snapshot")
+
+            let orphan = "$root/data/orphan"
+            std.sys.Fs.make_dir_all(orphan)?
+            std.sys.write_text("$orphan/.rift", "ws-orphan\n")?
+            assert (try Worktrees.delete(dir, orphan, false, false)) is .Err(e) && e is .RiftNotFound
+            assert path_exists("$orphan/.rift")
+            Worktrees.delete(dir, orphan, true, false)?
+            assert !path_exists(orphan)
+        }
+    }
+}

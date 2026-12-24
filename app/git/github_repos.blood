@@ -1,0 +1,290 @@
+/// Finding GitHub repositories to clone.
+namespace nova.git
+
+priv const DEFAULT_REPO_LIMIT: i64 = 25
+priv const MAX_REPO_LIMIT: i64 = 50
+priv const RECENT_TTL_NS: u64 = 30_000_000_000
+priv const ACCOUNT_TTL_NS: u64 = 300_000_000_000
+priv const REPO_VIEW_FIELDS: str = "nameWithOwner,name,owner,description,url,sshUrl,defaultBranchRef,primaryLanguage,isPrivate,isArchived,isFork,stargazerCount,pushedAt,updatedAt"
+priv const REPO_SEARCH_FIELDS: str = "fullName,name,owner,description,url,defaultBranch,language,isPrivate,isArchived,isFork,stargazersCount,updatedAt"
+
+/// `owner/repo` from that form itself or from a github.com HTTPS or SSH URL, or `.None`.
+pub fn normalize_github_shorthand(input: str) -> Option<str> {
+    let s = input.trim()
+    if s.is_empty() || has_space(s) { return .None }
+    if std.text.ascii_lower_str(s).starts_with("git@github.com:") { return owner_repo(s[15..].clone()) }
+    if !s.contains("://") { return bare_shorthand(s) }
+    let u = go_url(s)?
+    if u.scheme != "https" && u.scheme != "http" && u.scheme != "ssh" { return .None }
+    let host = std.text.ascii_lower_str(hostname(u))
+    if host != "github.com" && host != "www.github.com" { return .None }
+    owner_repo(u.path)
+}
+
+/// Turns `owner/repo` into a clone URL. Other URLs and paths stay as they are, trimmed.
+pub fn normalize_clone_url(raw: str) -> str {
+    let s = raw.trim()
+    let lower = std.text.ascii_lower_str(s)
+    let known: [str; 6] = ["https://", "http://", "ssh://", "file://", "git://", "git@"]
+    for prefix in known {
+        if lower.starts_with(prefix) { return s }
+    }
+    match bare_shorthand(s) {
+        .Some(name) => "https://github.com/$name.git",
+        .None => s,
+    }
+}
+
+priv fn has_space(s: str) -> bool { s.contains(" ") || s.contains("\t") || s.contains("\r") || s.contains("\n") }
+
+priv fn bare_shorthand(s: str) -> Option<str> {
+    if s.is_empty() || s.starts_with("/") || s.starts_with(".") || s.starts_with("~") { return .None }
+    if s.contains(":") || s.contains("\\") || has_space(s) { return .None }
+    owner_repo(s)
+}
+
+priv fn owner_repo(path: str) -> Option<str> {
+    let parts = path.trim_bytes({ c => c == '/' }).split("/")
+    if parts.len() != 2 { return .None }
+    let owner = parts[0].clone()
+    let repo = trim_suffix(parts[1], ".git")
+    if !is_github_name(owner, 39) || !is_github_name(repo, 100) { return .None }
+    let first = owner.byte(0)
+    let last = owner.byte(owner.len() - 1)
+    if first == '-' || first == '.' || last == '-' || last == '.' { return .None }
+    .Some("$owner/$repo")
+}
+
+/// Letters, digits, `-`, `_` and `.`, at most `max` bytes, and not `.` or `..`.
+priv fn is_github_name(s: str, max: u64) -> bool {
+    if s.is_empty() || s == "." || s == ".." || s.len() > max { return false }
+    s.skip_bytes(0, { c => std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' }) == s.len()
+}
+
+// --- What `gh` prints ---
+
+/// An owner, which `gh` gives as a login or as an object with one.
+priv struct GhOwner { login: str = "" }
+
+impl nova.protocol.Wire for GhOwner {
+    fn put(x: Self, mut out: std.bytes.Bytes) { nova.protocol.wire_put_str(mut out, x.login) }
+    fn read(bytes: [u8], mut at: u64) -> GhOwner fails { std.json.Bad } {
+        at = std.json.skip_ws(bytes, at)
+        if at < bytes.len() && bytes[at] == '"' { return GhOwner { login: std.json.get_str(bytes, mut at)? } }
+        let author: GhAuthor = nova.protocol.Wire.read(bytes, mut at)?
+        GhOwner { login: author.login }
+    }
+    fn zero() -> GhOwner { GhOwner {} }
+}
+
+/// A repository from GitHub's REST API.
+@derive(nova.protocol.Wire)
+priv struct GhApiRepo {
+    @nova.protocol.Wire(name: "full_name") full_name: str = "",
+    name: str = "",
+    owner: GhOwner = GhOwner {},
+    description: str = "",
+    @nova.protocol.Wire(name: "html_url") html_url: str = "",
+    @nova.protocol.Wire(name: "clone_url") clone_url: str = "",
+    @nova.protocol.Wire(name: "ssh_url") ssh_url: str = "",
+    @nova.protocol.Wire(name: "default_branch") default_branch: str = "",
+    language: str = "",
+    private: bool = false,
+    archived: bool = false,
+    fork: bool = false,
+    @nova.protocol.Wire(name: "stargazers_count") stargazers_count: i64 = 0,
+    @nova.protocol.Wire(name: "pushed_at") pushed_at: nova.protocol.Time = nova.protocol.Time {},
+    @nova.protocol.Wire(name: "updated_at") updated_at: nova.protocol.Time = nova.protocol.Time {},
+}
+
+/// A repository from `gh repo view` and `gh repo list`.
+@derive(nova.protocol.Wire)
+priv struct GhRepoView {
+    name_with_owner: str = "",
+    name: str = "",
+    owner: GhOwner = GhOwner {},
+    description: str = "",
+    url: str = "",
+    ssh_url: str = "",
+    default_branch_ref: GhLabel = GhLabel {},
+    primary_language: GhLabel = GhLabel {},
+    is_private: bool = false,
+    is_archived: bool = false,
+    is_fork: bool = false,
+    stargazer_count: i64 = 0,
+    pushed_at: nova.protocol.Time = nova.protocol.Time {},
+    updated_at: nova.protocol.Time = nova.protocol.Time {},
+}
+
+/// A repository from `gh search repos`.
+@derive(nova.protocol.Wire)
+priv struct GhSearchRepo {
+    full_name: str = "",
+    name: str = "",
+    owner: GhOwner = GhOwner {},
+    description: str = "",
+    url: str = "",
+    default_branch: str = "",
+    language: str = "",
+    is_private: bool = false,
+    is_archived: bool = false,
+    is_fork: bool = false,
+    stargazers_count: i64 = 0,
+    updated_at: nova.protocol.Time = nova.protocol.Time {},
+}
+
+/// Fills in the names and URLs that follow from the others.
+priv fn completed(move r: nova.protocol.GitHubRepo) -> nova.protocol.GitHubRepo {
+    r.full_name = r.full_name.trim()
+    r.name = r.name.trim()
+    r.owner = r.owner.trim()
+    r.url = r.url.trim()
+    r.clone_url = r.clone_url.trim()
+    r.ssh_url = r.ssh_url.trim()
+    if r.full_name.is_empty() && !r.owner.is_empty() && !r.name.is_empty() { r.full_name = "${r.owner}/${r.name}" }
+    if r.full_name.is_empty() { return r }
+    if (try r.full_name.split_once("/")) is .Ok(pair) {
+        if r.owner.is_empty() { r.owner = pair.before.clone() }
+        if r.name.is_empty() { r.name = pair.after.clone() }
+    }
+    if r.url.is_empty() { r.url = "https://github.com/${r.full_name}" }
+    if r.clone_url.is_empty() { r.clone_url = "https://github.com/${r.full_name}.git" }
+    if r.ssh_url.is_empty() { r.ssh_url = "git@github.com:${r.full_name}.git" }
+    r
+}
+
+priv fn latest(pushed: nova.protocol.Time, updated: nova.protocol.Time) -> nova.protocol.Time {
+    if pushed.is_zero() { updated } else { pushed }
+}
+
+priv fn from_api(r: GhApiRepo) -> nova.protocol.GitHubRepo {
+    completed(nova.protocol.GitHubRepo {
+        full_name: r.full_name.clone(), name: r.name.clone(), owner: r.owner.login.clone(), description: r.description.clone(),
+        url: r.html_url.clone(), clone_url: r.clone_url.clone(), ssh_url: r.ssh_url.clone(),
+        default_branch: r.default_branch.clone(), language: r.language.clone(),
+        private: r.private, archived: r.archived, fork: r.fork, stars: r.stargazers_count,
+        updated_at: latest(r.pushed_at, r.updated_at),
+    })
+}
+
+priv fn from_view(r: GhRepoView) -> nova.protocol.GitHubRepo {
+    completed(nova.protocol.GitHubRepo {
+        full_name: r.name_with_owner.clone(), name: r.name.clone(), owner: r.owner.login.clone(), description: r.description.clone(),
+        url: r.url.clone(), ssh_url: r.ssh_url.clone(),
+        default_branch: r.default_branch_ref.name.clone(), language: r.primary_language.name.clone(),
+        private: r.is_private, archived: r.is_archived, fork: r.is_fork, stars: r.stargazer_count,
+        updated_at: latest(r.pushed_at, r.updated_at),
+    })
+}
+
+priv fn from_search(r: GhSearchRepo) -> nova.protocol.GitHubRepo {
+    completed(nova.protocol.GitHubRepo {
+        full_name: r.full_name.clone(), name: r.name.clone(), owner: r.owner.login.clone(), description: r.description.clone(),
+        url: r.url.clone(), default_branch: r.default_branch.clone(), language: r.language.clone(),
+        private: r.is_private, archived: r.is_archived, fork: r.is_fork, stars: r.stargazers_count, updated_at: r.updated_at,
+    })
+}
+
+// --- Searching ---
+
+/// What to show when `gh` can't be used, or `.None` for any other failure.
+priv fn unavailable(e: Error) -> Option<nova.protocol.ProjectSearchGitHubResult> {
+    let empty: nova.protocol.List<nova.protocol.GitHubRepo> = nova.protocol.List.made([])
+    match e {
+        .GhNotFound => .Some(nova.protocol.ProjectSearchGitHubResult {
+            repos: empty,
+            error: "GitHub CLI (gh) is not installed. Install gh or paste a Git URL.",
+        }),
+        .GhNotAuthenticated { .. } => .Some(nova.protocol.ProjectSearchGitHubResult {
+            repos: empty,
+            gh_available: true,
+            error: "GitHub CLI is not signed in. Run `gh auth login` in your terminal.",
+        }),
+        _ => .None,
+    }
+}
+
+/// The first `limit` repositories, without repeats that differ only in case.
+priv fn found_repos(repos: Vec<nova.protocol.GitHubRepo>, limit: i64) -> nova.protocol.ProjectSearchGitHubResult
+    needs { GitHub, std.sys.Clock } fails { Error }
+{
+    let out: Vec<nova.protocol.GitHubRepo> = []
+    let seen: Set<str> = Set.new()
+    for r in repos {
+        if r.full_name.is_empty() || !seen.insert(std.text.lower(r.full_name)) { continue }
+        out.push(r.clone())
+        if out.len().to_i64() >= limit { break }
+    }
+    nova.protocol.ProjectSearchGitHubResult {
+        repos: nova.protocol.List.made(move out),
+        gh_available: true,
+        gh_authenticated: true,
+        account: account_login()?,
+    }
+}
+
+/// The signed-in login, or "" when `gh` won't say.
+priv fn account_login() -> str needs { GitHub, std.sys.Clock } fails { Error } {
+    let kept = GitHub.cache()
+    if !kept.account.is_empty() && is_fresh(kept.account_at, ACCOUNT_TTL_NS) { return kept.account.clone() }
+    let raw: Option<Vec<u8>> = try { .Some(gh("", ["api", "user", "--jq", ".login"])?) } catch { e => absent<Vec<u8>>(e)? }
+    let login = lossy(raw ?? []).trim()
+    if owner_repo("$login/x") is .None { return "" }
+    GitHub.keep_account(login, std.sys.Clock.now())
+    login
+}
+
+priv fn is_fresh(at: u64, ttl_ns: u64) -> bool needs { std.sys.Clock } { at > 0 && std.sys.Clock.now() - at < ttl_ns }
+
+/// Repositories matching `query`, or the most recently pushed ones when it's blank. A missing or
+/// signed-out `gh` gives a result that says so instead of failing.
+pub fn GitHub.search_repos(query: str, limit: i64) -> nova.protocol.ProjectSearchGitHubResult needs { GitHub, std.sys.Clock } fails { Error } {
+    let count = if limit <= 0 { DEFAULT_REPO_LIMIT } else { std.num.min(limit, MAX_REPO_LIMIT) }
+    try { if is_blank(query) { recent_repos(count)? } else { matching_repos(query.trim(), count)? } } catch {
+        e => match unavailable(e) { .Some(result) => result, .None => fail e },
+    }
+}
+
+priv fn recent_repos(limit: i64) -> nova.protocol.ProjectSearchGitHubResult needs { GitHub, std.sys.Clock } fails { Error } {
+    if GitHub.cache().recent.lookup(limit) is .Some((kept, at)) && is_fresh(at, RECENT_TTL_NS) { return kept }
+    let endpoint = "user/repos?sort=pushed&per_page=$limit&affiliation=owner,collaborator,organization_member"
+    let from_rest: Option<Vec<nova.protocol.GitHubRepo>> = try {
+        .Some(gh_json<Vec<GhApiRepo>>("gh api", gh("", ["api", endpoint])?)?.map { r => from_api(r) })
+    } catch {
+        e => if unavailable(e) is .Some(_) { fail e } else { absent<Vec<nova.protocol.GitHubRepo>>(e)? }
+    }
+    let repos = match from_rest {
+        .Some(list) => list,
+        // Some tokens may list repositories but not call this endpoint.
+        .None => gh_json<Vec<GhRepoView>>("gh repo list", gh("", ["repo", "list", "--limit", "$limit", "--json", REPO_VIEW_FIELDS])?)?
+            .map { r => from_view(r) },
+    }
+    let result = found_repos(repos, limit)?
+    GitHub.keep_recent(limit, result, std.sys.Clock.now())
+    result
+}
+
+priv fn matching_repos(query: str, limit: i64) -> nova.protocol.ProjectSearchGitHubResult needs { GitHub, std.sys.Clock } fails { Error } {
+    let repos: Vec<nova.protocol.GitHubRepo> = []
+    if normalize_github_shorthand(query) is .Some(name) {
+        // Search ranks by popularity, so an exact name is looked up by itself and goes first.
+        let exact: Option<GhRepoView> = try {
+            .Some(gh_json<GhRepoView>("gh repo view", gh("", ["repo", "view", name, "--json", REPO_VIEW_FIELDS])?)?)
+        } catch {
+            e => if unavailable(e) is .Some(_) { fail e } else { absent<GhRepoView>(e)? }
+        }
+        if exact is .Some(view) {
+            let repo = from_view(view)
+            if !repo.full_name.is_empty() { repos.push(repo) }
+        }
+    }
+    let args: Vec<str> = ["search", "repos", "--limit", "$limit", "--json", REPO_SEARCH_FIELDS, "--", query.clone()]
+    let hits = try { gh_json<Vec<GhSearchRepo>>("gh search repos", gh("", args)?)? } catch {
+        e => {
+            if repos.is_empty() || e is .Cancelled || unavailable(e) is .Some(_) { fail e }
+            []
+        },
+    }
+    for r in hits { repos.push(from_search(r)) }
+    found_repos(repos, limit)?
+}

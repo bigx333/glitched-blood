@@ -1,0 +1,254 @@
+/// Installs the rift CLI from its GitHub release into `{data_dir}/bin`, after checking its SHA-256.
+namespace nova.git
+
+priv const RIFT_CHECKSUMS: str = "SHA256SUMS"
+priv const MAX_RELEASE_JSON: u64 = 2_097_152
+priv const MAX_CHECKSUMS: u64 = 1_048_576
+priv const MAX_ARCHIVE: u64 = 67_108_864
+priv const MAX_BINARY: u64 = 67_108_864
+
+/// Where rift comes from. `os` and `arch` use Go's names.
+pub struct RiftSource {
+    pub api_base: str = "https://api.github.com"
+    pub repo: str = "anomalyco/rift"
+    pub os: str = host_os()
+    pub arch: str = host_arch()
+}
+
+pub fn host_os() -> str {
+    match std.os.target() { .MacOs => "darwin", .Linux => "linux", .Windows => "windows", .Wasm => "js" }
+}
+
+pub fn host_arch() -> str { if std.os.host_cpu() is .Aarch64 { "arm64" } else { "amd64" } }
+
+/// Fetches release files. A layer must refuse to follow a redirect from https to anything else.
+pub shareable service Download {
+    /// The body at `url`, or a failure when it's longer than `limit` bytes or the status isn't 200.
+    fn get(url: str, limit: u64) -> Vec<u8> from {} fails { Error };
+}
+
+/// The end of the release file for a platform rift supports copy-on-write on.
+priv fn rift_asset_suffix(os: str, arch: str) -> Option<str> {
+    match "$os/$arch" {
+        "darwin/arm64" => .Some("aarch64-apple-darwin.tar.gz"),
+        "darwin/amd64" => .Some("x86_64-apple-darwin.tar.gz"),
+        "linux/amd64" => .Some("x86_64-unknown-linux-gnu.tar.gz"),
+        _ => .None,
+    }
+}
+
+@derive(nova.protocol.Wire)
+priv struct ReleaseAsset {
+    name: str = "",
+    @nova.protocol.Wire(name: "browser_download_url") url: str = "",
+}
+
+@derive(nova.protocol.Wire)
+priv struct Release {
+    @nova.protocol.Wire(name: "tag_name") tag: str = "",
+    assets: Vec<ReleaseAsset> = [],
+}
+
+/// Installs rift unless one is already usable. Calls at the same time install it once.
+pub fn Worktrees.install_rift(source: RiftSource = RiftSource {}) -> nova.protocol.WorktreeInstallRiftResult
+    needs { Worktrees, Download, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { Error }
+{
+    Worktrees.begin_install()?
+    defer Worktrees.end_install()
+    let settings = Worktrees.settings()
+    let result = nova.protocol.WorktreeInstallRiftResult { installed: true, manual_command: RIFT_MANUAL_COMMAND }
+    if find_rift(settings) is .Some(path) {
+        result.already_exists = true
+        result.binary_path = path
+        result.method = "existing"
+        return result
+    }
+    let suffix = match rift_asset_suffix(source.os, source.arch) {
+        .Some(s) => s,
+        .None => fail .RiftUnsupportedPlatform { platform: "${source.os}/${source.arch}" },
+    }
+    if settings.data_dir.is_empty() { fail .Other { message: "rift install: daemon data directory is not configured" } }
+    let bin_dir = std.path.join(settings.data_dir, "bin")
+    try { make_dirs(bin_dir, 493)? } catch {
+        e => fail Error.Other { message: "rift install: mkdir $bin_dir: ${io_text("mkdir", e)}" },
+    }
+
+    let base = trim_slashes(source.api_base)
+    let raw = Download.get("$base/repos/${source.repo}/releases/latest", MAX_RELEASE_JSON)?
+    let release = nova.protocol.decode_bytes<Release>(raw) catch {
+        e => fail Error.Other { message: "rift install: decode release: expected ${e.expected} at byte ${e.at}" },
+    }
+    let (archive, sums) = pick_assets(release, suffix)?
+    refuse_downgrade(base, archive.url)?
+    refuse_downgrade(base, sums.url)?
+    let wanted = checksum_of(Download.get(sums.url, MAX_CHECKSUMS)?, archive.name)?
+    let packed = Download.get(archive.url, MAX_ARCHIVE)?
+    let actual = hex(std.crypto.sha256(packed))
+    if actual != wanted {
+        fail .Other { message: "rift install: SHA-256 mismatch for ${archive.url}: expected $wanted, got $actual" }
+    }
+    let binary = unpack_binary(packed, "rift")?
+
+    let temp = std.path.join(bin_dir, ".rift-extract-${new_uuid()?}")
+    // Nothing is left there after the rename.
+    defer remove_quiet(temp)
+    try { write_executable(temp, binary)? } catch {
+        e => fail Error.Other { message: "rift install: extract rift: ${io_text("open", e)}" },
+    }
+    verify_rift(settings.env, temp)?
+    let dest = std.path.join(bin_dir, "rift")
+    try { std.sys.Fs.rename(temp, dest)? } catch { e => fail Error.Other { message: "rift install: ${io_text("rename", e)}" } }
+    result.version = release.tag.trim()
+    result.binary_path = dest
+    result.method = "github-release"
+    result
+}
+
+priv fn trim_slashes(s: str) -> str { s[..s.rskip_bytes(s.len(), { c => c == '/' })].clone() }
+
+priv fn write_executable(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 448)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.set_file_mode(fd, 493)?
+}
+
+/// Runs the new binary once. It has no `--version`, but `--help` exits zero.
+priv fn verify_rift(env: HostEnv, bin: str) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let problem: Option<str> = try {
+        with_timeout(std.time.seconds(5)) {
+            let run = run_process(env, bin, ["--help"], "", [], .None)?
+            if run.end is .Ok { Option<str>.None } else {
+                let said = "${lossy(run.stdout)}${lossy(run.stderr)}".trim()
+                Option.Some(if said.is_empty() { exit_cause(run) } else { "${exit_cause(run)}: $said" })
+            }
+        }
+    } catch {
+        std.tasks.Timeout { .. } => .Some("signal: killed"),
+        _ => ?,
+    }
+    if problem is .Some(p) { fail .Other { message: "rift install: downloaded binary failed smoke check: rift --help: $p" } }
+}
+
+/// The archive for the platform and the checksum file.
+priv fn pick_assets(r: Release, suffix: str) -> (ReleaseAsset, ReleaseAsset) fails { Error } {
+    let archive = ReleaseAsset {}
+    let sums = ReleaseAsset {}
+    for a in r.assets {
+        if a.name == RIFT_CHECKSUMS { sums = a.clone() }
+        else if archive.name.is_empty() && a.name.ends_with("-$suffix") { archive = a.clone() }
+    }
+    if archive.name.is_empty() || archive.url.is_empty() {
+        fail .Other { message: "rift install: release ${r.tag} has no asset for $suffix" }
+    }
+    if sums.name.is_empty() || sums.url.is_empty() {
+        fail .Other { message: "rift install: release ${r.tag} has no ${RIFT_CHECKSUMS} asset" }
+    }
+    (archive, sums)
+}
+
+/// Fails when an https source points at a file without https.
+pub fn refuse_downgrade(base: str, target: str) fails { Error } {
+    let from = match go_url(base) { .Some(u) => u.scheme, .None => fail .Other { message: "rift install: invalid URL $base" } }
+    let to = match go_url(target) { .Some(u) => u.scheme, .None => fail .Other { message: "rift install: invalid URL $target" } }
+    if from == "https" && to != "https" {
+        fail .Other { message: "rift install: refused https-to-$to asset URL downgrade: $target" }
+    }
+}
+
+/// `name`'s digest in `<sha>  <file>` lines.
+priv fn checksum_of(sums: [u8], name: str) -> str fails { Error } {
+    for line in lossy(sums).split("\n") {
+        let f = line.split_whitespace()
+        if f.len() != 2 || trim_prefix(f[1], "*") != name { continue }
+        let sum = std.text.ascii_lower_str(f[0])
+        if sum.len() != 64 || sum.skip_bytes(0, { c => std.text.is_ascii_hexdigit(c) }) != 64 {
+            fail .Other { message: "rift install: invalid SHA-256 for $name in ${RIFT_CHECKSUMS}" }
+        }
+        return sum
+    }
+    fail .Other { message: "rift install: ${RIFT_CHECKSUMS} has no entry for $name" }
+}
+
+/// The regular file called `name` in a tar.gz.
+priv fn unpack_binary(packed: [u8], name: str) -> Vec<u8> fails { Error } {
+    let tar: Vec<u8> = []
+    let decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: MAX_ARCHIVE * 4 })
+    try {
+        let _ = decoder.push_bounded(packed, 0, mut tar)?
+        let _ = decoder.finish(mut tar)?
+    } catch { _ => fail Error.Other { message: "rift install: open archive: invalid or oversized gzip data" } }
+    find_in_tar(tar, name)?
+}
+
+priv const TAR_BLOCK: u64 = 512
+
+/// Walks a tar archive. Names come from the ustar header, a PAX record or a GNU long name.
+priv fn find_in_tar(tar: [u8], name: str) -> Vec<u8> fails { Error } {
+    let at: u64 = 0
+    let long_name: Option<str> = .None
+    while at + TAR_BLOCK <= tar.len() {
+        let head = tar[at..at + TAR_BLOCK]
+        // A zero block ends the archive.
+        if head[0] == 0 { break }
+        let size = tar_number(head[124..136])?
+        let body = at + TAR_BLOCK
+        if size > tar.len() - body { fail .Other { message: "rift install: read archive: unexpected EOF" } }
+        let data = tar[body..body + size]
+        at = body + (size + TAR_BLOCK - 1) / TAR_BLOCK * TAR_BLOCK
+        let kind = head[156]
+        match kind {
+            'x' => { long_name = pax_path(data); continue },
+            'L' => { long_name = .Some(tar_text(data)); continue },
+            'g' | 'K' => continue,
+            _ => (),
+        }
+        let entry = long_name ?? tar_name(head)
+        long_name = .None
+        if !is_entry_named(entry, name)? || kind == '5' { continue }
+        if kind != '0' && kind != 0 { fail .Other { message: "rift install: archive entry \"$entry\" is not a regular file" } }
+        if size > MAX_BINARY { fail .Other { message: "rift install: $name exceeds ${MAX_BINARY} bytes" } }
+        return data.to_vec()
+    }
+    fail .Other { message: "rift install: archive has no $name binary" }
+}
+
+priv fn tar_text(field: [u8]) -> str {
+    let end: u64 = 0
+    while end < field.len() && field[end] != 0 { end += 1 }
+    lossy(field[..end])
+}
+
+priv fn tar_name(head: [u8]) -> str {
+    let name = tar_text(head[..100])
+    let prefix = if std.bytes.starts_with(head[257..263], b"ustar\0") { tar_text(head[345..500]) } else { "" }
+    if prefix.is_empty() { name } else { "$prefix/$name" }
+}
+
+priv fn tar_number(field: [u8]) -> u64 fails { Error } {
+    let n: u64 = 0
+    for c in tar_text(field).trim().chars() {
+        if c < '0' || c > '7' { fail .Other { message: "rift install: read archive: invalid tar header" } }
+        n = n * 8 + (c - '0').to_u64()
+    }
+    n
+}
+
+/// `path` from PAX records, each `<length> <key>=<value>\n`.
+priv fn pax_path(data: [u8]) -> Option<str> {
+    let found: Option<str> = .None
+    for line in lossy(data).split("\n") {
+        let (_, record) = cut_at(line, " ")
+        if (try record.strip_prefix("path=")) is .Ok(path) { found = .Some(path) }
+    }
+    found
+}
+
+/// Whether a tar entry is the file `name`, in any directory. Fails for a path that leaves the archive.
+priv fn is_entry_named(entry: str, name: str) -> bool fails { Error } {
+    let clean = std.path.normalize(entry.replace("\\", "/"))
+    if clean.starts_with("/") || clean == ".." || clean.starts_with("../") {
+        fail .Other { message: "rift install: archive entry escapes its root: \"$entry\"" }
+    }
+    base_name(clean) == name
+}

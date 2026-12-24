@@ -1,0 +1,111 @@
+/// Runs the `gh` CLI and keeps the few answers worth caching.
+namespace nova.git
+
+pub struct GitHubOptions {
+    pub env: HostEnv
+    pub gh: str = "gh"
+}
+
+pub struct GhCommand {
+    pub args: Vec<str>
+    pub dir: str = ""
+    pub env: Vec<(str, str)> = []
+    pub stdin: Option<Vec<u8>> = .None
+}
+
+/// Answers kept for a short while. Times are monotonic nanoseconds; 0 means never.
+pub struct GhCache {
+    priv recent: Map<i64, (nova.protocol.ProjectSearchGitHubResult, u64)> = Map.new()
+    priv account: str = ""
+    priv account_at: u64 = 0
+    priv sandbox: Vec<(str, str)> = []
+    priv sandbox_at: u64 = 0
+}
+
+pub shareable service GitHub {
+    /// Runs `gh` and returns stdout.
+    fn exec(cmd: GhCommand) -> Vec<u8> fails { Error };
+    fn cache() -> GhCache;
+    fn keep_recent(limit: i64, result: nova.protocol.ProjectSearchGitHubResult, at: u64);
+    fn keep_account(login: str, at: u64);
+    fn keep_sandbox(vars: Vec<(str, str)>, at: u64);
+    /// Lets one caller at a time look up sandbox credentials.
+    fn begin_lookup() fails { Error };
+    fn end_lookup();
+    /// The daemon's own environment.
+    fn env() -> HostEnv;
+}
+
+pub layer GitHub.Live(move options: GitHubOptions): GitHub needs { std.sys.Process, std.sys.Fs } {
+    let state: std.sync.Mutex<GhCache> = new_gh_cache()
+    let lookup: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn exec(cmd: GhCommand) -> Vec<u8> fails { Error } { exec_gh(options, cmd)? }
+    fn cache() -> GhCache { std.sync.Mutex.with(state) { mut c => c.clone() } }
+    fn keep_recent(limit: i64, result: nova.protocol.ProjectSearchGitHubResult, at: u64) {
+        std.sync.Mutex.with(state) { mut c => c.recent.insert(limit, (result.clone(), at)) }
+    }
+    fn keep_account(login: str, at: u64) {
+        std.sync.Mutex.with(state) { mut c => {
+            c.account = login.clone()
+            c.account_at = at
+        } }
+    }
+    fn keep_sandbox(vars: Vec<(str, str)>, at: u64) {
+        std.sync.Mutex.with(state) { mut c => {
+            c.sandbox = vars.clone()
+            c.sandbox_at = at
+        } }
+    }
+    fn begin_lookup() fails { Error } {
+        while !lookup.acquire_timeout(1, std.time.millis(QUEUE_SLICE_MS)) { check_cancelled()? }
+    }
+    fn end_lookup() { lookup.release(1) }
+    fn env() -> HostEnv { options.env.clone() }
+}
+
+priv fn new_gh_cache() -> std.sync.Mutex<GhCache> { std.sync.Mutex.new(GhCache {}) }
+
+priv fn exec_gh(options: GitHubOptions, cmd: GhCommand) -> Vec<u8> needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    check_cancelled()?
+    if look_path(options.env, options.gh) is .Err(_) { fail .GhNotFound }
+    let extra: Vec<(str, str)> = [("GH_PROMPT_DISABLED", "1"), ("NO_COLOR", "1")]
+    for (key, value) in cmd.env { extra.push((key.clone(), value.clone())) }
+    let run = run_process(options.env, options.gh, cmd.args, cmd.dir, extra, cmd.stdin)?
+    if run.end is .Ok { return run.stdout }
+    fail classify_gh(cmd, run)
+}
+
+/// Sorts a failed `gh` by what it printed.
+priv fn classify_gh(cmd: GhCommand, run: Finished) -> Error {
+    let stderr = lossy(run.stderr)
+    let lower = std.text.lower(stderr)
+    let says_any = [
+        "gh auth login", "not logged into any github", "authentication failed", "to get started with github cli",
+    ]
+    for phrase in says_any {
+        if lower.contains(phrase) { return .GhNotAuthenticated { detail: stderr.trim() } }
+    }
+    // A remote on no known GitHub host also suggests `gh auth login`, so the check above takes that one.
+    if lower.contains("no git remotes found") || lower.contains("not a git repository") {
+        return .GhNoGitHubRepo { detail: stderr.trim() }
+    }
+    .Gh(CommandFailure { args: cmd.args.clone(), dir: cmd.dir.clone(), exit_code: exit_code(run), stderr, cause: exit_cause(run) })
+}
+
+/// Runs `gh args` in `dir` and returns stdout.
+priv fn gh(dir: str, args: [str]) -> Vec<u8> needs { GitHub } fails { Error } {
+    GitHub.exec(GhCommand { args: args.to_vec(), dir: dir.clone() })?
+}
+
+/// Fails unless `gh` is installed and signed in.
+pub fn GitHub.check_auth(repo_path: str) needs { GitHub } fails { Error } {
+    let _ = gh(repo_path, ["auth", "status"])?
+}
+
+/// Reads `gh`'s JSON.
+priv fn gh_json<T: nova.protocol.Wire>(what: str, raw: [u8]) -> T fails { Error } {
+    try { nova.protocol.decode_bytes<T>(raw)? } catch {
+        e => fail Error.Other { message: "$what: parse json: expected ${e.expected} at byte ${e.at}" },
+    }
+}

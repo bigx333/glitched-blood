@@ -1,0 +1,178 @@
+/// Parses what git prints for diffs. Works on bytes, since patches and paths may not be UTF-8.
+namespace nova.git
+
+/// Caps all patches of one diff together (3 MiB).
+pub const MAX_DIFF_TOTAL_BYTES: u64 = 3_145_728
+/// Caps one file's patch (2 MiB).
+pub const MAX_DIFF_FILE_BYTES: u64 = 2_097_152
+
+priv struct ParsedDiff {
+    files: Vec<nova.protocol.DiffFile> = []
+    stat: nova.protocol.DiffStat = nova.protocol.DiffStat {}
+    /// Patch bytes kept across all files.
+    used: u64 = 0
+}
+
+/// Shortens `patch` to what the per-file cap and the rest of the total cap allow. A cap of 0 is none.
+priv fn capped(patch: [u8], max_total: u64, used: u64, max_file: u64) -> (u64, bool) {
+    let keep = patch.len()
+    let cut = false
+    if max_file > 0 && keep > max_file { keep = max_file; cut = true }
+    if max_total > 0 {
+        let left = if used < max_total { max_total - used } else { 0 }
+        if left == 0 || keep > left { keep = left; cut = true }
+    }
+    (keep, cut)
+}
+
+/// Splits `git diff` output (with `a/` and `b/` prefixes) into files, capping the patches kept.
+priv fn parse_unified_diff(patch: [u8], max_total: u64, max_file: u64) -> ParsedDiff {
+    let out = ParsedDiff {}
+    let marker: [u8] = b"diff --git "
+    let at = next_line_with(patch, 0, marker)
+    while at < patch.len() {
+        let next = next_line_with(patch, line_end(patch, at) + 1, marker)
+        // The newline before the next file belongs to neither patch.
+        let end = if next < patch.len() { next - 1 } else { patch.len() }
+        let chunk = patch[at..end]
+        let file = parse_file_diff(chunk)
+        let (keep, cut) = capped(chunk, max_total, out.used, max_file)
+        file.patch = lossy(chunk[..keep])
+        file.truncated = cut
+        out.used += keep
+        out.stat.files_changed += 1
+        out.stat.additions += file.additions
+        out.stat.deletions += file.deletions
+        out.files.push(file)
+        at = next
+    }
+    out
+}
+
+/// The end of the line starting at `from`: its newline, or the end of `b`.
+priv fn line_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && b[i] != '\n' { i += 1 }
+    i
+}
+
+/// Where the first line at or after line start `from` that begins with `prefix` starts, or `b.len()`.
+priv fn next_line_with(b: [u8], from: u64, prefix: [u8]) -> u64 {
+    let at = from
+    while at < b.len() {
+        if std.bytes.starts_with(b[at..], prefix) { return at }
+        at = line_end(b, at) + 1
+    }
+    b.len()
+}
+
+/// Everything about one file's diff except its patch text.
+priv fn parse_file_diff(chunk: [u8]) -> nova.protocol.DiffFile {
+    let head = line_end(chunk, 0)
+    let (old_path, new_path) = split_diff_header(lossy(chunk[11..head]))
+    let file = nova.protocol.DiffFile { status: "modified", path: new_path.clone() }
+    if old_path != new_path { file.old_path = old_path.clone() }
+    let at = head + 1
+    while at < chunk.len() {
+        let end = line_end(chunk, at)
+        let line = chunk[at..end]
+        at = end + 1
+        if line.is_empty() { continue }
+        match line[0] {
+            '+' => { if !std.bytes.starts_with(line, b"+++ ") { file.additions += 1 } },
+            '-' => { if !std.bytes.starts_with(line, b"--- ") { file.deletions += 1 } },
+            ' ' | '@' | '\\' => (),
+            _ => read_extended_header(line, old_path, mut file),
+        }
+    }
+    file
+}
+
+priv fn read_extended_header(line: [u8], old_path: str, mut file: nova.protocol.DiffFile) {
+    if std.bytes.starts_with(line, b"new file mode ") {
+        file.status = "added"
+    } else if std.bytes.starts_with(line, b"deleted file mode ") {
+        file.status = "deleted"
+        if file.path.is_empty() { file.path = old_path.clone() }
+    } else if after(line, b"rename from ") is .Some(p) {
+        file.status = "renamed"
+        file.old_path = p
+    } else if after(line, b"rename to ") is .Some(p) {
+        file.status = "renamed"
+        file.path = p
+    } else if after(line, b"copy from ") is .Some(p) {
+        file.status = "copied"
+        file.old_path = p
+    } else if after(line, b"copy to ") is .Some(p) {
+        file.status = "copied"
+        file.path = p
+    } else if std.bytes.starts_with(line, b"Binary files ") || std.bytes.eq(line, b"GIT binary patch") {
+        file.binary = true
+    }
+}
+
+/// What follows `prefix` in `line`, as text.
+priv fn after(line: [u8], prefix: [u8]) -> Option<str> {
+    if !std.bytes.starts_with(line, prefix) { return .None }
+    .Some(lossy(line[prefix.len()..]))
+}
+
+/// The two paths of `a/<old> b/<new>`.
+priv fn split_diff_header(rest: str) -> (str, str) {
+    match (try rest.find(" b/")) {
+        .Ok(i) => {
+            let old: str = rest[..i].clone()
+            (trim_prefix(old, "a/"), rest[i + 3..].clone())
+        },
+        .Err(_) => (trim_prefix(rest, "a/"), trim_prefix(rest, "b/")),
+    }
+}
+
+priv fn trim_prefix(s: str, prefix: str) -> str { s.strip_prefix(prefix) ?? s.clone() }
+priv fn trim_suffix(s: str, suffix: str) -> str { s.strip_suffix(suffix) ?? s.clone() }
+
+/// One `--numstat -z` record.
+priv struct NumStat {
+    path: str
+    binary: bool
+    additions: Option<i64>
+    deletions: Option<i64>
+}
+
+/// Reads `--numstat -z` output. A rename spans three records: the counts, the old and the new path.
+priv fn parse_numstat(raw: [u8]) -> Vec<NumStat> {
+    let out: Vec<NumStat> = []
+    let records = split_bytes(raw, 0)
+    let i: u64 = 0
+    while i < records.len() {
+        let parts = lossy(records[i]).splitn("\t", 3)
+        i += 1
+        if parts.len() < 3 { continue }
+        let path = parts[2].clone()
+        if path.is_empty() {
+            if i + 1 < records.len() { path = lossy(records[i + 1]) }
+            i += 2
+        }
+        out.push(NumStat {
+            path,
+            binary: parts[0] == "-" || parts[1] == "-",
+            additions: atoi(parts[0]),
+            deletions: atoi(parts[1]),
+        })
+    }
+    out
+}
+
+priv fn sum_numstat(raw: [u8]) -> nova.protocol.DiffStat {
+    let stat = nova.protocol.DiffStat {}
+    for r in parse_numstat(raw) {
+        stat.files_changed += 1
+        stat.additions += r.additions ?? 0
+        stat.deletions += r.deletions ?? 0
+    }
+    stat
+}
+
+priv fn atoi(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}

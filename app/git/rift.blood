@@ -1,0 +1,116 @@
+/// Copy-on-write worktrees made by the anomalyco/rift CLI.
+namespace nova.git
+
+priv const RIFT_MARKER_FILE: str = ".rift"
+
+/// Finds rift. A non-blank `explicit` is the only one tried; otherwise PATH, then common directories.
+pub fn resolve_rift_binary(env: HostEnv, explicit: str) -> Option<str> needs { std.sys.Fs } {
+    let wanted = explicit.trim()
+    if !wanted.is_empty() { return look_path(env, wanted).ok() }
+    if look_path(env, "rift") is .Ok(path) { return .Some(path) }
+    let candidates: Vec<str> = []
+    let home = env.get("HOME")
+    if !is_blank(home) {
+        candidates.push(std.path.join(home, ".cargo/bin/rift"))
+        candidates.push(std.path.join(home, ".bun/bin/rift"))
+    }
+    candidates.push("/opt/homebrew/bin/rift")
+    candidates.push("/usr/local/bin/rift")
+    if !is_blank(home) { candidates.push(std.path.join(home, ".local/bin/rift")) }
+    for c in candidates {
+        if is_executable(c) { return .Some(c.clone()) }
+    }
+    .None
+}
+
+/// Whether worktrees can be made with rift.
+pub fn Worktrees.rift_available() -> bool needs { Worktrees, std.sys.Fs } { find_rift(Worktrees.settings()) is .Some(_) }
+
+/// `resolve_rift_binary`, then the copy `install_rift` puts in the data directory.
+priv fn find_rift(s: WorktreeSettings) -> Option<str> needs { std.sys.Fs } {
+    if resolve_rift_binary(s.env, s.rift_binary) is .Some(path) { return .Some(path) }
+    if !s.rift_binary.is_empty() || s.data_dir.is_empty() { return .None }
+    let managed = managed_rift(s)
+    if is_executable(managed) { .Some(managed) } else { .None }
+}
+
+priv fn managed_rift(s: WorktreeSettings) -> str { std.path.join(std.path.join(s.data_dir, "bin"), "rift") }
+
+priv fn has_rift_marker(dir: str) -> bool needs { std.sys.Fs } {
+    !is_blank(dir) && path_exists(std.path.join(dir, RIFT_MARKER_FILE))
+}
+
+/// Runs rift and returns its stdout.
+priv fn run_rift(s: WorktreeSettings, bin: str, dir: str, args: [str]) -> str needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let words = args.to_vec()
+    let run = run_process(s.env, bin, words, dir, [], .None)?
+    if run.end is .Ok { return lossy(run.stdout) }
+    let detail = lossy(run.stderr).trim()
+    if detail.is_empty() { detail = lossy(run.stdout).trim() }
+    let message = "rift ${std.text.join(words, " ")}: ${exit_cause(run)}"
+    if !detail.is_empty() { message.push(": $detail") }
+    fail .Other { message }
+}
+
+/// Copies the checkout, uncommitted changes included, and puts the copy on the planned branch.
+priv fn create_with_rift(s: WorktreeSettings, params: EnsureWorktreeParams, plan: WorktreePlan) -> nova.protocol.Worktree
+    needs { Git, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let bin = match find_rift(s) { .Some(b) => b, .None => fail .RiftNotFound }
+    // Registers the project with rift. Harmless when it already is.
+    let _ = run_rift(s, bin, plan.repo, ["init", "--here"])?
+    let parent = std.path.join(s.worktrees_dir, plan.repo_slug)
+    try { make_dirs(parent, 493)? } catch {
+        e => fail Error.Other { message: "rift worktree: mkdir parent: ${io_text("mkdir", e)}" },
+    }
+    let printed = run_rift(s, bin, plan.repo, ["create", "--name", plan.slug.clone(), "--into", parent])?
+    let made = last_line(printed)
+    if made.is_empty() { fail .Other { message: "rift create: returned empty workspace path" } }
+    let path = canonical_path(resolve_relative(plan.repo, made))
+    if !is_dir(path) { fail .Other { message: "rift create: workspace directory not found: $path" } }
+
+    // The copy has a detached HEAD. Moving a branch there keeps its index and files as they are.
+    let known = try_text(path, .Interactive, ["rev-parse", "--verify", "refs/heads/${plan.branch}"])? is .Some(_)
+    let _ = Git.run(path, .Interactive, ["checkout", if known { "-B" } else { "-b" }, plan.branch.clone()])?
+    describe(s, params, plan, Git.checkout_identity(path)?, true)?
+}
+
+/// The last line with anything on it, trimmed.
+priv fn last_line(text: str) -> str {
+    let found = ""
+    for line in text.split("\n") {
+        if !is_blank(line) { found = line.trim() }
+    }
+    found
+}
+
+/// Appends rift's copies that `git worktree list` doesn't know. Nothing happens when rift is missing or fails.
+priv fn add_rift_worktrees(s: WorktreeSettings, repo: str, mut seen: Set<str>, mut out: Vec<nova.protocol.Worktree>)
+    needs { Git, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let bin = match find_rift(s) { .Some(b) => b, .None => return }
+    let printed: Option<str> = try { .Some(run_rift(s, bin, repo, ["list"])?) } catch { e => absent<str>(e)? }
+    for line in (printed ?? "").split("\n") {
+        if is_blank(line) { continue }
+        let path = canonical_path(resolve_relative(repo, line.trim()))
+        if seen.contains(path) || !is_dir(path) { continue }
+        let found: Option<nova.protocol.CheckoutInfo> = try { .Some(Git.checkout_identity(path)?) } catch {
+            e => absent<nova.protocol.CheckoutInfo>(e)?
+        }
+        if found is .Some(wt) {
+            if seen.contains(wt.path) { continue }
+            let _ = seen.insert(path)
+            let _ = seen.insert(wt.path.clone())
+            out.push(listed(s, repo, wt.path, wt.branch, wt.head_sha)?)
+        }
+    }
+}
+
+priv fn delete_rift_copy(s: WorktreeSettings, repo: str, path: str, force: bool) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let wt = valid_arg("worktree path", path)?
+    match find_rift(s) {
+        .Some(bin) => { let _ = run_rift(s, bin, repo, ["remove", wt])? },
+        // Without rift, only a forced delete may take the files away directly.
+        .None => { if force { delete_tree(wt)? } else { fail .RiftNotFound } },
+    }
+}

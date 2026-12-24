@@ -1,0 +1,332 @@
+/// Nova's own worktrees under `{data_dir}/worktrees/<repo>/<slug>` and scratch directories under
+/// `{data_dir}/scratch/<id>`.
+namespace nova.git
+
+pub struct WorktreeOptions {
+    pub env: HostEnv
+    pub data_dir: str
+    /// Where worktrees go instead of `$NOVA_WORKTREES_DIR` or `{data_dir}/worktrees`.
+    pub worktrees_dir: str = ""
+}
+
+/// The current worktree settings.
+pub struct WorktreeSettings {
+    pub env: HostEnv
+    pub data_dir: str
+    pub worktrees_dir: str
+    /// New worktrees are copy-on-write copies made by rift.
+    pub use_rift: bool = false
+    /// The only rift executable to try; "" looks in the usual places.
+    pub rift_binary: str = ""
+}
+
+pub shareable service Worktrees {
+    fn settings() -> WorktreeSettings;
+    fn set_use_rift(enabled: bool);
+    fn set_rift_binary(path: str);
+    /// Takes the one install slot, waiting for a running install.
+    fn begin_install() fails { Error };
+    fn end_install();
+}
+
+pub layer Worktrees.Live(move options: WorktreeOptions): Worktrees {
+    let state: std.sync.Mutex<WorktreeSettings> = worktree_state(options)
+    let installing: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn settings() -> WorktreeSettings { std.sync.Mutex.with(state) { mut s => s.clone() } }
+    fn set_use_rift(enabled: bool) { std.sync.Mutex.with(state) { mut s => s.use_rift = enabled } }
+    fn set_rift_binary(path: str) { std.sync.Mutex.with(state) { mut s => s.rift_binary = path.trim() } }
+    fn begin_install() fails { Error } {
+        check_cancelled()?
+        while !installing.acquire_timeout(1, std.time.millis(QUEUE_SLICE_MS)) { check_cancelled()? }
+    }
+    fn end_install() { installing.release(1) }
+}
+
+priv fn worktree_state(o: WorktreeOptions) -> std.sync.Mutex<WorktreeSettings> {
+    let dir = o.worktrees_dir.trim()
+    if dir.is_empty() { dir = o.env.get("NOVA_WORKTREES_DIR").trim() }
+    if dir.is_empty() { dir = std.path.join(o.data_dir, "worktrees") }
+    std.sync.Mutex.new(WorktreeSettings { env: o.env.clone(), data_dir: o.data_dir.clone(), worktrees_dir: dir })
+}
+
+pub struct EnsureWorktreeParams {
+    pub repo_path: str = ""
+    pub project_id: str = ""
+    pub thread_id: str = ""
+    /// The slug; the thread ID or a random one when blank.
+    pub name: str = ""
+    /// `glitched-nova/<slug>` when blank.
+    pub branch: str = ""
+    /// The repository's default branch when blank.
+    pub base_branch: str = ""
+    /// Always a plain git worktree at `base_branch`, even with rift on.
+    pub no_rift: bool = false
+}
+
+/// Creates the managed worktree `params` describe, or returns the one already there.
+pub fn Worktrees.ensure(params: EnsureWorktreeParams) -> nova.protocol.Worktree
+    needs { Worktrees, Git, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    if is_blank(params.repo_path) { fail .Other { message: "git worktree: repoPath is required" } }
+    let settings = Worktrees.settings()
+    let ident = Git.checkout_identity(params.repo_path)?
+    let repo_slug = path_token(base_name(ident.path))
+    if repo_slug.is_empty() { repo_slug = "repo" }
+    let slug = path_token(params.name)
+    if slug.is_empty() { slug = path_token(params.thread_id) }
+    if slug.is_empty() { slug = "wt-${short_uuid()?}" }
+
+    let parent = std.path.join(settings.worktrees_dir, repo_slug)
+    let target = valid_arg("worktree path", std.path.normalize(std.path.join(parent, slug)))?
+    let branch = valid_ref("branch", or_default(params.branch, "glitched-nova/$slug"))?
+    let default_base = if ident.default_branch.is_empty() { "HEAD" } else { ident.default_branch.clone() }
+    let base = valid_ref("baseBranch", or_default(params.base_branch, default_base))?
+    let plan = WorktreePlan { repo: ident.path.clone(), repo_slug, slug, branch, base }
+
+    if is_dir(target) {
+        let existing: Option<nova.protocol.CheckoutInfo> = try { .Some(Git.checkout_identity(target)?) } catch {
+            e => absent<nova.protocol.CheckoutInfo>(e)?
+        }
+        if existing is .Some(found) { return describe(settings, params, plan, found, true)? }
+    }
+    if settings.use_rift && !params.no_rift { return create_with_rift(settings, params, plan)? }
+
+    try { make_dirs(parent, 493)? } catch {
+        e => fail Error.Other { message: "git worktree: mkdir parent: ${io_text("mkdir", e)}" },
+    }
+    let known = try_text(plan.repo, .Interactive, ["rev-parse", "--verify", "refs/heads/${plan.branch}"])? is .Some(_)
+    let _ = if known {
+        Git.run(plan.repo, .Interactive, ["worktree", "add", "--", target.clone(), plan.branch.clone()])?
+    } else {
+        Git.run(plan.repo, .Interactive, ["worktree", "add", "-b", plan.branch.clone(), "--", target.clone(), plan.base.clone()])?
+    }
+    describe(settings, params, plan, Git.checkout_identity(target)?, false)?
+}
+
+/// What `ensure` decided before touching anything.
+priv struct WorktreePlan {
+    repo: str
+    repo_slug: str
+    slug: str
+    branch: str
+    base: str
+}
+
+priv fn describe(
+    settings: WorktreeSettings, params: EnsureWorktreeParams, plan: WorktreePlan, found: nova.protocol.CheckoutInfo, read_archive: bool,
+) -> nova.protocol.Worktree needs { Git, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let now = nova.protocol.Time.now()
+    nova.protocol.Worktree {
+        id: "wt_${plan.repo_slug}_${plan.slug}",
+        project_id: params.project_id.clone(),
+        thread_id: params.thread_id.clone(),
+        name: plan.slug.clone(),
+        path: found.path.clone(),
+        repo_path: plan.repo.clone(),
+        branch: found.branch.clone(),
+        base_branch: plan.base.clone(),
+        head_sha: found.head_sha.clone(),
+        dirty: found.dirty,
+        archived_at: if read_archive { archive_time(settings, found.path)? } else { .None },
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+priv fn short_uuid() -> str needs { std.sys.Random } fails { Error } {
+    let id = new_uuid()?
+    id[..8].clone()
+}
+
+/// Creates or reuses a scratch directory for work without a project.
+pub fn Worktrees.ensure_scratch(id: str) -> str needs { Worktrees, std.sys.Fs, std.sys.Random } fails { Error } {
+    let slug = path_token(id)
+    if slug.is_empty() { slug = "scratch-${short_uuid()?}" }
+    let dir = std.path.join(std.path.join(Worktrees.settings().data_dir, "scratch"), slug)
+    try { make_dirs(dir, 493)? } catch {
+        e => fail Error.Other { message: "git worktree: mkdir scratch: ${io_text("mkdir", e)}" },
+    }
+    canonical_path(dir)
+}
+
+/// One entry of `git worktree list --porcelain`.
+priv struct ListedWorktree {
+    path: str
+    head: str = ""
+    /// "" when detached.
+    branch: str = ""
+    bare: bool = false
+}
+
+priv fn parse_worktree_list(raw: [u8]) -> Vec<ListedWorktree> needs { std.sys.Fs } {
+    let out: Vec<ListedWorktree> = []
+    let open = false
+    for full in lossy(raw).split("\n") {
+        let line = full.trim()
+        if line.is_empty() { open = false; continue }
+        if (try line.strip_prefix("worktree ")) is .Ok(path) {
+            out.push(ListedWorktree { path: canonical_path(path) })
+            open = true
+            continue
+        }
+        if !open { continue }
+        let last = out.len() - 1
+        if (try line.strip_prefix("HEAD ")) is .Ok(head) {
+            out[last].head = head
+        } else if (try line.strip_prefix("branch ")) is .Ok(branch) {
+            out[last].branch = trim_prefix(branch, "refs/heads/")
+        } else if line == "bare" {
+            out[last].bare = true
+        }
+    }
+    out
+}
+
+/// Every worktree of the repository at `repo_path`, the main checkout and rift copies included.
+pub fn Worktrees.list(repo_path: str) -> Vec<nova.protocol.Worktree>
+    needs { Worktrees, Git, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let settings = Worktrees.settings()
+    let ident = Git.checkout_identity(repo_path)?
+    let raw = Git.run(ident.path, .Interactive, ["worktree", "list", "--porcelain"])?
+    let out: Vec<nova.protocol.Worktree> = []
+    let seen: Set<str> = Set.new()
+    for wt in parse_worktree_list(raw) {
+        if wt.bare { continue }
+        let _ = seen.insert(wt.path.clone())
+        out.push(listed(settings, ident.path, wt.path, wt.branch, wt.head)?)
+    }
+    if settings.use_rift || has_rift_marker(ident.path) { add_rift_worktrees(settings, ident.path, mut seen, mut out)? }
+    out
+}
+
+priv fn listed(settings: WorktreeSettings, repo: str, path: str, branch: str, head: str) -> nova.protocol.Worktree
+    needs { Git, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    let changed = match stat_follow(path) {
+        .Some(st) => nova.protocol.Time.from_unix_nanos(st.modified.ns),
+        .None => nova.protocol.Time.now(),
+    }
+    let name = base_name(path)
+    nova.protocol.Worktree {
+        id: "wt_${path_token(name)}",
+        name,
+        path: path.clone(),
+        repo_path: repo.clone(),
+        branch: branch.clone(),
+        head_sha: head.clone(),
+        dirty: is_dirty(path, .Background)?,
+        disk_bytes: disk_bytes(path),
+        archived_at: archive_time(settings, path)?,
+        created_at: changed,
+        updated_at: changed,
+    }
+}
+
+/// The size of everything under `root` except `.git` directories.
+priv fn disk_bytes(root: str) -> i64 needs { std.sys.Fs } {
+    let total: u64 = 0
+    let dirs: Vec<str> = [root.clone()]
+    while dirs.try_pop() is .Some(dir) {
+        if base_name(dir) == ".git" { continue }
+        let entries = std.sys.Fs.list_lossless(dir) catch { std.sys.IoError { .. } => continue }
+        for e in entries.entries {
+            let path = std.path.join(dir, e.name)
+            if e.kind is .Dir { dirs.push(path); continue }
+            if (try std.sys.Fs.lstat(path)) is .Ok(st) { total += st.len }
+        }
+    }
+    total.to_i64()
+}
+
+/// Removes a worktree, and its local branch when `delete_branch` is set. Without `force`, git
+/// refuses when there are uncommitted changes.
+pub fn Worktrees.delete(repo_path: str, worktree_path: str, force: bool, delete_branch: bool)
+    needs { Worktrees, Git, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Error }
+{
+    let settings = Worktrees.settings()
+    let ident = Git.checkout_identity(repo_path)?
+    let path = valid_path("worktree path", canonical_path(valid_path("worktree path", worktree_path)?))?
+    if path == ident.path { fail .Other { message: "git worktree: refusing to delete primary repository checkout" } }
+    if has_rift_marker(path) {
+        delete_rift_copy(settings, ident.path, path, force)?
+        remove_quiet(archive_file(settings, path))
+        return
+    }
+
+    let branch = ""
+    if delete_branch {
+        let found: Option<nova.protocol.CheckoutInfo> = try { .Some(Git.checkout_identity(path)?) } catch {
+            e => absent<nova.protocol.CheckoutInfo>(e)?
+        }
+        if found is .Some(wt) { branch = wt.branch.clone() }
+    }
+    let args: Vec<str> = ["worktree", "remove"]
+    if force { args.push("--force") }
+    args.push("--")
+    args.push(path.clone())
+    try { let _ = Git.run(ident.path, .Interactive, args)? } catch {
+        e => {
+            if force || !only_legacy_marker_left(path)? { fail e }
+            remove_past_legacy_marker(ident.path, path, args, e)?
+        },
+    }
+    remove_quiet(archive_file(settings, path))
+    let _ = try_run(ident.path, .Background, ["worktree", "prune"])?
+    if !branch.is_empty() {
+        let name = valid_ref("branch", branch)?
+        let _ = try_run(ident.path, .Interactive, ["branch", if force { "-D" } else { "-d" }, "--", name])?
+    }
+}
+
+/// Directories never worth searching for checkouts.
+priv const SKIPPED_DIRS: [str; 11] = [
+    ".git", "node_modules", "vendor", ".cache", "dist", "build", "target", ".next", "__pycache__", ".venv", "Library",
+]
+
+priv fn is_skipped_dir(name: str) -> bool {
+    if name.starts_with(".") { return true }
+    for s in SKIPPED_DIRS {
+        if s == name { return true }
+    }
+    false
+}
+
+/// Looks for checkouts at most `max_depth` directories below `roots` (4 when it isn't positive),
+/// keeping those whose name, remote or directory contains `repo_filter`. Sorted by path.
+pub fn Git.find_checkouts(roots: [str], repo_filter: str, max_depth: i64) -> Vec<nova.protocol.CheckoutInfo>
+    needs { Git, std.sys.Fs } fails { Error }
+{
+    let depth: u64 = if max_depth <= 0 { 4 } else { max_depth.to_u64() }
+    let filter = std.text.lower(repo_filter.trim())
+    let seen: Set<str> = Set.new()
+    let found: Vec<nova.protocol.CheckoutInfo> = []
+    for root in roots {
+        if is_blank(root) { continue }
+        let todo: Vec<(str, u64)> = [(canonical_path(root.trim()), 0)]
+        while todo.try_pop() is .Some((dir, level)) {
+            check_cancelled()?
+            if path_exists(std.path.join(dir, ".git")) {
+                let ident: Option<nova.protocol.CheckoutInfo> = try { .Some(Git.checkout_identity(dir)?) } catch {
+                    e => absent<nova.protocol.CheckoutInfo>(e)?
+                }
+                if ident is .Some(c) && seen.insert(c.path.clone()) && matches_repo(c, filter) { found.push(c.clone()) }
+                // Checkouts inside this one aren't searched.
+                continue
+            }
+            if level >= depth { continue }
+            let entries = std.sys.Fs.list_lossless(dir) catch { std.sys.IoError { .. } => continue }
+            for e in entries.entries {
+                if e.kind is .Dir && !is_skipped_dir(e.name) { todo.push((std.path.join(dir, e.name), level + 1)) }
+            }
+        }
+    }
+    found.sort_by { a, b => a.path.cmp(b.path) }
+    found
+}
+
+priv fn matches_repo(c: nova.protocol.CheckoutInfo, filter: str) -> bool {
+    filter.is_empty() || std.text.lower(c.repo_full_name).contains(filter) || std.text.lower(c.remote_url).contains(filter)
+        || std.text.lower(base_name(c.path)).contains(filter)
+}

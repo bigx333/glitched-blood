@@ -1,0 +1,122 @@
+namespace nova.git
+
+/// A release on a pretend server. `sums` replaces the real checksum file when set.
+priv struct FakeRelease {
+    archive: Vec<u8>
+    sums: str = ""
+    base: str = "https://files.example"
+}
+
+priv layer Download.Fake(move release: FakeRelease, move log: str): Download needs { std.sys.Fs } {
+    fn get(url: str, _limit: u64) -> Vec<u8> fails { Error } {
+        let asset = "rift-v1-x86_64-unknown-linux-gnu.tar.gz"
+        if url == "https://api.example/repos/anomalyco/rift/releases/latest" {
+            return std.bytes.of_str("{\"tag_name\":\"v1\",\"assets\":[{\"name\":\"rift-v1-x86_64-unknown-linux-musl.tar.gz\",\"browser_download_url\":\"x\"},{\"name\":\"$asset\",\"browser_download_url\":\"${release.base}/a\"},{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"https://files.example/s\"}]}")
+        }
+        if url.ends_with("/s") {
+            return std.bytes.of_str(if release.sums.is_empty() { "${hex(std.crypto.sha256(release.archive))}  $asset\n" } else { release.sums.clone() })
+        }
+        let seen = std.sys.Fs.read_text(log) ?? ""
+        try { std.sys.write_text(log, "$seen$url\n")? } catch { std.sys.IoError { .. } => () }
+        release.archive.clone()
+    }
+}
+
+/// One ustar entry.
+priv fn tar_entry(mut out: Vec<u8>, name: str, kind: u8, body: str) {
+    let head: Vec<u8> = Vec.filled(512, 0)
+    let put: Vec<(u64, str)> = [(0, name.clone()), (100, "0000755\0"), (124, "${octal(body.len(), 11)}\0"), (257, "ustar\0"), (263, "00")]
+    for (at, text) in put { head.copy_from_str(at, text, 0, text.len()) }
+    head[156] = kind
+    out.push_bytes(head)
+    out.push_str(body)
+    while out.len() % 512 != 0 { out.push(0) }
+}
+
+priv fn octal(n: u64, width: u64) -> str {
+    let out = ""
+    for i in 0..width { out.push_byte('0' + ((n >> ((width - 1 - i) * 3)) & 7).to_u8()) }
+    out
+}
+
+priv fn tar_gz(name: str, kind: u8, body: str) -> Vec<u8> {
+    let tar: Vec<u8> = []
+    tar_entry(mut tar, "rift-v1/", '5', "")
+    tar_entry(mut tar, "README.md", '0', "hi")
+    tar_entry(mut tar, name, kind, body)
+    tar.push_bytes(Vec.filled(1024, 0u8))
+    std.compress.gzip.compress(tar)
+}
+
+/// An environment where no rift is installed.
+priv fn bare_env(home: str) -> HostEnv { HostEnv { vars: [("PATH", "/usr/bin:/bin"), ("HOME", home.clone())] } }
+
+priv fn linux_source() -> RiftSource { RiftSource { api_base: "https://api.example/", os: "linux", arch: "amd64" } }
+
+test "rift is downloaded, checked, installed once and then found" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data = tmp.join("data")?
+        let env = bare_env(tmp.path())
+        if resolve_rift_binary(env, "") is .Some(_) { return }
+        let release = FakeRelease { archive: tar_gz("rift-v1/rift", '0', "#!/bin/sh\n[ \"$$*\" = --help ]\n") }
+        let log = tmp.join("log")?
+        provide { Worktrees.Live(WorktreeOptions { env, data_dir: data.clone() }), Download.Fake(release, log.clone()) } {
+            assert !Worktrees.rift_available()
+            let fresh: u64 = 0
+            scope {
+                let a = fork { Worktrees.install_rift(linux_source())? }
+                let b = fork { Worktrees.install_rift(linux_source())? }
+                let both = [std.tasks.Task.join(move a), std.tasks.Task.join(move b)]
+                for r in both {
+                    assert r is .Ok(_)
+                    if r is .Ok(x) && !x.already_exists {
+                        fresh += 1
+                        assert x.version == "v1" && x.method == "github-release" && x.binary_path == "$data/bin/rift"
+                    }
+                }
+            }
+            assert fresh == 1
+            assert std.sys.Fs.read_text(log)? == "https://files.example/a\n"
+            assert Worktrees.rift_available()
+            assert std.sys.Fs.list("$data/bin")?.len() == 1
+            assert std.sys.Fs.lstat("$data/bin/rift")?.mode & 511 == 493
+        }
+    }
+}
+
+test "bad downloads leave nothing behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let env = bare_env(tmp.path())
+        if resolve_rift_binary(env, "") is .Some(_) { return }
+        let good = tar_gz("rift", '0', "#!/bin/sh\n")
+        let asset = "rift-v1-x86_64-unknown-linux-gnu.tar.gz"
+        let cases: Vec<(FakeRelease, str)> = [
+            (FakeRelease { archive: good.clone(), sums: "${std.text.repeat("ab", 32)}  $asset\n" }, "SHA-256 mismatch"),
+            (FakeRelease { archive: good.clone(), sums: "${std.text.repeat("ab", 32)}  other.tar.gz\n" }, "no entry for $asset"),
+            (FakeRelease { archive: good.clone(), sums: "nothex  $asset\n" }, "invalid SHA-256"),
+            (FakeRelease { archive: good.clone(), base: "http://files.example" }, "refused https-to-http"),
+            (FakeRelease { archive: tar_gz("rift", '0', "#!/bin/sh\necho broken\nexit 2\n") }, "failed smoke check: rift --help: exit status 2: broken"),
+            (FakeRelease { archive: tar_gz("../rift", '0', "x") }, "escapes its root"),
+            (FakeRelease { archive: tar_gz("rift", '2', "") }, "not a regular file"),
+            (FakeRelease { archive: tar_gz("other", '0', "x") }, "has no rift binary"),
+            (FakeRelease { archive: [1, 2, 3] }, "open archive"),
+        ]
+        for i in 0..cases.len() {
+            let data = tmp.join("data-$i")?
+            provide { Worktrees.Live(WorktreeOptions { env: env.clone(), data_dir: data.clone() }), Download.Fake(cases[i].0.clone(), tmp.join("log")?) } {
+                let got = try Worktrees.install_rift(linux_source())
+                assert got is .Err(_)
+                if got is .Err(e) { std.r#test.assert_eq("case $i", "$e".contains(cases[i].1), true); if !"$e".contains(cases[i].1) { dbg("$e") } }
+                assert std.sys.Fs.list("$data/bin")?.is_empty()
+            }
+        }
+        provide { Worktrees.Live(WorktreeOptions { env, data_dir: tmp.path() }), Download.Fake(FakeRelease { archive: good }, "") } {
+            let got = try Worktrees.install_rift(RiftSource { os: "linux", arch: "arm64" })
+            assert got is .Err(e) && e is .RiftUnsupportedPlatform && "$e".contains("linux/arm64") && "$e".contains("npm install -g rift-snapshot")
+        }
+    }
+}

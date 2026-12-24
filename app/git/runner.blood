@@ -1,0 +1,141 @@
+/// Runs `git` without prompts, behind one limit for user-facing commands and one for background
+/// ones. Cancelling the calling task scope kills the child.
+namespace nova.git
+
+/// User-facing git commands (status, diff, commit) that may run at once.
+pub const INTERACTIVE_CONCURRENCY: u64 = 8
+/// Background git commands (watcher refreshes, snapshots) that may run at once.
+pub const BACKGROUND_CONCURRENCY: u64 = 2
+/// Git's well-known SHA-1 for an empty tree.
+pub const EMPTY_TREE_SHA: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+/// Which limit a git command waits behind.
+@derive(Copy, Eq)
+pub enum Priority {
+    Interactive
+    Background
+}
+
+/// One git command. `env` is added to the daemon's own environment.
+pub struct Command {
+    pub args: Vec<str>
+    pub dir: str = ""
+    pub priority: Priority = .Interactive
+    pub env: Vec<(str, str)> = []
+    pub stdin: Option<Vec<u8>> = .None
+}
+
+/// What a successful command printed.
+pub struct Output {
+    pub stdout: Vec<u8>
+    pub stderr: Vec<u8>
+}
+
+/// Which executable to run, with which environment, and how many may run at once.
+pub struct Options {
+    pub env: HostEnv
+    pub git: str = "git"
+    pub interactive: u64 = INTERACTIVE_CONCURRENCY
+    pub background: u64 = BACKGROUND_CONCURRENCY
+}
+
+pub shareable service Git {
+    /// Runs one command and fails unless it exits zero.
+    fn exec(cmd: Command) -> Output from {} fails { Error };
+}
+
+/// Runs the real `git`.
+pub layer Git.Live(move options: Options): Git needs { std.sys.Process, std.sys.Fs } {
+    let interactive: std.sync.Semaphore = interactive_slots(options)
+    let background: std.sync.Semaphore = background_slots(options)
+
+    fn exec(cmd: Command) -> Output fails { Error } {
+        match cmd.priority {
+            .Interactive => exec_limited(interactive, options, cmd)?,
+            .Background => exec_limited(background, options, cmd)?,
+        }
+    }
+}
+
+priv fn interactive_slots(o: Options) -> std.sync.Semaphore { std.sync.Semaphore.new(o.interactive) }
+priv fn background_slots(o: Options) -> std.sync.Semaphore { std.sync.Semaphore.new(o.background) }
+
+/// How long a queued command sleeps before it looks at the cancellation flag again.
+priv const QUEUE_SLICE_MS: i64 = 50
+
+priv fn exec_limited(slots: std.sync.Semaphore, options: Options, cmd: Command) -> Output needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    while !slots.acquire_timeout(1, std.time.millis(QUEUE_SLICE_MS)) { check_cancelled()? }
+    defer slots.release(1)
+    check_cancelled()?
+    let run = run_process(options.env, options.git, cmd.args, cmd.dir, cmd.env, cmd.stdin)?
+    if run.end is .Ok { return Output { stdout: run.stdout, stderr: run.stderr } }
+    fail .Command(CommandFailure {
+        args: cmd.args.clone(),
+        dir: cmd.dir.clone(),
+        exit_code: exit_code(run),
+        stderr: lossy(run.stderr),
+        cause: exit_cause(run),
+    })
+}
+
+/// Whether the calling scope was cancelled.
+priv fn check_cancelled() fails { Error } {
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+}
+
+// --- Shorthands over Git.exec ---
+
+/// Runs `git args` in `dir` and returns raw stdout.
+pub fn Git.run(dir: str, priority: Priority, args: [str]) -> Vec<u8> needs { Git } fails { Error } {
+    Git.exec(Command { args: args.to_vec(), dir: dir.clone(), priority })?.stdout
+}
+
+/// `Git.run` with extra environment variables.
+pub fn Git.run_env(dir: str, priority: Priority, env: Vec<(str, str)>, args: [str]) -> Vec<u8> needs { Git } fails { Error } {
+    Git.exec(Command { args: args.to_vec(), dir: dir.clone(), priority, env: env.clone() })?.stdout
+}
+
+/// Runs `git args` in `dir` and returns trimmed stdout as text.
+pub fn Git.text(dir: str, priority: Priority, args: [str]) -> str needs { Git } fails { Error } {
+    lossy(Git.run(dir, priority, args)?).trim()
+}
+
+/// `Git.run`, or `.None` when git fails. Cancellation still fails.
+priv fn try_run(dir: str, priority: Priority, args: [str]) -> Option<Vec<u8>> needs { Git } fails { Error } {
+    try { .Some(Git.run(dir, priority, args)?) } catch { e => absent<Vec<u8>>(e)? }
+}
+
+/// `Git.text`, or `.None` when git fails. Cancellation still fails.
+priv fn try_text(dir: str, priority: Priority, args: [str]) -> Option<str> needs { Git } fails { Error } {
+    try { .Some(Git.text(dir, priority, args)?) } catch { e => absent<str>(e)? }
+}
+
+/// Turns an ordinary failure into `.None` and passes cancellation on.
+priv fn absent<T>(e: Error) -> Option<T> fails { Error } {
+    match e {
+        .Cancelled => fail .Cancelled,
+        .TimedOut => fail .TimedOut,
+        _ => .None,
+    }
+}
+
+/// Arguments that make `git diff` output independent of the user's configuration.
+pub fn deterministic_diff(more: [str]) -> Vec<str> { deterministic("diff", more) }
+
+/// `deterministic_diff` for `git diff-tree`.
+pub fn deterministic_diff_tree(more: [str]) -> Vec<str> { deterministic("diff-tree", more) }
+
+priv fn deterministic(verb: str, more: [str]) -> Vec<str> {
+    let args: Vec<str> = [
+        "-c", "diff.suppressBlankEmpty=false",
+        "-c", "core.quotepath=false",
+        verb.clone(),
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ]
+    for a in more { args.push(a.clone()) }
+    args
+}

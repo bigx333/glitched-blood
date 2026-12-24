@@ -1,0 +1,177 @@
+/// GitHub credentials for sandboxes, and keeping credentials out of messages.
+namespace nova.git
+
+/// An inline git credential helper. It answers `get` for https://github.com from `$GH_TOKEN`, so the
+/// token never reaches a config file or the disk.
+pub const GITHUB_CREDENTIAL_HELPER: str = r#"!f() { test "$1" = get || exit 0; protocol=; host=; while IFS= read -r line && test -n "$line"; do case "$line" in protocol=*) protocol=${line#protocol=} ;; host=*) host=${line#host=} ;; esac; done; if test "$protocol" = https && test "$host" = github.com && test -n "$GH_TOKEN"; then printf "username=x-access-token\npassword=%s\n" "$GH_TOKEN"; fi; }; f"#
+
+/// `GIT_CONFIG_*` variables that use the helper for github.com only and turn its SSH remotes into HTTPS.
+pub fn sandbox_github_config_env() -> Vec<(str, str)> {
+    let settings: [(str, str); 4] = [
+        // The empty value drops helpers configured for github.com elsewhere.
+        ("credential.https://github.com.helper", ""),
+        ("credential.https://github.com.helper", GITHUB_CREDENTIAL_HELPER),
+        ("url.https://github.com/.insteadOf", "git@github.com:"),
+        ("url.https://github.com/.insteadOf", "ssh://git@github.com/"),
+    ]
+    let env: Vec<(str, str)> = [("GIT_CONFIG_COUNT", "4")]
+    for i in 0..settings.len() {
+        env.push(("GIT_CONFIG_KEY_$i", settings[i].0.clone()))
+        env.push(("GIT_CONFIG_VALUE_$i", settings[i].1.clone()))
+    }
+    env
+}
+
+priv const SANDBOX_TTL_NS: u64 = 60_000_000_000
+/// How long "no token" is remembered.
+priv const SANDBOX_EMPTY_TTL_NS: u64 = 5_000_000_000
+
+/// Keeps GitHub Enterprise tokens out of github.com lookups.
+priv const NO_ENTERPRISE: [(str, str); 2] = [("GH_ENTERPRISE_TOKEN", ""), ("GITHUB_ENTERPRISE_TOKEN", "")]
+
+/// The variables a sandbox needs for git and `gh` against GitHub: the token, `sandbox_github_config_env`
+/// and the hub's git identity. Empty when there's no github.com token.
+pub fn GitHub.sandbox_credentials() -> Vec<(str, str)>
+    needs { GitHub, Git, std.sys.Clock, std.tasks.Tasks } fails { Error }
+{
+    GitHub.begin_lookup()?
+    defer GitHub.end_lookup()
+    let kept = GitHub.cache()
+    let ttl = if kept.sandbox.is_empty() { SANDBOX_EMPTY_TTL_NS } else { SANDBOX_TTL_NS }
+    if is_fresh(kept.sandbox_at, ttl) { return kept.sandbox.clone() }
+    let token = github_token()?
+    let vars: Vec<(str, str)> = if token.is_empty() { [] } else {
+        let (name, email) = github_identity()?
+        sandbox_env(token, name, email)
+    }
+    GitHub.keep_sandbox(vars, std.sys.Clock.now())
+    vars
+}
+
+/// `sandbox_credentials` for a daemon without `gh`: only `GH_TOKEN` or `GITHUB_TOKEN` count.
+pub fn sandbox_credentials_from_env(env: HostEnv) -> Vec<(str, str)> {
+    let token = env_token(env)
+    if token.is_empty() { [] } else { sandbox_env(token, "", "") }
+}
+
+priv fn sandbox_env(token: str, name: str, email: str) -> Vec<(str, str)> {
+    let env = sandbox_github_config_env()
+    env.push(("GH_TOKEN", token.clone()))
+    if !name.is_empty() {
+        env.push(("GIT_AUTHOR_NAME", name.clone()))
+        env.push(("GIT_COMMITTER_NAME", name.clone()))
+    }
+    if !email.is_empty() {
+        env.push(("GIT_AUTHOR_EMAIL", email.clone()))
+        env.push(("GIT_COMMITTER_EMAIL", email.clone()))
+    }
+    env
+}
+
+/// `token` trimmed, or "" when it can't be one.
+priv fn valid_token(token: str) -> str {
+    let t = token.trim()
+    if has_space(t) || t.contains("\0") { "" } else { t }
+}
+
+priv fn env_token(env: HostEnv) -> str { first_set(valid_token(env.get("GH_TOKEN")), valid_token(env.get("GITHUB_TOKEN"))) }
+
+priv fn github_token() -> str needs { GitHub, std.tasks.Tasks } fails { Error } {
+    let raw = gh_within(std.time.seconds(3), ["auth", "token", "--hostname", "github.com"])?
+    first_set(valid_token(lossy(raw ?? [])), env_token(GitHub.env()))
+}
+
+/// `gh args` with a time limit, or `.None` when it fails or takes too long.
+priv fn gh_within(limit: std.time.Duration, args: [str]) -> Option<Vec<u8>> needs { GitHub, std.tasks.Tasks } fails { Error } {
+    let cmd = GhCommand { args: args.to_vec(), env: NO_ENTERPRISE.to_vec() }
+    try { with_timeout(limit) { Option.Some(GitHub.exec(cmd)?) } } catch {
+        std.tasks.Timeout { .. } => .None,
+        Error.Cancelled => fail Error.Cancelled,
+        _ => .None,
+    }
+}
+
+@derive(nova.protocol.Wire)
+priv struct GhUser {
+    login: str = "",
+    id: i64 = 0,
+    email: str = "",
+}
+
+/// The github.com account's name and commit email, else git's configured ones.
+priv fn github_identity() -> (str, str) needs { GitHub, Git, std.tasks.Tasks } fails { Error } {
+    let name = ""
+    let email = ""
+    if gh_within(std.time.seconds(5), ["api", "--hostname", "github.com", "user"])? is .Some(raw) {
+        let user = nova.protocol.decode_bytes<GhUser>(raw) catch { std.json.Bad { .. } => GhUser {} }
+        name = one_line(user.login)
+        email = one_line(user.email)
+        if email.is_empty() && user.id > 0 && !name.is_empty() { email = "${user.id}+$name@users.noreply.github.com" }
+    }
+    if name.is_empty() { name = git_config("user.name")? }
+    if email.is_empty() { email = git_config("user.email")? }
+    (name, email)
+}
+
+priv fn git_config(key: str) -> str needs { Git } fails { Error } {
+    one_line(lossy(try_run("", .Interactive, ["config", "--get", key.clone()])? ?? []))
+}
+
+/// `s` trimmed, or "" when it spans lines.
+priv fn one_line(s: str) -> str {
+    let t = s.trim()
+    if has_control(t) { "" } else { t }
+}
+
+// --- Redaction ---
+
+/// Usernames that say nothing about who's signed in.
+priv fn is_placeholder_user(name: str) -> bool {
+    match std.text.ascii_lower_str(name) { "" | "git" | "x-access-token" | "oauth2" => true, _ => false }
+}
+
+/// `raw` with the credentials in an HTTP URL replaced by `xxxxx`, and the password in any other one.
+/// `ssh://git@host` and `git@host:path` stay as they are.
+pub fn redact_url(raw: str) -> str {
+    let s = raw.trim()
+    let u = match go_url(s) { .Some(u) if u.user_info is .Some(_) => u, _ => return raw.clone() }
+    let (start, end) = match user_info_span(s) { .Some(span) => span, .None => return raw.clone() }
+    let is_http = u.scheme == "http" || u.scheme == "https"
+    let hide_user = is_http && !is_placeholder_user(u.username)
+    if u.password is .None && !hide_user { return raw.clone() }
+    let info: str = s[start..end].clone()
+    let user: str = if hide_user { "xxxxx" } else { cut_at(info, ":").0 }
+    let password = if u.password is .Some(_) { ":xxxxx" } else { "" }
+    "${u.scheme}://$user$password${s[end..]}"
+}
+
+/// The credentials in a URL, decoded and as written, for `scrub_secrets`.
+pub fn url_secrets(raw: str) -> Vec<str> {
+    let s = raw.trim()
+    let out: Vec<str> = []
+    let u = match go_url(s) { .Some(u) if u.user_info is .Some(_) => u, _ => return out }
+    let (raw_user, raw_password) = cut_at(u.user_info ?? "", ":")
+    let password = u.password ?? ""
+    if !password.is_empty() && !std.text.eq_fold(password, "x-oauth-basic") {
+        add_secret(mut out, password)
+        add_secret(mut out, raw_password)
+    }
+    if (u.scheme == "http" || u.scheme == "https") && !is_placeholder_user(u.username) {
+        add_secret(mut out, u.username)
+        add_secret(mut out, raw_user)
+    }
+    out
+}
+
+priv fn add_secret(mut out: Vec<str>, secret: str) {
+    if !secret.is_empty() && !out.contains(secret) { out.push(secret.clone()) }
+}
+
+/// `s` with every secret replaced.
+pub fn scrub_secrets(s: str, secrets: [str]) -> str {
+    let out = s.clone()
+    for secret in secrets {
+        if !secret.is_empty() { out = out.replace(secret, "[REDACTED]") }
+    }
+    out
+}

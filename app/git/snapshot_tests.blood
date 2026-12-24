@@ -1,0 +1,85 @@
+namespace nova.git
+
+test "snapshots never touch the repository's objects or index" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("repo")?
+        provide { Git.Live(Options { env: test_env() }) } {
+            init_repo(dir)?
+            let snaps = Snapshots {
+                data_dir: tmp.join("data")?, max_untracked_file_bytes: 1024, max_untracked_files: 100, max_untracked_total_bytes: 4096,
+            }
+            let params = CaptureParams { thread_id: "thread-1", run_id: "run-1", worktree_path: dir.clone() }
+            let clean = snaps.capture(params)?
+            assert clean.clean_fast_path && clean.checkpoint.store_path == ""
+            assert clean.checkpoint.id.starts_with("snap_") && !clean.checkpoint.created_at.is_zero()
+
+            let objects = all_files("$dir/.git/objects")?
+            let index = std.sys.Fs.read("$dir/.git/index")?
+            std.sys.write_text("$dir/README.md", "# Widget\nline 2 modified\n")?
+            std.sys.write_text("$dir/new.txt", "untracked content\n")?
+            std.sys.Fs.write("$dir/huge.bin", Vec.filled(2048, 88))?
+            let one = snaps.capture(CaptureParams { snapshot_id: "snap-1", turn_index: 1, ..params.clone() })?
+            assert !one.clean_fast_path && one.skipped_untracked == 1
+            assert one.checkpoint.stats == .Some(nova.protocol.DiffStat { files_changed: 2, additions: 2, deletions: 1 })
+            let store = one.checkpoint.store_path.clone()
+            assert store.ends_with("/snapshots/thread-1/snap-1/objects")
+            assert all_files("$dir/.git/objects")? == objects
+            assert std.sys.Fs.read("$dir/.git/index")? == index
+            assert all_files(store)?.len() > 0
+            assert !path_exists("${std.path.parent(store)?}/index")
+            assert std.sys.Fs.lstat(store)?.mode & 511 == 448
+
+            std.sys.write_text("$dir/new.txt", "untracked content\nsecond line\n")?
+            let two = snaps.capture(CaptureParams { snapshot_id: "snap-2", turn_index: 2, ..params.clone() })?
+            assert all_files("$dir/.git/objects")? == objects
+            let stores: Vec<str> = [store.clone(), two.checkpoint.store_path.clone()]
+            let bundle = snaps.diff_trees(dir, stores, one.checkpoint.tree_sha, two.checkpoint.tree_sha, "")?
+            assert bundle.manifest.len() == 1
+            assert bundle.manifest[0].path == "new.txt" && bundle.manifest[0].additions == 1
+            assert bundle.diff.files.len() == 1 && bundle.diff.files.items[0].patch.contains("+second line")
+            assert bundle.digest.len() == 64
+
+            snaps.gc_snapshot("thread-1", "snap-1")?
+            assert !path_exists(store)
+            assert snaps.gc_before(nova.protocol.Time.now().add_nanos(60_000_000_000))? == 1
+            assert !path_exists(tmp.join("data/snapshots/thread-1")?)
+            snaps.gc_thread("thread-1")?
+        }
+    }
+}
+
+test "a snapshot stops at its time limit and leaves nothing behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = tmp.join("git")?
+        write_script(script, "#!/bin/sh\ncase \"$$*\" in *read-tree*) sleep 30;; esac\nexec git \"$$@\"\n")?
+        let dir = tmp.join("repo")?
+        provide { Git.Live(Options { env: test_env(), git: script }) } {
+            init_repo(dir)?
+            std.sys.write_text("$dir/README.md", "changed\n")?
+            let snaps = Snapshots { data_dir: tmp.join("data")?, timeout: std.time.millis(1500) }
+            let late = try snaps.capture(CaptureParams { snapshot_id: "s", thread_id: "t", worktree_path: dir })
+            assert late is .Err(e) && e is .TimedOut
+            assert !path_exists(tmp.join("data/snapshots/t/s")?)
+        }
+    }
+}
+
+test "raw tree records with renames" {
+    let raw = ":100644 100644 aaa bbb R090\0old.txt\0new.txt\0:000000 100644 000 ccc A\0added.bin\0:100644 000000 ddd 000 D\0gone.txt\0"
+    let entries = parse_raw_diff_tree(raw)
+    assert entries.len() == 3
+    assert entries[0].status == "renamed" && entries[0].old_path == "old.txt" && entries[0].path == "new.txt"
+    add_counts(mut entries, "3\t1\t\0old.txt\0new.txt\0-\t-\tadded.bin\00\t7\tgone.txt\0")
+    assert entries[0].additions == 3 && entries[0].deletions == 1
+    assert entries[1].binary && entries[2].deletions == 7
+}
+
+test "path tokens are safe directory names" {
+    assert path_token(" a/b c:\u{E9}. ") == "a-b-c"
+    assert path_token("../..") == ""
+    assert path_token(std.text.repeat("x", 100)).len() == 80
+}

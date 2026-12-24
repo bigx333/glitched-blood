@@ -1,0 +1,120 @@
+/// One captured child process, killed when the calling scope is cancelled.
+namespace nova.git
+
+priv enum End {
+    Ok
+    Code(u8)
+    Signal(u8)
+    Unknown
+    /// It never started.
+    NotStarted { reason: str }
+}
+
+priv struct Finished {
+    end: End
+    stdout: Vec<u8> = []
+    stderr: Vec<u8> = []
+}
+
+/// The code Go's `ExitCode` reports: -1 unless the process exited by itself.
+priv fn exit_code(r: Finished) -> i64 {
+    match r.end {
+        .Ok => 0,
+        .Code(c) => c.to_i64(),
+        _ => -1,
+    }
+}
+
+priv fn exit_cause(r: Finished) -> str {
+    match r.end {
+        .Ok => "",
+        .Code(c) => "exit status $c",
+        .Signal(n) => "signal: ${signal_name(n)}",
+        .Unknown => "exit status unknown",
+        .NotStarted { reason } => reason.clone(),
+    }
+}
+
+priv fn signal_name(n: u8) -> str {
+    match n {
+        1 => "hangup",
+        2 => "interrupt",
+        3 => "quit",
+        6 => "abort trap",
+        9 => "killed",
+        11 => "segmentation fault",
+        13 => "broken pipe",
+        15 => "terminated",
+        _ => "signal $n",
+    }
+}
+
+/// Runs `program` and captures everything it prints. Only cancellation fails; a program that can't
+/// start is a `NotStarted` result.
+priv fn run_process(
+    env: HostEnv, program: str, args: Vec<str>, dir: str, extra: Vec<(str, str)>, stdin: Option<Vec<u8>>,
+) -> Finished needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let path = match look_path(env, program) {
+        .Ok(p) => p,
+        .Err(reason) => return Finished { end: .NotStarted { reason } },
+    }
+    if !dir.is_empty() && !is_dir(dir) {
+        return Finished { end: .NotStarted { reason: "chdir $dir: no such file or directory" } }
+    }
+    let cmd = std.sys.command(path)
+    cmd.args = args.clone()
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(child_env(env, extra))
+    let options = std.sys.SpawnOptions.piped()
+    if stdin is .None { options.stdin = .Null }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch {
+        e => return Finished { end: .NotStarted { reason: "fork/exec $path: ${reason_text(e.kind)}" } },
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let captured = try capture(mut child, stdin, mut out, mut err)
+    if captured is .Err(e) {
+        std.sys.IoChild.abort(move child)
+        check_cancelled()?
+        return Finished { end: .NotStarted { reason: io_text("read", e) } }
+    }
+    // The pipes are at EOF, but the child can outlive them.
+    let exited = loop {
+        let waited = try child.wait_within(REAP_SLICE_NS)
+        if std.tasks.scope_cancelled() { break false }
+        match waited {
+            .Ok(.Some(_)) => break true,
+            .Ok(.None) => continue,
+            .Err(_) => break false,
+        }
+    }
+    if !exited {
+        std.sys.IoChild.abort(move child)
+        check_cancelled()?
+        return Finished { end: .Unknown, stdout: out.into_vec(), stderr: err.into_vec() }
+    }
+    let end: End = match std.sys.IoChild.close_exit(move child) catch { std.sys.IoError { .. } => std.sys.Exit.Unknown } {
+        .Code { code } => if code == 0 { .Ok } else { .Code(code) },
+        .Signal { number } => .Signal(number),
+        .Unknown => .Unknown,
+    }
+    Finished { end, stdout: out.into_vec(), stderr: err.into_vec() }
+}
+
+priv const REAP_SLICE_NS: u64 = 1_000_000_000
+
+/// Feeds stdin, then reads both streams to EOF.
+priv fn capture(
+    mut child: std.sys.IoChild, stdin: Option<Vec<u8>>, mut out: std.bytes.Bytes, mut err: std.bytes.Bytes,
+) needs { std.sys.Process } fails { std.sys.IoError } {
+    if stdin is .Some(input) {
+        // A child that stops reading early is judged by its exit code, as with os/exec.
+        try { child.write_all(input)? } catch {
+            std.sys.IoError { kind, .. } if kind is .BrokenPipe => (),
+            e => fail e,
+        }
+        child.close_stdin()
+    }
+    while child.read_stdout_some(mut out)? > 0 {}
+    while child.read_stderr_some(mut err)? > 0 {}
+}

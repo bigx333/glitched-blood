@@ -1,0 +1,406 @@
+/// Pull requests, through `gh`.
+namespace nova.git
+
+// --- What `gh ... --json` prints ---
+
+@derive(nova.protocol.Wire)
+priv struct GhAuthor {
+    login: str = "",
+    avatar_url: str = "",
+}
+
+@derive(nova.protocol.Wire)
+priv struct GhLabel { name: str = "" }
+
+@derive(nova.protocol.Wire)
+priv struct GhReviewRequest {
+    login: str = "",
+    name: str = "",
+}
+
+@derive(nova.protocol.Wire)
+priv struct GhReview {
+    id: str = "",
+    author: GhAuthor = GhAuthor {},
+    state: str = "",
+    body: str = "",
+    submitted_at: nova.protocol.Time = nova.protocol.Time {},
+}
+
+@derive(nova.protocol.Wire)
+priv struct GhCheck {
+    name: str = "",
+    context: str = "",
+    status: str = "",
+    state: str = "",
+    conclusion: str = "",
+    details_url: str = "",
+    target_url: str = "",
+    started_at: Option<nova.protocol.Time> = .None,
+    completed_at: Option<nova.protocol.Time> = .None,
+}
+
+@derive(nova.protocol.Wire)
+priv struct GhPull {
+    number: i64 = 0,
+    title: str = "",
+    body: str = "",
+    state: str = "",
+    is_draft: bool = false,
+    url: str = "",
+    author: GhAuthor = GhAuthor {},
+    head_ref_name: str = "",
+    base_ref_name: str = "",
+    head_ref_oid: str = "",
+    mergeable: str = "",
+    review_decision: str = "",
+    labels: Vec<GhLabel> = [],
+    review_requests: Vec<GhReviewRequest> = [],
+    additions: i64 = 0,
+    deletions: i64 = 0,
+    changed_files: i64 = 0,
+    status_check_rollup: Vec<GhCheck> = [],
+    reviews: Vec<GhReview> = [],
+    created_at: nova.protocol.Time = nova.protocol.Time {},
+    updated_at: nova.protocol.Time = nova.protocol.Time {},
+}
+
+@derive(nova.protocol.Wire)
+priv struct GhRollup { status_check_rollup: Vec<GhCheck> = [] }
+
+@derive(nova.protocol.Wire)
+priv struct GhPullCheck {
+    name: str = "",
+    bucket: str = "",
+    link: str = "",
+    started_at: Option<nova.protocol.Time> = .None,
+    completed_at: Option<nova.protocol.Time> = .None,
+}
+
+@derive(nova.protocol.Wire)
+priv struct GhComment {
+    id: str = "",
+    author: GhAuthor = GhAuthor {},
+    body: str = "",
+    created_at: nova.protocol.Time = nova.protocol.Time {},
+    updated_at: nova.protocol.Time = nova.protocol.Time {},
+}
+
+@derive(nova.protocol.Wire)
+priv struct GhComments { comments: Vec<GhComment> = [] }
+
+/// Enough for every open pull request plus recent history; `gh` stops at 30 by itself.
+priv const PULL_LIMIT: str = "200"
+priv const PULL_FIELDS: str = "number,title,body,state,isDraft,url,author,headRefName,baseRefName,headRefOid,mergeable,reviewDecision,labels,reviewRequests,additions,deletions,changedFiles,statusCheckRollup,reviews,createdAt,updatedAt"
+
+// --- Conversions ---
+
+/// `owner/repo` when `repo` has that form, as GitHub allows it.
+pub fn is_valid_pr_repo(repo: str) -> bool {
+    let parts = repo.split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() || parts[1] == "." || parts[1] == ".." { return false }
+    let owner_ok = parts[0].skip_bytes(0, { c => std.text.is_ascii_alnum(c) || c == '_' || c == '-' }) == parts[0].len()
+    let name_ok = parts[1].skip_bytes(0, { c => std.text.is_ascii_alnum(c) || c == '_' || c == '-' || c == '.' }) == parts[1].len()
+    owner_ok && name_ok
+}
+
+/// `owner/repo` from a pull request's URL, or "".
+priv fn repo_from_pull_url(url: str) -> str {
+    let hosts: [str; 2] = ["https://github.com/", "http://github.com/"]
+    for host in hosts {
+        let rest = match (try url.trim().strip_prefix(host)) { .Ok(r) => r, .Err(_) => continue }
+        let parts = rest.split("/")
+        if parts.len() < 4 || parts[2] != "pull" { continue }
+        let repo = "${parts[0]}/${parts[1]}"
+        if is_valid_pr_repo(repo) { return repo }
+    }
+    ""
+}
+
+/// The number at the end of a pull request's URL, or 0.
+priv fn pull_number_from_url(url: str) -> i64 {
+    match (try url.rfind("/pull/")) {
+        .Ok(i) => {
+            let tail: str = url[i + 6..].clone()
+            atoi(tail.trim_bytes({ c => c == '/' })) ?? 0
+        },
+        .Err(_) => 0,
+    }
+}
+
+priv fn pull_state(state: str, draft: bool) -> nova.protocol.PullState {
+    match std.text.ascii_upper_str(state.trim()) {
+        "MERGED" => .Merged,
+        "CLOSED" => .Closed,
+        _ => if draft { .Draft } else { .Open },
+    }
+}
+
+priv fn convert_check(c: GhCheck) -> nova.protocol.PullCheck {
+    let conclusion = std.text.lower(c.conclusion)
+    if conclusion.is_empty() {
+        conclusion = match std.text.ascii_upper_str(c.state) {
+            "SUCCESS" => "success",
+            "FAILURE" | "ERROR" => "failure",
+            "PENDING" => "pending",
+            _ => "",
+        }
+    }
+    nova.protocol.PullCheck {
+        name: first_set(c.name, c.context),
+        status: std.text.lower(first_set(c.status, c.state)),
+        conclusion,
+        url: first_set(c.details_url, c.target_url),
+        started_at: c.started_at,
+        finished_at: c.completed_at,
+    }
+}
+
+priv fn first_set(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+priv fn convert_pull(known_repo: str, project_id: str, raw: GhPull) -> nova.protocol.PullRequest {
+    let repo = first_set(repo_from_pull_url(raw.url), known_repo)
+    let labels: Vec<str> = []
+    for l in raw.labels {
+        if !l.name.is_empty() { labels.push(l.name.clone()) }
+    }
+    let reviewers: Vec<str> = []
+    for r in raw.review_requests {
+        let who = first_set(r.login, r.name)
+        if !who.is_empty() { reviewers.push(who) }
+    }
+    let reviews: Vec<nova.protocol.PullReview> = []
+    for r in raw.reviews {
+        reviews.push(nova.protocol.PullReview {
+            id: r.id.clone(),
+            author: r.author.login.clone(),
+            avatar_url: r.author.avatar_url.clone(),
+            state: r.state.clone(),
+            body: r.body.clone(),
+            submitted_at: r.submitted_at,
+        })
+    }
+    nova.protocol.PullRequest {
+        id: "$repo#${raw.number}",
+        project_id: project_id.clone(),
+        repo_full_name: repo,
+        number: raw.number,
+        title: raw.title.clone(),
+        body: raw.body.clone(),
+        state: pull_state(raw.state, raw.is_draft),
+        draft: raw.is_draft,
+        url: raw.url.clone(),
+        author: raw.author.login.clone(),
+        author_avatar: raw.author.avatar_url.clone(),
+        head_branch: raw.head_ref_name.clone(),
+        base_branch: raw.base_ref_name.clone(),
+        head_sha: raw.head_ref_oid.clone(),
+        mergeable: raw.mergeable.clone(),
+        review_decision: raw.review_decision.clone(),
+        labels,
+        reviewers,
+        additions: raw.additions,
+        deletions: raw.deletions,
+        changed_files: raw.changed_files,
+        checks: raw.status_check_rollup.map { c => convert_check(c) },
+        reviews,
+        created_at: raw.created_at,
+        updated_at: raw.updated_at,
+    }
+}
+
+/// The checkout's own `owner/repo`, or "" when it has none.
+priv fn local_repo_name(dir: str) -> str needs { Git, std.sys.Fs } fails { Error } {
+    if dir.is_empty() { return "" }
+    let found: Option<nova.protocol.CheckoutInfo> = try { .Some(Git.checkout_identity(dir)?) } catch {
+        e => absent<nova.protocol.CheckoutInfo>(e)?
+    }
+    match found { .Some(c) => c.repo_full_name.clone(), .None => "" }
+}
+
+// --- Reading ---
+
+/// Pull requests of the repository at `params.repo_path`, all states unless one is asked for.
+pub fn GitHub.list_pulls(params: nova.protocol.PRListParams) -> Vec<nova.protocol.PullRequest> needs { GitHub, Git, std.sys.Fs } fails { Error } {
+    let args: Vec<str> = ["pr", "list", "--json", PULL_FIELDS, "--limit", PULL_LIMIT, "--state"]
+    match params.state {
+        .Open => args.push("open"),
+        .Draft => { args.push("open"); args.push("--draft") },
+        .Closed => args.push("closed"),
+        .Merged => args.push("merged"),
+        .Unknown(_) => args.push("all"),
+    }
+    if !is_blank(params.author) {
+        args.push("--author")
+        args.push(params.author.trim())
+    }
+    let raw = gh_json<Vec<GhPull>>("gh pr list", gh(params.repo_path, args)?)?
+    let repo = local_repo_name(params.repo_path)?
+    raw.map { p => convert_pull(repo, params.project_id, p) }
+}
+
+priv fn check_number(number: i64) fails { Error } {
+    if number <= 0 { fail .Other { message: "gh: pull request number must be > 0" } }
+}
+
+/// One pull request. Set `repo` to `owner/repo` in a fork, where `gh` would pick the upstream.
+pub fn GitHub.pull_detail(repo_path: str, number: i64, repo: str = "") -> nova.protocol.PullRequest needs { GitHub, Git, std.sys.Fs } fails { Error } {
+    check_number(number)?
+    let args: Vec<str> = ["pr", "view", "$number", "--json", PULL_FIELDS]
+    if !repo.is_empty() {
+        args.push("--repo")
+        args.push(repo.clone())
+    }
+    let raw = gh_json<GhPull>("gh pr view", gh(repo_path, args)?)?
+    let name = if repo.is_empty() { local_repo_name(repo_path)? } else { repo.clone() }
+    convert_pull(name, "", raw)
+}
+
+pub fn GitHub.pull_diff(repo_path: str, number: i64) -> Vec<nova.protocol.PullDiffFile> needs { GitHub } fails { Error } {
+    check_number(number)?
+    let raw = gh(repo_path, ["pr", "diff", "$number", "--color=never"])?
+    let parsed = parse_unified_diff(raw, MAX_DIFF_TOTAL_BYTES, MAX_DIFF_FILE_BYTES)
+    parsed.files.map { f => nova.protocol.PullDiffFile { diff_file: f.clone() } }
+}
+
+pub fn GitHub.pull_checks(repo_path: str, number: i64) -> Vec<nova.protocol.PullCheck> needs { GitHub } fails { Error } {
+    check_number(number)?
+    let raw = try { gh(repo_path, ["pr", "checks", "$number", "--json", "name,state,bucket,link,startedAt,completedAt"])? } catch {
+        // `gh pr checks` also exits non-zero when a check failed, and older versions lack `--json`.
+        e => return checks_from_rollup(repo_path, number, e)?,
+    }
+    let checks = gh_json<Vec<GhPullCheck>>("gh pr checks", raw)?
+    checks.map { c => convert_pull_check(c) }
+}
+
+priv fn convert_pull_check(c: GhPullCheck) -> nova.protocol.PullCheck {
+    let bucket = std.text.lower(c.bucket)
+    nova.protocol.PullCheck {
+        name: c.name.clone(),
+        status: if bucket == "pending" { "in_progress" } else { "completed" },
+        conclusion: match bucket {
+            "pass" => "success",
+            "fail" => "failure",
+            "skipping" => "skipped",
+            other => other.clone(),
+        },
+        url: c.link.clone(),
+        started_at: c.started_at,
+        finished_at: c.completed_at,
+    }
+}
+
+priv fn checks_from_rollup(repo_path: str, number: i64, first: Error) -> Vec<nova.protocol.PullCheck> needs { GitHub } fails { Error } {
+    if first is .Cancelled { fail .Cancelled }
+    let raw = try { gh(repo_path, ["pr", "view", "$number", "--json", "statusCheckRollup"])? } catch { _ => fail first.clone() }
+    let rollup = try { gh_json<GhRollup>("gh pr view", raw)? } catch { _ => fail first.clone() }
+    rollup.status_check_rollup.map { c => convert_check(c) }
+}
+
+pub fn GitHub.pull_comments(repo_path: str, number: i64) -> Vec<nova.protocol.PullComment> needs { GitHub } fails { Error } {
+    check_number(number)?
+    let raw = gh_json<GhComments>("gh pr comments", gh(repo_path, ["pr", "view", "$number", "--json", "comments"])?)?
+    raw.comments.map { c => nova.protocol.PullComment {
+        id: c.id.clone(),
+        author: c.author.login.clone(),
+        avatar_url: c.author.avatar_url.clone(),
+        body: c.body.clone(),
+        created_at: c.created_at,
+        updated_at: if c.updated_at.is_zero() { c.created_at } else { c.updated_at },
+    } }
+}
+
+// --- Changing ---
+
+/// Opens a pull request and reads it back. When that read fails, the result is what's known locally.
+pub fn GitHub.create_pull(params: nova.protocol.PRCreateParams) -> nova.protocol.PullRequest
+    needs { GitHub, Git, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    if is_blank(params.title) { fail .Other { message: "gh: pull request title is required" } }
+    let args: Vec<str> = ["pr", "create", "--title", params.title.clone(), "--body", params.body.clone()]
+    if !params.verified_repo.is_empty() { args.push("--repo"); args.push(params.verified_repo.clone()) }
+    if !is_blank(params.base_branch) { args.push("--base"); args.push(params.base_branch.clone()) }
+    if !is_blank(params.head_branch) { args.push("--head"); args.push(params.head_branch.clone()) }
+    if params.draft { args.push("--draft") }
+    let url = last_line(lossy(gh(params.repo_path, args)?))
+    let number = pull_number_from_url(url)
+    if number > 0 {
+        let made: Option<nova.protocol.PullRequest> = try { .Some(GitHub.pull_detail(params.repo_path, number, params.verified_repo)?) } catch {
+            e => absent<nova.protocol.PullRequest>(e)?
+        }
+        if made is .Some(pr) && pr.number == number {
+            let result = pr.clone()
+            if result.url.is_empty() { result.url = url }
+            return result
+        }
+    }
+    let repo = repo_from_pull_url(url)
+    if repo.is_empty() { repo = local_repo_name(params.repo_path)? }
+    let now = nova.protocol.Time.now()
+    nova.protocol.PullRequest {
+        id: "$repo#$number",
+        number,
+        repo_full_name: repo,
+        title: params.title.clone(),
+        body: params.body.clone(),
+        state: if params.draft { .Draft } else { .Open },
+        draft: params.draft,
+        url,
+        head_branch: params.head_branch.clone(),
+        base_branch: params.base_branch.clone(),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+pub fn GitHub.comment(params: nova.protocol.PRCommentParams) needs { GitHub } fails { Error } {
+    check_number(params.number)?
+    if is_blank(params.body) { fail .Other { message: "gh: comment body is required" } }
+    let _ = gh(params.repo_path, ["pr", "comment", "${params.number}", "--body", params.body.clone()])?
+}
+
+/// Submits a review: `APPROVE`, `REQUEST_CHANGES` or `COMMENT` (also when blank).
+pub fn GitHub.review(params: nova.protocol.PRReviewParams) needs { GitHub } fails { Error } {
+    check_number(params.number)?
+    let event = match std.text.ascii_upper_str(params.event.trim()) {
+        "APPROVE" => "--approve",
+        "REQUEST_CHANGES" => "--request-changes",
+        "COMMENT" | "" => "--comment",
+        _ => fail .Other { message: "gh: unsupported review event \"${params.event}\"" },
+    }
+    let args: Vec<str> = ["pr", "review", "${params.number}", event]
+    if !is_blank(params.body) { args.push("--body"); args.push(params.body.clone()) }
+    let _ = gh(params.repo_path, args)?
+}
+
+/// Merges by `squash`, `rebase`, or a merge commit for anything else.
+pub fn GitHub.merge(params: nova.protocol.PRMergeParams) needs { GitHub } fails { Error } {
+    check_number(params.number)?
+    let method = match std.text.ascii_lower_str(params.method.trim()) {
+        "squash" => "--squash",
+        "rebase" => "--rebase",
+        _ => "--merge",
+    }
+    let args: Vec<str> = ["pr", "merge", "${params.number}", method]
+    if params.delete_branch { args.push("--delete-branch") }
+    if params.auto { args.push("--auto") }
+    let _ = gh(params.repo_path, args)?
+}
+
+pub fn GitHub.close(repo_path: str, number: i64) needs { GitHub } fails { Error } {
+    check_number(number)?
+    let _ = gh(repo_path, ["pr", "close", "$number"])?
+}
+
+pub fn GitHub.reopen(repo_path: str, number: i64) needs { GitHub } fails { Error } {
+    check_number(number)?
+    let _ = gh(repo_path, ["pr", "reopen", "$number"])?
+}
+
+/// Turns a pull request into a draft, or marks it ready for review.
+pub fn GitHub.set_draft(repo_path: str, number: i64, draft: bool) needs { GitHub } fails { Error } {
+    check_number(number)?
+    let args: Vec<str> = ["pr", "ready", "$number"]
+    if draft { args.push("--undo") }
+    let _ = gh(repo_path, args)?
+}

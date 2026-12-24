@@ -1,0 +1,237 @@
+/// Matches pull requests to the threads whose branches they came from.
+namespace nova.git
+
+/// A thread whose branch or worktree may own pull requests.
+pub struct PullLinkCandidate {
+    pub thread_id: str
+    pub parent_thread_id: str = ""
+    pub branch: str = ""
+    pub worktree_path: str = ""
+}
+
+/// How many commits of a branch are compared.
+priv const MAX_LINK_COMMITS: u64 = 200
+
+/// A branch name or a detached commit a candidate may have pushed.
+priv enum Revision {
+    Branch(str)
+    Commit(str)
+}
+
+/// The nearest candidate to a commit so far.
+@derive(Copy)
+priv struct Nearest {
+    candidate: u64
+    distance: u64
+    tied: bool = false
+}
+
+/// Fills `linked_thread_id` of the pulls that belong to a candidate thread.
+///
+/// A thread's revisions are its recorded branch and whatever its worktree has checked out now. A pull
+/// matches by head branch name, or because its head commit is among the commits those revisions add on
+/// top of the long-lived branches: the default branch, main, master, any base that is no pull's head,
+/// and any base a merged pull landed in. The nearest thread wins and ties stay unlinked. A commit
+/// already in the pull's own base never matches.
+///
+/// Threads that share a worktree or branch (side threads and crews inherit their parent's) defer to the
+/// one whose parent isn't among them. Without exactly one such root, a shared name links nothing.
+///
+/// Known limit: once a pull has merged into an open stacked base, that base counts as long-lived, so its
+/// own thread only matches by branch name.
+pub fn Git.link_pulls_to_threads(
+    repo_path: str, default_branch: str, mut pulls: Vec<nova.protocol.PullRequest>, candidates: Vec<PullLinkCandidate>,
+) needs { Git, std.sys.Fs } fails { Error } {
+    if candidates.is_empty() || pulls.find_index({ p => p.linked_thread_id.is_empty() }) is .None { return }
+    let cands = candidates.clone()
+    cands.sort_by { a, b => a.thread_id.cmp(b.thread_id) }
+    let long_lived = long_lived_branches(pulls, default_branch)
+    let revisions: Vec<Vec<Revision>> = Vec.from_fn(cands.len()) { _ => [] }
+    let by_branch = claim_branches(repo_path, cands, long_lived, mut revisions)?
+
+    let pending: Vec<u64> = []
+    for i in 0..pulls.len() {
+        if !pulls[i].linked_thread_id.is_empty() { continue }
+        if by_branch.lookup_str(pulls[i].head_branch) is .Some(owner) {
+            pulls[i].linked_thread_id = cands[owner].thread_id.clone()
+        } else if !pulls[i].head_sha.is_empty() {
+            pending.push(i)
+        }
+    }
+    if pending.is_empty() || repo_path.is_empty() { return }
+    keep_present(repo_path, pulls, mut pending)?
+    if pending.is_empty() { return }
+
+    let raw = match try_run(repo_path, .Background, ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"])? {
+        .Some(out) => out,
+        .None => return,
+    }
+    let refs = lossy(raw).split_whitespace()
+    let nearest = nearest_threads(repo_path, refs, long_lived, revisions)?
+    for i in pending {
+        let hit = match nearest.lookup_str(pulls[i].head_sha) { .Some(h) => h, .None => continue }
+        if hit.tied || is_in_branch(repo_path, pulls[i].head_sha, pulls[i].base_branch, refs)? { continue }
+        pulls[i].linked_thread_id = cands[hit.candidate].thread_id.clone()
+    }
+}
+
+priv fn long_lived_branches(pulls: Vec<nova.protocol.PullRequest>, default_branch: str) -> Set<str> {
+    let heads: Set<str> = Set.new()
+    for p in pulls { let _ = heads.insert(p.head_branch.clone()) }
+    let out: Set<str> = Set.new()
+    let _ = out.insert("main")
+    let _ = out.insert("master")
+    if !default_branch.is_empty() { let _ = out.insert(default_branch.clone()) }
+    for p in pulls {
+        let merged = p.state is .Merged
+        if p.base_branch.is_empty() || !(p.linked_thread_id.is_empty() || merged) { continue }
+        if merged || !heads.contains(p.base_branch) { let _ = out.insert(p.base_branch.clone()) }
+    }
+    out
+}
+
+/// Collects every candidate's revisions, and returns which candidate owns each branch name.
+priv fn claim_branches(
+    repo_path: str, cands: Vec<PullLinkCandidate>, long_lived: Set<str>, mut revisions: Vec<Vec<Revision>>,
+) -> Map<str, u64> needs { Git, std.sys.Fs } fails { Error } {
+    let worktrees: Map<str, ListedWorktree> = Map.new()
+    if !repo_path.is_empty() && try_run(repo_path, .Background, ["worktree", "list", "--porcelain"])? is .Some(raw) {
+        for wt in parse_worktree_list(raw) { worktrees.insert(wt.path.clone(), wt.clone()) }
+    }
+    let paths: Vec<str> = cands.map { c => if c.worktree_path.is_empty() { "" } else { canonical_path(c.worktree_path) } }
+    let claims: std.OrderedMap<str, Vec<u64>> = std.OrderedMap.new()
+    for i in 0..cands.len() {
+        claim(mut claims, long_lived, cands[i].branch, i)
+        if paths[i].is_empty() { continue }
+        let wt = match worktrees.lookup_str(paths[i]) { .Some(w) => w, .None => continue }
+        // What a shared worktree has checked out belongs to the root of the threads sharing it.
+        let sharing: Vec<u64> = []
+        for j in 0..paths.len() {
+            if paths[j] == paths[i] { sharing.push(j) }
+        }
+        if !(root_candidate(cands, sharing) is .Some(root) && root == i) { continue }
+        if !wt.branch.is_empty() {
+            claim(mut claims, long_lived, wt.branch, i)
+        } else if !wt.head.is_empty() {
+            revisions[i].push(.Commit(wt.head.clone()))
+        }
+    }
+    let owners: Map<str, u64> = Map.new()
+    for (name, claimants) in claims.entries() {
+        if root_candidate(cands, claimants) is .Some(owner) {
+            owners.insert(name.clone(), owner)
+            revisions[owner].push(.Branch(name.clone()))
+        } else {
+            // Ambiguous: the name links nothing, and its commits tie.
+            for i in claimants { revisions[i].push(.Branch(name.clone())) }
+        }
+    }
+    owners
+}
+
+priv fn claim(mut claims: std.OrderedMap<str, Vec<u64>>, long_lived: Set<str>, name: str, i: u64) {
+    if name.is_empty() || long_lived.contains(name) { return }
+    let list: Vec<u64> = claims.get_cloned(name) ?? []
+    if list.contains(i) { return }
+    list.push(i)
+    claims.insert(name.clone(), list)
+}
+
+/// The one member of `group` whose parent isn't in it, or `.None` when there isn't exactly one.
+priv fn root_candidate(cands: Vec<PullLinkCandidate>, group: Vec<u64>) -> Option<u64> {
+    if group.len() == 1 { return .Some(group[0]) }
+    let root: Option<u64> = .None
+    for i in group {
+        let parent = cands[i].parent_thread_id.clone()
+        if !parent.is_empty() && group.find_index({ j => cands[j].thread_id == parent }) is .Some(_) { continue }
+        if root is .Some(_) { return .None }
+        root = .Some(i)
+    }
+    root
+}
+
+/// Drops pending pulls whose head commit isn't in the local repository, with one command for all.
+priv fn keep_present(repo_path: str, pulls: Vec<nova.protocol.PullRequest>, mut pending: Vec<u64>) needs { Git } fails { Error } {
+    let input = std.bytes.Bytes.new()
+    let asked: Set<str> = Set.new()
+    for i in pending {
+        if asked.insert(pulls[i].head_sha.clone()) {
+            input.push_str(pulls[i].head_sha)
+            input.push_byte('\n')
+        }
+    }
+    let cmd = Command { args: ["cat-file", "--batch-check"], dir: repo_path.clone(), priority: .Background, stdin: .Some(input.into_vec()) }
+    let answer: Option<Vec<u8>> = try { .Some(Git.exec(cmd)?.stdout) } catch { e => absent<Vec<u8>>(e)? }
+    if answer is .Some(raw) {
+        let present: Set<str> = Set.new()
+        for line in lossy(raw).split("\n") {
+            let f = line.split_whitespace()
+            if f.len() >= 2 && f[1] == "commit" { let _ = present.insert(f[0].clone()) }
+        }
+        pending.retain { i => present.contains(pulls[i].head_sha) }
+    }
+}
+
+/// For each commit a candidate has beyond the long-lived branches, the candidate it's nearest to.
+priv fn nearest_threads(repo_path: str, refs: Vec<str>, long_lived: Set<str>, revisions: Vec<Vec<Revision>>) -> Map<str, Nearest>
+    needs { Git } fails { Error }
+{
+    let excludes: Vec<str> = []
+    for r in refs {
+        if is_branch_ref(r, long_lived) { excludes.push(r.clone()) }
+    }
+    // With nothing to subtract, all history is shared, so only the tips are safe to match.
+    let limit = if excludes.is_empty() { 1 } else { MAX_LINK_COMMITS }
+    let best: Map<str, Nearest> = Map.new()
+    for c in 0..revisions.len() {
+        let distances: Map<str, u64> = Map.new()
+        for rev in revisions[c] {
+            let target = match rev {
+                .Commit(sha) => sha.clone(),
+                .Branch(name) => "refs/heads/$name",
+            }
+            if rev is .Branch(name) && (long_lived.contains(name) || !refs.contains(target)) { continue }
+            let args: Vec<str> = ["rev-list", "--max-count=$limit", target]
+            if !excludes.is_empty() {
+                args.push("--not")
+                for x in excludes { args.push(x.clone()) }
+            }
+            args.push("--")
+            let raw = match try_run(repo_path, .Background, args)? { .Some(out) => out, .None => continue }
+            let commits = lossy(raw).split_whitespace()
+            for d in 0..commits.len() {
+                if distances.lookup_str(commits[d]) is .Some(known) && known <= d { continue }
+                distances.insert(commits[d].clone(), d)
+            }
+        }
+        for sha in distances.keys_view() {
+            let distance = distances.lookup_str(sha) ?? 0
+            let now = match best.lookup_str(sha) {
+                .Some(b) if distance > b.distance => b,
+                .Some(b) if distance == b.distance => Nearest { tied: true, ..b },
+                _ => Nearest { candidate: c, distance },
+            }
+            best.insert(sha.clone(), now)
+        }
+    }
+    best
+}
+
+/// Whether `sha` is reachable from a local or remote branch called `branch`.
+priv fn is_in_branch(repo_path: str, sha: str, branch: str, refs: Vec<str>) -> bool needs { Git } fails { Error } {
+    if branch.is_empty() { return false }
+    let names: Set<str> = Set.new()
+    let _ = names.insert(branch.clone())
+    for r in refs {
+        if !is_branch_ref(r, names) { continue }
+        if try_text(repo_path, .Background, ["merge-base", sha.clone(), r.clone()])? is .Some(base) && base == sha { return true }
+    }
+    false
+}
+
+/// Whether `r` is `refs/heads/<name>` or `refs/remotes/<remote>/<name>` for one of `names`.
+priv fn is_branch_ref(r: str, names: Set<str>) -> bool {
+    if (try r.strip_prefix("refs/heads/")) is .Ok(name) { return names.contains(name) }
+    if (try r.strip_prefix("refs/remotes/")) is .Ok(rest) && (try rest.split_once("/")) is .Ok(pair) { return names.contains(pair.after) }
+    false
+}

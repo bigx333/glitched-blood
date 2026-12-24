@@ -1,0 +1,136 @@
+namespace nova.git
+
+priv fn value_of(vars: Vec<(str, str)>, name: str) -> str { HostEnv { vars: vars.clone() }.get(name) }
+
+test "the credential helper only answers for https://github.com" {
+    provide { std.sys.Host } {
+        let body = GITHUB_CREDENTIAL_HELPER[1..].clone()
+        let ask = "protocol=https\nhost=github.com\n\n"
+        let cases: Vec<(str, str, str, str)> = [
+            ("get", "protocol=https\nhost=github.com\npath=o/r.git\n\n", "tok", "username=x-access-token\npassword=tok\n"),
+            ("get", "protocol=http\nhost=github.com\n\n", "tok", ""),
+            ("get", "protocol=https\nhost=evil.com\n\n", "tok", ""),
+            ("get", "protocol=https\nhost=github.com.evil.com\n\n", "tok", ""),
+            ("get", ask.clone(), "", ""),
+            ("store", ask.clone(), "tok", ""),
+            ("erase", ask, "tok", ""),
+        ]
+        for (action, input, token, want) in cases {
+            // As git runs a helper that starts with `!`.
+            let run = run_process(HostEnv {}, "/bin/sh", ["-c", "$body \"$$@\"", body.clone(), action.clone()], "",
+                [("PATH", "/usr/bin:/bin"), ("GH_TOKEN", token.clone())], .Some(std.bytes.of_str(input)))?
+            assert run.end is .Ok && lossy(run.stdout) == want
+        }
+    }
+}
+
+test "real git accepts the sandbox configuration" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Git.Live(Options { env: test_env() }) } {
+            let env = sandbox_env("tok", "octocat", "42+octocat@users.noreply.github.com")
+            for (from, to) in [
+                ("git@github.com:o/r.git", "https://github.com/o/r.git"),
+                ("ssh://git@github.com/o/r.git", "https://github.com/o/r.git"),
+                ("git@internal.corp:app.git", "git@internal.corp:app.git"),
+            ] {
+                assert lossy(Git.run_env("", .Interactive, env, ["ls-remote", "--get-url", from.clone()])?).trim() == to
+            }
+            let helpers = Git.run_env("", .Interactive, env, ["config", "-z", "--get-all", "credential.https://github.com.helper"])?
+            assert lossy(helpers) == "\0${GITHUB_CREDENTIAL_HELPER}\0"
+            let filled = Git.exec(Command {
+                args: ["credential", "fill"], env: env.clone(), stdin: .Some(std.bytes.of_str("protocol=https\nhost=github.com\npath=o/r.git\n\n")),
+            })?
+            assert lossy(filled.stdout).contains("username=x-access-token\npassword=tok")
+
+            // Helpers for other hosts stay.
+            std.sys.write_text(tmp.join("gitconfig")?, "[credential]\n\thelper = store\n")?
+            let other = env.clone()
+            other.push(("GIT_CONFIG_GLOBAL", tmp.join("gitconfig")?))
+            assert lossy(Git.run_env("", .Interactive, other, ["config", "--get-urlmatch", "credential.helper", "https://gitlab.com/o/r.git"])?).trim() == "store"
+
+            let _ = run_git(tmp.path(), ["init", "-q"])?
+            let _ = Git.run_env(tmp.path(), .Interactive, env, ["commit", "-q", "--allow-empty", "-m", "sandbox commit"])?
+            assert run_git(tmp.path(), ["log", "-1", "--format=%an <%ae>|%cn <%ce>"])?
+                == "octocat <42+octocat@users.noreply.github.com>|octocat <42+octocat@users.noreply.github.com>"
+        }
+    }
+}
+
+/// A `gh` that knows `token` and `user`, logs its calls, and tells on leaked enterprise tokens.
+priv fn token_gh(path: str, token: str, user: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_script(path, """
+        #!/bin/sh
+        echo "$$*" >> '$path.calls'
+        if [ -n "$${GH_ENTERPRISE_TOKEN:-}$${GITHUB_ENTERPRISE_TOKEN:-}" ]; then echo leaked-ent; exit 0; fi
+        case "$$*" in
+          "auth token --hostname github.com") [ -n '$token' ] && echo '$token' && exit 0 ;;
+          "api --hostname github.com user") [ -n '$user' ] && echo '$user' && exit 0 ;;
+        esac
+        exit 1
+        """)?
+}
+
+test "sandbox credentials: lookup, cache, identity and token fallbacks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let env = test_env()
+        for blank in ["GH_TOKEN", "GITHUB_TOKEN"] { env.vars.push((blank.clone(), "")) }
+        env.vars.push(("GH_ENTERPRISE_TOKEN", "ent"))
+        env.vars.push(("GITHUB_ENTERPRISE_TOKEN", "ent"))
+        let git = tmp.join("git")?
+        write_script(git, "#!/bin/sh\ncase \"$$*\" in *user.name) echo 'Hub User';; *user.email) echo hub@example.com;; *) exit 1;; esac\n")?
+        let gh_bin = tmp.join("gh")?
+        token_gh(gh_bin, "gho_tok", "{\"login\":\"octocat\",\"id\":42,\"email\":null}")?
+        provide { Git.Live(Options { env: env.clone(), git: git.clone() }) } {
+            provide { GitHub.Live(GitHubOptions { env: env.clone(), gh: gh_bin.clone() }) } {
+                let vars = GitHub.sandbox_credentials()?
+                assert vars.len() == 14 && value_of(vars, "GH_TOKEN") == "gho_tok" && value_of(vars, "GIT_CONFIG_COUNT") == "4"
+                assert value_of(vars, "GIT_AUTHOR_NAME") == "octocat"
+                assert value_of(vars, "GIT_COMMITTER_EMAIL") == "42+octocat@users.noreply.github.com"
+                assert GitHub.sandbox_credentials()? == vars
+                assert std.sys.Fs.read_text("$gh_bin.calls")?.lines().len() == 2
+            }
+            token_gh(gh_bin, "gho_tok", "{\"login\":\"octocat\",\"id\":42,\"email\":\"octo@example.com\"}")?
+            provide { GitHub.Live(GitHubOptions { env: env.clone(), gh: gh_bin.clone() }) } {
+                assert value_of(GitHub.sandbox_credentials()?, "GIT_AUTHOR_EMAIL") == "octo@example.com"
+            }
+            token_gh(gh_bin, "gho_tok", "")?
+            provide { GitHub.Live(GitHubOptions { env: env.clone(), gh: gh_bin.clone() }) } {
+                let vars = GitHub.sandbox_credentials()?
+                assert value_of(vars, "GIT_AUTHOR_NAME") == "Hub User" && value_of(vars, "GIT_COMMITTER_EMAIL") == "hub@example.com"
+            }
+            provide { GitHub.Live(GitHubOptions { env: env.clone(), gh: "/nonexistent/gh" }) } {
+                assert GitHub.sandbox_credentials()?.is_empty()
+            }
+            token_gh(gh_bin, "gho bad", "")?
+            let with_token = env.clone()
+            with_token.vars.push(("GITHUB_TOKEN", "env-github"))
+            provide { GitHub.Live(GitHubOptions { env: with_token.clone(), gh: gh_bin.clone() }) } {
+                assert value_of(GitHub.sandbox_credentials()?, "GH_TOKEN") == "env-github"
+            }
+            assert value_of(sandbox_credentials_from_env(with_token), "GH_TOKEN") == "env-github"
+            assert sandbox_credentials_from_env(env).is_empty()
+        }
+        assert value_of(sandbox_credentials_from_env(HostEnv { vars: [("GH_TOKEN", "a"), ("GITHUB_TOKEN", "b")] }), "GH_TOKEN") == "a"
+    }
+}
+
+test "credentials are kept out of messages" {
+    assert scrub_secrets("secret gho_x and b64 Z2hvX3g=", ["gho_x", "", "Z2hvX3g="]) == "secret [REDACTED] and b64 [REDACTED]"
+    assert url_secrets("https://x-access-token:s3cr3t@github.com/o/r.git") == ["s3cr3t"]
+    assert url_secrets("https://x-access-token:%73ecret@github.com/o/r.git") == ["secret", "%73ecret"]
+    assert url_secrets("https://github.com/o/r.git").is_empty()
+    assert url_secrets("https://ghp_a:x-oauth-basic@github.com/o/r.git") == ["ghp_a"]
+    for (raw, want) in [
+        ("https://x-access-token:%73ecret@github.com/o/r.git", "https://x-access-token:xxxxx@github.com/o/r.git"),
+        ("https://ghp_user@github.com/o/r.git", "https://xxxxx@github.com/o/r.git"),
+        ("https://ghp_empty:@github.com/o/r.git", "https://xxxxx:xxxxx@github.com/o/r.git"),
+        ("https://ghp_a:x-oauth-basic@github.com/o/r.git", "https://xxxxx:xxxxx@github.com/o/r.git"),
+        ("ssh://git@github.com/o/r.git", "ssh://git@github.com/o/r.git"),
+        ("ssh://git:pw@github.com/o/r.git", "ssh://git:xxxxx@github.com/o/r.git"),
+        ("git@github.com:o/r.git", "git@github.com:o/r.git"),
+    ] { assert redact_url(raw) == want }
+}

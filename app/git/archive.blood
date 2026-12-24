@@ -1,0 +1,117 @@
+/// Which worktrees are archived. The record lives in `{data_dir}/worktree-archives`; older versions
+/// kept it in an untracked file inside the worktree, which is still read but never changed.
+namespace nova.git
+
+pub const ARCHIVE_MARKER_FILE: str = ".nova-worktree-archived.json"
+priv const MAX_ARCHIVE_BYTES: u64 = 4096
+
+@derive(Copy, nova.protocol.Wire)
+priv struct ArchiveRecord {
+    archived_at: nova.protocol.Time = nova.protocol.Time {},
+    restored_at: nova.protocol.Time = nova.protocol.Time {},
+}
+
+/// Marks a worktree archived. Its files stay.
+pub fn Worktrees.archive(path: str) needs { Worktrees, std.sys.Fs, std.sys.Clock } fails { Error } {
+    check_cancelled()?
+    let wt = canonical_path(path)
+    if !is_dir(wt) { fail .Other { message: "git worktree: path not found: $path" } }
+    write_archive(Worktrees.settings(), wt, ArchiveRecord { archived_at: nova.protocol.Time.now() })?
+}
+
+/// Undoes `archive`.
+pub fn Worktrees.restore(path: str) needs { Worktrees, std.sys.Fs, std.sys.Clock } fails { Error } {
+    check_cancelled()?
+    write_archive(Worktrees.settings(), canonical_path(path), ArchiveRecord { restored_at: nova.protocol.Time.now() })?
+}
+
+priv fn archive_file(settings: WorktreeSettings, path: str) -> str needs { std.sys.Fs } {
+    let name = hex(std.crypto.sha256(canonical_path(path)))
+    std.path.join(std.path.join(settings.data_dir, "worktree-archives"), "$name.json")
+}
+
+priv fn write_archive(settings: WorktreeSettings, path: str, record: ArchiveRecord) needs { std.sys.Fs } fails { Error } {
+    let file = archive_file(settings, path)
+    try {
+        make_dirs(std.path.join(settings.data_dir, "worktree-archives"), 493)?
+        write_file(file, nova.protocol.encode(record), 384)?
+    } catch { e => fail Error.Other { message: io_text("open", e) } }
+}
+
+/// The record in `raw`, or `.None` when it's anything else: a file with other keys is the user's.
+priv fn parse_archive(raw: [u8]) -> Option<ArchiveRecord> {
+    let value = std.json.Value.parse_bytes(raw) catch { std.json.Bad { .. } => return .None }
+    match value {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if keys[i] != "archivedAt" && keys[i] != "restoredAt" { return .None }
+            }
+        },
+        _ => return .None,
+    }
+    let record = nova.protocol.decode_bytes<ArchiveRecord>(raw) catch { std.json.Bad { .. } => return .None }
+    if record.archived_at.is_zero() && record.restored_at.is_zero() { return .None }
+    .Some(record)
+}
+
+priv fn archived_since(r: ArchiveRecord) -> Option<nova.protocol.Time> {
+    if r.archived_at.is_zero() { return .None }
+    if !r.restored_at.is_zero() && !r.archived_at.after(r.restored_at) { return .None }
+    .Some(r.archived_at)
+}
+
+/// When the worktree at `path` was archived, or `.None`.
+priv fn archive_time(settings: WorktreeSettings, path: str) -> Option<nova.protocol.Time> needs { Git, std.sys.Fs } fails { Error } {
+    let wt = canonical_path(path)
+    let stored: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(archive_file(settings, wt))
+    match stored {
+        .Ok(raw) => return archived_since(parse_archive(raw)?),
+        .Err(e) => { if !(e.kind is .NotFound) { return .None } },
+    }
+    let (record, _) = read_legacy_marker(wt)?
+    if is_known_to_git(wt, ARCHIVE_MARKER_FILE)? { return .None }
+    archived_since(record)
+}
+
+/// The old in-worktree record and its bytes. Symlinks and special files aren't followed.
+priv fn read_legacy_marker(wt: str) -> Option<(ArchiveRecord, Vec<u8>)> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(wt, ARCHIVE_MARKER_FILE), MAX_ARCHIVE_BYTES) catch { std.sys.IoError { .. } => return .None }
+    let record = parse_archive(raw)?
+    .Some((record, raw.into_vec()))
+}
+
+/// Whether `rel` is in the index or in HEAD, and so belongs to the user.
+priv fn is_known_to_git(wt: str, rel: str) -> bool needs { Git } fails { Error } {
+    try_run(wt, .Background, ["ls-files", "--error-unmatch", "--", rel.clone()])? is .Some(_)
+        || try_run(wt, .Background, ["cat-file", "-e", "HEAD:$rel"])? is .Some(_)
+}
+
+/// Whether Nova's own old marker is the only thing that keeps git from removing the worktree.
+priv fn only_legacy_marker_left(wt: str) -> bool needs { Git, std.sys.Fs } fails { Error } {
+    let mine = read_legacy_marker(wt) is .Some((record, _)) && !record.archived_at.is_zero()
+    if !mine || is_known_to_git(wt, ARCHIVE_MARKER_FILE)? { return false }
+    try_run(wt, .Background, ["status", "--porcelain=v1", "-z"])? is .Some(out) && lossy(out) == "?? ${ARCHIVE_MARKER_FILE}\0"
+}
+
+/// Moves the old marker aside and tries again, still without `--force`, so git keeps protecting
+/// everything else. The marker goes back if that fails.
+priv fn remove_past_legacy_marker(repo: str, wt: str, args: Vec<str>, first: Error) needs { Git, std.sys.Fs, std.sys.Random } fails { Error } {
+    let original = match read_legacy_marker(wt) {
+        .Some((record, raw)) if !record.archived_at.is_zero() => raw.clone(),
+        _ => fail first.clone(),
+    }
+    let marker = std.path.join(wt, ARCHIVE_MARKER_FILE)
+    let backup = std.path.join(std.path.parent(wt) ?? "/", ".nova-legacy-marker-${new_uuid()?}")
+    try { std.sys.Fs.rename(marker, backup)? } catch { std.sys.IoError { .. } => fail first.clone() }
+    try { let _ = Git.run(repo, .Interactive, args)? } catch {
+        e => {
+            if !exists_nofollow(marker) { try { std.sys.Fs.rename(backup, marker)? } catch { std.sys.IoError { .. } => () } }
+            fail e
+        },
+    }
+    // Only delete what was read before the move.
+    let kept = try std.sys.Fs.read_regular_bounded_nofollow(backup, MAX_ARCHIVE_BYTES)
+    if kept is .Ok(raw) && std.bytes.eq(raw, original) { remove_quiet(backup) }
+}
+
+priv fn exists_nofollow(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)) is .Ok(_) }

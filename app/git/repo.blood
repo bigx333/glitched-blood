@@ -1,0 +1,358 @@
+/// Checkout identity, status, branches, commits and working-tree diffs.
+namespace nova.git
+
+/// Resolves the canonical checkout behind `dir`: paths, remote, branch, HEAD, dirty state and the
+/// identity that clones and worktrees of one repository share.
+pub fn Git.checkout_identity(dir: str) -> nova.protocol.CheckoutInfo needs { Git, std.sys.Fs } fails { Error } {
+    let out = Git.text(dir, .Interactive, ["rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir"])?
+    let lines = out.split("\n")
+    if lines.len() < 3 { fail .Other { message: "git: unexpected rev-parse output: \"$out\"" } }
+    let top = canonical_path(resolve_relative(dir, lines[0].trim()))
+    let git_dir = canonical_path(resolve_relative(dir, lines[1].trim()))
+    let common = canonical_path(resolve_relative(dir, lines[2].trim()))
+
+    let branch = try_text(top, .Interactive, ["symbolic-ref", "--short", "HEAD"])? ?? ""
+    let head = try_text(top, .Interactive, ["rev-parse", "--verify", "HEAD"])? ?? ""
+    let remote = try_text(top, .Interactive, ["config", "--get", "remote.origin.url"])? ?? ""
+    let default_branch = detect_default_branch(top)?
+    nova.protocol.CheckoutInfo {
+        dirty: is_dirty(top, .Interactive)?,
+        repo_identity: repo_identity(top, common, remote)?,
+        repo_full_name: repo_full_name(remote),
+        is_worktree: git_dir != common,
+        path: top,
+        git_dir,
+        common_git_dir: common,
+        remote_url: remote,
+        branch,
+        default_branch,
+        head_sha: head,
+    }
+}
+
+/// Whether `git status` lists anything. False when it fails, as in the Go daemon.
+priv fn is_dirty(dir: str, priority: Priority) -> bool needs { Git } fails { Error } {
+    try_run(dir, priority, ["status", "--porcelain=v1", "-z"])? is .Some(out) && !out.is_empty()
+}
+
+priv fn detect_default_branch(dir: str) -> str needs { Git } fails { Error } {
+    if try_text(dir, .Interactive, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])? is .Some(r) && !r.is_empty() {
+        return trim_prefix(r, "origin/")
+    }
+    let usual: [str; 2] = ["main", "master"]
+    for name in usual {
+        if try_text(dir, .Interactive, ["rev-parse", "--verify", "refs/heads/$name"])? is .Some(_) { return name.clone() }
+    }
+    if try_text(dir, .Interactive, ["symbolic-ref", "--short", "HEAD"])? is .Some(b) && !b.is_empty() { return b }
+    "main"
+}
+
+/// The root commit when there is one, else the remote, else the git directory.
+priv fn repo_identity(top: str, common: str, remote: str) -> str needs { Git } fails { Error } {
+    if try_text(top, .Interactive, ["rev-list", "--max-parents=0", "HEAD"])? is .Some(roots) {
+        let first = roots.split("\n")[0].trim()
+        if !first.is_empty() { return "root:$first" }
+    }
+    let name = remote_identity(remote)
+    if !name.is_empty() { return "remote:$name" }
+    "gitdir:${hex(std.crypto.sha256(common)[..16])}"
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes {
+        out.push_byte(std.enc.hex_digit_lower(b.to_u64() >> 4))
+        out.push_byte(std.enc.hex_digit_lower(b.to_u64() & 15))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn remote_identity(remote: str) -> str {
+    let full = repo_full_name(remote)
+    if !full.is_empty() { return std.text.lower(full) }
+    trim_suffix(std.text.lower(remote).trim(), ".git")
+}
+
+/// `owner/repo` from an SSH or URL remote, or "".
+priv fn repo_full_name(remote: str) -> str {
+    let raw = trim_suffix(remote.trim(), ".git")
+    if raw.is_empty() { return "" }
+    if raw.contains(":") && !raw.contains("://") {
+        // git@github.com:owner/repo
+        if (try raw.split_once(":")) is .Ok(pair) {
+            let name = last_two(pair.after)
+            if !name.is_empty() { return name }
+        }
+    }
+    match go_url(raw) {
+        .Some(u) if !u.host.is_empty() => last_two(u.path),
+        _ => "",
+    }
+}
+
+/// The last two elements of a slash-separated path, or "" when it has fewer.
+priv fn last_two(path: str) -> str {
+    let parts = path.trim_bytes({ c => c == '/' }).split("/")
+    let n = parts.len()
+    if n < 2 { return "" }
+    "${parts[n - 2]}/${parts[n - 1]}"
+}
+
+/// Branch, upstream, changed files and diff totals of the work tree around `dir`.
+pub fn Git.status(dir: str) -> nova.protocol.GitStatus needs { Git, std.sys.Fs } fails { Error } {
+    let top = canonical_path(resolve_relative(dir, Git.text(dir, .Interactive, ["rev-parse", "--show-toplevel"])?))
+    let raw = Git.run(top, .Interactive, ["-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "-z"])?
+    let st = parse_status(raw)
+    st.worktree_path = top.clone()
+    if st.clean { return st }
+    // An unborn repository has no HEAD to compare with.
+    let args = deterministic_diff(["--numstat", "-z", if st.head_sha.is_empty() { "--cached" } else { "HEAD" }])
+    match try_run(top, .Interactive, args)? {
+        .Some(out) => {
+            st.diff_stat = sum_numstat(out)
+            st.diff_stat.files_changed += st.untracked.len().to_i64()
+        },
+        .None => {
+            st.diff_stat.files_changed =
+                (st.staged.len() + st.modified.len() + st.untracked.len() + st.conflicted.len()).to_i64()
+        },
+    }
+    st
+}
+
+/// Reads `git status --porcelain=v2 --branch -z`.
+priv fn parse_status(raw: [u8]) -> nova.protocol.GitStatus {
+    let st = nova.protocol.GitStatus {}
+    let records = split_bytes(raw, 0)
+    let i: u64 = 0
+    while i < records.len() {
+        let rec = lossy(records[i])
+        i += 1
+        if rec.starts_with("# ") {
+            read_branch_header(rec, mut st)
+        } else if rec.starts_with("1 ") {
+            // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
+            let f = rec.splitn(" ", 9)
+            if f.len() == 9 { add_change(f[1], f[8], mut st) }
+        } else if rec.starts_with("2 ") {
+            // 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>, then the original path
+            let f = rec.splitn(" ", 10)
+            if f.len() == 10 { add_change(f[1], f[9], mut st) }
+            i += 1
+        } else if rec.starts_with("u ") {
+            let f = rec.splitn(" ", 11)
+            if f.len() == 11 { st.conflicted.push(f[10].clone()) }
+        } else if rec.starts_with("? ") {
+            st.untracked.push(rec[2..].clone())
+        }
+    }
+    st.clean = st.staged.is_empty() && st.modified.is_empty() && st.untracked.is_empty() && st.conflicted.is_empty()
+    st
+}
+
+priv fn read_branch_header(rec: str, mut st: nova.protocol.GitStatus) {
+    if (try rec.strip_prefix("# branch.oid ")) is .Ok(oid) {
+        if oid != "(initial)" { st.head_sha = oid }
+    } else if (try rec.strip_prefix("# branch.head ")) is .Ok(head) {
+        if head != "(detached)" { st.branch = head }
+    } else if (try rec.strip_prefix("# branch.upstream ")) is .Ok(upstream) {
+        st.upstream = upstream
+    } else if (try rec.strip_prefix("# branch.ab ")) is .Ok(ab) {
+        let f = ab.split_whitespace()
+        if f.len() >= 2 {
+            st.ahead = atoi(trim_prefix(f[0], "+")) ?? 0
+            st.behind = atoi(trim_prefix(f[1], "-")) ?? 0
+        }
+    }
+}
+
+priv fn add_change(xy: str, path: str, mut st: nova.protocol.GitStatus) {
+    if xy.len() != 2 { return }
+    if xy.byte(0) != '.' { st.staged.push(path.clone()) }
+    if xy.byte(1) != '.' { st.modified.push(path.clone()) }
+}
+
+/// The current branch and every local one, most recently committed first.
+pub fn Git.branches(dir: str) -> nova.protocol.GitBranchesResult needs { Git } fails { Error } {
+    let current = try_text(dir, .Interactive, ["symbolic-ref", "--short", "HEAD"])? ?? ""
+    let out = Git.text(dir, .Interactive, ["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"])?
+    let names: Vec<str> = []
+    for line in out.split("\n") {
+        let name = line.trim()
+        if !name.is_empty() { names.push(name) }
+    }
+    nova.protocol.GitBranchesResult { current, branches: nova.protocol.List { items: names, is_nil: true } }
+}
+
+/// Switches to `branch`, creating it when `create` is set.
+pub fn Git.checkout(dir: str, branch: str, create: bool) needs { Git } fails { Error } {
+    let name = valid_ref("branch", branch)?
+    let _ = if create {
+        Git.run(dir, .Interactive, ["checkout", "-b", name])?
+    } else {
+        Git.run(dir, .Interactive, ["checkout", name, "--"])?
+    }
+}
+
+/// Up to `limit` commits from HEAD (20 when it isn't positive). Nil on a repository without commits.
+pub fn Git.log(dir: str, limit: i64) -> nova.protocol.List<nova.protocol.GitCommitSummary> needs { Git } fails { Error } {
+    let count = if limit <= 0 { 20 } else { limit }
+    let raw = try { Git.run(dir, .Interactive, ["log", "-n$count", "--format=%H%x1f%an%x1f%aI%x1f%s%x1e"])? } catch {
+        Error.Command(f) if std.text.contains(f.stderr, "does not have any commits yet") => return nova.protocol.List {},
+        e => fail e,
+    }
+    let commits: Vec<nova.protocol.GitCommitSummary> = []
+    for record in lossy(raw).split("\u{1E}") {
+        let parts = record.trim().split("\u{1F}")
+        if parts.len() < 4 { continue }
+        commits.push(nova.protocol.GitCommitSummary {
+            sha: parts[0].clone(),
+            author: parts[1].clone(),
+            date: nova.protocol.Time.parse(parts[2]) ?? nova.protocol.Time {},
+            subject: parts[3].clone(),
+        })
+    }
+    nova.protocol.List.made(move commits)
+}
+
+/// Stages `paths`, or everything when it's empty, commits, and returns the new commit's SHA.
+pub fn Git.commit(dir: str, message: str, paths: [str]) -> str needs { Git } fails { Error } {
+    if is_blank(message) { fail .Other { message: "git: commit message is required" } }
+    let add: Vec<str> = if paths.is_empty() { ["add", "-A"] } else { ["add", "--"] }
+    for p in paths { add.push(p.clone()) }
+    let _ = Git.run(dir, .Interactive, add)?
+    let _ = Git.run(dir, .Interactive, ["commit", "-m", message.clone()])?
+    Git.text(dir, .Interactive, ["rev-parse", "HEAD"])?
+}
+
+/// Pushes `branch`, or the configured one when it's blank, to `remote` (`origin` when blank).
+pub fn Git.push(dir: str, remote: str, branch: str, set_upstream: bool) needs { Git } fails { Error } {
+    let target = valid_path("remote", or_default(remote, "origin"))?
+    let args: Vec<str> = ["push"]
+    if set_upstream { args.push("-u") }
+    args.push("--")
+    args.push(target)
+    if !is_blank(branch) || has_control(branch) { args.push(valid_ref("branch", branch)?) }
+    let _ = Git.run(dir, .Interactive, args)?
+}
+
+/// The full object name of a revision.
+pub fn Git.resolve_rev(dir: str, rev: str) -> str needs { Git } fails { Error } {
+    let name = valid_arg("rev", rev)?
+    Git.text(dir, .Interactive, ["rev-parse", "--verify", "--end-of-options", name])?
+}
+
+/// The best common ancestor of two revisions.
+pub fn Git.merge_base(dir: str, a: str, b: str) -> str needs { Git } fails { Error } {
+    let left = valid_arg("rev", a)?
+    let right = valid_arg("rev", b)?
+    Git.text(dir, .Interactive, ["merge-base", "--", left, right])?
+}
+
+/// Diffs the work tree, including untracked files that aren't ignored, against HEAD. Outside a
+/// repository the result is empty.
+pub fn Git.diff_uncommitted(dir: str, path_filter: str) -> nova.protocol.GitDiffResult needs { Git, std.sys.Fs } fails { Error } {
+    diff_work_tree(dir, "HEAD", path_filter)?
+}
+
+/// Diffs the work tree against `base`, so commits since then are included. `path` is one literal
+/// path inside the repository, or "" for all.
+pub fn Git.diff_working_tree(dir: str, base: str, path: str) -> nova.protocol.GitDiffResult needs { Git, std.sys.Fs } fails { Error } {
+    if path.is_empty() { return diff_work_tree(dir, base, "")? }
+    if !is_local(path) { fail .InvalidArg { detail: "" } }
+    diff_work_tree(dir, base, ":(literal)$path")?
+}
+
+/// Whether `path` is relative and stays inside its root, as Go's `filepath.IsLocal`.
+priv fn is_local(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") { return false }
+    let clean = std.path.normalize(path)
+    clean != ".." && !clean.starts_with("../")
+}
+
+priv fn diff_work_tree(dir: str, base: str, path_filter: str) -> nova.protocol.GitDiffResult needs { Git, std.sys.Fs } fails { Error } {
+    let result = nova.protocol.GitDiffResult { scope: .Uncommitted }
+    let found = try_text(dir, .Interactive, ["rev-parse", "--show-toplevel"])? ?? ""
+    if found.is_empty() { return result }
+    let top = canonical_path(resolve_relative(dir, found))
+
+    let from = if base == "HEAD" {
+        try_text(top, .Interactive, ["rev-parse", "--verify", "--end-of-options", "HEAD"])? ?? EMPTY_TREE_SHA
+    } else {
+        Git.resolve_rev(top, base)?
+    }
+    if path_filter.contains("\0") { fail refuse("pathFilter contains NUL byte") }
+    let filter = path_filter.trim()
+    let args = deterministic_diff(["--unified=3", if from == EMPTY_TREE_SHA { "--cached" } else { from.clone() }])
+    let list: Vec<str> = ["-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z"]
+    if !filter.is_empty() {
+        args.push("--")
+        args.push(filter.clone())
+        list.push("--")
+        list.push(filter)
+    }
+    let parsed = parse_unified_diff(Git.run(top, .Interactive, args)?, MAX_DIFF_TOTAL_BYTES, MAX_DIFF_FILE_BYTES)
+
+    let seen: Set<str> = Set.new()
+    for f in parsed.files { let _ = seen.insert(f.path.clone()) }
+    if try_run(top, .Interactive, list)? is .Some(untracked) {
+        for rel in split_bytes(untracked, 0) {
+            if rel.is_empty() || seen.contains(lossy(rel)) { continue }
+            if untracked_file(top, rel, parsed.used) is .Some((file, kept)) {
+                let _ = seen.insert(file.path.clone())
+                parsed.used += kept
+                parsed.stat.files_changed += 1
+                parsed.stat.additions += file.additions
+                parsed.files.push(file)
+            }
+        }
+    }
+    result.from_sha = from
+    result.diff_stat = parsed.stat
+    result.files = nova.protocol.List { items: parsed.files, is_nil: true }
+    result
+}
+
+/// An untracked file as the diff that would add it, and how many patch bytes were kept. `.None`
+/// for anything but a readable regular file.
+priv fn untracked_file(top: str, rel: [u8], used: u64) -> Option<(nova.protocol.DiffFile, u64)> needs { std.sys.Fs } {
+    let path = std.path.OsPath.from_str(top).join(rel)
+    let st = std.sys.Fs.stat_os(path) catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is .File) { return .None }
+    let data = read_up_to(path, MAX_DIFF_FILE_BYTES + 1) catch { std.sys.IoError { .. } => return .None }
+    let truncated = data.len() > MAX_DIFF_FILE_BYTES
+    if truncated { data.truncate(MAX_DIFF_FILE_BYTES) }
+
+    let name = lossy(rel)
+    let file = nova.protocol.DiffFile { path: name, status: "added", truncated }
+    let patch = std.bytes.Bytes.with_capacity(data.len() + 256)
+    patch.push_str("diff --git a/")
+    patch.push_bytes(rel)
+    patch.push_str(" b/")
+    patch.push_bytes(rel)
+    patch.push_str("\nnew file mode 100644\n")
+    if std.bytes.count_byte(data, 0) > 0 {
+        file.binary = true
+        patch.push_str("Binary files /dev/null and b/")
+        patch.push_bytes(rel)
+        patch.push_str(" differ\n")
+    } else if !data.is_empty() {
+        let ends_in_newline = data.view_of()[data.len() - 1] == '\n'
+        let body = if ends_in_newline { data.view_of()[..data.len() - 1] } else { data.view_of() }
+        let lines = std.bytes.count_byte(body, '\n') + 1
+        file.additions = lines.to_i64()
+        patch.push_str("--- /dev/null\n+++ b/")
+        patch.push_bytes(rel)
+        patch.push_str("\n@@ -0,0 +1,$lines @@\n+")
+        for c in body {
+            patch.push_byte(c)
+            if c == '\n' { patch.push_byte('+') }
+        }
+        patch.push_byte('\n')
+        if !ends_in_newline && !truncated { patch.push_str("\\ No newline at end of file\n") }
+    }
+    let (keep, cut) = capped(patch, MAX_DIFF_TOTAL_BYTES, used, MAX_DIFF_FILE_BYTES)
+    if cut { file.truncated = true }
+    file.patch = lossy(patch.view_of()[..keep])
+    .Some((file, keep))
+}

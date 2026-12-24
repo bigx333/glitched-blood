@@ -1,0 +1,342 @@
+/// Snapshots of a work tree at each turn. Objects go to a private store under
+/// `{data_dir}/snapshots/<thread>/<id>/objects`, so the user's `.git/objects` and index never change.
+namespace nova.git
+
+/// The snapshot store and its limits.
+pub struct Snapshots {
+    pub data_dir: str
+    /// Untracked files larger than this are skipped (8 MiB).
+    pub max_untracked_file_bytes: u64 = 8_388_608
+    pub max_untracked_files: u64 = 10_000
+    /// All untracked files together (256 MiB).
+    pub max_untracked_total_bytes: u64 = 268_435_456
+    pub max_diff_total_bytes: u64 = MAX_DIFF_TOTAL_BYTES
+    pub max_diff_file_bytes: u64 = MAX_DIFF_FILE_BYTES
+    pub timeout: std.time.Duration = std.time.Duration { ns: 120_000_000_000 }
+}
+
+pub struct CaptureParams {
+    /// Generated when blank.
+    pub snapshot_id: str = ""
+    pub thread_id: str = ""
+    pub run_id: str = ""
+    pub turn_index: i64 = 0
+    pub worktree_path: str = ""
+    pub priority: Priority = .Background
+}
+
+pub struct SnapshotResult {
+    pub checkpoint: nova.protocol.Checkpoint
+    /// The work tree was clean, so HEAD's own tree was used and nothing was stored.
+    pub clean_fast_path: bool = false
+    /// Untracked files left out for being special or too large.
+    pub skipped_untracked: i64 = 0
+}
+
+/// One changed path between two trees.
+@derive(Eq, Show, nova.protocol.Wire)
+pub struct ManifestEntry {
+    pub path: str = "",
+    @nova.protocol.Wire(omitempty: true) pub old_path: str = "",
+    /// "added" | "modified" | "deleted" | "renamed" | "copied"
+    pub status: str = "",
+    @nova.protocol.Wire(omitempty: true) pub old_mode: str = "",
+    @nova.protocol.Wire(omitempty: true) pub new_mode: str = "",
+    @nova.protocol.Wire(omitempty: true) pub old_oid: str = "",
+    @nova.protocol.Wire(omitempty: true) pub new_oid: str = "",
+    @nova.protocol.Wire(omitempty: true) pub binary: bool = false,
+    pub additions: i64 = 0,
+    pub deletions: i64 = 0,
+}
+
+pub struct TreeDiffBundle {
+    pub diff: nova.protocol.GitDiffResult
+    pub manifest: Vec<ManifestEntry>
+    /// SHA-256 of the whole patch, to tell repeated changes apart.
+    pub digest: str
+}
+
+/// Records the work tree as a tree object without touching the repository's objects or index.
+pub fn Snapshots.capture(s: Snapshots, params: CaptureParams) -> SnapshotResult
+    needs { Git, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error }
+{
+    if is_blank(params.worktree_path) { fail .Other { message: "git snapshot: worktreePath is required" } }
+    try { with_timeout(s.timeout) { capture_tree(s, params)? } } catch {
+        std.tasks.Timeout { .. } => fail Error.TimedOut,
+        _ => ?,
+    }
+}
+
+priv fn capture_tree(s: Snapshots, params: CaptureParams) -> SnapshotResult
+    needs { Git, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let ident = Git.checkout_identity(params.worktree_path)?
+    let id = path_token(params.snapshot_id)
+    if id.is_empty() { id = "snap_${new_uuid()?}" }
+    let checkpoint = nova.protocol.Checkpoint {
+        id: id.clone(),
+        thread_id: params.thread_id.clone(),
+        run_id: params.run_id.clone(),
+        turn_index: params.turn_index,
+    }
+    if clean_head(ident.path, params.priority)? is .Some((head, tree)) {
+        checkpoint.base_sha = head
+        checkpoint.tree_sha = tree
+        checkpoint.stats = .Some(nova.protocol.DiffStat {})
+        checkpoint.created_at = nova.protocol.Time.now()
+        return SnapshotResult { checkpoint, clean_fast_path: true }
+    }
+
+    let thread = path_token(params.thread_id)
+    if thread.is_empty() { thread = "default" }
+    let root = std.path.join(std.path.join(std.path.join(s.data_dir, "snapshots"), thread), id)
+    let objects = std.path.join(root, "objects")
+    try { make_dirs(objects, 448)? } catch {
+        e => fail Error.Other { message: "git snapshot: mkdir objects: ${io_text("mkdir", e)}" },
+    }
+    let index = std.path.join(root, "index")
+    remove_quiet(index)
+    defer remove_quiet(index)
+    errdefer remove_all_quiet(root)
+    let real_objects = std.path.join(ident.common_git_dir, "objects")
+    let stored = store_tree(s, params.priority, ident, objects, real_objects, index)?
+
+    checkpoint.base_sha = if ident.head_sha.is_empty() { EMPTY_TREE_SHA } else { ident.head_sha.clone() }
+    checkpoint.tree_sha = stored.tree
+    // The two trees are only comparable where both object stores are visible.
+    let env: Vec<(str, str)> = [("GIT_OBJECT_DIRECTORY", objects.clone()), ("GIT_ALTERNATE_OBJECT_DIRECTORIES", real_objects)]
+    let args = deterministic_diff_tree(["-r", "--numstat", "-z", checkpoint.base_sha.clone(), checkpoint.tree_sha.clone()])
+    let counted: Option<Vec<u8>> = try { .Some(Git.run_env(ident.path, params.priority, env, args)?) } catch { e => absent<Vec<u8>>(e)? }
+    checkpoint.stats = .Some(match counted { .Some(raw) => sum_numstat(raw), .None => nova.protocol.DiffStat {} })
+    checkpoint.store_path = objects
+    checkpoint.created_at = nova.protocol.Time.now()
+    SnapshotResult { checkpoint, skipped_untracked: stored.skipped }
+}
+
+priv struct StoredTree {
+    tree: str
+    skipped: i64
+}
+
+/// Builds the tree in a throwaway index and the private object store.
+priv fn store_tree(
+    s: Snapshots, priority: Priority, ident: nova.protocol.CheckoutInfo, objects: str, real_objects: str, index: str,
+) -> StoredTree needs { Git, std.sys.Fs } fails { Error } {
+    let top = ident.path.clone()
+    let env: Vec<(str, str)> = [
+        ("GIT_OBJECT_DIRECTORY", objects.clone()),
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", real_objects.clone()),
+        ("GIT_INDEX_FILE", index.clone()),
+    ]
+    if !ident.head_sha.is_empty() {
+        let _ = snapshot_step("read-tree HEAD", top, priority, env, ["read-tree", ident.head_sha.clone()], .None)?
+        let _ = snapshot_step("add -u", top, priority, env, ["add", "-u"], .None)?
+    }
+    let listed = snapshot_step(
+        "ls-files others", top, priority, env,
+        ["-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z"], .None,
+    )?
+    let add = std.bytes.Bytes.new()
+    let files: u64 = 0
+    let total: u64 = 0
+    let skipped: i64 = 0
+    let base = std.path.OsPath.from_str(top)
+    for rel in split_bytes(listed, 0) {
+        if rel.is_empty() { continue }
+        let size: Option<u64> = match (try std.sys.Fs.stat_os(base.join(rel))) {
+            .Ok(st) => if st.kind is .File | .Symlink { .Some(st.len) } else { .None },
+            .Err(_) => .None,
+        }
+        // Git never sees a file that's special, too large, or past the totals.
+        let fits = size is .Some(n) && n <= s.max_untracked_file_bytes && files < s.max_untracked_files
+            && total + n <= s.max_untracked_total_bytes
+        if !fits { skipped += 1; continue }
+        files += 1
+        total += size ?? 0
+        add.push_bytes(rel)
+        add.push_byte(0)
+    }
+    if files > 0 {
+        let _ = snapshot_step("update-index untracked", top, priority, env, ["update-index", "--add", "-z", "--stdin"], .Some(add.into_vec()))?
+    }
+    let tree = lossy(snapshot_step("write-tree", top, priority, env, ["write-tree"], .None)?).trim()
+    StoredTree { tree, skipped }
+}
+
+priv fn snapshot_step(
+    what: str, dir: str, priority: Priority, env: Vec<(str, str)>, args: [str], move stdin: Option<Vec<u8>>,
+) -> Vec<u8> needs { Git } fails { Error } {
+    let cmd = Command { args: args.to_vec(), dir: dir.clone(), priority, env: env.clone(), stdin }
+    try { Git.exec(cmd)?.stdout } catch { e => fail within("git snapshot: $what", e) }
+}
+
+/// HEAD and its tree when nothing in the work tree differs from it.
+priv fn clean_head(dir: str, priority: Priority) -> Option<(str, str)> needs { Git } fails { Error } {
+    let status = try_run(dir, priority, ["status", "--porcelain=v1", "-z"])?
+    if !(status is .Some(out) && out.is_empty()) { return .None }
+    let head = try_text(dir, priority, ["rev-parse", "--verify", "HEAD"])? ?? ""
+    let tree = try_text(dir, priority, ["rev-parse", "--verify", "HEAD^{tree}"])? ?? ""
+    if head.is_empty() || tree.is_empty() { return .None }
+    .Some((head, tree))
+}
+
+/// Compares two trees or commits, which may live in the private stores listed in `object_dirs`. A
+/// blank revision is the empty tree.
+pub fn Snapshots.diff_trees(
+    s: Snapshots, worktree_path: str, object_dirs: [str], from_sha: str, to_sha: str, path_filter: str,
+) -> TreeDiffBundle needs { Git, std.sys.Fs } fails { Error } {
+    let from = valid_arg("fromSHA", or_default(from_sha, EMPTY_TREE_SHA))?
+    let to = valid_arg("toSHA", or_default(to_sha, EMPTY_TREE_SHA))?
+    if path_filter.contains("\0") { fail refuse("pathFilter contains NUL byte") }
+    let ident = Git.checkout_identity(worktree_path)?
+    let env = alternates_env(ident.common_git_dir, object_dirs)
+    let range: Vec<str> = [from.clone(), to.clone(), "--"]
+    if !is_blank(path_filter) { range.push(path_filter.clone()) }
+
+    let raw_args = deterministic_diff_tree(["-r", "--raw", "-z"])
+    let num_args = deterministic_diff_tree(["-r", "--numstat", "-z"])
+    let patch_args = deterministic_diff(["--unified=3"])
+    for a in range {
+        raw_args.push(a.clone())
+        num_args.push(a.clone())
+        patch_args.push(a.clone())
+    }
+    let manifest = parse_raw_diff_tree(Git.run_env(ident.path, .Interactive, env, raw_args)?)
+    let counted: Option<Vec<u8>> = try { .Some(Git.run_env(ident.path, .Interactive, env, num_args)?) } catch { e => absent<Vec<u8>>(e)? }
+    if counted is .Some(raw) { add_counts(mut manifest, raw) }
+
+    let patch = Git.run_env(ident.path, .Interactive, env, patch_args)?
+    let parsed = parse_unified_diff(patch, s.max_diff_total_bytes, s.max_diff_file_bytes)
+    TreeDiffBundle {
+        diff: nova.protocol.GitDiffResult {
+            scope: .Turn,
+            from_sha: from,
+            to_sha: to,
+            files: nova.protocol.List { items: parsed.files, is_nil: true },
+            diff_stat: parsed.stat,
+        },
+        manifest,
+        digest: hex(std.crypto.sha256(patch)),
+    }
+}
+
+/// Makes git read objects from `dirs` as well as the repository's own.
+priv fn alternates_env(common_git_dir: str, dirs: [str]) -> Vec<(str, str)> {
+    let all: Vec<str> = []
+    for d in dirs {
+        if is_blank(d) { continue }
+        let clean = std.path.normalize(d.trim())
+        if !all.contains(clean) { all.push(clean) }
+    }
+    if all.is_empty() { return [] }
+    let own = std.path.normalize(std.path.join(common_git_dir, "objects"))
+    if !all.contains(own) { all.push(own) }
+    [("GIT_ALTERNATE_OBJECT_DIRECTORIES", std.text.join(all, ":"))]
+}
+
+/// Reads `git diff-tree --raw -z`: `:<old mode> <new mode> <old oid> <new oid> <status>`, then one
+/// path, or two for a rename or copy.
+priv fn parse_raw_diff_tree(raw: [u8]) -> Vec<ManifestEntry> {
+    let out: Vec<ManifestEntry> = []
+    let records = split_bytes(raw, 0)
+    let i: u64 = 0
+    while i < records.len() {
+        let meta = lossy(records[i])
+        i += 1
+        if !meta.starts_with(":") { continue }
+        let f = trim_prefix(meta, ":").split_whitespace()
+        if f.len() < 5 { continue }
+        let entry = ManifestEntry {
+            old_mode: f[0].clone(), new_mode: f[1].clone(), old_oid: f[2].clone(), new_oid: f[3].clone(),
+        }
+        let two_paths = false
+        match f[4].byte(0) {
+            'A' => entry.status = "added",
+            'D' => entry.status = "deleted",
+            'R' => { entry.status = "renamed"; two_paths = true },
+            'C' => { entry.status = "copied"; two_paths = true },
+            _ => entry.status = "modified",
+        }
+        let want: u64 = if two_paths { 2 } else { 1 }
+        if i + want > records.len() { continue }
+        if two_paths { entry.old_path = lossy(records[i]) }
+        entry.path = lossy(records[i + want - 1])
+        i += want
+        if !entry.path.is_empty() { out.push(entry) }
+    }
+    out
+}
+
+priv fn add_counts(mut manifest: Vec<ManifestEntry>, raw: [u8]) {
+    let by_path: Map<str, u64> = Map.new()
+    for i in 0..manifest.len() { by_path.insert(manifest[i].path.clone(), i) }
+    for r in parse_numstat(raw) {
+        let at = match by_path.lookup_str(r.path) { .Some(i) => i, .None => continue }
+        if r.binary { manifest[at].binary = true; continue }
+        if r.additions is .Some(n) { manifest[at].additions = n }
+        if r.deletions is .Some(n) { manifest[at].deletions = n }
+    }
+}
+
+// --- Cleanup ---
+
+priv fn Snapshots.root(s: Snapshots) -> str { std.path.join(s.data_dir, "snapshots") }
+
+/// Deletes one snapshot's private store.
+pub fn Snapshots.gc_snapshot(s: Snapshots, thread_id: str, snapshot_id: str) needs { std.sys.Fs } fails { Error } {
+    let thread = path_token(thread_id)
+    let id = path_token(snapshot_id)
+    if thread.is_empty() || id.is_empty() { fail .Other { message: "git snapshot: threadID and snapshotID are required" } }
+    delete_tree(std.path.join(std.path.join(s.root(), thread), id))?
+}
+
+/// Deletes every snapshot of a thread.
+pub fn Snapshots.gc_thread(s: Snapshots, thread_id: str) needs { std.sys.Fs } fails { Error } {
+    let thread = path_token(thread_id)
+    if thread.is_empty() { fail .Other { message: "git snapshot: threadID is required" } }
+    delete_tree(std.path.join(s.root(), thread))?
+}
+
+priv fn delete_tree(path: str) needs { std.sys.Fs } fails { Error } {
+    try { remove_all(path)? } catch { e => fail Error.Other { message: io_text("unlinkat", e) } }
+}
+
+/// Deletes snapshots last changed before `cutoff` and returns how many went.
+pub fn Snapshots.gc_before(s: Snapshots, cutoff: nova.protocol.Time) -> u64 needs { std.sys.Fs } fails { Error } {
+    let root = s.root()
+    let threads = try { std.sys.Fs.list(root)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => return 0,
+        e => fail Error.Other { message: io_text("open", e) },
+    }
+    let removed: u64 = 0
+    for t in threads {
+        if !(t.kind is .Dir) { continue }
+        let dir = std.path.join(root, t.name)
+        let snaps = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+        for snap in snaps {
+            if !(snap.kind is .Dir) { continue }
+            let path = std.path.join(dir, snap.name)
+            let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
+            if !nova.protocol.Time.from_unix_nanos(st.modified.ns).before(cutoff) { continue }
+            if (try remove_all(path)) is .Ok(_) { removed += 1 }
+        }
+        // Only an empty thread directory can go this way.
+        if (try std.sys.Fs.list(dir)) is .Ok(left) && left.is_empty() { remove_all_quiet(dir) }
+    }
+    removed
+}
+
+/// `s` as one safe path element: letters, digits, `-` and `_`, at most 80 bytes.
+priv fn path_token(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in s.trim().chars() {
+        let keep = c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_')
+        out.push_byte(if keep { c.to_u8() } else { '-' })
+    }
+    let token = (out.to_str() ?? "").trim_bytes { b => b == '-' }
+    if token.len() > 80 { token[..80].clone() } else { token }
+}
+
+priv fn new_uuid() -> str needs { std.sys.Random } fails { Error } {
+    try { std.Uuid.v4()?.text() } catch { std.os.Errno { code } => fail Error.Other { message: "random: errno $code" } }
+}

@@ -1,0 +1,223 @@
+namespace nova.git
+
+test "identity, status, branches, commits and diffs of a small repository" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("repo")?
+        provide { Git.Live(Options { env: test_env() }) } {
+            init_repo(dir)?
+            let ident = Git.checkout_identity(dir)?
+            assert ident.branch == "main" && ident.repo_full_name == "acme/widget"
+            assert !ident.is_worktree && !ident.dirty
+            assert ident.repo_identity.starts_with("root:")
+
+            Git.checkout(dir, "feature/demo", true)?
+            let branches = Git.branches(dir)?
+            assert branches.current == "feature/demo"
+            assert branches.branches.len() == 2
+
+            std.sys.write_text("$dir/README.md", "# Widget\nline 2\nline 3\n")?
+            std.sys.write_text("$dir/notes.txt", "hello\n")?
+            let st = Git.status(dir)?
+            assert !st.clean
+            assert st.modified == ["README.md"] && st.untracked == ["notes.txt"]
+
+            let diff = Git.diff_uncommitted(dir, "")?
+            let files = diff.files.items
+            assert files.len() == 2
+            assert files[0].path == "README.md" && files[0].additions == 1
+            assert files[1].path == "notes.txt" && files[1].status == "added" && files[1].additions == 1
+            assert files[1].patch.contains("@@ -0,0 +1,1 @@\n+hello")
+            assert diff.diff_stat == nova.protocol.DiffStat { files_changed: 2, additions: 2 }
+
+            let sha = Git.commit(dir, "feat: update readme", [])?
+            let log = Git.log(dir, 10)?.items
+            assert log.len() == 2
+            assert log[0].sha == sha && log[0].subject == "feat: update readme" && !log[0].date.is_zero()
+        }
+    }
+}
+
+test "diffs outside a repository, before the first commit, and with untracked files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Git.Live(Options { env: test_env() }) } {
+            let plain = tmp.join("plain")?
+            std.sys.Fs.make_dir_all(plain)?
+            std.sys.write_text("$plain/draft.txt", "scratch note\n")?
+            let none = Git.diff_uncommitted(plain, "")?
+            assert none.scope is .Uncommitted && none.files.len() == 0 && none.diff_stat.files_changed == 0
+
+            let unborn = tmp.join("unborn")?
+            std.sys.Fs.make_dir_all(unborn)?
+            let _ = run_git(unborn, ["init", "-b", "main"])?
+            assert Git.log(unborn, 5)?.is_nil
+            std.sys.write_text("$unborn/.gitignore", "ignored.log\n")?
+            std.sys.write_text("$unborn/staged.go", "package main\nfunc main() {}\n")?
+            let _ = run_git(unborn, ["add", "staged.go", ".gitignore"])?
+            std.sys.write_text("$unborn/untracked.txt", "alpha\nbeta\n")?
+            std.sys.Fs.write("$unborn/blob.bin", [0, 1, 2, 3])?
+            std.sys.write_text("$unborn/ignored.log", "skip me\n")?
+            let first = Git.diff_uncommitted(unborn, "")?
+            assert first.from_sha == EMPTY_TREE_SHA
+            assert find_file(first, "ignored.log") is .None
+            let staged = find_file(first, "staged.go") ?? nova.protocol.DiffFile {}
+            assert staged.status == "added" && staged.additions == 2
+            let text = find_file(first, "untracked.txt") ?? nova.protocol.DiffFile {}
+            assert text.status == "added" && !text.binary && text.additions == 2
+            assert text.patch.contains("@@ -0,0 +1,2 @@\n+alpha\n+beta\n")
+            let blob = find_file(first, "blob.bin") ?? nova.protocol.DiffFile {}
+            assert blob.status == "added" && blob.binary && blob.additions == 0
+            assert first.diff_stat.files_changed == first.files.len().to_i64()
+            let one = Git.diff_uncommitted(unborn, "untracked.txt")?.files.items
+            assert one.len() == 1 && one[0].path == "untracked.txt"
+
+            let repo = tmp.join("repo")?
+            init_repo(repo)?
+            std.sys.write_text("$repo/README.md", "# Widget\nline 2 updated\n")?
+            std.sys.write_text("$repo/fresh.md", "new doc\nsecond line")?
+            let diff = Git.diff_uncommitted(repo, "")?
+            assert diff.files.len() == 2
+            let readme = find_file(diff, "README.md") ?? nova.protocol.DiffFile {}
+            assert readme.status == "modified" && readme.additions == 1 && readme.deletions == 1
+            let fresh = find_file(diff, "fresh.md") ?? nova.protocol.DiffFile {}
+            assert fresh.patch.contains("@@ -0,0 +1,2 @@\n+new doc\n+second line\n\\ No newline at end of file\n")
+            assert diff.diff_stat == nova.protocol.DiffStat { files_changed: 2, additions: 3, deletions: 1 }
+
+            let base = run_git(repo, ["rev-parse", "HEAD"])?
+            let _ = Git.commit(repo, "more", [])?
+            assert Git.diff_uncommitted(repo, "")?.files.len() == 0
+            assert Git.diff_working_tree(repo, base, "")?.files.len() == 2
+            assert Git.diff_working_tree(repo, base, "fresh.md")?.files.len() == 1
+            assert is_invalid_arg(try Git.diff_working_tree(repo, base, "../x"))
+        }
+    }
+}
+
+priv fn find_file(d: nova.protocol.GitDiffResult, path: str) -> Option<nova.protocol.DiffFile> {
+    for f in d.files.items {
+        if f.path == path { return .Some(f.clone()) }
+    }
+    .None
+}
+
+test "values git could read as options are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("repo")?
+        let data = tmp.join("data")?
+        let marker = tmp.join("should-not-exist")?
+        let env = test_env()
+        provide { Git.Live(Options { env: env.clone() }), Worktrees.Live(WorktreeOptions { env, data_dir: data.clone() }) } {
+            init_repo(dir)?
+            let head = Git.resolve_rev(dir, "HEAD")?
+            let _ = Git.resolve_rev(dir, "HEAD~0")?
+            let _ = Git.resolve_rev(dir, head[..7])?
+            let _ = Git.resolve_rev(dir, "HEAD@{0 minutes ago}")?
+            assert Git.merge_base(dir, "HEAD@{0 minutes ago}", "main")? == head
+
+            let snaps = Snapshots { data_dir: data }
+            let option = "--output=$marker"
+            assert is_invalid_arg(try snaps.diff_trees(dir, [], option, head, ""))
+            assert is_invalid_arg(try snaps.diff_trees(dir, [], head, option, ""))
+            assert is_invalid_arg(try snaps.diff_trees(dir, [], head, "HEAD\n", ""))
+            assert is_invalid_arg(try snaps.diff_trees(dir, [], head, head, "a\0b"))
+            assert !path_exists(marker)
+            let _ = snaps.diff_trees(dir, [], head, "HEAD@{0 minutes ago}", "")?
+
+            for bad in ["-b", "--orphan", "bad branch", "main\n", "main\0"] {
+                assert is_invalid_arg(try Git.checkout(dir, bad, false))
+                assert is_invalid_arg(try Git.checkout(dir, bad, true))
+            }
+            for bad in ["-b", "--orphan", "main\n", "main\0"] {
+                assert is_invalid_arg(try Git.resolve_rev(dir, bad))
+                assert is_invalid_arg(try Git.merge_base(dir, bad, "HEAD"))
+                assert is_invalid_arg(try Git.merge_base(dir, "HEAD", bad))
+            }
+            Git.checkout(dir, "valid-branch", true)?
+            Git.checkout(dir, "main", false)?
+
+            assert is_invalid_arg(try Git.push(dir, "--upload-pack=touch $marker", "main", false))
+            assert is_invalid_arg(try Git.push(dir, "--exec=id", "", false))
+            assert is_invalid_arg(try Git.push(dir, "origin", "--delete", false))
+            assert is_invalid_arg(try Git.push(dir, "origin", "main\n", false))
+            assert is_invalid_arg(try Git.push(dir, "\n", "main", false))
+
+            let params = EnsureWorktreeParams { repo_path: dir.clone(), name: "bad", branch: "feat/ok", base_branch: "main" }
+            for bad in ["--detach", "feat bad", "feat/ok\n"] {
+                assert is_invalid_arg(try Worktrees.ensure(EnsureWorktreeParams { branch: bad.clone(), ..params.clone() }))
+            }
+            assert is_invalid_arg(try Worktrees.ensure(EnsureWorktreeParams { base_branch: "--orphan", ..params.clone() }))
+            assert is_invalid_arg(try Worktrees.delete(dir, "--force", false, false))
+            let wt = Worktrees.ensure(EnsureWorktreeParams { name: "safe-wt", ..params.clone() })?
+            Worktrees.delete(dir, wt.path, false, true)?
+            assert !path_exists(wt.path)
+            assert Git.branches(dir)?.branches.items.contains("feat/ok") == false
+        }
+    }
+}
+
+test "push, upstream and ahead/behind against a local bare remote" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("repo")?
+        let bare = tmp.join("remote.git")?
+        provide { Git.Live(Options { env: test_env() }) } {
+            init_repo(dir)?
+            let _ = run_git(tmp.path(), ["init", "--bare", "-b", "main", bare.clone()])?
+            let _ = run_git(dir, ["remote", "set-url", "origin", bare.clone()])?
+            Git.push(dir, "", "main", true)?
+            let _ = commit_file(dir, "ahead.txt")?
+            let st = Git.status(dir)?
+            assert st.upstream == "origin/main" && st.ahead == 1 && st.behind == 0 && st.clean
+            Git.push(dir, "origin", "", false)?
+            assert run_git(bare, ["rev-parse", "main"])? == st.head_sha
+            let refused = try Git.push(dir, "origin", "missing-branch", false)
+            assert refused is .Err(e) && "$e".contains("push -- origin missing-branch")
+        }
+    }
+}
+
+test "status records: renames, conflicts and names with spaces" {
+    let raw = "# branch.oid abc\0# branch.head topic\0# branch.upstream origin/topic\0# branch.ab +2 -3\0"
+    raw.push("1 MM N... 100644 100644 100644 a b both changed.txt\0")
+    raw.push("2 R. N... 100644 100644 100644 a b R100 new name.txt\0old name.txt\0")
+    raw.push("u UU N... 100644 100644 100644 100644 a b c clash.txt\0? caf\u{E9}.txt\0")
+    let st = parse_status(raw)
+    assert st.head_sha == "abc" && st.branch == "topic" && st.upstream == "origin/topic"
+    assert st.ahead == 2 && st.behind == 3
+    assert st.staged == ["both changed.txt", "new name.txt"]
+    assert st.modified == ["both changed.txt"]
+    assert st.conflicted == ["clash.txt"]
+    assert st.untracked == ["caf\u{E9}.txt"]
+    assert !st.clean
+}
+
+test "patches are cut at the per-file and total limits" {
+    let one = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n"
+    let both = "$one$one"
+    let whole = parse_unified_diff(both, 0, 0)
+    assert whole.files.len() == 2 && whole.stat.additions == 2 && whole.stat.deletions == 2
+    // The newline between two files belongs to neither.
+    assert whole.files[0].patch.len() == one.len() - 1 && whole.files[1].patch == one
+    let cut = parse_unified_diff(both, 60, 50)
+    assert cut.files[0].patch.len() == 50 && cut.files[0].truncated
+    assert cut.files[1].patch.len() == 10 && cut.files[1].truncated
+    assert cut.stat == whole.stat
+    let spent = parse_unified_diff(both, 50, 50)
+    assert spent.files[1].patch == "" && spent.files[1].truncated
+}
+
+test "repository names come out of every kind of remote" {
+    for remote in [
+        "git@github.com:acme/widget.git", "https://github.com/acme/widget.git", "https://github.com/acme/widget",
+        "ssh://git@github.com:22/acme/widget.git", "https://x:y@git.example.com/group/acme/widget.git",
+    ] { assert repo_full_name(remote) == "acme/widget" }
+    for remote in ["", "/srv/git/widget.git", "widget", "file:///srv/widget.git", "https://github.com/widget"] {
+        assert repo_full_name(remote) == ""
+    }
+}
