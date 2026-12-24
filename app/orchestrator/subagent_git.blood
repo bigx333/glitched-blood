@@ -1,12 +1,252 @@
-/// A subagent's own worktree, its diff and its pull request. Not ported yet: `subagent_git.go`.
+/// A subagent's own worktree, its diff and its pull request. Ports `subagent_git.go`.
 namespace nova.orchestrator
 
-priv fn subagent_diff(_c: Core, _p: nova.protocol.SubagentDiffParams, _peer: Option<nova.protocol.Thread>) -> nova.protocol.GitDiffResult needs { Deps } fails { nova.store.Error } {
-    fail missing("subagent_diff")
+priv fn resolves(dir: str, rev: str) -> Option<str> needs { Deps } { (try nova.git.Git.resolve_rev(dir, rev)).ok() }
+
+/// `origin`'s copy of a branch, else the local one.
+priv fn base_ref(dir: str, base: str) -> str needs { Deps } {
+    let remote = "refs/remotes/origin/$base"
+    if resolves(dir, remote) is .Some(_) { remote } else { "refs/heads/$base" }
 }
 
-priv fn open_subagent_pr(_c: Core, _p: nova.protocol.SubagentOpenPRParams, _peer: Option<nova.protocol.Thread>) -> nova.protocol.PullRequest needs { Deps } fails { nova.store.Error } {
-    fail missing("open_subagent_pr")
+// --- Its worktree ---
+
+/// Makes a worktree and a branch for `child`, off the base branch or a sibling's published commits.
+priv fn place_fresh(
+    c: Core, parent: nova.protocol.Thread, child: nova.protocol.Thread, state: nova.store.SubagentState, p: nova.protocol.SubagentStartParams,
+    peer: Option<nova.protocol.Thread>,
+) -> Placement needs { Deps } fails { nova.store.Error } {
+    let out = Placement { child: child.clone(), state: state.clone() }
+    let repo = thread_dir(parent)
+    let ident = nova.git.Git.checkout_identity(repo) catch { e => fail other("fresh placement requires a git checkout: $e") }
+    out.state.repo_full_name = ident.repo_full_name.clone()
+    let base = trimmed(p.base_branch)
+    let start: str = ""
+    if !p.stack_on.is_empty() {
+        if !base.is_empty() { fail .InvalidInput("choose stackOn or baseBranch") }
+        let sibling = resolve_subagent(c, parent.id, p.stack_on, peer)?
+        if sibling.id == child.id || sibling.parent_thread_id != parent.id || subagent_of(sibling).placement != .Fresh || sibling.project_id != child.project_id {
+            fail .InvalidInput("stackOn requires a fresh sibling")
+        }
+        base = sibling.branch.clone()
+        start = published_head(repo, sibling)?
+        out.state.stack_on_thread_id = sibling.id.clone()
+    } else if base.is_empty() {
+        base = first_of([inherited_base(parent), ident.default_branch.clone(), ident.branch.clone()])
+    }
+    if base.starts_with("origin/") { base = base[7..].clone() }
+    if base.is_empty() || base.starts_with("-") || base.contains("\r") || base.contains("\n") || base.contains("\0") { fail other("invalid base branch") }
+    let _ = nova.git.Git.text(repo, .Interactive, ["check-ref-format", "refs/heads/$base"]) catch { e => fail other("invalid base branch: $e") }
+    if start.is_empty() {
+        start = base_ref(repo, base)
+        if resolves(repo, start) is .None { fail other("base branch ${nova.protocol.go_quoted(base)} is unavailable") }
+    }
+    out.state.base_branch = base.clone()
+
+    let name = "subagent-${if child.id.starts_with("thr_") { child.id[4..].clone() } else { child.id.clone() }}"
+    let branch = "nova/$name"
+    let wt = nova.git.Worktrees.ensure(nova.git.EnsureWorktreeParams {
+        repo_path: ident.path.clone(), thread_id: child.id.clone(), project_id: child.project_id.clone(), name, branch: branch.clone(), base_branch: start, no_rift: true,
+    }) catch { e => fail git_failure(e) }
+    if wt.branch != branch || wt.path == ident.path { fail other("unexpected worktree or branch") }
+    wt.base_branch = base
+    if (try nova.store.upsert_worktree(wt)) is .Err(e) {
+        discard_worktree(wt)
+        fail e.clone()
+    }
+    out.child.worktree_path = wt.path.clone()
+    out.child.worktree_mode = "worktree"
+    out.child.branch = branch
+    out.made = .Some(wt)
+    out
 }
 
-priv fn cleanup_subagent_worktree(_c: Core, _t: nova.protocol.Thread, _remove: bool) needs { Deps } fails { nova.store.Error } { fail missing("cleanup_subagent_worktree") }
+/// The commit of a sibling's branch, which must be on `origin` as it is.
+priv fn published_head(repo: str, sibling: nova.protocol.Thread) -> str needs { Deps } fails { nova.store.Error } {
+    let found = if sibling.branch.is_empty() { Option<str>.None } else { resolves(repo, "refs/heads/${sibling.branch}") }
+    let .Some(sha) = found else { fail other("sibling branch is unavailable") }
+    if resolves(repo, "refs/remotes/origin/${sibling.branch}") is .Some(pushed) && pushed == sha { return sha }
+    if (try nova.store.get_subagent_state(sibling.id)) is .Ok(s) && s.pushed_sha == sha { return sha }
+    fail other("push the sibling branch before stacking on it")
+}
+
+/// The base branch of the parent's own work, "" if it has none.
+priv fn inherited_base(parent: nova.protocol.Thread) -> str needs { Deps } {
+    let base = subagent_of(parent).base_branch
+    if base.is_empty() && !parent.worktree_path.is_empty() && (try nova.store.get_worktree_by_path(parent.worktree_path)) is .Ok(wt) { base = wt.base_branch.clone() }
+    if base.is_empty() && !parent.project_id.is_empty() && (try nova.store.get_project(parent.project_id)) is .Ok(project) { base = project.default_branch.clone() }
+    base
+}
+
+/// Undoes the worktree of a subagent that didn't start. One with changes stays.
+priv fn discard_worktree(wt: nova.protocol.Worktree) needs { Deps } {
+    if (try nova.git.Worktrees.delete(wt.repo_path, wt.path, false, true)) is .Ok(_) { let _ = try nova.store.delete_worktree(wt.id) }
+}
+
+/// The worktree that was made for the subagent.
+priv fn owned_worktree(t: nova.protocol.Thread) -> nova.protocol.Worktree needs { Deps } fails { nova.store.Error } {
+    let a = subagent_of(t)
+    if a.placement != .Fresh || t.worktree_mode != "worktree" || t.worktree_path.is_empty() || t.branch.is_empty() { fail .InvalidInput("expected a fresh subagent") }
+    let wt = nova.store.get_worktree_by_path(t.worktree_path)?
+    if wt.thread_id != t.id || wt.branch != t.branch || wt.base_branch != a.base_branch || wt.project_id != t.project_id || wt.path == wt.repo_path {
+        fail other("subagent does not own this worktree")
+    }
+    wt
+}
+
+/// Archiving is reversible, uncommitted edits included. A shared work tree is never touched.
+priv fn cleanup_subagent_worktree(_c: Core, t: nova.protocol.Thread, remove: bool) needs { Deps } fails { nova.store.Error } {
+    if subagent_of(t).placement != .Fresh { return }
+    let wt = owned_worktree(t)?
+    if remove {
+        nova.git.Worktrees.delete(wt.repo_path, wt.path, true, false) catch { e => fail git_failure(e) }
+        nova.store.delete_worktree(wt.id)?
+        return
+    }
+    nova.git.Worktrees.archive(wt.path) catch { e => fail git_failure(e) }
+    let _ = nova.store.archive_worktree(wt.id)?
+}
+
+// --- Its diff ---
+
+/// What the subagent changed since its base branch, committed or not. Without a path, lock files come
+/// without their contents.
+priv fn subagent_diff(c: Core, p: nova.protocol.SubagentDiffParams, peer: Option<nova.protocol.Thread>) -> nova.protocol.GitDiffResult needs { Deps } fails { nova.store.Error } {
+    let wt = owned_worktree(resolve_subagent(c, p.parent_thread_id, p.ref, peer)?)?
+    let base = nova.git.Git.merge_base(wt.path, base_ref(wt.path, wt.base_branch), "HEAD") catch { e => fail git_failure(e) }
+    let diff = nova.git.Git.diff_working_tree(wt.path, base, p.path) catch { e => fail git_failure(e) }
+    diff.scope = .PRPreview
+    if !p.path.is_empty() { return diff }
+    for f in mut diff.files.items {
+        if !is_lock_file(f.path) { continue }
+        f.patch = ""
+        f.old_content = ""
+        f.new_content = ""
+        f.truncated = true
+    }
+    diff
+}
+
+priv fn is_lock_file(path: str) -> bool {
+    let parts = std.text.lower(path).split("/")
+    let name = parts[parts.len() - 1].clone()
+    name.ends_with(".lock") || name is "go.sum" | "go.work.sum" | "package-lock.json" | "npm-shrinkwrap.json" | "pnpm-lock.yaml" | "bun.lockb" | "packages.lock.json"
+}
+
+// --- Its pull request ---
+
+/// Commits, pushes and opens a pull request, or updates the one there is. Paths, refs and repository all
+/// come from the subagent's own placement.
+priv fn open_subagent_pr(c: Core, p: nova.protocol.SubagentOpenPRParams, peer: Option<nova.protocol.Thread>) -> nova.protocol.PullRequest needs { Deps } fails { nova.store.Error } {
+    let id = resolve_subagent(c, p.parent_thread_id, p.ref, peer)?.id
+    let slot = hold(c, id)
+    defer unhold(c, slot)
+    c.threads[slot].with { mut _held => publish_subagent_held(c, id, p, peer)? }
+}
+
+priv fn publish_subagent_held(c: Core, id: str, p: nova.protocol.SubagentOpenPRParams, peer: Option<nova.protocol.Thread>) -> nova.protocol.PullRequest needs { Deps } fails { nova.store.Error } {
+    let t = resolve_subagent(c, p.parent_thread_id, id, peer)?
+    if thread_busy(c, t) || !t.active_run_id.is_empty() || subagent_of(t).status == .Waiting { fail other("wait for the subagent and its children to finish before publishing") }
+    let wt = owned_worktree(t)?
+    let state = nova.store.get_subagent_state(t.id)?
+    let ident = nova.git.Git.checkout_identity(wt.path) catch { e => fail git_failure(e) }
+    let repo = known_repo(t.id, wt, state.repo_full_name, ident.repo_full_name)?
+    if repo.is_empty() || ident.repo_full_name != repo || ident.path != wt.path || !ident.is_worktree || ident.branch != wt.branch || wt.base_branch == wt.branch {
+        fail other("cannot verify subagent repository or branch")
+    }
+    let before = publish_status(wt.path, repo, wt.branch)?
+    // `ls-remote` asks the address for fetching, which may differ from the one for pushing.
+    let fetch_url = (try nova.git.Git.text(wt.path, .Interactive, ["remote", "get-url", "--all", "origin"])).ok() ?? ""
+    if !matches_github_origin(fetch_url, repo) { fail other("origin does not fetch from this GitHub repository") }
+    let (base, pushed) = origin_heads(wt)?
+    if !is_commit_id(base) { fail other("base branch is not published on origin") }
+    if !pushed.is_empty() && pushed != state.pushed_sha { fail other("origin branch already exists or changed since the last push") }
+    check_base(wt, base)?
+    // Before anything is committed or pushed.
+    let linked = linked_pull(wt, repo, subagent_of(t).pull_request)?
+
+    reject_forbidden_paths(wt.path, base, "")?
+    reject_forbidden_paths(wt.path, base, ident.head_sha)?
+    let sha = ident.head_sha.clone()
+    if !before.clean {
+        sha = nova.git.Git.commit(wt.path, first_of([p.commit_message.clone(), p.title.clone(), t.title.clone()]), []) catch { e => fail git_failure(e) }
+    }
+    if !is_commit_id(sha) || sha == base { fail other("no subagent commits to publish") }
+    reject_forbidden_paths(wt.path, base, sha)?
+    let after = publish_status(wt.path, repo, wt.branch)?
+    if after.head_sha != sha || after.branch != wt.branch || !after.clean { fail other("worktree changed while preparing publication") }
+    if pushed != sha {
+        let _ = nova.git.Git.text(wt.path, .Interactive, ["push", "--no-follow-tags", "--", "origin", "$sha:refs/heads/${wt.branch}"]) catch { e => fail git_failure(e) }
+        nova.store.record_subagent_publication(t.id, sha, .None)?
+    }
+    let pr = match linked {
+        .Some(live) => live.clone(),
+        .None => {
+            let _ = scan_thread_artifacts(c, t)?
+            nova.server.engine.Hooks.create_pull(nova.protocol.PRCreateParams {
+                verified_repo: repo, thread_id: t.id.clone(), repo_path: wt.path.clone(), head_branch: wt.branch.clone(), base_branch: wt.base_branch.clone(),
+                title: first_of([p.title.clone(), t.title.clone()]), body: p.body.clone(), draft: p.draft,
+            })?
+        },
+    }
+    pr.head_sha = sha.clone()
+    pr.linked_thread_id = t.id.clone()
+    nova.store.record_subagent_publication(t.id, sha, .Some(pr.clone()))?
+    let scopes = nova.protocol.HintScopes { pull_id: pr.id.clone(), ..scopes_of(t.project_id, t.id, "") }
+    hint(nova.protocol.TABLE_THREADS, .Update, t.id, scopes)
+    hint(nova.protocol.TABLE_PULL_REQUESTS, .Update, pr.id, scopes)
+    pr
+}
+
+/// The repository the subagent may publish to. Subagents from before it was recorded get the one that
+/// their worktree and its main checkout agree on.
+priv fn known_repo(id: str, wt: nova.protocol.Worktree, stored: str, found: str) -> str needs { Deps } fails { nova.store.Error } {
+    if !stored.is_empty() || found.is_empty() || wt.repo_path.is_empty() { return stored.clone() }
+    let main = (try nova.git.Git.checkout_identity(wt.repo_path)).ok()
+    if !(main is .Some(m) && std.text.lower(m.repo_full_name) == std.text.lower(found)) { return "" }
+    nova.store.ensure_subagent_publication(id, found)?
+    found.clone()
+}
+
+/// The commits of the base branch and of the subagent's own on `origin`, "" for one it doesn't have.
+priv fn origin_heads(wt: nova.protocol.Worktree) -> (str, str) needs { Deps } fails { nova.store.Error } {
+    let base_name = "refs/heads/${wt.base_branch}"
+    let own_name = "refs/heads/${wt.branch}"
+    let out = nova.git.Git.text(wt.path, .Interactive, ["ls-remote", "--heads", "origin", base_name.clone(), own_name.clone()]) catch { e => fail git_failure(e) }
+    let base: str = ""
+    let own: str = ""
+    for line in out.split("\n") {
+        let cells = line.split("\t")
+        if cells.len() < 2 { continue }
+        if cells[1] == base_name { base = cells[0].clone() }
+        if cells[1] == own_name { own = cells[0].clone() }
+    }
+    (base, own)
+}
+
+/// Only what `origin`'s base has counts as published. A local base ahead of it would hide commits from
+/// [[subagent_diff]] that the push takes along.
+priv fn check_base(wt: nova.protocol.Worktree, base: str) needs { Deps } fails { nova.store.Error } {
+    if (try nova.git.Git.merge_base(wt.path, base, "HEAD")) is .Err(_) { fail other("fetch the verified origin base before publishing") }
+    let shown = resolves(wt.path, base_ref(wt.path, wt.base_branch)) ?? base.clone()
+    if shown == base { return }
+    let shared = (try nova.git.Git.merge_base(wt.path, shown, "HEAD")).ok() ?? ""
+    if shared.is_empty() { return }
+    if (try nova.git.Git.text(wt.path, .Interactive, ["merge-base", "--is-ancestor", shared, base.clone()])) is .Err(_) {
+        fail other("base branch contains unpublished commits not on origin; reconcile base before publishing")
+    }
+}
+
+/// The subagent's pull request as it is now, which must still be open between the same branches.
+priv fn linked_pull(wt: nova.protocol.Worktree, repo: str, known: Option<nova.protocol.PullRequest>) -> Option<nova.protocol.PullRequest> needs { Deps } fails { nova.store.Error } {
+    let .Some(old) = known else { return .None }
+    let live = nova.server.engine.Hooks.pull_detail(wt.path, old.number, repo) catch { e => fail wrap("refresh linked PR #${old.number}", e) }
+    if live.number != old.number || (!live.repo_full_name.is_empty() && std.text.lower(live.repo_full_name) != std.text.lower(repo)) {
+        fail other("linked pull request does not match this repository")
+    }
+    if !(live.state is .Open | .Draft) { fail other("linked pull request #${live.number} is ${live.state.text()}; cannot push follow-up commits") }
+    if (!live.head_branch.is_empty() && live.head_branch != wt.branch) || (!live.base_branch.is_empty() && live.base_branch != wt.base_branch) {
+        fail other("linked pull request #${live.number} targets unexpected branches (${live.head_branch} -> ${live.base_branch})")
+    }
+    .Some(live)
+}

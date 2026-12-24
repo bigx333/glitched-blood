@@ -1,46 +1,276 @@
-/// Drafting, starting and messaging subagents, and delivering their reports. Not ported yet:
-/// `subagent_manager.go`.
+/// Drafting, starting and messaging subagents, and delivering their reports. Ports
+/// `subagent_manager.go`, except the role prompt in `prompts.blood`.
 namespace nova.orchestrator
 
+/// A thread that may have subagents: an ordinary one or a started subagent, but no captain's crew. A
+/// parent on a paired daemon has no row here, so it comes along as `peer`.
+priv fn subagent_parent(_c: Core, id: str, peer: Option<nova.protocol.Thread>) -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
+    if peer is .Some(p) && p.id == id { return p.clone() }
+    let t = nova.store.get_thread(id)?
+    let may_manage = match t.kind {
+        .Thread => true,
+        .Subagent => t.subagent is .Some(a) && a.status != .Draft,
+        _ => false,
+    }
+    if t.archived || !t.captain_id.is_empty() || !may_manage { fail .InvalidInput("this thread cannot manage subagents") }
+    t
+}
+
+/// Paths are local to each root, so the search always walks down from the caller. A guessed id must
+/// never reach a sibling or an unrelated tree.
+priv fn resolve_subagent(c: Core, parent_id: str, ref: str, peer: Option<nova.protocol.Thread>) -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
+    let parent = subagent_parent(c, parent_id, peer)?
+    let path: str = if parent.subagent is .Some(a) { a.path.clone() } else { "" }
+    let wanted = trimmed(ref)
+    nova.store.find_subagent(parent_id, wanted, nova.protocol.resolve_subagent_path(path, wanted))?
+}
+
+/// The thread's summary. Every managed subagent has one.
+priv fn subagent_of(t: nova.protocol.Thread) -> nova.protocol.SubagentSummary { t.subagent.clone() ?? nova.protocol.SubagentSummary {} }
+
+// --- Drafts ---
+
+priv fn draft_subagent(c: Core, p: nova.protocol.SubagentDraftParams, peer: Option<nova.protocol.Thread>) -> nova.protocol.SubagentResult needs { Deps } fails { nova.store.Error } {
+    let parent = subagent_parent(c, p.parent_thread_id, peer)?
+    let is_new = p.ref.is_empty()
+    let t = if is_new { new_draft(parent, p)? } else {
+        let id = resolve_subagent(c, parent.id, p.ref, peer)?.id
+        let slot = hold(c, id)
+        defer unhold(c, slot)
+        c.threads[slot].with { mut _held => revise_draft(id, p)? }
+    }
+    hint(nova.protocol.TABLE_THREADS, if is_new { .Insert } else { .Update }, t.id, nova.protocol.HintScopes { root_thread_id: t.parent_thread_id.clone(), ..scopes_of(t.project_id, t.id, "") })
+    nova.protocol.SubagentResult { thread: t }
+}
+
+priv fn revise_draft(id: str, p: nova.protocol.SubagentDraftParams) -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
+    let t = nova.store.get_thread(id)?
+    let a = subagent_of(t)
+    if a.status != .Draft { fail .InvalidInput("only drafts can be revised") }
+    if (!p.host_id.is_empty() && p.host_id != t.host_id) || (!p.project_id.is_empty() && p.project_id != t.project_id) {
+        fail .InvalidInput("cannot move a draft to another host or project")
+    }
+    t.title = first_of([p.title.clone(), t.title.clone()])
+    t.provider_id = first_of([p.provider_id.clone(), t.provider_id.clone()])
+    t.model_id = first_of([p.model_id.clone(), t.model_id.clone()])
+    if !p.effort.text().is_empty() { t.effort = p.effort.clone() }
+    if !p.permission_mode.text().is_empty() { t.permission_mode = p.permission_mode.clone() }
+    nova.store.revise_subagent_draft(t, first_of([p.prompt.clone(), a.prompt.clone()]))?
+}
+
+priv fn new_draft(parent: nova.protocol.Thread, p: nova.protocol.SubagentDraftParams) -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
+    if is_blank(p.title) && is_blank(p.prompt) { fail .InvalidInput("title or prompt is required") }
+    let is_remote = !p.host_id.is_empty() && p.host_id != "local" && p.host_id != parent.host_id
+    if !is_remote && !p.project_id.is_empty() && p.project_id != parent.project_id { fail .InvalidInput("subagent must use its parent's project") }
+    let create = nova.protocol.ThreadCreateParams {
+        kind: .Subagent, parent_thread_id: parent.id.clone(), host_id: first_of([p.host_id.clone(), parent.host_id.clone()]), project_id: parent.project_id.clone(),
+        title: first_of([p.title.clone(), local_title(p.prompt)]), initial_prompt: p.prompt.clone(),
+        provider_id: first_of([p.provider_id.clone(), parent.provider_id.clone()]), model_id: first_of([p.model_id.clone(), parent.model_id.clone()]),
+        effort: if p.effort.text().is_empty() { parent.effort.clone() } else { p.effort.clone() }, speed: parent.speed.clone(),
+        permission_mode: if p.permission_mode.text().is_empty() { parent.permission_mode.clone() } else { p.permission_mode.clone() },
+    }
+    if is_remote { nova.store.create_outbound_draft(create, p.project_id)? } else { nova.store.create_subagent_draft(create)? }
+}
+
+// --- Turns ---
+
+priv fn start_subagent(c: Core, p: nova.protocol.SubagentStartParams, peer: Option<nova.protocol.Thread>) -> nova.protocol.SubagentResult needs { Deps } fails { nova.store.Error } {
+    let id = resolve_subagent(c, p.parent_thread_id, p.ref, peer)?.id
+    let slot = hold(c, id)
+    defer unhold(c, slot)
+    c.threads[slot].with { mut _held => start_draft_held(c, id, p, peer)? }
+}
+
+/// Where a subagent works, before its start is stored.
+priv struct Placement {
+    child: nova.protocol.Thread
+    state: nova.store.SubagentState
+    /// The worktree made for it, to delete again if it can't start.
+    made: Option<nova.protocol.Worktree> = .None
+}
+
+priv fn start_draft_held(c: Core, id: str, p: nova.protocol.SubagentStartParams, peer: Option<nova.protocol.Thread>) -> nova.protocol.SubagentResult needs { Deps } fails { nova.store.Error } {
+    let child = nova.store.get_thread(id)?
+    if child.archived || subagent_of(child).status != .Draft || thread_busy(c, child) { fail .InvalidInput("expected an unstarted draft") }
+    let state = nova.store.get_subagent_state(id)?
+    if is_blank(state.prompt) { fail .InvalidInput("revise the draft with a prompt first") }
+    let parent = subagent_parent(c, state.parent_thread_id, peer)?
+    state.placement = p.placement.clone()
+    let place = match p.placement {
+        .Shared => place_shared(parent, child, state, p)?,
+        .Fresh => place_fresh(c, parent, child, state, p, peer)?,
+        .Unknown(_) => fail .InvalidInput("placement must be shared or fresh"),
+    }
+    let (run, _) = resolve_execution(place.child, nova.protocol.MessageSendParams {})
+    let first = nova.protocol.MessageSendParams { thread_id: id.clone(), text: state.prompt.clone(), attachment_ids: p.initial_attachments.items.clone() }
+    let started = try start_turn_held(c, "", place.child, first, run, .None, nova.store.subagent_start_projections(place.child, place.state, nova.store.now()))
+    if started is .Err(e) {
+        if place.made is .Some(wt) { discard_worktree(wt) }
+        fail e.clone()
+    }
+    started_result(c, id, parent.id, started?)?
+}
+
+priv fn started_result(c: Core, id: str, parent_id: str, sent: nova.protocol.MessageSendResult) -> nova.protocol.SubagentResult needs { Deps } fails { nova.store.Error } {
+    let now = try nova.store.get_thread(id)
+    hint_subagent_ancestors(parent_id)
+    nova.protocol.SubagentResult { thread: now?, run_id: (sent.run ?? nova.protocol.Run {}).id.clone(), started: true }
+}
+
+/// The subagent reads its parent's work tree, or the one that the parent itself shares.
+priv fn place_shared(parent: nova.protocol.Thread, child: nova.protocol.Thread, state: nova.store.SubagentState, p: nova.protocol.SubagentStartParams) -> Placement needs { Deps } fails { nova.store.Error } {
+    if !p.stack_on.is_empty() || !p.base_branch.is_empty() { fail .InvalidInput("stackOn and baseBranch require fresh placement") }
+    let out = Placement { child: child.clone(), state: state.clone() }
+    out.state.shared_workspace_thread_id = parent.id.clone()
+    if subagent_of(parent).placement == .Shared {
+        let above = nova.store.get_subagent_state(parent.id)?.shared_workspace_thread_id
+        if !above.is_empty() { out.state.shared_workspace_thread_id = above }
+    }
+    out.child.worktree_path = first_of([trimmed(p.shared_worktree_path), thread_dir(parent)])
+    out.child.worktree_mode = parent.worktree_mode.clone()
+    out.child.branch = parent.branch.clone()
+    out.child.permission_mode = .Plan
+    out
+}
+
+priv fn message_subagent(c: Core, p: nova.protocol.SubagentMessageParams, peer: Option<nova.protocol.Thread>) -> nova.protocol.SubagentResult needs { Deps } fails { nova.store.Error } {
+    if is_blank(p.text) { fail .InvalidInput("text is required") }
+    let id = resolve_subagent(c, p.parent_thread_id, p.ref, peer)?.id
+    let slot = hold(c, id)
+    defer unhold(c, slot)
+    c.threads[slot].with { mut _held => message_subagent_held(c, id, p.text)? }
+}
+
+priv fn message_subagent_held(c: Core, id: str, text: str) -> nova.protocol.SubagentResult needs { Deps } fails { nova.store.Error } {
+    let stored = nova.store.get_thread(id)?
+    if stored.archived || stored.subagent is .None || subagent_of(stored).status == .Draft || !stored.active_run_id.is_empty() || thread_busy(c, stored) {
+        fail .InvalidInput("cannot message a draft or working subagent")
+    }
+    before_input(c, id)
+    let (run, child) = resolve_execution(stored, nova.protocol.MessageSendParams {})
+    let sent = start_turn_held(c, "", child, nova.protocol.MessageSendParams { thread_id: id.clone(), text: text.clone() }, run, .None, [])?
+    started_result(c, id, child.parent_thread_id, sent)?
+}
+
+// --- Listing and stopping ---
+
+priv fn list_subagents(c: Core, p: nova.protocol.SubagentListParams, peer: Option<nova.protocol.Thread>) -> nova.protocol.SubagentListResult needs { Deps } fails { nova.store.Error } {
+    let _ = subagent_parent(c, p.parent_thread_id, peer)?
+    let found: Vec<nova.protocol.Thread> = []
+    add_subagents(p.parent_thread_id, p.tree, mut found)?
+    nova.protocol.SubagentListResult { parent_thread_id: p.parent_thread_id.clone(), subagents: nova.protocol.List.made(found) }
+}
+
+/// Adds the active subagents of `id`, each followed by its own if `deep`.
+priv fn add_subagents(id: str, deep: bool, mut out: Vec<nova.protocol.Thread>) needs { Deps } fails { nova.store.Error } {
+    for child in nova.store.list_thread_children(id)? {
+        if child.archived || child.subagent is .None || child.parent_thread_id != id { continue }
+        out.push(child.clone())
+        if deep && subagent_of(child).subagent_count > 0 { add_subagents(child.id, true, mut out)? }
+    }
+}
+
+priv fn subagent_stop_targets(c: Core, p: nova.protocol.SubagentStopParams, peer: Option<nova.protocol.Thread>) -> Vec<nova.protocol.Thread> needs { Deps } fails { nova.store.Error } {
+    let refs = p.refs.clone()
+    if !p.ref.is_empty() { refs.push(p.ref.clone()) }
+    if p.all != refs.is_empty() { fail .InvalidInput("provide refs or all=true") }
+    if p.all { return list_subagents(c, nova.protocol.SubagentListParams { parent_thread_id: p.parent_thread_id.clone(), tree: true }, peer)?.subagents.items }
+    // One bad reference must not leave half of them stopped.
+    let out: Vec<nova.protocol.Thread> = []
+    for ref in refs {
+        let t = resolve_subagent(c, p.parent_thread_id, ref, peer)?
+        if !out.any({ x => x.id == t.id }) { out.push(t) }
+    }
+    out
+}
+
+priv fn stop_subagents(c: Core, p: nova.protocol.SubagentStopParams, peer: Option<nova.protocol.Thread>) -> nova.protocol.SubagentStopResult needs { Deps } fails { nova.store.Error } {
+    let stopped: Vec<str> = []
+    for t in subagent_stop_targets(c, p, peer)? {
+        if subagent_of(t).status != .Working { continue }
+        stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: t.id.clone(), teardown: p.teardown })?
+        stopped.push(t.id.clone())
+    }
+    let count = stopped.len().to_i64()
+    nova.protocol.SubagentStopResult { stopped: nova.protocol.List.made(stopped), count }
+}
+
+// --- Reports ---
+
+/// The threads above a subagent show its state, so their rows count as changed too.
+priv fn hint_subagent_ancestors(from: str) needs { Deps } {
+    let id = from.clone()
+    for _ in 0..nova.protocol.MAX_SUBAGENT_DEPTH {
+        if id.is_empty() { return }
+        let found = (try nova.store.get_thread(id)).ok()
+        let .Some(t) = found else { return }
+        if t.subagent is .None { return }
+        hint_thread(t)
+        id = t.parent_thread_id.clone()
+    }
+}
+
 /// Its row is final by now. A stopped subagent has no report of its own, but may release older ones.
-priv fn subagent_run_ended(_c: Core, _thread_id: str, _run_id: str, _status: nova.protocol.RunStatus) needs { Deps } {}
+priv fn subagent_run_ended(c: Core, thread_id: str, run_id: str, status: nova.protocol.RunStatus) needs { Deps } {
+    if is_closed(c) { return }
+    let stopped = status is .Aborted | .Interrupted
+    if !stopped { schedule_subagent_wake(c, thread_id) }
+    let found = (try nova.store.get_thread(thread_id)).ok()
+    let .Some(t) = found else { return }
+    let .Some(a) = t.subagent else { return }
+    if t.archived { return }
+    hint_subagent_ancestors(t.parent_thread_id)
+    if stopped { release_subagent_ancestors(c, t.parent_thread_id, run_id) } else if a.report_at is .Some(_) { schedule_subagent_wake(c, t.parent_thread_id) }
+}
 
 /// Delivers the reports waiting for `parent_id` shortly, if it's idle. Several that come close together
-/// go in one batch.
-priv fn schedule_subagent_wake(_c: Core, _parent_id: str) needs { Deps } {}
-
-priv fn cancel_subagent_wake(_c: Core, _parent_id: str) needs { Deps } {}
-
-priv fn release_subagent_ancestors(_c: Core, _id: str, _run_id: str) needs { Deps } {}
-
-priv fn peer_subagent_changed(_c: Core, _t: nova.protocol.Thread, _previous_run: str, _deactivated: bool) needs { Deps } {}
-
-priv fn subagent_parent(_c: Core, _id: str, _peer: Option<nova.protocol.Thread>) -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } { fail missing("subagent_parent") }
-
-priv fn resolve_subagent(_c: Core, _parent_id: str, _ref: str, _peer: Option<nova.protocol.Thread>) -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
-    fail missing("resolve_subagent")
+/// go in one batch. The timer has only the address: the store keeps the reports until they are read.
+priv fn schedule_subagent_wake(c: Core, parent_id: str) needs { Deps } {
+    let waiting = (try nova.store.pending_subagent_reports(parent_id)).ok() ?? []
+    if waiting.is_empty() { return }
+    let found = (try nova.store.get_thread(parent_id)).ok()
+    let .Some(t) = found else { return }
+    if !t.active_run_id.is_empty() || t.status == .Working { return }
+    let clock = std.sys.Clock.now()
+    let opened = c.state.with { mut st =>
+        if st.closed || st.crew.batches.any({ b => b.is_reports && b.target_id == parent_id }) { return false }
+        open_batch(c, mut st, CrewBatch { id: 0, target_id: parent_id.clone(), is_reports: true }, clock)
+        true
+    }
+    if opened { ring(c) }
 }
 
-priv fn draft_subagent(_c: Core, _p: nova.protocol.SubagentDraftParams, _peer: Option<nova.protocol.Thread>) -> nova.protocol.SubagentResult needs { Deps } fails { nova.store.Error } {
-    fail missing("draft_subagent")
+priv fn cancel_subagent_wake(c: Core, parent_id: str) needs { Deps } {
+    c.state.with { mut st =>
+        let i = st.crew.batches.find_index({ b => b.is_reports && b.target_id == parent_id }) ?? return
+        let id = st.crew.batches[i].id
+        st.crew.batches.retain({ b => b.id != id })
+        drop_timer(mut st, id)
+    }
 }
 
-priv fn start_subagent(_c: Core, _p: nova.protocol.SubagentStartParams, _peer: Option<nova.protocol.Thread>) -> nova.protocol.SubagentResult needs { Deps } fails { nova.store.Error } {
-    fail missing("start_subagent")
+priv fn release_subagent_ancestors(c: Core, from: str, run_id: str) needs { Deps } {
+    let id = from.clone()
+    for _ in 0..nova.protocol.MAX_SUBAGENT_DEPTH {
+        if id.is_empty() { return }
+        let found = (try nova.store.get_subagent_state(id)).ok()
+        let .Some(s) = found else { return }
+        if s.deferred_report_at is .Some(_) {
+            if (try nova.store.release_subagent_report(id, run_id)) is .Err(e) {
+                log("release subagent report: ${e.text()}")
+                return
+            }
+            schedule_subagent_wake(c, s.parent_thread_id)
+        }
+        id = s.parent_thread_id.clone()
+    }
 }
 
-priv fn message_subagent(_c: Core, _p: nova.protocol.SubagentMessageParams, _peer: Option<nova.protocol.Thread>) -> nova.protocol.SubagentResult needs { Deps } fails { nova.store.Error } {
-    fail missing("message_subagent")
-}
-
-priv fn list_subagents(_c: Core, _p: nova.protocol.SubagentListParams, _peer: Option<nova.protocol.Thread>) -> nova.protocol.SubagentListResult needs { Deps } fails { nova.store.Error } {
-    fail missing("list_subagents")
-}
-
-priv fn subagent_stop_targets(_c: Core, _p: nova.protocol.SubagentStopParams, _peer: Option<nova.protocol.Thread>) -> Vec<nova.protocol.Thread> needs { Deps } fails { nova.store.Error } {
-    fail missing("subagent_stop_targets")
-}
-
-priv fn stop_subagents(_c: Core, _p: nova.protocol.SubagentStopParams, _peer: Option<nova.protocol.Thread>) -> nova.protocol.SubagentStopResult needs { Deps } fails { nova.store.Error } {
-    fail missing("stop_subagents")
+priv fn peer_subagent_changed(c: Core, t: nova.protocol.Thread, previous_run: str, deactivated: bool) needs { Deps } {
+    hint(nova.protocol.TABLE_THREADS, .Update, t.id, nova.protocol.HintScopes { host_id: t.host_id.clone(), ..scopes_of(t.project_id, t.id, "") })
+    hint_subagent_ancestors(t.parent_thread_id)
+    let a = subagent_of(t)
+    if a.report_at is .Some(_) { schedule_subagent_wake(c, t.parent_thread_id) } else if deactivated || a.status == .Idle {
+        release_subagent_ancestors(c, t.parent_thread_id, previous_run)
+    }
 }

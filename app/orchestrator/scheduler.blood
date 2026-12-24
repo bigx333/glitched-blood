@@ -1,12 +1,206 @@
-/// Runs automations on their cron schedules. Not ported yet: `scheduler.go`.
+/// Runs automations on their cron schedules, each run in a thread of its own. Ports `scheduler.go`; the
+/// expressions are in `cron.blood`.
 namespace nova.orchestrator
 
-priv fn automation_run_ended(_c: Core, _thread_id: str, _status: nova.protocol.RunStatus, _error: str) needs { Deps } {}
+priv struct Schedule {
+    is_running: bool = false
+    /// Readings of the automations begun so far, and the latest one in use.
+    readings: u64 = 0
+    in_use: u64 = 0
+    entries: Vec<ScheduleEntry> = []
+    /// For the earliest entry.
+    timer: u64 = 0
+    /// The automation run of each thread that has one.
+    runs: Map<str, AutomationThread> = Map.new()
+}
 
-priv fn validate_cron(_c: Core, _expr: str, _timezone: str) -> nova.protocol.Time needs { Deps } fails { nova.store.Error } { fail missing("validate_cron") }
+priv struct ScheduleEntry {
+    automation_id: str
+    cron: CronSchedule
+    /// Nothing for a date that never comes.
+    next: Option<nova.protocol.Time>
+}
 
-priv fn automations_changed(_c: Core) needs { Deps } fails { nova.store.Error } { fail missing("automations_changed") }
+priv struct AutomationThread {
+    run_id: str
+    automation_id: str
+}
 
-priv fn trigger_automation(_c: Core, _id: str) -> nova.protocol.AutomationRun needs { Deps } fails { nova.store.Error } { fail missing("trigger_automation") }
+/// Reads an expression in `timezone`, unless it names a zone itself.
+priv fn read_cron(expr: str, timezone: str) -> CronSchedule needs { std.sys.Fs } fails { nova.store.Error } {
+    let spec = trimmed(expr)
+    if spec.is_empty() { fail .InvalidInput("cron expression is empty") }
+    let zone = trimmed(timezone)
+    if !zone.is_empty() && !spec.starts_with("CRON_TZ=") && !spec.starts_with("TZ=") {
+        let _ = load_zone(zone) catch { e => fail nova.store.Error.InvalidInput("invalid timezone ${nova.protocol.go_quoted(zone)}: ${e.message}") }
+        spec = "CRON_TZ=$zone $spec"
+    }
+    parse_cron(spec) catch { e => fail nova.store.Error.InvalidInput("invalid cron expression ${nova.protocol.go_quoted(expr)}: ${e.message}") }
+}
 
-priv fn cancel_automation_run(_c: Core, _run_id: str) needs { Deps } fails { nova.store.Error } { fail missing("cancel_automation_run") }
+/// Without a zone of its own the expression is read in UTC here, but runs in the machine's zone, as in
+/// the original. The zero time is never.
+priv fn validate_cron(_c: Core, expr: str, timezone: str) -> nova.protocol.Time needs { Deps } fails { nova.store.Error } {
+    let cron = read_cron(expr, timezone)?
+    if cron.zone is .Local { cron.zone = .Utc }
+    next_run(cron, nova.store.now()) ?? nova.protocol.Time {}
+}
+
+/// Sets the timer for the earliest entry. Ring the bell after.
+priv fn arm_schedule(mut st: State, now: nova.protocol.Time, clock: u64) {
+    drop_timer(mut st, st.crew.schedule.timer)
+    let first: Option<nova.protocol.Time> = .None
+    for e in st.crew.schedule.entries { if e.next is .Some(at) && !(first is .Some(f) && !at.before(f)) { first = .Some(at) } }
+    st.crew.schedule.timer = match first {
+        .Some(at) => set_timer(mut st, clock + std.num.max<i64>(at.sub(now), 0).to_u64(), .Part(.Crew(.SchedulesDue))),
+        .None => 0,
+    }
+}
+
+priv fn automations_changed(c: Core) needs { Deps } fails { nova.store.Error } {
+    let reading = c.state.with { mut st =>
+        st.crew.schedule.readings += 1
+        st.crew.schedule.readings
+    }
+    let entries: Vec<ScheduleEntry> = []
+    let all = nova.store.list_automations(nova.protocol.AutomationListParams {})?
+    let now = nova.store.now()
+    for a in all {
+        if !a.enabled || is_blank(a.cron_expr) { continue }
+        let cron = read_cron(a.cron_expr, a.timezone) catch { _ => continue }
+        entries.push(ScheduleEntry { automation_id: a.id.clone(), cron: cron.clone(), next: next_run(cron, now) })
+    }
+    let clock = std.sys.Clock.now()
+    let used = c.state.with { mut st =>
+        // One that began later has seen every change this one has.
+        if st.closed || !st.crew.schedule.is_running || reading < st.crew.schedule.in_use { return false }
+        st.crew.schedule.in_use = reading
+        st.crew.schedule.entries = entries.clone()
+        arm_schedule(mut st, now, clock)
+        true
+    }
+    if !used { return }
+    ring(c)
+    for e in entries {
+        for a in all {
+            if a.id == e.automation_id && e.next is .Some(_) { let _ = try nova.store.update_automation_schedule(a.id, e.next, a.last_run_at, a.last_run_status) }
+        }
+    }
+}
+
+priv fn run_due_automations(c: Core) needs { Deps } {
+    let now = nova.store.now()
+    let clock = std.sys.Clock.now()
+    let due = c.state.with { mut st =>
+        let out: Vec<ScheduleEntry> = []
+        for e in st.crew.schedule.entries { if e.next is .Some(at) && !at.after(now) { out.push(e.clone()) } }
+        out
+    }
+    // Finding a date may take a while, so not under the mutex.
+    let later = [(e.clone(), next_run(e.cron, now)) for e in due]
+    let started = c.state.with { mut st =>
+        let out: Vec<str> = []
+        for (was, next) in later {
+            for e in mut st.crew.schedule.entries {
+                // Unless the automation was changed or run meanwhile.
+                if e.automation_id == was.automation_id && e.next == was.next {
+                    e.next = next
+                    out.push(e.automation_id.clone())
+                }
+            }
+        }
+        arm_schedule(mut st, now, clock)
+        out
+    }
+    ring(c)
+    for id in started { push_job(c, .Part(.Crew(.RunAutomation(id.clone())))) }
+}
+
+priv fn next_scheduled(c: Core, automation_id: str) -> Option<nova.protocol.Time> {
+    c.state.with { mut st =>
+        for e in st.crew.schedule.entries { if e.automation_id == automation_id { return e.next } }
+        .None
+    }
+}
+
+priv fn trigger_automation(c: Core, id: str) -> nova.protocol.AutomationRun needs { Deps } fails { nova.store.Error } { run_automation(c, id, "manual")? }
+
+priv fn run_automation(c: Core, id: str, trigger: str) -> nova.protocol.AutomationRun needs { Deps } fails { nova.store.Error } {
+    let auto = nova.store.get_automation(id)?
+    let at = nova.store.now()
+    let run = nova.store.create_automation_run(nova.protocol.AutomationRun {
+        id: new_uuid()?, automation_id: auto.id.clone(), trigger: trigger.clone(), status: .Running, started_at: at,
+    })?
+    let root: str = ""
+    if !auto.project_id.is_empty() && (try nova.store.get_project(auto.project_id)) is .Ok(p) { root = p.root_path.clone() }
+    let made = try nova.store.create_thread(nova.protocol.ThreadCreateParams {
+        kind: .Automation, project_id: auto.project_id.clone(), title: "${auto.name} (${run_label(at)})", provider_id: auto.provider_id.clone(),
+        model_id: auto.model_id.clone(), effort: auto.effort.clone(), permission_mode: auto.permission_mode.clone(), worktree_path: root.clone(),
+        worktree_mode: if root.is_empty() { "" } else { "checkout" },
+    })
+    let thread = match made { .Ok(t) => t.clone(), .Err(e) => { fail_automation_run(run, e); fail e.clone() } }
+
+    run.thread_id = thread.id.clone()
+    let _ = try nova.store.update_automation_run(run.id, .Running, thread.id, "", .None)
+    c.state.with { mut st => st.crew.schedule.runs.insert(thread.id.clone(), AutomationThread { run_id: run.id.clone(), automation_id: auto.id.clone() }) }
+    let _ = try nova.store.update_automation_schedule(auto.id, next_scheduled(c, auto.id), .Some(at), "running")
+    publish_automation_run(run)
+    hint(nova.protocol.TABLE_THREADS, .Insert, thread.id, nova.protocol.HintScopes { automation_id: auto.id.clone(), ..scopes_of(thread.project_id, thread.id, "") })
+
+    let sent = try send_message(c, "", nova.protocol.MessageSendParams {
+        thread_id: thread.id.clone(), text: auto.prompt.clone(), provider_id: auto.provider_id.clone(), model_id: auto.model_id.clone(), effort: auto.effort.clone(),
+        permission_mode: auto.permission_mode.clone(),
+    })
+    if sent is .Err(e) {
+        c.state.with { mut st => { let _ = st.crew.schedule.runs.remove(thread.id) } }
+        fail_automation_run(run, e)
+        fail e.clone()
+    }
+    run
+}
+
+/// Go's `Jan 2 15:04`, in UTC.
+priv fn run_label(at: nova.protocol.Time) -> str {
+    let t = std.time.utc(std.time.Timestamp { ns: at.unix_nanos() })
+    "${std.time.month_short(t.date.month)} ${t.date.day.to_u64()} ${two_digits(t.time.hour.to_u64())}:${two_digits(t.time.minute.to_u64())}"
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn fail_automation_run(run: nova.protocol.AutomationRun, e: nova.store.Error) needs { Deps } {
+    let at = nova.store.now()
+    let _ = try nova.store.update_automation_run(run.id, .Failed, run.thread_id, e.text(), .Some(at))
+    publish_automation_run(nova.protocol.AutomationRun { status: .Failed, error: e.text(), finished_at: .Some(at), ..run.clone() })
+}
+
+/// Stops the run's thread and marks the run as canceled.
+priv fn cancel_automation_run(c: Core, run_id: str) needs { Deps } fails { nova.store.Error } {
+    let run = nova.store.get_automation_run(run_id)?
+    if !run.thread_id.is_empty() {
+        // Before the stop, whose end of the run would otherwise be recorded over this one.
+        c.state.with { mut st => { let _ = st.crew.schedule.runs.remove(run.thread_id) } }
+        let _ = try stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: run.thread_id.clone(), teardown: true })
+    }
+    let at = nova.store.now()
+    nova.store.update_automation_run(run.id, .Canceled, run.thread_id, "canceled by user", .Some(at))?
+    publish_automation_run(nova.protocol.AutomationRun { status: .Canceled, error: "canceled by user", finished_at: .Some(at), ..run })
+}
+
+priv fn automation_run_ended(c: Core, thread_id: str, status: nova.protocol.RunStatus, error: str) needs { Deps } {
+    let taken = c.state.with { mut st => st.crew.schedule.runs.remove(thread_id) }
+    let .Some(mine) = taken else { return }
+    let at = nova.store.now()
+    let outcome: nova.protocol.AutomationRunStatus = match status { .Completed => .Succeeded, .Interrupted | .Aborted => .Canceled, _ => .Failed }
+    let _ = try nova.store.update_automation_run(mine.run_id, outcome, thread_id, error, .Some(at))
+    let _ = try nova.store.update_automation_schedule(mine.automation_id, next_scheduled(c, mine.automation_id), .Some(at), outcome.text())
+    if (try nova.store.get_automation_run(mine.run_id)) is .Ok(run) { publish_automation_run(run) }
+}
+
+priv fn publish_automation_run(run: nova.protocol.AutomationRun) needs { Deps } {
+    let scopes = nova.protocol.HintScopes { automation_id: run.automation_id.clone(), thread_id: run.thread_id.clone() }
+    hint(nova.protocol.TABLE_AUTOMATION_RUNS, .Update, run.id, scopes)
+    hint(nova.protocol.TABLE_AUTOMATIONS, .Update, run.automation_id, scopes)
+    send_delta(nova.protocol.DeltaEvent {
+        kind: .AutomationRun, thread_id: run.thread_id.clone(), timestamp: nova.store.now(), automation_run: .Some(nova.protocol.AutomationRunDelta { run: run.clone() }),
+    })
+}

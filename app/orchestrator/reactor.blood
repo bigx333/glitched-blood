@@ -1,15 +1,201 @@
-/// Wakes a captain or parent when its crew's runs end. Not ported yet: `captain_reactor.go` from
-/// `CaptainReactorConfig` on. Notifications themselves are in `notify.blood`.
+/// Wakes a captain or parent when its crew's runs end. Ports `captain_reactor.go` from
+/// `CaptainReactorConfig` on; notifications themselves are in `notify.blood`.
 namespace nova.orchestrator
+
+/// Ends of runs remembered, so that none is passed on twice.
+priv const MAX_TOLD: u64 = 4096
+
+/// News for one thread, sent together after [[CrewState.window_ms]].
+priv struct CrewBatch {
+    /// Its timer.
+    id: u64
+    target_id: str
+    /// The reports of the target's subagents, which the store keeps until they are delivered.
+    is_reports: bool = false
+    is_captain: bool = false
+    items: Vec<nova.server.engine.CrewCompletion> = []
+}
+
+/// Gathers news under a new timer. Ring the bell after.
+priv fn open_batch(c: Core, mut st: State, b: CrewBatch, clock: u64) {
+    let id = take_id(mut st)
+    // The timer's own id is what `drop_timer` takes, and the job has to name the batch by it.
+    st.timers.push(Timer { id, at: clock + st.crew.window_ms * 1_000_000, job: .Part(.Crew(.Flush(id))) })
+    st.crew.batches.push(CrewBatch { id, ..b.clone() })
+}
+
+priv fn flush_batch(c: Core, id: u64) needs { Deps } {
+    let taken = c.state.with { mut st =>
+        let i = st.crew.batches.find_index({ b => b.id == id }) ?? return Option<CrewBatch>.None
+        (try st.crew.batches.remove(i)).ok()
+    }
+    let .Some(b) = taken else { return }
+    if is_closed(c) { return }
+    if b.is_reports { deliver_subagent_reports(c, b.target_id); return }
+    // It may have been deleted or archived meanwhile.
+    let now = (try nova.store.get_thread(b.target_id)).ok()
+    let .Some(target) = now else { return }
+    if target.archived || target.archived_at.is_some() { return }
+    let _ = try deliver_notification(c, crew_batch(target.id, b.is_captain || target.kind == .Captain, b.items))
+}
+
+/// Passes the end of a crew thread's or legacy subagent's run on. A managed subagent's report comes
+/// from the store instead, and a stopped run is no news.
+priv fn reactor_run_ended(c: Core, thread_id: str, run_id: str, status: nova.protocol.RunStatus, error: str) needs { Deps } {
+    if !(status is .Completed | .Failed) || is_blank(thread_id) || is_closed(c) { return }
+    let found = (try nova.store.get_thread(trimmed(thread_id))).ok()
+    let .Some(child) = found else { return }
+    if child.subagent.is_some() { return }
+    let .Some((target_id, is_captain)) = told_thread(child) else { return }
+
+    // A run that a steer's follow-up turn reopened ends again later, and that answer is news too.
+    let end = trimmed(run_id)
+    if !end.is_empty() && (try nova.store.get_run(end)) is .Ok(run) && run.completed_at is .Some(at) { end = "${end}@${at.unix_nanos()}" }
+    if !end.is_empty() && !c.state.with({ mut st => tell_once(mut st.crew, end) }) { return }
+
+    let item = crew_completion(child, trimmed(run_id), status, error)
+    let clock = std.sys.Clock.now()
+    let opened = c.state.with { mut st =>
+        if st.closed { return false }
+        for b in mut st.crew.batches {
+            if b.target_id == target_id && !b.is_reports {
+                b.is_captain = b.is_captain || is_captain
+                b.items.push(item.clone())
+                return false
+            }
+        }
+        open_batch(c, mut st, CrewBatch { id: 0, target_id: target_id.clone(), is_captain, items: [item.clone()] }, clock)
+        true
+    }
+    if opened { ring(c) }
+}
+
+/// Whether nobody was told of this end of a run yet. They have been now.
+priv fn tell_once(mut s: CrewState, end: str) -> bool {
+    if s.told.contains(end) { return false }
+    if s.told.len() >= MAX_TOLD && s.told_order.pop_front() is .Some(oldest) { let _ = s.told.remove(oldest) }
+    let _ = s.told.insert(end.clone())
+    s.told_order.push_back(end.clone())
+    true
+}
+
+/// Who hears of the thread's runs, and whether as its captain. A fork or a side thread doesn't wake the
+/// ordinary thread it came from.
+priv fn told_thread(child: nova.protocol.Thread) -> Option<(str, bool)> needs { Deps } {
+    let captain = trimmed(child.captain_id)
+    let id = if captain.is_empty() { trimmed(child.parent_thread_id) } else { captain.clone() }
+    if id.is_empty() || id == child.id { return .None }
+    let found = (try nova.store.get_thread(id)).ok()
+    let .Some(t) = found else { return .None }
+    if t.archived || t.archived_at.is_some() { return .None }
+    let is_captain = !captain.is_empty() || t.kind == .Captain
+    if !is_captain && child.kind != .Subagent { return .None }
+    .Some((t.id.clone(), is_captain))
+}
 
 /// A finished run as its captain or parent hears of it.
 priv fn crew_completion(child: nova.protocol.Thread, run_id: str, status: nova.protocol.RunStatus, error: str) -> nova.server.engine.CrewCompletion needs { Deps } {
-    nova.server.engine.CrewCompletion { crew_thread_id: child.id.clone(), run_id: run_id.clone(), title: child.title.clone(), status: status.text(), error: error.clone() }
+    let why = first_chars(trimmed(error), MAX_SUMMARY_CHARS)
+    if status == .Failed && why.is_empty() && !run_id.is_empty() {
+        if (try nova.store.get_run(run_id)) is .Ok(run) { why = first_chars(trimmed(run.error), MAX_SUMMARY_CHARS) }
+    }
+    nova.server.engine.CrewCompletion {
+        crew_thread_id: child.id.clone(), run_id: run_id.clone(), title: first_of([trimmed(child.title), trimmed(child.code), child.id.clone()]),
+        code: trimmed(child.code), status: status.text(), branch: trimmed(child.branch), worktree_path: trimmed(child.worktree_path),
+        summary: last_reply(child.id, run_id), error: why,
+    }
+}
+
+/// The start of the run's last reply, else of the thread's.
+priv fn last_reply(thread_id: str, run_id: str) -> str needs { Deps } {
+    let page = (try nova.store.list_messages(nova.protocol.MessageListParams { thread_id: thread_id.clone(), limit: 25 })).ok() ?? nova.protocol.MessageListResult {}
+    let of_run: str = ""
+    let of_thread: str = ""
+    for m in page.messages.items {
+        if m.role != .Assistant || is_blank(m.text) { continue }
+        of_thread = trimmed(m.text)
+        if !run_id.is_empty() && m.run_id == run_id { of_run = of_thread.clone() }
+    }
+    first_chars(if of_run.is_empty() { of_thread } else { of_run }, MAX_SUMMARY_CHARS)
 }
 
 /// One notification for several finished runs.
-priv fn crew_batch(target_id: str, _is_captain: bool, items: Vec<nova.server.engine.CrewCompletion>) -> nova.server.engine.AgentNotification {
-    nova.server.engine.AgentNotification { target_thread_id: target_id.clone(), reports: items.clone() }
+priv fn crew_batch(target_id: str, is_captain: bool, items: Vec<nova.server.engine.CrewCompletion>) -> nova.server.engine.AgentNotification {
+    let wake_prompt = crew_wake_prompt(is_captain, items)
+    if items.len() == 1 { return single_completion(target_id, is_captain, items[0], wake_prompt) }
+    let noun = if is_captain { "crew" } else { "subagent" }
+    let failed: u64 = 0
+    let error: str = ""
+    let lines: Vec<str> = []
+    for it in items {
+        if it.status == "failed" {
+            failed += 1
+            if error.is_empty() { error = it.error.clone() }
+        }
+        let detail = first_chars(squeezed(first_of([it.error.clone(), it.summary.clone(), it.status.clone()])), 160)
+        lines.push("- ${it.title} (${it.crew_thread_id}) [${it.status}]: $detail")
+    }
+    let n = items.len()
+    let title = if failed == 0 { "$n $noun runs completed" } else if failed < n {
+        "$n $noun runs finished (${n - failed} completed, $failed failed)"
+    } else { "$failed $noun runs failed" }
+    let preview = first_chars(std.text.join(lines, "\n"), MAX_TOOL_PREVIEW)
+    nova.server.engine.AgentNotification {
+        target_thread_id: target_id.clone(), from_thread_id: if n == 0 { "" } else { items[0].crew_thread_id.clone() }, from_title: "$n $noun threads",
+        state: if failed > 0 { "failed" } else { "final" }, status: if failed > 0 { "failed" } else { "completed" }, title, preview: preview.clone(),
+        summary: preview, wake_prompt, delivery: "queue", error, reports: items.clone(),
+    }
 }
 
-priv fn reactor_run_ended(_c: Core, _thread_id: str, _run_id: str, _status: nova.protocol.RunStatus, _error: str) needs { Deps } {}
+priv fn single_completion(target_id: str, is_captain: bool, it: nova.server.engine.CrewCompletion, wake_prompt: str) -> nova.server.engine.AgentNotification {
+    let noun = if is_captain { "Crew" } else { "Subagent" }
+    let failed = it.status == "failed"
+    let preview = it.summary.clone()
+    if failed && !it.error.is_empty() {
+        preview = if !preview.is_empty() && !preview.contains(it.error) { "Error: ${it.error}\n$preview" } else { it.error.clone() }
+    }
+    if preview.is_empty() { preview = "$noun thread ${it.title} (${it.crew_thread_id}) finished with status ${it.status}." }
+    preview = first_chars(preview, MAX_SUMMARY_CHARS)
+    nova.server.engine.AgentNotification {
+        target_thread_id: target_id.clone(), from_thread_id: it.crew_thread_id.clone(), from_title: it.title.clone(), state: if failed { "failed" } else { "final" },
+        status: it.status.clone(), title: "$noun ${it.status}: ${it.title}", preview: preview.clone(), summary: preview, wake_prompt: wake_prompt.clone(), delivery: "queue",
+        branch: it.branch.clone(), worktree_path: it.worktree_path.clone(), error: it.error.clone(), source_run_id: it.run_id.clone(), reports: [it.clone()],
+    }
+}
+
+priv const CREW_NEXT_STEPS: str = "Verify claims against PR checks, overview/comments, or crew_read before reporting; update affected issues and NOTES.md, then decide next steps."
+priv const SUBAGENT_NEXT_STEPS: str = "Review the report (use `subagent_read` for full history or `subagent_diff` to inspect `fresh` worktree changes), send follow-up revisions with `subagent_message` if needed, or integrate and report the result."
+
+/// What the woken agent reads.
+priv fn crew_wake_prompt(is_captain: bool, items: Vec<nova.server.engine.CrewCompletion>) -> str {
+    let label = if is_captain { "Crew" } else { "Subagent" }
+    let noun = if is_captain { "crew" } else { "subagent" }
+    let out: str = "[$label completion notification]\n"
+    out.push(if items.len() == 1 { "A $noun thread finished its run:\n" } else { "${items.len()} $noun threads finished their runs:\n" })
+    for it in items {
+        out.push("\n- $label: ${it.title}")
+        if !it.code.is_empty() && it.code != it.title { out.push(" [${it.code}]") }
+        out.push(" (${it.crew_thread_id})\n  Status: ${it.status}\n")
+        if !it.run_id.is_empty() { out.push("  Run: ${it.run_id}\n") }
+        if !it.branch.is_empty() { out.push("  Branch: ${it.branch}\n") }
+        if !it.worktree_path.is_empty() { out.push("  Worktree: ${it.worktree_path}\n") }
+        if !it.error.is_empty() { out.push("  Error: ${it.error}\n") }
+        if !it.summary.is_empty() { out.push("  Summary: ${it.summary}\n") }
+    }
+    out.push("\n")
+    out.push(if is_captain { CREW_NEXT_STEPS } else { SUBAGENT_NEXT_STEPS })
+    out
+}
+
+/// `s` with each run of ASCII white space as one space, as Go's `\s+`. [[one_line]] also takes other
+/// white space.
+priv fn squeezed(s: str) -> str {
+    let out: str = ""
+    let in_space = false
+    for ch in trimmed(s).chars() {
+        let space = ch == ' ' || (ch >= 9 && ch <= 13 && ch != 11)
+        if !space { out.push_char(ch) } else if !in_space { out.push(" ") }
+        in_space = space
+    }
+    out
+}

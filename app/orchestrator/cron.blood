@@ -1,0 +1,333 @@
+/// Cron expressions as the original's library (`robfig/cron/v3`) reads them, with its error texts:
+/// five fields or a descriptor such as `@daily` or `@every 1h30m`, after an optional `CRON_TZ=<zone> `.
+/// `pkg/schedule` isn't used because it differs: it refuses `?`, `@every` and dates that never come,
+/// takes 7 for Sunday, and treats a step such as `*/2` in a day field as "every day".
+namespace nova.orchestrator
+
+priv struct CronError { message: str }
+
+/// Where a schedule's hours and days are counted.
+priv enum CronZone {
+    Utc
+    /// The machine's own.
+    Local
+    Named(time.TimeZone)
+}
+
+priv struct CronSchedule {
+    /// Bits of the values that match. [[CRON_STAR]] marks a day field that was `*` or `?`.
+    minute: u64 = 0
+    hour: u64 = 0
+    day: u64 = 0
+    month: u64 = 0
+    weekday: u64 = 0
+    zone: CronZone = .Local
+    /// Seconds between runs for `@every`, else 0.
+    every: i64 = 0
+}
+
+priv const CRON_STAR: u64 = 0x8000_0000_0000_0000
+
+priv struct CronField {
+    min: u64
+    max: u64
+    /// The names of the values from `min` on.
+    names: Vec<str> = []
+}
+
+priv fn cron_minutes() -> CronField { CronField { min: 0, max: 59 } }
+priv fn cron_hours() -> CronField { CronField { min: 0, max: 23 } }
+priv fn cron_days() -> CronField { CronField { min: 1, max: 31 } }
+priv fn cron_months() -> CronField {
+    CronField { min: 1, max: 12, names: ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"] }
+}
+priv fn cron_weekdays() -> CronField { CronField { min: 0, max: 6, names: ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] } }
+
+priv fn cron_error(message: str) -> CronError { CronError { message: message.clone() } }
+
+// --- Reading ---
+
+priv fn parse_cron(given: str) -> CronSchedule needs { std.sys.Fs } fails { CronError } {
+    if given.is_empty() { fail cron_error("empty spec string") }
+    let spec = given.clone()
+    let zone: CronZone = .Local
+    if spec.starts_with("TZ=") || spec.starts_with("CRON_TZ=") {
+        let eq = spec.find("=") ?? 0
+        // The original crashes on a zone without a schedule after it.
+        let space = spec.find(" ") ?? fail cron_error("expected exactly 5 fields, found 0: []")
+        let name: str = spec[eq + 1..space].clone()
+        zone = load_zone(name) catch { e => fail cron_error("provided bad location $name: ${e.message}") }
+        spec = trimmed(spec[space..])
+    }
+    if spec.starts_with("@") { return CronSchedule { zone, ..cron_descriptor(spec)? } }
+    let fields = cron_words(spec)
+    if fields.len() != 5 { fail cron_error("expected exactly 5 fields, found ${fields.len()}: [${std.text.join(fields, " ")}]") }
+    CronSchedule {
+        minute: cron_field(fields[0], cron_minutes())?,
+        hour: cron_field(fields[1], cron_hours())?,
+        day: cron_field(fields[2], cron_days())?,
+        month: cron_field(fields[3], cron_months())?,
+        weekday: cron_field(fields[4], cron_weekdays())?,
+        zone,
+    }
+}
+
+/// Go's `strings.Fields`.
+priv fn cron_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: str = ""
+    for ch in s.chars() {
+        if !nova.protocol.is_space(ch) { word.push_char(ch); continue }
+        if !word.is_empty() { out.push(word.clone()) }
+        word = ""
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+priv fn cron_descriptor(s: str) -> CronSchedule fails { CronError } {
+    let day = cron_all(cron_days())
+    let month = cron_all(cron_months())
+    let weekday = cron_all(cron_weekdays())
+    match s {
+        "@yearly" | "@annually" => CronSchedule { minute: 1, hour: 1, day: 2, month: 2, weekday },
+        "@monthly" => CronSchedule { minute: 1, hour: 1, day: 2, month, weekday },
+        "@weekly" => CronSchedule { minute: 1, hour: 1, day, month, weekday: 1 },
+        "@daily" | "@midnight" => CronSchedule { minute: 1, hour: 1, day, month, weekday },
+        "@hourly" => CronSchedule { minute: 1, hour: cron_all(cron_hours()), day, month, weekday },
+        _ => {
+            if !s.starts_with("@every ") { fail cron_error("unrecognized descriptor: $s") }
+            let ns = go_duration(s[7..].clone()) catch { e => fail cron_error("failed to parse duration $s: ${e.message}") }
+            CronSchedule { every: std.num.max<i64>(ns / 1_000_000_000, 1) }
+        },
+    }
+}
+
+priv fn cron_all(f: CronField) -> u64 { cron_bits(f.min, f.max, 1) | CRON_STAR }
+
+priv fn cron_bits(from: u64, to: u64, step: u64) -> u64 {
+    let out: u64 = 0
+    let one: u64 = 1
+    for i in from..=to { if (i - from) % step == 0 { out |= one << i } }
+    out
+}
+
+/// The bits of a comma-separated list of ranges.
+priv fn cron_field(text: str, f: CronField) -> u64 fails { CronError } {
+    let out: u64 = 0
+    for part in text.split(",") { if !part.is_empty() { out |= cron_range(part, f)? } }
+    out
+}
+
+priv fn cron_range(text: str, f: CronField) -> u64 fails { CronError } {
+    let halves = text.split("/")
+    let ends = halves[0].split("-")
+    let from = f.min
+    let to = f.max
+    let star = ends[0] == "*" || ends[0] == "?"
+    if !star {
+        from = cron_value(ends[0], f)?
+        match ends.len() {
+            1 => to = from,
+            2 => to = cron_value(ends[1], f)?,
+            _ => fail cron_error("too many hyphens: $text"),
+        }
+    }
+    let step: u64 = 1
+    match halves.len() {
+        1 => (),
+        2 => {
+            step = cron_number(halves[1])?
+            // `N/step` runs from N to the end.
+            if ends.len() == 1 { to = f.max }
+            if step > 1 { star = false }
+        },
+        _ => fail cron_error("too many slashes: $text"),
+    }
+    if from < f.min { fail cron_error("beginning of range ($from) below minimum (${f.min}): $text") }
+    if to > f.max { fail cron_error("end of range ($to) above maximum (${f.max}): $text") }
+    if from > to { fail cron_error("beginning of range ($from) beyond end of range ($to): $text") }
+    if step == 0 { fail cron_error("step of range should be a positive number: $text") }
+    cron_bits(from, to, step) | (if star { CRON_STAR } else { 0 })
+}
+
+priv fn cron_value(text: str, f: CronField) -> u64 fails { CronError } {
+    let name = std.text.lower(text)
+    for i in 0..f.names.len() { if f.names[i] == name { return f.min + i } }
+    cron_number(text)?
+}
+
+priv fn cron_number(text: str) -> u64 fails { CronError } {
+    let n = std.text.parse_i64(text) catch {
+        std.Overflow { .. } => fail cron_error("failed to parse int from $text: strconv.Atoi: parsing ${nova.protocol.go_quoted(text)}: value out of range"),
+        std.Malformed { .. } => fail cron_error("failed to parse int from $text: strconv.Atoi: parsing ${nova.protocol.go_quoted(text)}: invalid syntax"),
+    }
+    if n < 0 { fail cron_error("negative number ($n) not allowed: $text") }
+    n.to_u64()
+}
+
+/// Go's `time.ParseDuration`, in nanoseconds.
+priv fn go_duration(text: str) -> i64 fails { CronError } {
+    let s: [u8] = text
+    let quoted = nova.protocol.go_quoted(text)
+    let invalid = "time: invalid duration $quoted"
+    let at: u64 = if s.len() > 0 && (s[0] == '-' || s[0] == '+') { 1 } else { 0 }
+    let is_negative = at == 1 && s[0] == '-'
+    if at + 1 == s.len() && s[at] == '0' { return 0 }
+    if at == s.len() { fail cron_error(invalid) }
+    let total: f64 = 0.0
+    while at < s.len() {
+        let start = at
+        let digits: u64 = 0
+        let points: u64 = 0
+        while at < s.len() && (std.text.is_ascii_digit(s[at]) || (s[at] == '.' && points == 0)) {
+            if s[at] == '.' { points += 1 } else { digits += 1 }
+            at += 1
+        }
+        if digits == 0 { fail cron_error(invalid) }
+        let number: str = "0${text[start..at].clone()}"
+        if number.ends_with(".") { number.push("0") }
+        let amount = std.num.parse_f64(number) ?? fail cron_error(invalid)
+        let unit_at = at
+        while at < s.len() && s[at] != '.' && !std.text.is_ascii_digit(s[at]) { at += 1 }
+        if at == unit_at { fail cron_error("time: missing unit in duration $quoted") }
+        let unit: str = text[unit_at..at].clone()
+        total += amount * match unit {
+            "ns" => 1.0,
+            "us" | "µs" | "μs" => 1e3,
+            "ms" => 1e6,
+            "s" => 1e9,
+            "m" => 60e9,
+            "h" => 3600e9,
+            _ => fail cron_error("time: unknown unit ${nova.protocol.go_quoted(unit)} in duration $quoted"),
+        }
+    }
+    if total >= 9.223372036854775e18 { fail cron_error(invalid) }
+    let ns = total.to_i64()
+    if is_negative { 0 - ns } else { ns }
+}
+
+priv const ZONE_DIRS: [str; 4] = ["/usr/share/zoneinfo", "/usr/share/lib/zoneinfo", "/usr/lib/locale/TZ", "/etc/zoneinfo"]
+
+/// Go's `time.LoadLocation`. Unlike `time.load_system`, this follows links, which some systems use for
+/// zones with two names.
+priv fn load_zone(name: str) -> CronZone needs { std.sys.Fs } fails { CronError } {
+    if name is "" | "UTC" { return .Utc }
+    if name == "Local" { return .Local }
+    if name.contains("..") || name.starts_with("/") || name.starts_with("\\") { fail cron_error("time: invalid location name") }
+    let why: str = ""
+    for dir in ZONE_DIRS {
+        let raw = try std.sys.Fs.read(std.path.join(dir, name))
+        match raw {
+            .Ok(bytes) => {
+                if (try time.TimeZone.parse(bytes)) is .Ok(zone) { return .Named(zone.clone()) }
+                if why.is_empty() { why = "malformed time zone information" }
+            },
+            .Err(e) => if !(e.kind is .NotFound) && why.is_empty() { why = std.text.lower(e.kind.message()) },
+        }
+    }
+    fail cron_error(if why.is_empty() { "unknown time zone $name" } else { why })
+}
+
+// --- The next run ---
+
+/// A moment on a zone's clocks.
+@derive(Copy)
+priv struct ZoneTime {
+    date: std.time.Date
+    hour: u64
+    minute: u64
+    second: u64
+}
+
+priv fn zone_offset(z: CronZone, at: i64) -> i64 needs { std.sys.Clock } {
+    match z {
+        .Utc => 0,
+        .Named(zone) => zone.offset_at(at).offset_secs.to_i64(),
+        .Local => {
+            let there = try std.time.local(std.time.Timestamp { ns: at * 1_000_000_000 })
+            let .Ok(dt) = there else { return 0 }
+            std.time.days_from_civil(dt.date) * 86_400 + dt.time.hour.to_i64() * 3600 + dt.time.minute.to_i64() * 60 + dt.time.second.to_i64() - at
+        },
+    }
+}
+
+priv fn zone_time(z: CronZone, at: i64) -> ZoneTime needs { std.sys.Clock } {
+    let local = at + zone_offset(z, at)
+    let secs = std.i64.rem_floor(local, 86_400).to_u64()
+    ZoneTime { date: std.time.civil_from_days(std.i64.div_floor(local, 86_400)), hour: secs / 3600, minute: secs / 60 % 60, second: secs % 60 }
+}
+
+/// When a zone's clocks show `secs` after the start of `day`, a day since 1970. A time they skip or show
+/// twice is resolved like Go's `time.Date`.
+priv fn zone_moment(z: CronZone, day: i64, secs: i64) -> i64 needs { std.sys.Clock } {
+    let local = day * 86_400 + secs
+    let first = zone_offset(z, local)
+    if first == 0 { local } else { local - zone_offset(z, local - first) }
+}
+
+priv fn has_bit(bits: u64, n: u64) -> bool { (bits >> n) & 1 == 1 }
+
+priv fn day_matches(s: CronSchedule, d: std.time.Date) -> bool {
+    let day = has_bit(s.day, d.day.to_u64())
+    let weekday = has_bit(s.weekday, std.i64.rem_floor(std.time.days_from_civil(d) + 4, 7).to_u64())
+    if (s.day | s.weekday) & CRON_STAR != 0 { day && weekday } else { day || weekday }
+}
+
+/// The first run after `now`, in UTC. Nothing if there is none within five years.
+priv fn next_run(s: CronSchedule, now: nova.protocol.Time) -> Option<nova.protocol.Time> needs { std.sys.Clock } {
+    if s.every > 0 { return .Some(nova.protocol.Time.from_unix(now.secs + s.every)) }
+    if s.minute == 0 || s.hour == 0 || s.month == 0 { return .None }
+    let z: view CronZone = s.zone
+    let at = now.secs + 1
+    let t = zone_time(z, at)
+    let last_year = t.date.year + 5
+    // Whether `at` was moved. Until then its smaller units are those of `now`.
+    let moved = false
+    loop {
+        if t.date.year > last_year { return .None }
+        let wrapped = false
+        while !has_bit(s.month, t.date.month.to_u64()) {
+            let first = std.time.days_from_civil(t.date) - t.date.day.to_i64() + 1
+            if !moved { at = zone_moment(z, first, 0); moved = true; t = zone_time(z, at) }
+            let clock = (t.hour * 3600 + t.minute * 60 + t.second).to_i64()
+            at = zone_moment(z, std.time.days_from_civil(std.time.add_months(t.date, 1)), clock)
+            t = zone_time(z, at)
+            if t.date.month == 1 { wrapped = true; break }
+        }
+        if wrapped { continue }
+        while !day_matches(s, t.date) {
+            if !moved { at = zone_moment(z, std.time.days_from_civil(t.date), 0); moved = true; t = zone_time(z, at) }
+            let clock = (t.hour * 3600 + t.minute * 60 + t.second).to_i64()
+            let next = zone_moment(z, std.time.days_from_civil(t.date) + 1, clock)
+            // Samoa had no 30 December 2011. There the original never comes back.
+            at = if next > at { next } else { at + 86_400 }
+            t = zone_time(z, at)
+            // Where the clocks change at midnight, the day may begin at 1:00, or this was 23:00 before.
+            if t.hour != 0 {
+                at += if t.hour > 12 { (24 - t.hour).to_i64() * 3600 } else { 0 - t.hour.to_i64() * 3600 }
+                t = zone_time(z, at)
+            }
+            if t.date.day == 1 { wrapped = true; break }
+        }
+        if wrapped { continue }
+        while !has_bit(s.hour, t.hour) {
+            if !moved { at = zone_moment(z, std.time.days_from_civil(t.date), t.hour.to_i64() * 3600); moved = true }
+            at += 3600
+            t = zone_time(z, at)
+            if t.hour == 0 { wrapped = true; break }
+        }
+        if wrapped { continue }
+        while !has_bit(s.minute, t.minute) {
+            if !moved { at -= std.i64.rem_floor(at, 60); moved = true }
+            at += 60
+            t = zone_time(z, at)
+            if t.minute == 0 { wrapped = true; break }
+        }
+        if wrapped { continue }
+        if t.second == 0 { return .Some(nova.protocol.Time.from_unix(at)) }
+        moved = true
+        at += (60 - t.second).to_i64()
+        t = zone_time(z, at)
+    }
+}
