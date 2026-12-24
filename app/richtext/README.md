@@ -1,6 +1,9 @@
 # nova.richtext
 
-Markdown, code highlighting, the block editor's model and Mermaid, up to the point of drawing. Ported from `internal/ui/markdown`, `internal/ui/blockedit`, `internal/ui/mermaid`, and MyGo's Markdown parser and `ui/syntax`. It draws nothing and knows no colors: a view walks a list of parts and takes colors, icons and spacing from `app/theme`.
+Markdown, code highlighting, the block editor's model and Mermaid, and the views that draw them. Ported from `internal/ui/markdown`, `internal/ui/blockedit`, `internal/ui/mermaid`, and MyGo's Markdown parser and `ui/syntax`. Two packages:
+
+- **`nova.richtext`** (this directory) is the model. It draws nothing, knows no colors and needs no native code.
+- **`nova.richtext.draw`** (`draw/`) draws it. Most code only needs this one: see [Drawing](#drawing).
 
 | Directory | What |
 |---|---|
@@ -9,8 +12,55 @@ Markdown, code highlighting, the block editor's model and Mermaid, up to the poi
 | `view/` | `Markdown`: the parts to draw, reveal, links, copying |
 | `draft/` | `Draft`: the composer's text, code blocks, undo, paste |
 | `diagram/` | Mermaid flowcharts and their cache |
+| `draw/` | The Markdown view, the block editor and diagrams, as a package of its own |
 
 All offsets are bytes of UTF-8 (the original counts runes in places). `NIL` means none.
+
+## Drawing
+
+Once per window, after `nova.theme.install_fonts`: `nova.richtext.draw.install_fonts(mut sh, "<repo>/app/richtext/draw/fonts")`.
+
+Both views work the same way. You keep a state, `draw` turns input into the view's events, you wrap them in your message and give them back to `on`, and `on` returns what the view wants of the app. The views read no clipboard, open no menus and load nothing.
+
+### A Markdown text
+
+```blood
+let skin = Skin.chat(palette)                 // or Skin.chat(palette, true) for the user's, Skin.page(palette)
+let reader = Reader.of(Options { look: chat_look() }, mut highlighter, resolver, text)   // page_look() for a page
+
+reader.draw(mut v, "text", skin, media, look, View { width: 720.0 }) { ev => .Reader(id, ev.clone()) }
+
+// in `on`:
+if reader.on(ev, media, now_ns) is .Some(ask) { … }
+let wait = reader.tick_in()
+if wait > 0 { cmds.after(std.time.nanos(wait), .Reader(id, .Tick)) }
+```
+
+`Ask` is one of `Open` (a link), `Copy` (text, HTML and Markdown), `CopyText`, `Menu`, `ScrollTo`, `ScrollBy`, `Widget`, `Run`, `Expand`, `Check`. For a menu, `reader.menu()` has the items as data.
+
+- **Streaming:** append to `reader.text` and call `reader.text.update(…)`, as under [Showing Markdown](#showing-markdown).
+- **Images, diagrams and pills** live in a `Media`, one per window. `media.wanted(reader.text, mut wants)` says what to load; answer with `put_picture` and `put_diagram`. Render diagrams in a job, with `LabelMeasure {}`. `put_pill` sets how a link shown as a widget looks.
+- **Lay out ahead of drawing.** After an update, call `reader.lay_out(skin, media, width) { t, f => host_width(host, t, f) }` from the window's loop. Then drawing measures almost nothing, and `reader.page.height` is the row's height. Without it `draw` lays the text out on every frame, through `pkg/ui`'s cache of 1,024 widths: fine for a short page, not for a chat.
+
+In a virtual list:
+
+- Set `View.top` and `View.bottom` to the part of the text that shows. `ListAt.top` is the *anchor* row's top: subtract the heights of rows `first..anchor` to get the first row's.
+- Set `View.list`, and scroll the list on `Ask.ScrollBy`: `pkg/ui` gives a wheel event only to the innermost handler.
+
+### The editor
+
+```blood
+let editor = Editor.new(markdown)
+editor.draw(mut v, "editor", "Message", "Ask anything", EditorLook.new(palette), look, EditorView { width: 480.0 }) { ev => .Editor(ev.clone()) }
+```
+
+It is as high as its text, from 2 to 10 lines, then scrolls. `on` returns `Submit`, `Copy`, `Paste` (read the clipboard, then call `paste`), `Menu`, `PickLanguage` (list `code_languages`, then call `set_language`) or `Changed`. `tick_in` works as above, with `editor.event(.Tick)`. Keys it has no use for go on to the app's shortcuts. `set_inks` colors the text typed.
+
+**Input methods on the Mac:** keys reach them, dead keys included, only while the window has an IME cursor, and `pkg/ui` sets one for its own fields alone. From the window's loop, after `editor.lay_out(…)`, pass `editor.ime_cursor(…)` to `ui.WindowHost.set_ime_cursor`.
+
+### How it works
+
+`page.blood` and `editor.blood` place everything in a pure step (`Page`, `Spread`) that takes a function measuring text. `view.blood` and `editor_view.blood` paint the result flat on one node. Only controls, pictures, wide blocks and names for screen readers have nodes. `lines.blood` breaks lines as Core Text does for the original.
 
 ## Showing Markdown
 
@@ -80,7 +130,7 @@ Quotes and lists nest at most 100 deep, as in the original, whatever the text.
 
 A `Place` is a part's index and a byte of its text. `Selection.between(a, b)` orders two of them, `m.select_all()` takes everything, and `m.text_len(part)` is `NIL` for parts without text. Indexes hold until the next `update`. Copy with `copy_text`, `copy_markdown` and `copy_html`; put the text and the HTML on the clipboard together.
 
-## The editor
+## The editor's model
 
 `Draft` holds paragraphs, the selection and the history. The view shapes `paragraphs()`, draws `blocks()` (prose, or a code block with its language) and sends it the keys:
 
@@ -95,11 +145,11 @@ A `Place` is a part's index and a byte of its text. `Selection.between(a, b)` or
 | Copy, cut, paste | `selected_markdown()`, `cut()`, `paste(markdown)` |
 | Double click | `word_at(at)`, then `select` |
 
-`markdown()` is what is sent and saved, `reset(markdown)` loads a draft without history, and `version()` changes with the text. Moving the caret between rows and showing an input method's composition need the layout, so they are the view's; commit a composition with `replace_range`.
+`markdown()` is what is sent and saved, `reset(markdown)` loads a draft without history, and `version()` changes with the text. Moving the caret between rows and showing a composition need the layout, so `draw/` does them.
 
-## Mermaid
+## Mermaid's model
 
-A `Code` part whose language `is_mermaid`:
+`draw/` does this for a `Code` part whose language `is_mermaid`:
 
 1. While `code.open`, show its source. Half a diagram never shows an error.
 2. Then make its key: `diagram_key(source, colors, day)`, the day being the local calendar day.
@@ -110,11 +160,11 @@ A `Code` part whose language `is_mermaid`:
 
 ## Checking it
 
-`blood test app/richtext`. The cases in `testdata/` were recorded from the Go code:
+`tools/blood test app/richtext`, and the gallery's `rich-*` and `editor-*` scenes. The cases in `testdata/` were recorded from the Go code:
 
 - `markdown_cases.json`: 872 documents and MyGo's HTML for them, from its parser's tests.
 - `token_cases.json`: tokens in 25 languages, from MyGo's highlighter tests.
 
 `tables/` and `syntax/rules.blood` are generated from Go's Unicode tables and MyGo's language definitions. Don't edit them by hand.
 
-The parser, highlighter and Markdown view are ports of MyGo's code, under its license: see `LICENSE`.
+The parser, highlighter and Markdown view are ports of MyGo's code, under its license: see `LICENSE`. The alert icons in `draw/icons` are GitHub's Octicons (MIT). `draw/fonts/RichIcons.ttf` holds those icons, made by a copy of `app/theme/tools/iconfont.swift` with other font names.
