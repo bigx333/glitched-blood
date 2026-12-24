@@ -1,0 +1,196 @@
+/// What the app does around its window: the menu bar and status item, links, coming to the front, the
+/// window's place, and the question before quitting.
+namespace nova.desktop
+
+/// Asks the user what to do with the runs of these threads, then quits or not.
+priv struct QuitAsked { threads: Vec<str>, hub_epoch: u64 }
+
+/// What the window has other threads do for it: [[keep_house]] and [[mind_link]].
+pub shareable service House {
+    priv fn ask_to_quit(move q: QuitAsked)
+    /// The next question, waiting for one until the time is over. `.Err` once closed.
+    priv fn asked(wait_ns: u64) -> Result<Option<QuitAsked>, ()>
+    /// The computer may have slept.
+    priv fn check_link()
+    /// Waits for that. False once closed.
+    priv fn link_due() -> bool
+    /// The window may close now.
+    priv fn let_go()
+    priv fn may_go() -> bool
+    /// The user has the app leave runs going without asking. Set from the saved settings.
+    fn set_keeps_running(on: bool)
+    fn keeps_running() -> bool
+    fn close()
+}
+
+priv fn drop_questions(move c: std.sync.Channel<QuitAsked>) { std.sync.Channel.release(move c) }
+priv fn drop_checks(move c: std.sync.Channel<u8>) { std.sync.Channel.release(move c) }
+
+pub layer House.Live(): House {
+    let questions: std.sync.Channel<QuitAsked> = std.sync.Channel.unbounded<QuitAsked>()
+    defer drop_questions(move questions)
+    let checks: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1)
+    defer drop_checks(move checks)
+    let go: Atomic<bool> = Atomic.new(false)
+    let keep: Atomic<bool> = Atomic.new(false)
+
+    fn ask_to_quit(move q: QuitAsked) { let _ = questions.try_send(move q) }
+    fn check_link() { let _ = checks.try_send(0) }
+    fn link_due() -> bool { (try checks.recv()) is .Ok(_) }
+    fn asked(wait_ns: u64) -> Result<Option<QuitAsked>, ()> {
+        match questions.recv_timeout(wait_ns) {
+            .Ok(q) => .Ok(.Some(QuitAsked { threads: q.threads.clone(), hub_epoch: q.hub_epoch })),
+            .Err(.Timeout) => .Ok(.None),
+            .Err(_) => .Err(()),
+        }
+    }
+    fn let_go() { go.store(true, .Release) }
+    fn may_go() -> bool { go.load(.Acquire) }
+    fn set_keeps_running(on: bool) { keep.store(on, .Release) }
+    fn keeps_running() -> bool { keep.load(.Acquire) }
+    fn close() {
+        questions.close()
+        checks.close()
+    }
+}
+
+/// Wakes the window's loop, so that [[Around]] looks again.
+priv fn wake() needs { nova.ui.window.Post } { nova.ui.window.Post.send(.Frame, 0, true) }
+
+priv const ROUND_NS: u64 = 2_000_000_000
+
+/// Checks the connection when the window asks for it. Returns once the house is closed.
+priv fn mind_link() needs { House, nova.hub.Manager } { while House.link_due() { nova.hub.Manager.check_link() } }
+
+/// Asks before quitting, and every two seconds does what nobody asks for: noticing that the Mac turned
+/// dark, and removing copies whose time is over. Returns once the house is closed.
+pub fn keep_house() needs { House, Mac, Copies, nova.ui.backend.Link, nova.ui.backend.Desk, nova.ui.window.Post, std.sys.Clock } {
+    let look = nova.ui.backend.Desk.system_look()
+    loop {
+        match move House.asked(ROUND_NS) {
+            .Err(_) => break,
+            .Ok(.Some(q)) => ask_to_quit(q.threads, q.hub_epoch),
+            .Ok(.None) => {
+                Copies.clear(false)
+                let now = nova.ui.backend.Desk.system_look()
+                if now != look {
+                    look = now
+                    nova.ui.window.Post.send(.Look(now), 0, true)
+                }
+            },
+        }
+    }
+    Copies.clear(true)
+}
+
+/// "Quit & Stop", "Keep Running in Background" or "Cancel".
+priv fn ask_to_quit(threads: Vec<str>, hub_epoch: u64) needs { House, Mac, nova.ui.backend.Link, nova.ui.window.Post, std.sys.Clock } {
+    let n = threads.len()
+    let what = if n == 1 { "1 active agent run is still in progress." } else { "$n active agent runs are still in progress." }
+    let answer = Mac.ask(what, "Stop running agents before quitting, or leave the local daemon running in the background?", "Quit & Stop\nKeep Running in Background\nCancel", "Always keep running in background")
+    match answer & 15 {
+        0 => {
+            // Five seconds for all of them together
+            let end = std.sys.Clock.now() + 5_000_000_000
+            for id in threads {
+                let now = std.sys.Clock.now()
+                if now >= end { break }
+                let p = nova.protocol.ThreadStopParams { thread_id: id.clone(), teardown: true }
+                let _ = try nova.ui.backend.Link.call_on(hub_epoch, nova.protocol.METHOD_THREAD_STOP, nova.protocol.RawJson.of(p), std.time.nanos(end - now))
+            }
+        },
+        1 => if answer & 16 != 0 { House.set_keeps_running(true) },
+        _ => return,
+    }
+    House.let_go()
+    wake()
+}
+
+/// What [[Around]] remembers between turns.
+priv struct Memory {
+    placement: Placement = Placement {}
+    /// What the status item was made from
+    face: Option<TrayFace> = .None
+    seen: u64 = 0
+}
+
+priv fn new_memory(placement: Option<Placement>) -> std.sync.Mutex<Memory> { std.sync.Mutex.new<Memory>(Memory { placement: placement ?? Placement {} }) }
+
+/// Keeps for the next start what the window looked like.
+pub service Closing { fn save(app: nova.ui.state.AppState) }
+
+/// The program around the window. `dir` is where its settings are kept.
+pub layer AppAround(dir: str, placement: Option<Placement>): nova.ui.window.Around, Closing
+    needs { House, Mac, ui.AppHost, std.sys.Fs, std.sys.Random }
+{
+    let memory: std.sync.Mutex<Memory> = new_memory(placement)
+
+    fn save(app: nova.ui.state.AppState) {
+        save_shell(app, House.keeps_running(), dir)
+        let at = memory.with { mut m => m.placement }
+        if at.width > 0 { save_placement(at, dir) }
+    }
+    fn wake_fd() -> i32 { ui.app_event_fd() }
+    fn opened(mut _r: nova.ui.window.Root, _handle: u64) {
+        let _ = ui.set_app_menu(app_menu())
+        Mac.hear_quits()
+        let _ = ui.activate_app()
+    }
+    fn step(mut r: nova.ui.window.Root) -> nova.ui.window.Turn { memory.with { mut m => turn(mut r, mut m) } }
+    fn may_close(mut r: nova.ui.window.Root) -> bool {
+        // At a logout the user has decided already; the original doesn't ask then either.
+        if Mac.session_ends() != 0 || House.keeps_running() { return true }
+        let threads = running_threads(r.app)
+        if threads.is_empty() { return true }
+        House.ask_to_quit(QuitAsked { threads, hub_epoch: r.app.hub_epoch })
+        false
+    }
+}
+
+priv fn turn(mut r: nova.ui.window.Root, mut m: Memory) -> nova.ui.window.Turn needs { House, Mac, ui.AppHost } {
+    if House.may_go() { return .Quit }
+    let changed = false
+    while ui.next_app_event() is .Some(e) {
+        match e {
+            .Menu { id } => {
+                changed = true
+                match pick_item(mut r.app, id) {
+                    .Nothing => {},
+                    .Show => Mac.show(),
+                    .Quit => r.closing = true,
+                }
+            },
+            .OpenUrl { url } => if read_link(url) is .Some(l) {
+                changed = true
+                l.open(mut r.app)
+                Mac.show()
+            },
+            .SecondInstance { args } => {
+                for a in args { if is_link(a) && read_link(a) is .Some(l) { l.open(mut r.app) } }
+                changed = true
+                Mac.show()
+            },
+            .Active { on } => if on { House.check_link() },
+            .Frame { frame, .. } => m.placement = placed(m.placement, frame, Mac.screen_height()),
+            _ => {},
+        }
+    }
+    let seen = r.app.rev([.Threads, .Messages])
+    if m.face is .None || seen != m.seen {
+        m.seen = seen
+        let face = tray_face(r.app)
+        if m.face != Option.Some(face.clone()) {
+            let _ = ui.set_tray(.Some(tray_of(face)))
+            m.face = .Some(face)
+        }
+    }
+    if changed { .Changed } else { .Same }
+}
+
+/// The place to remember. A window that is zoomed or fills the screen keeps the place it goes back to.
+priv fn placed(before: Placement, f: ui.WindowFrame, screen_height: f64) -> Placement {
+    if f.zoomed || f.full_screen { return Placement { maximized: f.zoomed && !f.full_screen, full_screen: f.full_screen, ..before } }
+    Placement { x: near(f.x.to_f64()), y: near(screen_height - f.y.to_f64() - f.h.to_f64()), width: near(f.w.to_f64()), height: near(f.h.to_f64()) }
+}
+
+priv fn near(v: f64) -> i64 { std.f64.round(v).to_i64() }

@@ -86,6 +86,9 @@ priv struct Core {
     daemon: std.sync.Mutex<nova.lifecycle.DaemonManager>,
     /// Sessions for [[Manager.serve]] to run
     sessions: std.sync.Channel<std.sync.Shared<Session>>,
+    /// Set once the app quits; `opening` is the session it may still be waiting for.
+    closing: std.sync.WaitFlag,
+    opening: std.sync.Mutex<Option<std.sync.Shared<Session>>>,
 }
 
 priv fn core_new(move o: Options) -> std.sync.Shared<Core> {
@@ -96,15 +99,19 @@ priv fn core_new(move o: Options) -> std.sync.Shared<Core> {
         now: std.sync.Mutex.new<Now>(Now {}),
         daemon: std.sync.Mutex.new<nova.lifecycle.DaemonManager>(move daemon),
         sessions: std.sync.Channel.unbounded<std.sync.Shared<Session>>(),
+        closing: std.sync.WaitFlag.new(),
+        opening: std.sync.Mutex.new<Option<std.sync.Shared<Session>>>(.None),
     })
 }
 
 priv fn core_release(move c: std.sync.Shared<Core>) needs { std.sys.Fs, std.sys.Process } {
     std.sync.Shared.release_with<Core>(move c) { move c =>
-        let Core { options: _, turn, now, daemon, sessions } = move c
+        let Core { options: _, turn, now, daemon, sessions, closing, opening } = move c
+        closing.close()
         let _ = std.sync.Mutex.into_inner(move turn)
         let Now { session, .. } = std.sync.Mutex.into_inner(move now)
         if move session is .Some(s) { session_release(move s) }
+        if move std.sync.Mutex.into_inner(move opening) is .Some(s) { session_release(move s) }
         nova.lifecycle.DaemonManager.close(std.sync.Mutex.into_inner(move daemon))
         std.sync.Channel.close_drain(move sessions) { move s => session_release(move s) }
     }
@@ -127,6 +134,15 @@ pub layer Manager.Live(move options: Options): Manager, nova.ui.backend.Link, no
     }
     fn download_on(hub: u64, id: str, version: i64) -> nova.ui.backend.Download fails { nova.ui.backend.CallError } {
         settle(core.with { c => try download(c, hub, id, version) })?
+    }
+    fn download_attachment_on(hub: u64, id: str) -> nova.ui.backend.Download fails { nova.ui.backend.CallError } {
+        settle(core.with { c => try download_file(c, hub, .Attachment(id.clone())) })?
+    }
+    fn download_artifact_on(hub: u64, thread_id: str, sha256: str) -> nova.ui.backend.Download fails { nova.ui.backend.CallError } {
+        settle(core.with { c => try download_file(c, hub, .Artifact { thread_id: thread_id.clone(), sha256: sha256.clone() }) })?
+    }
+    fn upload_attachment_on(hub: u64, thread_id: str, filename: str, mime_type: str, bytes: [u8]) -> nova.protocol.Attachment fails { nova.ui.backend.CallError } {
+        settle(core.with { c => try upload(c, hub, thread_id, filename, mime_type, bytes) })?
     }
 
     fn list() -> Vec<nova.ui.backend.HubProfile> fails { nova.ui.backend.CallError } { settle(core.with { c => try list_hubs(c) })? }
@@ -212,8 +228,29 @@ priv fn known_hubs(c: Core) -> Known needs { nova.client.HubStore, nova.client.P
 // Only one of these at a time: each takes several steps the next must not cut into.
 priv bundle Changing = { Audience, Machine, nova.client.HubStore, nova.client.ProviderCache }
 
-priv fn start_with(c: Core, launch: Option<Launch>) needs { Changing } { c.turn.with { mut _t => first_connection(c, launch) } }
-priv fn close_all(c: Core, stop_daemon: bool) needs { Machine } { c.turn.with { mut _t => end_all(c, stop_daemon) } }
+/// Connects for the first time, and gives up at once when the app quits meanwhile.
+priv fn start_with(c: Core, launch: Option<Launch>) needs { Changing } {
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let all = std.tasks.scope_token()
+        let work = fork {
+            start_in_turn(c, launch)
+            done.store(true, .Release)
+        }
+        while !done.load(.Acquire) { if c.closing.wait_timeout(20_000_000) { all.cancel(); break } }
+        work.join_ok()
+    }
+}
+priv fn start_in_turn(c: Core, launch: Option<Launch>) needs { Changing } { c.turn.with { mut _t => first_connection(c, launch) } }
+priv fn close_all(c: Core, stop_daemon: bool) needs { Machine } {
+    c.closing.notify_all()
+    // Whoever has the turn may be waiting for a hub that doesn't answer.
+    if move opening_of(c) is .Some(s) {
+        s.with { x => x.client.close() }
+        session_release(move s)
+    }
+    c.turn.with { mut _t => end_all(c, stop_daemon) }
+}
 priv fn switch_in_turn(c: Core, id: str) -> Result<(), nova.ui.backend.CallError> needs { Changing } { c.turn.with { mut _t => try switch_to(c, id) } }
 priv fn remove_in_turn(c: Core, id: str) -> Result<(), nova.ui.backend.CallError> needs { Changing } { c.turn.with { mut _t => try remove_hub(c, id) } }
 priv fn join_in_turn(c: Core, listen: str) -> Result<nova.protocol.Host, nova.ui.backend.CallError> needs { Machine, nova.client.ProviderCache } { c.turn.with { mut _t => try join_hub(c, listen) } }
@@ -341,7 +378,10 @@ priv fn open_session(c: Core, hub: nova.client.HubProfile, given_token: str) -> 
             fail lost("the app is closing")
         },
     }
+    set_opening(c, .Some(s.share()))
+    if c.closing.is_set() { s.with { x => x.client.close() } }
     let up = s.with { x => try x.client.wait_connected(CONNECT_MS) }
+    set_opening(c, .None)
     if up is .Err(e) {
         s.with { x => session_stop(x) }
         session_release(move s)
@@ -351,6 +391,13 @@ priv fn open_session(c: Core, hub: nova.client.HubProfile, given_token: str) -> 
 }
 
 priv const CONNECT_MS: u64 = 60_000
+
+priv fn opening_of(c: Core) -> Option<std.sync.Shared<Session>> { c.opening.with { mut o => match o { .Some(s) => .Some(s.share()), .None => .None } } }
+
+priv fn set_opening(c: Core, move s: Option<std.sync.Shared<Session>>) {
+    let old = c.opening.with { mut o => std.mem.replace<Option<std.sync.Shared<Session>>>(mut o, move s) }
+    if move old is .Some(x) { session_release(move x) }
+}
 
 /// Remembers what a remote hub says of itself, and when it was visited.
 priv fn note_visit(c: Core, s: Session, hub: nova.client.HubProfile, unsaved: bool) needs { nova.client.HubStore, std.sys.Clock } {
@@ -415,16 +462,59 @@ priv fn call_hub(c: Core, hub: u64, method: str, params: nova.protocol.RawJson, 
     raw
 }
 
-priv fn download(c: Core, hub: u64, id: str, version: i64) -> nova.ui.backend.Download needs { Machine } fails { nova.ui.backend.CallError } {
+/// Where files of the hub a job was ordered for are.
+priv fn files_of(c: Core, hub: u64) -> nova.rpc.Endpoint fails { nova.ui.backend.CallError } {
     let s = session_for(c, hub)?
     let at = s.with { x => x.client.endpoint() }
     session_release(move s)
-    let .Some(e) = at else { fail .Unavailable }
-    let (bytes, mime_type) = try { provide { http.Client.Reactor(nova.rpc.hub_http_config()) } { nova.client.visual_download(e, id, version)? } } catch {
-        nova.rpc.HubError.Status { op, status, message } => fail .Rpc { code: if status == 404 { "not_found" } else if status == 403 { "forbidden" } else if status == 401 { "unauthorized" } else { "internal" }, message: "$op: HTTP $status $message" },
-        err => fail lost("$err"),
+    at ?? fail .Unavailable
+}
+
+/// A failed transfer, as a call would have failed.
+priv fn transfer_error(e: nova.rpc.HubError) -> nova.ui.backend.CallError {
+    match e {
+        .Status { op, status, message } => .Rpc {
+            code: match status { 401 => "unauthorized", 403 => "forbidden", 404 => "not_found", 413 => "too_large", _ => "internal" },
+            message: "$op: HTTP $status $message",
+        },
+        _ => lost("$e"),
     }
-    nova.ui.backend.Download { bytes, mime_type }
+}
+
+priv fn download(c: Core, hub: u64, id: str, version: i64) -> nova.ui.backend.Download needs { Machine } fails { nova.ui.backend.CallError } {
+    let e = files_of(c, hub)?
+    let got = provide { http.Client.Reactor(nova.rpc.hub_http_config()) } { try nova.client.visual_download(e, id, version) }
+    match got {
+        .Ok(file) => nova.ui.backend.Download { bytes: file.0.clone(), mime_type: file.1.clone() },
+        .Err(err) => fail transfer_error(err),
+    }
+}
+
+priv enum FileOf { Attachment(str), Artifact { thread_id: str, sha256: str } }
+
+priv fn download_file(c: Core, hub: u64, what: FileOf) -> nova.ui.backend.Download needs { Machine } fails { nova.ui.backend.CallError } {
+    let e = files_of(c, hub)?
+    match provide { http.Client.Reactor(nova.rpc.hub_http_config()) } { try read_file(e, what) } { .Ok(d) => d.clone(), .Err(err) => fail err }
+}
+
+priv fn read_file(e: nova.rpc.Endpoint, what: FileOf) -> nova.ui.backend.Download needs { http.Client } fails { nova.ui.backend.CallError } {
+    let (opened, max) = match what {
+        .Attachment(id) => (try nova.client.download_attachment(e, id), nova.protocol.MAX_ATTACHMENT_BYTES.to_u64()),
+        .Artifact { thread_id, sha256 } => (try nova.client.download_artifact(e, thread_id, sha256), nova.protocol.MAX_RECORDING_BYTES.to_u64()),
+    }
+    let d = match move opened { .Ok(d) => d, .Err(err) => fail transfer_error(err) }
+    let mime_type = d.content_type.clone()
+    match try nova.client.Download.read_all(move d, max) {
+        .Ok(bytes) => nova.ui.backend.Download { bytes: bytes.clone(), mime_type },
+        .Err(.Answer(_)) => fail .Rpc { code: "too_large", message: "the file is larger than ${max / 1_048_576} MiB" },
+        .Err(err) => fail transfer_error(err),
+    }
+}
+
+priv fn upload(c: Core, hub: u64, thread_id: str, filename: str, mime_type: str, bytes: [u8]) -> nova.protocol.Attachment needs { Machine } fails { nova.ui.backend.CallError } {
+    let e = files_of(c, hub)?
+    let sent = provide { http.Client.Reactor(nova.rpc.hub_http_config()) } { try nova.client.upload_attachment(e, thread_id, filename, mime_type, bytes) }
+    match sent { .Ok(a) => a.clone(), .Err(err) => fail transfer_error(err) }
 }
 
 // --- Changing the list ---
