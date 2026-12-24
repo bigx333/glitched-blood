@@ -4,7 +4,7 @@ usage: compare.py POOL_BLOOD POOL_GO   (see package.blood and main.go.txt)"""
 import base64, http.client, json, os, re, shutil, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-log, modes, lock = [], {}, threading.Lock()
+log, modes, lock, gate = [], {}, threading.Lock(), threading.Event()
 SKIP = {"host", "connection", "accept-encoding", "user-agent", "content-length"}
 # Blood's client adds this one when the caller sent none. It means the same as nothing.
 DEFAULT = ("accept", "*/*")
@@ -35,6 +35,11 @@ class Provider(BaseHTTPRequestHandler):
         if path.endswith("/usercode"): return self.answer(200, {"device_auth_id": "d", "user_code": "U", "interval": "0.01"})
         if path.endswith("/deviceauth/token"): return self.answer(200, {"authorization_code": "a/c", "code_challenge": "c", "code_verifier": "v"})
         if path == "/auth/oauth/token": return self.answer(200, {"access_token": jwt({"exp": 4070908800}), "refresh_token": "codex-rt", "id_token": jwt({"email": "c@x", "https://api.openai.com/auth": {"chatgpt_account_id": "acct"}})})
+        if body == '{"stream":1}':
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+            self.wfile.write(b"b\r\ndata: one\n\n\r\n"); self.wfile.flush()
+            gate.wait(10)
+            return self.wfile.write(b"b\r\ndata: two\n\n\r\n0\r\n\r\n")
         key = self.headers.get("X-Api-Key") or self.headers.get("Authorization", "")[7:20]
         status, headers, text = modes.get(key, (200, [], '{"ok":"%s"}' % key))
         self.answer(status, text.encode(), [("Content-Type", "application/json"), ("X-Odd", "yes")] + headers)
@@ -158,8 +163,24 @@ def relay(owner, child, top, name):
         assert c.http("GET", "/v1/models", None, {"x-nova-account-pool-token": tok})[0] == 503
         assert o.do("status")["accounts"][0]["lastUsedHostId"] == "sandbox"
         assert c.do("status")["parent"]["availability"] == {"claude": True, "codex": False}
+        # An event passes before the provider sends the next one.
+        gate.clear()
+        h = http.client.HTTPConnection(c.addr, timeout=10)
+        h.request("POST", "/api/pool/v1/messages", '{"stream":1}', {"x-nova-account-pool-token": tok})
+        r = h.getresponse()
+        early = r.read1(100)
+        gate.set()
+        assert (early, r.read()) == (b"data: one\n\n", b"data: two\n\n"), early
         if child == sys.argv[1]:
             # Without the owner, the child says why it can't serve. The original only does after 30 s.
+            o.p.kill(); o.p.wait()
+            modes.clear()
+            waiting = []
+            t = threading.Thread(target=lambda: waiting.append(ask("{}"))); t.start(); time.sleep(0.3)
+            # One that waits is served once an owner is back.
+            o = Pool(owner, dirs[0])
+            o.do("serve-relay", c.do("attach-relay")); t.join()
+            assert waiting[0][0] == 200 and waiting[0][2] == '{"ok":"sk-o"}', waiting
             o.p.kill(); o.p.wait()
             r = ask("{}")
             assert r[0] == 502 and ("lost its connection" in r[2] or "could not reach the parent" in r[2]), r
