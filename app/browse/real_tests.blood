@@ -1,0 +1,169 @@
+/// The whole of it on a real page: agents' tools and the user's marks, through the app's tabs.
+namespace nova.browse
+
+/// What an app does for its tabs, without drawing more than pages.
+priv struct App { tabs: Tabs = Tabs.new(), shown: Option<PageId> = .None, added: Vec<(str, Vec<u8>)> = [], toasts: Vec<str> = [] }
+
+priv struct Frame { shown: Option<PageId>, warm: Vec<PageId> }
+
+priv fn draw_frame(f: Frame, mut v: ui.View<NoMsg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if f.shown is .Some(page) { page.show(mut v, "page", .Fill, .Fill) }
+        for page in f.warm {
+            v.col("clip${page.id}", ui.Box { w: .Fixed(1.0), h: .Fixed(1.0), style: v.style(ui.Style { clip_children: true, opacity: 0.0 }) }) { mut v =>
+                page.show(mut v, "warm${page.id}", .Fixed(WARM_WIDTH), .Fixed(WARM_HEIGHT))
+            }
+        }
+    }
+}
+
+/// One turn of the UI thread.
+priv fn turn(mut app: App, mut sh: ui.Window, mut scene: ui.Scene<NoMsg>, mut site: Site, jobs: std.sync.Channel<AnnotateJob>, results: std.sync.Channel<AnnotateDone>)
+    needs { Pages, Remote, ui.WindowHost, ui.webview.WebHost, std.sys.Clock, std.sys.Net }
+{
+    let before = app.tabs.rev
+    while results.try_recv() is .Ok(done) { app.tabs.annotated(done) }
+    while app.tabs.next() is .Some(n) {
+        match n {
+            .OpenPane { tab } => app.tabs.set_pane(tab, "pane-$tab", .Behind),
+            .Annotate(job) => { let _ = jobs.try_send(job.clone()) },
+            .AddAnnotation { payload, image, .. } => app.added.push((payload.clone(), image.clone())),
+            .Toast { title, body, .. } => app.toasts.push("$title: $body"),
+            .FocusPane { .. } | .ClosePane { .. } | .Retitled { .. } => (),
+        }
+    }
+    if app.tabs.rev != before {
+        scene.invalidate()
+        let f = Frame { shown: app.shown, warm: [w.1 for w in app.tabs.warm("", true)] }
+        let kind = scene.step_host_text_with(f, mut sh, sh.host_text(), draw_frame)
+        let _ = sh.present(mut scene, kind, false)
+    }
+    serve_site(mut site)
+    ui.webview.pump(3)
+}
+
+test "agents work in a real page, and the user's marks on it reach the chat" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.webview.WebHost, ui.WindowHost, Wake.Nobody, Remote.Live, VisualPreviews.Nothing } {
+        let scripts = Scripts.new()?
+        let options = WebOptions { preload: scripts.preload(), store: ui.webview.Store.Private {} }
+        let Scripts { webtarget, annotator } = move scripts
+        let site = open_site()?
+        defer close_site(move site)
+        let base = "http://127.0.0.1:${site.port}"
+        provide { Pages.Web(options), AgentBrowser(move webtarget, Timings {}) } {
+            let sh = ui.Window.open(900.0, 640.0, "Nova browser", .Dark, .Standard { start_hidden: true })
+            defer sh.close()
+            let scene = ui.Scene.open<NoMsg>(64, 900.0, 640.0)
+            let app = App {}
+            let jobs: std.sync.Channel<AnnotateJob> = std.sync.Channel.new<AnnotateJob>(0)
+            defer std.sync.Channel.release(move jobs)
+            let results: std.sync.Channel<AnnotateDone> = std.sync.Channel.new<AnnotateDone>(0)
+            defer std.sync.Channel.release(move results)
+            let is_over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+            let step: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+            scope {
+                // One waits for marks while the other sends them.
+                let one = fork { work_jobs(annotator, jobs, results) }
+                let two = fork { work_jobs(annotator, jobs, results) }
+                let body = fork {
+                    defer is_over.store(true, .Release)
+                    agent_works(base, step)?
+                }
+                while !is_over.load(.Acquire) {
+                    turn(mut app, mut sh, mut scene, mut site, jobs, results)
+                    match step.load(.Acquire) {
+                        // The agent is done; the user annotates its tab.
+                        1 => {
+                            app.shown = app.tabs.all[0].page
+                            app.tabs.place(1, .Shown)
+                            app.tabs.toggle_annotate(1, nova.annotate.Theme { accent: "rgba(90,120,255,1)" })
+                            step.store(2, .Release)
+                        },
+                        2 => {
+                            let a = app.tabs.all[0].annotation.clone()
+                            if a.marks == 0 && app.shown is .Some(page) { let _ = Pages.eval(page, CLICK_BUTTON) }
+                            if a.marks == 1 {
+                                assert !(a.popover is .None)
+                                app.tabs.all[0].annotation.comment = "Make it bigger"
+                                app.tabs.send_annotation(1, 900.0)
+                                step.store(3, .Release)
+                            }
+                        },
+                        3 => { if !app.added.is_empty() || !app.toasts.is_empty() { step.store(4, .Release) } },
+                        _ => (),
+                    }
+                }
+                jobs.close()
+                one.join_ok()
+                two.join_ok()
+                match body.join() {
+                    .Ok(_) => (),
+                    .Err(e) => { std.sys.Stdio.eprintln("$e ${app.toasts}"); fail e },
+                }
+            }
+            assert app.toasts.is_empty() && app.added.len() == 1 && !app.tabs.all[0].annotation.is_on
+            let (payload, picture) = app.added[0].clone()
+            assert payload.contains("Make it bigger") && payload.contains("\"tag\": \"button\"") && payload.contains("$base/act")
+            // The button and its margin, not the page.
+            let cut = image.decode(picture, image.Caps {})?
+            assert cut.w > 20 && cut.w < 600 && cut.h < 200
+            app.tabs.thread_gone("")
+        }
+    }
+}
+
+priv fn work_jobs(annotator: nova.annotate.Annotator, jobs: std.sync.Channel<AnnotateJob>, results: std.sync.Channel<AnnotateDone>) needs { Remote, std.sys.Clock } {
+    while (try jobs.recv()) is .Ok(job) { let _ = results.try_send(run_annotate(annotator, job)) }
+}
+
+priv fn tool(name: str, args: str) -> nova.browsermcp.Reply needs { nova.browsermcp.Browser } fails { Fault } {
+    nova.browsermcp.Browser.call(A, name, args) catch { e => fail Fault.Broken { why: "$name: $e" } }
+}
+
+priv fn wants(text: str, part: str) fails { Fault } { if !text.contains(part) { fail .Broken { why: "no '$part' in\n$text" } } }
+
+priv fn agent_works(base: str, step: std.sync.Atomic<u64>) needs { nova.browsermcp.Browser, Remote, std.sys.Clock } fails { Fault } {
+    wants(tool("browser_navigate", "{\"url\":\"$base/a\"}")?.text, "Tab 1: \"Page A\"\nURL: $base/a\n")?
+    // No pane shows it: it is placed unseen for the picture.
+    let picture = tool("browser_screenshot", "{}")?
+    let size = image.inspect(picture.image, image.Caps {}) catch { e => fail Fault.Broken { why: "$e" } }
+    if size.w < 1280 || picture.text != "Screenshot of tab 1 ($base/a)." { fail .Broken { why: "${picture.text} ${size.w} wide" } }
+
+    let a = tool("browser_snapshot", "{}")?.text
+    let popup = tool("browser_click", "{\"ref\":\"${ref_after(a, "new window")}\"}")?.text
+    wants(popup, "The page opened tab 2 at $base/c.\n")?
+    let b = tool("browser_click", "{\"ref\":\"${ref_after(popup, "to b")}\"}")?.text
+    wants(b, "URL: $base/b\n")?
+    wants(tool("browser_navigate", "{\"action\":\"back\"}")?.text, "URL: $base/a\n")?
+
+    let form = tool("browser_navigate", "{\"url\":\"$base/act\"}")?.text
+    let sent = tool("browser_type", "{\"ref\":\"${ref_after(form, "\"Query\"")}\",\"text\":\"nova\",\"submit\":true}")?.text
+    wants(sent, "URL: $base/act/sent?q=nova&go=1\n")?
+    // Going back would skip the form: WebKit passes over a page left with no gesture of the user's.
+    let _ = tool("browser_navigate", "{\"url\":\"$base/act\"}")?
+    wants(tool("browser_wait_for", "{\"text\":\"Some words before\",\"timeout_ms\":5000}")?.text, "URL: $base/act\n")?
+    wants(tool("browser_tabs", "{\"action\":\"list\"}")?.text, "- tab 2: ")?
+
+    step.store(1, .Release)
+    until("the marks in the chat", { => step.load(.Acquire) == 4 })?
+}
+
+/// A click of the user's on the first button. The overlay is over the page, and marks what is under it.
+priv const CLICK_BUTTON: str = """
+    const r = document.getElementById("b").getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;
+    const over = document.elementFromPoint(x, y);
+    if (over.id !== "b" && !window.marked) {
+        window.marked = true;
+        over.dispatchEvent(new MouseEvent("click", {bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y}));
+    }
+    """
+
+/// The first ref after `what`.
+priv fn ref_after(text: str, what: str) -> str {
+    let at = text.find(what) ?? return "none"
+    let rest = text[at..].clone()
+    let from = rest.find("[ref=") ?? return "none"
+    let ref = rest[from + 5..].clone()
+    ref[..ref.find("]") ?? 0].clone()
+}
