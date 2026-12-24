@@ -1,0 +1,724 @@
+/// The document as text arrives: parsing resumes from a checkpoint after the last complete line, so
+/// appending costs the new text, the line it goes into and the blocks open there.
+namespace nova.richtext
+
+/// Markdown parsed, which takes text appended to it and parses only what that changes.
+pub struct Document {
+    priv ext: Extensions
+    priv src: str
+    priv tree: Tree
+    priv inline: InlineParser
+    priv mark: Mark
+    priv streaming: bool
+    /// The block holding the end of the source, whose inlines are completed while streaming.
+    priv tail: u64
+    /// Where the source shown ends: text held back while streaming lies past it.
+    priv cut: u64
+    /// The inlines of blocks parsed again, in source order, to reuse where the text is the same.
+    priv old: Vec<OldInlines>
+    priv healed_at: u64
+    priv revisions: u64
+    /// While the source opens with a fence no line closes, the first line not yet searched for one.
+    priv front_scanned: u64
+    /// The first block that changed since `take_changed`.
+    priv changed: u64
+}
+
+/// Everything the parser needs to go on from a line's start.
+priv struct Mark {
+    at: u64
+    line: u64
+    blocks: u64
+    segs: u64
+    defs: u64
+    notes: u64
+    current: u64
+    /// The open blocks as they were, outermost first.
+    open: Vec<SavedBlock>
+}
+
+@derive(Copy)
+priv struct SavedBlock {
+    at: u64
+    kind: Kind
+    parent: u64
+    start: u64
+    end: u64
+    level: u64
+    task: Task
+    fenced: bool
+    alert: Alert
+    ordered: bool
+    number: u64
+    marker: u8
+    state: BlockState
+    seg_from: u64
+    seg_to: u64
+}
+
+priv struct OldInlines {
+    at: u64
+    text: str
+    segs: Vec<Seg>
+    inlines: Vec<Inline>
+    labels: Vec<str>
+    revision: u64
+}
+
+priv fn mark_new() -> Mark {
+    Mark { at: 0, line: 0, blocks: 1, segs: 0, defs: 0, notes: 0, current: 0, open: [] }
+}
+
+/// An empty document reading `ext`.
+pub fn Document.new(ext: Extensions) -> Document {
+    Document {
+        ext, src: "", tree: tree_new(), inline: inline_parser_new(), mark: mark_new(), streaming: false, tail: NIL,
+        cut: 0, old: [], healed_at: NIL, revisions: 0, front_scanned: 0, changed: 0,
+    }
+}
+
+/// Parses `src` with the app's extensions.
+pub fn parse(src: str) -> Document {
+    let d = Document.new(Extensions {})
+    d.append(src)
+    d
+}
+
+pub fn Document.source(d: Document) -> view str from { d } { d.src }
+
+pub fn Document.extensions(d: Document) -> Extensions { d.ext }
+
+/// How many blocks there are, the root included.
+pub fn Document.len(d: Document) -> u64 { d.tree.blocks.len() }
+
+/// Block `i`, 0 being the root.
+pub fn Document.block(d: Document, i: u64) -> view Block from { d } { d.tree.blocks[i] }
+
+/// The block defining the footnote of `label`.
+pub fn Document.footnote(d: Document, label: str) -> Option<u64> { d.tree.notes.lookup(label_key(label)) }
+
+pub fn Document.is_streaming(d: Document) -> bool { d.streaming }
+
+/// The first block that changed since this was last asked, or `len` for none; blocks before it are
+/// as they were, but for those holding it.
+pub fn Document.take_changed(mut d: Document) -> u64 {
+    let at = std.num.min<u64>(d.changed, d.tree.blocks.len())
+    d.changed = NIL
+    at
+}
+
+/// Sets whether the document is text still being written. Its end then shows what it will most
+/// likely become: open emphasis, code, links and math are closed, a table's header waits for its
+/// delimiter row, and a line of a few markers waits for what follows. Finished blocks never change.
+/// Turn it off once the text is complete.
+pub fn Document.set_streaming(mut d: Document, on: bool) {
+    if d.streaming == on { return }
+    d.streaming = on
+    parse_rest(mut d)
+}
+
+/// Appends text.
+pub fn Document.append(mut d: Document, text: str) {
+    if text.len() == 0 { return }
+    d.src.push(text)
+    parse_rest(mut d)
+}
+
+/// Makes `src` the text, parsing from the top-level block before the first difference.
+pub fn Document.set(mut d: Document, src: str) {
+    let new: [u8] = src
+    let old: [u8] = d.src
+    let same = common_prefix(old, new)
+    if same == old.len {
+        if same < new.len { d.append(src[same..]) }
+        return
+    }
+    // The block holding the change goes, and the one before it, which the change may continue. A
+    // table made of a paragraph's last line goes with the paragraph.
+    let back = NIL
+    let at = NIL
+    let j: u64 = 1
+    while j < d.tree.blocks.len() && d.tree.blocks[j].state.first_line <= same {
+        if d.tree.blocks[j].state.joined == NIL { back = at }
+        at = j
+        j = d.tree.blocks[j].next
+    }
+    d.front_scanned = 0
+    let mark = if back == NIL || d.ext.front_matter { mark_new() } else { mark_before(d.tree, back) }
+    d.mark = move mark
+    let gone = rewind(mut d)
+    d.src = src.clone()
+    parse_shown(mut d, move gone)
+    d.changed = 0
+}
+
+priv fn common_prefix(a: [u8], b: [u8]) -> u64 {
+    let n = std.num.min<u64>(a.len, b.len)
+    let i: u64 = 0
+    while i + 8 <= n && std.bytes.load_u64_le(a, i) == std.bytes.load_u64_le(b, i) { i += 8 }
+    while i < n && a[i] == b[i] { i += 1 }
+    i
+}
+
+/// A checkpoint where top-level block `i` starts, with no block open.
+priv fn mark_before(t: Tree, i: u64) -> Mark {
+    let s = t.blocks[i].state
+    let notes: u64 = 0
+    while notes < t.note_keys.len() && (t.notes.lookup(t.note_keys[notes]) ?? NIL) < i { notes += 1 }
+    let root = save_block(t, 0)
+    root.state.last_child = s.prev
+    Mark { at: s.first_line, line: s.start_line - 1, blocks: i, segs: s.first_seg, defs: s.first_def, notes, current: 0, open: [root] }
+}
+
+priv fn save_block(t: Tree, at: u64) -> SavedBlock {
+    let b = t.blocks[at]
+    SavedBlock {
+        at, kind: b.kind, parent: b.parent, start: b.start, end: b.end, level: b.level, task: b.task, fenced: b.fenced,
+        alert: b.alert, ordered: b.ordered, number: b.number, marker: b.marker, state: b.state,
+        seg_from: b.seg_from, seg_to: b.seg_to,
+    }
+}
+
+/// Notes the open blocks and the counts of everything, to go on from `at`.
+priv fn take_mark(mut m: Mark, mut t: Tree, p: Lines, at: u64) {
+    m.at = at
+    m.line = p.number
+    m.blocks = t.blocks.len()
+    m.segs = t.segs.len()
+    m.defs = t.defs.len()
+    m.notes = t.note_keys.len()
+    m.current = p.current
+    m.open.clear()
+    let i = p.current
+    while i != NIL {
+        m.open.push(save_block(t, i))
+        i = t.blocks[i].parent
+    }
+    m.open.reverse()
+    t.kept_blocks = m.blocks
+    t.kept_segs = m.segs
+    t.flag_log.clear()
+    t.seg_log.clear()
+}
+
+/// The definitions and footnotes a rewind took away.
+priv struct Removed {
+    defs: Vec<Definition>
+    notes: Vec<str>
+    /// How many stayed: those after them are new.
+    defs_kept: u64
+    notes_kept: u64
+}
+
+/// Takes the tree back to the checkpoint, keeping the inlines of what goes.
+priv fn rewind(mut d: Document) -> Removed {
+    let leaf = d.mark.current
+    let from = d.mark.blocks
+    if is_text(d.mark.open, leaf) { from = leaf }
+    d.changed = std.num.min<u64>(d.changed, from)
+    d.old.clear()
+    for i in from..d.tree.blocks.len() { keep_inlines(mut d, i) }
+    d.tree.blocks.truncate(d.mark.blocks)
+    // Changes to what stays, last first.
+    let k = d.tree.flag_log.len()
+    while k > 0 {
+        k -= 1
+        let c = d.tree.flag_log[k]
+        if c.block < d.tree.blocks.len() {
+            d.tree.blocks[c.block].state.last_blank = c.last_blank
+            d.tree.blocks[c.block].state.blank_checked = c.blank_checked
+        }
+    }
+    k = d.tree.seg_log.len()
+    while k > 0 {
+        k -= 1
+        let c = d.tree.seg_log[k]
+        d.tree.segs[c.at] = c.seg
+    }
+    d.tree.flag_log.clear()
+    d.tree.seg_log.clear()
+    d.tree.kept_blocks = d.mark.blocks
+    d.tree.kept_segs = d.mark.segs
+    d.tree.segs.truncate(d.mark.segs)
+    for s in d.mark.open {
+        if s.at >= d.tree.blocks.len() { d.tree.blocks.push(new_block(s.kind, s.parent, s.start, s.state, s.at)) }
+        restore_block(mut d.tree.blocks[s.at], s)
+    }
+    if d.mark.open.len() == 0 {
+        // The very start.
+        d.tree.blocks[0].state.last_child = NIL
+        d.tree.blocks[0].end = 0
+    }
+    let gone = Removed { defs: [], notes: [], defs_kept: d.mark.defs, notes_kept: d.mark.notes }
+    while d.tree.defs.len() > d.mark.defs {
+        let .Some(def) = d.tree.defs.try_pop() else { break }
+        if def.first {
+            let _ = d.tree.refs.remove(def.key)
+            gone.defs.push(move def)
+        }
+    }
+    while d.tree.note_keys.len() > d.mark.notes {
+        let .Some(key) = d.tree.note_keys.try_pop() else { break }
+        let _ = d.tree.notes.remove(key)
+        gone.notes.push(move key)
+    }
+    gone
+}
+
+priv fn is_text(open: Vec<SavedBlock>, leaf: u64) -> bool {
+    open.len() > 0 && leaf != 0 && accepts_text(open[open.len() - 1].kind)
+}
+
+/// Whether a block shows lines of its own rather than blocks.
+priv fn accepts_text(k: Kind) -> bool { k is .Paragraph | .Heading | .CodeBlock | .HtmlBlock | .MathBlock }
+
+priv fn restore_block(mut b: Block, s: SavedBlock) {
+    b.kind = s.kind
+    b.parent = s.parent
+    b.next = s.at + 1
+    b.start = s.start
+    b.end = s.end
+    b.open = false
+    b.level = s.level
+    b.tight = false
+    b.task = s.task
+    b.fenced = s.fenced
+    b.alert = s.alert
+    b.ordered = s.ordered
+    b.number = s.number
+    b.marker = s.marker
+    b.state = s.state
+    b.seg_from = s.seg_from
+    b.seg_to = s.seg_to
+    if s.kind == .Paragraph {
+        // Another block may have taken the place of a paragraph that went.
+        b.header = false
+        if b.align.len() > 0 { b.align = [] }
+        if b.info.len() > 0 { b.info = "" }
+    }
+}
+
+/// Moves the inlines of block `i` to those kept for reuse.
+priv fn keep_inlines(mut d: Document, i: u64) {
+    let reuse = d.tree.blocks[i].parsed && !d.tree.blocks[i].healed && d.tree.blocks[i].seg_to > d.tree.blocks[i].seg_from
+    if reuse {
+        let content = content_of(d.tree, d.src, i)
+        let segs = d.tree.segs.slice(d.tree.blocks[i].seg_from, d.tree.blocks[i].seg_to)
+        d.old.push(OldInlines {
+            at: segs[0].start, text: content.text.clone(), segs,
+            inlines: std.mem.take(mut d.tree.blocks[i].inlines),
+            labels: std.mem.take(mut d.tree.blocks[i].labels),
+            revision: d.tree.blocks[i].revision,
+        })
+    }
+    forget_inlines(mut d.tree.blocks[i])
+}
+
+priv fn forget_inlines(mut b: Block) {
+    b.parsed = false
+    b.healed = false
+    b.inlines = []
+    b.labels = []
+}
+
+/// Parses from the checkpoint to the end of what is shown.
+priv fn parse_rest(mut d: Document) {
+    if d.mark.blocks > 1 && front_matter_arrived(mut d) {
+        d.mark = mark_new()
+        d.changed = 0
+    }
+    let gone = rewind(mut d)
+    parse_shown(mut d, move gone)
+}
+
+priv fn parse_shown(mut d: Document, move gone: Removed) {
+    let shown = parse_to(mut d, display_cut(d), true)
+    if d.streaming && d.ext.tables {
+        // A table's header waits for its delimiter row.
+        let held = held_rows(d, shown)
+        if held < shown {
+            if held < d.mark.at { d.mark = mark_before(d.tree, top_of(d.tree, d.tail)) }
+            // What this takes away came with the parse just done: no inlines looked it up.
+            let _ = rewind(mut d)
+            shown = parse_to(mut d, held, false)
+        }
+    }
+    d.cut = shown
+    definitions_changed(mut d, gone)
+    unheal(mut d)
+}
+
+/// The top-level block parsing starts with to give the one holding block `i` again.
+priv fn top_of(t: Tree, i: u64) -> u64 {
+    let k = i
+    while t.blocks[k].parent != 0 { k = t.blocks[k].parent }
+    if t.blocks[k].state.joined != NIL { t.blocks[k].state.joined } else { k }
+}
+
+/// Parses to `end`, and closes what is open there for showing. `moves` lets the checkpoint follow
+/// the last complete line; it stays before lines that may be a table's header.
+priv fn parse_to(mut d: Document, end: u64, moves: bool) -> u64 {
+    let src = std.mem.take(mut d.src)
+    let b: [u8] = src
+    let all = b[..end]
+    let p = Lines { ext: d.ext, streaming: d.streaming, number: d.mark.line, current: d.mark.current }
+    d.tail = NIL
+    let pos = d.mark.at
+    let may_mark = true
+    if pos == 0 && d.ext.front_matter { pos = add_front_matter(mut d, all, mut may_mark) }
+    // The last line's end that no appended text can change.
+    let last = last_line_end(all, b.len)
+    let held = false
+    while pos < end {
+        let line = line_at(all, pos)
+        if moves && d.streaming && d.ext.tables && may_mark {
+            let row = std.bytes.find_byte(all, pos, line.end, '|') < line.end && d.tree.blocks[p.current].kind != .Table
+            if row && !held && pos > d.mark.at { take_mark(mut d.mark, mut d.tree, p, pos) }
+            held = row
+        }
+        process_line(mut d.tree, mut p, all, pos, line.end)
+        pos = line.next
+        if moves && pos == last && may_mark && pos > d.mark.at && !held { take_mark(mut d.mark, mut d.tree, p, pos) }
+    }
+    // What is open at the end closes for showing.
+    let leaf = p.current
+    while p.current != 0 {
+        let i = p.current
+        let done = d.tree.blocks[i].kind == .MathBlock && d.tree.blocks[i].state.math_done
+        d.tree.blocks[i].open = !done
+        p.current = finalize(mut d.tree, p, all, i)
+    }
+    let count = d.tree.blocks.len()
+    if leaf != 0 && leaf < count {
+        match d.tree.blocks[leaf].kind {
+            .Paragraph | .Heading => d.tail = leaf,
+            .Table | .TableRow => if d.tree.blocks[count - 1].kind == .TableCell { d.tail = count - 1 },
+            _ => (),
+        }
+    }
+    d.tree.blocks[0].next = count
+    d.src = move src
+    end
+}
+
+/// The last offset at which a complete line ends, or 0. A line ending in `\r` at the very end of
+/// the source may yet be `\r\n`.
+priv fn last_line_end(b: [u8], total: u64) -> u64 {
+    let i = b.len
+    while i > 0 {
+        if b[i - 1] == '\n' || (b[i - 1] == '\r' && i < total) { return i }
+        i -= 1
+    }
+    0
+}
+
+/// Where the source shown ends: while streaming, a last line that is only a few markers, as `-` or
+/// `==`, waits for what follows it.
+priv fn display_cut(d: Document) -> u64 {
+    let b: [u8] = d.src
+    if !d.streaming { return b.len }
+    let from = line_start(b, b.len)
+    let a = skip_blanks(b, from, b.len)
+    let z = trim_blanks_end(b, a, b.len)
+    if a == z || z - a > 3 { return b.len }
+    for c in b[a..z] { if !may_become(c) { return b.len } }
+    from
+}
+
+priv fn may_become(c: u8) -> bool {
+    match c {
+        '-' | '=' | '*' | '+' | '#' | '>' | '|' | '_' | '~' | '`' | ':' | '.' | ')' => true,
+        _ => is_digit(c),
+    }
+}
+
+/// Where the source shown ends when the paragraph at its end ends in lines starting with a pipe,
+/// which may be a table's header: before those lines.
+priv fn held_rows(d: Document, cut: u64) -> u64 {
+    if d.tail == NIL || d.tree.blocks[d.tail].kind != .Paragraph { return cut }
+    let b: [u8] = d.src
+    let at = cut
+    let k = d.tree.blocks[d.tail].seg_to
+    while k > d.tree.blocks[d.tail].seg_from {
+        k -= 1
+        let s = d.tree.segs[k]
+        let a = skip_blanks(b, s.start, s.end)
+        if a == s.end || b[a] != '|' { break }
+        at = line_start(b, s.start)
+    }
+    at
+}
+
+/// Parses anew the inlines of blocks that looked up a definition that came or went.
+priv fn definitions_changed(mut d: Document, gone: Removed) {
+    let changed: Vec<str> = []
+    for def in gone.defs {
+        let same = match d.tree.refs.get_view(def.key) {
+            .Some(r) => r.dest == def.dest && r.title == def.title,
+            .None => false,
+        }
+        if !same { changed.push(def.key.clone()) }
+    }
+    for key in gone.notes { if !d.tree.notes.contains(key) { changed.push("^$key") } }
+    for k in gone.defs_kept..d.tree.defs.len() {
+        let def = d.tree.defs[k]
+        if def.first && !was_same(gone.defs, def) { changed.push(def.key.clone()) }
+    }
+    for k in gone.notes_kept..d.tree.note_keys.len() {
+        let key = d.tree.note_keys[k]
+        if !gone.notes.contains(key) { changed.push("^$key") }
+    }
+    if changed.len() == 0 { return }
+    d.old.retain { o => !shares(o.labels, changed) }
+    for i in 0..d.tree.blocks.len() {
+        if d.tree.blocks[i].parsed && shares(d.tree.blocks[i].labels, changed) {
+            forget_inlines(mut d.tree.blocks[i])
+            d.changed = std.num.min<u64>(d.changed, i)
+        }
+    }
+}
+
+priv fn was_same(gone: Vec<Definition>, def: Definition) -> bool {
+    for g in gone { if g.key == def.key { return g.dest == def.dest && g.title == def.title } }
+    false
+}
+
+priv fn shares(a: Vec<str>, b: Vec<str>) -> bool {
+    for x in a { if b.contains(x) { return true } }
+    false
+}
+
+/// Parses anew the inlines of a block completed as the end of the document that is no longer that.
+priv fn unheal(mut d: Document) {
+    let i = d.healed_at
+    if i == NIL || (i == d.tail && d.streaming) { return }
+    if i < d.tree.blocks.len() && d.tree.blocks[i].healed {
+        forget_inlines(mut d.tree.blocks[i])
+        d.changed = std.num.min<u64>(d.changed, i)
+    }
+    d.healed_at = NIL
+}
+
+/// The inlines of block `i`, a paragraph, a heading or a cell, parsed the first time they are asked
+/// for.
+pub fn Document.inlines(mut d: Document, i: u64) -> [Inline] {
+    parse_inlines(mut d, i)
+    d.tree.blocks[i].inlines
+}
+
+/// The inlines of block `i` if `inlines` parsed them already.
+pub fn Document.parsed_inlines(d: Document, i: u64) -> [Inline] { d.tree.blocks[i].inlines }
+
+priv fn parse_inlines(mut d: Document, i: u64) {
+    if d.tree.blocks[i].parsed { return }
+    d.tree.blocks[i].parsed = true
+    if !(d.tree.blocks[i].kind is .Paragraph | .Heading | .TableCell) { return }
+    let content = content_of(d.tree, d.src, i)
+    if i != d.tail && reuse_inlines(mut d, i, content) { return }
+    let heal = d.streaming && i == d.tail
+    let r = parse_text(mut d.inline, d.tree, content, d.ext, heal)
+    if heal { d.healed_at = i }
+    d.revisions += 1
+    d.tree.blocks[i].healed = heal
+    d.tree.blocks[i].revision = d.revisions
+    d.tree.blocks[i].inlines = move r.inlines
+    d.tree.blocks[i].labels = move r.labels
+}
+
+/// Takes the inlines block `i` had before its text was parsed again.
+priv fn reuse_inlines(mut d: Document, i: u64, content: Content) -> bool {
+    let from = d.tree.blocks[i].seg_from
+    let to = d.tree.blocks[i].seg_to
+    if d.old.len() == 0 || from == to { return false }
+    let at = d.tree.segs[from].start
+    let k = std.slice.partition_point(d.old, { o => o.at < at })
+    if k == d.old.len() || d.old[k].at != at || d.old[k].text != content.text { return false }
+    if !std.slice.eq(d.old[k].segs, d.tree.segs.view_of()[from..to]) || d.old[k].revision == 0 { return false }
+    d.tree.blocks[i].inlines = std.mem.take(mut d.old[k].inlines)
+    d.tree.blocks[i].labels = std.mem.take(mut d.old[k].labels)
+    d.tree.blocks[i].revision = d.old[k].revision
+    d.old[k].revision = 0
+    true
+}
+
+/// A leaf block's text, and how its offsets map to the source's.
+priv struct Content {
+    text: str
+    /// Where the text starts in the source, when it is a slice of it; else `NIL`.
+    from: u64
+    /// Else, for lines joined, where each starts in the text and its segment; for a cell, the
+    /// offsets of the pipes written `\|`.
+    marks: Vec<u64>
+    segs: Vec<Seg>
+}
+
+priv fn content_of(t: Tree, src: [u8], i: u64) -> Content {
+    let a = t.blocks[i].seg_from
+    let z = t.blocks[i].seg_to
+    if a == z { return Content { text: "", from: t.blocks[i].start, marks: [], segs: [] } }
+    let first = t.segs[a]
+    if first.cell {
+        let s = src[first.start..first.end]
+        if find_at(s, b"\\|", 0) == NIL { return Content { text: owned(s), from: first.start, marks: [], segs: [] } }
+        let out = std.bytes.Bytes.with_capacity(s.len)
+        let marks: Vec<u64> = []
+        let j: u64 = 0
+        while j < s.len {
+            if s[j] == '\\' && j + 1 < s.len && s[j + 1] == '|' {
+                marks.push(out.len())
+                j += 1
+            }
+            out.push_byte(s[j])
+            j += 1
+        }
+        return Content { text: owned(out.view_of()), from: NIL, marks, segs: [first] }
+    }
+    let joined = first.pad == 0
+    for k in a + 1..z {
+        if !joined { break }
+        let before = t.segs[k - 1].end
+        joined = t.segs[k].pad == 0 && src[before] == '\n' && t.segs[k].start == before + 1
+    }
+    if joined { return Content { text: owned(src[first.start..t.segs[z - 1].end]), from: first.start, marks: [], segs: [] } }
+    let out = std.bytes.Bytes.new()
+    let marks: Vec<u64> = []
+    let segs: Vec<Seg> = []
+    for k in a..z {
+        let s = t.segs[k]
+        if k > a { out.push_byte('\n') }
+        marks.push(out.len())
+        segs.push(s)
+        for _ in 0..s.pad { out.push_byte(' ') }
+        out.push_bytes(src[s.start..s.end])
+    }
+    Content { text: owned(out.view_of()), from: NIL, marks, segs }
+}
+
+/// The source offset of byte `off` of the text.
+priv fn source_offset(c: Content, off: u64) -> u64 {
+    if c.from != NIL { return c.from + off }
+    if c.segs.len() == 0 { return 0 }
+    let first = c.segs[0]
+    if first.cell {
+        // Each `\|` read as `|` shifts what follows by one.
+        let width = first.end - first.start
+        if off > width - c.marks.len() { return first.start + std.num.min<u64>(off, width) }
+        return first.start + off + std.slice.partition_point(c.marks, { m => m < off })
+    }
+    // The last line starting at or before it.
+    let k = std.slice.partition_point(c.marks, { m => m <= off }) - 1
+    let s = c.segs[k]
+    let into = off - c.marks[k]
+    s.start + std.num.min<u64>(if into > s.pad { into - s.pad } else { 0 }, s.end - s.start)
+}
+
+/// How many lines a code, HTML, math or front matter block has, or a paragraph.
+pub fn Document.line_count(d: Document, i: u64) -> u64 { d.tree.blocks[i].seg_to - d.tree.blocks[i].seg_from }
+
+/// Line `k` of such a block, without its newline.
+pub fn Document.line(d: Document, i: u64, k: u64) -> str {
+    let s = d.tree.segs[d.tree.blocks[i].seg_from + k]
+    if s.pad == 0 { return d.src[s.start..s.end].clone() }
+    let out = " ".repeat(s.pad)
+    out.push(d.src[s.start..s.end])
+    out
+}
+
+/// Where line `k` of such a block starts in the source, after spaces that stand for a tab.
+pub fn Document.line_source(d: Document, i: u64, k: u64) -> u64 { d.tree.segs[d.tree.blocks[i].seg_from + k].start }
+
+/// The lines of such a block, each ending with a newline.
+pub fn Document.lines(d: Document, i: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for k in d.tree.blocks[i].seg_from..d.tree.blocks[i].seg_to {
+        let s = d.tree.segs[k]
+        for _ in 0..s.pad { out.push_byte(' ') }
+        out.push_str(d.src[s.start..s.end])
+        out.push_byte('\n')
+    }
+    owned(out.view_of())
+}
+
+/// The language of a fenced code block: the first word of its info string.
+pub fn Block.language(b: Block) -> str {
+    let s: [u8] = b.info
+    owned(s[..std.bytes.find_byte2(s, 0, s.len, ' ', '\t')])
+}
+
+/// The longest front matter fence's line, so that finding one never reads far into a long line.
+priv const MAX_FENCE_LINE: u64 = 256
+
+priv fn is_front_fence(line: [u8], c: u8) -> bool {
+    line.len >= 3 && line.len <= MAX_FENCE_LINE && line[0] == c && line[1] == c && line[2] == c
+        && skip_blanks(line, 3, line.len) == line.len
+}
+
+@derive(Copy)
+priv struct FrontMatter {
+    toml: bool
+    start: u64
+    from: u64
+    close_at: u64
+    close_end: u64
+    next: u64
+    /// No appended text can change the closing fence's line.
+    complete: bool
+}
+
+/// The front matter at the start of `b`, the source shown. While none closes, `scanned` remembers
+/// how far it searched.
+priv fn find_front_matter(b: [u8], total: u64, mut scanned: u64) -> Option<FrontMatter> {
+    let start: u64 = if has_at(b, 0, b"\xef\xbb\xbf") { 3 } else { 0 }
+    let c = peek(b, start, b.len)
+    let first = line_at(b, start)
+    if (c != '-' && c != '+') || !is_front_fence(b[start..first.end], c) {
+        scanned = 0
+        return .None
+    }
+    let pos = std.num.max<u64>(scanned, first.next)
+    if pos > b.len { pos = first.next }
+    while pos < b.len {
+        let line = line_at(b, pos)
+        let complete = line.next > line.end && !(line.next == total && b[line.next - 1] == '\r')
+        if is_front_fence(b[pos..line.end], c) {
+            scanned = 0
+            return .Some(FrontMatter {
+                toml: c == '+', start, from: first.next, close_at: pos, close_end: line.end, next: line.next, complete,
+            })
+        }
+        if !complete { break }
+        pos = line.next
+    }
+    scanned = pos
+    .None
+}
+
+/// Whether the source shown starts with front matter that the blocks parsed so far lack.
+priv fn front_matter_arrived(mut d: Document) -> bool {
+    if !d.ext.front_matter || (d.tree.blocks.len() > 1 && d.tree.blocks[1].kind == .FrontMatter) { return false }
+    let cut = display_cut(d)
+    let b: [u8] = d.src
+    find_front_matter(b[..cut], b.len, mut d.front_scanned) is .Some(_)
+}
+
+/// Adds the block of front matter the source starts with, and returns where the lines after it do.
+priv fn add_front_matter(mut d: Document, b: [u8], mut may_mark: bool) -> u64 {
+    // The block says how the end reads, so the checkpoint must not move past a fence that may grow.
+    let found = find_front_matter(b, b.len, mut d.front_scanned)
+    let .Some(f) = found else { return 0 }
+    let i = d.tree.blocks.len()
+    let state = BlockState { first_line: 0, first_seg: d.tree.segs.len(), start_line: 1, prev: NIL, open: false }
+    let block = new_block(.FrontMatter, 0, f.start, state, i)
+    block.end = f.close_end
+    block.info = if f.toml { "toml" } else { "yaml" }
+    d.tree.blocks.push(move block)
+    d.tree.blocks[0].state.last_child = i
+    let pos = f.from
+    while pos < f.close_at {
+        let line = line_at(b, pos)
+        append_seg(mut d.tree, i, Seg { start: pos, end: line.end })
+        pos = line.next
+    }
+    may_mark = f.complete
+    f.next
+}

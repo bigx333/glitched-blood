@@ -1,0 +1,819 @@
+/// The block parser: cmark's (blocks.c), line by line over a stack of open blocks. Blocks go in
+/// document order as they are added, since only open blocks take children.
+namespace nova.richtext
+
+/// The blocks parsed so far, their content lines, and the definitions found.
+priv struct Tree {
+    blocks: Vec<Block>
+    segs: Vec<Seg>
+    refs: Map<str, LinkRef>
+    defs: Vec<Definition>
+    /// A footnote's key to its definition's block.
+    notes: Map<str, u64>
+    note_keys: Vec<str>
+    /// Blocks and segments below these are the checkpoint's: changing one goes in a log, so that
+    /// `rewind` can take the change back.
+    kept_blocks: u64
+    kept_segs: u64
+    flag_log: Vec<FlagChange>
+    seg_log: Vec<SegChange>
+    cells: Vec<CellSpan>
+}
+
+@derive(Copy)
+priv struct FlagChange {
+    block: u64
+    last_blank: bool
+    blank_checked: bool
+}
+
+@derive(Copy)
+priv struct SegChange {
+    at: u64
+    seg: Seg
+}
+
+/// The line being read, as offsets in the source.
+@derive(Copy)
+priv struct Lines {
+    ext: Extensions
+    streaming: bool
+    start: u64 = 0
+    end: u64 = 0
+    number: u64 = 0
+    offset: u64 = 0
+    column: u64 = 0
+    nonspace: u64 = 0
+    nonspace_column: u64 = 0
+    indent: u64 = 0
+    blank: bool = false
+    partial_tab: bool = false
+    /// Where a try at a thematic break failed: later tries on the line stop there.
+    rule_stop: u64 = 0
+    /// The innermost open block, and the last one whose prefix the line had.
+    current: u64 = 0
+    matched: u64 = 0
+}
+
+priv fn tree_new() -> Tree {
+    let t = Tree {
+        blocks: [], segs: [], refs: Map.new(), defs: [], notes: Map.new(), note_keys: [],
+        kept_blocks: 0, kept_segs: 0, flag_log: [], seg_log: [], cells: [],
+    }
+    t.blocks.push(new_block(.Root, NIL, 0, BlockState { first_line: 0, first_seg: 0, start_line: 0 }, 0))
+    t
+}
+
+priv fn new_block(kind: Kind, parent: u64, start: u64, state: BlockState, at: u64) -> Block {
+    Block { kind, parent, next: at + 1, start, end: start, state, seg_from: state.first_seg, seg_to: state.first_seg }
+}
+
+priv fn process_line(mut t: Tree, mut p: Lines, src: [u8], start: u64, end: u64) {
+    p.start = start
+    p.end = end
+    p.offset = if start == 0 && has_at(src[..end], 0, b"\xef\xbb\xbf") { 3 } else { start }
+    p.column = 0
+    p.nonspace = start
+    p.nonspace_column = 0
+    p.rule_stop = start
+    p.indent = 0
+    p.blank = false
+    p.partial_tab = false
+    p.number += 1
+    let all = false
+    let container = match_open(mut t, mut p, src, mut all)
+    if container == NIL { return }
+    p.matched = container
+    let into = open_new(mut t, mut p, src, container, all)
+    add_text(mut t, mut p, src, into)
+}
+
+/// Adds a block of `kind` as the last child of `parent`, closing the blocks that cannot hold it.
+priv fn add_child(mut t: Tree, mut p: Lines, src: [u8], parent: u64, kind: Kind, start: u64) -> u64 {
+    // The blocks the line did not match close first: a block starting leaves no lazy continuation.
+    while p.current != parent && t.blocks[p.current].state.open && is_below(t, p.current, parent) {
+        p.current = finalize(mut t, p, src, p.current)
+    }
+    let into = parent
+    while !can_contain(t.blocks[into].kind, kind) { into = finalize(mut t, p, src, into) }
+    let i = t.blocks.len()
+    let state = BlockState {
+        first_line: p.start, first_seg: t.segs.len(), first_def: t.defs.len(), start_line: p.number, prev: t.blocks[into].state.last_child,
+    }
+    t.blocks.push(new_block(kind, into, start, state, i))
+    t.blocks[into].state.last_child = i
+    i
+}
+
+priv fn is_below(t: Tree, block: u64, ancestor: u64) -> bool {
+    let c = t.blocks[block].parent
+    while c != NIL {
+        if c == ancestor { return true }
+        c = t.blocks[c].parent
+    }
+    false
+}
+
+priv fn can_contain(parent: Kind, child: Kind) -> bool {
+    match parent {
+        .Root | .Quote | .Item | .FootnoteDefinition => child != .Item && child != .TableRow && child != .TableCell,
+        .List => child == .Item,
+        .Table => child == .TableRow,
+        .TableRow => child == .TableCell,
+        _ => false,
+    }
+}
+
+priv fn accepts_lines(k: Kind) -> bool { k is .Paragraph | .Heading | .CodeBlock | .MathBlock }
+
+/// Closes block `i` and returns its parent.
+priv fn finalize(mut t: Tree, p: Lines, src: [u8], i: u64) -> u64 {
+    let parent = t.blocks[i].parent
+    let kind = t.blocks[i].kind
+    let last = t.blocks[i].state.last_child
+    let next = t.blocks.len()
+    t.blocks[i].state.open = false
+    t.blocks[i].next = next
+    if kind == .MathBlock && t.blocks[i].state.math_done {}
+    else if t.blocks[i].seg_to > t.blocks[i].seg_from { t.blocks[i].end = t.segs[t.blocks[i].seg_to - 1].end }
+    else if last != NIL { t.blocks[i].end = std.num.max<u64>(t.blocks[i].end, t.blocks[last].end) }
+    match kind {
+        .Paragraph => {
+            if !resolve_definitions(mut t, src, i) {
+                // Nothing but definitions: the paragraph goes.
+                t.blocks[parent].state.last_child = t.blocks[i].state.prev
+                t.blocks.truncate(i)
+                return parent
+            }
+            if p.ext.alerts { alert_marker(mut t, src, i) }
+        },
+        .CodeBlock => if !t.blocks[i].fenced {
+            // Blank lines at the end are not the code's.
+            let from = t.blocks[i].seg_from
+            let to = t.blocks[i].seg_to
+            while to > from && only_blanks(src[t.segs[to - 1].start..t.segs[to - 1].end]) { to -= 1 }
+            t.blocks[i].seg_to = to
+            if to > from { t.blocks[i].end = t.segs[to - 1].end }
+        },
+        .List => t.blocks[i].tight = is_tight(mut t, i),
+        .Item => if last == NIL {
+            // An item without children spans its line.
+            t.blocks[i].end = std.num.max<u64>(t.blocks[i].end, line_end(src, t.blocks[i].start))
+        },
+        .Quote => if t.blocks[i].state.alert != .None { alert_quote(mut t, p, i) },
+        _ => (),
+    }
+    if parent != NIL { t.blocks[parent].end = std.num.max<u64>(t.blocks[parent].end, t.blocks[i].end) }
+    parent
+}
+
+/// The block after `i` with its parent, or `NIL`.
+@inline
+priv fn next_sibling(t: Tree, i: u64) -> u64 {
+    let n = t.blocks[i].next
+    if n < t.blocks.len() && t.blocks[n].parent == t.blocks[i].parent { n } else { NIL }
+}
+
+priv fn is_tight(mut t: Tree, list: u64) -> bool {
+    let item = if t.blocks[list].state.last_child == NIL { NIL } else { list + 1 }
+    while item != NIL {
+        let after = next_sibling(t, item)
+        if after != NIL && t.blocks[item].state.last_blank { return false }
+        let sub = if t.blocks[item].state.last_child == NIL { NIL } else { item + 1 }
+        while sub != NIL {
+            let next = next_sibling(t, sub)
+            if (after != NIL || next != NIL) && ends_blank(mut t, sub) { return false }
+            sub = next
+        }
+        item = after
+    }
+    true
+}
+
+/// Whether a block ends with a blank line, looking into the last items of lists.
+priv fn ends_blank(mut t: Tree, block: u64) -> bool {
+    let i = block
+    loop {
+        if t.blocks[i].state.blank_checked { return t.blocks[i].state.last_blank }
+        log_flags(mut t, i)
+        t.blocks[i].state.blank_checked = true
+        let last = t.blocks[i].state.last_child
+        if (t.blocks[i].kind is .List | .Item) && last != NIL {
+            i = last
+            continue
+        }
+        return t.blocks[i].state.last_blank
+    }
+}
+
+@inline
+priv fn log_flags(mut t: Tree, i: u64) {
+    if i < t.kept_blocks {
+        let s = t.blocks[i].state
+        t.flag_log.push(FlagChange { block: i, last_blank: s.last_blank, blank_checked: s.blank_checked })
+    }
+}
+
+/// Reads the first line of paragraph `i`, the first block of a top-level quote, as GitHub does an
+/// alert's marker. A marker alone in its paragraph waits for the quote to end.
+priv fn alert_marker(mut t: Tree, src: [u8], i: u64) {
+    let q = t.blocks[i].parent
+    let from = t.blocks[i].seg_from
+    let count = t.blocks[i].seg_to - from
+    if q == 0 || q == NIL || t.blocks[q].kind != .Quote || t.blocks[q].parent != 0 { return }
+    if t.blocks[i].state.prev != NIL || count == 0 { return }
+    let alert = scan_alert(src[t.segs[from].start..t.segs[from].end])
+    if alert == .None { return }
+    if count == 1 {
+        t.blocks[q].state.alert = alert
+        return
+    }
+    t.blocks[i].seg_from = from + 1
+    t.blocks[i].start = t.segs[from + 1].start
+    t.blocks[q].alert = alert
+}
+
+/// Makes quote `i`, whose first paragraph is an alert's marker alone, the alert if a block other
+/// than a footnote's definition follows the marker, or while the quote is still being written. The
+/// marker's paragraph stays, without lines.
+priv fn alert_quote(mut t: Tree, p: Lines, i: u64) {
+    let m = i + 1
+    let end = t.blocks[i].next
+    if m >= end || t.blocks[m].kind != .Paragraph || t.blocks[m].seg_to - t.blocks[m].seg_from != 1 { return }
+    let follows = p.streaming && t.blocks[i].open
+    let j = t.blocks[m].next
+    while j < end && !follows {
+        follows = t.blocks[j].kind != .FootnoteDefinition
+        j = t.blocks[j].next
+    }
+    if !follows { return }
+    t.blocks[i].alert = t.blocks[i].state.alert
+    t.blocks[m].seg_to = t.blocks[m].seg_from
+}
+
+/// Takes the link reference definitions off the start of paragraph `i`, and reports whether text
+/// remains.
+priv fn resolve_definitions(mut t: Tree, src: [u8], i: u64) -> bool {
+    let from = t.blocks[i].seg_from
+    let to = t.blocks[i].seg_to
+    if from == to { return false }
+    let first = t.segs[from]
+    if first.start >= src.len || src[first.start] != '[' || first.start == first.end || first.pad != 0 { return true }
+    let text = content_of(t, src, i).text
+    let b: [u8] = text
+    let pos: u64 = 0
+    while pos < b.len && b[pos] == '[' {
+        let n = read_definition(mut t, b[pos..])
+        if n == 0 { break }
+        pos += n
+    }
+    if pos == 0 { return true }
+    // Drop the lines the definitions took.
+    let left = pos
+    while from < to {
+        let s = t.segs[from]
+        let l = s.pad + s.end - s.start + 1
+        if left < l { break }
+        left -= l
+        from += 1
+    }
+    if from < to && left > 0 {
+        let s = t.segs[from]
+        if from < t.kept_segs { t.seg_log.push(SegChange { at: from, seg: s }) }
+        let take = if left > s.pad { left - s.pad } else { 0 }
+        t.segs[from] = Seg { start: s.start + take, end: s.end, pad: 0, cell: s.cell }
+    }
+    t.blocks[i].seg_from = from
+    for k in from..to {
+        if !only_blanks(src[t.segs[k].start..t.segs[k].end]) {
+            t.blocks[i].start = t.segs[from].start
+            return true
+        }
+    }
+    t.blocks[i].seg_from = to
+    false
+}
+
+/// Adds a content line to block `i`, moving its lines to the end first if others came after them.
+priv fn append_seg(mut t: Tree, i: u64, s: Seg) {
+    let to = t.blocks[i].seg_to
+    if to != t.segs.len() {
+        let from = t.blocks[i].seg_from
+        t.blocks[i].seg_from = t.segs.len()
+        for k in from..to {
+            let seg = t.segs[k]
+            t.segs.push(seg)
+        }
+        to = t.segs.len()
+    }
+    t.segs.push(s)
+    t.blocks[i].seg_to = to + 1
+}
+
+/// Adds the rest of the line to the content of block `i`.
+priv fn add_line(mut t: Tree, mut p: Lines, i: u64) {
+    let pad: u64 = 0
+    if p.partial_tab {
+        p.offset += 1
+        pad = TAB_STOP - p.column % TAB_STOP
+    }
+    append_seg(mut t, i, Seg { start: std.num.min<u64>(p.offset, p.end), end: p.end, pad })
+    t.blocks[i].end = p.end
+}
+
+@inline
+priv fn find_nonspace(mut p: Lines, src: [u8]) {
+    if p.nonspace <= p.offset {
+        let at = p.offset
+        let column = p.column
+        while at < p.end {
+            if src[at] == ' ' { column += 1 }
+            else if src[at] == '\t' { column += TAB_STOP - column % TAB_STOP }
+            else { break }
+            at += 1
+        }
+        p.nonspace = at
+        p.nonspace_column = column
+    }
+    p.indent = p.nonspace_column - p.column
+    p.blank = p.nonspace >= p.end
+}
+
+/// Advances by `count` columns, which may take part of a tab, or bytes.
+priv fn advance(mut p: Lines, src: [u8], count: u64, columns: bool) {
+    let left = count
+    while left > 0 && p.offset < p.end {
+        if src[p.offset] == '\t' {
+            let to_tab = TAB_STOP - p.column % TAB_STOP
+            if columns {
+                p.partial_tab = to_tab > left
+                let by = std.num.min<u64>(left, to_tab)
+                p.column += by
+                if !p.partial_tab { p.offset += 1 }
+                left -= by
+            } else {
+                p.partial_tab = false
+                p.column += to_tab
+                p.offset += 1
+                left -= 1
+            }
+        } else {
+            p.partial_tab = false
+            p.offset += 1
+            p.column += 1
+            left -= 1
+        }
+    }
+}
+
+/// Matches the line against the open blocks' prefixes and returns the last that matched, or `NIL`
+/// when the line is done, as a closing fence is.
+priv fn match_open(mut t: Tree, mut p: Lines, src: [u8], mut all: bool) -> u64 {
+    let container: u64 = 0
+    loop {
+        let i = t.blocks[container].state.last_child
+        if i == NIL || !t.blocks[i].state.open { break }
+        container = i
+        find_nonspace(mut p, src)
+        let s = t.blocks[i].state
+        let matched = true
+        match t.blocks[i].kind {
+            .Quote => matched = quote_prefix(mut p, src),
+            .Item => {
+                let width = s.marker_offset + s.padding
+                if p.indent >= width { advance(mut p, src, width, true) }
+                else if p.blank && s.last_child != NIL { advance(mut p, src, p.nonspace - p.offset, false) }
+                else { matched = false }
+            },
+            .FootnoteDefinition => {
+                if p.indent >= 4 { advance(mut p, src, 4, true) }
+                else if !p.blank { matched = false }
+            },
+            .CodeBlock => if !t.blocks[i].fenced {
+                if p.indent >= CODE_INDENT { advance(mut p, src, CODE_INDENT, true) }
+                else if p.blank { advance(mut p, src, p.nonspace - p.offset, false) }
+                else { matched = false }
+            } else {
+                let n: u64 = if p.indent <= 3 && peek(src, p.nonspace, p.end) == s.fence_char {
+                    scan_close_fence(src, p.nonspace, p.end)
+                } else { 0 }
+                if n >= s.fence_length {
+                    // The closing fence ends the block and the line.
+                    t.blocks[i].end = p.end
+                    p.current = finalize(mut t, p, src, i)
+                    t.blocks[i].end = p.end
+                    return NIL
+                }
+                let k = s.fence_offset
+                while k > 0 && p.offset < p.end && is_blank(src[p.offset]) {
+                    advance(mut p, src, 1, true)
+                    k -= 1
+                }
+            },
+            .Heading => matched = false,
+            .HtmlBlock => if s.html_type >= 6 { matched = !p.blank },
+            .Paragraph => matched = !p.blank,
+            .Table => matched = !p.blank && row_has_cells(src[p.nonspace..p.end]),
+            _ => (),
+        }
+        if !matched { return t.blocks[i].parent }
+    }
+    all = true
+    container
+}
+
+priv fn quote_prefix(mut p: Lines, src: [u8]) -> bool {
+    if p.indent > 3 || peek(src, p.nonspace, p.end) != '>' { return false }
+    advance(mut p, src, p.indent + 1, true)
+    if p.offset < p.end && is_blank(src[p.offset]) { advance(mut p, src, 1, true) }
+    true
+}
+
+/// Opens the blocks the line starts inside `container`, and returns the innermost.
+priv fn open_new(mut t: Tree, mut p: Lines, src: [u8], from: u64, all: bool) -> u64 {
+    let container = from
+    let maybe_lazy = t.blocks[p.current].kind == .Paragraph
+    let depth: u64 = 0
+    while takes_blocks(t.blocks[container]) {
+        depth += 1
+        find_nonspace(mut p, src)
+        let next = open_one(mut t, mut p, src, container, all, maybe_lazy, depth)
+        if next == NIL { return container }
+        container = next
+        let kind = t.blocks[container].kind
+        if (accepts_lines(kind) && !t.blocks[container].state.math_done) || kind == .Table { return container }
+        maybe_lazy = false
+    }
+    container
+}
+
+priv fn takes_blocks(b: Block) -> bool {
+    match b.kind {
+        .CodeBlock | .HtmlBlock => false,
+        .MathBlock => b.state.math_done,
+        _ => true,
+    }
+}
+
+/// The rest of the line is taken.
+@inline
+priv fn take_line(mut p: Lines, src: [u8]) { advance(mut p, src, p.end - p.offset, false) }
+
+/// Opens the block the line starts at its first character inside `cont`, or returns `NIL`.
+priv fn open_one(mut t: Tree, mut p: Lines, src: [u8], cont: u64, all: bool, maybe_lazy: bool, depth: u64) -> u64 {
+    let at = p.nonspace
+    let end = p.end
+    let kind = t.blocks[cont].kind
+    if p.indent >= CODE_INDENT {
+        if maybe_lazy || p.blank { return NIL }
+        advance(mut p, src, CODE_INDENT, true)
+        return add_child(mut t, mut p, src, cont, .CodeBlock, p.offset)
+    }
+    let c = peek(src, at, end)
+    if c == '>' && depth < MAX_DEPTH {
+        advance(mut p, src, at + 1 - p.offset, false)
+        if p.offset < end && is_blank(src[p.offset]) { advance(mut p, src, 1, true) }
+        return add_child(mut t, mut p, src, cont, .Quote, at)
+    }
+    if c == '#' {
+        let n = scan_atx(src, at, end)
+        if n > 0 {
+            advance(mut p, src, at + n - p.offset, false)
+            let i = add_child(mut t, mut p, src, cont, .Heading, at)
+            t.blocks[i].level = skip_run(src, at, end, '#') - at
+            return i
+        }
+    }
+    if c == '`' || c == '~' {
+        let n = scan_open_fence(src, at, end)
+        if n > 0 {
+            let i = add_child(mut t, mut p, src, cont, .CodeBlock, at)
+            t.blocks[i].fenced = true
+            t.blocks[i].state.fence_char = c
+            t.blocks[i].state.fence_length = n
+            t.blocks[i].state.fence_offset = at - p.offset
+            let a = skip_blanks(src, at + n, end)
+            t.blocks[i].info = unescape(src[a..trim_blanks_end(src, a, end)])
+            t.blocks[i].end = end
+            take_line(mut p, src)
+            return i
+        }
+    }
+    if c == '<' {
+        let n = scan_html_block(src, at, end)
+        if n == 0 && kind != .Paragraph && (all || t.blocks[p.current].kind != .Paragraph) && scan_html_block7(src, at, end) { n = 7 }
+        if n > 0 {
+            let i = add_child(mut t, mut p, src, cont, .HtmlBlock, at)
+            t.blocks[i].state.html_type = n
+            return i
+        }
+    }
+    if kind == .Paragraph && (c == '=' || c == '-') {
+        let n = scan_setext(src, at, end)
+        if n > 0 {
+            if t.blocks[cont].seg_to > t.blocks[cont].seg_from && resolve_definitions(mut t, src, cont) {
+                t.blocks[cont].kind = .Heading
+                t.blocks[cont].level = n
+                t.blocks[cont].end = end
+                take_line(mut p, src)
+            }
+            return cont
+        }
+    }
+    if (kind != .Paragraph || all) && p.rule_stop <= at && scan_rule(mut p, src, at) {
+        let i = add_child(mut t, mut p, src, cont, .ThematicBreak, at)
+        t.blocks[i].end = end
+        take_line(mut p, src)
+        return i
+    }
+    if p.ext.math && (c == '$' || c == '\\') {
+        let i = open_math(mut t, mut p, src, cont)
+        if i != NIL { return i }
+    }
+    if p.ext.footnotes && c == '[' && depth < MAX_DEPTH {
+        let n = scan_footnote(src, at, end)
+        if n > 0 {
+            let label = src[at + 2..std.bytes.find_byte(src, at, end, ']')]
+            advance(mut p, src, at + n - p.offset, false)
+            let i = add_child(mut t, mut p, src, cont, .FootnoteDefinition, at)
+            t.blocks[i].info = owned(label)
+            let key = label_key(label)
+            if !t.notes.contains(key) {
+                t.note_keys.push(key.clone())
+                t.notes.insert(key, i)
+            }
+            return i
+        }
+    }
+    if depth < MAX_DEPTH {
+        let i = open_item(mut t, mut p, src, cont)
+        if i != NIL { return i }
+    }
+    if !p.ext.tables { return NIL }
+    if kind == .Paragraph { return open_table(mut t, mut p, src, cont) }
+    if kind == .Table && !p.blank {
+        add_row(mut t, mut p, src, cont)
+        return cont
+    }
+    NIL
+}
+
+/// Opens a list item, and its list unless `cont` is a list it continues.
+priv fn open_item(mut t: Tree, mut p: Lines, src: [u8], cont: u64) -> u64 {
+    let at = p.nonspace
+    let end = p.end
+    let interrupts = t.blocks[cont].kind == .Paragraph
+    let c = peek(src, at, end)
+    let pos = at
+    let ordered = false
+    let number: u64 = 0
+    if c == '*' || c == '-' || c == '+' {
+        pos += 1
+    } else if is_digit(c) {
+        while pos - at < 9 && is_digit(peek(src, pos, end)) {
+            number = number * 10 + (src[pos] - '0').to_u64()
+            pos += 1
+        }
+        if interrupts && number != 1 { return NIL }
+        c = peek(src, pos, end)
+        if c != '.' && c != ')' { return NIL }
+        pos += 1
+        ordered = true
+    } else { return NIL }
+    if pos < end && !is_blank(src[pos]) { return NIL }
+    if interrupts && skip_blanks(src, pos, end) == end { return NIL }
+    let width = pos - at
+    let marker_offset = p.indent
+    advance(mut p, src, pos - p.offset, false)
+    let tab = p.partial_tab
+    let offset = p.offset
+    let column = p.column
+    while p.column - column <= 5 && p.offset < end && is_blank(src[p.offset]) { advance(mut p, src, 1, true) }
+    let gap = p.column - column
+    let padding = width + gap
+    if gap >= 5 || gap < 1 || p.offset >= end {
+        padding = width + 1
+        p.offset = offset
+        p.column = column
+        p.partial_tab = tab
+        if gap > 0 { advance(mut p, src, 1, true) }
+    }
+    let list = cont
+    if t.blocks[cont].kind != .List || t.blocks[cont].ordered != ordered || t.blocks[cont].marker != c {
+        list = add_child(mut t, mut p, src, cont, .List, at)
+        number_block(mut t, list, ordered, c, number, marker_offset, padding)
+    }
+    let item = add_child(mut t, mut p, src, list, .Item, at)
+    number_block(mut t, item, ordered, c, number, marker_offset, padding)
+    t.blocks[item].end = p.offset
+    if p.ext.tasks { task_marker(mut t, mut p, src, item) }
+    item
+}
+
+priv fn number_block(mut t: Tree, i: u64, ordered: bool, marker: u8, number: u64, marker_offset: u64, padding: u64) {
+    t.blocks[i].ordered = ordered
+    t.blocks[i].marker = marker
+    t.blocks[i].number = number
+    t.blocks[i].state.marker_offset = marker_offset
+    t.blocks[i].state.padding = padding
+}
+
+/// Reads `[ ]` or `[x]` at the start of an item's first line, with text after it, as its task.
+priv fn task_marker(mut t: Tree, mut p: Lines, src: [u8], item: u64) {
+    let i = p.offset
+    if p.partial_tab || i + 3 >= p.end || src[i] != '[' || src[i + 2] != ']' { return }
+    let c = src[i + 1]
+    if (c != ' ' && (c | 32) != 'x') || !is_blank(src[i + 3]) || skip_blanks(src, i + 3, p.end) == p.end { return }
+    t.blocks[item].task = if c == ' ' { .Unchecked } else { .Checked }
+    advance(mut p, src, 4, true)
+}
+
+/// Opens display math at a line starting with `$$` or `\[`, unless its closing delimiter comes
+/// before the end of the line with text after it: then it is math within a paragraph.
+priv fn open_math(mut t: Tree, mut p: Lines, src: [u8], cont: u64) -> u64 {
+    let at = p.nonspace
+    let line = src[..p.end]
+    let bracket = has_at(line, at, b"\\[")
+    if !bracket && !has_at(line, at, b"$$") { return NIL }
+    let to = p.end
+    let done = false
+    let close = if bracket { find_at(line, b"\\]", at + 2) } else { find_at(line, b"$$", at + 2) }
+    if close != NIL {
+        if skip_blanks(src, close + 2, p.end) < p.end { return NIL }
+        done = true
+        to = close
+    }
+    let i = add_child(mut t, mut p, src, cont, .MathBlock, at)
+    t.blocks[i].state.math_bracket = bracket
+    t.blocks[i].state.math_done = done
+    let from = skip_blanks(src, at + 2, to)
+    to = trim_blanks_end(src, from, to)
+    if from < to { append_seg(mut t, i, Seg { start: from, end: to }) }
+    t.blocks[i].end = p.end
+    take_line(mut p, src)
+    i
+}
+
+/// Turns the last line of paragraph `cont` into a table's header when the line is a delimiter row
+/// of as many cells.
+priv fn open_table(mut t: Tree, mut p: Lines, src: [u8], cont: u64) -> u64 {
+    let from = t.blocks[cont].seg_from
+    let to = t.blocks[cont].seg_to
+    if t.blocks[cont].state.table_tried || from == to { return NIL }
+    let align = scan_delimiter_row(src[p.nonspace..p.end])
+    if align.len() == 0 { return NIL }
+    let head = t.segs[to - 1]
+    if head.pad != 0 { return NIL }
+    split_row(src[head.start..head.end], mut t.cells)
+    let columns = align.len()
+    if t.cells.len() != columns {
+        t.blocks[cont].state.table_tried = true
+        return NIL
+    }
+    let table = cont
+    if to - from > 1 {
+        let parent = t.blocks[cont].parent
+        let first_line = t.blocks[cont].state.first_line
+        t.blocks[cont].seg_to = to - 1
+        p.current = finalize(mut t, p, src, cont)
+        let stays = t.blocks.len() > cont
+        table = add_child(mut t, mut p, src, parent, .Table, head.start)
+        // Parsing it anew starts with the paragraph its header came from.
+        t.blocks[table].state.first_line = first_line
+        if stays { t.blocks[table].state.joined = cont }
+    } else {
+        t.blocks[cont].kind = .Table
+        t.blocks[cont].seg_from = to
+    }
+    t.blocks[table].align = move align
+    let row = add_child(mut t, mut p, src, table, .TableRow, head.start)
+    t.blocks[row].header = true
+    add_cells(mut t, mut p, src, row, head.start, head.end, columns)
+    let _ = finalize(mut t, p, src, row)
+    t.blocks[table].end = p.end
+    take_line(mut p, src)
+    p.current = table
+    p.matched = table
+    table
+}
+
+/// Adds the line as a row of `table`.
+priv fn add_row(mut t: Tree, mut p: Lines, src: [u8], table: u64) {
+    let at = p.nonspace
+    split_row(src[at..p.end], mut t.cells)
+    let columns = t.blocks[table].align.len()
+    let row = add_child(mut t, mut p, src, table, .TableRow, at)
+    add_cells(mut t, mut p, src, row, at, p.end, columns)
+    let _ = finalize(mut t, p, src, row)
+    take_line(mut p, src)
+}
+
+/// Adds the cells `t.cells` holds to a row, as many as the table has columns, those missing empty.
+priv fn add_cells(mut t: Tree, mut p: Lines, src: [u8], row: u64, base: u64, end: u64, columns: u64) {
+    for k in 0..columns {
+        let span = if k < t.cells.len() { t.cells[k] } else { CellSpan { start: end - base, end: end - base } }
+        let i = add_child(mut t, mut p, src, row, .TableCell, base + span.start)
+        if span.end > span.start {
+            append_seg(mut t, i, Seg { start: base + span.start, end: base + span.end, cell: true })
+            t.blocks[i].end = base + span.end
+        }
+        let _ = finalize(mut t, p, src, i)
+    }
+}
+
+/// Adds what remains of the line to `into`, or to the paragraph it lazily continues.
+priv fn add_text(mut t: Tree, mut p: Lines, src: [u8], into: u64) {
+    let container = into
+    find_nonspace(mut p, src)
+    let kind = t.blocks[container].kind
+    let state = t.blocks[container].state
+    if p.blank && state.last_child != NIL {
+        log_flags(mut t, state.last_child)
+        t.blocks[state.last_child].state.last_blank = true
+    }
+    t.blocks[container].state.last_blank = p.blank && !(kind is .Quote | .Heading | .ThematicBreak | .MathBlock)
+        && !(kind == .CodeBlock && t.blocks[container].fenced)
+        && !(kind == .Item && state.last_child == NIL && state.start_line == p.number)
+    let up = t.blocks[container].parent
+    while up != NIL {
+        t.blocks[up].state.last_blank = false
+        up = t.blocks[up].parent
+    }
+    if p.current != p.matched && container == p.matched && !p.blank && t.blocks[p.current].kind == .Paragraph {
+        // A lazy continuation line.
+        add_line(mut t, mut p, p.current)
+        return
+    }
+    while p.current != p.matched { p.current = finalize(mut t, p, src, p.current) }
+    if kind == .CodeBlock {
+        // A fence's opening line holds its info string, not code.
+        if !t.blocks[container].fenced || state.start_line != p.number { add_line(mut t, mut p, container) }
+    } else if kind == .MathBlock && state.start_line == p.number {
+        // Its opening line, which open_math took.
+    } else if kind == .MathBlock && !state.math_done {
+        math_line(mut t, mut p, src, container)
+    } else if kind == .HtmlBlock {
+        add_line(mut t, mut p, container)
+        if html_block_ends(state.html_type, src[p.nonspace..p.end]) { container = finalize(mut t, p, src, container) }
+    } else if p.blank {
+    } else if kind == .Heading {
+        heading_text(mut t, mut p, src, container)
+    } else if kind == .Paragraph {
+        advance(mut p, src, p.nonspace - p.offset, false)
+        add_line(mut t, mut p, container)
+    } else {
+        container = add_child(mut t, mut p, src, container, .Paragraph, p.nonspace)
+        advance(mut p, src, p.nonspace - p.offset, false)
+        add_line(mut t, mut p, container)
+    }
+    p.current = container
+}
+
+priv fn math_line(mut t: Tree, mut p: Lines, src: [u8], i: u64) {
+    let rest = src[p.offset..p.end]
+    let z = trim_blanks_end(rest, 0, rest.len)
+    let closes = z >= 2 && (if t.blocks[i].state.math_bracket { rest[z - 2] == '\\' && rest[z - 1] == ']' } else { rest[z - 2] == '$' && rest[z - 1] == '$' })
+    if !closes {
+        add_line(mut t, mut p, i)
+        return
+    }
+    let close = p.offset + z - 2
+    if skip_blanks(src, p.offset, close) < close {
+        add_line(mut t, mut p, i)
+        let last = t.blocks[i].seg_to - 1
+        t.segs[last].end = close
+    }
+    t.blocks[i].state.math_done = true
+    t.blocks[i].end = p.end
+}
+
+/// Adds the text of an ATX heading, without its closing sequence of `#`.
+priv fn heading_text(mut t: Tree, mut p: Lines, src: [u8], i: u64) {
+    advance(mut p, src, p.nonspace - p.offset, false)
+    let start = p.offset
+    let end = trim_blanks_end(src, start, p.end)
+    let k = end
+    while k > start && src[k - 1] == '#' { k -= 1 }
+    if k == start { end = start }
+    else if k < end && is_blank(src[k - 1]) { end = trim_blanks_end(src, start, k) }
+    append_seg(mut t, i, Seg { start, end })
+    t.blocks[i].end = p.end
+}
+
+/// Whether a thematic break is at `i`; where the scan failed is noted when none is.
+priv fn scan_rule(mut p: Lines, src: [u8], i: u64) -> bool {
+    let c = peek(src, i, p.end)
+    if c != '*' && c != '_' && c != '-' {
+        p.rule_stop = i
+        return false
+    }
+    let count: u64 = 1
+    let j = i + 1
+    while j < p.end && (src[j] == c || is_blank(src[j])) {
+        if src[j] == c { count += 1 }
+        j += 1
+    }
+    if count >= 3 && j == p.end { return true }
+    p.rule_stop = j
+    false
+}

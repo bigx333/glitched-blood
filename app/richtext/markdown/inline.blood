@@ -1,0 +1,810 @@
+/// The inline parser: CommonMark's delimiter algorithm over a tree of nodes, flattened to the
+/// block's inlines at the end.
+namespace nova.richtext
+
+/// A node of the tree being built. Its text is the subject's `[from, to)` unless `literal`.
+priv struct Node {
+    kind: InlineKind
+    from: u64
+    to: u64
+    literal: bool = false
+    text: str = ""
+    dest: str = ""
+    title: str = ""
+    start: u64
+    end: u64
+    parent: u64 = NIL
+    first: u64 = NIL
+    last: u64 = NIL
+    prev: u64 = NIL
+    next: u64 = NIL
+    auto: bool = false
+    display: bool = false
+    /// Text others may merge into.
+    plain: bool = false
+}
+
+@derive(Copy)
+priv struct Delim {
+    c: u8
+    count: u64
+    /// The run's length as written.
+    whole: u64
+    node: u64
+    at: u64
+    prev: u64 = NIL
+    next: u64 = NIL
+    opens: bool
+    closes: bool
+}
+
+@derive(Copy)
+priv struct Bracket {
+    node: u64
+    prev: u64
+    /// The offset after the bracket.
+    index: u64
+    image: bool
+    bracket_after: bool = false
+}
+
+/// The offsets after which a search found nothing, so that unclosed openers repeated stay linear.
+@derive(Copy)
+priv struct NoneAfter {
+    display: u64 = NIL
+    dollar: u64 = NIL
+    paren: u64 = NIL
+    bracket: u64 = NIL
+    instruction: u64 = NIL
+    comment: u64 = NIL
+    cdata: u64 = NIL
+    declaration: u64 = NIL
+}
+
+priv struct InlineParser {
+    ext: Extensions
+    pos: u64
+    nodes: Vec<Node>
+    delims: Vec<Delim>
+    last_delim: u64
+    brackets: Vec<Bracket>
+    last_bracket: u64
+    /// How many brackets there were when a link last closed: those before it open no link.
+    linked: u64
+    /// The last run of backticks of each length, once a search reached the end.
+    backticks: Vec<u64>
+    backticks_known: bool
+    none: NoneAfter
+    /// Where `$$` and `$` open math that nothing closes.
+    open_display: u64
+    open_dollar: u64
+    /// A bracket healing leaves out, as the text of a link being written.
+    hide: u64
+    labels: Vec<str>
+    /// The openers no closer matched, for healing.
+    leftover: Vec<Delim>
+}
+
+priv struct ParsedInlines {
+    inlines: Vec<Inline>
+    labels: Vec<str>
+}
+
+priv fn inline_parser_new() -> InlineParser {
+    InlineParser {
+        ext: Extensions {}, pos: 0, nodes: [], delims: [], last_delim: NIL, brackets: [], last_bracket: NIL, linked: 0,
+        backticks: [], backticks_known: false, none: NoneAfter {}, open_display: NIL, open_dollar: NIL, hide: NIL,
+        labels: [], leftover: [],
+    }
+}
+
+/// Parses a block's text. `heal` completes what its end leaves open, as the document streams.
+priv fn parse_text(mut ip: InlineParser, t: Tree, content: Content, ext: Extensions, heal: bool) -> ParsedInlines {
+    let all: [u8] = content.text
+    let a: u64 = 0
+    let z = all.len
+    while a < z && (is_blank(all[a]) || all[a] == '\n') { a += 1 }
+    while z > a && (is_blank(all[z - 1]) || all[z - 1] == '\n') { z -= 1 }
+    ip.ext = ext
+    ip.labels = []
+    ip.hide = NIL
+    let out: Vec<Inline> = []
+    if heal {
+        let h = heal_text(mut ip, t, all[a..z])
+        let s: [u8] = h.text
+        if !h.built { run_inlines(mut ip, t, s) }
+        flatten(ip, s, content, a, h.from, 0, mut out)
+    } else {
+        run_inlines(mut ip, t, all[a..z])
+        flatten(ip, all[a..z], content, a, z - a, 0, mut out)
+    }
+    ParsedInlines { inlines: out, labels: std.mem.take(mut ip.labels) }
+}
+
+/// Parses `s` into the node tree, node 0 its root.
+priv fn run_inlines(mut ip: InlineParser, t: Tree, s: [u8]) {
+    ip.pos = 0
+    ip.nodes.clear()
+    ip.nodes.push(Node { kind: .Text, from: 0, to: 0, start: 0, end: s.len })
+    ip.delims.clear()
+    ip.brackets.clear()
+    ip.last_delim = NIL
+    ip.last_bracket = NIL
+    ip.linked = 0
+    ip.backticks.clear()
+    ip.backticks_known = false
+    ip.none = NoneAfter {}
+    ip.open_display = NIL
+    ip.open_dollar = NIL
+    ip.leftover.clear()
+    while ip.pos < s.len { parse_one(mut ip, t, s) }
+    process_emphasis(mut ip, 0, true)
+    join_texts(mut ip, s, 0)
+    if ip.ext.autolinks && has_byte(s, '@') { email_links(mut ip, s, 0) }
+    let find = reference_bytes(s, ip.ext)
+    if any_reference(find) { let _ = split_references(mut ip, s, find, 0, 0) }
+}
+
+priv fn add_node(mut ip: InlineParser, move n: Node) -> u64 {
+    ip.nodes.push(move n)
+    ip.nodes.len() - 1
+}
+
+/// A new node over the subject's `[start, end)`, showing its `[from, to)`.
+priv fn new_node(mut ip: InlineParser, kind: InlineKind, from: u64, to: u64, start: u64, end: u64) -> u64 {
+    add_node(mut ip, Node { kind, from, to, start, end })
+}
+
+@inline
+priv fn node_text(n: Node, s: [u8]) -> [u8] from { n, s } { if n.literal { n.text } else { s[n.from..n.to] } }
+
+priv fn append_node(mut ip: InlineParser, parent: u64, child: u64) {
+    let last = ip.nodes[parent].last
+    ip.nodes[child].parent = parent
+    ip.nodes[child].prev = last
+    ip.nodes[child].next = NIL
+    if last != NIL { ip.nodes[last].next = child } else { ip.nodes[parent].first = child }
+    ip.nodes[parent].last = child
+}
+
+priv fn unlink(mut ip: InlineParser, c: u64) {
+    let parent = ip.nodes[c].parent
+    let prev = ip.nodes[c].prev
+    let next = ip.nodes[c].next
+    if prev != NIL { ip.nodes[prev].next = next } else if parent != NIL { ip.nodes[parent].first = next }
+    if next != NIL { ip.nodes[next].prev = prev } else if parent != NIL { ip.nodes[parent].last = prev }
+    ip.nodes[c].parent = NIL
+    ip.nodes[c].prev = NIL
+    ip.nodes[c].next = NIL
+}
+
+priv fn insert_after(mut ip: InlineParser, c: u64, sibling: u64) {
+    unlink(mut ip, sibling)
+    let parent = ip.nodes[c].parent
+    let next = ip.nodes[c].next
+    ip.nodes[sibling].parent = parent
+    ip.nodes[sibling].prev = c
+    ip.nodes[sibling].next = next
+    if next != NIL { ip.nodes[next].prev = sibling } else if parent != NIL { ip.nodes[parent].last = sibling }
+    ip.nodes[c].next = sibling
+}
+
+/// Moves the siblings after `from`, up to `until`, into `into`.
+priv fn move_siblings(mut ip: InlineParser, from: u64, until: u64, into: u64) {
+    let c = ip.nodes[from].next
+    while c != NIL && c != until {
+        let next = ip.nodes[c].next
+        unlink(mut ip, c)
+        append_node(mut ip, into, c)
+        c = next
+    }
+}
+
+/// Adds the subject's `[a, z)` as text, merged into the text before it when that ends there.
+priv fn add_text_run(mut ip: InlineParser, a: u64, z: u64) {
+    if a >= z { return }
+    let last = ip.nodes[0].last
+    if last != NIL && ip.nodes[last].plain && ip.nodes[last].end == a {
+        ip.nodes[last].end = z
+        ip.nodes[last].to = z
+        return
+    }
+    let c = new_node(mut ip, .Text, a, z, a, z)
+    ip.nodes[c].plain = true
+    append_node(mut ip, 0, c)
+}
+
+/// Adds text that shows the subject's `[from, to)` for its `[start, end)`, as an escape does.
+priv fn add_literal(mut ip: InlineParser, from: u64, to: u64, start: u64, end: u64) -> u64 {
+    let c = new_node(mut ip, .Text, from, to, start, end)
+    append_node(mut ip, 0, c)
+    c
+}
+
+/// Bytes that may start syntax: `\n \ ` * _ [ ] ! < & ~ $ : w`.
+@inline(always)
+priv fn is_special(c: u8) -> bool {
+    match c {
+        '\n' | '!' | '$' | '&' | '*' | ':' | '<' | '[' | '\\' | ']' | '_' | '`' | 'w' | '~' => true,
+        _ => false,
+    }
+}
+
+priv fn parse_one(mut ip: InlineParser, t: Tree, s: [u8]) {
+    let at = ip.pos
+    match s[at] {
+        '\n' => parse_newline(mut ip, s),
+        '\\' => parse_backslash(mut ip, s),
+        '`' => parse_backticks(mut ip, s),
+        '*' => handle_delim(mut ip, s, '*'),
+        '_' => handle_delim(mut ip, s, '_'),
+        '~' => if ip.ext.strikethrough { handle_delim(mut ip, s, '~') } else { take_byte(mut ip) },
+        '[' => {
+            let n = add_literal(mut ip, at, if at == ip.hide { at } else { at + 1 }, at, at + 1)
+            add_bracket(mut ip, n, at + 1, false)
+            ip.pos += 1
+        },
+        '!' => if at + 1 < s.len && s[at + 1] == '[' {
+            let n = add_literal(mut ip, at, if at == ip.hide { at } else { at + 2 }, at, at + 2)
+            add_bracket(mut ip, n, at + 2, true)
+            ip.pos += 2
+        } else { take_byte(mut ip) },
+        ']' => close_bracket(mut ip, t, s),
+        '<' => parse_angle(mut ip, s),
+        '&' => {
+            let e = entity_at(s, at)
+            if e.len == 0 { take_byte(mut ip) }
+            else {
+                let n = add_node(mut ip, Node { kind: .Text, from: at, to: at, literal: true, text: e.text.clone(), start: at, end: at + e.len })
+                append_node(mut ip, 0, n)
+                ip.pos += e.len
+            }
+        },
+        '$' => if !ip.ext.math || !parse_dollar(mut ip, s) { take_byte(mut ip) },
+        ':' => if !ip.ext.autolinks || !url_link(mut ip, s) { take_byte(mut ip) },
+        'w' => if !ip.ext.autolinks || !www_link(mut ip, s) { parse_plain(mut ip, s) },
+        _ => parse_plain(mut ip, s),
+    }
+}
+
+@inline
+priv fn take_byte(mut ip: InlineParser) {
+    add_text_run(mut ip, ip.pos, ip.pos + 1)
+    ip.pos += 1
+}
+
+/// Adds the text up to the next byte that may start syntax.
+priv fn parse_plain(mut ip: InlineParser, s: [u8]) {
+    let j = ip.pos + 1
+    while j < s.len {
+        let c = s[j]
+        if is_special(c) {
+            let passes = match c {
+                'w' => !ip.ext.autolinks || !has_at(s, j, b"www."),
+                ':' => !ip.ext.autolinks || !has_at(s, j, b"://"),
+                '$' => !ip.ext.math,
+                '~' => !ip.ext.strikethrough,
+                _ => false,
+            }
+            if !passes { break }
+        }
+        j += 1
+    }
+    add_text_run(mut ip, ip.pos, j)
+    ip.pos = j
+}
+
+priv fn parse_newline(mut ip: InlineParser, s: [u8]) {
+    let at = ip.pos
+    ip.pos += 1
+    let hard = false
+    let last = ip.nodes[0].last
+    if last != NIL && ip.nodes[last].literal {
+        // A space written as an entity.
+        if ip.nodes[last].text == " " { ip.nodes[last].text = "" }
+    } else if last != NIL && ip.nodes[last].kind == .Text {
+        let from = ip.nodes[last].from
+        let to = ip.nodes[last].to
+        let z = to
+        while z > from && s[z - 1] == ' ' { z -= 1 }
+        if z < to {
+            hard = to - z >= 2
+            ip.nodes[last].to = z
+            if ip.nodes[last].plain { ip.nodes[last].end = z }
+        }
+    }
+    let c = new_node(mut ip, if hard { .LineBreak } else { .SoftBreak }, at, at, at, at + 1)
+    append_node(mut ip, 0, c)
+    ip.pos = skip_blanks(s, ip.pos, s.len)
+}
+
+priv fn parse_backslash(mut ip: InlineParser, s: [u8]) {
+    let at = ip.pos
+    ip.pos += 1
+    if ip.pos < s.len {
+        let c = s[ip.pos]
+        if c == '\n' {
+            ip.pos += 1
+            let n = new_node(mut ip, .LineBreak, at, at, at, ip.pos)
+            append_node(mut ip, 0, n)
+            ip.pos = skip_blanks(s, ip.pos, s.len)
+            return
+        }
+        if ip.ext.math && (c == '(' || c == '[') {
+            let square = c == '['
+            let none = if square { ip.none.bracket } else { ip.none.paren }
+            let k = NIL
+            if none == NIL || ip.pos < none {
+                k = if square { find_at(s, b"\\]", ip.pos + 1) } else { find_at(s, b"\\)", ip.pos + 1) }
+                if k == NIL { if square { ip.none.bracket = ip.pos } else { ip.none.paren = ip.pos } }
+            }
+            if k != NIL && k > ip.pos + 1 {
+                let n = new_node(mut ip, .Math, ip.pos + 1, k, at, k + 2)
+                ip.nodes[n].display = square
+                append_node(mut ip, 0, n)
+                ip.pos = k + 2
+                return
+            }
+        }
+        if is_escapable(c) {
+            let _ = add_literal(mut ip, ip.pos, ip.pos + 1, at, ip.pos + 1)
+            ip.pos += 1
+            return
+        }
+    }
+    add_text_run(mut ip, at, ip.pos)
+}
+
+priv const MAX_BACKTICKS: u64 = 1000
+
+priv fn parse_backticks(mut ip: InlineParser, s: [u8]) {
+    let start = ip.pos
+    let after = skip_run(s, start, s.len, '`')
+    let n = after - start
+    ip.pos = after
+    let end = close_backticks(mut ip, s, n)
+    if end == 0 {
+        add_text_run(mut ip, start, after)
+        return
+    }
+    let a = after
+    let z = end - n
+    if z - a >= 2 && (s[a] == ' ' || s[a] == '\n') && (s[z - 1] == ' ' || s[z - 1] == '\n') && has_code(s[a..z]) {
+        // Line endings are spaces.
+        a += 1
+        z -= 1
+    }
+    let c = new_node(mut ip, .Code, a, z, start, end)
+    if has_byte(s[a..z], '\n') {
+        ip.nodes[c].literal = true
+        ip.nodes[c].text = owned(s[a..z]).replace("\n", " ")
+    }
+    append_node(mut ip, 0, c)
+    ip.pos = end
+}
+
+/// Whether a code span holds more than spaces and line endings.
+priv fn has_code(b: [u8]) -> bool {
+    for c in b { if c != ' ' && c != '\n' { return true } }
+    false
+}
+
+/// The offset after the run of `n` backticks that closes a span from `pos`, or 0.
+priv fn close_backticks(mut ip: InlineParser, s: [u8], n: u64) -> u64 {
+    if n > MAX_BACKTICKS { return 0 }
+    if ip.backticks_known && (n >= ip.backticks.len() || ip.backticks[n] <= ip.pos) { return 0 }
+    let i = ip.pos
+    loop {
+        i = std.bytes.find_byte(s, i, s.len, '`')
+        if i == s.len { break }
+        let j = skip_run(s, i, s.len, '`')
+        let m = j - i
+        if m <= MAX_BACKTICKS && !ip.backticks_known {
+            while ip.backticks.len() <= m { ip.backticks.push(0) }
+            ip.backticks[m] = i
+        }
+        if m == n { return j }
+        i = j
+    }
+    ip.backticks_known = true
+    0
+}
+
+/// Reads math between `$$`, or `$` with `dollar_math`, at `pos`.
+priv fn parse_dollar(mut ip: InlineParser, s: [u8]) -> bool {
+    let start = ip.pos
+    if has_at(s, start, b"$$") {
+        if ip.none.display != NIL && start >= ip.none.display { return false }
+        let k = find_at(s, b"$$", start + 2)
+        if k == NIL {
+            ip.none.display = start
+            if ip.open_display == NIL { ip.open_display = start }
+            return false
+        }
+        if !has_tex(s[start + 2..k]) { return false }
+        let n = new_node(mut ip, .Math, start + 2, k, start, k + 2)
+        ip.nodes[n].display = true
+        append_node(mut ip, 0, n)
+        ip.pos = k + 2
+        return true
+    }
+    if !ip.ext.dollar_math || start + 1 >= s.len || is_blank(s[start + 1]) || s[start + 1] == '\n' { return false }
+    if ip.none.dollar != NIL && start >= ip.none.dollar { return false }
+    // A dollar before a digit opens math, as `$1+z$`, but it is money unless the next dollar
+    // closes it. Unclosed, it heals as text.
+    let digit = is_digit(s[start + 1])
+    let j = start + 1
+    while j < s.len {
+        let c = s[j]
+        if c == '\\' { j += 1 }
+        else if c == '\n' && j + 1 < s.len && s[j + 1] == '\n' { break }
+        else if c == '$' {
+            if is_blank(s[j - 1]) || s[j - 1] == '\n' || (j + 1 < s.len && is_digit(s[j + 1])) {
+                if digit { return false }
+            } else {
+                let n = new_node(mut ip, .Math, start + 1, j, start, j + 1)
+                append_node(mut ip, 0, n)
+                ip.pos = j + 1
+                return true
+            }
+        }
+        j += 1
+    }
+    ip.none.dollar = start
+    if j >= s.len && ip.open_dollar == NIL && !digit { ip.open_dollar = start }
+    false
+}
+
+priv fn has_tex(b: [u8]) -> bool {
+    for c in b { if !is_blank(c) && c != '\n' { return true } }
+    false
+}
+
+/// Reads an autolink or raw HTML at `<`.
+priv fn parse_angle(mut ip: InlineParser, s: [u8]) {
+    let at = ip.pos
+    let link = scan_autolink(s, at)
+    if link.len > 0 {
+        let inner = owned(s[at + 1..at + link.len - 1])
+        let dest = if link.email { "mailto:$inner" } else { inner }
+        let l = add_node(mut ip, Node { kind: .Link, from: at, to: at, dest, start: at, end: at + link.len, auto: true })
+        append_node(mut ip, 0, l)
+        let text = new_node(mut ip, .Text, at + 1, at + link.len - 1, at + 1, at + link.len - 1)
+        append_node(mut ip, l, text)
+        ip.pos += link.len
+        return
+    }
+    let n = scan_html_tag(mut ip.none, s, at)
+    if n == 0 {
+        take_byte(mut ip)
+        return
+    }
+    let h = new_node(mut ip, .Html, at, at + n, at, at + n)
+    append_node(mut ip, 0, h)
+    ip.pos += n
+}
+
+/// An autolink in angle brackets, `len` 0 for none.
+@derive(Copy)
+priv struct AngleLink {
+    len: u64
+    email: bool = false
+}
+
+priv fn scan_autolink(s: [u8], i: u64) -> AngleLink {
+    let j = i + 1
+    let n = s.len
+    // A scheme of 2 to 32 characters, a colon, no spaces or angle brackets.
+    let k = j
+    while k < n && k - j < 33 && (is_letter(s[k]) || (k > j && (is_digit(s[k]) || s[k] == '+' || s[k] == '.' || s[k] == '-'))) { k += 1 }
+    if k - j >= 2 && k - j <= 32 && k < n && s[k] == ':' {
+        let e = k + 1
+        while e < n && s[e] > ' ' && s[e] != '<' && s[e] != '>' { e += 1 }
+        if e < n && s[e] == '>' { return AngleLink { len: e + 1 - i } }
+    }
+    // An email address.
+    k = j
+    while k < n && (is_alnum(s[k]) || is_email_mark(s[k])) { k += 1 }
+    if k == j || k >= n || s[k] != '@' { return AngleLink { len: 0 } }
+    let e = k + 1
+    loop {
+        // A label: alphanumerics and inner hyphens, at most 63.
+        let l = e
+        while e < n && (is_alnum(s[e]) || s[e] == '-') && e - l < 64 { e += 1 }
+        if e == l || e - l > 63 || s[l] == '-' || s[e - 1] == '-' { return AngleLink { len: 0 } }
+        if e >= n || s[e] != '.' { break }
+        e += 1
+    }
+    if e < n && s[e] == '>' { AngleLink { len: e + 1 - i, email: true } } else { AngleLink { len: 0 } }
+}
+
+priv fn is_email_mark(c: u8) -> bool {
+    match c {
+        '.' | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '/' | '=' | '?' | '^' | '_' | '`' | '{' | '|' | '}' | '~' | '-' => true,
+        _ => false,
+    }
+}
+
+/// The length of the raw HTML at `i`: a tag, a comment, an instruction, a declaration or CDATA.
+priv fn scan_html_tag(mut none: NoneAfter, s: [u8], i: u64) -> u64 {
+    if i + 1 >= s.len { return 0 }
+    let c = s[i + 1]
+    if c == '/' { return scan_closing_tag(s, i) }
+    if c == '?' { return search_end(mut none.instruction, s, i, 2, b"?>") }
+    if c != '!' { return scan_open_tag(s, i) }
+    if has_at(s, i, b"<!--") {
+        if has_at(s, i, b"<!-->") { return 5 }
+        if has_at(s, i, b"<!--->") { return 6 }
+        return search_end(mut none.comment, s, i, 4, b"-->")
+    }
+    if has_at(s, i, b"<![CDATA[") { return search_end(mut none.cdata, s, i, 9, b"]]>") }
+    if i + 2 < s.len && is_letter(s[i + 2]) { return search_end(mut none.declaration, s, i, 3, b">") }
+    0
+}
+
+/// The length up to and including `end`, searched from `i + skip`.
+priv fn search_end(mut none: u64, s: [u8], i: u64, skip: u64, end: [u8]) -> u64 {
+    if none != NIL && i + skip >= none { return 0 }
+    let k = find_at(s, end, i + skip)
+    if k == NIL {
+        none = i + skip
+        return 0
+    }
+    k + end.len - i
+}
+
+priv fn handle_delim(mut ip: InlineParser, s: [u8], c: u8) {
+    let start = ip.pos
+    let end = skip_run(s, start, s.len, c)
+    let n = end - start
+    let before: u32 = if start > 0 { scalar_before(s, start).c } else { 10 }
+    let after: u32 = if end < s.len { scalar_at(s, end).c } else { 10 }
+    let after_space = is_space_scalar(after)
+    let after_punct = is_punct(after)
+    let before_space = is_space_scalar(before)
+    let before_punct = is_punct(before)
+    let left = !after_space && (!after_punct || before_space || before_punct)
+    let right = !before_space && (!before_punct || after_space || after_punct)
+    // Next to CJK text, punctuation does not stop `*` or `~~`: Chinese writes **结论。**后文 with no
+    // space. A single tilde keeps the rule: it is more often a range.
+    if (c == '*' || (c == '~' && n > 1)) && (is_cjk(before) || is_cjk(after)) {
+        left = !after_space
+        right = !before_space
+    }
+    let opens = left
+    let closes = right
+    if c == '_' {
+        opens = left && (!right || before_punct)
+        closes = right && (!left || after_punct)
+    } else if c == '~' && n == 1 && is_word_letter(before) && is_word_letter(after) {
+        // 20~25 is a range.
+        opens = false
+        closes = false
+    }
+    ip.pos = end
+    let node = add_literal(mut ip, start, end, start, end)
+    if (c == '~' && n > 2) || (!opens && !closes) { return }
+    let k = ip.delims.len()
+    ip.delims.push(Delim { c, count: n, whole: n, node, at: start, prev: ip.last_delim, opens, closes })
+    if ip.last_delim != NIL { ip.delims[ip.last_delim].next = k }
+    ip.last_delim = k
+}
+
+priv fn is_word_letter(c: u32) -> bool { is_unicode_letter(c) || is_unicode_digit(c) }
+
+priv fn remove_delim(mut ip: InlineParser, k: u64) {
+    let d = ip.delims[k]
+    if d.prev != NIL { ip.delims[d.prev].next = d.next }
+    if d.next != NIL { ip.delims[d.next].prev = d.prev } else { ip.last_delim = d.prev }
+    ip.delims[k].prev = NIL
+    ip.delims[k].next = NIL
+    ip.delims[k].count = 0
+}
+
+priv fn delim_class(c: u8, opens: bool) -> u64 {
+    let k: u64 = if c == '_' { 2 } else if c == '~' { 4 } else { 0 }
+    if opens { k + 1 } else { k }
+}
+
+/// Matches the delimiters at or after `bottom`. `last` notes the openers left unmatched.
+priv fn process_emphasis(mut ip: InlineParser, bottom: u64, last: bool) {
+    let floors: [u64; 18] = [bottom; 18]
+    let closer = NIL
+    let c = ip.last_delim
+    while c != NIL && ip.delims[c].at >= bottom {
+        closer = c
+        c = ip.delims[c].prev
+    }
+    while closer != NIL {
+        let cd = ip.delims[closer]
+        if !cd.closes {
+            closer = cd.next
+            continue
+        }
+        let floor = (cd.whole % 3) * 6 + delim_class(cd.c, cd.opens)
+        let opener = cd.prev
+        let found = false
+        while opener != NIL && ip.delims[opener].at >= floors[floor] {
+            let od = ip.delims[opener]
+            let odd = (cd.opens || od.closes) && cd.whole % 3 != 0 && (od.whole + cd.whole) % 3 == 0
+            if od.c == cd.c && od.opens && !odd {
+                found = true
+                break
+            }
+            opener = od.prev
+        }
+        if !found {
+            floors[floor] = cd.at
+            if !cd.opens { remove_delim(mut ip, closer) }
+            closer = cd.next
+            continue
+        }
+        closer = if cd.c == '~' { insert_strike(mut ip, opener, closer) } else { insert_emphasis(mut ip, opener, closer) }
+    }
+    while ip.last_delim != NIL && ip.delims[ip.last_delim].at >= bottom {
+        let d = ip.delims[ip.last_delim]
+        if last && d.opens && d.count > 0 { ip.leftover.push(d) }
+        remove_delim(mut ip, ip.last_delim)
+    }
+}
+
+/// Wraps what is between two runs in emphasis, one or two delimiters of each, and returns the next
+/// closer to look at.
+priv fn insert_emphasis(mut ip: InlineParser, opener: u64, closer: u64) -> u64 {
+    let use: u64 = if ip.delims[closer].count >= 2 && ip.delims[opener].count >= 2 { 2 } else { 1 }
+    let on = ip.delims[opener].node
+    let cn = ip.delims[closer].node
+    ip.delims[opener].count -= use
+    ip.delims[closer].count -= use
+    ip.nodes[on].to -= use
+    ip.nodes[on].end -= use
+    ip.nodes[cn].from += use
+    ip.nodes[cn].start += use
+    let e = new_node(mut ip, if use == 2 { .Strong } else { .Emphasis }, 0, 0, ip.nodes[on].end, ip.nodes[cn].start)
+    move_siblings(mut ip, on, cn, e)
+    insert_after(mut ip, on, e)
+    // The delimiters between are gone.
+    let k = ip.delims[closer].prev
+    while k != NIL && k != opener {
+        let prev = ip.delims[k].prev
+        remove_delim(mut ip, k)
+        k = prev
+    }
+    if ip.delims[opener].count == 0 {
+        unlink(mut ip, on)
+        remove_delim(mut ip, opener)
+    }
+    if ip.delims[closer].count > 0 { return closer }
+    unlink(mut ip, cn)
+    let next = ip.delims[closer].next
+    remove_delim(mut ip, closer)
+    next
+}
+
+/// Strikes through what is between two runs of tildes of the same length.
+priv fn insert_strike(mut ip: InlineParser, opener: u64, closer: u64) -> u64 {
+    let next = ip.delims[closer].next
+    if ip.delims[opener].count == ip.delims[closer].count {
+        let on = ip.delims[opener].node
+        let cn = ip.delims[closer].node
+        let st = new_node(mut ip, .Strikethrough, 0, 0, ip.nodes[on].start, ip.nodes[cn].end)
+        move_siblings(mut ip, on, cn, st)
+        insert_after(mut ip, on, st)
+        unlink(mut ip, on)
+        unlink(mut ip, cn)
+    }
+    let k = closer
+    while k != NIL && k != opener {
+        let prev = ip.delims[k].prev
+        remove_delim(mut ip, k)
+        k = prev
+    }
+    remove_delim(mut ip, opener)
+    next
+}
+
+/// Joins the runs of text among the children of node `n`, and below it, into one node each.
+priv fn join_texts(mut ip: InlineParser, s: [u8], n: u64) {
+    let c = ip.nodes[n].first
+    while c != NIL {
+        if ip.nodes[c].kind != .Text {
+            join_texts(mut ip, s, c)
+            c = ip.nodes[c].next
+            continue
+        }
+        let last = c
+        let k = ip.nodes[c].next
+        while k != NIL && ip.nodes[k].kind == .Text {
+            last = k
+            k = ip.nodes[k].next
+        }
+        if last != c { join_run(mut ip, s, c, last) }
+        c = ip.nodes[c].next
+    }
+}
+
+/// Joins text nodes `first` to `last`: a slice of the subject where their texts are its bytes one
+/// after another, else the texts joined.
+priv fn join_run(mut ip: InlineParser, s: [u8], first: u64, last: u64) {
+    let exact = true
+    let size: u64 = 0
+    let k = first
+    loop {
+        let n = ip.nodes[k]
+        let text = node_text(n, s)
+        size += text.len
+        if !std.slice.eq(text, s[n.start..n.end]) || (k != first && n.start != ip.nodes[n.prev].end) { exact = false }
+        if k == last { break }
+        k = n.next
+    }
+    let start = ip.nodes[first].start
+    let end = ip.nodes[last].end
+    if exact {
+        ip.nodes[first].literal = false
+        ip.nodes[first].from = start
+        ip.nodes[first].to = end
+    } else {
+        let out = std.bytes.Bytes.with_capacity(size)
+        k = first
+        loop {
+            out.push_bytes(node_text(ip.nodes[k], s))
+            if k == last { break }
+            k = ip.nodes[k].next
+        }
+        ip.nodes[first].literal = true
+        ip.nodes[first].text = owned(out.view_of())
+    }
+    ip.nodes[first].end = end
+    ip.nodes[first].plain = false
+    // The rest leave in one step.
+    let after = ip.nodes[last].next
+    let parent = ip.nodes[first].parent
+    ip.nodes[first].next = after
+    if after != NIL { ip.nodes[after].prev = first } else { ip.nodes[parent].last = first }
+}
+
+/// Appends the inlines of node `n`'s children to `out`, in source offsets: the text's from `base`,
+/// those past `heal_from`, which healing added, at it.
+priv fn flatten(ip: InlineParser, s: [u8], content: Content, base: u64, heal_from: u64, n: u64, mut out: Vec<Inline>) {
+    let c = ip.nodes[n].first
+    while c != NIL {
+        let nd = ip.nodes[c]
+        let next = nd.next
+        let text = node_text(nd, s)
+        if nd.kind == .Text && text.len == 0 {
+            c = next
+            continue
+        }
+        let i = out.len()
+        let link = nd.kind is .Link | .Image
+        out.push(Inline {
+            kind: nd.kind, text: if text.len == 0 { "" } else { owned(text) }, dest: nd.dest.clone(), title: nd.title.clone(),
+            start: source_offset(content, base + std.num.min<u64>(nd.start, heal_from)),
+            end: source_offset(content, base + std.num.min<u64>(nd.end, heal_from)),
+            next: i + 1, auto: nd.auto, display: nd.display, pending: link && nd.end > heal_from,
+        })
+        if nd.first != NIL {
+            flatten(ip, s, content, base, heal_from, c, mut out)
+            out[i].next = out.len()
+        }
+        c = next
+    }
+}
+
+/// The text of inlines without their markup: line breaks as spaces.
+pub fn plain_text(inlines: [Inline]) -> str {
+    let out = std.bytes.Bytes.new()
+    for n in inlines {
+        match n.kind {
+            .Text | .Code | .Html | .Math | .Mention | .Reference => out.push_str(n.text),
+            .SoftBreak | .LineBreak => out.push_byte(' '),
+            .FootnoteRef => {
+                out.push_str("[^")
+                out.push_str(n.text)
+                out.push_byte(']')
+            },
+            _ => (),
+        }
+    }
+    owned(out.view_of())
+}
