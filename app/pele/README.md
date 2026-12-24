@@ -105,6 +105,9 @@ functions, and the variables that several of them change to a state struct.
   -1 for none. Use `js_trim`, `is_space`, `js_lower` and the like, which are JavaScript's idea of them. Take text out
   of a string at character boundaries only. `s[a..b]` is a view: `.clone()` it before you trim, return or keep it.
 - **Map order.** `Map` keeps insertion order as JavaScript does. Where Go sorts keys, keep the sort.
+- **Order of evaluation.** `return m, fill(&m)` gives the filled `m` in Go and an empty one in the draft. Call first, then return.
+- **Unsigned arithmetic** wraps in Go and traps here: `wrapping_mul` and the like.
+- **`map[K]bool`** becomes a set. If a stored `false` means something, give the map another value type.
 - **Counting.** `0..n` with constant bounds can become `u64`, and then `i - 1` traps: write `0i64..3`.
 - **Untyped results.** `let x: f64 = if a { 1.0 } else { -1.0 }` needs the type.
 - **`nil` against empty.** Pointers to text, numbers and booleans are `Option`. The tool's list of struct types that
