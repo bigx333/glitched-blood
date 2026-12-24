@@ -6,7 +6,7 @@ Runs the agents' turns: takes messages, starts provider sessions, streams what t
 
 ```blood
 provide { /* store, Providers.Live, Vault, Git, Worktrees, Realtime.Live, Hooks, */
-    Surroundings.Missing, Seams.None, Host.Live(Config {}), Engine.Live } {
+    Surroundings.Live(..), Seams.None, Host.Live(Config {}), Engine.Live } {
     recover()?                                  // once, before anything else writes
     scope {
         let providers = fork { nova.provider.Providers.serve() ?? () }
@@ -19,7 +19,7 @@ provide { /* store, Providers.Live, Vault, Git, Worktrees, Realtime.Live, Hooks,
 }
 ```
 
-`engine_tests.blood` has the full list of layers. Register the server's calls to `Engine` as detached: a cancelled task can't write to the store.
+`run_case` in `stage_tests.blood` has the full list of layers. Register the server's calls to `Engine` as detached: a cancelled task can't write to the store.
 
 ## Tasks
 
@@ -30,7 +30,9 @@ Blocked tasks are limited to 16 per core, so no thread, session, timer or effect
 - **Workers** take jobs from two queues. Quick ones (24 at most) handle reports, drains and expired timers. Slow ones (32 at most) do what may wait for a process: effects, retried turns, steers. A quick job must never wait for a slow one's process, because the report that ends the wait is itself a quick job. A worker without a job for 5 seconds goes home.
 - Calls to `Engine` run on the caller's task.
 
-`stop` ends the sessions and then the providers, which also ends starts in progress. The workers stay until the last reports are handled, so running turns are stored as aborted with the text they had. `serve` returns after that. Never cancel a worker: that cancels the whole scope, and nothing can be stored any more.
+`stop` ends the sessions and then the providers, which also ends starts in progress. The workers stay until the last reports are handled, so running turns are stored as aborted with the text they had. `serve` returns after that. The engine keeps a sink of the inbox for itself, because a channel closes when its last sink is released.
+
+Never cancel a worker: that cancels the whole scope, and nothing can be stored any more.
 
 ## State and locks
 
@@ -74,8 +76,6 @@ Each part has a file with its state, jobs, start and stop; `parts.blood` joins t
 | `pulls.blood` | `autopilot`, `publish_fix`, `review`, `errands` (calls of `git` and `gh` that can be called off), `drive_mount`, `drive_mount_fs` | `pr_autopilot.go`, `pr_review_agent.go`, `drive_mount.go`, `drive_mount_fs.go` |
 | `upkeep.blood` | `handoff`, `idle_compact`, `keep_awake`, `suggestions` | `handoff.go`, `idle_compact.go`, `keepawake.go`, `prompt_suggestions.go` |
 
-What the core calls is in those files already, with its final signature. What isn't ported fails with "not implemented" or does nothing, as `GAPS.md` lists.
-
 For a provider session the thread doesn't see, use `ask_aside` (`side.blood`) in a slow job.
 
 ## Behaviour kept on purpose
@@ -85,4 +85,6 @@ For a provider session the thread doesn't see, use `ask_aside` (`side.blood`) in
 
 ## Tests
 
-`run_case` in `engine_tests.blood` runs a named case against a daemon of its own with the mock provider. Cases are functions because a test's closure can't use the services provided around it. `Seams` lets a test make something fail or happen in between, as the original's test hooks do.
+`run_case` in `stage_tests.blood` runs a named case against a daemon of its own with the mock provider, or with the driver for Claude Code and a fake CLI (`Rig.claude`). Cases are functions because a test's closure can't use the services provided around it. A test file has its cases, `<file>_rig` and `<file>_case`, and a line for each of these in `engine_tests.blood`. `Stage` records ended runs, events and session requests, and can pause the engine at a seam or make it fail there, as the original's test hooks do.
+
+`golden/prompts.jsonl` has the original's prompts, notes and titles. `golden/prompts_test.go.txt` says how to write it again.
