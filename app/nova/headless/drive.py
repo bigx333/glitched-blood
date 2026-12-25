@@ -290,8 +290,10 @@ class Shell:
     def until(self, what, limit=15):
         end = time.time() + limit
         while what not in self.text:
-            if time.time() > end: raise TimeoutError(f"no {what!r} in {self.text[-300:]!r}")
-            self.take()
+            try:
+                if time.time() < end: self.take(max(0.1, end - time.time())); continue
+            except TimeoutError: pass
+            raise TimeoutError(f"no {what!r} after {self.takes} outputs of {len(self.text)} characters, ending with {self.text[-300:]!r}")
         return True
 
 
