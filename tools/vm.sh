@@ -25,8 +25,8 @@ in_vm() {
   /usr/bin/ssh -F /dev/null -o HostKeyAlias=$vm -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$k/known_hosts -o LogLevel=ERROR \
     -o IdentityAgent=none -o IdentitiesOnly=yes -o ConnectTimeout=8 -o ControlMaster=auto -o ControlPath=$k/ssh -o ControlPersist=120 -i $k/key "admin@$ip" "$@"
 }
-# Our container of the Linux tests, if one runs. Never both at once: the user is at this Mac. No engine, no container.
-container() { /usr/bin/perl -e 'alarm 5; exec @ARGV' docker ps --filter name=^nova-port- --format '{{.Names}}' 2>/dev/null | head -1 || true; }
+# Our container of the Linux tests, if one runs. Never both at once: the user is at this Mac. No engine, no container; a paused one computes nothing.
+container() { /usr/bin/perl -e 'alarm 5; exec @ARGV' docker ps --filter name=^nova-port- --filter status=running --format '{{.Names}}' 2>/dev/null | head -1 || true; }
 # Whether somebody builds beside the user: a release build of the app takes 18 GB, and the VM 8. While they are away both fit. tools/control/vm/alone.sh keeps them away.
 builds() { local p; [ ! -e "$root/build/away" ] || return 1; p=$(readlink /tmp/nova-port/slots/build 2>/dev/null) && [ "$p" != "${NOVA_BUILD_TURN:-}" ] && kill -0 "$p" 2>/dev/null; }
 running() { "$tart" list --source local --format json | /usr/bin/python3 -I -c "import json,sys; sys.exit(not any(m['Name']=='$vm' and m['State']=='running' for m in json.load(sys.stdin)))"; }
