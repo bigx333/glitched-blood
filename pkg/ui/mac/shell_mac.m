@@ -2914,6 +2914,7 @@ static NSView *shell_hit_view(const MacShell *s, NSPoint win_pt) {
 
 #include "pointer_mac.inc"
 #include "back_mac.inc"
+#include "edit_mac.inc"
 
 static uint64_t blood_ui_poll_impl(
     uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap,
@@ -3170,7 +3171,7 @@ static uint64_t blood_ui_poll_impl(
                             tl_live_poll.in_appkit_send = false;
                         }
                     } else if (t == NSEventTypeKeyDown) {
-                        uint32_t mods = translate_mods(e.modifierFlags);
+                        uint32_t mods = edit_mods(e, translate_mods(e.modifierFlags));
                         uint32_t key_mods = mods | (e.isARepeat ? UI_MOD_REPEAT : 0u);
                         int32_t named = named_key_code(e.keyCode);
                         int32_t hw_kc = (int32_t)e.keyCode;

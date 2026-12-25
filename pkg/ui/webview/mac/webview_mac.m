@@ -196,7 +196,7 @@ static bool same_origin(NSURL *a, NSURL *b) {
 
 - (void)webView:(WKWebView *)w requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)o initiatedByFrame:(WKFrameInfo *)f type:(WKMediaCaptureType)t decisionHandler:(void (^)(WKPermissionDecision))done {
     (void)w; (void)o; (void)f; (void)t;
-    done(self.untrusted ? WKPermissionDecisionDeny : WKPermissionDecisionPrompt);
+    done(WKPermissionDecisionDeny);
 }
 
 // Tells of a dialog that nobody saw.
@@ -232,9 +232,10 @@ static bool same_origin(NSURL *a, NSURL *b) {
     (void)w; (void)f;
     NSAlert *a = [NSAlert new];
     a.messageText = m;
-    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 240, 24)];
+    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];
     field.stringValue = t ?: @"";
     a.accessoryView = field;
+    a.window.initialFirstResponder = field;
     [a addButtonWithTitle:@"OK"];
     [a addButtonWithTitle:@"Cancel"];
     [self ask:a for:WV_ASKS_PROMPT then:^(BOOL ok) { done(ok ? field.stringValue : nil); }];

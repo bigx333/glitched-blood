@@ -424,7 +424,7 @@ static NSMenuItem *app_role_item(uint32_t role, NSMenu **edit) {
     NSString *name = NSBundle.mainBundle.infoDictionary[@"CFBundleName"] ?: NSProcessInfo.processInfo.processName;
     NSMenuItem *top = [NSMenuItem new];
     if (role == APP_ROLE_FULLSCREEN) {
-        top.title = @"Enter Full Screen";
+        top.title = @"Toggle Full Screen";
         top.action = @selector(toggleFullScreen:);
         top.keyEquivalent = @"f";
         top.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagControl;
@@ -453,7 +453,15 @@ static NSMenuItem *app_role_item(uint32_t role, NSMenu **edit) {
         [m addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
         [m addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
         [m addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+        [m addItemWithTitle:@"Paste and Match Style" action:@selector(pasteAsPlainText:) keyEquivalent:@"v"].keyEquivalentModifierMask =
+            NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagShift;
+        [m addItemWithTitle:@"Delete" action:@selector(delete:) keyEquivalent:@""];
         [m addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+        [m addItem:NSMenuItem.separatorItem];
+        NSMenuItem *speech = [m addItemWithTitle:@"Speech" action:nil keyEquivalent:@""];
+        speech.submenu = [[NSMenu alloc] initWithTitle:@"Speech"];
+        [speech.submenu addItemWithTitle:@"Start Speaking" action:@selector(startSpeaking:) keyEquivalent:@""];
+        [speech.submenu addItemWithTitle:@"Stop Speaking" action:@selector(stopSpeaking:) keyEquivalent:@""];
         if (edit) *edit = m;
     } else {
         m = [[NSMenu alloc] initWithTitle:@"Window"];
