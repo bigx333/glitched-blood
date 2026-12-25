@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+"""Checks a bundle in the VM with real clicks and keys, one part after the other, in one turn on its desktop.
+
+    tools/control/vm/check.py BUNDLE.app [--fakes FILE] [--pictures DIR] [PART ...]
+
+BUNDLE.app is what tools/build-macos.sh made, and FILE the fake CLIs (cd conformance && go build -o FILE .), of the same
+commit. `-` instead of the bundle takes the one that is in the VM. Without PART all of them run. Each starts the app
+anew with an empty home. A `WRONG` has a picture; look at it before you believe it."""
+import json, os, re, subprocess, sys, time, traceback
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from vm import AREA, DIR, App, Missing, hand, ready, run, vm
+import vm as machine
+
+PARTS = {}
+
+
+def part(f): PARTS[f.__name__] = f; return f
+
+
+CODEX, GEMINI = ("OpenAI", "GPT-6 Codex"), ("Google", "Gemini 4 Pro")
+SITE = """<title>Dialogs</title><h1>Dialogs</h1><p id=o>nothing yet</p><input id=i aria-label="Page field" autofocus>
+<button onclick="o.textContent=(confirm(1+1)?'yes':'no');i.focus()">Ask page</button> <button onclick="alert(5);i.focus()">Tell page</button> <button onclick="n=(window.n||0)+1;o.textContent='clicks '+n">Count page</button>
+"""
+
+
+def page(a):
+    """Our own page in the browser that floats over the panes."""
+    run("mkdir -p site; cat > site/index.html", stdin=SITE)
+    run("cd site; nohup python3 -m http.server 8123 --bind 127.0.0.1 > /dev/null 2>&1 & echo $! > site.pid")
+    a.click("Open browser")
+    time.sleep(1)
+    a.click(a.one("Address", role=""))
+    a.key("Cmd+A")
+    a.type("http://127.0.0.1:8123/")
+    a.key("Return")
+    a.shows("Ask page", limit=10)
+
+
+def field(a): return next((n.value for n in a.tree() if n.name == "Page field"), None)
+
+
+# Revert
+
+def over_change(a, nth=1):
+    """Points at a line that is changed in the diff in view, until its Revert button shows, and gives that."""
+    n, seen = a.new_text(), []
+    for dy in range(35, 420, 18):
+        a.hover(n.x + min(60, n.w / 2), n.y + dy)
+        b = next(iter(a.find("Revert change", "Button")), None) if a.tree() else None
+        if b and round(b.y) not in seen: seen.append(round(b.y))
+        if b and len(seen) == nth: return b
+    raise Missing(f"no Revert button over the diff at {n}")
+
+
+def changed(a):
+    """long.txt with two changes, and its diff in view."""
+    a.put("long.txt", a.new)
+    a.tab("Diffs")
+    a.click("Refresh diffs")
+    time.sleep(0.8)
+    a.click("long.txt", where=lambda n: n.x > 800 and n.y > 110)
+    time.sleep(0.6)
+
+
+def revert_it(a, answer="Revert"):
+    a.click(over_change(a))
+    a.one("Revert this change in", role="")
+    a.click(answer, exact=True, last=True)
+
+
+@part
+def revert(a):
+    a.project()
+    a.old = a.file("long.txt")
+    a.new = a.old.replace("line 5\n", "FIVE\n").replace("line 200\n", "TWO HUNDRED\n")
+    first = a.new.replace("FIVE\n", "line 5\n")
+    changed(a)
+    revert_it(a, "Cancel")
+    time.sleep(0.5)
+    a.check("Cancel leaves the file as it was", a.file("long.txt") == a.new)
+    revert_it(a)
+    a.shows("Change reverted")
+    a.shot("reverted")
+    a.check("only that change went back", a.file("long.txt") == first)
+    a.click("Undo", exact=True)
+    a.shows("Change is back")
+    a.check("Undo brings it back to the byte", a.file("long.txt") == a.new)
+
+    changed(a)
+    mixed = "somebody else\n" + a.new
+    b = over_change(a)
+    a.put("long.txt", mixed)
+    a.click(b)
+    a.click("Revert", exact=True, last=True)
+    a.shows("File has changed")
+    a.check("a file that changed since is left alone", a.file("long.txt") == mixed)
+
+    a.put("fresh.txt", "alone\n")
+    run(f"chmod 600 '{a.work}/fresh.txt'")
+    a.click("Refresh diffs")
+    a.click("fresh.txt", where=lambda n: n.x > 800 and n.y > 110)
+    time.sleep(0.6)
+    a.click(over_change(a))
+    a.shows("It is deleted")
+    a.click("Revert", exact=True, last=True)
+    a.until("a new file goes", lambda: run(f"ls '{a.work}/fresh.txt' 2>/dev/null") == "")
+    a.click("Undo", exact=True)
+    a.until("Undo brings it back", lambda: a.file("fresh.txt") == "alone\n")
+    a.equal("with the rights it had", run(f"stat -f %Lp '{a.work}/fresh.txt'").strip(), "600")
+    a.equal("the project's own copy never changed", run("cd work/alpha && git status --porcelain"), "")
+
+
+@part
+def two_reverts(a):
+    """As fast as the dialog allows."""
+    a.project()
+    a.old = a.file("long.txt")
+    a.new = a.old.replace("line 5\n", "FIVE\n").replace("line 200\n", "TWO HUNDRED\n")
+    changed(a)
+    one, two = over_change(a), over_change(a, 2)
+    a.click(two)
+    ok = a.one("Revert", "Button", exact=True, last=True)
+    a.click("Cancel", exact=True)
+    at = lambda n: "%g %g" % n.mid
+    a.hover(*one.mid)
+    run(f"~/hand click {at(one)}; sleep 0.25; ~/hand click {at(ok)}; ~/hand scroll {at(two)} 0; sleep 0.1; ~/hand click {at(two)}; sleep 0.25; ~/hand click {at(ok)}")
+    time.sleep(1.5)
+    now, said = a.file("long.txt"), sum(n.role == "AXStaticText" and n.value == "Change reverted" for n in a.tree())
+    a.shot("both")
+    back = ("FIVE\n" not in now) + ("TWO HUNDRED\n" not in now)
+    a.check("as many changes are back as it says", back == said, f"{back} are back, {said} said so")
+    for _ in range(said):
+        a.click("Undo", exact=True)
+        time.sleep(1)
+    a.check("the Undos bring all back", a.file("long.txt") == a.new)
+
+
+@part
+def editor(a):
+    """Saving, unsaved text, and what else writes the file."""
+    a.project()
+    a.old = a.file("long.txt")
+    a.new = a.old.replace("line 5\n", "FIVE\n")
+
+    def edit(name, first, text):
+        a.tab("Files")
+        a.click(name, where=lambda n: n.x > 800 and n.y > 110)
+        a.one("Code editor", role="", where=lambda n: first in n.value)
+        a.click((1100, 400))
+        a.key("Cmd+Down")
+        a.type(text)
+
+    a.put("notes.txt", "first line\n")
+    run(f"chmod 640 '{a.work}/notes.txt'")
+    edit("notes.txt", "first line", "mine")
+    a.key("Cmd+S")
+    a.until("Save writes the file", lambda: a.file("notes.txt").strip() == "first line\nmine")
+    a.equal("and keeps its rights", run(f"stat -f %Lp '{a.work}/notes.txt'").strip(), "640")
+    a.equal("and gives it no access list", run(f"ls -le '{a.work}/notes.txt' | wc -l").strip(), "1")
+    a.put("notes.txt", "somebody else\n")
+    a.type(" and more")
+    a.key("Cmd+S")
+    a.shows("Save failed")
+    a.equal("a file that changed since isn't written over", a.file("notes.txt"), "somebody else\n")
+    a.shows("mine and more", called="what was typed stays")
+    a.close("notes.txt")
+    a.shows('Save changes to "notes.txt"?', called="closing its tab asks")
+    a.click("Cancel", exact=True)
+    a.shows("mine and more", called="Cancel keeps the tab and the text")
+    a.close("notes.txt")
+    a.click("Discard", exact=True)
+    a.until("Discard closes it", lambda: a.tree() and not a.find("Close notes.txt"))
+    a.equal("and leaves the file", a.file("notes.txt"), "somebody else\n")
+
+    a.put("long.txt", a.new)
+    edit("long.txt", "line 0", "typed and not saved")
+    changed(a)
+    revert_it(a)
+    a.shows("Change reverted")
+    a.check("Revert works beside unsaved text", a.file("long.txt") == a.old)
+    a.tab("long.txt")
+    a.shows("typed and not saved", called="which stays")
+    a.click((1100, 400))
+    a.key("Cmd+S")
+    a.shows("Save failed", called="Save refuses then")
+    a.check("and leaves the file", a.file("long.txt") == a.old)
+
+
+@part
+def questions(a):
+    """A menu by Tab, a comment on a line, the cost, and quitting with a half-written issue."""
+    a.project()
+    a.click("Open pane tab", where=lambda n: n.x > 800)
+    time.sleep(0.5)
+    a.key("Tab")
+    f = a.focused()
+    a.shot("menu")
+    a.check("Tab goes from the menu's button into the menu", f and "Menu" in f.role or f and f.y > 100 and f.x > 1000, f)
+    a.key("Escape")
+    a.put("long.txt", a.file("long.txt").replace("line 5\n", "FIVE\n"))
+    a.tab("Diffs")
+    a.click("Refresh diffs")
+    time.sleep(1)
+    n, plus = a.new_text(), None
+    for dx in (8, 20, 32, -12, -30):
+        a.hover(n.x + dx, n.y + 90)
+        plus = next((b for b in a.tree() if b.role == "AXButton" and re.fullmatch(r"Line \d+", b.name)), None)
+        if plus: break
+    if a.check("the + shows over a line of the diff", plus, n):
+        a.shot("plus")
+        a.click(plus)
+        a.one("Review comment", role="")
+        a.type("Seen in the VM")
+        a.shows("Seen in the VM", called="its comment takes the keys")
+        a.key("Escape")
+    a.click("Context 1")
+    time.sleep(0.5)
+    a.shot("meter")
+    a.say("the meter says " + ", ".join(sorted({n.value for n in a.tree() if "$" in n.value or "cost" in n.value.lower()}))[:200])
+    a.key("Escape")
+    a.click("Issues", exact=True, where=lambda n: n.x < 220)
+    a.click("New Issue")
+    a.click("Issue title...", role="")
+    a.type("Half an issue")
+    a.key("Cmd+Q")
+    a.shows('Save changes to "Half an issue"?', called="quitting asks about a half-written issue")
+    a.click("Cancel", exact=True)
+    time.sleep(0.8)
+    a.check("Cancel goes on, with the title", a.alive() and a.has("Half an issue"))
+    a.key("Cmd+Q")
+    a.click("Save", exact=True)
+    a.until("Save quits", lambda: not a.alive())
+    a.equal("and makes the issue", a.sql("SELECT title FROM issues"), "Half an issue")
+
+
+# Shells
+
+def said(a, name): return run(f"cat $(find home/.nova-blood -name {name}) /dev/null").strip()
+
+
+def command(a, text):
+    a.type(text)
+    a.key("Return")
+
+
+def shell(a, name):
+    command(a, f"echo $$ > {name}")
+    return a.until("the shell takes the keys", lambda: said(a, name))
+
+
+@part
+def shells(a):
+    a.project()
+    a.key("Cmd+J")
+    pid = shell(a, "first")
+    run("cat > stubborn.sh", stdin='trap "" HUP; echo $$ > stubborn; sleep 500; :\n')
+    command(a, f"/bin/sh {DIR}/stubborn.sh")
+    job = a.until("a program that ignores a hangup runs", lambda: said(a, "stubborn"))
+    a.close("Shell")
+    a.shows("Close the shell?", called="closing the tab asks")
+    a.click("Cancel", exact=True)
+    time.sleep(0.4)
+    a.check("Cancel leaves both", a.alive(pid) and a.alive(job))
+    a.close("Shell")
+    a.click("End it", exact=True)
+    a.until("then both end", lambda: not a.alive(pid) and not a.alive(job))
+    a.key("Cmd+J")
+    idle = shell(a, "second")
+    a.close("Shell")
+    a.until("where nothing runs, the shell ends without a question", lambda: not a.alive(idle))
+    a.key("Cmd+J")
+    kept = shell(a, "third")
+    command(a, "KEPT=yes")
+    was = a.pid
+    a.key("Cmd+Q")
+    a.until("the app quits", lambda: not a.alive(was))
+    a.check("and its shell runs on", a.alive(kept))
+    a.start()
+    a.click("Hello project", where=lambda n: n.x < 220)
+    a.key("Cmd+J")
+    a.one("Connected", role="")
+    time.sleep(0.5)
+    command(a, "echo $$ $KEPT > back")
+    a.until("it comes back with all it had", lambda: said(a, "back") == f"{kept} yes")
+
+
+@part
+def reconnect(a):
+    """What a terminal answers to a program's questions doesn't come as typing into the next shell."""
+    a.project()
+    run("cat > once.sh", stdin="printf '\\033]11;?\\007\\033[c\\033[6nasked once\\n'\n")
+    run("cat > ask.sh", stdin="while :; do printf '\\033]11;?\\007\\033[c\\033[6nasking '; read -s -t 1 -n 200 x; done\n")
+    a.key("Cmd+J")
+    shell(a, "zero")
+
+    def clean(when, n):
+        a.one("Connected", role="")
+        time.sleep(1)
+        a.click((1150, 300))
+        command(a, f"echo clean > clean{n}")
+        a.until("the prompt is empty " + when, lambda: said(a, f"clean{n}") == "clean")
+
+    command(a, f"sh {DIR}/once.sh")
+    time.sleep(1)
+    a.key("Ctrl+U")
+    a.click("Restart", exact=True)
+    clean("after a program that asked once", 1)
+    command(a, f"bash {DIR}/ask.sh")
+    time.sleep(2)
+    a.shot("asking")
+    a.click("Restart", exact=True)
+    time.sleep(0.6)
+    if a.has("Restart the shell?"): a.click("End it", exact=True)
+    clean("after one that was still asking", 2)
+    command(a, "exit")
+    a.click("Reconnect", exact=True)
+    clean("after the shell had ended", 3)
+
+
+# Agents
+
+@part
+def codex(a):
+    """Two threads whose agents count alike, a killed daemon, and a long chat."""
+    a.project()
+    status = lambda: a.sql("SELECT group_concat(status) FROM runtime_requests")
+    a.thread("[ask] First", *CODEX, answer=False)
+    a.click("Allow", exact=False)
+    a.thread("[ask] Second", *CODEX, answer=False)
+    a.until("the second thread's question shows", lambda: a.tree() and a.find("Allow", "Button"))
+    a.click("Allow")
+    a.until("both are answered", lambda: status() == "resolved,resolved")
+    a.thread("[ask] Third", *CODEX, answer=False)
+    a.one("Allow", "Button")
+    a.thread("[ask] Fourth", *CODEX, answer=False)
+    a.until("two questions wait at once", lambda: status().count("pending") == 2)
+    a.click("Deny")
+    a.click("[ask] Third", where=lambda n: n.x < 220)
+    a.click("Allow")
+    a.until("all are answered", lambda: status().split(",") == ["resolved"] * 4)
+    for t in ("One", "Two"):
+        a.thread("[tool] " + t, *CODEX, answer=False)
+        a.shows("tool actions", limit=10)
+    a.until("both threads keep their steps", lambda: a.sql("SELECT group_concat(n) FROM (SELECT count(*) n FROM turn_items i JOIN threads t ON t.id = i.thread_id WHERE t.title LIKE '[tool]%' GROUP BY t.id)") == "4,4")
+
+    a.thread("[hang] A long story", answer=False)
+    a.shows("Working on it", limit=10)
+    daemon = lambda: str(json.loads(run("cat home/.nova-blood/daemon.json") or "{}").get("pid", ""))
+    d = daemon()
+    run(f"ps -p {d} -o command= | grep -q t/control/ && kill -9 {d}")
+    a.until("another daemon starts by itself", lambda: daemon() not in ("", d), limit=15)
+    a.shows("Stopped", limit=10)
+    a.send("Are you there?")
+    a.shows("Echo: Are you there?", limit=10, called="the next message is answered")
+    for n in range(8):
+        a.send(f"Message {n} with some more words so that its line is long enough to wrap when the window becomes narrower")
+        a.one(f"Echo: Message {n}", role="", limit=10)
+    for d in (300, -300):
+        x, y, w, h = a.box()
+        hand("drag", x + w - 1, y + h // 2, x + w - 1 - d, y + h // 2, 1.5)
+        a.equal("the window's edge goes where it is dragged", a.box()[2], w - d)
+        a.shot(f"edge{d}")
+
+
+@part
+def compact(a):
+    a.project()
+    notes = lambda t: a.sql(f"SELECT count(*) FROM messages m JOIN threads t ON t.id = m.thread_id WHERE t.title LIKE '{t}%' AND m.role = 'system'")
+    a.thread("Names one")
+    a.send("/compact keep the names")
+    a.shows("Context compacted", called="Claude compacts")
+    a.send("Go on one")
+    a.shows("Echo: Go on one", called="and answers the next message")
+    a.click(a.one("Context 1", "Button"))
+    a.click("Compact", exact=True)
+    a.until("so does the button in the meter", lambda: notes("Names one") == "2")
+    a.key("Escape")
+    a.thread("Names two")
+    a.send("/compact [error]")
+    a.shows("Not enough messages to compact", called="a failure says why")
+    a.thread("Names three")
+    a.send("/compact [hang]")
+    time.sleep(1)
+    a.click("Stop", exact=True)
+    a.until("Stop ends it", lambda: a.sql("SELECT group_concat(r.status) FROM runs r JOIN threads t ON t.id = r.thread_id WHERE t.title = 'Names three'") == "completed,interrupted")
+    a.equal("without a note after either", notes("Names two") + notes("Names three"), "00")
+    a.thread("Names four", *CODEX)
+    a.send("/compact")
+    a.shows("Context compacted", called="Codex compacts")
+    a.thread("Names five", *GEMINI)
+    a.send("/compact")
+    a.shows("Antigravity can't compact a conversation on request")
+
+
+@part
+def every_day(a):
+    """A permission, an edit, files, a pull request, Settings and quitting."""
+    a.project()
+    a.thread("[ask] May I", answer=False)
+    a.click("Allow")
+    a.shows("Permission: allow", limit=10)
+    a.thread("[tool] Edit", answer=False)
+    a.shows("tool actions", limit=10)
+    a.click("Pull requests", where=lambda n: n.x < 220)
+    a.click("Add new line")
+    a.shows("First look")
+    a.click("Diff (1)")
+    a.shows("from the feature branch", limit=10)
+    a.click("Overview", exact=True)
+    a.click("Add a comment on #7", role="")
+    a.type("Seen in the VM")
+    a.click("Comment", exact=True)
+    a.until("the comment reaches gh", lambda: run("grep -c 'Seen in the VM' gh.json").strip() == "1")
+    a.click("Settings (")
+    for p in ("Appearance", "Shortcuts", "Models & providers", "Account pool", "Usage & cost"):
+        a.click(p, exact=True)
+        time.sleep(0.4)
+    a.shot("settings")
+    a.click("Back to Workspace")
+    a.key("Cmd+Q")
+    a.until("the app quits", lambda: not a.alive())
+
+
+@part
+def over_page(a):
+    """What opens over a floating page, and the window's keys while the page has the keyboard."""
+    a.project()
+    page(a)
+    a.key("Cmd+T")
+    a.click("Threads", exact=True, where=lambda n: n.x < 220)
+    a.key("Cmd+1")
+    time.sleep(0.6)
+
+    def into(text):
+        a.click(a.one("Page field", role=""))
+        a.type(text)
+
+    into("in")
+    a.until("a click into the page gives it the keys", lambda: field(a) == "in")
+    a.key("Cmd+K")
+    time.sleep(0.5)
+    a.type("Issues")
+    a.shot("palette")
+    a.check("Command K opens the palette, which takes the letters", any(n.value == "Issues" and "focused" in n.flags for n in a.tree()), a.focused())
+    a.equal("and the page gets none", field(a), "in")
+    a.key("Escape")
+    a.click("Open pane tab", where=lambda n: n.x > 800)
+    time.sleep(0.6)
+    a.shot("plus-menu")
+    a.key("Escape")
+    a.click("New Captain")
+    time.sleep(0.8)
+    a.shot("dialog")
+    a.key("Escape")
+    into("")
+    a.key("Cmd+2")
+    a.until("Command 2 goes to the second tab", lambda: a.tree() and a.find("Search threads by title", ""))
+    a.key("Cmd+1")
+    into("")
+    a.key("Cmd+J")
+    shell(a, "over")
+    a.equal("and the page none", field(a), "in")
+    a.click("Ask page", role="")
+    time.sleep(0.6)
+    a.key("Return")
+    a.shows("yes", called="a page's own question is answered by Return")
+    into("on")
+    a.until("and the page has the keys again", lambda: "on" in (field(a) or ""))
+    a.send("After the page")
+    a.shows("Echo: After the page", limit=10, called="the composer takes them back")
+
+
+@part
+def text(a):
+    """Pasting, copying, selecting, and typing fast."""
+    a.project()
+    a.click(a.composer())
+    a.paste("> pasted")
+    a.type(" within a line")
+    a.shows("> pasted within a line", called="a pasted > stays")
+    a.key("Cmd+A", "Backspace")
+    a.paste("Look:\n\n```sh\ntouch ran.txt\n```")
+    a.click("Send", exact=True)
+    a.shows("Echo: Look", limit=10)
+    a.click(a.composer())
+    many = "".join(chr(97 + i // 676 % 26) + chr(97 + i // 26 % 26) + chr(97 + i % 26) for i in range(100))
+    a.type(many)
+    a.until("the composer takes 300 letters at once", lambda: a.has(many))
+    a.key("Cmd+A", "Backspace")
+    for i in range(3):
+        a.click(a.composer())
+        hand("burst", "abcdef", "Cmd+K", "ghijkl")
+        time.sleep(0.8)
+        said = [n.value for n in a.tree() if n.value in ("abcdef", "ghijkl")]
+        a.check(f"letters straight after Command K go into the palette ({i + 1})", "ghijkl" in said, said)
+        a.key("Escape")
+        a.click(a.composer())
+        a.key("Cmd+A", "Backspace")
+    a.key("Cmd+J")
+    shell(a, "sh")
+    a.paste("touch ran.txt\n")
+    time.sleep(1)
+    a.equal("a pasted command doesn't run by itself", run("find home/.nova-blood -name ran.txt"), "")
+    a.key("Return")
+    a.until("but on Return", lambda: run("find home/.nova-blood -name ran.txt") != "")
+    command(a, f"echo {many} > many")
+    a.until("the shell takes 300 letters at once", lambda: said_all(a, "many") == many)
+    a.put("long.txt", a.file("long.txt") + "added one\nadded two\nadded three\n")
+    a.tab("Diffs")
+    a.click("Refresh diffs")
+    time.sleep(1)
+    n = a.new_text()
+    a.click((n.x + 100, n.y + 121))
+    a.key("Cmd+Left", "Shift+Down", "Cmd+C")
+    time.sleep(0.3)
+    a.check("Shift Down selects a line of the diff", re.fullmatch(r"added \w+\n", a.copied()), a.copied())
+    a.click(a.one("Echo: Look", role=""), "right")
+    time.sleep(0.5)
+    a.check("a right click opens a message's menu", a.find("Copy", "MenuItem") or a.has("Copy as Markdown"))
+    a.key("Escape")
+
+
+said_all = said
+
+
+@part
+def windows(a):
+    """The window itself: edges, tabs, full screen, Spaces, minimising, a notification."""
+    a.project()
+    for d in (-160, 120, -90):
+        x, y, w, h = a.box()
+        d = max(d, -(x + w - 700))
+        hand("drag", x + w - 1, y + h // 2, x + w - 1 + d, y + h // 2, 0.08)
+        time.sleep(0.4)
+        a.equal(f"a flick of the edge by {d}", a.box()[2], w + d)
+    names = lambda: [n.name[6:] for n in sorted((n for n in a.tree() if n.role == "AXButton" and n.name.startswith("Close ") and n.y < 60), key=lambda n: n.x)]
+    for p in ("Threads", "Issues", "Drive"):
+        a.key("Cmd+T")
+        a.click(p, exact=True, where=lambda n: n.x < 220)
+        time.sleep(0.4)
+    before = names()
+    close = lambda n: a.one("Close " + n, "Button", where=lambda b: b.y < 60)
+    at, one, last = a.box(), close(before[-3]), close(before[-1])
+    hand("drag", one.x - 40, one.mid[1], last.x + 4, one.mid[1], 0.6)
+    time.sleep(0.6)
+    a.equal("a window tab goes to where it is dropped", names(), before[:-3] + before[-2:] + [before[-3]])
+    a.equal("and the window stays", a.box(), at)
+
+    def state(): w = a.window(); s = w["ax"][0] if w["ax"] else {}; return bool(s.get("minimised")), bool(s.get("full_screen")), str(w["front"]) == str(a.pid)
+
+    size = a.box()
+    hand("window", a.pid, "minimise")
+    a.until("it minimises", lambda: state()[0])
+    hand("window", a.pid, "restore")
+    a.until("and comes back", lambda: not state()[0])
+    hand("window", a.pid, "fullscreen")
+    a.until("it goes full screen", lambda: state()[1])
+    time.sleep(1.5)
+    a.shot("full-screen")
+    a.equal("and fills the screen", a.box(), [0, 0, 1440, 900])
+    hand("window", a.pid, "window")
+    a.until("and back", lambda: not state()[1])
+    time.sleep(1.5)
+    a.check("to the size it had", all(abs(p - q) <= 2 for p, q in zip(a.box(), size)), f"{a.box()} instead of {size}")
+    run("open -a TextEdit")
+    a.until("another app comes to the front", lambda: not state()[2])
+    hand("window", a.pid, "front")
+    a.until("and ours again", lambda: state()[2])
+    run("osascript -e 'quit app \"TextEdit\"' >/dev/null 2>&1 || true")
+
+
+@part
+def alerts(a):
+    """The keyboard and the first click after an alert, a file panel and the palette."""
+    a.project()
+    a.thread("[hang] At work", answer=False)
+    a.shows("Working on it", limit=10)
+    for how in ("Escape", "Cancel"):
+        a.click(a.composer())
+        a.key("Cmd+Q")
+        a.shows("Keep Running in Background", called="quitting while an agent works asks")
+        if how == "Escape": a.key("Escape")
+        else: a.click("Cancel", exact=True)
+        time.sleep(0.6)
+        a.type("after " + how)
+        a.shows("after " + how, called=f"after {how} typing works at once")
+        a.key("Cmd+A", "Backspace")
+    a.click("Attach", exact=False)
+    time.sleep(1.5)
+    a.shot("panel")
+    a.key("Escape")
+    time.sleep(0.8)
+    a.type("after the panel")
+    a.shows("after the panel", called="after the file panel typing works at once")
+    a.click("Stop", exact=True)
+
+
+def main():
+    args, fakes, pictures = sys.argv[1:], "", f"/tmp/nova-port/control/vm-{time.strftime('%H%M%S')}"
+    if not args or args[0] in ("-h", "--help"): print(__doc__); print("\nParts:", " ".join(PARTS)); return 2
+    bundle = args.pop(0)
+    while args and args[0].startswith("--"):
+        k, v, args = args[0], args[1], args[2:]
+        if k == "--fakes": fakes = v
+        elif k == "--pictures": pictures = v
+    wrong = [p for p in args if p not in PARTS]
+    if wrong: print("no part", *wrong); return 2
+    os.makedirs(pictures, exist_ok=True)
+    print("pictures:", pictures, flush=True)
+    subprocess.run([machine.ROOT + "/tools/vm.sh", "take", AREA], check=True)
+    bad, began = {}, time.time()
+    try:
+        if fakes: machine.fakes(fakes)
+        if bundle != "-": ready(os.path.realpath(bundle))
+        else: vm("put", AREA, machine.HERE + "/vmsetup.sh"); machine.hand_is_new()
+        for name in args or PARTS:
+            a, t = App(pictures), time.time()
+            a.name = name
+            print(f"== {name} {time.strftime('%T')}", flush=True)
+            try:
+                a.clear()
+                a.start()
+                PARTS[name](a)
+            except Missing as e:
+                where = [f for f in traceback.extract_tb(e.__traceback__) if f.filename.endswith("check.py")][-1]
+                a.check(f"line {where.lineno}, {where.line}", False, e)
+            if a.bad: bad[name] = a.bad
+            print(f"   {a.good} ok, {len(a.bad)} wrong, {time.time() - t:.0f} s", flush=True)
+        App(pictures).stop()
+    finally: subprocess.run([machine.ROOT + "/tools/vm.sh", "free", AREA])
+    print(f"done in {time.time() - began:.0f} s:", "all parts hold" if not bad else "; ".join(f"{k}: {len(v)} wrong" for k, v in bad.items()), flush=True)
+    return 1 if bad else 0
+
+
+if __name__ == "__main__": sys.exit(main())

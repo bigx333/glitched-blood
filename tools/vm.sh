@@ -23,7 +23,7 @@ in_vm() {
   local ip; ip=$("$tart" ip "$vm" 2>/dev/null) || die "it isn't running; tools/vm.sh start"
   [ -f $k/key ] || die "its key is gone; tools/vm.sh key"
   /usr/bin/ssh -F /dev/null -o HostKeyAlias=$vm -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$k/known_hosts -o LogLevel=ERROR \
-    -o IdentityAgent=none -o IdentitiesOnly=yes -o ConnectTimeout=8 -i $k/key "admin@$ip" "$@"
+    -o IdentityAgent=none -o IdentitiesOnly=yes -o ConnectTimeout=8 -o ControlMaster=auto -o ControlPath=$k/ssh -o ControlPersist=120 -i $k/key "admin@$ip" "$@"
 }
 running() { "$tart" list --source local --format json | /usr/bin/python3 -I -c "import json,sys; sys.exit(not any(m['Name']=='$vm' and m['State']=='running' for m in json.load(sys.stdin)))"; }
 holds() { [ "$(cat $v/lock/area 2>/dev/null)" = "$1" ] || die "take the desktop first: tools/vm.sh take $1"; touch $v/lock/area; }
