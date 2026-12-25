@@ -29,4 +29,5 @@ The original loses data in these places:
 - Saving, forgetting and restoring a topic, turning a skill on or off, and deleting an MCP server report a failure and take back what they showed. The original ignores it.
 - A topic changed by an agent shows its new text unless there is a draft. The original keeps the old text, and saving stores that.
 - A new topic is saved under a file name that no topic has, forgotten ones included. The original counts the topics it lists and writes over the file of one with the same name.
+- The history has the newest version first. The original's daemon sends the oldest first, and its page shows them so.
 - A link to a volume of another scope switches to that scope. The original opens the first volume of the scope that shows.
