@@ -1588,8 +1588,10 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 ### 294. "Revert" on a change in the Diffs pane doesn't change the file
 - **Where:** `newPatchDiffState` and `newFileDiffState` in `internal/ui/panes/diffs.go:285`, which show MyGo's Revert and Keep (`HunkActions`) and never hear what they do.
 - **What happens:** the change is gone from the picture and the file stays as it was. The next refresh brings the change back.
-- **Fix:** open. Either write the file, with a question and its digest, or leave the two buttons out.
-- **Status:** the same in the port
+- **Fix:** Revert asks, and has the hub take the change back in the thread's folder. The hub accepts only a change that a diff of its own has at that moment, and writes only if the file has exactly these lines there; what is staged goes along if all of the file was. Undo sends back what the hub answered, with the same check. The call is `git.revertChange`, which the original doesn't have. Keep only settles a change in the picture, as before; turns and pull request previews, whose lines may not be in the folder, have no Revert.
+- **Not taken back:** links and submodules, files that git keeps in another form (`filter`, `ident` or `working-tree-encoding` in `.gitattributes`, such as Git LFS), merge conflicts, text that isn't UTF-8, diffs that were cut off, and a rename itself (its changed lines are).
+- **Test:** `app/server/revert_tests.blood`, `app/workspace/take_back_tests.blood`, `app/ui/panes/revert_tests.blood`; the journey `a_change_is_reverted_in_its_file`
+- **Status:** 374a33e and bc31dd6
 
 ### 295. ⌃K with something selected deletes it without copying it
 - **Where:** `CutToLineEnd` in MyGo's `ui/editor/commands.go:244`, which copies from the caret to the line's end, and then deletes the selection instead.

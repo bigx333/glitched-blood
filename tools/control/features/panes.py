@@ -58,6 +58,50 @@ def the_diff_viewer(j):
     j.picture("diff")
 
 
+@journey("Panes", daemons=("ours",))
+def a_change_is_reverted_in_its_file(j):
+    old = "".join(f"line {i}\r\n" for i in range(1, 41)).encode()
+    repo, t = in_project(j, "Hello", {"list.txt": old, "run.sh": b"#!/bin/sh\n"})
+    w, dir = j.ui, folder(t, j)
+    def raw(name): return open(f"{dir}/{name}", "rb").read()
+    new = old.replace(b"line 5\r", b"FIVE\r").replace(b"line 30\r", b"THIRTY\r")
+    def refreshed(text):
+        with open(dir + "/list.txt", "wb") as f: f.write(text)
+        w.press("button:Refresh diffs")
+        w.settle()
+    def revert():
+        """Points at the first change, under a header and three lines, and presses its Revert."""
+        n = next(n for n in w.settle().nodes if n.role == "field" and n.label == "New text")
+        w.move(60, 500)
+        w.move(n.x + 90, n.y + 101)
+        w.settle()
+        w.press("button:Revert change")
+        w.settle()
+    pane(j, "Diffs")
+    refreshed(new)
+    j.shows("FIVE", limit=12)
+    revert()
+    j.shows("Revert this change in list.txt?", called="it asks first")
+    w.press("button:Cancel")
+    j.check("Cancel leaves the file alone", raw("list.txt") == new)
+    revert()
+    w.press("button:Revert")
+    j.until("only that change goes back, with the file's line ends", lambda: raw("list.txt") == new.replace(b"FIVE", b"line 5"))
+    j.shows("Change reverted", called="and it says so")
+    j.shows("FIVE", gone=True, called="the diff is read again")
+    j.check("the project's own copy stays as it was", open(repo + "/list.txt", "rb").read() == old)
+    w.press("button:Undo")
+    j.until("Undo brings it back to the byte", lambda: raw("list.txt") == new)
+    j.shows("FIVE", called="and into the diff")
+    # Somebody else wrote it since.
+    with open(dir + "/list.txt", "wb") as f: f.write(b"first\r\n" + new)
+    revert()
+    w.press("button:Revert")
+    j.shows("File has changed", called="a file that changed since is left alone")
+    j.check("and has what was written", raw("list.txt") == b"first\r\n" + new)
+    j.shows("first", called="the diff shows it now")
+
+
 @journey("Panes")
 def files_of_a_project(j):
     _, t = in_project(j, "Hello")
