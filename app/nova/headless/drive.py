@@ -155,6 +155,39 @@ def check(what, test, limit=0):
     return ok
 
 
+class Relay:
+    """Stands between the window and a hub. Once told to, it cuts the window's next connection at its first call, and lets nobody in for a while."""
+    def __init__(self, port):
+        self.to, self.cut, self.closed_until = port, False, 0
+        self.at = socket.create_server(("127.0.0.1", 0))
+        self.port = self.at.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            a, _ = self.at.accept()
+            try:
+                if time.time() < self.closed_until: a.close(); continue
+                b = socket.create_connection(("127.0.0.1", self.to))
+            except OSError: a.close(); continue
+            threading.Thread(target=self.pass_on, args=(a, b, True), daemon=True).start()
+            threading.Thread(target=self.pass_on, args=(b, a, False), daemon=True).start()
+
+    def pass_on(self, a, b, from_window):
+        is_link = False
+        try:
+            while data := a.recv(65536):
+                if from_window and is_link and self.cut:
+                    self.cut, self.closed_until = False, time.time() + 2
+                    break
+                is_link = is_link or data.startswith(b"GET /ws")
+                b.sendall(data)
+        except OSError: pass
+        for x in (a, b):
+            try: x.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+
+
 def free_port():
     with socket.create_server(("127.0.0.1", 0)) as s: return s.getsockname()[1]
 
@@ -393,6 +426,16 @@ def remote():
     r = w.ask("switch local")
     check("switches back", lambda: r["ok"] and w.state()["hub"] == "local" and w.state()["epoch"] == 2 or print(r))
     compare(w, A, "local again")
+    # The link breaks when the hub has answered but nothing was read yet
+    relay = Relay(port)
+    r = w.ask(f"add http://127.0.0.1:{relay.port} {open(secret).read()} Relayed")
+    check("a hub behind a relay is added", lambda: r["ok"] or print(r))
+    w.ask("switch local")
+    relay.cut = True
+    r = w.ask(f"switch {r['hub']['id']}")
+    check("the relay cut the link", lambda: r["ok"] and not relay.cut or print(r))
+    compare(w, B, "a link that broke at once")
+    w.ask("switch local")
     r = w.ask("switch nowhere")
     check("an unknown hub is refused", lambda: not r["ok"] and "not found" in r["error"] and w.state()["hub"] == "local")
 
@@ -410,6 +453,9 @@ def pairing():
     r = w.ask(f"pair {at} {code} Paired")
     check("pairs with a code; the same hub stays one", lambda: r["ok"] and r["hub"]["id"] == hub_b and len(w.state()["hubs"]) == 2 or print(r))
     compare(w, B, "paired hub")
+    code = B.call("host.pairCreate")["code"]
+    r = w.ask(f"pair {at} {code}")
+    check("pairing again without a name keeps the name", lambda: r["ok"] and r["hub"]["id"] == hub_b and r["hub"]["name"] == "Paired" or print(r))
     r = w.ask(f"pair {at} {code} Again")
     check("a code works once", lambda: not r["ok"] or print(r))
     # Joining for real needs an address others reach, which would open a port on the network.
@@ -443,6 +489,45 @@ def starting():
     w.quit()
     w = Window(A.data, "--hub", at)
     check("without a token it says so", lambda: w.state()["connection"] == "disconnected" and "token not configured" in w.state()["error"], 10)
+    w.quit()
+
+    # Saved hubs, and one that isn't the hub used last
+    w = Window(A.data)
+    until("connected", lambda: settled(w), 20)
+    hub_b = w.ask(f"add {at} {open(secret).read()} B")["hub"]["id"]
+    w.ask("switch local")
+    w.quit()
+    w = Window(A.data, "--hub", "B")
+    check("--hub shows a saved hub by its name", lambda: (settled(w) or {}).get("hub") == hub_b, 20)
+    check("and only that one is active", lambda: [h["id"] for h in w.state()["hubs"] if h["active"]] == [hub_b] or print(w.state()["hubs"]))
+    w.quit()
+    w = Window(A.data)
+    check("the next start is on the hub used last again", lambda: (settled(w) or {}).get("hub") == "local", 20)
+    w.ask(f"switch {hub_b}")
+    w.quit()
+    w = Window(A.data, "--hub", "local")
+    check("--hub local shows this Mac", lambda: (settled(w) or {}).get("hub") == "local", 20)
+    epoch = w.state()["epoch"]
+    r = w.ask(f"remove {hub_b}")
+    check("removing the hub used last leaves the one shown alone", lambda: r["ok"] and w.state()["epoch"] == epoch and len(w.state()["hubs"]) == 1 or print(r, w.state()["epoch"]))
+    w.quit()
+    for _ in range(2):
+        w = Window(A.data, "--hub", at, "--hub-pair", B.call("host.pairCreate")["code"])
+        until("connected", lambda: settled(w), 20)
+        paired = w.state()["hubs"]
+        w.quit()
+    check("--hub-pair with a hub that is saved doesn't save it twice", lambda: len(paired) == 2 or print(paired))
+
+    # A hub that is away at the start
+    away = B.port()
+    stop(healthy(B.data))
+    w = Window(A.data)
+    check("a hub that is away says so", lambda: w.state()["connection"] == "disconnected" and w.state()["error"], 20)
+    daemon(OTHER, B.data, away, "--remote-token-file", secret)
+    B.sock = None
+    w.ask("wake")
+    check("coming back to the window finds it once it is there", lambda: settled(w), 10)
+    compare(w, B, "a hub that was away")
     w.quit()
 
     # A hub that takes connections but never answers
