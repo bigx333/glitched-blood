@@ -183,7 +183,7 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 
 ### ui: what opens lies over what is drawn later
 
-- New: `ui/lift.blood` (`View.lift_floats`, `View.lift`, `View.place_lifted`), `ui/lift_tests.blood`. A lifted subtree moves in the declaration itself, at the end of `draw`, so layout, paint, routes and screen readers need no order of their own.
+- New: `ui/lift.blood` (`View.lift_floats`, `View.lift`, `View.place_lifted`), `ui/lift_tests.blood`. A lifted subtree moves in the declaration itself, at the end of `draw`, so layout, paint, routes and screen readers need no order of their own. The tables keep the room that the window reserved (`move_rows`), as declaring what comes in later frames may not allocate.
 - Hook: `Mark.lifts` in `ui/view.blood` and `ui/slab/memo.blood`; `Decl.lifting` and `lifted` in `ui/slab/slab.blood`; `Decl.declared_in` in `fill_ancestor_trail` (`ui/view.blood`) and `Decl.is_in` in `ui/focus_within.blood`, for which it stays in the box it was declared in.
 - Hook: `Decl.turns` and `order` in `ui/slab/slab.blood`, the order of declaration; `tab_stop` in `ui/tab_reveal.blood` and `add_tab` in `ui/routing/routes.blood` follow it, so Tab goes from a button into what it opened.
 
