@@ -31,5 +31,7 @@ s.lane.draw(mut v, "list", "Issues", heights, Msg.Lane) { mut v, i => … }
 | `text.blood` | `when` ("5m ago"), `month_day`, `file_size`, names of projects and folders, `matches` |
 
 - **`Lane`:** keep one per list in your state, and `.Lane(m) => s.lane.on(m)`. It needs each row's height up front, so group titles, gaps and the 8 pt above the first row are rows too. When a control in a row takes the focus, `lane.reveal(heights, i)` says how to bring the row into view.
+- **`record`:** a row is one button with the row's name; its check box and actions are controls inside it. What shows only under the pointer (`inherit_hover`) looks for the nearest control around it, so without that button it would be the list, and one row under the pointer would light them all.
+- **`prop_pick`** is the box for a property's button and its menu; **`wide_button`** is a button as wide as its place; **`switch`** is an on-off switch without a label.
 - **Empty lists** are `t.empty_state`, as wide as the page. While one shows, the bar's action isn't primary.
 - **Narrow pages:** the room comes to your `lay_out`; keep it in your state. The original goes to two-line records below 1040 pt.

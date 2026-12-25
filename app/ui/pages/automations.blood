@@ -1,0 +1,410 @@
+/// Automations: the list, starter templates, and the editor of one with its runs. Ports
+/// `internal/ui/pages/automations.go`.
+namespace nova.ui.pages
+
+@derive(Copy, Eq, Show)
+pub enum AutomationsView { All, Enabled, Paused }
+
+@derive(Eq)
+pub enum AutomationsMsg {
+    Lane(nova.ui.pagekit.LaneMsg),
+    Reveal(u64),
+    Show(AutomationsView),
+    Search(str),
+    Project(str),
+    /// A new one, from a template or from nothing
+    New(Option<u64>),
+    Open(str),
+    Close,
+    Run(str),
+    Enable { id: str, on: bool },
+    // The editor.
+    Name(str),
+    About(str),
+    Cron(str),
+    In(str),
+    Model { provider: str, model: str },
+    Access(nova.protocol.PermissionMode),
+    Scheduled(bool),
+    Save,
+    Delete,
+    LoadRuns,
+    CancelRun(str),
+    GoThread(str),
+    Probe,
+    // What calls returned.
+    Created(Result<nova.protocol.Automation, nova.ui.backend.CallError>),
+    Ran { id: str, name: str, reply: Result<nova.protocol.AutomationRun, nova.ui.backend.CallError>, thread: Option<nova.protocol.Thread> },
+    Runs { id: str, reply: Result<nova.protocol.AutomationRunsResult, nova.ui.backend.CallError> },
+    Canceled { id: str, run: str, error: Option<nova.ui.backend.CallError> },
+    Probed(Result<nova.protocol.ProviderListResult, nova.ui.backend.CallError>),
+}
+
+@derive(Eq)
+pub enum AutomationsJob {
+    Create(nova.protocol.AutomationCreateParams),
+    /// As in the original, saving, pausing and deleting say nothing when they fail.
+    Update(nova.protocol.AutomationUpdateParams),
+    Toggle(nova.protocol.AutomationToggleParams),
+    Delete(str),
+    Run { id: str, name: str },
+    Runs(str),
+    CancelRun { id: str, run: str },
+    Probe,
+}
+
+pub struct AutomationsState {
+    pub view: AutomationsView = .All
+    pub search: str = ""
+    pub project: str = ""
+    lane: nova.ui.pagekit.Lane = nova.ui.pagekit.Lane.new()
+    shown: Vec<u64> = []
+    rows: Vec<AutomationsRow> = []
+    heights: Vec<f32> = []
+    /// What the editor is for: `""` while it is closed, `"new"`, or an automation
+    pub editing: str = ""
+    draft: AutomationDraft = AutomationDraft {}
+    /// Whose runs were asked for
+    asked_runs: Set<str> = Set.new()
+    route: str = ""
+    changes: u64 = 0
+    seen: u64 = 0
+    /// How wide the list is
+    width: f32 = 0.0
+    hub_epoch: u64 = 0
+}
+
+/// What the editor holds besides the prompt, which is a field of `Texts`.
+@derive(Eq)
+struct AutomationDraft {
+    name: str = ""
+    about: str = ""
+    cron: str = ""
+    project: str = ""
+    provider: str = ""
+    model: str = ""
+    access: nova.protocol.PermissionMode = .Unknown("")
+    on: bool = true
+}
+
+@derive(Eq)
+enum AutomationsRow { Space, None, Title { text: str, count: str }, NoMatch, Automation(u64), Templates }
+
+pub struct Template { name: str, about: str, cron: str, prompt: str, icon: str }
+
+const USUAL_CRON: str = "0 9 * * 1-5"
+
+const TEMPLATES: [Template; 3] = [
+    Template {
+        name: "Daily PR Digest", icon: "arrow.triangle.pull", cron: "0 9 * * 1-5"
+        about: "Summarize open pull requests, CI failures, and review bottlenecks every weekday morning."
+        prompt: "Review all open pull requests in this project, highlight failing CI checks and review comments awaiting response, and produce a concise morning digest."
+    },
+    Template {
+        name: "Test Failure Triage", icon: "exclamationmark.triangle", cron: "0 */6 * * *"
+        about: "Run the test suite, bisect flaky or broken tests, and open an actionable issue report."
+        prompt: "Run the repository's test suite, diagnose any failing or flaky tests with root-cause stack traces, and summarize concrete fixes."
+    },
+    Template {
+        name: "Dependency Audit", icon: "shield", cron: "0 10 * * 1"
+        about: "Weekly check for outdated or vulnerable dependencies with upgrade notes."
+        prompt: "Inspect go.mod / package manifests for outdated or vulnerable dependencies and draft safe upgrade recommendations."
+    },
+]
+
+const PRESETS: [(str, str); 4] = [("Hourly", "0 * * * *"), ("Daily 9am", "0 9 * * *"), ("Weekdays 9am", "0 9 * * 1-5"), ("Weekly Mon", "0 10 * * 1")]
+
+const ACCESS: [(nova.protocol.PermissionMode, str); 5] = [(.Unknown(""), "Default (inherit)"), (.Supervised, "Ask for approval"), (.AutoEdit, "Approve for me"), (.FullAccess, "Full access"), (.Plan, "Plan")]
+
+fn access_label(m: nova.protocol.PermissionMode) -> str {
+    for (mode, label) in ACCESS { if mode == m { return label.clone() } }
+    m.text()
+}
+
+fn AutomationsView.has(x: AutomationsView, a: nova.protocol.Automation) -> bool { match x { .All => true, .Enabled => a.enabled, .Paused => !a.enabled } }
+
+fn filter_automations(all: Vec<nova.protocol.Automation>, s: AutomationsState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..all.len() {
+        let a = all[i]
+        if !s.view.has(a) || (s.project != "" && a.project_id != s.project) { continue }
+        if nova.ui.pagekit.matches(s.search, [a.name.clone(), a.description.clone(), a.prompt.clone(), a.cron_expr.clone()]) { out.push(i) }
+    }
+    out
+}
+
+fn find_automation(app: nova.ui.state.AppState, id: str) -> Option<u64> { if id == "" { .None } else { app.automations.find_index({ a => a.id == id }) } }
+
+/// What a run is on when only a part of it is said, as the original works it out.
+fn model_of(app: nova.ui.state.AppState, provider: str, model: str) -> (str, str) {
+    if provider != "" && model != "" { return (provider.clone(), model.clone()) }
+    let groups = nova.ui.settings.model_groups(app)
+    if model != "" {
+        for g in groups { if g.models.find_index({ m => m.id == model }) is .Some(_) { return (g.id.clone(), model.clone()) } }
+        return (nova.ui.settings.usual_model(groups, "").0.clone(), model.clone())
+    }
+    if provider != "" {
+        let found = nova.ui.settings.usual_model(groups, provider)
+        return if found.0 == provider { found } else { (provider.clone(), "") }
+    }
+    nova.ui.settings.usual_model(groups, "")
+}
+
+/// "OpenAI · GPT-5.3 Codex"
+fn model_text(app: nova.ui.state.AppState, provider: str, model: str) -> str {
+    let groups = nova.ui.settings.model_groups(app)
+    let label = nova.ui.settings.model_label(app, groups, provider, model)
+    if provider == "" || model == "" { return label }
+    let name = provider.clone()
+    for g in groups { if g.id == provider { name = g.name.clone() } }
+    if name != "" && !std.text.lower(label).starts_with(std.text.lower(name)) { "$name · $label" } else { label }
+}
+
+fn sync_automations(mut app: nova.ui.state.AppState, mut s: State, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if s.automations.hub_epoch != app.hub_epoch { s.automations = AutomationsState { hub_epoch: app.hub_epoch } }
+    let gone = s.automations.project != "" && app.project(s.automations.project) is .None
+    if gone { s.automations.project = ""; s.automations.changes += 1 }
+    let route = app.active_route()
+    if route.kind == .AutomationDetail && route.id != "" {
+        if s.automations.route != route.id && find_automation(app, route.id) is .Some(i) {
+            s.automations.route = route.id.clone()
+            edit_automation(mut s, app.automations[i])
+        }
+    } else { s.automations.route = "" }
+    let id = s.automations.editing.clone()
+    if id != "" && id != "new" && s.automations.asked_runs.insert(id.clone()) { cx.run(.Automations(.Runs(id))) }
+    arrange_automations(app, mut s)
+}
+
+fn arrange_automations(app: nova.ui.state.AppState, mut st: State) {
+    let w = st.room.w - (if st.automations.editing != "" { EDITOR_WIDTH + nova.theme.HAIRLINE_WIDTH } else { 0.0 })
+    fill_automations(app, mut st.automations, w)
+}
+
+priv fn fill_automations(app: nova.ui.state.AppState, mut s: AutomationsState, width: f32) {
+    let now = ui.stamp_mix(app.rev([.Data]), s.changes * 4 + templates_beside(width))
+    s.width = width
+    if s.seen == now { return }
+    s.seen = now
+    s.shown = filter_automations(app.automations, s)
+    s.rows = [.Space]
+    s.heights = [nova.theme.SPACE_8]
+    if app.automations.is_empty() {
+        s.rows.push(.None)
+        s.heights.push(NONE_HEIGHT)
+        s.rows.push(.Space)
+        s.heights.push(nova.theme.SPACE_24)
+    } else {
+        s.rows.push(.Title { text: "Automations", count: "${s.shown.len()}" })
+        s.heights.push(GROUP_TITLE)
+        if s.shown.is_empty() { s.rows.push(.NoMatch); s.heights.push(nova.theme.ROW_HEIGHT_PAGE) }
+        for i in s.shown { s.rows.push(.Automation(i)); s.heights.push(nova.theme.ROW_HEIGHT_PAGE) }
+        s.rows.push(.Space)
+        s.heights.push(nova.theme.SPACE_24)
+    }
+    s.rows.push(.Title { text: "Starter templates", count: "" })
+    s.heights.push(GROUP_TITLE)
+    s.rows.push(.Templates)
+    let h = nova.theme.SPACE_4 - nova.theme.SPACE_12
+    for line in 0..template_lines(s.width) { h += template_height(s.width, line) + nova.theme.SPACE_12 }
+    s.heights.push(h)
+    s.rows.push(.Space)
+    s.heights.push(nova.theme.SPACE_24)
+}
+
+/// The room of the empty state above the templates.
+const NONE_HEIGHT: f32 = 359.25
+const TEMPLATE_WIDTH: f32 = 260.0
+const TEMPLATE_HEIGHT: f32 = 138.5
+
+/// How many templates are beside each other on a page `w` wide, and how many lines that takes.
+fn templates_beside(w: f32) -> u64 { if w <= 0.0 { TEMPLATES.len } else { std.f32.clamp(std.f32.floor((w - 4.0 * nova.theme.SPACE_8 + nova.theme.SPACE_12) / (TEMPLATE_WIDTH + nova.theme.SPACE_12)), 1.0, TEMPLATES.len.to_f32()).to_u64() } }
+/// How high the cards of a line are. The last template says one line of text less than the others.
+fn template_height(w: f32, line: u64) -> f32 { if line * templates_beside(w) >= TEMPLATES.len - 1 { TEMPLATE_HEIGHT - 17.0 } else { TEMPLATE_HEIGHT } }
+fn template_lines(w: f32) -> u64 { (TEMPLATES.len + templates_beside(w) - 1) / templates_beside(w) }
+
+fn edit_automation(mut s: State, a: nova.protocol.Automation) {
+    s.automations.editing = a.id.clone()
+    s.automations.draft = AutomationDraft {
+        name: a.name.clone(), about: a.description.clone(), cron: a.cron_expr.clone(), project: a.project_id.clone()
+        provider: a.provider_id.clone(), model: a.model_id.clone(), access: a.permission_mode.clone(), on: a.enabled
+    }
+    s.texts.set("automation-prompt", a.prompt)
+}
+
+priv fn new_automation(app: nova.ui.state.AppState, mut s: State, from: Option<u64>) {
+    let d = AutomationDraft { cron: USUAL_CRON, project: s.automations.draft.project.clone() }
+    let prompt: str = ""
+    if from is .Some(i) {
+        d.name = TEMPLATES[i].name.clone()
+        d.about = TEMPLATES[i].about.clone()
+        d.cron = TEMPLATES[i].cron.clone()
+        prompt = TEMPLATES[i].prompt.clone()
+    }
+    let (provider, model) = model_of(app, app.preferences.default_provider_id, app.preferences.default_model_id)
+    d.provider = provider
+    d.model = model
+    if app.projects.len() > 0 { d.project = app.projects[0].id.clone() }
+    s.automations.editing = "new"
+    s.automations.draft = move d
+    s.texts.set("automation-prompt", prompt)
+}
+
+priv fn save_automation(mut app: nova.ui.state.AppState, mut s: State, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let d = s.automations.draft.clone()
+    let name = nova.ui.state.trimmed(d.name)
+    if name == "" { let _ = app.toast(.Warning, "Name required", "Enter a name for this automation."); return }
+    let prompt = s.texts.get("automation-prompt")
+    if s.automations.editing == "new" {
+        cx.run(.Automations(.Create(nova.protocol.AutomationCreateParams {
+            name, description: d.about.clone(), project_id: d.project.clone(), prompt, cron_expr: d.cron.clone(), enabled: d.on
+            provider_id: d.provider.clone(), model_id: d.model.clone(), permission_mode: d.access.clone()
+        })))
+        return
+    }
+    let .Some(i) = find_automation(app, s.automations.editing) else { return }
+    app.automations[i] = nova.protocol.Automation {
+        name: name.clone(), description: d.about.clone(), project_id: d.project.clone(), prompt: prompt.clone(), cron_expr: d.cron.clone(), enabled: d.on
+        provider_id: d.provider.clone(), model_id: d.model.clone(), permission_mode: d.access.clone(), updated_at: app.now
+        ..app.automations[i].clone()
+    }
+    app.touch(.Data)
+    cx.run(.Automations(.Update(nova.protocol.AutomationUpdateParams {
+        id: s.automations.editing.clone(), name: .Some(name.clone()), description: .Some(d.about.clone()), project_id: .Some(d.project.clone()), prompt: .Some(prompt)
+        cron_expr: .Some(d.cron.clone()), enabled: .Some(d.on), provider_id: .Some(d.provider.clone()), model_id: .Some(d.model.clone()), permission_mode: .Some(d.access.clone())
+    })))
+    let _ = app.toast(.Success, "Automation saved", name)
+}
+
+fn on_automations(mut app: nova.ui.state.AppState, mut st: State, move msg: AutomationsMsg, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    match move msg {
+        .Lane(m) => { st.automations.lane.on(m); return },
+        .Reveal(i) => { if st.automations.lane.reveal(st.automations.heights, i) is .Some(m) { st.automations.lane.on(m) }; return },
+        .Show(view) => st.automations.view = view,
+        .Search(text) => st.automations.search = text.clone(),
+        .Project(id) => st.automations.project = id.clone(),
+        .New(from) => new_automation(app, mut st, from),
+        .Open(id) => if find_automation(app, id) is .Some(i) { edit_automation(mut st, app.automations[i]) },
+        .Close => st.automations.editing = "",
+        .Run(id) => if find_automation(app, id) is .Some(i) { cx.run(.Automations(.Run { id: id.clone(), name: app.automations[i].name.clone() })) },
+        .Enable { id, on } => if find_automation(app, id) is .Some(i) {
+            app.automations[i].enabled = on
+            app.touch(.Data)
+            cx.run(.Automations(.Toggle(nova.protocol.AutomationToggleParams { id: id.clone(), enabled: on })))
+        },
+        .Name(x) => st.automations.draft.name = x.clone(),
+        .About(x) => st.automations.draft.about = x.clone(),
+        .Cron(x) => st.automations.draft.cron = x.clone(),
+        .In(x) => st.automations.draft.project = x.clone(),
+        .Model { provider, model } => { st.automations.draft.provider = provider.clone(); st.automations.draft.model = model.clone() },
+        .Access(m) => st.automations.draft.access = m.clone(),
+        .Scheduled(on) => st.automations.draft.on = on,
+        .Save => save_automation(mut app, mut st, mut cx),
+        .Delete => {
+            let id = st.automations.editing.clone()
+            if id == "" || id == "new" { return }
+            app.automations.retain({ a => a.id != id })
+            app.touch(.Data)
+            st.automations.editing = ""
+            cx.run(.Automations(.Delete(id)))
+        },
+        .LoadRuns => cx.run(.Automations(.Runs(st.automations.editing.clone()))),
+        .CancelRun(run) => cx.run(.Automations(.CancelRun { id: st.automations.editing.clone(), run: run.clone() })),
+        .GoThread(id) => app.open_thread(id),
+        .Probe => { app.providers_loading = true; app.touch(.Data); cx.run(.Automations(.Probe)) },
+        .Created(reply) => match reply {
+            .Err(e) => { let _ = app.toast(.Error, "Create automation failed", "$e") },
+            .Ok(a) => {
+                if a.id == "" { let _ = app.toast(.Error, "Create automation failed", "daemon returned empty automation ID"); return }
+                nova.ui.state.insert_at(mut app.automations, 0, a.clone())
+                app.touch(.Data)
+                st.automations.editing = a.id.clone()
+                let _ = app.toast(.Success, "Automation created", a.name)
+            },
+        },
+        .Ran { id, name, reply, thread } => match reply {
+            .Err(e) => { let _ = app.toast(.Error, "Trigger failed", "$e") },
+            .Ok(r) => ran(mut app, id, name, r, thread),
+        },
+        .Runs { id, reply } => if reply is .Ok(r) { app.automation_runs.put(id, r.runs.items.clone()); app.touch(.Data) },
+        .Canceled { id, run, error } => {
+            if error is .Some(e) { let _ = app.toast(.Error, "Cancel failed", "$e"); return }
+            let runs = app.automation_runs.take(id)
+            for i in 0..runs.len() { if runs[i].id == run { runs[i].status = .Canceled; runs[i].finished_at = .Some(app.now) } }
+            app.automation_runs.put(id, runs)
+            app.touch(.Data)
+            let _ = app.toast(.Info, "Automation run canceled", run)
+            cx.run(.Automations(.Runs(id.clone())))
+        },
+        .Probed(reply) => {
+            app.providers_loading = false
+            app.touch(.Data)
+            match reply {
+                .Err(e) => { let _ = app.toast(.Error, "Model refresh failed", "$e") },
+                .Ok(r) => { app.set_providers(r.providers.items.clone()); let _ = app.toast(.Success, "Models refreshed", "Loaded ${app.models.len()} live CLI models") },
+            }
+        },
+    }
+    st.automations.changes += 1
+}
+
+/// Puts a run that just began before the others, with its thread.
+priv fn ran(mut app: nova.ui.state.AppState, id: str, name: str, r: nova.protocol.AutomationRun, thread: Option<nova.protocol.Thread>) {
+    if r.id == "" { let _ = app.toast(.Error, "Trigger failed", "daemon returned empty automation run"); return }
+    let run = r.clone()
+    if run.automation_id == "" { run.automation_id = id.clone() }
+    if thread is .Some(th) { app.upsert_thread(th) }
+    let runs = app.automation_runs.take(id)
+    match runs.find_index({ x => x.id == run.id }) { .Some(i) => runs[i] = run.clone(), .None => nova.ui.state.insert_at(mut runs, 0, run.clone()) }
+    app.automation_runs.put(id, runs)
+    if find_automation(app, id) is .Some(i) {
+        app.automations[i].last_run_at = .Some(if run.started_at.is_zero() { app.now } else { run.started_at })
+        app.automations[i].last_run_status = run.status.text()
+    }
+    app.touch(.Data)
+    let _ = app.toast(.Info, "Automation triggered", name)
+}
+
+fn run_automations(move job: AutomationsJob) -> Msg needs { nova.ui.backend.Backend } {
+    let limit = std.time.seconds(15)
+    match move job {
+        .Create(p) => {
+            let reply: Result<nova.protocol.Automation, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_AUTOMATION_CREATE, p, limit)
+            .Automations(.Created(reply))
+        },
+        .Update(p) => { let _ = try nova.ui.backend.run(nova.protocol.METHOD_AUTOMATION_UPDATE, p, limit); .Nothing },
+        .Toggle(p) => { let _ = try nova.ui.backend.run(nova.protocol.METHOD_AUTOMATION_TOGGLE, p, limit); .Nothing },
+        .Delete(id) => { let _ = try nova.ui.backend.run(nova.protocol.METHOD_AUTOMATION_DELETE, nova.protocol.IDParams { id }, limit); .Nothing },
+        .Run { id, name } => {
+            let reply: Result<nova.protocol.AutomationRun, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_AUTOMATION_TRIGGER, nova.protocol.IDParams { id: id.clone() }, limit)
+            let thread: Option<nova.protocol.Thread> = .None
+            if reply is .Ok(r) && r.thread_id != "" {
+                let found: Result<nova.protocol.Thread, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_THREAD_GET, nova.protocol.IDParams { id: r.thread_id.clone() }, limit)
+                if found is .Ok(th) && th.id != "" { thread = .Some(th.clone()) }
+            }
+            .Automations(.Ran { id, name, reply, thread })
+        },
+        .Runs(id) => {
+            let reply: Result<nova.protocol.AutomationRunsResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_AUTOMATION_RUNS, nova.protocol.AutomationRunsParams { automation_id: id.clone(), limit: 50 }, limit)
+            .Automations(.Runs { id, reply })
+        },
+        .CancelRun { id, run } => {
+            let error = failure(try nova.ui.backend.run(nova.protocol.METHOD_AUTOMATION_CANCEL_RUN, nova.protocol.IDParams { id: run.clone() }, limit))
+            .Automations(.Canceled { id, run, error })
+        },
+        .Probe => {
+            let fresh: Result<nova.protocol.ProviderListResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_PROVIDER_PROBE, nova.protocol.ProviderProbeParams {}, limit)
+            if fresh is .Ok(_) { return .Automations(.Probed(fresh)) }
+            let listed: Result<nova.protocol.ProviderListResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_PROVIDER_LIST, nova.protocol.RawJson.none(), limit)
+            .Automations(.Probed(listed))
+        },
+    }
+}
+
+fn lay_out_automations(app: nova.ui.state.AppState, mut s: State, measure: |[u8], ui.Font| -> f32) {
+    arrange_automations(app, mut s)
+    if s.automations.editing != "" { lay_out_field(app, mut s, "automation-prompt", EDITOR_ROOM, measure) }
+}
+
+const EDITOR_WIDTH: f32 = 460.0
+const EDITOR_ROOM: f32 = EDITOR_WIDTH - 2.0 * nova.theme.SPACE_20
