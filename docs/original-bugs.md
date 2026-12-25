@@ -716,6 +716,22 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Test:** "after the paper clip's panel one types on, whether files were chosen or not" in `app/ui/composer/home_tests.blood`
 - **Status:** f91916b. The port also needed ccc68cc: its window didn't have the keyboard after a panel, so letters were lost even with the focus in the composer
 
+### 79. Option+click in a terminal goes too far over letters with marks
+- **Where:** `newPromptRow` and `promptArrows` in MyGo's `plugins/terminal/prompt.go`; `RowText` in its `internal/vt/terminal.go` gives every code point of a cell.
+- **What happens:** it sends an arrow key for each code point, but `/bin/sh` moves over a letter and its marks, or a joiner, in one step. A click left of such a letter lands a place too far left for each mark between. Plain zsh counts code points, unless it has `COMBINING_CHARS` set.
+- **Fix:** don't count code points without a width of their own.
+- **Repeat:** in a shell that marks its prompt (OSC 133), type `echo é x` with a combining accent, and Option+click on the `h`.
+- **Test:** none; `app/ui/terminal/testdata/prompt.jsonl` has what the original sends ("marks", "emoji").
+- **Status:** open, the port does the same
+
+### 80. A link to an FTP address in a terminal opens as a file
+- **Where:** `parseFileLineLink` in `internal/ui/panes/shell.go:825`, which lets only `http`, `https` and `mailto` through to the browser.
+- **What happens:** Command+click on `ftp://host/file` opens a tab for a file of that name, which doesn't exist.
+- **Fix:** leave every address with a scheme but `file` to the browser.
+- **Repeat:** `echo ftp://example.com/a.txt` in a shell, and Command+click on it.
+- **Test:** none
+- **Status:** open, the port does the same
+
 ### 100. Ending a shell with PID 1 would signal every process of the user
 - **Where:** `terminateProcessGroup` in `internal/daemon/runtime/pty/manager.go:1373`, used by every stop and reap path of the terminal manager.
 - **What happens:** it returns early only for `pid <= 0`, so `pid == 1` reaches `syscall.Kill(-pid, …)` with `-pid == -1`. `kill(-1, sig)` signals every process the user may signal, not one process group. A PTY child is never PID 1 on a normal host, so it is a latent footgun rather than a reachable bug, but the guard is off by one.

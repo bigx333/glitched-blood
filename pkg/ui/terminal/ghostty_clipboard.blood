@@ -1,0 +1,161 @@
+/// Kitty's clipboard protocol (OSC 5522) by Ghostty's rules, for a pane with `PaneState.ghostty`: a program may
+/// copy, in as many parts as it likes, and a read is refused with `EPERM`. Nothing here can read the clipboard.
+namespace ui.terminal
+
+/// The most text one copy may hold, all its parts together.
+priv const KITTY_COPY_MAX: u64 = 67_108_864
+
+/// A copy whose parts are still coming in.
+struct KittyCopy {
+    id: str,
+    /// For X11's selection, which there is none of here
+    primary: bool,
+    /// What came for each type, in order. Parts for the same type go together while no other comes between.
+    parts: Vec<KittyPart> = [],
+    /// More names for a type: the type, and the name
+    aliases: Vec<(str, str)> = [],
+    /// How many bytes came
+    size: u64 = 0,
+}
+
+priv struct KittyPart { mime: str, data: std.bytes.Bytes, bits: Base64Bits }
+
+/// Base64 that comes in parts, which can be cut anywhere.
+@derive(Copy)
+priv struct Base64Bits { held: u32 = 0, n: u64 = 0, padding: u64 = 0 }
+
+/// Whether it ended with a whole group.
+priv fn Base64Bits.is_whole(b: Base64Bits) -> bool { b.n == 0 && b.padding == 0 }
+
+priv fn base64_value(c: u8) -> Option<u32> {
+    if c >= 'A' && c <= 'Z' { return .Some((c - 'A').to_u32()) }
+    if c >= 'a' && c <= 'z' { return .Some((c - 'a').to_u32() + 26) }
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32() + 52) }
+    match c { '+' => .Some(62), '/' => .Some(63), _ => .None }
+}
+
+priv fn low_byte(v: u32) -> u8 { (v & 0xff).to_u8() }
+
+/// Decodes more of it. False when it isn't base64.
+priv fn Base64Bits.more(mut b: Base64Bits, text: [u8], mut out: std.bytes.Bytes) -> bool {
+    for c in text {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { continue }
+        if c == '=' {
+            if b.n < 2 { return false }
+            b.padding += 1
+            if b.n + b.padding < 4 { continue }
+            if b.n == 3 { out.push_byte(low_byte(b.held >> 10)); out.push_byte(low_byte(b.held >> 2)) } else { out.push_byte(low_byte(b.held >> 4)) }
+            b = Base64Bits {}
+            continue
+        }
+        let .Some(v) = base64_value(c) else { return false }
+        if b.padding > 0 { return false }
+        b.held = (b.held << 6) | v
+        b.n += 1
+        if b.n < 4 { continue }
+        out.push_byte(low_byte(b.held >> 16))
+        out.push_byte(low_byte(b.held >> 8))
+        out.push_byte(low_byte(b.held))
+        b = Base64Bits {}
+    }
+    true
+}
+
+priv fn kitty_text(b64: str) -> Option<str> {
+    let (out, bits) = (std.bytes.Bytes.new(), Base64Bits {})
+    if !bits.more(std.bytes.of_str(b64), mut out) || !bits.is_whole() { return .None }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn kitty_value(c: vt.KittyClipboard, key: str) -> Option<str> {
+    for kv in c.metadata { if kv.key == key { return .Some(kv.value.clone()) } }
+    .None
+}
+
+/// The letters an id may have; the rest of it is dropped.
+priv fn kitty_id(c: vt.KittyClipboard) -> str {
+    let out = ""
+    let id = kitty_value(c, "id") ?? ""
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '+' || b == '.' { out.push(id[i..i + 1]) }
+    }
+    out
+}
+
+priv fn kitty_answer(kind: str, status: str, id: str, term: vt.OscTerminator, mut actions: Vec<PaneAction>) {
+    let tail = if id == "" { "" } else { ":id=$id" }
+    let end = if term is .Bel { "\x07" } else { "\x1b\\" }
+    actions.push(.SendBytes(bytes_of("\x1b]5522;type=$kind:status=$status$tail$end")))
+}
+
+/// Takes one sequence of the protocol.
+fn PaneState.kitty_clipboard(mut state: PaneState, c: vt.KittyClipboard, term: vt.OscTerminator, mut actions: Vec<PaneAction>) {
+    match c.kind {
+        "read" => {
+            let data = if c.payload is .Some(p) { std.text.from_utf8_lossy(p.view_of()) } else { "" }
+            // One with a password and a name is for a paste the user made (mode 5522), which there is none of here.
+            if kitty_text(data) is .None || (kitty_value(c, "pw") is .Some(_) && kitty_value(c, "name") is .Some(_)) { return }
+            kitty_answer("read", "EPERM", kitty_id(c), term, mut actions)
+        },
+        "write" => state.kitty_copy = .Some(KittyCopy { id: kitty_id(c), primary: kitty_value(c, "loc") == .Some("primary") }),
+        "wdata" | "walias" => {
+            // Kept aside, so that a part is added without copying what came before.
+            let held = std.mem.replace(mut state.kitty_copy, .None)
+            let .Some(copy) = move held else { return }
+            let copy = move copy
+            let id = copy.id.clone()
+            match copy.take(c) {
+                .More => state.kitty_copy = .Some(move copy),
+                .Copy(text) => { actions.push(.CopyText(text)); kitty_answer("write", "DONE", id, term, mut actions) },
+                .Refused(why) => kitty_answer("write", why, id, term, mut actions),
+            }
+        },
+        _ => {},
+    }
+}
+
+priv enum KittyStep { More, Copy(str), Refused(str) }
+
+/// Adds a part, or ends the copy when the part names no type.
+priv fn KittyCopy.take(mut copy: KittyCopy, c: vt.KittyClipboard) -> KittyStep {
+    let .Some(mime) = kitty_text(kitty_value(c, "mime") ?? "") else { return .Refused("EINVAL") }
+    if c.kind == "walias" {
+        let names: Option<str> = if c.payload is .Some(p) { kitty_text(std.text.from_utf8_lossy(p.view_of())) } else { .Some("") }
+        if mime == "" { return .Refused("EINVAL") }
+        let .Some(all) = names else { return .Refused("EINVAL") }
+        for name in std.text.split_whitespace(all) { copy.aliases.push((mime.clone(), name.clone())) }
+        return .More
+    }
+    if mime == "" { return copy.end() }
+    let n = copy.parts.len()
+    if n == 0 || copy.parts[n - 1].mime != mime {
+        copy.parts.push(KittyPart { mime, data: std.bytes.Bytes.new(), bits: Base64Bits {} })
+        n += 1
+    }
+    let ok = true
+    if c.payload is .Some(p) {
+        let before = copy.parts[n - 1].data.len()
+        ok = copy.parts[n - 1].bits.more(p.view_of(), mut copy.parts[n - 1].data)
+        copy.size += copy.parts[n - 1].data.len() - before
+    }
+    if !ok { return .Refused("EINVAL") }
+    if copy.size > KITTY_COPY_MAX { .Refused("EIO") } else { .More }
+}
+
+/// What the copy comes to: the last plain text, or else the first text of another kind. Without anything it
+/// empties the clipboard.
+priv fn KittyCopy.end(copy: KittyCopy) -> KittyStep {
+    for p in copy.parts { if !p.bits.is_whole() { return .Refused("EINVAL") } }
+    let all: Vec<(str, u64)> = [(copy.parts[i].mime.clone(), i) for i in 0..copy.parts.len()]
+    for (mime, name) in copy.aliases {
+        let of: Option<u64> = .None
+        for i in 0..copy.parts.len() { if copy.parts[i].mime == mime { of = .Some(i) } }
+        if of is .Some(i) { all.push((name.clone(), i)) }
+    }
+    let best: Option<u64> = .None
+    for (mime, i) in all { if mime.starts_with("text/plain") || (mime.starts_with("text/") && best is .None) { best = .Some(i) } }
+    if best is .None && all.len() > 0 { return .Refused("ENOSYS") }
+    if copy.primary { return .Refused("EPERM") }
+    .Copy(if best is .Some(i) { std.text.from_utf8_lossy(copy.parts[i].data.view_of()) } else { "" })
+}
