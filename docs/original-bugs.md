@@ -436,3 +436,35 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Repeat:** dismiss the launch of a thread in a new worktree of a large repository while it says "Creating git worktree", then launch one with the same title.
 - **Test:** "a worktree whose making was cancelled leaves nothing, and can be made again" in `app/git/worktree_tests.blood`; "daemon: a thread nobody waits for any more is made to the end" and "daemon: a clone nobody waits for any more becomes a project" in `app/server/given_up_tests.blood`.
 - **Status:** 4a8cc08
+
+### 48. A renewal of the Boat sign-in that its caller gives up ends the sign-in
+- **Where:** `EnsureFreshCreds` in `internal/daemon/sandbox/boat_oauth.go`, which asks boat.dev with the caller's context.
+- **What happens:** boat.dev takes the old refresh token out of use when it gives a new one. If the client that needed a sandbox leaves or runs out of time just then, the answer is lost and the old token stays stored. The next renewal is refused, Nova notes the sign-in as revoked, and the user has to sign in again.
+- **Fix:** ask with a context of its own, 15 seconds long, and store the answer whatever became of the caller. The same for signing out.
+- **Repeat:** with tokens about to end, call `sandbox.list` and close the connection while boat.dev answers. A slow stand-in for boat.dev makes the moment long enough.
+- **Test:** "sign-in: what boat.dev has done is recorded, though the caller has gone" in `app/sandbox/oauth_tests.blood`.
+- **Status:** 5a43cb2
+
+### 49. Deleted Boat credentials come back
+- **Where:** `Registry.DeleteCredentials` in `internal/daemon/sandbox/registry.go:222`, which doesn't wait for a renewal under way as `SetCredentials` does.
+- **What happens:** the renewal stores the new tokens a moment after `sandbox.deleteCredentials` has said that they are gone.
+- **Fix:** delete under the same lock.
+- **Repeat:** as 48, with `sandbox.deleteCredentials` while boat.dev answers.
+- **Test:** the same as for 48.
+- **Status:** 5a43cb2
+
+### 50. A second daemon with a remote token locks everybody out of the first
+- **Where:** `runDaemonCLI` in `cmd/nova/cli.go:204` and `cmd/novad/main.go:231`, which write `ipc-token` and `ipc-token-agent` before `server.Start` takes the lock of the data directory.
+- **What happens:** `nova daemon --listen … --remote-token-file …` while a daemon runs says that one is already running and ends, but has written tokens that the running one doesn't know. From then on the app, `nova status` and the agents' tools are refused, until the daemon is restarted. The app itself tells the user to give this command, when they want to make the machine a peer of a hub and the daemon listens on this machine only.
+- **Fix:** write the files once the lock is held.
+- **Repeat:** start a daemon, start a second one on the same `--data-dir` with `--remote-token-file`, then `nova pair --data-dir …`: unauthorized.
+- **Test:** "daemon: one that finds another running leaves the other's tokens alone" in `app/novad/cli/commands_tests.blood`.
+- **Status:** df87655
+
+### 51. Large attachments can't be sent over a slow line
+- **Where:** `UploadAttachment` in `internal/client/client.go`, whose HTTP client ends each request after 30 seconds, the sending included.
+- **What happens:** an attachment may have 64 MiB, which takes more than 30 seconds below 18 Mbit/s. To a hub elsewhere a large one fails each time with "Client.Timeout exceeded".
+- **Fix:** more time for a larger file. The port gives 30 seconds and one more for each 64 kB.
+- **Repeat:** attach a file of 60 MB in a thread on a hub that is reached at 10 Mbit/s.
+- **Test:** "a large file has the time a slow line needs" in `app/client/downloads_tests.blood`.
+- **Status:** 127b35a
