@@ -151,6 +151,23 @@ func (p *printer) typ(t types.Type) string {
 	return "TODO_type"
 }
 
+// fieldType is the type of a struct's field, where a function may be missing.
+func (p *printer) fieldType(t types.Type) string {
+	sig, ok := under(t).(*types.Signature)
+	if !ok {
+		return p.typ(t)
+	}
+	var in []string
+	for i := 0; i < sig.Params().Len(); i++ {
+		s := p.typ(sig.Params().At(i).Type())
+		if ptr, isPtr := sig.Params().At(i).Type().(*types.Pointer); isPtr && !isNullable(ptr) {
+			s = "mut " + s
+		}
+		in = append(in, s)
+	}
+	return "Option<fn(" + strings.Join(in, ", ") + ") -> " + p.result(sig.Results()) + ">"
+}
+
 func (p *printer) result(t *types.Tuple) string {
 	switch t.Len() {
 	case 0:
@@ -189,7 +206,12 @@ func (p *printer) zero(t types.Type) string {
 		return "Map.new()"
 	case *types.Array:
 		return fmt.Sprintf("[%s; %d]", p.zero(u.Elem()), u.Len())
+	case *types.Signature:
+		return ".None"
 	case *types.Interface:
+		if n, ok := types.Unalias(t).(*types.Named); ok && n.Obj().Name() == "Measurer" {
+			return ".Arial"
+		}
 		return ".Null"
 	case *types.Pointer:
 		if isNullable(t) {
@@ -473,6 +495,9 @@ func (p *printer) taken(v *types.Var, s string) bool {
 }
 
 func (p *printer) index(e ast.Expr) string {
+	if v := p.f.info().Types[e].Value; v != nil && !hasNamed(e) && v.Kind() == constant.Int {
+		return v.ExactString()
+	}
 	for g := p.f; g != nil; g = g.outer {
 		if s, ok := g.stand[e]; ok {
 			return s
@@ -637,6 +662,8 @@ func (p *printer) selector(x *ast.SelectorExpr) out {
 	if id, ok := x.X.(*ast.Ident); ok {
 		if pk, isPkg := info.Uses[id].(*types.PkgName); isPkg {
 			switch pk.Imported().Path() + "." + x.Sel.Name {
+			case "math.Sqrt2":
+				return out{"1.4142135623730951", post}
 			case "math.Pi":
 				return out{"std.f64.PI", post}
 			case "math.MaxInt", "math.MaxInt64":
@@ -694,6 +721,11 @@ func isNil(info *types.Info, e ast.Expr) bool {
 func (p *printer) binary(x *ast.BinaryExpr) out {
 	info := p.f.info()
 	t := info.TypeOf(x.X)
+	if b, ok := under(info.TypeOf(x)).(*types.Basic); ok && (b.Kind() == types.Uint32 || b.Kind() == types.Int32 && b.Name() != "rune") && info.Types[x].Value == nil {
+		if name := map[token.Token]string{token.MUL: "wrapping_mul", token.ADD: "wrapping_add", token.SUB: "wrapping_sub"}[x.Op]; name != "" {
+			return out{p.pst(x.X) + "." + name + "(" + p.str(x.Y) + ")", post}
+		}
+	}
 	if x.Op == token.ADD && isString(info.TypeOf(x)) {
 		var b strings.Builder
 		p.concat(x, &b)
@@ -887,7 +919,7 @@ func (p *printer) composite(x *ast.CompositeLit) out {
 			}
 		}
 		if len(fs) == 0 {
-			return out{p.typ(elemOf(t)) + " {}", post}
+			return out{p.zero(elemOf(t)), post}
 		}
 		one := p.typ(elemOf(t)) + " { " + strings.Join(fs, ", ") + " }"
 		if len(one)+4*p.indent > 112 && !strings.Contains(one, "\n") {
@@ -905,7 +937,12 @@ func (p *printer) composite(x *ast.CompositeLit) out {
 			}
 			fs = append(fs, p.own(el))
 		}
-		return out{"[" + strings.Join(fs, ", ") + "]", post}
+		one := "[" + strings.Join(fs, ", ") + "]"
+		if len(one)+4*p.indent > 112 && !strings.Contains(one, "\n") {
+			in := "\n" + strings.Repeat("    ", p.indent+1)
+			return out{"[" + in + strings.Join(fs, ","+in) + ",\n" + strings.Repeat("    ", p.indent) + "]", post}
+		}
+		return out{one, post}
 	case *types.Map:
 		if len(x.Elts) == 0 {
 			return out{"[]", post}

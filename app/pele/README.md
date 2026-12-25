@@ -132,13 +132,12 @@ functions, and the variables that several of them change to a state struct.
 | Graph layout | `nova.pele.layout.compound_layout` with `CNode` and `CEdge`, `lane_layout`, `wrap_components` |
 | Errors | `syntax_error` for a place in the source, `new_error` otherwise, both with your `kind` |
 | Line scanners | `skip_trivia`, `keyword_at`, `src_line_end`, `accessibility`, `word_at`, `parse_generic_types` |
+| Token grammars | `new_reader` with a list of `TokenType`, from `keyword_token`, `string_token`, `title_token` and so on; `string_value`, `title_value`, `acc_descr_value` |
+| Indented outlines | `parse_outline` |
 | The whole SVG | `document`, with `rc.document_options()`, and `title_label` |
 
 In the original's names: `text.Layout` is `layout_label`, `common.LineEnd` `src_line_end`, and otherwise `CamelCase`
 is `snake_case`. The tool knows these.
-
-Not here yet: the token lexer (`tokens.go`, `defs.go`, `acc_descr.go`) and the outline parser (`outline.go`), which
-only types in part A use. Their owners port them first.
 
 Shared directories are open to all three of us for additions. A change to what a helper does needs a run of
 `compare` for the types already in, and a message to the others. Commit it by itself, at once.
@@ -149,10 +148,9 @@ Shared directories are open to all three of us for additions. A change to what a
 parts of about 16,000. Types that share code are together, and the common ones come first. In brackets: lines of
 Go, and examples in the corpus.
 
-**A**: the token lexer and the outline parser, then `pie` (513, 2), `git` (1360, 35), `mindmap` (544, 13), `kanban`
-(537, 3), `swimlane` (94, 13), `info` (151, 2), `packet` (519, 4), `radar` (771, 3), `treemap` (913, 8), `treeview`
-(1231, 13), `architecture` (1835, 6), `cynefin` (762, 3), `eventmodeling` (1237, 12), `railroad` (1824, 14), `wardley`
-(1711, 19), `venn` (1493, 8). 15,500 lines. Taken by the author of this file.
+**A**, done: `pie` (513, 2), `git` (1360, 35), `mindmap` (544, 13), `kanban` (537, 3), `swimlane` (94, 13), `info` (151, 2),
+`packet` (519, 4), `radar` (771, 3), `treemap` (913, 8), `treeview` (1231, 13), `architecture` (1835, 6), `cynefin` (762, 3),
+`eventmodeling` (1237, 12), `railroad` (1824, 14), `wardley` (1711, 19), `venn` (1493, 8). 15,500 lines.
 
 **B**: `class` (3006, 38), `state` (2901, 22), `er` (2338, 25), `requirement` (1722, 9), `usecase` (4017, 24), `block`
 (2408, 30). 16,400 lines. All but `block` use the compound layout, as `flowchart` does. `usecase` needs `nova.pele.json.v8_message`.
@@ -167,4 +165,15 @@ is a variant of `flowchart` (see `FlowVariant`). 16,700 lines without `jsdate`.
 `parity/testdata/*.jsonl`. A committed case holds the source, the options, and the SHA-256 of the drawing or the whole
 error, so a mismatch there is best looked at with `port.sh compare`.
 
-Beyond those, `parity layout FILE` compares layouts alone, for changes to `layout/`.
+Beyond those, `parity layout FILE` compares layouts alone, for changes to `layout/`. `parity helpers parity/fixtures/helpers.jsonl`
+compares what the helpers give for addresses, YAML, invalid JSON, math and text widths; the tests run it too. Its lines
+come from pele-go's own fixtures and `port/fixture_export_test.go`, and the DejaVu fonts it measures with have their
+licence beside them. `parity time FILE` lists the slowest drawings of a file of cases.
+
+pele-go's tests of its Go API (options as functions, the registry, `context`), of its fuzzing and of its race safety are
+not ported: there is nothing here they would test.
+
+## Limits
+
+- A source with the private-use characters U+10F800 to U+10FFFF shows U+FFFD for them: they stand for lone surrogates.
+- Drawing is quick: a flowchart of 1,000 nodes takes 5 ms, 20 groups with 340 edges between them 11 ms, on an M-series Mac.

@@ -224,10 +224,20 @@ func (p *printer) decl(d *ast.GenDecl) {
 				p.line("// " + camel(sp.Name.Name) + " is a " + p.typ(info.TypeOf(sp.Type)) + ".")
 				continue
 			}
-			if isCopy(t) {
+			key := types.Comparable(t) && p.world.isMapKey(t)
+			switch {
+			case isCopy(t) && key:
+				p.line("@derive(Copy, Eq, Hash)")
+			case isCopy(t):
 				p.line("@derive(Copy)")
+			case key:
+				p.line("@derive(Eq, Hash)")
 			}
-			p.line(visible(sp.Name.Name) + "struct " + camel(sp.Name.Name) + " {")
+			vis := visible(sp.Name.Name)
+			if n, named := types.Unalias(t).(*types.Named); named && n.NumMethods() > 0 {
+				vis = "pub " // or its methods could only be called from this file
+			}
+			p.line(vis + "struct " + camel(sp.Name.Name) + " {")
 			p.indent++
 			i := 0
 			for _, f := range sp.Type.(*ast.StructType).Fields.List {
@@ -236,7 +246,7 @@ func (p *printer) decl(d *ast.GenDecl) {
 				n := max(1, len(f.Names))
 				for range n {
 					fv := st.Field(i)
-					p.line("pub " + snake(fv.Name()) + ": " + p.typ(fv.Type()) + " = " + p.zero(fv.Type()))
+					p.line("pub " + snake(fv.Name()) + ": " + p.fieldType(fv.Type()) + " = " + p.zero(fv.Type()))
 					i++
 				}
 				if f.Comment != nil {
@@ -599,6 +609,9 @@ func compact(s string) string {
 		}
 		if m != nil && m[1] == m[5] && m[4] == m[6] {
 			in[i] = in[i][:len(in[i])-len(l)] + "let " + m[1] + " = " + m[4] + " ?? " + m[3]
+			if strings.HasPrefix(m[3], `"`) && strings.Contains(m[4], ".") {
+				in[i] = strings.Replace(in[i], m[4]+" ?? "+m[3], "("+m[4]+" ?? "+m[3]+").clone()", 1)
+			}
 			if strings.HasPrefix(n, "if ") && !strings.HasSuffix(n, "}") {
 				in = append(in[:i+1], in[i+3:]...)
 			} else {
@@ -714,4 +727,22 @@ func pascal(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// isMapKey is whether a type is the key of some map.
+func (w *world) isMapKey(t types.Type) bool {
+	if w.keys == nil {
+		w.keys = map[string]bool{}
+		for _, f := range w.fns {
+			for _, tv := range f.info().Types {
+				if m, ok := tv.Type.(*types.Map); ok {
+					w.keys[types.TypeString(m.Key(), nil)] = true
+				}
+				if n, ok := types.Unalias(tv.Type).(*types.Named); ok && n.TypeArgs().Len() > 0 && n.Obj().Pkg() != nil && strings.HasSuffix(n.Obj().Pkg().Path(), "/omap") {
+					w.keys[types.TypeString(n.TypeArgs().At(0), nil)] = true
+				}
+			}
+		}
+	}
+	return w.keys[types.TypeString(t, nil)]
 }

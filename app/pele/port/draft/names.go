@@ -145,6 +145,7 @@ func isSrc(t types.Type) bool { return namedPath(t) == module+"internal/diagrams
 var nullable = map[string]bool{
 	"internal/diagrams/flowchart.FlowText": true, "internal/diagrams/flowchart.FlowVariant": true, "internal/text.MathMarkup": true,
 	"diagrams/sequence.seqText": true, "diagrams/sequence.seqBoxData": true, "diagrams/sequence.seqNumbering": true,
+	"diagrams/wardley.sizeAst": true, "diagrams/wardley.labelAst": true,
 }
 
 func isNullable(t types.Type) bool {

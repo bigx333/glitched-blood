@@ -17,6 +17,9 @@ func meth(name string) rule { // the receiver may be a constant
 			rest = append(rest, p.str(e))
 		}
 		on := p.pst(a[0])
+		if _, cut := ast.Unparen(a[0]).(*ast.SliceExpr); cut && isString(p.typeOf(a[0])) {
+			on += ".clone()" // a trait's method can't take a view it might return
+		}
 		if isFloat(p.typeOf(a[0])) && p.f.info().Types[a[0]].Value != nil && !hasNamed(a[0]) {
 			on = "(" + strings.Trim(on, "()") + "f64)"
 			if on[1] != '-' {
@@ -186,6 +189,11 @@ func (p *printer) call(x *ast.CallExpr) out {
 			switch last + "." + fo.Name() {
 			case "fmt.Sprintf":
 				return p.sprintf(x.Args)
+			case "cmp.Compare":
+				if isInt(info.TypeOf(x.Args[0])) {
+					return out{p.expr(x.Args[0]).at(add) + " - " + p.expr(x.Args[1]).at(add+1), add}
+				}
+				return out{qualify(p.ns, module+"internal/jsnum", "compare_numbers") + "(" + p.str(x.Args[0]) + ", " + p.str(x.Args[1]) + ")", post}
 			case "slices.SortStableFunc", "slices.SortFunc":
 				return p.sortBy(x)
 			case "perr.New":
@@ -377,7 +385,10 @@ func (p *printer) builtin(name string, x *ast.CallExpr) out {
 		return out{"Vec.filled(" + p.index(a[1]) + ", " + p.typedZero(s.Elem()) + ")", post}
 	case "new":
 		if !info.Types[a[0]].IsType() {
-			return out{".Some(" + p.own(a[0]) + ")", post}
+			if isNullable(info.TypeOf(x)) {
+				return out{".Some(" + p.own(a[0]) + ")", post}
+			}
+			return out{p.own(a[0]), post}
 		}
 		return out{p.zero(info.TypeOf(a[0])), post}
 	case "min", "max":

@@ -188,7 +188,11 @@ func (p *printer) pushes(into string, c *ast.CallExpr, elem types.Type) {
 			p.line(into + ".append_move(" + p.str(last) + ")")
 			return
 		}
-		p.line("for x in " + p.str(last) + " { " + into + ".push(" + map[bool]string{true: "x", false: "x.clone()"}[isCopy(elem)] + ") }")
+		if _, made := ast.Unparen(last).(*ast.CompositeLit); made {
+			p.line(into + ".append_move(" + p.str(last) + ")")
+		} else {
+			p.line("for x in " + p.str(last) + " { " + into + ".push(" + map[bool]string{true: "x", false: "x.clone()"}[isCopy(elem)] + ") }")
+		}
 		return
 	}
 	for _, a := range c.Args[1:] {
@@ -514,6 +518,14 @@ func (p *printer) kept(r ast.Expr, t types.Type) string {
 	if isNil(p.f.info(), r) {
 		return p.zero(t)
 	}
+	if t != nil {
+		if _, isFn := under(t).(*types.Signature); isFn {
+			if f, named := objOfAny(p.f.info(), r).(*types.Func); named {
+				_ = f
+				return ".Some(" + p.str(r) + ")"
+			}
+		}
+	}
 	if _, isAny := under(t).(*types.Interface); isAny {
 		if _, already := under(p.typeOf(r)).(*types.Interface); !already {
 			return p.value(r)
@@ -590,7 +602,11 @@ func (p *printer) appended(l, r ast.Expr) bool {
 			p.line(into + ".append_move(" + p.str(last) + ")")
 			return true
 		}
-		p.line("for x in " + p.str(last) + " { " + into + ".push(" + map[bool]string{true: "x", false: "x.clone()"}[elem != nil && isCopy(elem)] + ") }")
+		if _, made := ast.Unparen(last).(*ast.CompositeLit); made {
+			p.line(into + ".append_move(" + p.str(last) + ")")
+		} else {
+			p.line("for x in " + p.str(last) + " { " + into + ".push(" + map[bool]string{true: "x", false: "x.clone()"}[elem != nil && isCopy(elem)] + ") }")
+		}
 		return true
 	}
 	for _, a := range c.Args[1:] {
@@ -1547,4 +1563,15 @@ func (p *printer) closureOf(s ast.Stmt) *fn {
 		return nil
 	}
 	return p.f.closures[objOf(p.f.info(), a.Lhs[0])]
+}
+
+// objOfAny is what a name or a qualified name refers to.
+func objOfAny(info *types.Info, e ast.Expr) types.Object {
+	switch x := ast.Unparen(e).(type) {
+	case *ast.Ident:
+		return info.Uses[x]
+	case *ast.SelectorExpr:
+		return info.Uses[x.Sel]
+	}
+	return nil
 }

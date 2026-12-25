@@ -48,6 +48,8 @@ func (f *fn) body() *ast.BlockStmt {
 func (f *fn) info() *types.Info { return f.pkg.TypesInfo }
 
 type world struct {
+	// keys are the types some map has as its key.
+	keys  map[string]bool
 	fns   map[types.Object]*fn
 	order []*fn
 }
