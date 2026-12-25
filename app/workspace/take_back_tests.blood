@@ -9,7 +9,7 @@ priv fn there_and_back(root: str, now: str, patch: str, status: str = "modified"
     let c = nova.protocol.changes_of(patch).get_cloned(0) ?? fail other("no change")
     let files = Files.new("")
     let done = match try files.take_back(root, "a.txt", TakeBack { change: c, status: status.clone() }) {
-        .Ok(d) => TakenBack { change: d.change.clone(), status: d.status.clone(), mode: d.mode.clone(), content: d.content.clone(), sha: d.sha.clone() },
+        .Ok(d) => TakenBack { change: d.change.clone(), status: d.status.clone(), mode: d.mode.clone(), rights: d.rights, content: d.content.clone(), sha: d.sha.clone() },
         .Err(e) => { assert text_of("$root/a.txt") == now; return "${e.kind}" },
     }
     let between = text_of("$root/a.txt")
@@ -45,7 +45,9 @@ test "a file that isn't as the diff shows it is left alone" {
         defer std.r#test.TempDir.close_quiet(move t)
         let root = t.path()
         let patch = "@@ -1,3 +1,3 @@\n a\n-b\n+B\n c"
-        for now in ["", "a\nX\nc\n", "X\nB\nc\n", "a\nB\nX\n", "0\na\nB\nc\n", "a\nB\n", "a\nB\nc", "a\r\nB\nc\r\n", "a \nB\nc\n"] { assert there_and_back(root, now, patch)? == "ErrorKind.Conflict" }
+        for now in ["", "a\nX\nc\n", "X\nB\nc\n", "a\nB\nX\n", "0\na\nB\nc\n", "a\nB\n", "a\nB\nc", "a \nB\nc\n"] { assert there_and_back(root, now, patch)? == "ErrorKind.Conflict" }
+        // Its diff would be the same with other line ends, so refreshing doesn't help.
+        assert there_and_back(root, "a\r\nB\nc\r\n", patch)? == "ErrorKind.Refused"
         assert there_and_back(root, "caf\u{FFFD}\n", "@@ -0,0 +1 @@\n+caf\u{FFFD}")? == "ErrorKind.Refused"
     }
 }
@@ -88,6 +90,63 @@ test "a file whose only line has no end gets the ends it had" {
             let _ = files.take_back(root, "a.txt", TakeBack { change: again, status: done.status, exact: true, left: done.sha })?
             assert text_of("$root/a.txt") == now
         }
+    }
+}
+
+/// When somebody else writes a file.
+@derive(Copy, Eq)
+priv enum Moment { Synced, Swapped, Gone, Renamed }
+
+/// Writes `text` into the file at `path` at a moment of its replacing.
+priv layer Fs.Meanwhile(path: str, text: str, at: Moment, swaps: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        if at == .Synced { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+    }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        if !swaps { fail std.sys.io_of(std.os.ENOTSUP, "") }
+        if at == .Swapped { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+        // It writes the file, and right after the swap deletes it.
+        if at == .Gone && text_of(from) != text { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+        std.sys.Fs.exchange(from, to)?
+        if at == .Gone { std.sys.Fs.remove(path)? }
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if at == .Renamed && from == path { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+test "what somebody writes until the last moment stays" {
+    provide { std.sys.Host, System } {
+        let t = std.r#test.TempDir.with_prefix("nova-ws")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (root, files) = (t.path(), Files.new(""))
+        let path = "$root/a.txt"
+        let c = nova.protocol.changes_of("@@ -1,2 +1,2 @@\n a\n-b\n+B")[0].clone()
+        let all = nova.protocol.changes_of("@@ -0,0 +1,2 @@\n+a\n+B")[0].clone()
+        for (at, swaps) in [(Moment.Synced, true), (.Swapped, true), (.Gone, true), (.Synced, false)] {
+            put(path, "a\nB\n")?
+            let sha = files.seen(root, "a.txt")?
+            provide { Fs.Meanwhile(path.clone(), "a\nB\nmore\n", at, swaps) } {
+                assert kind_of(try files.take_back(root, "a.txt", TakeBack { change: c.clone(), status: "modified" })) == .Some(ErrorKind.Conflict)
+                assert text_of(path) == "a\nB\nmore\n"
+                put(path, "a\nB\n")?
+                // Saving in the window goes the same way.
+                assert kind_of(try files.write(root, "a.txt", "mine", sha)) == .Some(ErrorKind.Conflict)
+            }
+            assert text_of(path) == "a\nB\nmore\n" && std.sys.Fs.list(root)?.len() == 1
+        }
+        put(path, "a\nB\n")?
+        provide { Fs.Meanwhile(path.clone(), "a\nB\nmore\n", Moment.Renamed, true) } {
+            assert kind_of(try files.take_back(root, "a.txt", TakeBack { change: all.clone(), status: "added" })) == .Some(ErrorKind.Conflict)
+        }
+        assert text_of(path) == "a\nB\nmore\n" && std.sys.Fs.list(root)?.len() == 1
+        // Left alone, it goes on a disk that can't swap too.
+        put(path, "a\nB\n", 0o640)?
+        provide { Fs.Meanwhile("$root/other", "", Moment.Renamed, false) } { let _ = files.take_back(root, "a.txt", TakeBack { change: c, status: "modified" })? }
+        assert text_of(path) == "a\nb\n" && (stat_of(path) ?? fail other("missing")).mode & 0o777 == 0o640 && std.sys.Fs.list(root)?.len() == 1
     }
 }
 

@@ -12,8 +12,9 @@ pub struct TakeBack {
     /// What the file was before the change, where the change can't tell how its lines ended: a file to make again, or
     /// one that has no line with an end now
     pub was: Option<Vec<u8>> = .None
-    /// Git's mode of a file to make again
+    /// Git's mode of a file to make again, and its rights where they are known, as it may be private
     pub mode: str = ""
+    pub rights: u32 = 0
     /// The lines are the file's to the byte. Else those of a file that ends its lines with "\r\n" may lack the "\r".
     pub exact: bool = false
     /// The digest that `Files.seen` gave before the change was looked up; "" if it isn't known
@@ -29,6 +30,7 @@ pub struct TakenBack {
     pub change: nova.protocol.Change
     pub status: str
     pub mode: str
+    pub rights: u32
     /// The whole file now, or `.None` for one that is gone
     pub content: Option<Vec<u8>>
     /// Its digest, or ""
@@ -72,18 +74,20 @@ pub fn Files.take_back(f: Files, root: str, rel: str, t: TakeBack) -> TakenBack 
     let data = read_to_change(path)?
     let sha = sha256_hex(data)
     if !t.seen.is_empty() && t.seen != sha { fail changed(rel) }
-    let mode: str = if (stat_of(path) ?? fail changed(rel)).mode & 0o111 != 0 { "100755" } else { "100644" }
+    let rights = (stat_of(path) ?? fail changed(rel)).mode.to_u32() & 0o777
+    let mode: str = if rights & 0o111 != 0 { "100755" } else { "100644" }
 
-    let (from, to, cr) = find_change(data, c, t.exact) ?? fail changed(rel)
+    let found = find_change(data, c, t.exact, false)
+    // Git may take the "\r" of every line that has one for nothing, and then its diff can't tell which had.
+    if found is .None && !t.exact && find_change(data, c, false, true) is .Some(_) { fail refused("${nova.protocol.go_quoted(rel)} has lines that end with \\r\\n and lines that don't, and the diff doesn't show which") }
+    let (from, to, cr) = found ?? fail changed(rel)
     if t.exact && t.left != sha && !only_once(data, c) { fail changed(rel) }
     let own = with_cr(c, cr ?? false)
     if t.status == "added" {
         // It goes only as a whole.
         if c.old.len() + c.before.len() + c.after.len() > 0 || c.new_at > 0 || from != 0 || to != data.len() { fail changed(rel) }
-        // The last look, as nothing brings back what somebody wrote meanwhile.
-        if sha256_hex(read_to_change(path)?) != sha { fail changed(rel) }
-        try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { kind, .. } => fail io("remove", path, kind) }
-        return TakenBack { change: own.reversed(), status: "deleted", mode, content: .None, sha: "" }
+        if !remove_if(path, sha)? { fail changed(rel) }
+        return TakenBack { change: own.reversed(), status: "deleted", mode, rights, content: .None, sha: "" }
     }
     let out = std.bytes.Bytes.with_capacity(data.len())
     out.push_bytes(data[..from])
@@ -98,7 +102,7 @@ pub fn Files.take_back(f: Files, root: str, rel: str, t: TakeBack) -> TakenBack 
     out.push_bytes(data[to..])
     let content = std.bytes.Bytes.into_vec(move out)
     let wrote = f.write_bytes(root, rel, content, sha)?
-    TakenBack { change: own.reversed(), status: "modified", mode, content: .Some(content), sha: wrote.sha256 }
+    TakenBack { change: own.reversed(), status: "modified", mode, rights, content: .Some(content), sha: wrote.sha256 }
 }
 
 /// Makes a file again that a change deleted.
@@ -118,18 +122,19 @@ priv fn Files.make_again(f: Files, root: str, rel: str, t: TakeBack) -> TakenBac
         },
     }
     make_dirs(dir_of(path), 0o755)?
+    let rights: u32 = if t.rights != 0 { t.rights & 0o777 } else if t.mode == "100755" { 0o755 } else { 0o644 }
     // Never over a file that came meanwhile.
     let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)
     let fd = match move opened { .Ok(fd) => fd, .Err(e) => if (try std.sys.Fs.stat(path)) is .Ok(_) { fail changed(rel) } else { fail io("open", path, e.kind) } }
     let filled = try {
-        std.sys.set_file_mode(fd, if t.mode == "100755" { 0o755 } else { 0o644 })?
+        std.sys.set_file_mode(fd, rights)?
         std.sys.Fs.write_all(fd, content)?
         std.sys.Fs.sync(fd, .Stable)?
     }
     let closed = try std.sys.Fs.close(move fd)
     if filled is .Err(e) { remove_quiet(path); fail io("write", rel, e.kind) }
     if closed is .Err(e) { remove_quiet(path); fail io("close", path, e.kind) }
-    TakenBack { change: own.reversed(), status: "added", mode: t.mode.clone(), sha: sha256_hex(content), content: .Some(content) }
+    TakenBack { change: own.reversed(), status: "added", mode: t.mode.clone(), rights, sha: sha256_hex(content), content: .Some(content) }
 }
 
 /// The old lines of a change as a text has them, if it is these and the unchanged ones around them, but for "\r" at
@@ -166,7 +171,8 @@ priv fn with_cr(c: nova.protocol.Change, cr: bool) -> nova.protocol.Change {
 
 /// Where a change's new lines are in a file, as bytes, if they and those around them are exactly at their place;
 /// and whether each of these lines ends with a "\r" that the change lacks, or `.None` if none has an end.
-priv fn find_change(data: [u8], c: nova.protocol.Change, exact: bool) -> Option<(u64, u64, Option<bool>)> {
+/// With `mixed`, it may be some of them.
+priv fn find_change(data: [u8], c: nova.protocol.Change, exact: bool, mixed: bool) -> Option<(u64, u64, Option<bool>)> {
     let at: u64 = 0
     for _ in 0..c.new_at { if at >= data.len { return .None }; at = std.num.min(line_break(data, at) + 1, data.len) }
     let n = c.before.len() + c.new.len() + c.after.len()
@@ -187,7 +193,7 @@ priv fn find_change(data: [u8], c: nova.protocol.Change, exact: bool) -> Option<
         else {
             let more = !exact && !same && line.len == want.len() + 1 && line[line.len - 1] == '\r' && std.slice.eq(line[..want.len()], want)
             if !same && !more { return .None }
-            if cr is .Some(was) && was != more { return .None }
+            if cr is .Some(was) && was != more && !mixed { return .None }
             cr = .Some(more)
         }
         at = if open { end } else { end + 1 }
