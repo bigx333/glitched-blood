@@ -2030,6 +2030,13 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
     secure_sync();
     if (resync) sync_close_menu_for_key_window(win);
 }
+// The window has the keyboard again once an alert or a file panel on it has gone. AppKit leaves that out here.
+- (void)windowDidEndSheet:(NSNotification *)n {
+    NSWindow *win = n.object;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (NSApp.isActive && !NSApp.keyWindow && win.isVisible && !win.attachedSheet) [win makeKeyWindow];
+    });
+}
 - (void)windowDidChangeOcclusionState:(NSNotification *)n {
     (void)n;
     BORROW_SHELL(s, self.shellHandle);

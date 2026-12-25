@@ -267,6 +267,7 @@ An overlay takes the focus with `cmds.focus`, and the caret with it: a `View.fie
 - Letters keep their order with the menu's shortcuts: `app_pick_waits` and `app_pick_turn` in `ui/mac/app_mac.inc`, used in `ui/mac/room_mac.inc` and `blood_ui_poll_impl`. After a pick the loop leaves later events with AppKit until the app has read it and shown what it does.
 - New: `ui/app/type_ahead.blood`, `ui/app/type_ahead_tests.blood`. Keys typed while a field that has just opened fades in wait for it to have the focus. Hook: `advance_route` in `ui/app/runner.blood`.
 - New: `ui/app/after_resize.blood`, `ui/app/after_resize_tests.blood`. A press waits, with what follows it, until the window's new size is laid out. Hooks in `ui/app/runner.blood`: `WindowSlot.laid`, `present_slot`, `advance_route`.
+- `windowDidEndSheet:` in `ui/mac/shell_mac.m`: the window is key again once an alert or a file panel on it has gone, unless another of the app's is. With our run loop AppKit leaves that out, and keys went nowhere. `nova_smoke --sheet`, by hand and only in a virtual machine, checks it.
 - `keys_need_focus` in `ui/mac/room_mac.inc`: before text goes to an input method, the Metal view takes AppKit's focus from a page that is covered or hidden.
 - `menu_perform_key` in `ui/mac/edit_mac.inc`: a chord is offered to the menu bar without its Services, since another program's service took the app's shortcut otherwise (the first press of Shift Command Y).
 - `resize_begin` in `ui/mac/resize_mac.inc` also takes over a resize that AppKit starts with the first drag, as macOS 14 does.

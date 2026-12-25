@@ -613,6 +613,38 @@ static bool resize_real(int ms) {
     return true;
 }
 
+// Whether the window has the keyboard again after an alert on it: `nova_smoke --sheet`, only in a virtual machine,
+// as it takes the focus.
+static bool sheet_real(void) {
+    int vm = 0;
+    size_t size = sizeof vm;
+    CHECK(sysctlbyname("kern.hv_vmm_present", &vm, &size, NULL, 0) == 0 && vm == 1, "only in a virtual machine");
+    uint64_t host = open_hidden(400, 300);
+    CHECK(host != 0u, "open");
+    NSWindow *win = window_of(host);
+    [NSApp activateIgnoringOtherApps:YES];
+    [win makeKeyAndOrderFront:nil];
+    for (int i = 0; i < 60; i++) (void)resize_turn(host);
+    CHECK(NSApp.isActive && win.isKeyWindow, "active %d, key %d before", NSApp.isActive, win.isKeyWindow);
+    int back = 0;
+    for (int round = 0; round < 3; round++) {
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"Sheet";
+        __block bool closed = false;
+        [alert beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) { (void)r; closed = true; }];
+        for (int i = 0; i < 60; i++) (void)resize_turn(host);
+        CHECK(win.attachedSheet && !win.isKeyWindow, "sheet %d, key %d", win.attachedSheet != nil, win.isKeyWindow);
+        [win endSheet:win.attachedSheet returnCode:NSAlertFirstButtonReturn];
+        for (double end = CACurrentMediaTime() + 4.0; CACurrentMediaTime() < end && !(closed && !win.attachedSheet);) (void)resize_turn(host);
+        CHECK(closed && !win.attachedSheet, "closed %d, still there %d", closed, win.attachedSheet != nil);
+        for (int i = 0; i < 60; i++) (void)resize_turn(host);
+        back += win.isKeyWindow;
+    }
+    printf("sheet: key again %d of 3, key window %s, active %d\n", back, NSApp.keyWindow ? NSApp.keyWindow.className.UTF8String : "none", NSApp.isActive);
+    blood_ui_close(host);
+    return back == 3;
+}
+
 // Drags a window's corner and takes it into full screen and back: `nova_smoke --fullscreen`, only in a
 // virtual machine, as it takes the whole screen. AppKit puts a window back where it thinks it was left.
 static bool fullscreen_real(void) {
@@ -1170,7 +1202,7 @@ static bool pages(int n) {
     CHECK(page != 0u, "page");
     win.level = NSFloatingWindowLevel;
     [win orderFrontRegardless];
-    int wrong = 0, frames = 0;
+    int wrong = 0, frames = 0, gone = 0;
     float now = 0.0f;
     for (int k = 0; k < n; k++) {
         const float goal = k % 2 ? 0.05f : 0.6f, from = now;
@@ -1186,31 +1218,41 @@ static bool pages(int n) {
             const double p = fmin((now_s() - t0) / 0.2, 1.0);
             now = from + (goal - from) * (float)p;
             moving = p < 1.0;
-            QuadInst q;
-            memset(&q, 0, sizeof(q));
-            q.rect = (blood_f32x4){ 0.0f, 0.0f, 480.0f, 320.0f };
-            q.fill = (blood_f16x4){ (_Float16)0.0f, (_Float16)now, (_Float16)0.0f, (_Float16)1.0f };
-            // Hidden in every fourth run, and somewhere else in each of the others.
+            QuadInst q[2];
+            memset(q, 0, sizeof(q));
+            q[0].rect = (blood_f32x4){ 0.0f, 0.0f, 480.0f, 320.0f };
+            q[0].fill = (blood_f16x4){ (_Float16)0.0f, (_Float16)now, (_Float16)0.0f, (_Float16)1.0f };
+            // As the app's tab strip: in the layer above while a page shows, in the one below without.
+            const bool page_shows = k % 3 != 2;
+            q[1].rect = (blood_f32x4){ 100.0f, 100.0f, 40.0f, 80.0f };
+            q[1].fill = (blood_f16x4){ (_Float16)0.0f, (_Float16)0.0f, (_Float16)1.0f, (_Float16)1.0f };
+            q[1].flags = page_shows ? 4u : 0u;
+            // Hidden in every third run, and somewhere else in each of the others.
             const float x = 200.0f + 10.0f * (float)(k % 4) + 20.0f * (float)p;
             ImageInst at;
             memset(&at, 0, sizeof(at));
             at.image = 0x20000000u | (uint32_t)page;
             at.rect = at.clip = (blood_f32x4){ x, 60.0f, 200.0f, 200.0f };
             at.tint = (blood_f16x4){ (_Float16)1.0f, (_Float16)1.0f, (_Float16)0.0f, (_Float16)0.0f };
-            (void)blood_ui_present_frame(host, &q, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &at, k % 4 == 3 ? 0u : 1u, NULL, 0, (moving ? 1uLL : 0uLL) | 6uLL, 0);
+            (void)blood_ui_present_frame(host, q, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &at, page_shows ? 1u : 0u, NULL, 0, (moving ? 1uLL : 0uLL) | 6uLL, 0);
             frames++;
         }
         const int want = (int)lround((1.055 * pow(goal, 1.0 / 2.4) - 0.055) * 255.0);
         char cmd[200], path[] = "/tmp/nova-pages.png";
         NSRect f = win.frame;
-        snprintf(cmd, sizeof(cmd), "/usr/sbin/screencapture -x -R%d,%d,20,20 %s", (int)(NSMinX(f) + 60), (int)(NSScreen.screens[0].frame.size.height - NSMaxY(f) + 160), path);
+        snprintf(cmd, sizeof(cmd), "/usr/sbin/screencapture -x -R%d,%d,80,20 %s", (int)(NSMinX(f) + 60), (int)(NSScreen.screens[0].frame.size.height - NSMaxY(f) + 160), path);
         if (system(cmd) != 0) return false;
         NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:[NSData dataWithContentsOfFile:@(path)]];
-        const int got = (int)lround([[rep colorAtX:rep.pixelsWide / 2 y:rep.pixelsHigh / 2] colorUsingColorSpace:NSColorSpace.sRGBColorSpace].greenComponent * 255.0);
-        if (abs(got - want) > 40) { wrong++; printf("%d: %d, not %d\n", k, got, want); fflush(stdout); }
+        // The ground at the left, and the mark at the right.
+        NSColor *ground = [[rep colorAtX:rep.pixelsWide / 8 y:rep.pixelsHigh / 2] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+        NSColor *mark = [[rep colorAtX:rep.pixelsWide * 3 / 4 y:rep.pixelsHigh / 2] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+        const int got = (int)lround(ground.greenComponent * 255.0);
+        const bool marked = mark.blueComponent > 0.7;
+        if (k % 3 == 2) gone++;
+        if (abs(got - want) > 40 || !marked) { wrong++; printf("%d: %d, not %d, mark %d, page %d\n", k, got, want, marked, k % 3 != 2); fflush(stdout); }
     }
     const bool shown = (blood_ui_webview_state(page) & WV_IS_OPEN) != 0u;
-    printf("pages: %d of %d wrong, %d frames, page open %d\n", wrong, n, frames, shown);
+    printf("pages: %d of %d wrong, the page gone %d times, %d frames, page open %d\n", wrong, n, gone, frames, shown);
     (void)blood_ui_webview_op(page, WV_OP_CLOSE, 0.0, NULL, 0);
     blood_ui_close(host);
     return wrong == 0;
@@ -1243,6 +1285,7 @@ int main(int argc, char **argv) {
         if (argc == 2 && strcmp(argv[1], "--secure-exit") == 0) return secure_exit();
         if (argc == 2 && strcmp(argv[1], "--roles") == 0) return check_own_text() ? 0 : 1;
         if (argc == 2 && strcmp(argv[1], "--typed") == 0) return check_typed() && check_page_keys() ? 0 : 1;
+        if (argc >= 2 && strcmp(argv[1], "--sheet") == 0) return sheet_real() ? 0 : 1;
         if (argc >= 2 && strcmp(argv[1], "--fullscreen") == 0) return fullscreen_real() ? 0 : 1;
         if (argc >= 2 && strcmp(argv[1], "--resize") == 0) return resize_real(argc > 2 ? atoi(argv[2]) : 0) ? 0 : 1;
 #ifdef UI_NOVA_PAGES
