@@ -1072,7 +1072,8 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** for a thread on another machine, or with a remote hub, the ports listed are that machine's, but their address is `127.0.0.1`: the pane, and Open in Browser, show whatever listens there on this Mac, or nothing.
 - **Fix:** the user decides: carry the port over the connection to the hub, or at least say where the server runs and open nothing.
 - **Repeat:** run a server in a thread on another machine and open Preview.
-- **Status:** open, for the user to decide
+- **Test:** "a server on another machine isn't looked for on this Mac, and its address can be copied" in `app/ui/panes/carry_tests.blood`
+- **Status:** b97d6c1 says where the server runs and gives its address to copy. Whether to carry the port over to this Mac is for the user to decide
 
 ### 264. A closed Shell tab goes on running, out of reach
 - **Where:** `closeTerminal` in `internal/ui/panes/shell.go:206`, which only ends the connection. The daemon keeps a shell until it exits.
@@ -1084,17 +1085,26 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 ### 265. Files more than four folders deep can't be opened from the tree
 - **Where:** `loadFilesTree` in `internal/ui/panes/files.go:154`, which asks for a depth of 4 once.
 - **What happens:** a folder on the fourth level looks empty, and the filter doesn't find what is under it.
-- **Fix:** ask for a folder's content as it is opened. For the filter, ask the hub.
+- **Fix:** ask for a folder's content as it is opened. For the filter see 267.
 - **Repeat:** make `a/b/c/d/e.txt` and open `d` in Files.
-- **Test:** "a folder deeper than the hub lists at once is asked for as it opens, and again after a refresh" in `app/ui/panes/carry_tests.blood`. The filter still doesn't find what no opened folder has shown
+- **Test:** "a folder deeper than the hub lists at once is asked for as it opens, and again after a refresh" in `app/ui/panes/carry_tests.blood`
 - **Status:** 406e463
 
 ### 266. Closing or reloading a file tab drops what wasn't saved
 - **Where:** Reload in `renderFile`, `internal/ui/panes/files.go:1213`, and closing a pane tab, which only shows a dot for it.
 - **What happens:** the text is gone without a question. The same kind as 36.
-- **Fix:** the user decides, with 36: ask, or keep it as a draft.
+- **Fix:** ask: save, discard or cancel. Save only over the version that was read.
 - **Repeat:** type into a file, and close its tab.
-- **Status:** open, for the user to decide
+- **Test:** "Reload asks before it takes the place of unsaved text, and saves only over what was read" and the two after it in `app/ui/panes/carry_tests.blood`; "a tab or pane with unsaved text closes after the question about it" in `app/ui/tile/tile_tests.blood`; the journey `a_file_tab_with_unsaved_text_asks_before_it_closes`
+- **Status:** 7f635c2
+
+### 267. The filter in Files misses files in deep folders
+- **Where:** `renderFiles` in `internal/ui/panes/files.go:420`, which looks only at the entries that `loadFilesTree` (`:154`) asked for, four levels deep.
+- **What happens:** "No matching files" for a file that is there, deeper down. `@` in the composer finds it.
+- **Fix:** ask the hub (`search.files`, as `@` does) and add what it finds to what the tree has.
+- **Repeat:** make `a/b/c/d/e/deep.go` and type `deep` into the filter.
+- **Test:** "the filter finds files in folders that nobody has opened" in `app/ui/panes/carry_tests.blood`
+- **Status:** b97d6c1
 
 ### 140. A chat whose messages can't be loaded looks like a new one
 - **Where:** `maybeLoadHistory` in `internal/ui/thread/timeline.go:294`: `HistoryError` is kept and never shown.
