@@ -39,7 +39,7 @@ Read a second time, function by function, on the same day at `acbad0f`: Settings
 | 27 | A page that isn't on screen gets "Cancel" for `confirm()`, `prompt()` and choosing a file, and nobody is told. The original asks over the window. So "Delete", clicked by an agent of a thread the user isn't looking at, does nothing where the page asks first | rarely | MyGo's `dialog.go:21` | `pkg/ui/webview`, `app/browse` | open |
 | 28 | "Open in System Browser" does nothing, and says nothing, at a `file://` address. The original opens the file | rarely | `panes/preview.go:657` | `app/ui/browser` | open |
 | 29 | The Edit menu lacks Paste and Match Style (⌥⇧⌘V), Delete, and Speech with Start and Stop Speaking. The View menu says "Enter Full Screen", also in full screen, where the original says "Toggle Full Screen" | rarely | MyGo's `menu.go:1001`, `:856` | `pkg/ui` | open |
-| 30 | The app makes its data folder readable by the user alone only when it creates it. The original sets that at every start | no | `gui.go:685` | `app/nova/desktop` | open |
+| 30 | The app makes its data folder readable by the user alone only when it creates it. The original sets that at every start | no | `gui.go:685` | `app/nova/desktop` | done in a007e9f |
 
 Different on purpose, or better than the original, and so no gaps:
 
