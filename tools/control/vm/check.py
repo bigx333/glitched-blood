@@ -9,6 +9,7 @@ anew with an empty home. A `WRONG` has a picture; look at it before you believe 
 import json, os, re, subprocess, sys, time, traceback
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from vm import AREA, DIR, App, Missing, hand, ready, run, vm
+import start
 import vm as machine
 
 PARTS = {}
@@ -723,6 +724,9 @@ def alerts(a):
     a.type("after the panel")
     a.shows("after the panel", called="after the file panel typing works at once")
     a.click("Stop", exact=True)
+
+
+for f in start.PARTS: part(f)
 
 
 def enough_memory():
