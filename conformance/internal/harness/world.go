@@ -5,6 +5,7 @@ package harness
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,14 +24,17 @@ import (
 
 // Fakes are the executables every world puts first on PATH. Each is a link to
 // this program, which plays the part named by argv[0].
-var Fakes = []string{"claude", "codex", "agy", "gh", "tailscale", "ssh", "caffeinate", "mcp-fake"}
+var Fakes = []string{"claude", "codex", "agy", "gh", "tailscale", "ssh", "caffeinate", "mcp-fake", "shift-clock"}
 
 // Config selects the binary under test.
 type Config struct {
-	Bin        string // nova or novad binary
-	Natives    string // directory of native libraries the Go binary needs under HOME, or ""
-	Sandbox    bool   // confine processes with sandbox-exec
-	KeepRoot   bool   // leave the temporary directory behind
+	Bin        string    // nova or novad binary
+	Natives    string    // directory of native libraries the Go binary needs under HOME, or ""
+	Sandbox    bool      // confine processes with sandbox-exec
+	KeepRoot   bool      // leave the temporary directory behind
+	Zone       string    // time zone of the world; empty picks one where it is another day than in UTC
+	Clock      time.Time // what the time is when the world starts; zero is the real time
+	ClockLib   string    // library that shifts a process's clock, see BuildClock
 	StepBudget time.Duration
 }
 
@@ -48,6 +52,7 @@ type World struct {
 	steps    []*Step
 	counts   map[string]int
 	norm     *normalizer
+	clock    *clock
 	daemons  []*Daemon
 	cleanups []func()
 	deadline time.Time
@@ -64,6 +69,7 @@ type Step struct {
 
 	loose   []string // JSON paths compared by presence only
 	blocked string   // why the step could not run
+	at      time.Time
 }
 
 // NewWorld creates the temporary machine for one scenario.
@@ -76,7 +82,18 @@ func NewWorld(cfg Config, name string) (*World, error) {
 	if err != nil {
 		return nil, err
 	}
-	w := &World{cfg: cfg, Name: name, Root: root, rawRoot: raw, Home: filepath.Join(root, "home"), counts: map[string]int{}, norm: newNormalizer(root, raw)}
+	c := &clock{}
+	if !cfg.Clock.IsZero() {
+		c.shift = time.Until(cfg.Clock).Round(time.Second)
+	}
+	c.start = c.now()
+	if cfg.Zone == "" {
+		cfg.Zone = apartZone(c.start)
+	}
+	if c.loc, err = time.LoadLocation(cfg.Zone); err != nil {
+		return nil, err
+	}
+	w := &World{cfg: cfg, clock: c, Name: name, Root: root, rawRoot: raw, Home: filepath.Join(root, "home"), counts: map[string]int{}, norm: newNormalizer(root, raw, c)}
 	w.deadline = time.Now().Add(cfg.StepBudget)
 	// The daemon writes its own path into MCP configurations.
 	w.norm.hide(cfg.Bin, "BIN")
@@ -118,8 +135,8 @@ func NewWorld(cfg Config, name string) (*World, error) {
 	}
 	w.env = map[string]string{
 		"HOME": w.Home, "PATH": filepath.Join(root, "bin") + ":/usr/bin:/bin:/usr/sbin:/sbin",
-		"TMPDIR": filepath.Join(root, "tmp"), "SHELL": "/bin/sh", "USER": "nova", "LOGNAME": "nova", "LANG": "en_US.UTF-8", "TZ": "UTC",
-		"NOVA_SKIP_SHELL_PATH": "1", "NOVA_DISABLE_KEYCHAIN": "1", "NOVA_DISABLE_TAILSCALE_LISTEN": "1",
+		"TMPDIR": filepath.Join(root, "tmp"), "SHELL": "/bin/sh", "USER": "nova", "LOGNAME": "nova", "LANG": "en_US.UTF-8", "TZ": cfg.Zone,
+		"NOVA_SKIP_SHELL_PATH": "1", "NOVA_DISABLE_KEYCHAIN": "1",
 		"DOCKER_HOST": "unix://" + filepath.Join(root, "no-docker.sock"), "BOAT_API_URL": "http://127.0.0.1:1/api/v1",
 		"GIT_AUTHOR_DATE": "", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
 	}
@@ -142,6 +159,9 @@ func sandboxProfile(root string) string {
 	var b strings.Builder
 	b.WriteString("(version 1)\n(allow default)\n(deny network-outbound)\n(allow network-outbound (remote ip \"localhost:*\"))\n")
 	fmt.Fprintf(&b, "(allow network-outbound (subpath %q))\n", root)
+	// Nothing listens on the user's network or appears on their screen.
+	b.WriteString("(deny network-bind (local ip \"*:*\"))\n(allow network-bind (local ip \"localhost:*\"))\n")
+	b.WriteString("(deny mach-lookup (global-name \"com.apple.windowserver.active\") (global-name \"com.apple.WindowServer\"))\n")
 	b.WriteString("(deny file-write*)\n(allow file-write* (subpath \"/dev\"))\n")
 	fmt.Fprintf(&b, "(allow file-write* (subpath %q))\n", root)
 	if home, err := os.UserHomeDir(); err == nil {
@@ -152,6 +172,80 @@ func sandboxProfile(root string) string {
 	b.WriteString("(deny process-exec (literal \"/usr/bin/security\"))\n")
 	return b.String()
 }
+
+// opensToNetwork says why a command may not run: a daemon that listens on
+// anything but loopback announces itself to every device on the user's network.
+// Only the case that the daemon must refuse by itself is allowed: an open
+// address with no token, on a data directory that never paired with anyone.
+func opensToNetwork(args []string, env map[string]string) string {
+	value := func(name string) string {
+		for i, a := range args {
+			a = "-" + strings.TrimLeft(a, "-")
+			if a == "-"+name && i+1 < len(args) {
+				return args[i+1]
+			}
+			if v, ok := strings.CutPrefix(a, "-"+name+"="); ok {
+				return v
+			}
+		}
+		return ""
+	}
+	listen := strings.TrimSpace(value("listen"))
+	if listen == "" {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		host = listen
+	}
+	if ip := net.ParseIP(strings.Trim(host, "[]")); host == "localhost" || ip != nil && ip.IsLoopback() {
+		return ""
+	}
+	if value("remote-token-file") != "" || value("remote-token-env") != "" || env["NOVA_REMOTE_TOKEN"] != "" {
+		return "it would listen on " + listen + " with a token, and announce itself on the network"
+	}
+	dir := value("data-dir")
+	if dir == "" {
+		dir = env["NOVA_DATA_DIR"]
+	}
+	if _, err := os.Stat(filepath.Join(dir, "nova.sqlite")); dir == "" || err == nil {
+		return "it would listen on " + listen + " with a data directory that may hold tokens"
+	}
+	return ""
+}
+
+// ShiftClock is the link shift-clock: it becomes the program named by its
+// arguments, with a moved clock.
+func ShiftClock() {
+	bin, err := exec.LookPath(os.Args[1])
+	if err == nil {
+		_ = os.Setenv("DYLD_INSERT_LIBRARIES", os.Getenv("NCF_CLOCK_LIB"))
+		err = syscall.Exec(bin, os.Args[1:], os.Environ())
+	}
+	fmt.Fprintln(os.Stderr, "shift-clock:", err)
+	os.Exit(127)
+}
+
+//go:embed clock.c.txt
+var clockSource []byte
+
+// BuildClock compiles the library that shifts clocks into dir.
+func BuildClock(dir string) (string, error) {
+	src, lib := filepath.Join(dir, "clock.c"), filepath.Join(dir, "clock.dylib")
+	if err := os.WriteFile(src, clockSource, 0o644); err != nil {
+		return "", err
+	}
+	if out, err := exec.Command("/usr/bin/clang", "-dynamiclib", "-O1", "-o", lib, src).CombinedOutput(); err != nil {
+		return "", fmt.Errorf("compile clock.c: %v: %s", err, out)
+	}
+	return lib, nil
+}
+
+// Zone is the time zone of the processes under test.
+func (w *World) Zone() *time.Location { return w.clock.loc }
+
+// Now is the time as the processes under test see it.
+func (w *World) Now() time.Time { return w.clock.now() }
 
 // Setenv changes the environment of processes started afterwards.
 func (w *World) Setenv(k, v string) { w.env[k] = v }
@@ -197,12 +291,6 @@ func (w *World) Hide(value, name string) {
 }
 
 func (w *World) command(env map[string]string, name string, args ...string) *exec.Cmd {
-	if w.profile != "" {
-		args = append([]string{"-f", w.profile, name}, args...)
-		name = "/usr/bin/sandbox-exec"
-	}
-	cmd := exec.Command(name, args...)
-	cmd.Dir = w.Path("work")
 	merged := map[string]string{}
 	for k, v := range w.env {
 		merged[k] = v
@@ -210,6 +298,25 @@ func (w *World) command(env map[string]string, name string, args ...string) *exe
 	for k, v := range env {
 		merged[k] = v
 	}
+	// A daemon on the default port would open a second listener there.
+	merged["NOVA_DISABLE_TAILSCALE_LISTEN"] = "1"
+	if why := opensToNetwork(args, merged); why != "" {
+		panic("refused to start " + filepath.Base(name) + ": " + why)
+	}
+	if w.clock.shift != 0 {
+		// sandbox-exec drops DYLD_ variables, so a link to this program sets
+		// them after it.
+		merged["NCF_CLOCK_LIB"] = w.cfg.ClockLib
+		merged["NCF_CLOCK_SHIFT"] = fmt.Sprint(int64(w.clock.shift / time.Second))
+		args = append([]string{name}, args...)
+		name = w.Path("bin/shift-clock")
+	}
+	if w.profile != "" {
+		args = append([]string{"-f", w.profile, name}, args...)
+		name = "/usr/bin/sandbox-exec"
+	}
+	cmd := exec.Command(name, args...)
+	cmd.Dir = w.Path("work")
 	for k, v := range merged {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
@@ -296,7 +403,7 @@ func (w *World) add(id, label string, req, result any) *Step {
 	if label != "" {
 		key += " " + label
 	}
-	s := &Step{Key: key, ID: id, Request: req, Result: result}
+	s := &Step{Key: key, ID: id, Request: req, Result: result, at: w.clock.now()}
 	w.steps = append(w.steps, s)
 	return s
 }
@@ -473,6 +580,8 @@ func (d *Daemon) Launch() {
 			PID     int
 			BuildID string
 			Version string
+
+			StartedAt time.Time
 		}
 		if json.Unmarshal(raw, &info) != nil || info.Port == 0 || !processAlive(info.PID) {
 			continue
@@ -485,6 +594,15 @@ func (d *Daemon) Launch() {
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			continue
+		}
+		if off := info.StartedAt.Sub(d.w.Now()); d.w.clock.shift != 0 && (off > time.Minute || off < -time.Minute) {
+			// Scripts in front of the binary lose the library, for example.
+			d.err = fmt.Errorf("the clock was not shifted: the daemon says it started at %s", info.StartedAt)
+			return
+		}
+		// The program given may be a script in front of the one that runs.
+		if out, err := exec.Command("/bin/ps", "-o", "comm=", "-p", fmt.Sprint(info.PID)).Output(); err == nil {
+			d.w.Hide(strings.TrimSpace(string(out)), "BIN")
 		}
 		d.URL, d.Port = info.HTTPURL, info.Port
 		full, _ := os.ReadFile(filepath.Join(d.DataDir, "ipc-token"))

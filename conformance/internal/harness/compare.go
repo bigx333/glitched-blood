@@ -146,6 +146,10 @@ func diff(want, got any, path string, out *[]Diff) {
 			}
 		}
 		*out = append(*out, Diff{path, brief(want), brief(got)})
+	case string:
+		if g, ok := got.(string); !ok || !sameText(w, g) {
+			*out = append(*out, Diff{path, brief(want), brief(got)})
+		}
 	default:
 		if want != got {
 			*out = append(*out, Diff{path, brief(want), brief(got)})

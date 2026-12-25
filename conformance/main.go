@@ -27,6 +27,9 @@ import (
 )
 
 func main() {
+	if filepath.Base(os.Args[0]) == "shift-clock" {
+		harness.ShiftClock()
+	}
 	if fakes.Run(filepath.Base(os.Args[0])) {
 		return
 	}
@@ -68,6 +71,8 @@ Shared flags: -j N (parallel scenarios), -shard 1/2, -golden DIR, -keep, -no-san
 type options struct {
 	bin, novad, golden, group, method, scenario, natives string
 	shard                                                string
+	zone, clock, clockLib                                string
+	start                                                time.Time
 	jobs                                                 int
 	keep, noSandbox                                      bool
 }
@@ -78,6 +83,8 @@ func (o *options) flags(fs *flag.FlagSet) {
 	fs.StringVar(&o.group, "group", "", "run one group")
 	fs.StringVar(&o.method, "method", "", "run the scenarios that cover one method, route, event, command or tool")
 	fs.StringVar(&o.scenario, "scenario", "", "run scenarios whose name contains this")
+	fs.StringVar(&o.zone, "tz", "", "time zone of the programs under test (default: one where it is another day than in UTC)")
+	fs.StringVar(&o.clock, "clock", "", "let every scenario start at this time, such as 2027-12-31T23:59:58Z; macOS only")
 	fs.StringVar(&o.shard, "shard", "", "run a part of the scenarios, such as 1/2")
 	fs.IntVar(&o.jobs, "j", min(8, runtime.NumCPU()), "scenarios to run at once")
 	fs.BoolVar(&o.keep, "keep", false, "keep the temporary directories")
@@ -210,6 +217,58 @@ type outcome struct {
 	failed string
 }
 
+// setClock prepares -clock and returns a function that cleans up.
+func (o *options) setClock() (func(), error) {
+	if o.clock == "" {
+		return func() {}, nil
+	}
+	var err error
+	if o.start, err = time.Parse(time.RFC3339, o.clock); err != nil {
+		return nil, fmt.Errorf("-clock: %w", err)
+	}
+	dir, err := os.MkdirTemp("/tmp", "ncf-clock-")
+	if err != nil {
+		return nil, err
+	}
+	clean := func() { _ = os.RemoveAll(dir) }
+	if o.clockLib, err = harness.BuildClock(dir); err != nil {
+		clean()
+		return nil, err
+	}
+	return clean, nil
+}
+
+// awayFromMidnight waits when a scenario that shows the day of the run would
+// otherwise cross into the next one. It returns the clock to start with.
+func (o *options) awayFromMidnight(name string) time.Time {
+	const margin = 25 * time.Second
+	if g, err := harness.LoadGolden(o.golden, name); err == nil && !g.DaySensitive() {
+		return o.start
+	}
+	now := o.start
+	if now.IsZero() {
+		now = time.Now()
+	}
+	loc := time.UTC // the default zones change days at midnight or noon UTC
+	if o.zone != "" {
+		if l, err := time.LoadLocation(o.zone); err == nil {
+			loc = l
+		}
+	}
+	left := harness.UntilMidnight(now, loc)
+	if o.zone == "" && left > 12*time.Hour {
+		left -= 12 * time.Hour
+	}
+	if left > margin {
+		return o.start
+	}
+	if !o.start.IsZero() {
+		return o.start.Add(left + time.Second)
+	}
+	time.Sleep(left + time.Second)
+	return o.start
+}
+
 // runAll runs the scenarios in parallel, slow ones first.
 func (o *options) runAll(list []scenarios.Scenario, b binaries, budget time.Duration) []outcome {
 	order := append([]scenarios.Scenario(nil), list...)
@@ -231,9 +290,10 @@ func (o *options) runAll(list []scenarios.Scenario, b binaries, budget time.Dura
 }
 
 func (o *options) runOne(s scenarios.Scenario, b binaries, budget time.Duration) (res outcome) {
-	start := time.Now()
 	res.name = s.Name
-	w, err := harness.NewWorld(harness.Config{Bin: b.forScenario(s), Natives: b.natives, Sandbox: !o.noSandbox, KeepRoot: o.keep, StepBudget: budget}, s.Name)
+	clock := o.awayFromMidnight(s.Name)
+	start := time.Now()
+	w, err := harness.NewWorld(harness.Config{Bin: b.forScenario(s), Natives: b.natives, Sandbox: !o.noSandbox, KeepRoot: o.keep, StepBudget: budget, Zone: o.zone, Clock: clock, ClockLib: o.clockLib}, s.Name)
 	if err != nil {
 		res.failed = err.Error()
 		return res
@@ -260,9 +320,19 @@ func record(args []string) error {
 	runs := fs.Int("runs", 3, "times to run each scenario; what differs is masked")
 	o.flags(fs)
 	_ = fs.Parse(args)
+	if o.novad == "" {
+		if p := filepath.Join(filepath.Dir(o.bin), "novad-go"); filepath.Base(o.bin) == "nova-go" {
+			if _, err := os.Stat(p); err == nil {
+				o.novad = p
+			}
+		}
+	}
 	b, err := o.binaries()
 	if err != nil {
 		return err
+	}
+	if o.clock != "" || o.zone != "" {
+		return errors.New("record with the real clock and the default zone: it is the one that tells UTC from local days")
 	}
 	list := o.selected()
 	merged := map[string]*harness.Transcript{}
@@ -306,6 +376,9 @@ func record(args []string) error {
 	for _, n := range names {
 		if err := merged[n].Save(o.golden); err != nil {
 			return err
+		}
+		for _, d := range merged[n].StrayDates(time.Now()) {
+			fmt.Printf("%s: holds the date %s and will fail on another day\n", n, d)
 		}
 		for _, p := range masked[n] {
 			fmt.Printf("masked %s: %s\n", n, p)
@@ -411,6 +484,11 @@ func check(args []string) error {
 	if err != nil {
 		return err
 	}
+	clean, err := o.setClock()
+	if err != nil {
+		return err
+	}
+	defer clean()
 	start := time.Now()
 	list := o.selected()
 	if len(list) == 0 {

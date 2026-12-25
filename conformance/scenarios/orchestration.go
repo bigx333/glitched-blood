@@ -1,6 +1,10 @@
 package scenarios
 
-import "nova-conformance/internal/harness"
+import (
+	"time"
+
+	"nova-conformance/internal/harness"
+)
 
 func init() {
 	add("issues/crud", func(w *World) {
@@ -108,7 +112,76 @@ func init() {
 		c.CallAs("not found", "automation.delete", M{"id": "missing"})
 		d.Call("settings.notificationList", M{})
 		c.CallAs("automation threads", "thread.list", M{"kind": "automation"})
-		ev.Quiet(200 * ms).Record()
+		ev.Quiet(200 * ms).RecordWith(func(items []any) any {
+			res := harness.Canonical(items).(M)
+			delete(res, "seqIncreases") // the cancel and the end of its turn overtake each other
+			return res
+		})
+	})
+
+	// The normalised answers only say "ahead"; here the next run is computed.
+	add("automations/schedules", func(w *World) {
+		d := w.Daemon("data")
+		c := d.Full()
+		create := func(label, cron, zone string, want func(now time.Time) map[string]time.Time) *harness.Res {
+			before := w.Now()
+			r := c.CallAs(label, "automation.create", M{"name": label, "prompt": "x", "cronExpr": cron, "timezone": zone, "enabled": true})
+			after := w.Now()
+			got, err := time.Parse(time.RFC3339Nano, r.Str("nextRunAt"))
+			match := []any{}
+			for _, now := range []time.Time{before, after} {
+				for name, t := range want(now) {
+					if err == nil && got.Equal(t) {
+						match = append(match, name)
+					}
+				}
+			}
+			res := any(M{"$set": match})
+			if len(want(before)) == 2 && len(match) == 4 {
+				res = L{"<05:15 UTC or local>"} // the zones coincide in this run
+			}
+			w.Record("schedule", label, M{"nextRunIs": res})
+			return r
+		}
+		at := func(hour, minute int, loc *time.Location) func(time.Time) time.Time {
+			return func(now time.Time) time.Time {
+				n := now.In(loc)
+				t := time.Date(n.Year(), n.Month(), n.Day(), hour, minute, 0, 0, loc)
+				if !t.After(now) {
+					t = time.Date(n.Year(), n.Month(), n.Day()+1, hour, minute, 0, 0, loc)
+				}
+				return t
+			}
+		}
+		create("daily in UTC", "0 3 * * *", "UTC", func(n time.Time) map[string]time.Time {
+			return map[string]time.Time{"03:00 UTC": at(3, 0, time.UTC)(n)}
+		})
+		tokyo, _ := time.LoadLocation("Asia/Tokyo")
+		create("daily in Tokyo", "30 4 * * *", "Asia/Tokyo", func(n time.Time) map[string]time.Time {
+			return map[string]time.Time{"04:30 in Tokyo": at(4, 30, tokyo)(n), "04:30 UTC": at(4, 30, time.UTC)(n)}
+		})
+		create("no zone", "15 5 * * *", "", func(n time.Time) map[string]time.Time {
+			return map[string]time.Time{"<05:15 UTC>": at(5, 15, time.UTC)(n), "<05:15 local>": at(5, 15, w.Zone())(n)}
+		})
+		first := create("first of the month", "0 0 1 * *", "UTC", func(n time.Time) map[string]time.Time {
+			u := n.UTC()
+			return map[string]time.Time{"next month": time.Date(u.Year(), u.Month()+1, 1, 0, 0, 0, 0, time.UTC)}
+		}).Loose("ok.nextRunAt")
+		year := create("new year", "0 0 1 1 *", "UTC", func(n time.Time) map[string]time.Time {
+			return map[string]time.Time{"next year": time.Date(n.UTC().Year()+1, 1, 1, 0, 0, 0, 0, time.UTC)}
+		}).Loose("ok.nextRunAt")
+		leap := create("leap day", "0 0 29 2 *", "UTC", func(n time.Time) map[string]time.Time {
+			y := n.UTC().Year()
+			for t := time.Date(y, 2, 29, 0, 0, 0, 0, time.UTC); ; y, t = y+1, time.Date(y+1, 2, 29, 0, 0, 0, 0, time.UTC) {
+				if t.Month() == 2 && t.After(n) {
+					return map[string]time.Time{"next 29 February": t}
+				}
+			}
+		}).Loose("ok.nextRunAt")
+		// How far these are depends on the date, so they don't stay in the database.
+		for _, r := range []*harness.Res{first, year, leap} {
+			d.Call("automation.delete", M{"id": r.Str("id")})
+		}
 	})
 
 	add("captains/crew", func(w *World) {

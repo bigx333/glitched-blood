@@ -47,12 +47,14 @@ func (w *World) Finish() *Transcript {
 		w.norm.learn(s.Result, s.Key)
 	}
 	for _, s := range w.steps {
+		w.norm.now = s.at
 		res := w.norm.value(s.Result)
 		for _, l := range s.loose {
 			res = loosen(res, strings.Split(l, "."))
 		}
 		t.Steps = append(t.Steps, &Step{Key: s.Key, ID: s.ID, Request: w.norm.value(s.Request), Result: res, blocked: s.blocked})
 	}
+	w.norm.now = w.clock.now()
 	for _, d := range w.daemons {
 		tables, err := readDatabase(filepath.Join(d.DataDir, "nova.sqlite"))
 		if err != nil {

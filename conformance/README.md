@@ -39,8 +39,18 @@ When at most 12 scenarios fail they run once more, and the better run counts. A 
 - **World.** Each scenario gets a temporary root with its own `HOME`, `PATH`, data directory and daemon on a free port.
 - **Confinement.** On macOS every process runs under `sandbox-exec`: no network but loopback, no writes outside the root, no reads of the real `~/.claude`, `~/.codex`, `~/.glitched-nova*`, `~/.gemini`, `~/.ssh`, `gh` login or Keychain files. `-no-sandbox` turns it off.
 - **Fakes.** `claude`, `codex`, `agy`, `gh`, `tailscale`, `ssh` and an MCP server are this program under another name (`internal/fakes`). Tags in a prompt choose what a provider does: `[tool]`, `[ask]`, `[hang]`, … The Docker engine, Boat and the pool's upstreams are HTTP servers inside the scenarios. `git@github.com:` remotes are served from disk through the fake `ssh`.
-- **Normalising** (`internal/harness/normalize.go`). A random id becomes the place it was first seen, such as `<thread.create#1.ok.id>`, so a wrong reference shows up. Times, paths, ports, tokens and the build become fixed names. Durations are dropped. A stored token hash must be the hash of that token.
+- **Normalising** (`internal/harness/normalize.go`). A random id becomes the place it was first seen, such as `<thread.create#1.ok.id>`, so a wrong reference shows up. Paths, ports, tokens and the build become fixed names. Durations are dropped. A stored token hash must be the hash of that token.
+- **Dates** (`internal/harness/dates.go`). A time is named by its distance from the moment of the step: `<time>`, `<time +5m>`, `<midnight UTC, day +0>`. The day of the run is `<today UTC>` or `<today local>`, any other day stays as it is and fails. Programs run in a zone where it is another day than in UTC, so taking the wrong one shows. Scenarios that hold the day wait when midnight is less than 25 s away.
 - **Not compared:** the order of hints and of events from concurrent work, how text is cut into deltas, journal offsets, JSON decoder messages after `invalid params: `, and values marked `<loose>` (mostly operating system error texts), where only presence counts. `<unstable>` marks values that differed between recordings.
+
+## Another date or time zone
+
+```sh
+go run . check -bin PATH -clock 2027-12-31T23:59:57Z     # every scenario starts then, and crosses midnight
+go run . check -bin PATH -tz America/New_York
+```
+
+`-clock` loads a small library into the programs with `DYLD_INSERT_LIBRARIES`. A script in front of the program, such as `reference/nova-go`, loses it, and the run says so: give the program itself, one that you built.
 
 ## Under load
 
@@ -54,11 +64,13 @@ Scenarios are in `scenarios/`. They only make calls; expected answers are in `go
 go run . record -scenario tags/ -novad PATH-TO-ORIGINAL-NOVAD
 ```
 
-This runs the original (`../reference/nova-go` by default) three times and masks what differs. Look at the `masked` lines: a mask is a hole in the test, so prefer to remove the cause.
+This runs the original (`../reference/nova-go` by default) three times and masks what differs. It also names dates that would make the golden fail on another day. Look at the `masked` lines: a mask is a hole in the test, so prefer to remove the cause.
 Never record from the port.
 
 The Go binary needs MyGo's SQLite library, which it would otherwise download. The harness copies it from the user's MyGo cache, or from `-natives DIR`. The port doesn't need it.
-`reference/` has no `novad`; build it from a copy of the original with `go build ./cmd/novad`. Without it, the `cli/novad-*` goldens stay as they are.
+`cli/novad-*` is recorded from `../reference/novad-go`.
+
+The harness starts no daemon that listens on an open address with a token: it would announce itself on the user's network. It sets `NOVA_DISABLE_TAILSCALE_LISTEN=1` for every process, and the sandbox allows no listening beyond loopback and no windows.
 
 The inventory (`internal/inventory/inventory.json`) lists every method, route, event, command and tool with its scope:
 

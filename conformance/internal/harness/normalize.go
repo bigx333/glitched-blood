@@ -48,14 +48,17 @@ type normalizer struct {
 	replace map[string]string
 	literal map[string]bool
 	names   map[string]string
-	now     time.Time
-	order   []string
-	dirty   bool
-	root    string
+	clock   *clock
+	now     time.Time // when the value being normalised was seen
+
+	schedule bool // the value is an automation's next run
+	order    []string
+	dirty    bool
+	root     string
 }
 
-func newNormalizer(root, raw string) *normalizer {
-	n := &normalizer{replace: map[string]string{}, literal: map[string]bool{}, names: map[string]string{}, now: time.Now(), root: filepath.Base(root)}
+func newNormalizer(root, raw string, c *clock) *normalizer {
+	n := &normalizer{replace: map[string]string{}, literal: map[string]bool{}, names: map[string]string{}, clock: c, now: c.start, root: filepath.Base(root)}
 	n.hide(root, "ROOT")
 	n.hide(raw, "ROOT:unresolved")
 	if h, err := os.Hostname(); err == nil {
@@ -212,22 +215,11 @@ func (n *normalizer) text(s string) string {
 		}
 		return m
 	})
-	s = runRE.ReplaceAllString(s, "(<date>)")
+	s = runRE.ReplaceAllStringFunc(s, func(m string) string { return n.clock.runTitle(m, n.now) })
 	s = pidRE.ReplaceAllString(s, "pid${1}<pid>")
 	s = tempRE.ReplaceAllString(s, "${1}<random>")
-	return timeRE.ReplaceAllStringFunc(s, func(m string) string {
-		p := timeRE.FindStringSubmatch(m)
-		y, _ := strconv.Atoi(p[1])
-		if y < n.now.Year()-1 || y > n.now.Year()+1 {
-			return m
-		}
-		zone := p[3]
-		sep := m[10:11]
-		if sep == " " {
-			return "<time " + zone + ">"
-		}
-		return "<time" + strings.TrimPrefix(zone, "Z") + ">"
-	})
+	s = timeRE.ReplaceAllStringFunc(s, func(m string) string { return n.clock.timeText(m, n.now, n.schedule) })
+	return dayRE.ReplaceAllStringFunc(s, func(m string) string { return n.clock.dayText(m, n.now) })
 }
 
 // replaceToken replaces k in s. Numbers (ports) only match as whole numbers.
@@ -261,14 +253,21 @@ func (n *normalizer) number(x json.Number, key string) any {
 	if err != nil {
 		return x
 	}
-	now := float64(n.now.UnixMilli())
 	const window = 40 * 24 * 3600 * 1000 // 40 days in ms
 	for _, u := range []struct {
 		scale float64
 		name  string
-	}{{1, "<ms>"}, {1000, "<seconds>"}, {1e-3, "<us>"}, {1e-6, "<ns>"}} {
-		if math.Abs(f*u.scale-now) < window {
-			return u.name
+	}{{1, "ms"}, {1000, "seconds"}, {1e-3, "us"}, {1e-6, "ns"}} {
+		ms := f * u.scale
+		if math.Abs(ms-float64(n.now.UnixMilli())) < window {
+			if name := n.clock.describe(time.UnixMicro(int64(ms*1000)), n.now, n.schedule); name != "time" {
+				return "<" + u.name + ", " + name + ">"
+			}
+			return "<" + u.name + ">"
+		}
+		// Files carry the real time even when the clock is shifted.
+		if n.clock.shift != 0 && math.Abs(ms-float64(time.Now().UnixMilli())) < 10*60*1000 {
+			return "<" + u.name + ">"
 		}
 	}
 	if f == math.Trunc(f) && math.Abs(f) < 1e15 {
@@ -280,6 +279,7 @@ func (n *normalizer) number(x json.Number, key string) any {
 func (n *normalizer) value(v any) any { return n.valueAt(v, "") }
 
 func (n *normalizer) valueAt(v any, key string) any {
+	n.schedule = key == "nextRunAt" || key == "next_run_at"
 	switch t := v.(type) {
 	case map[string]any:
 		if set, ok := t["$set"].([]any); ok && len(t) == 1 {
