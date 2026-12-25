@@ -188,6 +188,11 @@ printf 'APPL????' >"$app/Contents/PkgInfo"
 for f in "$res"/novad-linux-*; do [ ! -e "$f" ] || chmod 755 "$f"; done
 [ $release = 1 ] || sign --identifier "$id.program" "$nova"
 sign "$app"
+# app/nova/driven has a socket through which tests use the window. It is a program of its own, and none of
+# it may be in what people run.
+while IFS= read -r -d '' f; do
+  if LC_ALL=C grep -aqE 'nova_drive_|NOVA_DRIVE_|nova\.driven' "$f"; then die "${f#"$app"/} holds the test driver's socket"; fi
+done < <(find "$app" -type f -print0)
 /usr/bin/codesign --verify --deep --strict "$app"
 
 target=$out/$name.app

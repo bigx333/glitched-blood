@@ -7,6 +7,7 @@
 #   tools/vm.sh run AREA 'CMD'     run a shell command in ~/t/AREA
 #   tools/vm.sh app AREA PROGRAM [ARGS...]   start a program of ours in the desktop; its output is in PROGRAM.log
 #   tools/vm.sh shot AREA OUT.png  a picture of the whole screen
+#   tools/vm.sh hand AREA COMMAND...   real clicks, keys, scrolling, windows and VoiceOver's tree; tools/vm/hand.m lists them
 #   tools/vm.sh get AREA NAME OUT  copy a file back
 #   tools/vm.sh quit AREA          stop what runs from ~/t/AREA
 # 4 cores, 8 GB, 1440x900 at 2x, no internet, no sound, no shared clipboard. The user is `admin`, with sudo.
@@ -22,7 +23,7 @@ in_vm() {
 }
 running() { "$tart" list --source local --format json | /usr/bin/python3 -I -c "import json,sys; sys.exit(not any(m['Name']=='$vm' and m['State']=='running' for m in json.load(sys.stdin)))"; }
 holds() { [ "$(cat $v/lock/area 2>/dev/null)" = "$1" ] || die "take the desktop first: tools/vm.sh take $1"; touch $v/lock/area; }
-cmd=${1:-}; [ -n "$cmd" ] || { sed -n '2,15p' "$0" >&2; exit 2; }; shift
+cmd=${1:-}; [ -n "$cmd" ] || { sed -n '2,16p' "$0" >&2; exit 2; }; shift
 if [ "$cmd" != start ]; then
   area=${1:-}; [[ $area =~ ^[A-Za-z0-9_-]+$ ]] || die "which area?"; shift
 fi
@@ -56,7 +57,16 @@ case "$cmd" in
     args=; for a in "$@"; do args+=" $(printf %q "$a")"; done
     in_vm "cd ~/t/$area && mkdir -p home && trap '' HUP && export HOME=\$PWD/home NOVA_DISABLE_KEYCHAIN=1 && { DYLD_INSERT_LIBRARIES=/Users/admin/macos14.dylib ./$(printf %q "$p")$args > $(printf %q "$(basename "$p")").log 2>&1 < /dev/null & echo \$!; }" ;;
   shot) holds "$area"; in_vm "/usr/sbin/screencapture -x /tmp/shot.png && cat /tmp/shot.png" > "$1"; echo "$1" ;;
+  hand)
+    holds "$area"
+    new=$(/usr/bin/shasum "$root/tools/vm/hand.m" | cut -c1-12)
+    if [ "$(in_vm 'cat ~/hand.of 2>/dev/null')" != "$new" ]; then
+      /usr/bin/clang -fobjc-arc -mmacosx-version-min=13.0 -framework AppKit -framework ApplicationServices -o $v/hand "$root/tools/vm/hand.m"
+      in_vm "cat > ~/hand.new && chmod 755 ~/hand.new && mv ~/hand.new ~/hand && echo $new > ~/hand.of" < $v/hand
+    fi
+    args=; for a in "$@"; do args+=" $(printf %q "$a")"; done
+    in_vm "~/hand$args" ;;
   get) in_vm "cat ~/t/$area/$(printf %q "$1")" > "$2" ;;
   quit) in_vm "for p in \$(ps -axo pid=,comm= | grep \"/t/$area/\\|^ *[0-9]* \\./\" | awk '{print \$1}'); do kill \$p 2>/dev/null; done; true" ;;
-  *) sed -n '2,15p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,16p' "$0" >&2; exit 2 ;;
 esac

@@ -1,0 +1,30 @@
+# Panes
+
+Beside a chat the user sees an overview, the changes, the files, a terminal and a browser.
+
+## Sub-features
+
+- `pane-diffs` shows what changed in the workspace.
+- `pane-files` lists the workspace and opens a file.
+- `pane-terminal` runs a shell in the workspace.
+- `pane-overview` shows todos, subagents, pull requests and artifacts.
+
+## How to get to it (user POV)
+
+- The tabs over the right side: `Overview`, `Diffs`, `Files`, and `+` for more.
+- The icons in the overview's header.
+- `View diff` below an agent's change.
+
+## Driving it with control-nova
+
+Preconditions: a project from `seed-repo`, and a thread in it that sent `[tool] Edit`.
+
+- **Diffs.** Press `button:Diffs` in the pane's bar. `notes.txt` is listed with `edited by claude`.
+- **Files.** Press `button:Files`, then `~README.md`.
+- **Terminal.** Press the shell's icon, `ui type "echo $((40+2))-shell"`, `ui key Enter`, `ui wait --text 42-shell`.
+- **Todos.** `control-nova mcp todos_set '{"todos": […]}'` shows them without a reload.
+- **Proof.** `journeys.py diffs_of_a_project files_of_a_project terminal overview_todos`
+
+## Gotchas
+
+- Web pages need a real window. Off screen the browser has nothing to draw, so it isn't covered here.
