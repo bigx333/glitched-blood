@@ -39,8 +39,9 @@ case "$cmd" in
     die "it didn't come up in a minute: $(tail -3 $v/run.log 2>/dev/null)" ;;
   take)
     # First come, first served: only the oldest ticket of a living process may take the desktop.
+    # NOVA_VM_FIRST=1 goes before all others: only for what the coordinator has named.
     line=$v/line; mkdir -p $line
-    ticket=$line/$(printf '%011d-%07d' "$(date +%s)" $$); echo "$area" > "$ticket"
+    ticket=$line/$(printf '%011d-%07d' "$([ -n "${NOVA_VM_FIRST:-}" ] && echo 0 || date +%s)" $$); echo "$area" > "$ticket"
     trap 'rm -f "$ticket"' EXIT; trap 'exit 143' INT TERM HUP
     first() {
       local t
