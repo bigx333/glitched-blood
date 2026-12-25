@@ -33,7 +33,7 @@ case "$cmd" in
       nohup "$tart" run "$vm" --no-graphics --no-audio --no-clipboard --net-host > $v/run.log 2>&1 < /dev/null &
       disown
     fi
-    for _ in $(seq 40); do (in_vm true) 2>/dev/null && { echo "vm: ready"; exit 0; }; sleep 1.5; done
+    for _ in $(seq 40); do (in_vm 'pgrep -qx Dock') 2>/dev/null && { echo "vm: ready"; exit 0; }; sleep 1.5; done
     die "it didn't come up in a minute: $(tail -3 $v/run.log 2>/dev/null)" ;;
   take)
     until mkdir $v/lock 2>/dev/null; do
