@@ -76,7 +76,10 @@ static void frame_owed(UiDrawableGate *g) {
 }
 
 // Whether this Mac's displays say when they showed a frame; a virtual one may give 0 for every frame.
+// The iOS simulator can't be asked.
+#if TARGET_OS_OSX
 static atomic_bool g_times_told;
+#endif
 
 // Follows a frame handed to the GPU, `serial` of its window. It's owed when the GPU fails it, or when the
 // window server lets the last one go without showing it; one before the last doesn't matter.
@@ -86,12 +89,16 @@ static void frame_follow(UiDrawableGate *g, id<MTLCommandBuffer> cb, id<CAMetalD
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         if (done.status != MTLCommandBufferStatusCompleted && atomic_load(&g->last) == serial) frame_owed(g);
     }];
+#if TARGET_OS_OSX
     [d addPresentedHandler:^(id<MTLDrawable> shown) {
         if (atomic_load(&g->last) != serial) return;
         if (shown.presentedTime > 0.0) atomic_store(&g_times_told, true);
         if (shown.presentedTime > 0.0 || !atomic_load(&g_times_told)) atomic_store(&g->misses, 0u);
         else if (atomic_load(&g->misses) < 8u) frame_owed(g); // A window off every screen never shows one.
     }];
+#else
+    (void)d;
+#endif
 }
 
 // Changes the layer only when it must, as a drawable may be on its way from it.
