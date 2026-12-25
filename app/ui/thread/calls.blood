@@ -13,12 +13,12 @@ pub enum Job {
     Edit { thread_id: str, was: nova.protocol.Message, text: str, limit: std.time.Duration },
     Version { thread_id: str, was: nova.protocol.Message, to: i64 },
     Interrupt { thread_id: str, message: str },
-    Stop(str),
+    Stop { thread_id: str, was: nova.protocol.ThreadStatus, run: str },
     Output { thread_id: str, item: str },
     /// Reads an annotation from its file, or for `""` from the hub
     Annotation { thread_id: str, id: str, path: str },
     /// Starts a failed session that has nothing to run again
-    Prompt { thread_id: str, prompt: str, was: nova.protocol.ThreadStatus, limit: std.time.Duration },
+    Prompt { thread_id: str, prompt: str, mode: nova.protocol.PermissionMode, was: nova.protocol.ThreadStatus, limit: std.time.Duration },
     Delete(str),
     /// Reads the clipboard for the message being edited
     Paste(str),
@@ -40,6 +40,8 @@ pub enum Did {
     /// The hub refused a change to a message, which goes back to what it was
     Refused { what: str, was: nova.protocol.Message, error: nova.ui.backend.CallError },
     Interrupted { message: str, reply: Result<nova.protocol.MessageInterruptSteerResult, nova.ui.backend.CallError> },
+    /// The run goes on: the hub couldn't stop it
+    NotStopped { was: nova.protocol.ThreadStatus, run: str, error: nova.ui.backend.CallError },
     Output { item: str, reply: Result<nova.protocol.ThreadReadToolOutputResult, nova.ui.backend.CallError> },
     Annotation { id: str, reply: CardReply },
 }
@@ -71,6 +73,8 @@ priv fn load_older(app: nova.ui.state.AppState, mut c: Chat, mut cx: nova.ui.sta
     let list = app.thread_messages(c.thread_id)
     if c.history.loading_older || !c.history.has_more || list.len() == 0 { return }
     c.history.loading_older = true
+    // The view hangs on the first message, not on the button above it: what comes goes between them.
+    if c.pos is .At { key, top } && key == OLDER && c.entries.len() > 1 { c.pos = .At { key: c.entries[1].key.clone(), top: top + COMPACT + ROW_GAP } }
     cx.run(.Load { thread_id: c.thread_id.clone(), before: list[0].id.clone() })
 }
 
@@ -136,9 +140,16 @@ priv fn done(mut app: nova.ui.state.AppState, mut c: Chat, did: Did) {
     match did {
         .Loaded { before, reply } => if before == "" { loaded(mut app, mut c, reply) } else {
             c.history.loading_older = false
-            if reply is .Ok(list) {
-                c.history.has_more = list.has_more
-                app.merge_older_messages(id, list.messages.items)
+            match reply {
+                .Ok(list) => {
+                    c.history.has_more = list.has_more
+                    app.merge_older_messages(id, list.messages.items)
+                },
+                .Err(e) => {
+                    // Whoever wanted a message from there isn't kept waiting.
+                    let _ = app.message_jumps.remove(id)
+                    if !(e is .Unavailable) { let _ = app.toast(.Error, "Earlier messages not loaded", "$e") }
+                },
             }
         },
         .Forked(.Ok(th)) => {
@@ -173,14 +184,25 @@ priv fn done(mut app: nova.ui.state.AppState, mut c: Chat, did: Did) {
                 let _ = app.toast(.Error, "Interrupt failed", "$e")
             },
         },
+        .NotStopped { was, run, error } => {
+            let _ = app.update_thread(id) { mut t => if t.status == .Idle && t.active_run_id == "" { t.status = was.clone(); t.active_run_id = run.clone() } }
+            let _ = app.toast(.Error, "The run may still be going", "It couldn't be stopped: $error")
+        },
         .Annotation { id: a, reply } => {
             let i = c.annotations.ensure(a.clone(), CardLoad {})
             c.annotations.with_value_mut(i) { mut k => k.take(reply, app.now) }
         },
         .Output { item, reply } => {
-            if reply is .Ok(r) && r.content != "" {
-                app.command_outputs.insert(item.clone(), r.content.clone())
-                app.touch(.Data)
+            match reply {
+                .Ok(r) => if r.content != "" {
+                    app.command_outputs.insert(item.clone(), r.content.clone())
+                    app.touch(.Data)
+                },
+                .Err(e) => if !(e is .Unavailable) {
+                    let _ = c.outputs.remove(item)
+                    let _ = app.toast(.Error, "Output not loaded", "$e")
+                    return
+                },
             }
             c.outputs.insert(item.clone(), true)
         },
@@ -201,14 +223,20 @@ priv fn loaded(mut app: nova.ui.state.AppState, mut c: Chat, reply: Result<nova.
     c.history.loading = false
     match reply {
         .Ok(list) => {
-            c.history = History { loaded: true, has_more: list.has_more }
+            // Pages from before that were loaded stay, and what is known of those before them.
+            let have = app.thread_messages(c.thread_id)
+            let kept = list.has_more && have.len() > 0 && list.messages.len() > 0 && have[0].created_at < list.messages.items[0].created_at
+            c.history = History { loaded: true, loading_older: c.history.loading_older, has_more: if kept { c.history.has_more } else { list.has_more } }
             app.apply_message_list(c.thread_id, list)
             app.load_visuals(c.thread_id)
         },
         .Err(e) => {
             if e is .Unavailable { c.history.loaded = true; return }
             c.history.failures += 1
-            if c.history.failures >= MAX_FAILURES { c.history.loaded = true }
+            if c.history.failures >= MAX_FAILURES {
+                c.history.loaded = true
+                c.history.error = "$e"
+            }
             // 2 s, then 4 s.
             c.history.retry_at = app.now.add_nanos(2 * SECOND * c.history.failures.to_i64())
         },
@@ -246,20 +274,20 @@ pub fn run(move job: Job) -> Msg needs { nova.ui.backend.Backend, nova.ui.backen
             let reply: Result<nova.protocol.MessageInterruptSteerResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_MESSAGE_INTERRUPT_STEER, nova.protocol.MessageInterruptSteerParams { thread_id: thread_id.clone(), message_id: message.clone() }, nova.ui.backend.default_limit())
             .Did { thread_id, did: .Interrupted { message, reply } }
         },
-        .Stop(thread_id) => {
-            // The hub's events say what came of it.
-            let _ = try nova.ui.backend.run(nova.protocol.METHOD_THREAD_STOP, nova.protocol.ThreadStopParams { thread_id }, nova.ui.backend.default_limit())
-            .Nothing
+        // The hub's events say what came of it.
+        .Stop { thread_id, was, run } => match try nova.ui.backend.run(nova.protocol.METHOD_THREAD_STOP, nova.protocol.ThreadStopParams { thread_id: thread_id.clone() }, nova.ui.backend.default_limit()) {
+            .Err(error) if !(error is .Unavailable) => .Did { thread_id, did: .NotStopped { was, run, error } },
+            _ => .Nothing,
         },
         .Output { thread_id, item } => {
-            let reply: Result<nova.protocol.ThreadReadToolOutputResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_THREAD_READ_TOOL_OUTPUT, nova.protocol.ThreadReadToolOutputParams { thread_id: thread_id.clone(), item_id: item.clone() }, nova.ui.backend.default_limit())
+            let reply: Result<nova.protocol.ThreadReadToolOutputResult, nova.ui.backend.CallError> = try read_output(thread_id, item)
             .Did { thread_id, did: .Output { item, reply } }
         },
         .Annotation { thread_id, id, path } => {
             let reply = load_annotation(id, path)
             .Did { thread_id, did: .Annotation { id, reply } }
         },
-        .Prompt { thread_id, prompt, was, limit } => match try nova.ui.backend.run(nova.protocol.METHOD_MESSAGE_SEND, nova.protocol.MessageSendParams { thread_id: thread_id.clone(), text: prompt, delivery: "auto" }, limit) {
+        .Prompt { thread_id, prompt, mode, was, limit } => match try nova.ui.backend.run(nova.protocol.METHOD_MESSAGE_SEND, nova.protocol.MessageSendParams { thread_id: thread_id.clone(), text: prompt, delivery: "auto", permission_mode: mode }, limit) {
             .Ok(_) => .Nothing,
             .Err(error) => .Did { thread_id, did: .Retried { was, error } },
         },
@@ -273,6 +301,47 @@ pub fn run(move job: Job) -> Msg needs { nova.ui.backend.Backend, nova.ui.backen
         .CopyText(text) => { nova.ui.backend.Desk.copy_text(text); .Nothing },
         .Visual(j) => .Visual(nova.ui.visuals.run(move j)),
     }
+}
+
+/// How much of an output is read at a time, how much of all of it shows from its start and from its end, and
+/// where reading ends whatever comes: a frame lays all of it out.
+priv const OUTPUT_PAGE: i64 = 1_048_576
+priv const OUTPUT_START: u64 = 32_768
+priv const OUTPUT_END: u64 = 98_304
+priv const OUTPUT_PAGES: u64 = 256
+
+/// All that a tool call said. The hub hands it out in pages. Of a very long one the start and the end stay,
+/// with a word on what is left out between them.
+priv fn read_output(thread_id: str, item: str) -> nova.protocol.ThreadReadToolOutputResult needs { nova.ui.backend.Backend } fails { nova.ui.backend.CallError } {
+    let out = nova.protocol.ThreadReadToolOutputResult {}
+    let start: Option<str> = .None
+    let left_out: u64 = 0
+    for _ in 0..OUTPUT_PAGES {
+        let page: nova.protocol.ThreadReadToolOutputResult = nova.ui.backend.call(nova.protocol.METHOD_THREAD_READ_TOOL_OUTPUT, nova.protocol.ThreadReadToolOutputParams { thread_id: thread_id.clone(), item_id: item.clone(), offset: out.next_offset, limit: OUTPUT_PAGE }, nova.ui.backend.default_limit())?
+        let stuck = page.next_offset <= out.next_offset
+        out.content.push(page.content)
+        out.next_offset = page.next_offset
+        out.eof = page.eof || stuck
+        if start is .None && out.content.len() > OUTPUT_START + OUTPUT_END {
+            let n = line_end(out.content, OUTPUT_START)
+            start = .Some(out.content[..n].clone())
+            out.content = out.content[n..].clone()
+        }
+        if start is .Some(_) && out.content.len() > OUTPUT_END {
+            let n = line_end(out.content, out.content.len() - OUTPUT_END)
+            left_out += n
+            out.content = out.content[n..].clone()
+        }
+        if out.eof { break }
+    }
+    if start is .Some(first) { out.content = "$first\n[… ${(left_out + 1023) / 1024} KB left out …]\n\n${out.content}" }
+    out
+}
+
+/// Where the last line ends that ends before `at`, or `at` itself in a line that has no end there.
+priv fn line_end(text: str, at: u64) -> u64 {
+    let end = text.floor_char_boundary(at)
+    match (try std.text.rfind(text[..end], "\n")) { .Ok(i) => i + 1, .Err(_) => end }
 }
 
 /// Goes back to the thread's newest checkpoint and returns its ID, or `""` when there is none.
