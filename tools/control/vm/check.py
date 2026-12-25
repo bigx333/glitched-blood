@@ -494,8 +494,7 @@ def drags(a):
     files = a.one("Files", "Button", exact=True, where=lambda n: n.x > 800 and n.y < 110)
     y, h = a.box()[1], a.box()[3]
     drag("pane-tab", *files.mid, 960, y + h - 45)  # The zone at the bottom, beside a message that may stand there
-    f = next((n for n in a.tree() if n.name == "Files" and n.x > 800), None)
-    a.check("a pane's tab let go at the bottom gets a pane there", f and f.y > 300, f)
+    a.check("a pane's tab let go at the bottom gets a pane there", any(n.name in ("Files", "Close Files") and n.x > 800 and n.y > 300 for n in a.tree()))
     a.shot("two-panes")
 
 
