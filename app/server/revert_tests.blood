@@ -5,7 +5,7 @@ namespace nova.server
 priv layer Parts.Revert: Parts needs { Bench } {
     fn run(name: str, h: Hub) fails { Broken } {
         quiet_settings(h)?
-        match name { "there and back" => reverts(h)?, _ => reverts_refused(h)? }
+        match name { "there and back" => reverts(h)?, "meanwhile" => reverts_meanwhile(h)?, _ => reverts_refused(h)? }
     }
 }
 
@@ -141,6 +141,84 @@ priv fn reverts_refused(h: Hub) needs { Bench } fails { Broken } {
     let conflict = diff_in(h, dir)?.find_index({ f => f.path == "both.txt" })
     if conflict is .Some(_) { stays(h, dir, "a merge conflict", ask_revert(h, dir, "both.txt", 0)?, "merge conflict")? } else { stays(h, dir, "a merge conflict", nova.protocol.encode(nova.protocol.GitRevertParams { path: "both.txt", ..p.clone() }), "merge conflict")? }
     stays(h, bank, "no folder", nova.protocol.encode(nova.protocol.GitRevertParams { worktree_path: "", ..p }), "worktreePath")?
+}
+
+/// The git of the machine, which runs the script in `then` once, right after it made a diff of the folder.
+priv const GIT_AND_THEN: str = "/usr/bin/git \"$$@\"; r=$$?\ncase \" $$* \" in *\" --unified=3 \"*) if [ -f \"$$FAKES/then\" ]; then mv \"$$FAKES/then\" \"$$FAKES/now\"; . \"$$FAKES/now\"; fi ;; esac\nexit $$r\n"
+
+priv fn wrote(path: str, text: str) needs { Bench } fails { Broken } { std.sys.write_text(path, text) catch { e => fail broken("$path: $e") } }
+priv fn has(path: str) -> str needs { Bench } { std.sys.Fs.read_text(path) ?? "(none)" }
+
+/// Takes the first change of a file back and returns the call that undoes it.
+priv fn undo_of(h: Hub, dir: str, path: str) -> str needs { Bench } fails { Broken } {
+    let done = h.get<nova.protocol.GitRevertResult>("git.revertChange", ask_revert(h, dir, path, 0)?)?
+    nova.protocol.encode(nova.protocol.GitRevertParams { worktree_path: dir.clone(), ..done.undo })
+}
+
+/// Others write the file while a change is taken back, and before that is undone.
+priv fn reverts_meanwhile(h: Hub) needs { Bench } fails { Broken } {
+    let _ = project_in(h, "shop")?
+    let dir = h.world.path("work/shop")
+    // Lines that repeat: what is compared looks right at the wrong place too.
+    let (top, rest) = ("}\n\n}\n\n}\n\n}\n", "\n}\n\n}\n\n}\n\n}\n")
+    let same = "$top$rest"
+    wrote("$dir/went.txt", "${top}old\n$rest")?
+    wrote("$dir/came.txt", same)?
+    for name in ["far.txt", "staged.txt", "again.txt", "mode.txt"] { wrote("$dir/$name", "a\nb\nc\nd\ne\nf\ng\nh\n")? }
+    wrote("$dir/short.txt", "a\nb\n")?
+    sh(h.world, "cd '$dir' && git add -A && git commit -qm Files")?
+
+    // Between the diff and the writing: the line goes where the diff saw its place, or nowhere.
+    wrote("$dir/went.txt", same)?
+    let ask = ask_revert(h, dir, "went.txt", 0)?
+    put_program(h.world, "git", GIT_AND_THEN) catch { e => fail broken("$e") }
+    wrote(h.world.path("then"), "{ printf '}\\n\\n'; cat '$dir/went.txt'; } > \"$$FAKES/above\"; cat \"$$FAKES/above\" > '$dir/went.txt'\n")?
+    let done = try h.ask("git.revertChange", ask)
+    expect(has("$dir/went.txt") == "}\n\n$same" && !exists(h.world.path("then")), "written over somebody else's lines: ${json(has("$dir/went.txt"))}")?
+    expect(done is .Err(e) && e.why.contains("conflict"), "no conflict with lines that came after the diff")?
+
+    // Before undoing, which has only what is around the line to compare.
+    wrote("$dir/came.txt", "${top}new\n$rest")?
+    let undo = undo_of(h, dir, "came.txt")?
+    expect(has("$dir/came.txt") == same, "came.txt")?
+    wrote("$dir/came.txt", "}\n\n$same")?
+    stays(h, dir, "undoing after lines came above", undo, "conflict")?
+    // Another edit is no reason where the place is certain.
+    wrote("$dir/far.txt", "a\nB\nc\nd\ne\nf\ng\nh\n")?
+    let undo = undo_of(h, dir, "far.txt")?
+    wrote("$dir/far.txt", "a\nb\nc\nd\ne\nf\ng\nh\nmore\n")?
+    let _ = h.ask("git.revertChange", undo)?
+    expect(has("$dir/far.txt") == "a\nB\nc\nd\ne\nf\ng\nh\nmore\n", "undoing with an edit elsewhere: ${json(has("$dir/far.txt"))}")?
+
+    // Undoing stages nothing that nobody staged, and nothing over what somebody did.
+    for (name, script) in [("staged.txt", "echo more >> staged.txt"), ("again.txt", "echo more >> again.txt; git add again.txt; echo most >> again.txt")] {
+        wrote("$dir/$name", "a\nB\nc\nd\ne\nf\ng\nh\n")?
+        sh(h.world, "cd '$dir' && git add $name")?
+        let undo = undo_of(h, dir, name)?
+        sh(h.world, "cd '$dir'; $script")?
+        let index = run_out(h, "cd '$dir' && git ls-files -s $name")?
+        let done = h.get<nova.protocol.GitRevertResult>("git.revertChange", undo)?
+        expect(run_out(h, "cd '$dir' && git ls-files -s $name")? == index && done.still_staged, "$name: undoing staged more than was")?
+        expect(has("$dir/$name").starts_with("a\nB\nc\n") && has("$dir/$name").contains("more"), "$name isn't undone")?
+    }
+
+    // The index has its own mode where the folder's says nothing.
+    wrote("$dir/mode.txt", "a\nB\nc\nd\ne\nf\ng\nh\n")?
+    sh(h.world, "cd '$dir' && git config core.fileMode false && git add mode.txt && git update-index --chmod=+x mode.txt")?
+    let undo = undo_of(h, dir, "mode.txt")?
+    expect(run_out(h, "cd '$dir' && git ls-files -s mode.txt")?.starts_with("100755"), "a revert staged another mode")?
+    let _ = h.ask("git.revertChange", undo)?
+    expect(run_out(h, "cd '$dir' && git ls-files -s mode.txt")?.starts_with("100755"), "undoing staged another mode")?
+
+    // One line without an end doesn't tell how the others ended.
+    sh(h.world, "cd '$dir' && git config core.autocrlf true")?
+    wrote("$dir/short.txt", "x")?
+    expect(back_and_forth(h, dir, "short.txt", 0)? == "a\r\nb\r\n", "a line without an end")?
+}
+
+@timeout(secs: 300)
+test "daemon: others write the file while a change goes back or is undone, and nothing of theirs is lost or staged" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System } { run_reverts("meanwhile")? }
 }
 
 @timeout(secs: 300)

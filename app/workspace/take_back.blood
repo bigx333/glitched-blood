@@ -9,12 +9,18 @@ pub struct TakeBack {
     pub change: nova.protocol.Change
     /// "added" deletes the file, "deleted" makes it again; any other changes its lines
     pub status: str
-    /// What the file was before the change, where that is known: a file to make again, or one that is empty now
+    /// What the file was before the change, where the change can't tell how its lines ended: a file to make again, or
+    /// one that has no line with an end now
     pub was: Option<Vec<u8>> = .None
     /// Git's mode of a file to make again
     pub mode: str = ""
     /// The lines are the file's to the byte. Else those of a file that ends its lines with "\r\n" may lack the "\r".
     pub exact: bool = false
+    /// The digest that `Files.seen` gave before the change was looked up; "" if it isn't known
+    pub seen: str = ""
+    /// With `exact`: the digest of the file that the change was made for. In any other, its lines and those around
+    /// them have to be there once only, as nothing else tells their place.
+    pub left: str = ""
 }
 
 /// What came of it.
@@ -25,6 +31,8 @@ pub struct TakenBack {
     pub mode: str
     /// The whole file now, or `.None` for one that is gone
     pub content: Option<Vec<u8>>
+    /// Its digest, or ""
+    pub sha: str
 }
 
 priv fn refused(move why: str) -> Error { err(.Refused, why) }
@@ -38,6 +46,20 @@ priv fn Files.plain(f: Files, root: str, rel: str, missing: bool) -> str needs {
     path
 }
 
+/// The digest of the file `rel`, or "" if there is none.
+pub fn Files.seen(f: Files, root: str, rel: str) -> str needs { std.sys.Fs } fails { Error } {
+    let path = f.plain(root, rel, true)?
+    let .Ok(st) = try std.sys.Fs.stat(path) else { return "" }
+    if !(st.kind is .File) { fail not_regular() }
+    sha256_hex(read_to_change(path)?)
+}
+
+priv fn read_to_change(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let (data, size) = read_regular(path, MOST_CHANGED + 1)?
+    if size > MOST_CHANGED || data.len() > MOST_CHANGED { fail refused("the file is too large") }
+    data
+}
+
 /// Takes a change back in the file `rel` of the folder `root`, or fails and leaves it as it is.
 pub fn Files.take_back(f: Files, root: str, rel: str, t: TakeBack) -> TakenBack needs { System, std.sys.Fs, std.sys.Random } fails { Error } {
     let c = t.change
@@ -47,32 +69,36 @@ pub fn Files.take_back(f: Files, root: str, rel: str, t: TakeBack) -> TakenBack 
     let there = try f.plain(root, rel, false)
     let path = match there { .Ok(p) => p.clone(), .Err(e) => if e.kind is .NotFound { fail changed(rel) } else { fail e.clone() } }
     if !((std.sys.Fs.stat(path) ?? fail changed(rel)).kind is .File) { fail not_regular() }
-    let (data, size) = read_regular(path, MOST_CHANGED + 1)?
-    if size > MOST_CHANGED || data.len() > MOST_CHANGED { fail refused("the file is too large") }
+    let data = read_to_change(path)?
+    let sha = sha256_hex(data)
+    if !t.seen.is_empty() && t.seen != sha { fail changed(rel) }
     let mode: str = if (stat_of(path) ?? fail changed(rel)).mode & 0o111 != 0 { "100755" } else { "100644" }
 
     let (from, to, cr) = find_change(data, c, t.exact) ?? fail changed(rel)
-    let own = with_cr(c, cr)
+    if t.exact && t.left != sha && !only_once(data, c) { fail changed(rel) }
+    let own = with_cr(c, cr ?? false)
     if t.status == "added" {
         // It goes only as a whole.
         if c.old.len() + c.before.len() + c.after.len() > 0 || c.new_at > 0 || from != 0 || to != data.len() { fail changed(rel) }
+        // The last look, as nothing brings back what somebody wrote meanwhile.
+        if sha256_hex(read_to_change(path)?) != sha { fail changed(rel) }
         try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { kind, .. } => fail io("remove", path, kind) }
-        return TakenBack { change: own.reversed(), status: "deleted", mode, content: .None }
+        return TakenBack { change: own.reversed(), status: "deleted", mode, content: .None, sha: "" }
     }
     let out = std.bytes.Bytes.with_capacity(data.len())
     out.push_bytes(data[..from])
-    let alone = c.before.len() + c.new.len() + c.after.len() == 0
-    if alone && t.was is .Some(was) {
-        // Nothing here says how its lines end, but what it was does.
+    if cr is .None && t.was is .Some(was) {
+        // Nothing here says how its lines ended, but what it was does. The change is all of it, as it has no other line.
         own.old = lines_as(was, own) ?? fail refused("the change isn't the whole file")
         out.push_bytes(was)
+        to = data.len()
     } else {
         for i in 0..own.old.len() { out.push_str(own.old[i]); if !(c.old_open && c.after.is_empty() && i + 1 == own.old.len()) { out.push_byte('\n') } }
     }
     out.push_bytes(data[to..])
     let content = std.bytes.Bytes.into_vec(move out)
-    let _ = f.write_bytes(root, rel, content, sha256_hex(data))?
-    TakenBack { change: own.reversed(), status: "modified", mode, content: .Some(content) }
+    let wrote = f.write_bytes(root, rel, content, sha)?
+    TakenBack { change: own.reversed(), status: "modified", mode, content: .Some(content), sha: wrote.sha256 }
 }
 
 /// Makes a file again that a change deleted.
@@ -103,17 +129,27 @@ priv fn Files.make_again(f: Files, root: str, rel: str, t: TakeBack) -> TakenBac
     let closed = try std.sys.Fs.close(move fd)
     if filled is .Err(e) { remove_quiet(path); fail io("write", rel, e.kind) }
     if closed is .Err(e) { remove_quiet(path); fail io("close", path, e.kind) }
-    TakenBack { change: own.reversed(), status: "added", mode: t.mode.clone(), content: .Some(content) }
+    TakenBack { change: own.reversed(), status: "added", mode: t.mode.clone(), sha: sha256_hex(content), content: .Some(content) }
 }
 
-/// The lines of a text if they are a change's old ones, but for "\r" at their ends.
+/// The old lines of a change as a text has them, if it is these and the unchanged ones around them, but for "\r" at
+/// their ends.
 priv fn lines_as(was: [u8], c: nova.protocol.Change) -> Option<Vec<str>> {
     let text = (try std.bytes.to_str(was)).ok()?
     if text.ends_with("\n") == c.old_open { return .None }
     let lines = (std.text.strip_suffix(text, "\n") ?? text).split("\n")
-    if lines.len() != c.old.len() { return .None }
-    for i in 0..lines.len() { if lines[i] != c.old[i] && lines[i] != "${c.old[i]}\r" { return .None } }
-    .Some(lines)
+    let want = with_around(c, c.old)
+    if lines.len() != want.len() { return .None }
+    for i in 0..lines.len() { if lines[i] != want[i] && lines[i] != "${want[i]}\r" { return .None } }
+    .Some(lines[c.before.len()..c.before.len() + c.old.len()].to_vec())
+}
+
+/// Lines of a change between the unchanged ones.
+priv fn with_around(c: nova.protocol.Change, lines: [str]) -> Vec<str> {
+    let out = c.before.clone()
+    for l in lines { out.push(l.clone()) }
+    for l in c.after { out.push(l.clone()) }
+    out
 }
 
 /// A change with a "\r" at the end of each line that has a newline.
@@ -129,13 +165,13 @@ priv fn with_cr(c: nova.protocol.Change, cr: bool) -> nova.protocol.Change {
 }
 
 /// Where a change's new lines are in a file, as bytes, if they and those around them are exactly at their place;
-/// and whether each of these lines ends with a "\r" that the change lacks.
-priv fn find_change(data: [u8], c: nova.protocol.Change, exact: bool) -> Option<(u64, u64, bool)> {
+/// and whether each of these lines ends with a "\r" that the change lacks, or `.None` if none has an end.
+priv fn find_change(data: [u8], c: nova.protocol.Change, exact: bool) -> Option<(u64, u64, Option<bool>)> {
     let at: u64 = 0
     for _ in 0..c.new_at { if at >= data.len { return .None }; at = std.num.min(line_break(data, at) + 1, data.len) }
     let n = c.before.len() + c.new.len() + c.after.len()
     // A file without a line to compare has none at all.
-    if n == 0 { return if data.len == 0 { .Some((0, 0, false)) } else { .None } }
+    if n == 0 { return if data.len == 0 { .Some((0, 0, .None)) } else { .None } }
     let (from, to) = (at, at)
     let cr: Option<bool> = .None
     for i in 0..n {
@@ -158,7 +194,29 @@ priv fn find_change(data: [u8], c: nova.protocol.Change, exact: bool) -> Option<
         if i < c.before.len() + c.new.len() { to = at }
     }
     if c.before.len() == n { from = at }
-    .Some((from, if to < from { from } else { to }, cr ?? false))
+    .Some((from, if to < from { from } else { to }, cr))
+}
+
+/// Whether a change's new lines, with those around them, are in a file in one place at most.
+priv fn only_once(data: [u8], c: nova.protocol.Change) -> bool {
+    let want = with_around(c, c.new)
+    let (at, n): (u64, u64) = (0, 0)
+    while at < data.len && n < 2 {
+        if has_lines(data, at, want) { n += 1 }
+        at = std.num.min(line_break(data, at) + 1, data.len)
+    }
+    n < 2
+}
+
+priv fn has_lines(data: [u8], from: u64, want: [str]) -> bool {
+    let at = from
+    for l in want {
+        if at >= data.len { return false }
+        let end = line_break(data, at)
+        if !std.slice.eq(data[at..end], l) { return false }
+        at = std.num.min(end + 1, data.len)
+    }
+    true
 }
 
 /// The newline at or after a byte, or the end.
