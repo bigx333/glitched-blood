@@ -902,6 +902,138 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Test:** "a diff that can't be refreshed says so, and stays" in `app/ui/pages/carry_tests.blood`.
 - **Status:** 4fefe12
 
+### 250. New file with the name of one that is there empties it
+- **Where:** `createFn` in `internal/ui/panes/files.go:344`, which calls `fs.write` with an empty text and no `expectedSha`.
+- **What happens:** the daemon replaces the file by an empty one, without a question and without a word. The tree shows folders four deep only, so the name often can't be seen to be taken.
+- **Fix:** read the file first, and write only when the hub answers `not_found`; open the one that is there. A flag for `fs.write` that refuses to replace would close the moment in between too.
+- **Repeat:** in Files press New, type `README.md` and press Create.
+- **Test:** "a new file with the name of one that is there opens that one, and writes nothing" in `app/ui/panes/carry_tests.blood`
+- **Status:** 406e463
+
+### 251. Commit, Push and Create PR can hit another machine or repository
+- **Where:** `diffGitTargetFor` in `internal/ui/panes/diffs.go:100` and `workspaceRootForThread` in `manager.go`, whose last resort is the first project.
+- **What happens:** two cases. A thread of this Mac has no `hostId`, so it takes that of the first project: if that one is on another machine, the diff, the commit and the push go there, with a path of this Mac. A thread whose project was removed takes the first project's folder and default branch: what is uncommitted there is committed and pushed. The daemon prefers the path and the machine it is given to those of the thread it is given as well.
+- **Fix:** never fill in from another project. Leave out what isn't known; the daemon then goes by the thread, or refuses.
+- **Repeat:** make a project on another machine the first one, open Diffs in a thread of a project of this Mac.
+- **Test:** "a commit, a push and a pull request stay on the thread's machine and in its project" in `app/ui/panes/carry_tests.blood`
+- **Status:** ef9c196
+
+### 252. A review that couldn't be sent is lost
+- **Where:** `sendReviewComment` in `internal/ui/panes/manager.go:647`, called at `diffs.go:1101` and `:1526`.
+- **What happens:** the comments leave the queue and stand in the diff as sent, and "Review sent" shows, before the hub has answered. If it refuses, a second notice says "Comment failed", and every comment has to be written again. Only for a machine that sleeps is the text kept.
+- **Fix:** put the comments back in the queue, and say that they were sent once they were.
+- **Repeat:** stop the daemon, queue two comments and press Send Review.
+- **Test:** "a review that the hub refuses waits to be sent again", "a comment that the hub refuses waits in the review" in `app/ui/panes/carry_tests.blood`
+- **Status:** ef9c196
+
+### 253. Todos jump back, or look saved when they aren't
+- **Where:** `persistThreadTodos` in `internal/ui/panes/overview.go:335`.
+- **What happens:** each change sends the whole list on a goroutine of its own. The answer to an older one replaces the newer list on screen, and if the two cross on the way the hub keeps the older one. A refused change stays on screen until the thread is loaded again.
+- **Fix:** send one list after the other, the latest last; take a refused change back.
+- **Repeat:** check two todos quickly over a slow connection.
+- **Test:** "todos are saved one after the other, and an older answer doesn't undo a newer change", "todos that couldn't be saved go back to what they were" in `app/ui/panes/carry_tests.blood`
+- **Status:** 998ee3d
+
+### 254. An answer to a task that couldn't be sent is lost
+- **Where:** `sendFn` in `renderNestedThreadPane`, `internal/ui/panes/aux_panes.go:430`.
+- **What happens:** the field is emptied before the hub has answered, and a refusal only shows a notice.
+- **Fix:** put the text back, before what was typed since.
+- **Repeat:** stop the daemon and answer in a Task tab.
+- **Test:** "an answer to a task that the hub refuses comes back to its field" in `app/ui/panes/carry_tests.blood`
+- **Status:** ef9c196
+
+### 255. A project's setup that failed is called completed
+- **Where:** `runSetupAgain` in `internal/ui/panes/aux_panes.go:91`.
+- **What happens:** the daemon answers `project.setup.run` without an error when a script fails, with `lastStatus` `failed`. The pane says "Setup completed" beside its own chip "failed".
+- **Fix:** go by `lastStatus`.
+- **Repeat:** give a project the install script `false` and press Run Setup again.
+- **Test:** "a setup whose script failed isn't called completed" in `app/ui/panes/carry_tests.blood`
+- **Status:** 998ee3d
+
+### 256. Pull requests never come once `gh` wasn't signed in
+- **Where:** `Stopped` in the poll of `internal/ui/panes/overview.go:1084` and `:1130`.
+- **What happens:** if `gh` is missing or signed out as the first Overview of a project shows, that project isn't asked for again until the app is started anew or a pull request is made in it, and the card says that none is linked to the branch.
+- **Fix:** ask again when an Overview comes into view, at most once a minute.
+- **Repeat:** sign out of `gh`, open an Overview, sign in and look at it again.
+- **Test:** "the pull requests come once gh is signed in, when the Overview is looked at again" in `app/ui/panes/carry_tests.blood`
+- **Status:** 998ee3d
+
+### 257. A long text file is cut off without a word
+- **Where:** `loadFileContent` in `internal/ui/panes/files.go:813`, which reads `truncated` for binary files only.
+- **What happens:** the daemon sends the first 1 MiB of a text. The tab shows that as the whole file and lets the user edit it, but every save is refused as a conflict, as the checksum is that of the part.
+- **Fix:** say that only the beginning shows, and don't let it be edited.
+- **Repeat:** open a log of 2 MB from Files, change a line and save.
+- **Status:** open; the port's fix is being made with others in `app/ui/panes/file.blood`
+
+### 258. Reconnect leaves the running shell behind
+- **Where:** the button `shell-restart` in `internal/ui/panes/shell.go:698`, which forgets the session for Reconnect as for Restart.
+- **What happens:** after the connection to the hub broke, the shell goes on in the daemon with what runs in it. Reconnect starts a new one in the same folder, and there is no way back to the first.
+- **Fix:** attach to the same session when only the connection ended.
+- **Repeat:** run something long in a shell of a remote hub, cut the network for a moment and press Reconnect.
+- **Test:** "Reconnect after a broken connection goes back to the shell that still runs; Restart starts a new one" in `app/ui/terminal/terminal_tests.blood`
+- **Status:** 54746d6
+
+### 259. Comments on a diff stay at line numbers that have moved
+- **Where:** `diffCommentItem` in `internal/ui/panes/diffs.go:21`, whose lines are the viewer's (`:273`).
+- **What happens:** a comment and the one being written keep the viewer's line numbers. After Refresh, a commit or a change of scope the viewer has other lines: the card shows under another line, and a draft names and quotes lines the user didn't choose. Comments already queued still name the right lines.
+- **Fix:** keep the file's lines, and look up the viewer's in the new diff. Where they aren't in it, show the comment at the top.
+- **Repeat:** write a comment in Uncommitted, change to PR Preview, and send it.
+- **Test:** "comments keep the file's lines when the diff is loaded again with others around them" in `app/ui/panes/carry_tests.blood`
+- **Status:** ef9c196
+
+### 260. A tab on a pull request or an issue can show another one, and a Captain without issues shows everybody's
+- **Where:** `findPR`, `findIssue` and `renderCaptainIssues` in `internal/ui/panes/aux_panes.go:460`, `:594` and `:680`. The same kind as 20.
+- **What happens:** when the one a tab names is gone, or isn't loaded, the pane shows the thread's own under the other one's tab title. "Captain Issues" of a Captain who has none lists all issues of all projects, with their count.
+- **Fix:** fall back to the thread's only when the tab names none; show the empty state both have.
+- **Repeat:** open an issue in a pane, delete it, and have another one linked to the thread.
+- **Test:** "a tab on a pull request or an issue that is gone doesn't show another one" in `app/ui/panes/carry_tests.blood`, "a pull request, an issue and a Captain's issues lead to their pages" in `app/ui/panes/linked_tests.blood`
+- **Status:** 998ee3d
+
+### 261. Dev servers that have stopped stay in the list of ports
+- **Where:** `loadListeningPorts` in `internal/ui/panes/preview.go:845`, which ignores an empty list.
+- **What happens:** Refresh keeps the ports of before once the last server has stopped.
+- **Fix:** take the empty list as well.
+- **Repeat:** start one server, open Preview, stop it and press Refresh.
+- **Test:** "servers that have stopped leave the list of ports" in `app/ui/panes/carry_tests.blood`
+- **Status:** 998ee3d
+
+### 262. Refresh opens every folder in Files
+- **Where:** `rebuildTree` in `internal/ui/panes/files.go:89`, which opens each folder that has something in it.
+- **What happens:** folders the user shut are open again after Refresh and after a new file.
+- **Fix:** open them all for the first list only.
+- **Repeat:** shut a folder and press Refresh.
+- **Test:** "folders the user shut stay shut when the tree is asked for again" in `app/ui/panes/carry_tests.blood`
+- **Status:** 406e463
+
+### 263. Preview shows this Mac's server for one on another machine
+- **Where:** `selectPort` in `internal/ui/panes/preview.go:795`, which ignores `hostId` of a port.
+- **What happens:** for a thread on another machine, or with a remote hub, the ports listed are that machine's, but their address is `127.0.0.1`: the pane, and Open in Browser, show whatever listens there on this Mac, or nothing.
+- **Fix:** the user decides: carry the port over the connection to the hub, or at least say where the server runs and open nothing.
+- **Repeat:** run a server in a thread on another machine and open Preview.
+- **Status:** open, for the user to decide
+
+### 264. A closed Shell tab goes on running, out of reach
+- **Where:** `closeTerminal` in `internal/ui/panes/shell.go:206`, which only ends the connection. The daemon keeps a shell until it exits.
+- **What happens:** closing the tab, or Restart, leaves what runs in the shell, such as a dev server that holds its port. Nothing in the app lists it or can end it.
+- **Fix:** the user decides: end the shell (`terminal.close`) with its tab, after a question when something runs in it, or list the shells that go on.
+- **Repeat:** run `sleep 1000` in a Shell tab and close the tab.
+- **Status:** open, for the user to decide
+
+### 265. Files more than four folders deep can't be opened from the tree
+- **Where:** `loadFilesTree` in `internal/ui/panes/files.go:154`, which asks for a depth of 4 once.
+- **What happens:** a folder on the fourth level looks empty, and the filter doesn't find what is under it.
+- **Fix:** ask for a folder's content as it is opened. For the filter, ask the hub.
+- **Repeat:** make `a/b/c/d/e.txt` and open `d` in Files.
+- **Test:** "a folder deeper than the hub lists at once is asked for as it opens, and again after a refresh" in `app/ui/panes/carry_tests.blood`. The filter still doesn't find what no opened folder has shown
+- **Status:** 406e463
+
+### 266. Closing or reloading a file tab drops what wasn't saved
+- **Where:** Reload in `renderFile`, `internal/ui/panes/files.go:1213`, and closing a pane tab, which only shows a dot for it.
+- **What happens:** the text is gone without a question. The same kind as 36.
+- **Fix:** the user decides, with 36: ask, or keep it as a draft.
+- **Repeat:** type into a file, and close its tab.
+- **Status:** open, for the user to decide
+
 ### 140. A chat whose messages can't be loaded looks like a new one
 - **Where:** `maybeLoadHistory` in `internal/ui/thread/timeline.go:294`: `HistoryError` is kept and never shown.
 - **What happens:** after three failures the thread says "Start the conversation" with no reason and no way to ask again, until the connection breaks and comes back or the thread is opened anew.
