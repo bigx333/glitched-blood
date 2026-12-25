@@ -5,7 +5,8 @@
 //
 // A question is a line; so is its answer. `ev KIND MODS A B` goes into the window's queue as if the system
 // had sent it. `menu MODS CHAR` is a shortcut of the menu bar, which gets every key with Cmd before the window
-// does; it answers whether an item took it. `pick PATH\x1fPATH` and `reply BUTTON` say what the next file panel and alert answer.
+// does; it answers whether an item took it. `pick PATH\x1fPATH` and `reply BUTTON` say what the next file panel and alert answer;
+// a button's number plus 16 also checks the alert's box.
 
 #import <AppKit/AppKit.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -99,6 +100,7 @@ static NSModalResponse answer_alert(NSAlert *a) {
     @synchronized (replies) {
         if (replies.count > 0) { n = replies[0].integerValue; [replies removeObjectAtIndex:0]; }
     }
+    if (n >= 16) { n -= 16; a.suppressionButton.state = NSControlStateValueOn; }
     NSMutableArray *labels = [NSMutableArray array];
     for (NSButton *b in a.buttons) [labels addObject:b.title];
     note(@"alert", @{ @"title": a.messageText ?: @"", @"detail": a.informativeText ?: @"", @"buttons": labels, @"answer": @(n) });
