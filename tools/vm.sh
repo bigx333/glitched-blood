@@ -38,10 +38,24 @@ case "$cmd" in
     for _ in $(seq 40); do (in_vm 'pgrep -qx Dock') 2>/dev/null && { echo "vm: ready"; exit 0; }; sleep 1.5; done
     die "it didn't come up in a minute: $(tail -3 $v/run.log 2>/dev/null)" ;;
   take)
-    until mkdir $v/lock 2>/dev/null; do
-      [ "$(cat $v/lock/area 2>/dev/null)" = "$area" ] && break
-      # Whoever took it has done nothing with it for ten minutes.
-      if [ -n "$(find $v/lock/area -mmin +10 2>/dev/null)" ]; then echo "vm: taking over from $(cat $v/lock/area)" >&2; break; fi
+    # First come, first served: only the oldest ticket of a living process may take the desktop.
+    line=$v/line; mkdir -p $line
+    ticket=$line/$(printf '%011d-%07d' "$(date +%s)" $$); echo "$area" > "$ticket"
+    trap 'rm -f "$ticket"' EXIT; trap 'exit 143' INT TERM HUP
+    first() {
+      local t
+      for t in $line/*; do
+        [ "$t" = "$ticket" ] && return 0
+        kill -0 $((10#${t##*-})) 2>/dev/null && return 1
+        rm -f "$t"
+      done
+    }
+    until [ "$(cat $v/lock/area 2>/dev/null)" = "$area" ]; do
+      if first; then
+        mkdir $v/lock 2>/dev/null && break
+        # Whoever took it has done nothing with it for ten minutes.
+        if [ -n "$(find $v/lock/area -mmin +10 2>/dev/null)" ]; then echo "vm: taking over from $(cat $v/lock/area)" >&2; break; fi
+      fi
       sleep 2
     done
     echo "$area" > $v/lock/area; in_vm "mkdir -p ~/t/$area" ;;
