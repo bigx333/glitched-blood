@@ -102,9 +102,3 @@ Nothing stands in the way of these. The row goes with the fix.
 | `app/richtext` | Text that runs right to left is drawn, but selected and measured as if it ran left to right | The line breaking and hit testing are ours, without bidirectional reordering | `internal/ui/markdown/view.go`, `internal/ui/blockedit/editor.go` |
 | `app/richtext` | An input method can't read the draft around its caret, for reconversion and suggestions | `pkg/ui` tells the system only where the caret is | `internal/ui/blockedit/editor.go` |
 | `app/nova` | Not tried on macOS 13, which the original supports | `tools/build-macos.sh` builds for 13.0 (`MACOSX_DEPLOYMENT_TARGET`). That bundle opens in the macOS 14.8 VM, and clang finds no unguarded call that came after 13.0. There is no macOS 13 here to try it on. Builds without the variable need macOS 15 | `mygo.json` (`minimumSystemVersion`) |
-
-## Bugs of the original that the port repeats
-
-| Area | Bug | Why | Original file |
-|---|---|---|---|
-| `app/ui/pages` | Taking the last label off an issue isn't saved: the page shows none, and the next load brings the label back | `labelIds` is left out of `issue.update` when it is empty (`omitempty`), and the hub reads that as no change. To fix it, the parameters have to send `[]`; the hub already clears the labels then | `internal/protocol/methods.go:1485`, `internal/ui/pages/issues.go` |
