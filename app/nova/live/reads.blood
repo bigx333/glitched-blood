@@ -102,6 +102,10 @@ priv struct Reads {
     priv under_way: Set<str> = Set.new()
     /// The newest read applied, by key: an older one that comes later is stale.
     priv applied: Map<str, u64> = Map.new()
+    /// How often each key was tried again since it was last answered
+    priv tries: Map<str, u64> = Map.new()
+    /// The same for everything
+    priv full_tries: u64 = 0
 }
 
 /// The full read under way.
@@ -138,8 +142,29 @@ priv fn read_changes(mut app: nova.ui.state.AppState, mut s: State, mut cx: nova
     }
 }
 
-/// Reads everything. One full read at a time: a second one follows it.
+/// Has what the hub missed read again. What fails five times more waits for the next change or connection.
+priv fn ask_again(mut s: State, read: Read, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let tries = s.reads.tries.get_cloned_str(read.key()) ?? 0
+    if tries >= MOST_TRIES { return }
+    s.reads.tries.insert(read.key(), tries + 1)
+    wait_for(s, mut cx, try_after(tries), .Again(read.clone()))
+}
+
+/// Whether it wasn't answered since it was asked for again.
+fn State.is_awaited(s: State, read: Read) -> bool { s.reads.tries.contains(read.key()) }
+
+priv const MOST_TRIES: u64 = 5
+priv fn try_after(tries: u64) -> i64 { (1_000u64 << tries).to_i64() }
+
+/// Reads everything on a new connection or after a break.
 priv fn hydrate(mut app: nova.ui.state.AppState, mut s: State, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    s.reads.tries = Map.new()
+    s.reads.full_tries = 0
+    hydrate_once_more(mut app, mut s, mut cx)
+}
+
+/// Reads everything. One full read at a time: a second one follows it.
+priv fn hydrate_once_more(mut app: nova.ui.state.AppState, mut s: State, mut cx: nova.ui.state.Cx<Msg, Job>) {
     if s.hydration is .Some(_) { s.hydrate_again = true; return }
     if !app.providers_loaded { app.providers_loading = true; app.touch(.Data) }
     let all = everything()
@@ -159,15 +184,18 @@ priv fn read_done(mut app: nova.ui.state.AppState, mut s: State, move read: Read
         hydrated(mut app, mut s, move got, mut cx)
         if s.hydrate_again {
             s.hydrate_again = false
-            hydrate(mut app, mut s, mut cx)
+            hydrate_once_more(mut app, mut s, mut cx)
         }
         return
     }
     let _ = s.reads.under_way.remove(key)
-    if items.len() > 0 && is_newest(mut s, key, asked) { for x in items { apply(mut app, mut s, x.clone(), asked, mut cx) } }
+    if is_missed(items) { ask_again(mut s, read, mut cx) } else { let _ = s.reads.tries.remove(key) }
+    if items.any({ x => !(x is .Missed) }) && is_newest(mut s, key, asked) { for x in items { apply(mut app, mut s, x.clone(), asked, mut cx) } }
     // A change that came while this was read.
     if s.reads.wanted.find_index({ r => r.key() == key }) is .Some(_) { want(mut s, [], mut cx) }
 }
+
+priv fn is_missed(items: Vec<Loaded>) -> bool { items.any({ x => x is .Missed }) }
 
 /// Whether no later read of `key` was applied already. Notes this one.
 priv fn is_newest(mut s: State, key: str, asked: Asked) -> bool {
@@ -178,31 +206,27 @@ priv fn is_newest(mut s: State, key: str, asked: Asked) -> bool {
 
 /// Applies a full read at once.
 priv fn hydrated(mut app: nova.ui.state.AppState, mut s: State, move got: Vec<(str, Asked, Vec<Loaded>)>, mut cx: nova.ui.state.Cx<Msg, Job>) {
-    // The connection went away before anything came: the next one reads again.
-    if !got.any({ g => g.2.len() > 0 && (g.0 == "projects" || g.0 == "threads") }) { return }
-    let has_preferences = false
+    if !got.any({ g => (g.0 == "projects" || g.0 == "threads") && g.2.len() > 0 && !is_missed(g.2) }) {
+        // If the connection went away, the next one reads again. A hub that is busy has to be asked.
+        if got.any({ g => is_missed(g.2) }) && s.reads.full_tries < MOST_TRIES {
+            wait_for(s, mut cx, try_after(s.reads.full_tries), .Everything)
+            s.reads.full_tries += 1
+        }
+        return
+    }
     let has_providers = false
     // A new connection: a host that failed may be back, or newer.
     forgive(mut s.rosters)
     for r in everything() {
         for g in got {
             if g.0 != r.key() || g.2.is_empty() { continue }
-            if r is .Preferences { has_preferences = g.2.any({ x => x is .Settings(_) }) }
-            if r is .Providers { has_providers = true }
-            if is_newest(mut s, g.0, g.1) { for x in g.2 { apply(mut app, mut s, x.clone(), g.1, mut cx) } }
+            if is_missed(g.2) { ask_again(mut s, r, mut cx) } else if r is .Providers { has_providers = true }
+            if g.2.any({ x => !(x is .Missed) }) && is_newest(mut s, g.0, g.1) { for x in g.2 { apply(mut app, mut s, x.clone(), g.1, mut cx) } }
         }
     }
     if !has_providers { app.providers_loading = false; app.touch(.Data) }
-    if !has_preferences && !app.preferences_loaded { wait_for(s, mut cx, 1_000, .Preferences(0)) }
     // Events keep usage limits current; this catches those missed while away.
     app.reload_rate_limits()
     // This may be older than events applied meanwhile.
     want(mut s, [.Threads, .Subagents, .Captains], mut cx)
-}
-
-/// One missed read of the preferences must not keep them from being saved for the whole session.
-priv fn retry_preferences(mut app: nova.ui.state.AppState, mut s: State, tries: u64, mut cx: nova.ui.state.Cx<Msg, Job>) {
-    if app.preferences_loaded || tries >= 5 { return }
-    order_read(mut app, mut s, .Preferences, false, mut cx)
-    wait_for(s, mut cx, std.num.min<u64>(2_000u64 << tries, 16_000).to_i64(), .Preferences(tries + 1))
 }
