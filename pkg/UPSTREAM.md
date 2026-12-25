@@ -196,6 +196,15 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - New: `ui/focus_within.blood` (`View.on_focus_within`), `ui/focus_within_tests.blood`. `SizeDriver` in `ui/size.blood` runs its messages after those of `View.on_size`, told apart by `Told.request`.
 - Hook: `Mark.focus_within` in `ui/view.blood` and `ui/slab/memo.blood`; the request in `InputDriver.begin_size` in `ui/step.blood`.
 
+### ui: what comes under a resting pointer
+
+- New: `ui/rehover.blood`, `ui/rehover_tests.blood`. A new layout works out again what's under the pointer, also when something scrolls below it, unless the pointer holds something; at most four times a second, for a `draw` that takes away what it finds hovered. Upstream waits for the pointer to move.
+- Hook: `repick` in `ui/step.blood`; `Ephemera.repicks`, `repicks_from` in `ui/routing/ephemera.blood`. Two tests in `ui/hover_query_tests.blood` expected the old way.
+
+### ui: a button's name while its text is covered
+
+- `ui/a11y.blood`: when an overlay covers all the text that names a button, that text still names it (`A11yVisibleText.covered`, `note_text`, `resolve_pending_names`). Upstream leaves the button without a name. Tests: `ui/covered_name_tests.blood`.
+
 ### ui.app: other packages may depend on it
 
 - Hook: `ffi: Ffi {}` in `ui/app/package.blood`, without which its tests are refused as soon as a package depends on it (a dependent then needs `allow_ffi: true`), and `main` in `ui/app/guide_tests.blood` needs `ui.WindowHost` instead of providing it.
@@ -212,6 +221,7 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - Left out: `ui/terminal/transport.blood` and its tests, upstream's PTY and WebSocket connections. Nova has its own, and with them every window would have to be granted the network and processes. `ui/terminal/package.blood` needs only `.Fs` now, and neither `http` nor `pty`.
 - Hook, `vt/snapshot.blood`: `build_snapshot_above_into`, which `build_snapshot_into` calls with 0; `vt/terminal.blood`: `Terminal.snapshot_above_into`.
 - New in `vt`: OSC 52, in `op_dispatch_osc52` of `vt/ops.blood`: a write comes out as iTerm2's `Copy`, a read is answered empty. `osc_limit` (`vt/parser.blood`, used there and in `vt/feed.blood`) lets this one sequence have 8 MiB; the others keep 16 KiB. Tests: `vt/clipboard_tests.blood`.
+- New in `vt`: OSC 22, the pointer's shape: `vt/pointer.blood` with its tests, `TermSink.pointer` in `vt/terminal.blood`, and in `vt/ops.blood` the sequence, the mouse modes and the reset. `vt/protocol_wiring_tests.blood` no longer expects 22 and 52 to do nothing.
 - Hook, `ui/terminal/session.blood`: `PaneState.ghostty`, `pull`, `link_key`; branches on `ghostty` in `handle_input` (find, paste, keys, text, links), `tick` and `next_tick_deadline_ns` (blink, edge scrolling), `se_handle_resize`, `se_ensure_abs_row_visible`; the snapshot and its comparison count `above_rows`.
 - Hook, `ui/terminal/render.blood`: branches on `ghostty` for dim text, matches and their text (`found`), the cursor's size, underline, strikethrough and link color, line drawing, letter spacing and composing text; no scroll bar and no find pill; the grid's top padding moves by `pull`.
 - `vt`'s tests have three failures that upstream's own code has too with this toolchain: "Idle constructors … allocate zero heap bytes", "Kitty pre-exec eviction prune …", "round 5 regression: height-only resize …".
