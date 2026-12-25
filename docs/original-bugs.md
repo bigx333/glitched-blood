@@ -1785,8 +1785,15 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Status:** a7aaec9
 
 ### 320. Claude's cost counts every turn again with each one after it
-- **Where:** `handleResult` and `mergeUsage` in `internal/daemon/provider/claude.go` (`:1942`, `:2860`, `:3167`); `RecordUsage` stores it for each run, and the usage pages add the runs up (`internal/daemon/store/settings_misc.go:755`). In the port `claude_result` in `app/provider/claude_lines.blood` and `report_tokens` in `app/provider/claude_context.blood`.
-- **What happens:** `total_cost_usd` in a result is what the session has cost since the CLI started, not the turn. A process that answers three turns of $0.10 is stored as 0.10, 0.20 and 0.30, so the thread shows $0.60. Also, a figure that is zero in a turn keeps the value of the turn before: a turn without cache writes shows the last one's.
-- **Fix:** store the difference from the last result of the same process, and begin each turn's usage at zero. Look first at what a resumed session counts from.
-- **Repeat:** two turns in one Claude thread; compare the runs' `usage_json` with the results in the journal. Read in the code, and seen in a recording of Claude Code 2.1.285 (0.168 after one turn, 0.197 after the next); not tried.
-- **Status:** open for ordinary turns; the compaction of 110 counts the difference already
+- **Where:** `handleResult` and `mergeUsage` in `internal/daemon/provider/claude.go` (`:1942`, `:2860`, `:3167`), and the `cost` of `usage_update` in `internal/daemon/provider/acp.go`. `RecordUsage` stores it for each run. The Usage page (by day, model and project), a thread's usage and `captain_status` add the runs up (`internal/daemon/store/settings_misc.go:755`). No limit of an automation rests on it.
+- **What happens:** three mistakes.
+  1. `total_cost_usd` in a result is what the session has cost since the CLI started, not the turn. A process that answers three turns of $0.10 is stored as 0.10, 0.20 and 0.30, so the thread shows $0.60. ACP defines its `cost` as the session's total, too. Codex tells no cost.
+  2. The tokens are the turn's own, but a figure that is zero keeps the value of the turn before. A turn that used nothing, such as one of the CLI's own commands, counts the last one again.
+  3. Antigravity's cost is lost if the end of the turn brings usage without one.
+- **Fix:** store what the total has grown by since the last one, and begin each turn's usage at zero. A new process of a new session counts from zero. A total that has fallen, or that equals the turn's own tokens, is a new count. After a resume it depends on the CLI: recordings of 2.1.111 begin at zero, one of 2.1.281 can be read either way. The turn has a cost only if its tokens, or the last total seen of the session, show which it is. Otherwise it's stored without one, which the Usage page counts as "unpriced". In the port `app/provider/spending.blood`.
+- **Old rows:** they stay as they are; nothing converts them. Sums that reach back before the fix are too high.
+- **Not in the sums, as before:** the tokens of Claude's subagents, whose cost is in the total, and what silent compactions, predictions and reviews use.
+- **Repeat:** two turns in one Claude thread; compare the runs' `usage_json` with the results in the journal.
+- **Scenario:** `bugs/320-running-cost`: seven turns of $0.0125 are $0.1875 in the original and $0.0875 in the port. The fake CLI counts as recordings of the real one do (0.168 after one turn, 0.197 after the next, with 2.1.285). That ACP agents do rests on the specification alone.
+- **Test:** `app/provider/spending_tests.blood`
+- **Status:** 3e8a5b1
