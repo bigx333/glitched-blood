@@ -64,6 +64,7 @@ Nothing stands in the way of these. The row goes with the fix.
 | `app/ui/terminal` | A program in a terminal isn't offered to read what the user pastes (mode 5522 of Kitty's clipboard protocol); it gets the text, as from any paste. On purpose: nothing may read the clipboard | The original offers it, once per paste | `plugins/terminal/terminal.go` of MyGo (`PasteData`) |
 | `app/ui/visuals` | A widget's description that the hub can't send isn't read from this Mac's data folder instead, as pages and pictures are | Its job carries no path; only daemons older than the hub's route need it | `cmd/nova/visuals.go` |
 | `app/svg/system` | SVGs have no text on Linux and Windows | Only Core Text is ported; Pango and DirectWrite are not | MyGo's `internal/text` |
+| `app/ui/pages` | Deliberate addition: New Issue and New Pull Request have a "Project" button under the title once there are two projects, and New Pull Request fills in the project's branches | The user asked for it. The original takes the first project without a word (44 and 170 in `docs/original-bugs.md`) | `internal/ui/pages/issues.go:1554`, `internal/ui/pages/pulls.go:1688` |
 | `app/ui/drive` | Deliberate addition: a new memory topic under Project shows for which project it is, with a menu to choose another until it is saved | The user asked for it. The original gives such a topic no project, so no agent gets it (237 in `docs/original-bugs.md`) | `internal/ui/pages/memory.go:161` |
 
 ## Text and diagrams

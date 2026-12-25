@@ -416,8 +416,9 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 ### 44. New PR is always for the first project
 - **Where:** `renderNewPRModal` at `internal/ui/pages/pulls.go:1646`, which takes `defaultRepoPath` at `:1688`.
 - **What happens:** the dialog doesn't say or ask which project it is for. With several, the pull request is opened in the first one that has a folder.
-- **Fix:** choose the project in the dialog, with the first one chosen until then. That is a new control, so the user decides.
-- **Status:** open, also in the port (`create` in `app/ui/pages/pulls.blood`)
+- **Fix:** choose the project in the dialog (the user decided for it). Until then it is that of what is open beside the dialog, of the last thread, the one used last, or the first. Folder and branches come from it, but not over what was typed. A project without a folder, or on another machine than the hub, can't be chosen and says why.
+- **Test:** "a new pull request takes folder and branches of its project, and leaves what was typed" and "with one project there is nothing to choose, and one on another machine says why it can't be used" in `app/ui/pages/carry_tests.blood`; the journey `choose_the_project_of_a_new_pull_request`
+- **Status:** 48bac2d
 
 ### 45. An MCP server that has ended is never started again
 - **Where:** `ensureConnected` in `internal/daemon/runtime/workspace/mcp.go`, which gives the kept connection without a look at it; `httpMCPConn.call` for a server over HTTP.
@@ -946,8 +947,9 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 ### 170. New Issue is always for the first project
 - **Where:** `internal/ui/pages/issues.go:1554`: `st.Projects[0].ID`.
 - **What happens:** the dialog doesn't say or ask which project the issue is for, and an issue can't be moved later. The code (`NOVA-12`) comes from the project. The same as 44 for pull requests.
-- **Fix:** choose the project in the dialog, with the first one chosen until then. That is a new control, so the user decides.
-- **Status:** open, also in the port (`.Create` in `app/ui/pages/issues.blood`)
+- **Fix:** choose the project in the dialog, or none (the user decided for it). Until then it is that of what is open beside the dialog, of the last thread, the one used last, or the first.
+- **Test:** "a new issue is for the project one is in, for another that is chosen, or for none" in `app/ui/pages/carry_tests.blood`; the journey `choose_the_project_of_a_new_issue`
+- **Status:** 48bac2d
 
 ### 171. Edits of a description or an automation are lost by opening another
 - **Where:** `internal/ui/pages/issues.go:741` and `:991` (`EditingDesc.Set(false)`); `loadAutomationDraft` at `automations.go:709`.
