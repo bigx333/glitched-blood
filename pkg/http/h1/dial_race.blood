@@ -1,0 +1,132 @@
+/// Dialing a host with both IPv4 and IPv6 addresses, as Go's `net.Dialer` does (RFC 6555, "happy
+/// eyeballs"): the family the resolver put first has a head start, so that a route which leads nowhere
+/// costs 300 ms and not the whole timeout.
+namespace http
+
+/// How long the first family is alone.
+priv const RACE_HEAD_START_NS: u64 = 300_000_000
+/// How often a cancelled caller is noticed.
+priv const RACE_CANCEL_NS: u64 = 100_000_000
+
+/// `addrs` by family, each in its order: that of the first address, then the other.
+priv fn fetch_families(addrs: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let first: Vec<str> = []
+    let second: Vec<str> = []
+    let family: Option<bool> = .None
+    for a in addrs {
+        // What isn't an address stays with the first and fails there.
+        let is_v6 = match http.parse_ip(a) { .Some(http.Ip.V6 { .. }) => true, .Some(_) => false, .None => family ?? false }
+        if family is .None { family = .Some(is_v6) }
+        if family == .Some(is_v6) { first.push(a.clone()) } else { second.push(a.clone()) }
+    }
+    (first, second)
+}
+
+/// One family's turn: its addresses one after another.
+priv struct Racer {
+    addrs: Vec<str>
+    next: u64 = 0
+    /// The socket that is connecting, or -1.
+    raw: i32 = -1
+    /// When this address is given up for the next.
+    until: u64 = 0
+    /// Why the first address failed, which says more than the last.
+    failed: Option<FetchError> = .None
+}
+
+priv fn racer_is_out(r: Racer) -> bool { r.raw < 0 && r.next >= r.addrs.len() }
+
+/// Connects to an address of `first`, or of `second` once `first` has failed or had its head start.
+/// The one that connects last is closed.
+priv fn fetch_dial_both(first: Vec<str>, second: Vec<str>, port: u16, deadline: u64, cancelled: || -> bool) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { FetchError } {
+    let poll = try { std.sys.Poll.open()? } catch { err => fail FetchError.Network { err } }
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let racers: Vec<Racer> = [Racer { addrs: first.clone() }, Racer { addrs: second.clone() }]
+    defer { for i in 0..2 { racer_drop(mut racers[i], mut poll) } }
+    let second_at = std.sys.Clock.now() + RACE_HEAD_START_NS
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        if cancelled() { fail FetchError.Cancelled {} }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail FetchError.Timeout {} }
+        let wake = std.num.min<u64>(deadline, now + RACE_CANCEL_NS)
+        for i in 0..2 {
+            if i == 1 && now < second_at && !racer_is_out(racers[0]) {
+                wake = std.num.min<u64>(wake, second_at)
+                continue
+            }
+            if racers[i].raw >= 0 && now >= racers[i].until {
+                racer_drop(mut racers[i], mut poll)
+                racer_note(mut racers[i], FetchError.Timeout {})
+            }
+            if racer_step(mut racers[i], i, mut poll, port, now, deadline) { return racer_take(mut racers[i], mut poll)? }
+            if racers[i].raw >= 0 { wake = std.num.min<u64>(wake, racers[i].until) }
+        }
+        if racer_is_out(racers[0]) && racer_is_out(racers[1]) { fail racers[0].failed.clone() ?? FetchError.Timeout {} }
+        let _ = try std.sys.Poll.wait(mut poll, mut events, .Some(wake - std.num.min<u64>(now, wake)))
+        for e in events {
+            let i = e.token.raw
+            if i > 1 || racers[i].raw < 0 { continue }
+            let fd = std.os.from_raw(racers[i].raw)
+            let done = try std.sys.Net.connect_finish(fd)
+            racers[i].raw = std.os.into_raw(move fd)
+            match done {
+                .Ok(_) => return racer_take(mut racers[i], mut poll)?,
+                .Err(err) => {
+                    racer_drop(mut racers[i], mut poll)
+                    racer_note(mut racers[i], FetchError.Network { err: err.clone() })
+                }
+            }
+        }
+    }
+}
+
+/// Starts the next address unless one is connecting; true once one has connected at once.
+priv fn racer_step(mut r: Racer, i: u64, mut poll: std.sys.Poller, port: u16, now: u64, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    while r.raw < 0 && r.next < r.addrs.len() {
+        let addr = r.addrs[r.next].clone()
+        r.until = fetch_split_deadline(now, deadline, r.addrs.len() - r.next)
+        r.next += 1
+        let ip = http.parse_ip(addr)
+        if ip is .None { racer_note(mut r, FetchError.BadAddress { addr }) }
+        let target = ip ?? continue
+        match move (try std.sys.Net.connect_start(std.sys.SocketAddr.from_ip(fetch_ip_addr(target), port))) {
+            .Ok(.Connected { fd }) => {
+                r.raw = std.os.into_raw(move fd)
+                return true
+            }
+            .Ok(.InProgress { fd }) => {
+                let watched = try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Writable))
+                r.raw = std.os.into_raw(move fd)
+                if watched is .Err(err) {
+                    racer_drop(mut r, mut poll)
+                    racer_note(mut r, FetchError.Network { err: err.clone() })
+                }
+            }
+            .Err(err) => racer_note(mut r, FetchError.Network { err }),
+        }
+    }
+    false
+}
+
+priv fn racer_note(mut r: Racer, move why: FetchError) { if r.failed is .None { r.failed = .Some(why) } }
+
+priv fn racer_drop(mut r: Racer, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if r.raw < 0 { return }
+    let _ = try std.sys.Poll.deregister(mut poll, r.raw)
+    std.sys.Net.close_quiet(std.os.from_raw(r.raw))
+    r.raw = -1
+}
+
+/// The connected socket, blocking like those of [[fetch_dial_one]].
+priv fn racer_take(mut r: Racer, mut poll: std.sys.Poller) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { FetchError } {
+    let _ = try std.sys.Poll.deregister(mut poll, r.raw)
+    let fd = std.os.from_raw(r.raw)
+    r.raw = -1
+    if (try std.sys.Net.set_nonblocking(fd, false)) is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail FetchError.Network { err: err.clone() }
+    }
+    fd
+}
