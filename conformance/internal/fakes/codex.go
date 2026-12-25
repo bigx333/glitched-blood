@@ -24,7 +24,7 @@ func codex() {
 	}
 	watchParent()
 	logStart("codex")
-	c := &codexCLI{thread: "codex-thread-1", answers: map[string]chan any{}, stop: make(chan struct{}, 8)}
+	c := &codexCLI{answers: map[string]chan any{}, stop: make(chan struct{}, 8)}
 	readLines(c.handle)
 }
 
@@ -81,7 +81,13 @@ func (c *codexCLI) handle(m obj) {
 		reply(obj{"rateLimits": codexUsage(20)})
 	case "thread/start", "thread/resume":
 		if t := str(dig(m, "params", "threadId")); t != "" {
+			if why := said("codex-cannot-resume"); why != "" {
+				write(obj{"jsonrpc": "2.0", "id": id, "error": obj{"code": -32600, "message": why + t}})
+				return
+			}
 			c.thread = t
+		} else {
+			c.thread = newID("codex-thread-")
 		}
 		reply(obj{"thread": obj{"id": c.thread}, "model": "gpt-6-codex", "cwd": dig(m, "params", "cwd")})
 	case "thread/sample":
@@ -184,6 +190,10 @@ func (c *codexCLI) run(turn string, n int, prompt string) {
 		codexNote("item/agentMessage/delta", obj{"threadId": c.thread, "turnId": turn, "itemId": item, "delta": s})
 	}
 	codexNote("turn/started", obj{"threadId": c.thread, "turn": obj{"id": turn}})
+	if limit := said("codex-limit"); limit != "" {
+		c.finish(turn, "failed", limit)
+		return
+	}
 	if strings.Contains(prompt, "[think]") {
 		codexNote("item/reasoning/summaryTextDelta", obj{"itemId": item + "-r", "delta": "Weighing options."})
 	}

@@ -660,6 +660,36 @@ func init() {
 		w.Record("driver", "claude protocol", w.FakeSessions("claude"))
 	})
 
+	// After a restart an agent goes on with its old conversation. If its first
+	// turn then fails, that may have nothing to do with the conversation.
+	for _, p := range providers {
+		if p.id == "antigravity" {
+			continue // it says itself whether it could load the conversation
+		}
+		again := func(w *World, file, why string) {
+			w.MustWrite("new-ids", "")
+			d := w.Daemon("data")
+			id := providerThread(d, p.id, p.model, "Goes on", nil).Str("id")
+			say(d, id, "Before")
+			d.Restart()
+			w.MustWrite(file, why)
+			say(d, id, "First after the restart")
+			d.Full().CallAs("first after the restart", "thread.get", M{"id": id})
+			w.Remove(file)
+			say(d, id, "Second after the restart")
+			messages(d, id, "in the end")
+			d.Stop()
+			w.Record("driver", p.id+" protocol", w.FakeSessions(fakeOf[p.id]))
+		}
+		limit, unknown := "You've hit your session limit", "yes"
+		cannot := "claude-forgets"
+		if p.id == "codex" {
+			limit, unknown, cannot = "You've hit your usage limit.", "no rollout found for thread id ", "codex-cannot-resume"
+		}
+		add("bugs/334-resume-then-limit-"+p.id, func(w *World) { again(w, fakeOf[p.id]+"-limit", limit) })
+		add("bugs/334-unknown-conversation-"+p.id, func(w *World) { again(w, cannot, unknown) })
+	}
+
 	add("bugs/320-running-cost", func(w *World) {
 		w.MustWrite("claude-counts", "")
 		d := w.Daemon("data")

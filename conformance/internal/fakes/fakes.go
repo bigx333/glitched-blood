@@ -87,6 +87,31 @@ var (
 
 func root() string { return filepath.Dir(os.Getenv("HOME")) }
 
+// said reads <root>/<name>, with which a scenario tells a fake how to go wrong.
+func said(name string) string {
+	raw, _ := os.ReadFile(filepath.Join(root(), name))
+	return strings.TrimSpace(string(raw))
+}
+
+// newID names a new conversation. They are all called alike, unless the
+// scenario has made <root>/new-ids: then each has the next number.
+func newID(prefix string) string {
+	if _, err := os.Stat(filepath.Join(root(), "new-ids")); err != nil {
+		return prefix + "1"
+	}
+	for n := 1; ; n++ {
+		id := fmt.Sprintf("%s%d", prefix, n)
+		f, err := os.OpenFile(filepath.Join(root(), "fakelog", id+".id"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err == nil {
+			_ = f.Close()
+			return id
+		}
+		if !os.IsExist(err) {
+			return prefix + "1"
+		}
+	}
+}
+
 func logLine(tool string, v obj) {
 	logMu.Lock()
 	defer logMu.Unlock()

@@ -37,6 +37,9 @@ func claude() {
 	c := &claudeCLI{session: after(args, "--resume"), model: after(args, "--model"), answers: map[string]chan obj{}, stop: make(chan struct{}, 8)}
 	if c.session == "" {
 		c.session = "claude-session-1"
+		c.fresh = true
+	} else if said("claude-forgets") != "" {
+		c.forgot = true
 	}
 	if c.model == "" || c.model == "default" || c.model == "sonnet" {
 		c.model = claudeModel
@@ -48,7 +51,9 @@ type claudeCLI struct {
 	session, model string
 	started        bool
 	compacted      bool
-	results        int // so far, for the totals
+	fresh          bool // begins a conversation, which the first message names
+	forgot         bool // has no conversation of the name it was to resume
+	results        int  // so far, for the totals
 	turn           int
 
 	mu      sync.Mutex
@@ -245,8 +250,17 @@ func (c *claudeCLI) oneTurn(m obj) {
 	wake()
 	prompt := promptText(dig(m, "message", "content"))
 	uid := m["uuid"]
+	if c.forgot {
+		// An empty result, and the end. The text is in 2.1.358.
+		write(obj{"type": "result", "subtype": "error_during_execution", "is_error": true, "num_turns": 0, "session_id": c.session, "total_cost_usd": 0,
+			"usage": obj{"input_tokens": 0, "output_tokens": 0}, "errors": list{"No conversation found with session ID: " + c.session}})
+		os.Exit(1)
+	}
 	if !c.started {
 		c.started = true
+		if c.fresh {
+			c.session = newID("claude-session-") // not at the start: some only ask for the usage
+		}
 		cwd, _ := os.Getwd()
 		write(obj{"type": "system", "subtype": "init", "session_id": c.session, "model": c.model, "cwd": cwd, "tools": list{"Bash", "Write"}})
 	}
@@ -271,6 +285,11 @@ func (c *claudeCLI) oneTurn(m obj) {
 	if strings.Contains(prompt, "[think]") {
 		c.emit(obj{"type": "content_block_delta", "index": 0, "delta": obj{"type": "thinking_delta", "thinking": "Considering the request. "}})
 		c.emit(obj{"type": "content_block_delta", "index": 0, "delta": obj{"type": "thinking_delta", "thinking": "Done thinking."}})
+	}
+	if limit := said("claude-limit"); limit != "" {
+		write(obj{"type": "rate_limit_event", "session_id": c.session, "rate_limit_info": obj{"status": "rejected", "rateLimitType": "five_hour", "utilization": 1, "resetsAt": 4070926800}})
+		c.result("error_during_execution", true, limit)
+		return
 	}
 	if _, err := os.Stat(root() + "/claude-fails"); err == nil {
 		c.result("error_during_execution", true, "The fake provider fails every turn.")
