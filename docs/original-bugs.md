@@ -1672,6 +1672,14 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Test:** "a picture has the page though WebKit's graphics process ends while it is taken" in `pkg/ui/webview/webview_tests.blood`
 - **Status:** e811788
 
+### 310. A preview tab opens a file with a server's rights, and a server with a file's
+- **Where:** `ensureWebView`, `setDirectURL` and `selectPort` in `internal/ui/panes/preview.go`: whether the page is untrusted is settled by the tab's first address. After that only the address changes, in the same web view.
+- **What happens:** a file in a server's page may ask in dialogs, download, and take the whole page to any site, also to the server the user is logged in to there. A server after a file finds the file one step back. It can't read the file, and the file reads no cookies and no files outside its folder: WebKit sees to that, as it does that no server's page goes to a file by itself.
+- **How it comes to that:** only through the hub. A listening port comes with an address of the hub's, which is opened as it is, so a hub that isn't honest can name a `file://` one. It needs a click on that port, or none if it is the first. Files and visuals from a chat get a tab of their own. No page and no agent's tool changes a preview's address.
+- **Fix:** a new page for each file, and for a server after one; for a port only addresses on http and https, else that port of this machine.
+- **Test:** "a file never opens in a server's page, nor a server in a file's, and a hub's port is a server" in `app/ui/panes/preview_tests.blood`, and with real pages `app/ui/panes/preview_page_tests.blood`
+- **Status:** 9c16c86
+
 ### 210. Started with `--hub`, the app takes the hub used last for the one shown
 - **Where:** `ListHubs` in `cmd/nova/hub_manager.go:316`, which gives the active hub from `hubs.json`. `connectTargetLocked` (`:395`) names the right one at first.
 - **What happens:** `--hub NAME` with a saved hub shows it without making it the one for the next start. The next time the list of hubs is read, as after pairing, the app takes the other one for active: the top bar says "Local" over a remote hub, or the other way round, and files count as this Mac's.
