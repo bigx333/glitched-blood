@@ -35,7 +35,7 @@ class WS:
             o=json.loads(s.frame())
             if o["id"]==i and "item" not in o: return o
 
-PARTS = ['life', 'launch', 'idle', 'boat', 'crew', 'inside', 'pool']
+PARTS = ['life', 'launch', 'idle', 'boat', 'crew', 'inside', 'pool', 'start']
 if sys.argv[1] != '--one':
     original, port, cli = map(os.path.abspath, sys.argv[1:4]); parts = sys.argv[4:] or PARTS
     run = {(p, b): subprocess.Popen([sys.executable, os.path.abspath(__file__), '--one', b, cli, p], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for p in parts for b in (original, port)}
@@ -275,6 +275,22 @@ try:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(20) as ex: say('many', str(sorted({(c, len(x)) for c, x in ex.map(lambda _: http_('/v1/messages', b'{"model":"m","stream":true}'), range(60))})))
         say('stop', call('sandbox.stop', {'hostId': h})); say('start', pick(call('sandbox.start', {'hostId': h}), 'state')); say('ask again', str(http_('/v1/messages', b'{"model":"m"}'))); log[:] = sorted(set(log))
+    if PART == 'start':
+        def again(change):
+            global d, w
+            d.terminate(); d.wait(12); change(); d = subprocess.Popen([BIN, 'daemon', '--data-dir', f'{R}/data', '--port', '0'], env=env, stdout=subprocess.PIPE, stderr=open(f'{R}/err', 'a'), cwd=R)
+            line = d.stdout.readline(); say('started', str(b'listening' in line)); w = WS(f'{R}/data')
+        p = call('project.create', {'name': 'w', 'rootPath': f'{R}/repo'}); t = call('thread.create', {'title': 'Lead', 'projectId': p.get('id'), 'providerId': 'claude', 'modelId': 'sonnet', 'worktreeMode': 'checkout'}); tid = t.get('id')
+        def old_drive():
+            v = f'{R}/data/drive/vol_old'; os.makedirs(v + '/versions'); at = '2026-01-01T00:00:00Z'
+            json.dump({'id': 'vol_old', 'scope': 'captain', 'scopeId': tid, 'name': 'Old', 'createdAt': at, 'updatedAt': at}, open(v + '/meta.json', 'w'))
+        again(old_drive); say('promote', pick(call('captain.promoteThread', {'threadId': tid}), 'kind')); say('drives', sorted(v['name'] for v in call('drive.volumeList', {'scope': 'captain', 'scopeId': tid}).get('volumes') or []))
+        import sqlite3
+        def break_pool():
+            db = sqlite3.connect(f'{R}/data/nova.sqlite')
+            for (n,) in db.execute("select name from sqlite_master where type='table' and name like 'pool_%'").fetchall(): db.execute(f'alter table {n} rename to broken_{n}')
+            db.commit(); db.close()
+        again(break_pool); say('threads', threads()); say('pool', str('ERR' in call('pool.status')))
     if PART == 'idle':
         a = call('sandbox.create', {'providerId': 'docker', 'name': 'Idle', 'image': 'debian:12', 'autoStopIdleMs': 1000}); h = (a.get('host') or {}).get('id'); say('create', str('ERR' not in a))
         t = call('thread.create', {'title': 'kept', 'hostId': h, 'worktreeMode': 'scratch', 'providerId': 'claude', 'modelId': 'sonnet'}); say('thread', pick(t, 'title'))

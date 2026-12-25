@@ -8,7 +8,7 @@ nova.server.run_daemon(DaemonConfig { data_dir, listen: "127.0.0.1:0", env, host
 
 It takes the data folder's lock, opens the database, listens, writes `daemon.json`, and serves until SIGINT, SIGTERM or `daemon.shutdown`.
 
-With `announces: true` it also listens on this machine's Tailscale address and answers questions for a daemon on the local network (`nearby.blood`). That is for a build that takes the original's place. Any other listens only where `listen` says.
+With `replaces_original: true` it also listens on this machine's Tailscale address and answers questions for a daemon on the local network (`nearby.blood`). That is for a build that takes the original's place. Any other listens only where `listen` says.
 
 ## Layout
 
