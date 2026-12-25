@@ -58,7 +58,7 @@ finish
 # Every kind of node a widget can have, as the port's scene has it.
 sed -n '/^priv const EVERY_NODE/,/^"""$/p' "$here/../../gallery/visual_scenes.blood" | sed '1d;$d' > "$work/widget.json"
 areas=(NOVA_SETTINGS="$here/../../ui/settings/testdata/gallery.json" NOVA_WIDGET="$work/widget.json" "NOVA_DUMP=$out")
-draw pages1 cmd/nova nova.test '^TestAreas$/^1[234].-(threads|issue|visual)' "${areas[@]}"
+draw pages1 cmd/nova nova.test '^TestAreas$/^1[2349].-(threads|issue|visual|pane-tab|side)' "${areas[@]}"
 draw pages2 cmd/nova nova.test '^TestAreas$/^1[34].-(pull|auto)' "${areas[@]}"
 draw panes cmd/nova nova.test '^TestAreas$/pane-' "${areas[@]}"
 draw drive2 cmd/nova nova.test '^TestAreas$/-drive-' "${areas[@]}"

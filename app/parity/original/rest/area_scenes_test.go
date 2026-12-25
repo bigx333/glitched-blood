@@ -76,6 +76,15 @@ func push(g *gallery, m ui.Modifiers, ks ...ui.Key) {
 	}
 }
 
+// drag presses at the first point and goes to the others, without letting go.
+func drag(g *gallery, from ui.Point, to ...ui.Point) {
+	g.tt.MoveTo(from)
+	g.tt.PressButton(from, 0, 1)
+	for _, p := range to {
+		g.tt.MoveTo(p)
+	}
+}
+
 func types(g *gallery, text string) {
 	for _, c := range text {
 		g.tt.Type(string(c))
@@ -477,6 +486,15 @@ func visualAreas() []areaScene {
 		{name: "121-visual-all", view: easel(everyNode)},
 		{name: "122-visual-images", view: prints(false)},
 		{name: "123-visual-lightbox", view: prints(true)},
+		{name: "194-pane-tab-drag", setup: func(g *gallery) {
+			g.st.OpenOrFocusThread(galleryStreamThread)
+			g.settle()
+			drag(g, ui.Point{X: 1156, Y: 63}, ui.Point{X: 1136, Y: 63}, ui.Point{X: 965, Y: 63})
+		}},
+		{name: "195-side-drag", setup: func(g *gallery) {
+			to(state.Route{Kind: state.RouteThreads})(g)
+			drag(g, ui.Point{X: 100, Y: 672}, ui.Point{X: 100, Y: 690}, ui.Point{X: 100, Y: 716})
+		}},
 		{name: "124-visual-chat-failed", setup: func(g *gallery) {
 			g.st.ThreadErrors[galleryStreamThread] = "provider binary not available: claude not found in PATH"
 			for i := range g.st.Threads {

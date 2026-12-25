@@ -9,6 +9,8 @@ cd <repo> && /tmp/nova-port/<area>/gallery --dump --only chat /tmp/nova-port/<ar
 
 `--only` keeps scenes whose name contains the text. `--dump` also writes what each picture shows as JSON, which `nova.parity` compares element by element. `NOVA_FONTS` overrides `app/theme/fonts`.
 
+A scene has a window of 1440x900. `small_scene` in `app_scenes.blood` takes the same arguments as `app_scene` and opens the smallest window the app can have, 900x600.
+
 ## Add a scene
 
 1. Give your state `impl ui.App<Msg>` and register scenes in a file of your own:
