@@ -99,6 +99,9 @@ static void push_event(uint32_t kind, uint64_t page, uint64_t request, int64_t c
 }
 @end
 
+// _WKRenderingProgressEventFirstVisuallyNonEmptyLayout
+#define WV_FIRST_LAYOUT_WITH_CONTENT (1u << 1)
+
 @interface NovaPane : NSView
 @end
 @implementation NovaPane
@@ -112,6 +115,10 @@ static void push_event(uint32_t kind, uint64_t page, uint64_t request, int64_t c
 @property(nonatomic) NovaClip *clip;
 @property(nonatomic) NovaPane *pane;
 @property(nonatomic) NovaCorner *corner;
+@property(nonatomic) NSColor *fill; // What shows until a page paints; nil for WebKit's own white.
+@property(nonatomic) NSColor *between; // What shows till the next page paints: the last one's colour.
+@property(nonatomic) uint64_t document; // Counts them.
+@property(nonatomic) BOOL settled; // Its document has loaded.
 @property(nonatomic) NSMutableSet<NSNumber *> *evals, *snapshots;
 @property(nonatomic) NSString *downloads;
 @property(nonatomic) NSMapTable<WKDownload *, NSString *> *saving;
@@ -155,14 +162,86 @@ static bool same_origin(NSURL *a, NSURL *b) {
     }
 }
 
+// What lies under the page: `c`, or for nil WebKit's own ground, white or what the document's `color-scheme`
+// says. A document that sets no colours has black text, so each gets WebKit's in the end. But that ground
+// shows at once and the page's picture later, so a dark page would flash white: till then the last page's
+// colour stays, or at first `fill`. Without a document, and at about:blank, `fill` shows.
+- (void)ground:(NSColor *)c {
+    if (!self.fill || (self.flags & WV_TRANSPARENT) != 0u) return;
+    [self.web setValue:@(c == nil) forKey:@"drawsBackground"];
+    self.web.underPageBackgroundColor = c;
+    if (c) self.pane.layer.backgroundColor = c.CGColor;
+}
+
+- (BOOL)hasGround { return self.fill && ![page_url(self) isEqualToString:@"about:blank"]; }
+
+// `then`, unless another document has come by then.
+- (void (^)(void))ifStill:(void (^)(NovaPage *))then {
+    uint64_t document = self.document;
+    __weak NovaPage *weak = self;
+    return ^{ NovaPage *p = weak; if (p && !p.closed && p.document == document) then(p); };
+}
+
+// Asks the document for the colour it sets for its ground: `rgb(…)`, "other" for a picture or a translucent
+// one, "" for none, and "late" while style sheets are on their way. In a world of ours, where the page can't
+// answer for us. WebKit's own word (`underPageBackgroundColor`) is white until the page has been painted.
+- (void)askGround:(void (^)(NovaPage *, NSString *))then {
+    static NSString *const ask = @"(()=>{const of=e=>{const c=e&&getComputedStyle(e);if(!c)return '';"
+        "if(c.backgroundImage!=='none')return 'other';const b=c.backgroundColor;return b==='rgba(0, 0, 0, 0)'?'':b.startsWith('rgb(')?b:'other'};"
+        "if([...document.querySelectorAll('link[rel~=stylesheet]')].some(l=>!l.sheet&&!l.disabled))return 'late';"
+        "return of(document.documentElement)||of(document.body)})()";
+    uint64_t document = self.document;
+    __weak NovaPage *weak = self;
+    [self.web evaluateJavaScript:ask inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id said, NSError *e) {
+        (void)e;
+        NovaPage *p = weak;
+        if (p && !p.closed && p.document == document && [said isKindOfClass:NSString.class]) then(p, said);
+    }];
+}
+
+// Private, as is asking for it (`_setObservedRenderingProgressEvents:`). Without it the end of the load does.
+- (void)_webView:(WKWebView *)w renderingProgressDidChange:(NSUInteger)events {
+    (void)w;
+    if (!(events & WV_FIRST_LAYOUT_WITH_CONTENT) || !self.hasGround) return;
+    // Now only for a page without a ground of its own, and none on its way.
+    [self askGround:^(NovaPage *p, NSString *own) { if (!own.length) [p ground:nil]; }];
+}
+
+// The document has loaded. Its picture may still be on its way, unless nobody sees the page.
+- (void)groundLoaded {
+    if (!self.hasGround) return;
+    [self askGround:^(NovaPage *p, NSString *own) {
+        int r, g, b;
+        if (sscanf(own.UTF8String, "rgb(%d, %d, %d)", &r, &g, &b) == 3) p.between = [NSColor colorWithSRGBRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:1.0];
+        else p.between = own.length ? p.fill : nil;
+    }];
+    void (^now)(void) = [self ifStill:^(NovaPage *p) {
+        if (p.settled) return;
+        p.settled = YES;
+        [p ground:nil];
+    }];
+    if (!self.web.window.isVisible) { now(); return; }
+    SEL shown = sel_registerName("_doAfterNextPresentationUpdate:");
+    if ([self.web respondsToSelector:shown]) ((void (*)(id, SEL, id))objc_msgSend)(self.web, shown, now);
+    // Should no picture come.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), now);
+}
+
 - (void)webView:(WKWebView *)w didCommitNavigation:(WKNavigation *)n {
     (void)w; (void)n;
+    // A page on WebKit's own ground: WebKit knows which that is.
+    if (self.settled && !self.between) self.between = self.web.underPageBackgroundColor;
+    if (!self.hasGround) self.between = nil;
+    self.settled = NO;
+    self.document++;
+    [self ground:self.between ?: self.fill];
     self.lastURL = page_url(self);
     [self push:WV_EV_NAVIGATED request:0 code:0 strings:@[self.lastURL]];
 }
 
 - (void)webView:(WKWebView *)w didFinishNavigation:(WKNavigation *)n {
     (void)w; (void)n;
+    [self groundLoaded];
     [self push:WV_EV_LOADED request:0 code:0 strings:@[page_url(self)]];
 }
 
@@ -175,6 +254,9 @@ static bool same_origin(NSURL *a, NSURL *b) {
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)w {
     (void)w;
+    self.settled = NO;
+    self.between = nil;
+    [self ground:self.fill];
     [self push:WV_EV_GONE request:0 code:0 strings:@[page_url(self)]];
 }
 
@@ -663,6 +745,9 @@ uint64_t blood_ui_webview_open(const uint8_t *packet, uint64_t len) {
             [web setValue:@NO forKey:@"drawsBackground"];
             if (flags & WV_BACKGROUND) {
                 NSColor *c = [NSColor colorWithSRGBRed:bg[0] green:bg[1] blue:bg[2] alpha:bg[3]];
+                p.fill = c;
+                SEL watch = sel_registerName("_setObservedRenderingProgressEvents:");
+                if ([web respondsToSelector:watch]) ((void (*)(id, SEL, NSUInteger))objc_msgSend)(web, watch, WV_FIRST_LAYOUT_WITH_CONTENT);
                 web.underPageBackgroundColor = c;
                 if (!(flags & WV_TRANSPARENT)) pane.layer.backgroundColor = c.CGColor;
             }
