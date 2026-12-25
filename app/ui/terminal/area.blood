@@ -14,6 +14,8 @@ pub enum Msg {
     Looked { going: nova.ui.state.ShellsGoing, found: Result<Vec<nova.protocol.TerminalSession>, nova.ui.backend.CallError> },
     /// The same for threads that the user is asked about
     Named { threads: Vec<str>, question: Option<nova.ui.state.Modal>, found: Result<Vec<nova.protocol.TerminalSession>, nova.ui.backend.CallError> },
+    /// Which shells the daemon has of a thread that shows for the first time
+    Recalled { thread_id: str, found: Result<Vec<nova.protocol.TerminalSession>, nova.ui.backend.CallError> },
     /// The daemon ended a shell, or not
     Over { thread_id: str, session: str, error: Option<nova.ui.backend.CallError> },
     /// What a connection says, posted by the live side
@@ -41,8 +43,8 @@ pub enum Act {
     Copied,
     Paste,
     SelectAll,
-    /// Which shells the daemon has, for a tab that may go back to one
-    Recalled { turn: u64, found: Result<Vec<nova.protocol.TerminalSession>, nova.ui.backend.CallError> },
+    /// Whose the daemon's shells are, once it has no room for another
+    Crowded { turn: u64, found: Result<Vec<nova.protocol.TerminalSession>, nova.ui.backend.CallError> },
     Opened { turn: u64, reply: Result<nova.ui.backend.TerminalOpened, nova.ui.backend.CallError> },
     Pasted { turn: u64, text: str, other: bool },
 }
@@ -53,7 +55,8 @@ pub enum Job {
     Open { at: At, turn: u64, place: nova.ui.backend.TerminalPlace },
     Look { going: nova.ui.state.ShellsGoing, host_id: str },
     Name { threads: Vec<str>, question: Option<nova.ui.state.Modal>, hosts: Vec<str> },
-    Recall { at: At, turn: u64, host_id: str },
+    Recall { thread_id: str, host_id: str },
+    Crowd { at: At, turn: u64, host_id: str },
     End { thread_id: str, session: str },
     Tell { id: u64, input: nova.ui.backend.TerminalInput },
     Took(u64),
@@ -68,6 +71,9 @@ pub enum Job {
 pub struct State {
     /// By `At.key`
     priv shells: Map<str, Shell> = Map.new()
+    /// The threads that were asked for shells without a tab
+    priv back: Map<str, Back> = Map.new()
+    priv was_connected: bool = false
     /// The Shell tabs in view when `sync` last ran
     priv shown: Vec<At> = []
     /// What `sync` last saw
@@ -96,12 +102,12 @@ pub fn on(mut app: nova.ui.state.AppState, mut s: State, move msg: Msg, mut cx: 
                 if act is .Opened { reply: .Ok(o), .. } { drop_opened(app, at, o, mut cx) }
                 return
             }
-            if act is .Recalled { turn, found } { s.recall(mut app, at, turn, found, mut cx); return }
             s.with(at) { mut sh => sh.act(mut app, at, act, mut cx) }
         },
         .Looked { going, found } => s.looked(mut app, going, found, mut cx),
         .Named { threads, question, found } => name_running(mut app, threads, question, found),
-        .Over { thread_id, session, error } => over(mut app, thread_id, session, error),
+        .Recalled { thread_id, found } => s.recalled(mut app, thread_id, found, mut cx),
+        .Over { thread_id, session, error } => s.over(mut app, thread_id, session, error),
         .News(news) => {
             let id = news.id()
             for i in 0..s.shells.len() {
@@ -126,7 +132,7 @@ pub fn hear(mut app: nova.ui.state.AppState, mut s: State, ev: nova.ui.state.Eve
         .EndShells(going) => s.end(mut app, going, mut cx),
         .NameShells(threads) => cx.run(.Name { threads: threads.clone(), question: .None, hosts: hosts_of(app, threads) }),
         .AskIfBusy { threads, question } => cx.run(.Name { threads: threads.clone(), question: .Some(question.clone()), hosts: hosts_of(app, threads) }),
-        .ThreadGone(id) => s.forget(mut cx) { key => id == "" || key.starts_with("$id:") },
+        .ThreadGone(id) => { let _ = s.back.remove(id); s.forget(mut cx) { key => id == "" || key.starts_with("$id:") } },
         .FilesDropped { tag, paths } => for at in s.shown.clone() {
             if tag == drop_tag(at) { s.with(at) { mut sh => sh.drop_files(app, at, paths, mut cx) } }
         },
@@ -177,20 +183,26 @@ pub fn sync(mut app: nova.ui.state.AppState, mut s: State, mut cx: nova.ui.state
         s.hub = app.hub_epoch
         s.seen = 0
         s.forget(mut cx) { _ => true }
+        s.back.clear()
     }
     let now = app.rev([.Nav, .Tiles, .Threads, .Data, .Connection, .Theme])
     if s.seen != now {
         s.seen = now
+        s.ask_back(app, mut cx)
         s.shown = shell_tabs(app)
+        s.follow_launches(app)
         s.forget(mut cx) { key => !is_open(app, key) }
         let shown = s.shown.clone()
         for at in shown {
             let i = s.shells.ensure(at.key(), Shell { turn: s.turns })
             let resource = match tab_of(app, at) { .Some(t) => t.resource_id, .None => "" }
-            let waiting = s.waiting(app, at.thread_id)
+            // One was left that couldn't be reached.
+            if s.back.get_cloned_str(at.thread_id) == .Some(Back.Later) && resource == "" && !s.shells.values_view()[i].attempted { s.recall(app, at.thread_id, mut cx) }
+            let wait = s.is_waited_for(app, at.thread_id)
             s.shells.with_value_mut(i) { mut sh =>
                 sh.resource = resource.clone()
-                if !sh.attempted && resource == "" && waiting.len() > 0 { sh.ask_back(app, at, mut cx) } else { sh.follow(app, at, mut cx) }
+                let new = sh.waits || (!sh.attempted && resource == "")
+                if new && wait { sh.wait() } else if sh.waits { sh.open(app, at, "", mut cx) } else { sh.follow(app, at, mut cx) }
             }
         }
         // It has the keyboard from here on, also while it opens: what is typed waits for it.
@@ -240,7 +252,8 @@ pub fn run(move job: Job) -> Msg needs { nova.ui.backend.Backend, nova.ui.backen
         },
         .Look { going, host_id } => .Looked { going, found: sessions([host_id]) },
         .Name { threads, question, hosts } => .Named { threads, question, found: sessions(hosts) },
-        .Recall { at, turn, host_id } => .In { at, act: .Recalled { turn, found: sessions([host_id]) } },
+        .Recall { thread_id, host_id } => .Recalled { thread_id, found: sessions([host_id]) },
+        .Crowd { at, turn, host_id } => .In { at, act: .Crowded { turn, found: sessions([host_id]) } },
         .End { thread_id, session } => {
             let r: Result<(), nova.ui.backend.CallError> = try nova.ui.backend.run(nova.protocol.METHOD_TERMINAL_CLOSE, nova.protocol.IDParams { id: session.clone() }, nova.ui.backend.default_limit())
             .Over { thread_id, session, error: r.err() }

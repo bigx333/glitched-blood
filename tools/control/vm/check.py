@@ -295,6 +295,53 @@ def shells(a):
 
 
 @part
+def crash(a):
+    """The app is killed with a shell in each of two threads. Both are back, with what one wrote meanwhile."""
+    a.project()
+    a.key("Cmd+J")
+    run("cat > count.sh", stdin="i=0; while :; do i=$((i+1)); echo tick $i; echo $i > $1; sleep 1; done\n")
+    command(a, f"/bin/sh {DIR}/count.sh {DIR}/ticks & echo $! > {DIR}/job; fg")
+    ticks = lambda: int(run("cat ticks 2>/dev/null").strip() or 0)
+    a.until("a program runs in the first", ticks)
+    job = run("cat job").strip()
+    a.thread("Second talk")
+    a.key("Cmd+J")
+    command(a, f"KEPT=yes; echo $$ > {DIR}/second")
+    second = a.until("the second takes the keys", lambda: run("cat second 2>/dev/null").strip())
+    was, before = a.pid, ticks()
+    run(f"kill -9 {was}")
+    a.until("the app is gone", lambda: not a.alive(was))
+    time.sleep(3)
+    a.check("and both shells run on", a.alive(job) and a.alive(second))
+    a.start()
+    tab = lambda: [n for n in a.tree() if n.name == "Shell" and n.x > 800 and n.y < 110]
+    a.click("Hello project", where=lambda n: n.x < 220)
+    a.until("the first thread has its tab again", lambda: len(tab()) == 1)
+    a.check("which waits until it is chosen", not a.has("Connected"))
+    a.shot("back")
+    a.tab("Shell")
+    a.one("Connected", role="")
+    time.sleep(1)
+    a.click((1150, 300))
+    a.key("Cmd+A", "Cmd+C")
+    time.sleep(0.4)
+    seen = [int(n) for n in re.findall(r"^tick (\d+)$", a.copied(), re.M)]
+    a.check("with all that was written, also while the app was gone", seen and seen == list(range(1, len(seen) + 1)) and len(seen) > before + 3, seen)
+    a.shot("ticks")
+    a.close("Shell")
+    a.shows("sh is still running", called="closing it asks")
+    a.click("End it", exact=True)
+    a.until("then its program ends", lambda: not a.alive(job))
+    a.click("Second talk", where=lambda n: n.x < 220)
+    a.until("the second thread has its tab too", lambda: len(tab()) == 1)
+    a.key("Cmd+J")
+    a.one("Connected", role="")
+    time.sleep(0.5)
+    command(a, f"echo $$ $KEPT > {DIR}/kept")
+    a.until("and it is the shell it was", lambda: run("cat kept 2>/dev/null").strip() == f"{second} yes")
+
+
+@part
 def reconnect(a):
     """What a terminal answers to a program's questions doesn't come as typing into the next shell."""
     a.project()
