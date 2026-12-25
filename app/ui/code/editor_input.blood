@@ -2,7 +2,7 @@
 namespace nova.ui.code
 
 @derive(Copy, Eq, Show)
-pub enum Move { Left, Right, WordLeft, WordRight, Up, Down, PageUp, PageDown, LineStart, LineEnd, Start, End }
+pub enum Move { Left, Right, WordLeft, WordRight, PartLeft, PartRight, Up, Down, PageUp, PageDown, LineStart, LineEnd, ParagraphUp, ParagraphDown, Bracket, Start, End }
 
 @derive(Copy, Eq, Show)
 pub enum EditorCommand {
@@ -14,6 +14,7 @@ pub enum EditorCommand {
     NewlineBelow
     NewlineAbove
     Tab { out: bool }
+    Indent
     Undo
     Redo
     Copy
@@ -21,16 +22,34 @@ pub enum EditorCommand {
     Paste
     SelectAll
     SelectLine
-    /// Selects the word at the caret, and then the next one like it
-    SelectNext
+    /// Selects the word at the caret, and then one more like it at a time
+    SelectNext { back: bool }
+    SelectAllMatches
+    AddCaret { up: bool }
+    /// What is selected grows to what is around it, or goes back
+    Grow
+    Shrink
+    SplitLines
+    UndoSelection
+    RedoSelection
     MoveLines { down: bool, copy: bool }
     DeleteLines
     JoinLines
+    Transpose
+    CutToLineEnd
     ToggleComment
+    ToggleBlock
     Find { replace: bool }
     FindNext { back: bool }
+    /// Finds what is selected from now on
+    UseForFind
     GoToLine
     Center
+    ScrollLine { down: bool }
+    ToggleWrap
+    ToggleNumbers
+    /// The first key of a chord, or a second one that means nothing
+    Chord(bool)
     Change(Transform)
     /// Closes what is open over the text
     Cancel
@@ -46,6 +65,10 @@ pub enum EditorMsg {
     Type(str)
     Compose { text: str, caret: u64 }
     Press { at: Pos, clicks: u32, extend: bool }
+    /// With ⌥: adds a caret, or takes one away
+    PressMore { at: Pos, clicks: u32 }
+    /// With ⌥⇧: selects columns. The place is in the editor
+    PressColumns { x: f32, y: f32 }
     /// A header at the top was pressed
     PressHeader(u64)
     /// A line's number was pressed
@@ -93,28 +116,20 @@ pub fn go_field(editor: ui.Id) -> ui.Id { editor.child("bars").child("go").child
 /// `now_ns` is the steady clock, for the caret.
 pub fn Editor.on(mut e: Editor, m: EditorMsg, now_ns: u64) -> EditorEvent {
     e.stale = true
-    let (was, version) = (e.head, e.text.version)
+    let (was, n, version) = (e.head(), e.carets.len(), e.text.version)
     let out = e.handle(m)
-    if e.head != was || e.text.version != version || m is .Focus { .. } {
-        e.caret_ns = now_ns
-        if e.reveal is .None && !(m is .Drag { .. }) { e.reveal = .Some(false) }
-    }
+    let went = e.head() != was || e.carets.len() != n || e.text.version != version
+    if went || m is .Focus { .. } { e.caret_ns = now_ns }
+    // The view follows the caret, but for what the pointer does in it, and commands that select far and wide.
+    let stays = m is .Press { .. } | .PressMore { .. } | .PressColumns { .. } | .PressLine { .. } | .Drag { .. } | .Context { .. } | .Focus { .. } | .Run(.SelectAll | .SelectAllMatches | .SplitLines)
+    if went && !stays && e.reveal is .None { e.reveal = .Some(false) }
     out
-}
-
-/// Puts a text from the clipboard in the place of the selection.
-pub fn Editor.paste(mut e: Editor, text: str) {
-    if e.read_only || text == "" { return }
-    let (a, b) = e.selection()
-    e.replace(a, b, text.replace("\r\n", "\n").replace("\r", "\n"), .Other, false)
-    e.reveal = .Some(false)
-    e.stale = true
 }
 
 /// Selects the start of a line, counted from 1, and shows it.
 pub fn Editor.go_to(mut e: Editor, line: u64) {
-    let p = e.inside(Pos { line: if line > 0 { line - 1 } else { 0 } })
-    e.set_selection(p, p)
+    let p = Pos { line: if line > 0 { line - 1 } else { 0 } }
+    e.select(p, p)
     e.reveal = .Some(true)
     e.stale = true
 }
@@ -125,40 +140,60 @@ priv fn Editor.handle(mut e: Editor, m: EditorMsg) -> EditorEvent {
         .Focus { x, y } => { e.focused = true; e.origin_x = x; e.origin_y = y },
         .Blur => { e.focused = false; e.composing = "" },
         .Run(c) => return e.run(c),
-        .Type(s) => { e.composing = ""; if !e.read_only { e.type_text(s) } },
+        .Type(s) => {
+            e.composing = ""
+            if std.mem.replace(mut e.swallow, false) { return .None }
+            if !e.read_only { e.type_text(s) }
+        },
         .Compose { text, caret } => if !e.read_only { e.composing = text.clone(); e.compose_caret = caret },
         .Press { at, clicks, extend } => {
-            e.last = .None
-            e.goal = .None
             let at = e.inside(at)
-            if extend { e.head = at; e.held = Held { from: e.anchor, to: e.anchor }; e.drag = .Text; return .None }
-            let (a, b) = if clicks >= 3 { (Pos { line: at.line }, e.after(Pos { line: at.line, at: e.text.lines[at.line].len() })) } else if clicks == 2 { e.word_at(at) } else { (at, at) }
-            e.anchor = a
-            e.head = b
-            e.held = Held { from: a, to: b }
-            e.drag = if clicks >= 3 { .Lines } else if clicks == 2 { .Words } else { .Text }
+            if extend && clicks <= 1 {
+                let c = e.main()
+                e.begin_drag(.Text, Caret { anchor: c.anchor, head: c.anchor, id: c.id }, [])
+                e.set_carets([Caret { anchor: c.anchor, head: at, id: c.id }])
+                return .None
+            }
+            e.press(at, clicks, [])
+        },
+        .PressMore { at, clicks } => {
+            let at = e.inside(at)
+            // On a caret, it goes.
+            if clicks <= 1 && e.carets.len() > 1 && e.carets.find_index({ c => c.is_empty() && c.head == at }) is .Some(i) {
+                let all = e.carets.clone()
+                let _ = all.try_remove(i)
+                e.place_carets(all)
+                return .None
+            }
+            e.press(at, clicks, e.carets.clone())
+        },
+        .PressColumns { x, y } => {
+            e.begin_drag(.Columns, Caret {}, [])
+            e.column_x = x - e.gutter() - TEXT_PAD + e.x
+            e.column_y = e.y + y.to_f64()
+            e.select_columns(e.column_x, e.column_y)
         },
         .PressHeader(slot) => e.go_to_header(slot),
         .PressLine { line, extend } => {
-            let a = e.inside(Pos { line })
-            let b = e.after(Pos { line, at: e.text.lines[a.line].len() })
-            if extend { e.extend_over(a, b) } else { e.anchor = a; e.head = b; e.held = Held { from: a, to: b } }
-            e.drag = .Lines
+            let c = e.main()
+            let (a, b) = e.line_range(e.inside(Pos { line }).line)
+            let held = if extend { Caret { anchor: c.anchor, head: c.anchor, id: c.id } } else { e.new_caret(a, b) }
+            e.begin_drag(.Lines, held, [])
+            e.extend_to(a)
         },
         .Drag { x, y } => e.drag_to(x, y),
         .Release => e.drag = .None,
         .Context { at, x, y, left, top } => {
             e.origin_x = left
             e.origin_y = top
-            // On the selection, the menu is about it; elsewhere the caret goes there.
-            let (a, b) = e.selection()
+            // On a selection, the menu is about it; elsewhere the caret goes there.
             let p = e.inside(at)
-            if p < a || p > b { e.anchor = p; e.head = p; e.last = .None }
+            if e.carets.find_index({ c => p >= c.start() && p <= c.end() }) is .None { e.select(p, p); e.last = .None }
             return .Menu { x: left + x, y: top + y }
         },
         .Wheel { dx, dy } => { e.y += dy.to_f64(); e.x += dx },
         .Over(on) => e.pointer_in = on,
-        .Query(q) => { e.find.query = q.clone(); e.find.edits += 1; let (a, _) = e.selection(); e.head = a; e.anchor = a; e.go_to_match(false) },
+        .Query(q) => { e.find.query = q.clone(); e.find.edits += 1; let (a, _) = e.selection(); e.select(a, a); e.go_to_match(false) },
         .With(s) => e.find.with = s.clone(),
         .CaseSensitive => { e.find.case_sensitive = !e.find.case_sensitive; e.find.edits += 1 },
         .WholeWord => { e.find.whole_word = !e.find.whole_word; e.find.edits += 1 },
@@ -168,7 +203,7 @@ priv fn Editor.handle(mut e: Editor, m: EditorMsg) -> EditorEvent {
         .CloseFind => { e.find.open = false; return .FocusText },
         .GoText(s) => { e.go = .Some(s.clone()); if line_asked(e, s) is .Some(p) { e.y = e.top_of(p.line) - (e.size.h / 2.0).to_f64() } },
         .Go => {
-            if e.go is .Some(s) && line_asked(e, s) is .Some(p) { e.anchor = p; e.head = p; e.reveal = .Some(true) }
+            if e.go is .Some(s) && line_asked(e, s) is .Some(p) { e.select(p, p); e.reveal = .Some(true) }
             e.go = .None
             return .FocusText
         },
@@ -183,91 +218,117 @@ priv fn line_asked(e: Editor, s: str) -> Option<Pos> {
     let (sign, rest) = if s.starts_with("+") || s.starts_with("-") { (s.byte(0), s[1..].clone()) } else { (0u8, s.clone()) }
     let parts = rest.split(":")
     let n = (try std.num.parse_u64(parts[0].trim())).ok()?
-    let line = match sign { '+' => e.head.line + n, '-' => if n > e.head.line { 0 } else { e.head.line - n }, _ => if n > 0 { n - 1 } else { 0 } }
+    let line = match sign { '+' => e.head().line + n, '-' => if n > e.head().line { 0 } else { e.head().line - n }, _ => if n > 0 { n - 1 } else { 0 } }
     let at: u64 = if parts.len() > 1 { match (try std.num.parse_u64(parts[1].trim())).ok() { .Some(c) => if c > 0 { c - 1 } else { 0 }, .None => 0 } } else { 0 }
     .Some(e.inside(Pos { line, at }))
 }
 
-/// Extends what is selected over a word or a line, keeping what the press took.
-priv fn Editor.extend_over(mut e: Editor, a: Pos, b: Pos) {
-    if a < e.held.from { e.anchor = e.held.to; e.head = a } else { e.anchor = e.held.from; e.head = most(b, e.held.to) }
+/// A line, with the break at its end.
+priv fn Editor.line_range(e: Editor, line: u64) -> (Pos, Pos) { (Pos { line }, e.after(Pos { line, at: e.text.lines[line].len() })) }
+
+priv fn Editor.begin_drag(mut e: Editor, how: EditorDrag, held: Caret, others: Vec<Caret>) {
+    e.last = .None
+    e.whole_word = false
+    e.closers = []
+    e.drag = how
+    e.held = held
+    e.others = others.clone()
+}
+
+/// A press takes the place, its word or its line, by how many there were.
+priv fn Editor.press(mut e: Editor, at: Pos, clicks: u32, others: Vec<Caret>) {
+    let (a, b) = if clicks >= 3 { e.line_range(at.line) } else if clicks == 2 { e.word_at(at) } else { (at, at) }
+    let held = e.new_caret(a, b)
+    e.begin_drag(if clicks >= 3 { .Lines } else if clicks == 2 { .Words } else { .Text }, held, others)
+    e.extend_to(at)
+}
+
+/// Extends what is being selected to a place, keeping what the press took.
+priv fn Editor.extend_to(mut e: Editor, p: Pos) {
+    let o = e.held
+    let c = Caret { anchor: o.anchor, head: p, id: o.id }
+    if e.drag is .Words | .Lines {
+        let (a, b) = if e.drag == .Words { e.word_at(p) } else { e.line_range(p.line) }
+        if p < o.start() { c.anchor = o.end(); c.head = a } else { c.anchor = o.start(); c.head = most(b, o.end()) }
+    }
+    let all = e.others.clone()
+    all.push(c)
+    e.place_carets(all)
 }
 
 priv fn Editor.drag_to(mut e: Editor, x: f32, y: f32) {
-    match e.drag {
-        .Text | .Words | .Lines => {
-            // Past an edge, the view follows.
-            if y < 0.0 { e.y += y.to_f64() } else if y > e.size.h { e.y += (y - e.size.h).to_f64() }
-            let left = e.gutter()
-            if !e.wrap { if x < left { e.x += x - left } else if x > e.size.w - TRACK { e.x += x - e.size.w + TRACK } }
-            e.keep_in_bounds()
-            let p = e.place_at(x, std.f32.clamp(y, 0.0, e.size.h))
-            match e.drag {
-                .Words => { let (a, b) = e.word_at(p); e.extend_over(a, b) },
-                .Lines => e.extend_over(Pos { line: p.line }, e.after(Pos { line: p.line, at: e.text.lines[p.line].len() })),
-                _ => e.head = p,
-            }
-        },
-        .None => {},
-    }
+    if e.drag == .None { return }
+    // Past an edge, the view follows.
+    if y < 0.0 { e.y += y.to_f64() } else if y > e.size.h { e.y += (y - e.size.h).to_f64() }
+    let left = e.gutter()
+    if !e.wrap { if x < left { e.x += x - left } else if x > e.size.w - TRACK { e.x += x - e.size.w + TRACK } }
+    e.keep_in_bounds()
+    let y = std.f32.clamp(y, 0.0, e.size.h)
+    if e.drag == .Columns { e.select_columns(x - left - TEXT_PAD + e.x, e.y + y.to_f64()) } else { e.extend_to(e.place_at(x, y)) }
+}
+
+/// Whether a command changes the text.
+fn is_edit(c: EditorCommand) -> bool {
+    !(c is .Go { .. } | .Copy | .SelectAll | .SelectLine | .SelectNext { .. } | .SelectAllMatches | .AddCaret { .. } | .Grow | .Shrink | .SplitLines | .UndoSelection | .RedoSelection
+        | .Find { .. } | .FindNext { .. } | .UseForFind | .GoToLine | .Center | .ScrollLine { .. } | .ToggleWrap | .ToggleNumbers | .Chord(_) | .Cancel)
 }
 
 priv fn Editor.run(mut e: Editor, c: EditorCommand) -> EditorEvent {
-    let edits = !(c is .Go { .. } | .Copy | .SelectAll | .SelectLine | .SelectNext | .Find { .. } | .FindNext { .. } | .GoToLine | .Center | .Cancel)
-    if edits && e.read_only { return if c is .Cut { e.copied(false) } else { .None } }
+    e.chord = c is .Chord(true)
+    if is_edit(c) && e.read_only { return if c is .Cut { .Copy(e.copied(false)) } else { .None } }
     match c {
-        .Go { to, extend } => {
-            let (a, b) = e.selection()
-            let goal: Option<f32> = if to is .Up | .Down | .PageUp | .PageDown { .Some(e.goal ?? e.caret_x()) } else { .None }
+        .Go { to: .Up, extend } => e.move_rows(true, 1, extend),
+        .Go { to: .Down, extend } => e.move_rows(false, 1, extend),
+        .Go { to: .PageUp, extend } => e.move_rows(true, e.page(), extend),
+        .Go { to: .PageDown, extend } => e.move_rows(false, e.page(), extend),
+        .Go { to, extend } => e.move_each(extend) { mut e, c => 
             // Left and right leave a selection at its edge.
-            let p = if !extend && a != b && to is .Left { a } else if !extend && a != b && to is .Right { b } else { e.moved(e.head, to) }
-            e.last = .None
-            e.head = p
-            if !extend { e.anchor = p }
-            e.goal = goal
+            if !extend && !c.is_empty() && to is .Left { c.start() } else if !extend && !c.is_empty() && to is .Right { c.end() } else { e.leads(c.head, to) }
         },
         .Backspace => e.backspace(),
-        .DeleteForward => { let (a, b) = e.selection(); let to = if a == b { e.after(b) } else { b }; e.replace(a, to, "", if a == b { .Erase } else { .Other }, false) },
-        .DeleteTo(to) => {
-            let (a, b) = e.selection()
-            if a != b { e.replace(a, b, "", .Other, false) }
-            else {
-                let p = e.moved(e.head, to)
-                // At its end already, the line's own break goes.
-                let p = if p == e.head { match to { .LineStart => e.before(p), .LineEnd => e.after(p), _ => p } } else { p }
-                e.replace(least(p, a), most(p, a), "", .Other, false)
-            }
+        .DeleteForward => e.delete_each { mut e, c => e.after(c.head) },
+        .DeleteTo(to) => e.delete_each { mut e, c =>
+            let p = c.head
+            // At its end already, the line's own break goes.
+            if to is .LineStart && p.at == 0 { e.before(p) }
+            else if to is .LineEnd { let end = e.text.lines[p.line].len(); if p.at == end { e.after(p) } else { Pos { line: p.line, at: end } } }
+            else { e.leads(p, to) }
+        },
+        .CutToLineEnd => {
+            let pieces = [if c.head.at == e.text.lines[c.head.line].len() { "\n" } else { e.text.lines[c.head.line][c.head.at..].clone() } for c in e.carets]
+            let _ = e.run(.DeleteTo(.LineEnd))
+            return .Copy(std.text.join(pieces, "\n"))
         },
         .Newline => e.newline(),
-        .NewlineBelow => { let p = Pos { line: e.head.line, at: e.text.lines[e.head.line].len() }; e.anchor = p; e.head = p; e.newline() },
-        .NewlineAbove => {
-            let l = e.text.lines[e.head.line].clone()
-            let lead = l[..lead_of(l)].clone()
-            let p = Pos { line: e.head.line }
-            e.replace(p, p, "$lead\n", .Other, false)
-            let at = Pos { line: p.line, at: lead.len() }
-            e.set_selection(at, at)
-        },
-        .Tab { out } => e.tab(out),
+        .NewlineBelow => e.newline_beside(false),
+        .NewlineAbove => e.newline_beside(true),
+        .Tab { out } => if out { e.indent_lines(true) } else { e.tab() },
+        .Indent => e.indent_lines(false),
         .Undo => { let _ = e.step_back(false) },
         .Redo => { let _ = e.step_back(true) },
-        .Copy => return e.copied(false),
-        .Cut => return e.copied(true),
+        .Copy => return .Copy(e.copied(false)),
+        .Cut => return .Copy(e.copied(true)),
         .Paste => return .Paste,
-        .SelectAll => { e.anchor = Pos {}; e.head = e.end(); e.reveal = .None; e.last = .None },
-        .SelectLine => { let (a, b) = e.selection(); e.anchor = Pos { line: a.line }; e.head = e.after(Pos { line: b.line, at: e.text.lines[b.line].len() }) },
-        .SelectNext => {
-            let (a, b) = e.selection()
-            if a == b { let (x, y) = e.word_at(a); e.anchor = x; e.head = y }
-            else {
-                let found = find_all(e.text, e.slice(a, b), true, false)
-                if found.len() > 0 { let k = found.find_index({ m => m.0 >= b }) ?? 0; e.anchor = found[k].0; e.head = found[k].1 }
-            }
+        .SelectAll => e.select(Pos {}, e.end()),
+        .SelectLine => {
+            let all = e.carets.clone()
+            for c in mut all { let (a, b) = (c.start().line, c.end().line); c.anchor = Pos { line: a }; c.head = e.line_range(b).1; c.goal = -1.0 }
+            e.set_carets(all)
         },
+        .SelectNext { back } => e.select_next(back),
+        .SelectAllMatches => e.select_all_matches(),
+        .AddCaret { up } => e.add_caret(up),
+        .Grow => e.grow(),
+        .Shrink => e.shrink(),
+        .SplitLines => e.split_into_lines(),
+        .UndoSelection => e.undo_selection(false),
+        .RedoSelection => e.undo_selection(true),
         .MoveLines { down, copy } => e.move_lines(down, copy),
         .DeleteLines => e.delete_lines(),
         .JoinLines => e.join_lines(),
+        .Transpose => e.transpose(),
         .ToggleComment => e.toggle_comment(),
+        .ToggleBlock => e.toggle_block(),
         .Find { replace } => {
             let (a, b) = e.selection()
             if a != b && a.line == b.line { e.find.query = e.slice(a, b); e.find.edits += 1 }
@@ -277,55 +338,83 @@ priv fn Editor.run(mut e: Editor, c: EditorCommand) -> EditorEvent {
             return .FocusFind
         },
         .FindNext { back } => if e.find.query != "" { e.find.open = true; e.go_to_match(back) },
+        .UseForFind => if e.has_selection() { e.find.query = e.selected_text(); e.find.edits += 1 },
         .GoToLine => { e.find.open = false; e.go = .Some(""); return .FocusGo },
-        .Center => e.reveal = .Some(true),
+        .Center => { let c = e.main().head; e.y = e.caret_top(c) - ((e.size.h - e.metrics.line) / 2.0).to_f64() },
+        .ScrollLine { down } => e.y += if down { e.metrics.line.to_f64() } else { 0.0 - e.metrics.line.to_f64() },
+        .ToggleWrap => e.wrap = !e.wrap,
+        .ToggleNumbers => e.no_numbers = !e.no_numbers,
+        .Chord(first) => e.swallow = !first,
         .Change(t) => e.transform(t),
         .Cancel => {
             if e.go is .Some(_) { e.go = .None; e.reveal = .Some(false); return .FocusText }
             if e.find.open { e.find.open = false; return .FocusText }
-            e.anchor = e.head
+            let c = e.main()
+            let at = c.head
+            if e.carets.len() == 1 { c.set(at) }
+            e.set_carets([c])
         },
     }
     .None
 }
 
-/// Copies what is selected, or the whole line without a selection, and with `cut` takes it out.
-priv fn Editor.copied(mut e: Editor, cut: bool) -> EditorEvent {
-    let (a, b) = e.selection()
-    let line = a == b
-    let text = if line { "${e.text.lines[a.line]}\n" } else { e.slice(a, b) }
-    if cut { if line { e.delete_lines() } else { e.replace(a, b, "", .Other, false) } }
-    .Copy(text)
+/// How many rows a page is.
+priv fn Editor.page(e: Editor) -> u64 { let n = (e.size.h / e.metrics.line).to_u64(); if n > 3 { n - 2 } else { 1 } }
+
+/// Moves the carets rows up or down, each at its own place across.
+priv fn Editor.move_rows(mut e: Editor, up: bool, rows: u64, extend: bool) {
+    let all = e.carets.clone()
+    for c in mut all {
+        // From a selection's edge, when it is left.
+        let from = if extend || c.is_empty() { c.head } else if up { c.start() } else { c.end() }
+        let goal = if c.goal >= 0.0 { c.goal } else { e.x_in_row(from) }
+        c.head = e.row_move(from, goal, up, rows)
+        if !extend { c.anchor = c.head }
+        c.goal = goal
+    }
+    if rows > 1 { let by = rows.to_f64() * e.metrics.line.to_f64(); e.y += if up { 0.0 - by } else { by }; e.keep_in_bounds() }
+    e.set_carets(all)
+    e.last = .None
 }
 
-/// Where a move leads.
-fn Editor.moved(e: Editor, p: Pos, to: Move) -> Pos {
-    let l = e.text.lines[p.line]
+/// The place so many rows up or down from one, `goal` from the left.
+fn Editor.row_move(e: Editor, p: Pos, goal: f32, up: bool, rows: u64) -> Pos {
+    let step = rows.to_f64() * e.metrics.line.to_f64()
+    let y = e.caret_top(p) + (e.metrics.line / 2.0).to_f64()
+    let to = if up { y - step } else { y + step }
+    if to < 0.0 { return Pos {} }
+    if to >= e.text_height() { return e.end() }
+    e.place_in(goal, to)
+}
+
+/// Where a move leads, but for those by rows.
+priv fn Editor.leads(mut e: Editor, p: Pos, to: Move) -> Pos {
     match to {
         .Left => e.before(p),
         .Right => e.after(p),
-        .WordLeft => e.word_before(p),
-        .WordRight => e.word_after(p),
+        .WordLeft => e.word_before(p, false),
+        .WordRight => e.word_after(p, false),
+        .PartLeft => e.word_before(p, true),
+        .PartRight => e.word_after(p, true),
+        .ParagraphUp => e.paragraph(p, true),
+        .ParagraphDown => e.paragraph(p, false),
+        .Bracket => e.across(p),
         .Start => Pos {},
         .End => e.end(),
-        .LineStart | .LineEnd => {
+        .LineEnd => {
             let w = e.wrap_of(p.line)
             let row = row_of(w, p.at)
-            if to is .LineEnd { return Pos { line: p.line, at: if row < w.breaks.len() && w.breaks[row] > p.at + 1 { e.before(Pos { line: p.line, at: w.breaks[row] }).at } else { l.len() } } }
+            Pos { line: p.line, at: if row < w.breaks.len() && w.breaks[row] > p.at + 1 { e.before(Pos { line: p.line, at: w.breaks[row] }).at } else { e.text.lines[p.line].len() } }
+        },
+        .LineStart => {
+            let w = e.wrap_of(p.line)
+            let row = row_of(w, p.at)
             if row > 0 && p.at > w.breaks[row - 1] { return Pos { line: p.line, at: w.breaks[row - 1] } }
             // The first character, and from there the line's very start.
-            let lead = lead_of(l)
+            let lead = lead_of(e.text.lines[p.line])
             Pos { line: p.line, at: if p.at == lead { 0 } else { lead } }
         },
-        .Up | .Down | .PageUp | .PageDown => {
-            let x = e.goal ?? e.x_in_row(p)
-            let step = if to is .PageUp | .PageDown { std.f32.max(e.size.h - e.metrics.line, e.metrics.line) } else { e.metrics.line }
-            let y = e.top_of(p.line) + (row_of(e.wrap_of(p.line), p.at).to_f32() * e.metrics.line + e.metrics.line / 2.0).to_f64()
-            let to_y = if to is .Up | .PageUp { y - step.to_f64() } else { y + step.to_f64() }
-            if to_y < 0.0 { return Pos {} }
-            if to_y >= e.text_height() { return e.end() }
-            e.place_in(x, to_y)
-        },
+        .Up | .Down | .PageUp | .PageDown => p,
     }
 }
 
@@ -333,6 +422,7 @@ fn Editor.moved(e: Editor, p: Pos, to: Move) -> Pos {
 
 /// The room of the numbers, and of the arrows that fold in the original.
 fn Editor.gutter(e: Editor) -> f32 {
+    if e.no_numbers { return std.f32.ceil(e.metrics.line * 0.8 + TEXT_PAD) }
     let digits = std.num.max("${e.text.lines.len()}".len(), 3).to_f32()
     std.f32.ceil(digits * e.metrics.advance + e.metrics.advance * 1.5 + e.metrics.line * 0.8 + TEXT_PAD)
 }
@@ -344,7 +434,9 @@ fn Editor.wrap_of(e: Editor, line: u64) -> Wrap { if e.wrap { e.metrics.wrap(e.t
 /// The row of its line a byte is on.
 fn row_of(w: Wrap, at: u64) -> u64 { let r: u64 = 0; while r < w.breaks.len() && w.breaks[r] <= at { r += 1 }; r }
 
-fn Editor.top_of(e: Editor, line: u64) -> f64 { if e.wrap && line < e.tops.len() { e.tops[line] } else { line.to_f64() * e.metrics.line.to_f64() } }
+fn Editor.top_of(e: Editor, line: u64) -> f64 { if e.wrap && line < e.tops.len() { e.tops[line] } else { e.shown_before(line).to_f64() * e.metrics.line.to_f64() } }
+/// The top of the row a place is on.
+fn Editor.caret_top(e: Editor, p: Pos) -> f64 { e.top_of(p.line) + (if e.wrap { row_of(e.wrap_of(p.line), p.at).to_f32() * e.metrics.line } else { 0.0 }).to_f64() }
 fn Editor.text_height(e: Editor) -> f64 { e.top_of(e.text.lines.len()) }
 /// The text can be scrolled up to its last line.
 fn Editor.content_height(e: Editor) -> f64 { e.text_height() + std.f32.max(e.size.h - e.metrics.line, 0.0).to_f64() }
@@ -359,16 +451,21 @@ priv fn Editor.keep_in_bounds(mut e: Editor) {
 fn Editor.line_at(e: Editor, y: f64) -> u64 {
     let n = e.text.lines.len()
     if y <= 0.0 { return 0 }
-    if !e.wrap || e.tops.len() != n + 1 { return std.num.min((y / e.metrics.line.to_f64()).to_u64(), n - 1) }
+    if !e.wrap || e.tops.len() != n + 1 { return std.num.min(e.line_after((y / e.metrics.line.to_f64()).to_u64()), e.last_shown()) }
     let (lo, hi): (u64, u64) = (0, n)
     while lo + 1 < hi { let mid = (lo + hi) / 2; if e.tops[mid] <= y { lo = mid } else { hi = mid } }
-    lo
+    std.num.min(lo, e.last_shown())
 }
 
-/// The lines in view, and a few around them.
-fn Editor.shown(e: Editor) -> (u64, u64) {
-    let from = e.line_at(e.y)
-    (if from > 2 { from - 2 } else { 0 }, std.num.min(e.line_at(e.y + e.size.h.to_f64()) + 3, e.text.lines.len()))
+/// The last line that shows.
+fn Editor.last_shown(e: Editor) -> u64 { let n = e.text.lines.len() - 1; if e.hidden.len() > 0 { let h = e.hidden[e.hidden.len() - 1]; if h.to >= n { return h.from - 1 } }; n }
+
+/// The lines in view that show, and a few around them.
+fn Editor.shown(e: Editor) -> Vec<u64> {
+    let first = e.shown_before(e.line_at(e.y))
+    let from = if first > 2 { first - 2 } else { 0 }
+    let to = std.num.min(e.shown_before(e.line_at(e.y + e.size.h.to_f64())) + 3, e.shown_before(e.text.lines.len()))
+    [e.line_after(k) for k in from..to]
 }
 
 /// The character at a place of the editor.
@@ -377,16 +474,22 @@ fn Editor.place_at(e: Editor, x: f32, y: f32) -> Pos { e.place_in(x - e.gutter()
 /// The character at `x` from the text's left edge and `y` from its top.
 fn Editor.place_in(e: Editor, x: f32, y: f64) -> Pos {
     let line = e.line_at(y)
+    let top = e.top_of(line)
+    Pos { line, at: e.row_byte(line, if y > top { ((y - top) / e.metrics.line.to_f64()).to_u64() } else { 0 }, x) }
+}
+
+/// The byte of a line at `x` on one of its rows.
+fn Editor.row_byte(e: Editor, line: u64, row: u64, x: f32) -> u64 {
     let l = e.text.lines[line]
     let w = e.wrap_of(line)
-    let row = std.num.min(((y - e.top_of(line)) / e.metrics.line.to_f64()).to_u64(), w.breaks.len())
-    if row == 0 && w.breaks.is_empty() { return Pos { line, at: e.metrics.byte_at(l, x) } }
+    let row = std.num.min(row, w.breaks.len())
+    if row == 0 && w.breaks.is_empty() { return e.metrics.byte_at(l, x) }
     let start = if row == 0 { 0 } else { w.breaks[row - 1] }
     let end = if row < w.breaks.len() { w.breaks[row] } else { l.len() }
     let shift = if row == 0 { 0.0 } else { e.metrics.x_of(l, start) - w.indent }
     let at = std.num.clamp(e.metrics.byte_at(l, x + shift), start, end)
     // The end of a row is the start of the next: stay on this one.
-    Pos { line, at: if at == end && row < w.breaks.len() && at > start { e.before(Pos { line, at }).at } else { at } }
+    if at == end && row < w.breaks.len() && at > start { e.before(Pos { line, at }).at } else { at }
 }
 
 /// How far a place is from the left edge of the text, on its row.
@@ -396,8 +499,6 @@ fn Editor.x_in_row(e: Editor, p: Pos) -> f32 {
     let x = e.metrics.x_of(e.text.lines[p.line], p.at)
     if row == 0 { x } else { x - e.metrics.x_of(e.text.lines[p.line], w.breaks[row - 1]) + w.indent }
 }
-
-fn Editor.caret_x(e: Editor) -> f32 { e.x_in_row(e.head) }
 
 /// Whether it has to be laid out and drawn again.
 pub fn Editor.wants_frame(e: Editor) -> bool { e.stale || e.fresh }
@@ -441,27 +542,32 @@ pub fn Editor.lay_out(mut e: Editor, mut h: nova.richtext.Highlighter, size: f32
             e.reveal = .None
             // Not under the headers that stay there.
             e.pinned = e.pinned_lines()
-            let top = e.top_of(e.head.line)
+            let top = e.top_of(e.head().line)
             if e.pinned.len() > 0 && top < e.y + e.band().to_f64() { e.y = std.f64.max(top - e.band().to_f64() - e.metrics.line.to_f64(), 0.0) }
         }
         e.keep_in_bounds()
     }
-    let (from, to) = e.shown()
-    e.stale = !e.text.highlight(mut h, from, to)
+    e.stale = !e.text.highlight_lines(mut h, e.shown())
     e.pinned = e.pinned_lines()
     e.pinned_tokens = []
     for i in e.pinned { e.pinned_tokens.push(e.text.tokens_for(mut h, i)) }
+    let c = e.main().head
+    if e.carets.len() > 1 || e.has_selection() { e.pair = .None; e.paired = 0 }
+    else if e.paired != e.text.version || e.paired_at != c { e.pair = e.brackets_around(c, c); e.paired = e.text.version; e.paired_at = c; e.fresh = true }
 }
 
 priv fn Editor.show_caret(mut e: Editor, center: bool) {
-    let top = e.top_of(e.head.line) + (row_of(e.wrap_of(e.head.line), e.head.at).to_f32() * e.metrics.line).to_f64()
+    let c = e.main()
+    let top = e.caret_top(c.head)
     let (h, line) = (e.size.h.to_f64(), e.metrics.line.to_f64())
     let hidden = top < e.y || top + line > e.y + h
     if center { if hidden || e.y == 0.0 { e.y = top - (h - line) / 2.0 } }
     else if top < e.y + line { e.y = top - line } else if top + 2.0 * line > e.y + h { e.y = top + 2.0 * line - h }
-    let x = e.caret_x()
-    let room = e.room()
-    if x < e.x { e.x = std.f32.max(x - 4.0 * e.metrics.advance, 0.0) } else if x > e.x + room { e.x = x - room + 4.0 * e.metrics.advance }
+    if e.wrap { return }
+    // All of a selection on one line, not only the caret at its end.
+    let (end, room) = (e.x_in_row(c.head), e.room())
+    let start = if c.start().line == c.head.line { e.x_in_row(c.start()) } else { end }
+    if start < e.x { e.x = std.f32.max(start - 4.0 * e.metrics.advance, 0.0) } else if end > e.x + room { e.x = end - room + 4.0 * e.metrics.advance }
 }
 
 /// Where the editor was in the window when it last heard of it.
@@ -470,6 +576,7 @@ pub fn Editor.origin(e: Editor) -> (f32, f32) { (e.origin_x, e.origin_y) }
 /// The caret for the Mac's input methods, in the window.
 pub fn Editor.ime_cursor(e: Editor) -> Option<ui.ImeCursor> {
     if !e.focused || e.read_only { return .None }
-    let y = (e.top_of(e.head.line) - e.y).to_f32() + row_of(e.wrap_of(e.head.line), e.head.at).to_f32() * e.metrics.line
-    .Some(ui.ImeCursor { x: e.origin_x + e.gutter() + TEXT_PAD + e.caret_x() - e.x, y: e.origin_y + y, w: 1.0, h: e.metrics.line, active: 1, ..ui.ImeCursor.inactive() })
+    let p = e.head()
+    let y = (e.caret_top(p) - e.y).to_f32()
+    .Some(ui.ImeCursor { x: e.origin_x + e.gutter() + TEXT_PAD + e.x_in_row(p) - e.x, y: e.origin_y + y, w: 1.0, h: e.metrics.line, active: 1, ..ui.ImeCursor.inactive() })
 }
