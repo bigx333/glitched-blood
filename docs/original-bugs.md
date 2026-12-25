@@ -207,7 +207,8 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** the new branch shows at once and the call's error is dropped. With changes in the way git refuses, and the thread goes on showing a branch it isn't on.
 - **Fix:** put the old branch back and show git's message.
 - **Repeat:** Change a file that differs between two branches, then pick the other branch in the menu.
-- **Status:** open
+- **Test:** "a branch git refuses goes back to the one the thread is on, with the reason" in `app/ui/composer/home_tests.blood`.
+- **Status:** 75981a7
 
 ### 25. A web page can open the Mac's files in the browser, and an agent can read them there
 - **Where:** `Opened` in `internal/ui/panes/preview.go:508`; `normalizeBrowserURL` at `:1137` lets `file://` and `about:` through.
@@ -276,4 +277,11 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Where:** `ToggleSkill` at `internal/daemon/store/settings_misc.go:546`.
 - **What happens:** it updates a row that such a skill doesn't have, and answers `not_found`. The app shows the skill as changed until the next load (23); the port takes the switch back and says so, but can't turn the skill off either.
 - **Fix:** store the skill first when it has no row.
+- **Status:** open
+
+### 35. A draft with two quotes in a row gains a blank line
+- **Where:** `internal/ui/blockedit/doc.go:422` (writing a draft's Markdown). The port does the same in `write_draft`, `app/richtext/draft/draft.blood`.
+- **What happens:** "Add to chat" twice puts `> one`, a blank line and `> two` in the draft. The editor reads the blank line as an empty line of prose and writes it back as two, so the message goes out with one more blank line than it was given. It happens once, doesn't grow, and looks the same when shown. The line is meant to keep prose after a quote out of it, and an empty line does that by itself; the code before it makes that exception for a code block that follows, but not for another quote.
+- **Fix:** don't write the extra line when the paragraph is empty and the next one is a quote. Reading then gives the same paragraphs back.
+- **Test:** "quotes go after the draft, each on its own" in `app/ui/composer/submit_tests.blood` holds what happens now.
 - **Status:** open
