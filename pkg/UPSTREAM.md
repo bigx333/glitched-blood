@@ -245,8 +245,8 @@ An overlay takes the focus with `cmds.focus`, and the caret with it: a `View.fie
 
 ### ui: what a node is to a screen reader
 
-- New: `ui/access_role.blood` (`View.role`, `View.splitter`), `ui/mac/a11y_role_mac.inc`, `ui/mac/a11y_table_mac.inc` (tables, their cells' places, headers and order), `ui/access_role_tests.blood`. The role travels in `A11yNode.reserved`; Linux keeps the role of what the node is made of.
-- Hook: `Mark.reads` in `ui/view.blood` and `ui/slab/memo.blood`; `build` and `speak` in `ui/a11y.blood`; `asBits` in `ui/mac/a11y_mac.m`. `View.skip_bare_groups` leaves boxes out that only place things (`Decl.skips_groups`, in `build`). VoiceOver's increment and decrement of a splitter or slider come as arrow keys, by `on_a11y_action` in `ui/mac/shell_mac.m`.
+- New: `ui/access_role.blood` (`View.role`, `View.splitter`), `ui/mac/a11y_role_mac.inc`, `ui/mac/a11y_table_mac.inc` (tables, their cells' places, headers and order; trees and their rows), `ui/access_role_tests.blood`. The role travels in `A11yNode.reserved`; Linux keeps the role of what the node is made of.
+- Hook: `Mark.reads` in `ui/view.blood` and `ui/slab/memo.blood`; `build` and `speak` in `ui/a11y.blood`; `asBits` in `ui/mac/a11y_mac.m`. `View.skip_bare_groups` leaves boxes out that only place things (`Decl.skips_groups`, in `build`), and has a control read as one thing: what takes no input in it is left out and names it (`reads_whole` and `holds_view` in `ui/access_role.blood`, `A11yOwnerFrame.whole`, `told_until` in `build`). Without it the tree is upstream's. Tests: `ui/access_whole_tests.blood`. An item of a tree has its level in `Sem.level`, which travels in `A11yNode.pad`; opening and closing it comes as the arrow keys Right and Left. VoiceOver's increment and decrement of a splitter or slider come as arrow keys, by `on_a11y_action` in `ui/mac/shell_mac.m`.
 
 ### ui: the ring around what the keyboard has reached
 

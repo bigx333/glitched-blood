@@ -79,7 +79,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @property (nonatomic, assign) uint32_t     posInSet;
 @property (nonatomic, assign) uint32_t     setSize;
 @property (nonatomic, assign) uint32_t     textBits, selFrom, selTo; // a11y_text_mac.inc
-@property (nonatomic, assign) uint32_t     asBits; // a11y_role_mac.inc
+@property (nonatomic, assign) uint32_t     asBits, level; // a11y_role_mac.inc
 @property (nonatomic, copy)   NSString    *labelText;
 @property (nonatomic, copy)   NSString    *valueText;
 @property (nonatomic, assign) NSUInteger   orderIndex;
@@ -251,15 +251,16 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 - (NSInteger)accessibilityIndex {
-    if (UI_A11Y_AS(self.asBits) == AS_ROW) {
-        NSUInteger at = [[self within:AS_TABLE].tableRows indexOfObjectIdenticalTo:self];
+    if (UI_A11Y_AS(self.asBits) == AS_ROW || UI_A11Y_AS(self.asBits) == AS_TREE_ITEM) {
+        NSArray *rows = self.treeRows ?: [self within:AS_TABLE].tableRows;
+        NSUInteger at = rows ? [rows indexOfObjectIdenticalTo:self] : NSNotFound;
         return at == NSNotFound ? 0 : (NSInteger)at;
     }
     return self.posInSet > 0u ? (NSInteger)(self.posInSet - 1u) : 0;
 }
 
 - (NSInteger)accessibilityRowCount {
-    if (UI_A11Y_AS(self.asBits) == AS_TABLE) return (NSInteger)self.tableRows.count;
+    if (self.hasRows) return (NSInteger)self.tableRows.count;
     if (self.roleRaw == UI_A11Y_ROLE_LIST && self.childList.count > 0) {
         for (UiA11yElement *child in self.childList) {
             if (child.setSize > 0u) return (NSInteger)child.setSize;
@@ -303,6 +304,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 // Only what can be stepped says so.
 - (BOOL)isAccessibilitySelectorAllowed:(SEL)selector {
     if (selector == @selector(accessibilityPerformIncrement) || selector == @selector(accessibilityPerformDecrement)) return as_steps(self.asBits);
+    if (selector == @selector(setAccessibilityDisclosed:)) return self.opens;
     return [super isAccessibilitySelectorAllowed:selector];
 }
 
@@ -755,6 +757,7 @@ bool ui_mac_a11y_update(
             }
             el.textBits = text_bits;
             el.asBits = n->role == UI_A11Y_ROLE_TEXT_FIELD ? 0u : n->reserved;
+            el.level = n->pad;
             el.posInSet = text_bits ? 0u : n->pos_in_set;
             el.setSize = text_bits ? 0u : n->set_size;
             el.labelText = next_label;

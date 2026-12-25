@@ -125,6 +125,8 @@
 #define UI_A11Y_ROLE_SWITCH      9u
 #define UI_A11Y_ROLE_DIALOG      10u
 #define UI_A11Y_ROLE_EMBED       11u
+// UiA11yNode.pad is how deep an item of a tree is, from 1, and 0 for all else (Glitched Nova addition, see
+// pkg/UPSTREAM.md).
 // UiA11yNode.flags bits matching pkg/ui/a11y.blood's CHECKED/EXPANDED/SELECTED/DISABLED/SELECTABLE/READ_ONLY.
 #define UI_A11Y_FLAG_CHECKED  1u
 #define UI_A11Y_FLAG_EXPANDED 2u

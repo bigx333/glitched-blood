@@ -4,7 +4,8 @@
 #define UI_A11Y_AS_LEVEL(bits) (((bits) >> 13) & 7u)
 
 enum { AS_NONE, AS_SPLITTER, AS_LINK, AS_HEADING, AS_TAB, AS_TAB_LIST, AS_IMAGE, AS_MENU, AS_MENU_ITEM, AS_CHECK_BOX, AS_RADIO, AS_SLIDER,
-       AS_PROGRESS, AS_LIST, AS_LIST_ITEM, AS_SEPARATOR, AS_POP_UP_BUTTON, AS_GROUP, AS_TEXT, AS_TABLE, AS_ROW, AS_CELL, AS_COLUMN_HEADER };
+       AS_PROGRESS, AS_LIST, AS_LIST_ITEM, AS_SEPARATOR, AS_POP_UP_BUTTON, AS_GROUP, AS_TEXT, AS_TABLE, AS_ROW, AS_CELL, AS_COLUMN_HEADER,
+       AS_TREE, AS_TREE_ITEM, AS_BUTTON, AS_SWITCH, AS_METER, AS_COLOR_WELL };
 
 static NSAccessibilityRole as_role(uint32_t bits) {
     switch (UI_A11Y_AS(bits)) {
@@ -26,12 +27,20 @@ static NSAccessibilityRole as_role(uint32_t bits) {
     case AS_TABLE:         return NSAccessibilityTableRole;
     case AS_ROW:           return NSAccessibilityRowRole;
     case AS_CELL: case AS_COLUMN_HEADER: return NSAccessibilityCellRole;
+    case AS_TREE:          return NSAccessibilityOutlineRole;
+    case AS_TREE_ITEM:     return NSAccessibilityRowRole;
+    case AS_BUTTON:        return NSAccessibilityButtonRole;
+    case AS_SWITCH:        return NSAccessibilityCheckBoxRole;
+    case AS_METER:         return NSAccessibilityLevelIndicatorRole;
+    case AS_COLOR_WELL:    return NSAccessibilityColorWellRole;
     default: return nil;
     }
 }
 
 static NSAccessibilitySubrole as_subrole(uint32_t bits) {
     if (UI_A11Y_AS(bits) == AS_ROW) return NSAccessibilityTableRowSubrole;
+    if (UI_A11Y_AS(bits) == AS_TREE_ITEM) return NSAccessibilityOutlineRowSubrole;
+    if (UI_A11Y_AS(bits) == AS_SWITCH) return NSAccessibilitySwitchSubrole;
     return UI_A11Y_AS(bits) == AS_TAB ? NSAccessibilityTabButtonSubrole : nil;
 }
 
@@ -49,7 +58,7 @@ static NSString *as_description(uint32_t bits) {
 static BOOL as_value(uint32_t bits, uint32_t flags, id *value) {
     switch (UI_A11Y_AS(bits)) {
     case AS_HEADING:   *value = @(UI_A11Y_AS_LEVEL(bits)); return YES;
-    case AS_CHECK_BOX: *value = (flags & UI_A11Y_FLAG_CHECKED) ? @1 : @0; return YES;
+    case AS_CHECK_BOX: case AS_SWITCH: *value = (flags & UI_A11Y_FLAG_CHECKED) ? @1 : @0; return YES;
     case AS_TAB: case AS_RADIO: *value = (flags & (UI_A11Y_FLAG_SELECTED | UI_A11Y_FLAG_CHECKED)) ? @1 : @0; return YES;
     default: return NO;
     }

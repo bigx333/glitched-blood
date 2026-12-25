@@ -1,4 +1,4 @@
-// Tables of View.role for VoiceOver (Glitched Nova addition, see pkg/UPSTREAM.md and ui/access_role.blood), told
+// Tables and trees of View.role for VoiceOver (Glitched Nova addition, see pkg/UPSTREAM.md and ui/access_role.blood), told
 // as MyGo tells them. Included by a11y_mac.m in UiA11yElement's implementation.
 
 static bool as_cell(uint32_t bits) { return UI_A11Y_AS(bits) == AS_CELL || UI_A11Y_AS(bits) == AS_COLUMN_HEADER; }
@@ -11,9 +11,13 @@ static bool as_cell(uint32_t bits) { return UI_A11Y_AS(bits) == AS_CELL || UI_A1
 
 - (NSArray<UiA11yElement *> *)tableRows {
     NSMutableArray *rows = [NSMutableArray array];
-    if (UI_A11Y_AS(self.asBits) == AS_TABLE) for (UiA11yElement *c in self.childList) if (UI_A11Y_AS(c.asBits) == AS_ROW) [rows addObject:c];
+    uint32_t as = UI_A11Y_AS(self.asBits), row = as == AS_TABLE ? AS_ROW : as == AS_TREE ? AS_TREE_ITEM : AS_NONE;
+    if (row != AS_NONE) for (UiA11yElement *c in self.childList) if (UI_A11Y_AS(c.asBits) == row) [rows addObject:c];
     return rows;
 }
+
+// The rows of the tree an item is in.
+- (NSArray<UiA11yElement *> *)treeRows { return UI_A11Y_AS(self.asBits) == AS_TREE_ITEM ? [self within:AS_TREE].tableRows : nil; }
 
 - (NSArray<UiA11yElement *> *)rowCells {
     NSMutableArray *cells = [NSMutableArray array];
@@ -31,8 +35,47 @@ static bool as_cell(uint32_t bits) { return UI_A11Y_AS(bits) == AS_CELL || UI_A1
     return @[];
 }
 
-- (NSArray *)accessibilityRows { return UI_A11Y_AS(self.asBits) == AS_TABLE ? self.tableRows : [super accessibilityRows]; }
-- (NSArray *)accessibilityVisibleRows { return UI_A11Y_AS(self.asBits) == AS_TABLE ? self.tableRows : [super accessibilityVisibleRows]; }
+- (bool)hasRows { return UI_A11Y_AS(self.asBits) == AS_TABLE || UI_A11Y_AS(self.asBits) == AS_TREE; }
+- (NSArray *)accessibilityRows { return self.hasRows ? self.tableRows : [super accessibilityRows]; }
+- (NSArray *)accessibilityVisibleRows { return self.hasRows ? self.tableRows : [super accessibilityVisibleRows]; }
+
+- (NSArray *)accessibilitySelectedRows {
+    if (!self.hasRows) return [super accessibilitySelectedRows];
+    NSMutableArray *chosen = [NSMutableArray array];
+    for (UiA11yElement *row in self.tableRows) if (row.isAccessibilitySelected) [chosen addObject:row];
+    return chosen;
+}
+
+// How deep an item of a tree is, from 0.
+- (NSInteger)accessibilityDisclosureLevel { return self.level > 0u ? (NSInteger)self.level - 1 : 0; }
+- (BOOL)isAccessibilityDisclosed { return UI_A11Y_AS(self.asBits) == AS_TREE_ITEM && (self.flagsRaw & UI_A11Y_FLAG_EXPANDED) != 0u; }
+- (bool)opens { return UI_A11Y_AS(self.asBits) == AS_TREE_ITEM && UI_A11Y_AS_LEVEL(self.asBits) == 1u && (self.flagsRaw & UI_A11Y_FLAG_DISABLED) == 0u; }
+
+// VoiceOver opens and closes an item: the arrow key that does the same.
+- (void)setAccessibilityDisclosed:(BOOL)open {
+    UiA11yStore *st = self.store;
+    if (!st || !self.opens || open == self.isAccessibilityDisclosed) return;
+    [st emitAction:UI_A11Y_ACT_FOCUS nodeId:self.nodeId];
+    [st emitAction:open ? 0xF703u : 0xF702u nodeId:self.nodeId];
+}
+
+// The item it's in: the last one before it that is less deep.
+- (id)accessibilityDisclosedByRow {
+    NSArray<UiA11yElement *> *rows = self.treeRows;
+    NSUInteger at = rows ? [rows indexOfObjectIdenticalTo:self] : NSNotFound;
+    if (at == NSNotFound) return nil;
+    while (at-- > 0) if (rows[at].level < self.level) return rows[at];
+    return nil;
+}
+
+// The items in it, without those deeper still.
+- (id)accessibilityDisclosedRows {
+    NSMutableArray *in = [NSMutableArray array];
+    NSArray<UiA11yElement *> *rows = self.treeRows;
+    NSUInteger at = rows ? [rows indexOfObjectIdenticalTo:self] : NSNotFound;
+    if (at != NSNotFound) for (NSUInteger i = at + 1; i < rows.count && rows[i].level > self.level; i++) if (rows[i].level == self.level + 1u) [in addObject:rows[i]];
+    return in;
+}
 
 - (NSInteger)accessibilityColumnCount {
     NSUInteger most = 0;
@@ -77,11 +120,18 @@ static bool as_cell(uint32_t bits) { return UI_A11Y_AS(bits) == AS_CELL || UI_A1
     case AS_CELL:          return [names arrayByAddingObjectsFromArray:@[ @"AXRowIndexRange", @"AXColumnIndexRange", @"AXColumnHeaderUIElements" ]];
     case AS_COLUMN_HEADER: return [names arrayByAddingObjectsFromArray:@[ @"AXRowIndexRange", @"AXColumnIndexRange", @"AXSortDirection" ]];
     case AS_TABLE:         return [names arrayByAddingObject:@"AXColumnHeaderUIElements"];
+    case AS_TREE_ITEM:     return [names arrayByAddingObjectsFromArray:@[ @"AXDisclosing", @"AXDisclosureLevel", @"AXDisclosedByRow", @"AXDisclosedRows" ]];
     default:               return names;
     }
 }
 
 - (id)accessibilityAttributeValue:(NSAccessibilityAttributeName)name {
+    if (UI_A11Y_AS(self.asBits) == AS_TREE_ITEM) {
+        if ([name isEqualToString:@"AXDisclosing"]) return @(self.isAccessibilityDisclosed);
+        if ([name isEqualToString:@"AXDisclosureLevel"]) return @(self.accessibilityDisclosureLevel);
+        if ([name isEqualToString:@"AXDisclosedByRow"]) return self.accessibilityDisclosedByRow;
+        if ([name isEqualToString:@"AXDisclosedRows"]) return self.accessibilityDisclosedRows;
+    }
     if (as_cell(self.asBits) || UI_A11Y_AS(self.asBits) == AS_TABLE) {
         bool row = [name isEqualToString:@"AXRowIndexRange"];
         if (row || [name isEqualToString:@"AXColumnIndexRange"]) {
