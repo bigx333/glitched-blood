@@ -211,6 +211,11 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - New: `ui/mac/edit_mac.inc`. A click on an item of the Edit menu reaches fields the engine draws as the item's keys, and ⌥⇧⌘V pastes in them. Upstream's menu does nothing there. `app_role_item` in `ui/mac/app_mac.inc` has MyGo's items.
 - Hook: `edit_mods` where the poll loop in `ui/mac/shell_mac.m` reads a key's modifiers.
 
+### ui: Tab goes to what is scrolled out of view
+
+- New: `ui/tab_reveal.blood`, `ui/tab_reveal_tests.blood`. Tab stops at every declared control that a `View.scroll`, a list or a box with `View.scrolled` clips, and those bring it into view. Upstream stops only at what shows, and scrolls nothing. A focus that shows no more goes on from its place, where upstream starts over.
+- Hook: `own_key` and `next_reveal` in `ui/step.blood`, `Ephemera.reveals` in `ui/routing/ephemera.blood`; `scrolled_of`, `is_disabled_node` and `laid_scroll_range` are no longer private.
+
 ### ui: how a surface leaves
 
 - New: `ui/slab/exit.blood` (`Style.exit`: scale, offset and a curve of its own for a node with `fade_exit` and all that's in it), `ui/exit_tests.blood`. Upstream only fades what leaves, in the entrance's time.
