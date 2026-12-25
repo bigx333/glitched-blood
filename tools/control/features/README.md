@@ -12,6 +12,7 @@ Each `.md` describes an area in four parts: `Sub-features`, `How to get to it (u
 | [Drive and memory](drive-memory.md) | `drive.py` |
 | [Issues, pull requests, automations](issues.md) | `pages.py` |
 | [Daemon, CLI and MCP](daemon-cli-and-mcp.md) | `daemon.py` |
+| Long lists | `lists.py`: each page's list scrolls by the keys, with the focus on a row and under the pointer; Drive's file tree keeps its own |
 | Menu bar and shortcuts | `keyboard.py`: what the menu's shortcuts do, and where the focus is afterwards |
 | The picture | `picture.py`: what the tree names is also drawn, dark and light |
 
