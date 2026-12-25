@@ -193,6 +193,13 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 
 - New: `ui/mac/font_weight_mac.inc`, `ui/font_weight_tests.blood`. `file_desc` in `ui/mac/metal_mac.m` takes the weight and picks the nearest face in the file, for drawing and measuring. Upstream takes the first face, whatever its weight.
 
+### ui: a field's caret when the app gives the focus back
+
+An overlay takes the focus with `cmds.focus`, and the caret with it: a `View.field` then started again at the last change of its text.
+
+- New: `ui/field_return.blood` (`note_left_field`, `place_field_back`), `ui/field_return_tests.blood`.
+- Hooks: `left_fields` and `left_next` in `ui/routing/ephemera.blood`; `clear_focus_state` in `ui/routing/authority.blood`; in `ui/step.blood` `Effect.Focus` in `run_effect`, `activate_confirmed_focus` and `resolve_pending_focus`. A focus that Tab or a press brings is as before.
+
 ### ui: whether the focus is in a part of the window
 
 - New: `ui/focus_within.blood` (`View.on_focus_within`), `ui/focus_within_tests.blood`. `SizeDriver` in `ui/size.blood` runs its messages after those of `View.on_size`, told apart by `Told.request`.
