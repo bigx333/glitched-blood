@@ -18,6 +18,16 @@ They refused IPv6 addresses; the reactor already dialed them, after the IPv4 one
 - New: `http/h1/dial_race.blood` (`fetch_families`, `fetch_dial_both`), `http/ipv6_tests.blood`.
 - Hooks: `http/h1/fetch.blood` (`fetch_ip_addr`, `fetch_dial_one`, `fetch_remaining_dialable`, the start of `fetch_dial`, which now needs `std.sys.Poll`) and `http/h1/stream_client.blood` (`stream_dial_addrs`). `FetchError.UnsupportedAddress` stays, unused. Tests: `http/fetch_tests.blood`. Docs: `http/README.md`.
 
+### http: proxies
+
+Without them, servers behind a company's proxy can't be reached. The rules are those of Go's `http.ProxyFromEnvironment`; nothing changes for a program that doesn't provide `http.ProxiedBy`.
+
+- New: `http/h1/proxy.blood` (`Proxy`, `ProxyRules`, the layer `ProxiedBy`, the `CONNECT` exchange, `fetch_proxy`, `fetch_route`, `proxy_head`), `http/proxy_tests.blood`, whose tables are the answers of Go's `httpproxy`.
+- Hook, `http/h1/fetch.blood`: the operation `HostLookup.proxy` (its default answers none) and `FetchError.Proxy`, which `http/client/live.blood` and `http/app/testkit.blood` match. Layers that wrap a lookup forward it with `..`: `http/host_lookup_cached.blood`, `PreResolvedLookup` in `http/h1/egress_reactor.blood`.
+- Hook, the clients: each asks `fetch_proxy`, passes the answer to what writes the request and dials, and takes addresses from `fetch_route` instead of `fetch_addresses`. `http/h1/fetch.blood` (`socket_dial` opens the tunnel), `http/h1/pool.blood`, `http/h1/stream_client.blood` (`stream_open_tunnel`), `http/h2/socket.blood`, `http/client/ws_client.blood`.
+- Hook, the reactor: `PreparedOpen.proxy`, `ClientSlot.proxy` and the phase `Tunneling` between `Connecting` and `TlsHandshake` (`step_tunnel`; `begin_tls` is the second half of `begin_connected`) in `http/h1/outbound_reactor.blood`; `reactor_prepare_attempt` and `batch_dns_host` in `http/h1/egress_reactor.blood`.
+- Missing: proxies reached over TLS or SOCKS5, which Go can use.
+
 ### ui: right and middle mouse buttons (macOS)
 
 - New: `ui/context.blood` (`View.on_context`, `View.on_middle_click`), `ui/context_tests.blood`, `ui/mac/pointer_mac.inc`, `ui/mac/nova_smoke_mac.m`, `ui/nova_mac_tests.blood`.

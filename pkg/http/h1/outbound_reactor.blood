@@ -123,6 +123,8 @@ pub struct PreparedOpen {
     priv addrs: Vec<std.sys.IpAddr>,
     priv roots: Option<std.sync.Shared<tls.TrustStore>>,
     priv roots_digest: [u8; 32],
+    /// Whose `addrs` they are, when the request goes through one.
+    priv proxy: Option<Proxy> = Option.None,
 }
 
 priv fn PreparedOpen.make(
@@ -175,11 +177,11 @@ priv fn prepared_open_refresh_addrs(
         let parsed: Url = client_fetch_parse_url(method, prep.url_text)?
         defer std.text.zeroize(mut parsed.target)
         let raw_addrs: Vec<str> = try {
-            fetch_addresses(allow_priv, parsed)?
+            fetch_route(allow_priv, parsed, prep.proxy)?
         } catch {
             err => fail map_fetch_error_for(method, prep.url_text, err),
         }
-        reactor_extract_addrs(method, prep.url_text, allow_priv, parsed.host, raw_addrs)?
+        reactor_extract_addrs(method, prep.url_text, allow_priv || prep.proxy is .Some(_), parsed.host, raw_addrs)?
     } catch {
         err => {
             prep.zeroize()
@@ -200,7 +202,7 @@ priv fn PreparedOpen.install(
     let PreparedOpen {
         method, url_text, secure, allow_http: _, allow_private_ips, origin, port, server_name,
         head_bytes, body, deferred_body, keep_alive_req, skip_pool_checkout, timeout,
-        connect_dl: _, total_dl: _, addrs, roots, roots_digest,
+        connect_dl: _, total_dl: _, addrs, roots, roots_digest, proxy,
     } = move prep
     let empty_body: bool = body.len() == 0u64
     s.method = method
@@ -225,6 +227,7 @@ priv fn PreparedOpen.install(
     s.headers_ns = Option.None
     s.total_ns = total_ns
     s.addrs = addrs
+    s.proxy = proxy
     let old_roots = std.mem.replace<Option<std.sync.Shared<tls.TrustStore>>>(mut s.roots, move roots)
     reactor_release_shared_roots(move old_roots)
     s.roots_digest = roots_digest
@@ -252,6 +255,8 @@ priv enum ClientSlotPhase {
     Free,
     Queued,
     Connecting { fd: std.os.Fd, addr_idx: u64 },
+    /// The proxy is asked for a connection to the server.
+    Tunneling { fd: std.os.Fd, tunnel: Tunnel },
     TlsHandshake { hs: tls.io.Handshake },
     SendingHead { transport: LiveTransport, head_sent: u64, body_sent: u64, deferred_body: bool },
     ExpectContinue { transport: LiveTransport, continue_at_ns: u64 },
@@ -289,6 +294,7 @@ priv struct ClientSlot {
     total_ns: Option<u64>,
     deadline: Option<SlotDeadline>,
     addrs: Vec<std.sys.IpAddr>,
+    proxy: Option<Proxy> = Option.None,
     roots: Option<std.sync.Shared<tls.TrustStore>>,
     roots_digest: [u8; 32],
     scan: u64,
@@ -420,12 +426,13 @@ pub fn ClientReactorConfig.prepare_request(
     move req: ClientRequest,
     move roots: Option<tls.TrustStore>,
     raw_addrs: Vec<str>,
+    proxy: Option<http.Proxy> = Option.None,
 ) -> PreparedOpen fails { ClientError } {
     let shared: Option<std.sync.Shared<tls.TrustStore>> = match move roots {
         .Some(store) => Option.Some(std.sync.Shared.new<tls.TrustStore>(move store))
         .None => Option.None
     }
-    config.prepare_request_shared(move req, move shared, raw_addrs)?
+    config.prepare_request_shared(move req, move shared, raw_addrs, proxy)?
 }
 
 /// Shared-root variant used by the reactor's cache; public preparation wraps owned roots above.
@@ -434,8 +441,9 @@ pub fn ClientReactorConfig.prepare_request_shared(
     move req: ClientRequest,
     move roots: Option<std.sync.Shared<tls.TrustStore>>,
     raw_addrs: Vec<str>,
+    proxy: Option<http.Proxy> = Option.None,
 ) -> PreparedOpen fails { ClientError } {
-    let out = try config.prepare_request_shared_inner(move req, roots, raw_addrs)
+    let out = try config.prepare_request_shared_inner(move req, roots, raw_addrs, proxy)
     reactor_release_shared_roots(move roots)
     out?
 }
@@ -445,6 +453,7 @@ priv fn ClientReactorConfig.prepare_request_shared_inner(
     move req: ClientRequest,
     roots: Option<std.sync.Shared<tls.TrustStore>>,
     raw_addrs: Vec<str>,
+    proxy: Option<Proxy>,
 ) -> PreparedOpen fails { ClientError } {
     defer client_request_zeroize(mut req)
     let method: Method = req.method
@@ -468,9 +477,10 @@ priv fn ClientReactorConfig.prepare_request_shared_inner(
         http.BadUrl { url: bad } => fail map_fetch_error_for(method, url, FetchError.BadUrl { url: bad }),
     }
     defer std.text.zeroize(mut head_str)
+    proxy_head(proxy, parsed, mut head_str)
     let deferred_body: bool = defer_bytes(headers_str, req.body) > 0u64
     let secure: bool = parsed.scheme is http.Scheme.Https
-    let addrs: Vec<std.sys.IpAddr> = reactor_extract_addrs(method, url, config.allow_private_ips, parsed.host, raw_addrs)?
+    let addrs: Vec<std.sys.IpAddr> = reactor_extract_addrs(method, url, config.allow_private_ips || proxy is .Some(_), parsed.host, raw_addrs)?
     let (checked_roots, roots_digest): (Option<std.sync.Shared<tls.TrustStore>>, [u8; 32]) = if secure {
         match roots {
             .Some(store) => {
@@ -492,11 +502,13 @@ priv fn ClientReactorConfig.prepare_request_shared_inner(
     let port: u16 = fetch_port(parsed)
     let timeout: ClientTimeout = req.timeout
     let body: ClientBody = std.mem.replace<ClientBody>(mut req.body, ClientBody.Empty)
-    PreparedOpen.make(
+    let prep = PreparedOpen.make(
         method, move url, secure, config.allow_http, config.allow_private_ips, move orig, port,
         move server_name, move head_bytes, move body, deferred_body, keep_alive_req, timeout,
         move addrs, move checked_roots, roots_digest,
     )
+    prep.proxy = proxy.clone()
+    prep
 }
 
 /// Resolves `req`'s host via `http.HostLookup` (with full `ClientFetch` SSRF parity) and returns
@@ -508,7 +520,7 @@ pub fn ClientReactorConfig.resolve_request(
 ) -> PreparedOpen needs { http.HostLookup } fails { ClientError } {
     let method: Method = req.method
     let url: str = req.url.clone()
-    let raw_addrs: Vec<str> = try {
+    let (raw_addrs, proxy): (Vec<str>, Option<Proxy>) = try {
         let parsed: Url = client_fetch_parse_url(method, url)?
         if parsed.scheme is http.Scheme.Http && !config.allow_http {
             fail ClientError.Request { method, url, kind: RequestError.Insecure }
@@ -517,7 +529,8 @@ pub fn ClientReactorConfig.resolve_request(
             fail map_fetch_error_for(method, url, FetchError.BadUrl { url: url.clone() })
         }
         try {
-            fetch_addresses(config.allow_private_ips, parsed)?
+            let proxy = fetch_proxy(parsed)?
+            (fetch_route(config.allow_private_ips, parsed, proxy)?, proxy)
         } catch {
             err => fail map_fetch_error_for(method, url, err),
         }
@@ -527,7 +540,7 @@ pub fn ClientReactorConfig.resolve_request(
             fail err
         },
     }
-    config.prepare_request(move req, move roots, raw_addrs)?
+    config.prepare_request(move req, move roots, raw_addrs, proxy)?
 }
 
 priv fn client_state_open_shared(config: ClientReactorConfig, token_mask: u64) -> ClientReactorState {
@@ -789,6 +802,7 @@ priv fn reactor_abort_phase_no_poll(move p: ClientSlotPhase) needs { std.sys.Net
         ClientSlotPhase.Free | ClientSlotPhase.Queued => (),
         ClientSlotPhase.BodyDone { pending_err, .. } => reactor_wipe_pending_err(move pending_err),
         ClientSlotPhase.Connecting { fd, .. } => std.sys.Net.close_quiet(move fd),
+        ClientSlotPhase.Tunneling { fd, .. } => std.sys.Net.close_quiet(move fd),
         ClientSlotPhase.TlsHandshake { hs } => hs.close(),
         ClientSlotPhase.SendingHead { transport, .. } => reactor_abort_transport(move transport),
         ClientSlotPhase.ExpectContinue { transport, .. } => reactor_abort_transport(move transport),
@@ -1003,6 +1017,7 @@ priv fn release_slot(mut c: ClientReactorState, slot: u64) {
     c.slots[slot].origin = ""
     c.slots[slot].server_name = Option.None
     c.slots[slot].addrs = []
+    c.slots[slot].proxy = Option.None
     c.slots[slot].roots_digest = [0u8; 32]
     c.slots[slot].secure = false
     c.slots[slot].allow_private_ips = false
@@ -1115,6 +1130,7 @@ priv fn fail_open_fetch(mut c: ClientReactorState, slot: u64, err: FetchError) {
                 addrs: move addrs,
                 roots: move roots,
                 roots_digest: c.slots[slot].roots_digest,
+                proxy: c.slots[slot].proxy.clone(),
             }
             c.stale_opens.push(StalePreparedOpen {
                 slot: slot.to_u32(),
@@ -1558,6 +1574,12 @@ priv fn cancel_slot_inner(mut c: ClientReactorState, mut poll: std.sys.Poller, s
             fail_open_err(mut c, slot, reactor_cancelled_err(method, url), false)
             true
         },
+        ClientSlotPhase.Tunneling { fd, .. } => {
+            unwatch_slot_fd(mut c, mut poll, slot, fd.borrow())
+            std.sys.Net.close_quiet(move fd)
+            fail_open_err(mut c, slot, reactor_cancelled_err(method, url), false)
+            true
+        },
         ClientSlotPhase.TlsHandshake { hs } => {
             unwatch_slot_fd(mut c, mut poll, slot, hs.borrow_fd())
             hs.close()
@@ -1743,6 +1765,10 @@ priv fn client_state_shutdown_shared(move c: ClientReactorState, mut poll: std.s
                 unwatch_slot_fd(mut c, mut poll, i, fd.borrow())
                 std.sys.Net.close_quiet(move fd)
             },
+            ClientSlotPhase.Tunneling { fd, .. } => {
+                unwatch_slot_fd(mut c, mut poll, i, fd.borrow())
+                std.sys.Net.close_quiet(move fd)
+            },
             ClientSlotPhase.TlsHandshake { hs } => {
                 unwatch_slot_fd(mut c, mut poll, i, hs.borrow_fd())
                 hs.close()
@@ -1829,7 +1855,7 @@ priv fn dial_from_index(
     let conn_ns: Option<u64> = c.slots[slot].connect_ns
     let total_ns: Option<u64> = c.slots[slot].total_ns
     let dl: Option<SlotDeadline> = reactor_open_deadline(conn_ns, total_ns)
-    let port: u16 = c.slots[slot].port
+    let port: u16 = match c.slots[slot].proxy { .Some(p) => p.port, .None => c.slots[slot].port }
     let idx: u64 = start_idx
     let last_err: Option<std.sys.IoError> = first_err.clone()
     while idx < c.slots[slot].addrs.len() {
@@ -1902,6 +1928,47 @@ priv fn begin_connected(mut c: ClientReactorState, mut poll: std.sys.Poller, slo
         return
     }
     arm_slot_deadline(mut c, slot, open_dl)
+    let url: Url = Url { scheme: .Https, host: reactor_slot_host(c, slot), port: c.slots[slot].port, target: "/" }
+    if fetch_tunnel(c.slots[slot].proxy, url) is .Some(t) {
+        step_tunnel(mut c, mut poll, slot, move fd, t.clone(), now_ns)
+        return
+    }
+    begin_tls(mut c, mut poll, slot, move fd, now_ns)
+}
+
+/// The host of a slot's origin, `https://host[:port]`.
+priv fn reactor_slot_host(c: ClientReactorState, slot: u64) -> str from {} {
+    let origin: str = c.slots[slot].origin.clone()
+    let (host, _port) = proxy_split_port(origin[(origin.find("://") ?? 0) + 3..origin.len].clone())
+    host
+}
+
+/// Goes on with the `CONNECT` exchange, then to TLS with the server.
+priv fn step_tunnel(mut c: ClientReactorState, mut poll: std.sys.Poller, slot: u64, move fd: std.os.Fd, move tunnel: Tunnel, now_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    unwatch_slot_fd(mut c, mut poll, slot, fd.borrow())
+    let t = tunnel
+    match try tunnel_step(mut t, fd) {
+        .Ok(TunnelStep.Open) => begin_tls(mut c, mut poll, slot, move fd, now_ns),
+        .Ok(step) => {
+            let want: std.sys.Interest = if step is .Write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+            if !watch_slot_fd(mut c, mut poll, slot, fd.borrow(), want) {
+                std.sys.Net.close_quiet(move fd)
+                fail_open_fetch(mut c, slot, FetchError.Network { err: std.sys.io_of(std.os.EIO, "poll register") })
+                return
+            }
+            put_slot_phase(mut c, slot, ClientSlotPhase.Tunneling { fd, tunnel: t })
+        },
+        .Err(err) => {
+            t.out.zeroize()
+            std.sys.Net.close_quiet(move fd)
+            fail_open_fetch(mut c, slot, err)
+        },
+    }
+}
+
+priv fn begin_tls(mut c: ClientReactorState, mut poll: std.sys.Poller, slot: u64, move fd: std.os.Fd, now_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let seed_res: Result<[u8; 32], FetchError> = try { Result.Ok(fetch_seed()?) } catch { err => Result.Err(err) }
     let seed: [u8; 32] = match seed_res {
         .Ok(s) => s,
@@ -2769,6 +2836,13 @@ priv fn on_slot_event(mut c: ClientReactorState, mut poll: std.sys.Poller, slot:
                 },
             }
         },
+        ClientSlotPhase.Tunneling { fd, tunnel } => {
+            if !ev.readable && !ev.writable && !ev.error && !ev.hangup {
+                put_slot_phase(mut c, slot, ClientSlotPhase.Tunneling { fd, tunnel })
+                return
+            }
+            step_tunnel(mut c, mut poll, slot, move fd, move tunnel, now_ns)
+        },
         ClientSlotPhase.TlsHandshake { hs } => {
             if !ev.readable && !ev.writable && !ev.error && !ev.hangup {
                 put_slot_phase(mut c, slot, ClientSlotPhase.TlsHandshake { hs })
@@ -2933,6 +3007,11 @@ priv fn on_slot_timer(mut c: ClientReactorState, mut poll: std.sys.Poller, slot:
                 let err_phase: TimeoutPhase = expired ?? timeout_phase
                 fail_open_err(mut c, slot, reactor_timeout_err(method, url, err_phase), false)
             }
+        },
+        ClientSlotPhase.Tunneling { fd, .. } => {
+            unwatch_slot_fd(mut c, mut poll, slot, fd.borrow())
+            std.sys.Net.close_quiet(move fd)
+            fail_open_err(mut c, slot, reactor_timeout_err(method, url, timeout_phase), false)
         },
         ClientSlotPhase.TlsHandshake { hs } => {
             unwatch_slot_fd(mut c, mut poll, slot, hs.borrow_fd())

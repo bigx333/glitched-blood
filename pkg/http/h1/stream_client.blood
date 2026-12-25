@@ -738,7 +738,7 @@ priv fn stream_transport_read(
     }
 }
 
-priv fn stream_format_request(req: ClientRequest, parsed: Url, default_accept: str) -> std.bytes.Bytes fails { ClientError } {
+priv fn stream_format_request(req: ClientRequest, parsed: Url, default_accept: str, proxy: Option<Proxy> = .None) -> std.bytes.Bytes fails { ClientError } {
     let headers: str = client_fetch_headers_str(req)?
     defer std.text.zeroize(mut headers)
     let body_len: u64 = req.body.len()
@@ -748,6 +748,7 @@ priv fn stream_format_request(req: ClientRequest, parsed: Url, default_accept: s
         http.BadUrl { url: bad } => fail stream_req_err(req.method, req.url, RequestError.InvalidUrl { detail: "bad request: $bad" }),
     }
     defer std.text.zeroize(mut head)
+    proxy_head(proxy, parsed, mut head)
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head.len + body_len)
     out.push_str(head)
     match req.body {
@@ -1047,6 +1048,25 @@ priv fn stream_dial_addrs(
     }
 }
 
+/// Has the proxy at the other end of `fd` connect to the server, and gives `fd` back, blocking as it was.
+priv fn stream_open_tunnel(move t: Tunnel, move fd: std.os.Fd, deadline: Option<StreamDeadline>, cancel: Option<std.tasks.CancelToken>, method: Method, url: str) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ClientError } {
+    let until: u64 = match deadline { .Some(d) => d.at_ns, .None => read_deadline(std.sys.Clock.now(), CLIENT_FETCH_NO_TIMEOUT_MS) }
+    let (sock, poll): (std.os.Fd, std.sys.Poller) = try { prepare_socket(move fd)? } catch { err => fail map_fetch_error_for(method, url, err) }
+    let failed: Option<FetchError> = try {
+        tunnel_open(mut t, sock, mut poll, until, { => (try stream_check_cancel(cancel, method, url)) is .Err(_) })?
+        .None
+    } catch { err => .Some(err) }
+    fetch_close_poll(mut poll)
+    if failed is .None && (try std.sys.Net.set_nonblocking(sock, false)) is .Err(err) { failed = .Some(FetchError.Network { err: err.clone() }) }
+    if failed is .Some(err) {
+        std.sys.Net.close_quiet(move sock)
+        if err is FetchError.Timeout {} { fail stream_req_err(method, url, RequestError.Timeout { phase: match deadline { .Some(d) => d.phase, .None => TimeoutPhase.Connect } }) }
+        fail map_fetch_error_for(method, url, err)
+    }
+    sock
+}
+
 priv fn stream_open_inner(
     req: ClientRequest,
     cfg: StreamConfig,
@@ -1067,12 +1087,13 @@ priv fn stream_open_inner(
     }
     let _valid_host: tls.ServerName = fetch_valid_host(parsed.host)
         ?? fail stream_req_err(req.method, req.url, RequestError.InvalidUrl { detail: "invalid host: ${parsed.host}" })
-    let wire_req: std.bytes.Bytes = stream_format_request(req, parsed, default_accept)?
+    let proxy: Option<Proxy> = try { fetch_proxy(parsed)? } catch { err => fail map_fetch_error_for(req.method, req.url, err) }
+    let wire_req: std.bytes.Bytes = stream_format_request(req, parsed, default_accept, proxy)?
     defer wire_req.zeroize()
     stream_check_cancel(cancel, req.method, req.url)?
     let _ = stream_remaining_ms(connect_deadline, req.method, req.url)?
     let addrs: Vec<str> = try {
-        fetch_addresses(cfg.allow_private_ips, parsed)?
+        fetch_route(cfg.allow_private_ips, parsed, proxy)?
     } catch {
         err => {
             stream_check_cancel(cancel, req.method, req.url)?
@@ -1082,7 +1103,12 @@ priv fn stream_open_inner(
     }
     stream_check_cancel(cancel, req.method, req.url)?
     let _ = stream_remaining_ms(connect_deadline, req.method, req.url)?
-    let fd: std.os.Fd = stream_dial_addrs(addrs, fetch_port(parsed), parsed.host, connect_deadline, cancel, req.method, req.url)?
+    let via: Url = match proxy { .Some(p) => proxy_url(p), .None => parsed.clone() }
+    let dialed: std.os.Fd = stream_dial_addrs(addrs, fetch_port(via), via.host, connect_deadline, cancel, req.method, req.url)?
+    let fd: std.os.Fd = match fetch_tunnel(proxy, parsed) {
+        .Some(t) => stream_open_tunnel(t.clone(), move dialed, connect_deadline, cancel, req.method, req.url)?,
+        .None => dialed,
+    }
     if parsed.scheme is Scheme.Https {
         let tls_ms_res: Result<u64, ClientError> = try {
             stream_check_cancel(cancel, req.method, req.url)?

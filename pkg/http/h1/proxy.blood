@@ -1,0 +1,319 @@
+/// Reaching a server through an HTTP proxy, by the rules of Go's `http.ProxyFromEnvironment`.
+///
+/// A client asks `http.HostLookup.proxy` which proxy a URL goes through. A lookup answers none unless it
+/// is wrapped in [[http.ProxiedBy]], so nothing takes a proxy from the
+/// environment by itself. `https` goes through a `CONNECT` tunnel, with TLS to the server inside it;
+/// `http` is asked of the proxy with the whole URL. The proxy's credentials are sent to the proxy alone.
+namespace http
+
+/// Where a proxy is. Its credentials can't be read or shown.
+pub struct http.Proxy {
+    /// `http`. Others can be named (`https`, `socks5`), and fail when they are used.
+    pub scheme: str
+    /// As in [[http.Url]]: lower case, IPv6 in brackets.
+    pub host: str
+    pub port: u16
+    /// The value of `Proxy-Authorization`, or empty.
+    priv auth: str = ""
+}
+
+/// What `HTTP_PROXY` and its kind may hold: a URL, or `host[:port]` for `http`.
+pub fn http.Proxy.parse(text: str) -> Option<http.Proxy> {
+    if proxy_from_url(text) is .Some(p) { return .Some(p.clone()) }
+    if text.is_empty() { .None } else { proxy_from_url("http://$text") }
+}
+
+priv fn proxy_from_url(text: str) -> Option<Proxy> {
+    let at = text.find("://") ?? return .None
+    let scheme = std.text.ascii_lower_str(text[0..at].clone())
+    if scheme.is_empty() { return .None }
+    for i in 0..scheme.len {
+        let b = scheme.byte(i)
+        let letter = b >= 'a' && b <= 'z'
+        if !letter && (i == 0 || !((b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.')) { return .None }
+    }
+    let rest = text[at + 3..text.len]
+    let end: u64 = rest.len
+    for i in 0..rest.len { if rest.byte(i) == '/' || rest.byte(i) == '?' || rest.byte(i) == '#' { end = i; break } }
+    let authority = rest[0..end]
+    let from: u64 = 0
+    for i in 0..authority.len { if authority.byte(i) == '@' { from = i + 1 } }
+    let (host, port_text) = proxy_split_port(authority[from..authority.len].clone())
+    let port: u16 = if scheme == "https" { 443 } else if scheme.starts_with("socks5") { 1080 } else { 80 }
+    if !port_text.is_empty() {
+        port = upstream_port_parse(port_text) ?? return .None
+    }
+    host = std.text.ascii_lower_str(host.clone())
+    if !host_ok(host) { return .None }
+    let auth = if from == 0 { "" } else { proxy_basic_auth(authority[0..from - 1]) }
+    .Some(Proxy { scheme, host, port, auth })
+}
+
+/// `host`, `host:port`, `[v6]` or `[v6]:port` in two; the port is empty when there is none.
+priv fn proxy_split_port(text: str) -> (str, str) from {} {
+    let from: u64 = if text.starts_with("[") { text.find("]") ?? 0 } else { 0 }
+    let colon = text[from..text.len].find(":") ?? return (text.clone(), "")
+    (text[0..from + colon].clone(), text[from + colon + 1..text.len].clone())
+}
+
+/// `Basic …` for the `name[:password]` of a URL.
+priv fn proxy_basic_auth(userinfo: str) -> str {
+    let colon = userinfo.find(":") ?? userinfo.len
+    let plain: str = ""
+    std.enc.push_percent_decode_lossy(mut plain, userinfo[0..colon])
+    plain.push(":")
+    if colon < userinfo.len { std.enc.push_percent_decode_lossy(mut plain, userinfo[colon + 1..userinfo.len]) }
+    let auth = "Basic ${std.enc.base64_str(plain, .Standard)}"
+    std.text.zeroize(mut plain)
+    auth
+}
+
+/// One entry of `NO_PROXY`. An empty `port` is any.
+priv enum ProxySkip {
+    Net { ip: Ip, bits: u64 }
+    Addr { ip: Ip, port: str }
+    /// `suffix` starts with a dot; `itself` when the name without it counts too.
+    Domain { suffix: str, itself: bool, port: str }
+}
+
+/// Which proxy a URL goes through.
+pub struct http.ProxyRules {
+    priv http: Option<Proxy> = .None
+    priv https: Option<Proxy> = .None
+    priv skip_all: bool = false
+    priv skip: Vec<ProxySkip> = []
+    /// Under CGI a client sets `HTTP_PROXY` with a `Proxy:` header, so it isn't trusted.
+    priv cgi: bool = false
+}
+
+/// From the values of `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`. A proxy that can't be parsed is none,
+/// and so is an entry of `no_proxy`.
+pub fn http.ProxyRules.new(http_proxy: str, https_proxy: str, no_proxy: str, cgi: bool = false) -> http.ProxyRules {
+    let rules = ProxyRules { http: Proxy.parse(http_proxy), https: Proxy.parse(https_proxy), cgi }
+    for part in no_proxy.split(",") {
+        let entry = std.text.lower(part.trim())
+        if entry.is_empty() { continue }
+        if entry == "*" {
+            rules.skip_all = true
+            break
+        }
+        if proxy_skip(entry) is .Some(s) { rules.skip.push(s.clone()) }
+    }
+    rules
+}
+
+/// From an environment, in which the names in upper case come before those in lower case.
+pub fn http.ProxyRules.from_env(vars: [(str, str)]) -> http.ProxyRules {
+    proxy_rules_from({ name =>
+        let found: str = ""
+        for (k, v) in vars { if k == name { found = v.clone() } }
+        found
+    })
+}
+
+/// From this program's environment, by the same names.
+pub fn http.ProxyRules.of_program() -> http.ProxyRules needs { std.sys.Env } { proxy_rules_from({ name => std.sys.Env.var(name) ?? "" }) }
+
+priv fn proxy_rules_from(get: |str| -> str) -> ProxyRules {
+    let found: Vec<str> = []
+    for name in ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"] {
+        let value = get(name)
+        found.push(if value.is_empty() { get(std.text.lower(name)) } else { value })
+    }
+    ProxyRules.new(found[0], found[1], found[2], !get("REQUEST_METHOD").is_empty())
+}
+
+priv fn proxy_skip(entry: str) -> Option<ProxySkip> {
+    if (try entry.find("/")) is .Ok(slash) {
+        let bits = std.num.parse_u64(entry[slash + 1..entry.len]) ?? 999
+        if parse_ip(entry[0..slash]) is .Some(ip) {
+            if bits <= (if ip is .V4 { .. } { 32 } else { 128 }) { return .Some(.Net { ip, bits }) }
+        }
+    }
+    // An IPv6 address without brackets has no port.
+    if proxy_ip(entry) is .Some(ip) { return .Some(.Addr { ip, port: "" }) }
+    let (host, port) = proxy_split_port(entry)
+    if host.is_empty() { return .None }
+    if !port.is_empty() && host.starts_with("[") && host.ends_with("]") { host = host[1..host.len - 1].clone() }
+    if proxy_ip(host) is .Some(ip) { return .Some(.Addr { ip, port }) }
+    if host.starts_with("*.") { host = host[1..host.len].clone() }
+    if host.is_empty() { return .None }
+    let itself = !host.starts_with(".")
+    .Some(.Domain { suffix: if itself { ".$host" } else { host }, itself, port })
+}
+
+/// An address, with IPv4 written as IPv6 taken for what it is.
+priv fn proxy_ip(text: str) -> Option<Ip> {
+    match http.parse_ip(text) {
+        .Some(Ip.V6 { hi, lo }) => if hi == 0 && (lo >> 32) == 0xffff { .Some(Ip.V4 { addr: (lo & 0xffff_ffff).to_u32() }) } else { .Some(Ip.V6 { hi, lo }) },
+        other => other,
+    }
+}
+
+priv fn proxy_same_ip(a: Ip, b: Ip, bits: u64) -> bool {
+    match a {
+        Ip.V4 { addr } => if b is Ip.V4 { addr: other } { bits == 0 || (addr ^ other) >> (32 - std.num.min<u64>(bits, 32)).to_u32() == 0 } else { false },
+        Ip.V6 { hi, lo } => if b is Ip.V6 { hi: h, lo: l } {
+            let high = std.num.min<u64>(bits, 64)
+            (high == 0 || (hi ^ h) >> (64 - high) == 0) && (bits <= 64 || (lo ^ l) >> (128 - bits) == 0)
+        } else { false },
+    }
+}
+
+/// The proxy for `host` (as in [[http.Url]]) and `port`. This machine is never asked for through one.
+pub fn http.ProxyRules.proxy_for(rules: http.ProxyRules, secure: bool, host: str, port: u16) -> Option<http.Proxy> fails { http.FetchError } {
+    let found = if secure { rules.https.clone() } else { rules.http.clone() }
+    if found is .None { return .None }
+    if !secure && rules.cgi { fail FetchError.Proxy { why: "HTTP_PROXY isn't used under CGI" } }
+    let name = std.text.ascii_lower_str(fetch_unbracket(host))
+    if rules.skip_all || name == "localhost" { return .None }
+    let ip = proxy_ip(name)
+    if ip is .Some(Ip.V4 { addr }) && addr >> 24 == 127 { return .None }
+    if ip is .Some(Ip.V6 { hi, lo }) && hi == 0 && lo == 1 { return .None }
+    let port_text = "$port"
+    for s in rules.skip {
+        let hit = match s {
+            .Net { ip: net, bits } => if ip is .Some(a) { proxy_same_ip(net, a, bits) } else { false },
+            .Addr { ip: other, port: p } => if ip is .Some(a) { proxy_same_ip(other, a, 128) && (p.is_empty() || p == port_text) } else { false },
+            .Domain { suffix, itself, port: p } => ip is .None && (name.ends_with(suffix) || (itself && name == suffix[1..suffix.len])) && (p.is_empty() || p == port_text),
+        }
+        if hit { return .None }
+    }
+    found
+}
+
+/// The lookup it wraps, with these proxies. Provide it to the right of that lookup.
+pub layer http.ProxiedBy(rules: http.ProxyRules): http.HostLookup needs { http.HostLookup } {
+    fn proxy(secure: bool, host: str, port: u16) -> Option<http.Proxy> fails { http.FetchError } { rules.proxy_for(secure, host, port)? }
+    ..
+}
+
+/// The proxy itself, as what is dialed.
+priv fn proxy_url(p: Proxy) -> Url { Url { scheme: .Http, host: p.host.clone(), port: p.port, target: "/" } }
+
+/// The proxy for `u`, one this package can use.
+priv fn fetch_proxy(u: Url) -> Option<Proxy> needs { HostLookup } fails { FetchError } {
+    let found = HostLookup.proxy(u.scheme is .Https, u.host, fetch_port(u))?
+    if found is .Some(p) && p.scheme != "http" { fail FetchError.Proxy { why: "${p.scheme}:// proxies aren't supported" } }
+    found
+}
+
+/// Where to connect to for `u`: the addresses of its proxy, or its own by [[fetch_addresses]]. The proxy
+/// resolves the server's name, so of the server only a literal address is checked here. A proxy may
+/// be on a private network, since the user named it.
+priv fn fetch_route(allow_private_ips: bool, u: Url, proxy: Option<Proxy>) -> Vec<str> needs { HostLookup } fails { FetchError } {
+    let .Some(p) = proxy else { return fetch_addresses(allow_private_ips, u)? }
+    let bare = fetch_unbracket(u.host)
+    if !allow_private_ips && http.is_private(bare) { fail FetchError.PrivateAddress { host: u.host.clone(), addr: bare } }
+    fetch_addresses(true, proxy_url(p))?
+}
+
+/// Makes a request's head, up to its blank line, one for `proxy` when `u` is asked of it directly: with
+/// the whole URL on the first line, and the credentials.
+priv fn proxy_head(proxy: Option<Proxy>, u: Url, mut head: str) {
+    let .Some(p) = proxy else { return }
+    if u.scheme is .Https { return }
+    let target = (head.find(" ") ?? return) + 1
+    let out = std.text.with_capacity(head.len + u.host.len + p.auth.len + 48)
+    out.push(head[0..target])
+    out.push(http.origin(u))
+    // `OPTIONS *` is asked of a proxy without a path.
+    out.push(head[if head.byte(target) == '*' { target + 1 } else { target }..head.len - 2])
+    proxy_push_auth(p, mut out)
+    out.push("\r\n")
+    std.text.zeroize(mut head)
+    head = out
+}
+
+priv fn proxy_push_auth(p: Proxy, mut out: str) {
+    if p.auth.is_empty() { return }
+    out.push("Proxy-Authorization: ")
+    out.push(p.auth)
+    out.push("\r\n")
+}
+
+/// Asking a proxy for a connection to a server: `CONNECT`, and its answer.
+priv struct Tunnel {
+    out: std.bytes.Bytes
+    sent: u64 = 0
+    got: std.bytes.Bytes
+}
+
+@derive(Copy)
+priv enum TunnelStep { Open, Read, Write }
+
+/// None when `u` needs no tunnel.
+priv fn fetch_tunnel(proxy: Option<Proxy>, u: Url) -> Option<Tunnel> {
+    let .Some(p) = proxy else { return .None }
+    if u.scheme is .Http { return .None }
+    let to = "${u.host}:${fetch_port(u)}"
+    let head = "CONNECT $to HTTP/1.1\r\nHost: $to\r\nUser-Agent: blood\r\n"
+    proxy_push_auth(p, mut head)
+    head.push("\r\n")
+    let out = std.bytes.Bytes.with_capacity(head.len)
+    out.push_str(head)
+    std.text.zeroize(mut head)
+    .Some(Tunnel { out, got: std.bytes.Bytes.with_capacity(1024) })
+}
+
+/// Goes on until it would block. The server says nothing before TLS begins, so whatever follows the
+/// proxy's answer is an error.
+priv fn tunnel_step(mut t: Tunnel, fd: std.os.Fd) -> TunnelStep needs { std.sys.Net } fails { FetchError } {
+    while t.sent < t.out.len() {
+        match try std.sys.Net.send_from(fd, t.out, t.sent) {
+            .Ok(n) => {
+                if n == 0 { fail FetchError.Short {} }
+                t.sent += n
+            }
+            .Err(err) => if socket_is_retryable(err) { return .Write } else { fail FetchError.Network { err: err.clone() } },
+        }
+    }
+    t.out.zeroize()
+    t.sent = 0
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut t.got, 1024) {
+            .Ok(n) => if n == 0 { fail FetchError.Proxy { why: "it closed the connection" } },
+            .Err(err) => if socket_is_retryable(err) { return .Read } else { fail FetchError.Network { err: err.clone() } },
+        }
+        let text = std.text.from_utf8_lossy(t.got)
+        if (try text.find("\r\n\r\n")) is .Ok(end) {
+            tunnel_check(text)?
+            if end + 4 != text.len { fail FetchError.Proxy { why: "it sent data before the server could" } }
+            return .Open
+        }
+        if t.got.len() > http.MAX_REPLY_HEAD { fail FetchError.Proxy { why: "its answer is too long" } }
+    }
+}
+
+/// Only `200` opens a tunnel, as in Go.
+priv fn tunnel_check(answer: str) fails { FetchError } {
+    let line = answer[0..answer.find("\r\n") ?? answer.len]
+    let space = line.find(" ") ?? line.len
+    if !line.starts_with("HTTP/1.") || space == line.len { fail FetchError.Proxy { why: "it doesn't speak HTTP" } }
+    let status = line[space + 1..line.len]
+    if status == "200" || status.starts_with("200 ") { return }
+    let why: str = "it answered "
+    for i in 0..std.num.min<u64>(status.len, 100) { if status.byte(i) >= 32 && status.byte(i) < 127 { why.push(status[i..i + 1]) } }
+    fail FetchError.Proxy { why }
+}
+
+/// Opens the tunnel over a connected, nonblocking `fd` of `poll`, noticing `cancelled` in time.
+priv fn tunnel_open(mut t: Tunnel, fd: std.os.Fd, mut poll: std.sys.Poller, deadline: u64, cancelled: || -> bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
+    defer t.out.zeroize()
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        if cancelled() { fail FetchError.Cancelled {} }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail FetchError.Timeout {} }
+        let want = match tunnel_step(mut t, fd)? {
+            .Open => return,
+            .Read => std.sys.Interest.of(.Readable),
+            .Write => std.sys.Interest.of(.Writable),
+        }
+        try {
+            std.sys.Poll.modify_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, want)?
+            let _ = http.poll.wait_once(mut poll, mut events, .Some(std.num.min<u64>(deadline - now, RACE_CANCEL_NS)))?
+        } catch { err => fail FetchError.Network { err } }
+    }
+}

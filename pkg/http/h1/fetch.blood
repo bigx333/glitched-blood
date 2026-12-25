@@ -45,6 +45,8 @@ pub enum http.FetchError {
     Reply { err: http.BadReply },
     TooLarge { err: http.BodyTooLarge },
     Short {},
+    /// The proxy of [[http.HostLookup]] can't be used, or refused.
+    Proxy { why: str },
 }
 
 impl std.Show for http.FetchError {
@@ -66,6 +68,7 @@ impl std.Show for http.FetchError {
             http.FetchError.Reply { err } => { s.push("bad reply at "); s.push_u64(err.at) },
             http.FetchError.TooLarge { err } => { s.push("body of "); s.push_u64(err.len); s.push(" bytes over "); s.push_u64(err.max) },
             http.FetchError.Short {} => s.push("the connection ended before the reply did"),
+            http.FetchError.Proxy { why } => { s.push("proxy: "); s.push(why) },
         }
     }
 }
@@ -162,6 +165,9 @@ pub fn http.is_private(s: str) -> bool {
 /// order until one connects. The one thing a resolver must answer, so `fetch` holds no resolver.
 pub shareable service http.HostLookup {
     fn resolve(host: str) -> Vec<str> fails { http.FetchError };
+    /// The proxy through which `host:port` is reached, over TLS when `secure`. None, unless the lookup
+    /// is wrapped in [[http.ProxiedBy]].
+    fn proxy(_secure: bool, _host: str, _port: u16) -> Option<http.Proxy> fails { http.FetchError } { .None }
 }
 
 /// The resolver a program has before `std.sys.Dns`: a canonical IPv4 or bracketed IPv6 literal is
@@ -441,12 +447,13 @@ pub fn http.Reader.can_keep_alive(r: http.Reader) -> bool {
 
 /// Validates and formats request bytes once via `http.format_request_head`, with the body's own
 /// `Content-Length` and bytes.
-priv fn http.fetch_request_bytes(method: http.Method, u: http.Url, headers: str, body: http.ClientBody) -> std.bytes.Bytes fails { http.FetchError } {
+priv fn http.fetch_request_bytes(method: http.Method, u: http.Url, headers: str, body: http.ClientBody, proxy: Option<Proxy> = .None) -> std.bytes.Bytes fails { http.FetchError } {
     let body_len: u64 = body.len()
     let head: str = try { http.format_request_head(method, u, "*/*", headers, body_len, false)? } catch {
         http.BadUrl { url } => fail http.FetchError.BadUrl { url },
     }
     defer std.text.zeroize(mut head)
+    proxy_head(proxy, u, mut head)
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head.len + body_len)
     out.push_str(head)
     match body {
@@ -970,9 +977,24 @@ priv fn fetch_handshake(move fd: std.os.Fd, move poll: std.sys.Poller, client: t
     io
 }
 
-priv fn socket_dial(addrs: Vec<str>, url: Url, client: Option<tls.Client>, protocol: str, deadline: u64) -> SocketIO
+priv fn socket_dial(addrs: Vec<str>, url: Url, client: Option<tls.Client>, protocol: str, deadline: u64, proxy: Option<Proxy> = .None) -> SocketIO
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { FetchError } {
-    let (fd, poll) = fetch_open_socket(addrs, url, deadline)?
+    if proxy is .Some(_) && url.scheme is .Http && protocol == "h2" { fail FetchError.Proxy { why: "HTTP/2 without TLS doesn't go through one" } }
+    let (fd, poll) = match proxy {
+        .Some(p) => fetch_open_socket(addrs, proxy_url(p), deadline)?,
+        .None => fetch_open_socket(addrs, url, deadline)?,
+    }
+    if fetch_tunnel(proxy, url) is .Some(t) {
+        let tunnel = t.clone()
+        let failed: Option<FetchError> = try {
+            tunnel_open(mut tunnel, fd, mut poll, deadline, { => std.tasks.scope_cancelled() })?
+            .None
+        } catch { err => .Some(err) }
+        if failed is .Some(err) {
+            fetch_close_socket(move fd, mut poll)
+            fail err.clone()
+        }
+    }
     if url.scheme is .Https {
         let .Some(c) = client else {
             fetch_close_socket(move fd, mut poll)
@@ -1236,6 +1258,7 @@ priv fn fetch_attempt_timed(
     idle_ms: u64,
     total_at: Option<u64>,
     mut reader: Reader,
+    proxy: Option<Proxy> = .None,
 ) -> Reply
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { FetchTimedError } {
     fetch_check_cancel_timed()?
@@ -1243,7 +1266,7 @@ priv fn fetch_attempt_timed(
     fetch_check_expired(now0, connect_dl)?
     let dial_ns: u64 = fetch_deadline_ns(now0, connect_dl)
     let dial_phase: TimeoutPhase = fetch_deadline_phase(connect_dl, TimeoutPhase.Connect)
-    let io = try { socket_dial(addrs, u, client, "http/1.1", dial_ns)? } catch {
+    let io = try { socket_dial(addrs, u, client, "http/1.1", dial_ns, proxy)? } catch {
         err => fail FetchTimedError { err, phase: dial_phase },
     }
     let reply = try {
@@ -1298,14 +1321,15 @@ priv fn http.fetch_once_core(
     if fetch_valid_host(u.host) is .None {
         fail FetchTimedError { err: http.FetchError.BadUrl { url: http.url_text(u) }, phase: TimeoutPhase.Total }
     }
-    let request: std.bytes.Bytes = try { fetch_request_bytes(method, u, headers, body)? } catch {
+    let proxy: Option<Proxy> = try { fetch_proxy(u)? } catch { err => fail FetchTimedError { err, phase: TimeoutPhase.Connect } }
+    let request: std.bytes.Bytes = try { fetch_request_bytes(method, u, headers, body, proxy)? } catch {
         err => fail FetchTimedError { err, phase: TimeoutPhase.Total },
     }
     defer request.zeroize()
     fetch_check_cancel_timed()?
     let connect_dl: Option<StreamDeadline> = fetch_phase_deadline(started, budget.connect_ms, TimeoutPhase.Connect, total_at)
     fetch_check_expired(std.sys.Clock.now(), connect_dl)?
-    let addrs: Vec<str> = try { fetch_addresses(allow_private_ips, u)? } catch {
+    let addrs: Vec<str> = try { fetch_route(allow_private_ips, u, proxy)? } catch {
         err => {
             fetch_check_cancel_timed()?
             fetch_check_expired(std.sys.Clock.now(), connect_dl)?
@@ -1335,6 +1359,7 @@ priv fn http.fetch_once_core(
                     budget.idle_ms,
                     total_at,
                     mut reader,
+                    proxy,
                 )?,
             }
         } catch {
