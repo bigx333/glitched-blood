@@ -6,7 +6,7 @@
 BUNDLE.app is what tools/build-macos.sh made, and FILE the fake CLIs (cd conformance && go build -o FILE .), of the same
 commit. `-` instead of the bundle takes the one that is in the VM. Without PART all of them run. Each starts the app
 anew with an empty home. A `WRONG` has a picture; look at it before you believe it."""
-import json, os, re, subprocess, sys, time, traceback
+import json, os, re, shlex, subprocess, sys, time, traceback
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from vm import AREA, DIR, App, Missing, hand, ready, run, vm
 import start
@@ -914,6 +914,118 @@ def compact(a):
 
 
 @part
+def cross_card(a):
+    """An agent that has to ask wants to send to a thread that may do all, and the user answers its card in every way
+    there is (original bug 42)."""
+    for f in ("nvcall.py", "mcpcall.py"): vm("put", AREA, f"{machine.HERE}/{f}")
+    a.project()
+    call = lambda method, **params: json.loads(run(f"python3 nvcall.py {method} " + shlex.quote(json.dumps(params))))
+    project = a.sql("SELECT id FROM projects LIMIT 1")
+    make = lambda title, mode: call("thread.create", projectId=project, title=title, providerId="claude", modelId="sonnet", worktreeMode="checkout", permissionMode=mode)["id"]
+    asks, target = make("Must ask first", "supervised"), make("May do all", "full_access")
+    arrived = lambda text: int(a.sql(f"SELECT count(*) FROM messages WHERE thread_id = '{target}' AND role = 'user' AND text LIKE '%{text}%'"))
+    pending = lambda: call("request.list", threadId=asks, status="pending").get("requests") or []
+    a.click("Must ask first", where=lambda n: n.x < 220)
+    turn = 0
+
+    def asked(text):
+        """A turn of the asking thread that is on its way, and in it the tool, which waits for the card."""
+        nonlocal turn
+        turn += 1
+        a.send(f"[gate:g{turn}] working {turn}")
+        a.one(f"At gate g{turn}", role="", limit=15)
+        run("rm -f said.json; nohup python3 mcpcall.py said.json " + " ".join(shlex.quote(x) for x in (asks, project, "message_agent", json.dumps({"to": target, "message": text, "state": "working"}))) + " > mcp.log 2>&1 < /dev/null &")
+        a.one("Send a message to", role="", limit=15)
+        time.sleep(0.5)
+
+    def told():
+        end = time.time() + 10
+        while time.time() < end:
+            r = run("cat said.json 2>/dev/null")
+            if r: return r
+            time.sleep(0.4)
+        return "no answer"
+
+    def over():
+        """The turn ends, and the next one can ask again."""
+        run(f"touch gates/g{turn}")
+        end = time.time() + 15
+        while time.time() < end and a.sql(f"SELECT status FROM runs WHERE thread_id = '{asks}' ORDER BY rowid DESC LIMIT 1") not in ("completed", "interrupted"): time.sleep(0.4)
+        time.sleep(0.6)
+
+    def marked(text):
+        body = pending()[0]["description"].split("Everything below is the message, down to the buttons.")[1].strip("\n").split("\n")
+        return a.check("each line of the message has its mark", body and all(l.startswith("\u2502 ") or l == "\u2502" for l in body), body[:3])
+
+    asked("Deploy one\nand tell me")
+    a.shot("card")
+    a.check("there is no 'Always allow'", a.tree() and not a.find("Always allow", ""))
+    marked("Deploy one")
+    a.write("Beside the card")
+    a.key("Cmd+Return")
+    a.until("Command Return sends what is typed", lambda: a.sql(f"SELECT count(*) FROM messages WHERE thread_id = '{asks}' AND text = 'Beside the card'") == "1" or a.sql("SELECT count(*) FROM queued_messages WHERE text = 'Beside the card'") == "1")
+    a.equal("and doesn't allow", (len(pending()), arrived("Deploy one")), (1, 0))
+    back = lambda: (a.click("Must ask first", where=lambda n: n.x < 220), a.one("Send a message to", role="", where=lambda n: n.x > 220), a.click(a.composer()))
+    back()  # Command Return also goes on to the next thread.
+    a.key("Cmd+Return")
+    time.sleep(1)
+    a.equal("nor does it with nothing typed", (len(pending()), arrived("Deploy one")), (1, 0))
+    back()
+    a.click("Allow", exact=True)
+    a.until("Allow: the message arrives", lambda: arrived("Deploy one") == 1)
+    a.check("Allow: the agent is told", "allowed the send" in told(), told()[:300])
+    time.sleep(2)
+    a.equal("Allow: it arrives once", arrived("Deploy one"), 1)
+    a.shot("allowed")
+    a.check("Allow: the card is gone", not pending() and not a.has("Everything below is the message"))
+    over()
+
+    asked("Deploy two")
+    a.click("Deny", exact=True)
+    a.check("Deny: the agent is told", "allow the send" in told() and "nothing was delivered" in told(), told()[:300])
+    a.equal("Deny: nothing arrives", arrived("Deploy two"), 0)
+    over()
+
+    asked("Deploy three")
+    a.click("Later", exact=True)
+    time.sleep(1.5)
+    a.shot("later")
+    a.equal("Later: the card goes, and nothing arrives", (len(pending()), arrived("Deploy three")), (0, 0))
+    said = told()
+    a.check("Later: the agent hears that nothing was sent", said != "no answer" and "message was delivered" not in said, said[:300])
+    a.say("Later: the agent is told " + (re.findall(r'message[^:]{1,6}: *[^A-Z]{0,6}([^"]{5,160}?)[\\"]', said) or [said[:200]])[0])
+    over()
+    a.equal("Later: nor when the turn is over", arrived("Deploy three"), 0)
+
+    asked("Deploy four")
+    a.click("Stop", exact=True)
+    a.until("Stop with the card open: it goes", lambda: not pending() and not a.has("Everything below is the message"))
+    a.equal("Stop with the card open: nothing arrives", arrived("Deploy four"), 0)
+    over()
+
+    x, y, w, h = a.box()
+    hand("drag", x + w - 1, y + h - 1, x + 300, y + 200, 0.6)
+    time.sleep(1)
+    x, y, w, h = a.box()
+    asked("Deploy five\n" + "\n".join(f"line {i:02} of a long message, which goes on for a while so that it wraps" for i in range(54)) + "\nthe very end")
+    marked("Deploy five")
+    a.tree()
+    whole = lambda n: n and n.x >= x and n.x + n.w <= x + w and n.y >= y and n.y + n.h <= y + h
+    buttons = [next(iter(a.find(n, "Button", exact=True)), None) or next(iter(a.find(n, "Button")), None) for n in ("Deny", "Later", "Allow")]
+    if a.check(f"4,000 characters in {w} x {h}: the buttons are in view", all(whole(b) for b in buttons), buttons):
+        line = lambda t: next((n for n in a.tree() if t in n.value or t in n.name), None)
+        first, top = line("Deploy five"), min(b.y for b in buttons)
+        a.shot("long-top")
+        hand("scroll", buttons[0].x + 60, top - 30, 8000)
+        time.sleep(0.8)
+        a.shot("long-end")
+        last = line("the very end")
+        a.check("the wheel scrolls it to its end", first and last and last.y + last.h <= top + 2 and (last.y > y or last.h > 400), f"{first} then {last}")
+        a.click("Allow", exact=True)
+        a.until("and Allow sends all of it, once", lambda: arrived("the very end") == 1)
+
+
+@part
 def long_card(a):
     """A card with a command of 4,000 characters in the smallest window: scrolled to its end by the wheel, and answered
     with a click (original bug 335)."""
@@ -942,12 +1054,13 @@ def long_card(a):
         before = text()
         if not a.check(f"{answer}: the command is there", before): continue
         a.shot(f"{answer}-top")
-        at = (before.x + before.w / 2, buttons["Allow"].y - 40)
+        top = min(b.y for b in buttons.values() if b)  # They stand in two rows where the card is narrow.
+        at = (before.x + before.w / 2, top - 30)
         hand("scroll", *at, 6000)
         time.sleep(0.8)
         a.shot(f"{answer}-end")
         after = text()
-        a.check(f"{answer}: the wheel scrolls it to its end", after and after.y < before.y - 100 and after.y + after.h <= buttons["Allow"].y + 2, f"{before} then {after}")
+        a.check(f"{answer}: the wheel scrolls it to its end", after and after.y < before.y - 100 and after.y + after.h <= top + 2, f"{before} then {after}")
         a.click(answer)
         a.shows(says, limit=10, called=f"{answer} by a click is taken")
 

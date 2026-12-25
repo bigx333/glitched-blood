@@ -169,7 +169,7 @@ class App:
         self.key("Escape")
         time.sleep(0.3)
 
-    def composer(self): return self.one("", "TextArea", lambda n: n.w > 300 and n.x < 800 and n.name not in ("Old text", "New text", "Code editor"))
+    def composer(self): return self.one("", "TextArea", lambda n: n.w > 150 and 220 < n.x < 800 and n.name not in ("Old text", "New text", "Code editor"))
 
     def write(self, text):
         self.click(self.composer())
