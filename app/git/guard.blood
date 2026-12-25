@@ -1,0 +1,341 @@
+/// Keeps a repository from choosing the programs that git starts. A repository's own config, unlike
+/// the user's, may come from anywhere: an archive, a shared disk, or an agent that may only write files.
+///
+/// - Hooks, `core.fsmonitor`, `gc` and work in submodules nobody asked for are off.
+/// - Other settings that name programs count only from the user's and the system's config. Where the
+///   repository has one, git gets the user's value again, or its own default.
+/// - A few values of a repository are harmless and common, so they stay: the filters of Git LFS and
+///   git-crypt, `ssh` with a key of its own, and credential helpers that git finds by name.
+///
+/// Known limit: the config is read just before git starts. Who can write it at that very moment can
+/// still get a filter in, but none of the settings in `ALWAYS`.
+namespace nova.git
+
+/// Whose settings a git command follows.
+@derive(Copy, Eq)
+pub enum Trust {
+    /// Nova looks or works on its own account, or for an agent.
+    Own
+    /// The user asked for this very command, so it does what it would do in their terminal: a commit
+    /// runs the repository's hooks and filters.
+    Asked
+}
+
+/// What holds for every command of Nova's own.
+priv const ALWAYS: [(str, str); 8] = [
+    ("core.fsmonitor", "false"),
+    ("core.hooksPath", "/dev/null"),
+    // `fetch` and `commit` tidy up in the background, with programs of their own.
+    ("gc.auto", "0"),
+    ("maintenance.auto", "false"),
+    ("log.showSignature", "false"),
+    ("submodule.recurse", "false"),
+    ("fetch.recurseSubmodules", "false"),
+    ("push.recurseSubmodules", "no"),
+]
+
+/// Commands that read no setting which names a program, once `ALWAYS` holds and no object is fetched.
+priv const QUIET: [str; 11] = [
+    "--version", "cat-file", "check-ref-format", "config", "for-each-ref", "init", "merge-base", "remote", "rev-list", "rev-parse", "symbolic-ref",
+]
+
+/// Commands that look into submodules, each with its own config.
+priv const VISIT_SUBMODULES: [str; 6] = ["add", "apply", "checkout", "commit", "diff", "status"]
+
+/// What a guarded command gets besides its own arguments.
+priv struct Guard {
+    settings: Vec<(str, str)>
+    env: Vec<(str, str)> = []
+    /// Options for right after the command's name.
+    options: Vec<str> = []
+}
+
+/// One entry of `git config --list`.
+priv struct Setting {
+    /// From the user's or the system's config.
+    ours: bool
+    /// The name isn't UTF-8, so `key` isn't quite it.
+    garbled: bool
+    key: str
+    value: str
+}
+
+priv fn is_one_of(all: [str], s: str) -> bool {
+    for a in all { if a == s { return true } }
+    false
+}
+
+/// Where the command's name is in `args`, after `-c` settings.
+priv fn verb_index(args: [str]) -> u64 {
+    let i: u64 = 0
+    while i + 1 < args.len() && args[i] == "-c" { i += 2 }
+    i
+}
+
+/// `args` and `env` for running `cmd` without trusting its repository. The failure of a git that
+/// can't tell what's configured is the command's own.
+priv fn guarded(options: Options, cmd: Command) -> Result<(Vec<str>, Vec<(str, str)>), Finished> needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let at = verb_index(cmd.args)
+    let verb: str = if at < cmd.args.len() { cmd.args[at].clone() } else { "" }
+    let guard = if is_one_of(QUIET, verb) { Guard { settings: ALWAYS.to_vec(), env: [("GIT_NO_LAZY_FETCH", "1")] } } else {
+        let dirs: Vec<str> = [cmd.dir.clone()]
+        // It asks for the status of the worktree, which may have settings of its own.
+        if verb == "worktree" && cmd.args.len() > at + 2 && cmd.args[at + 1] == "remove" { dirs.push(cmd.args[cmd.args.len() - 1].clone()) }
+        match guard_for(options.env, options.git, dirs, cmd.env, is_one_of(VISIT_SUBMODULES, verb))? { .Ok(g) => g, .Err(run) => return .Err(run) }
+    }
+    if verb == "add" && !has_name(cmd.env, "GIT_INDEX_FILE") { insist_on_filters(mut guard.settings) }
+
+    let args: Vec<str> = []
+    for i in 0..cmd.args.len() {
+        args.push(cmd.args[i].clone())
+        if i != at { continue }
+        match verb {
+            "diff" | "diff-tree" | "log" => { args.push("--no-ext-diff"); args.push("--no-textconv") },
+            _ => (),
+        }
+        for o in guard.options {
+            let fits = match verb { "fetch" | "ls-remote" => o.starts_with("--upload-pack="), "push" => o.starts_with("--receive-pack="), _ => false }
+            if fits { args.push(o.clone()) }
+        }
+    }
+    .Ok((args, guard_env(options.env, cmd.env, guard)))
+}
+
+/// The variables that carry `g`, after those of `extra` and what `env` configures in the same way.
+priv fn guard_env(env: HostEnv, extra: Vec<(str, str)>, g: Guard) -> Vec<(str, str)> {
+    let out = extra.clone()
+    for (key, value) in g.env { out.push((key.clone(), value.clone())) }
+    let all = env.clone()
+    for (key, value) in extra { all.vars.push((key.clone(), value.clone())) }
+    let n: u64 = all.get("GIT_CONFIG_COUNT").parse_u64() ?? 0
+    for (key, value) in g.settings {
+        out.push(("GIT_CONFIG_KEY_$n", key.clone()))
+        out.push(("GIT_CONFIG_VALUE_$n", value.clone()))
+        n += 1
+    }
+    out.push(("GIT_CONFIG_COUNT", "$n"))
+    out
+}
+
+priv fn has_name(env: Vec<(str, str)>, name: str) -> bool {
+    for (key, _) in env { if key == name { return true } }
+    false
+}
+
+/// Reads the config of `dirs`, and of the submodules checked out in them if asked, and answers it.
+priv fn guard_for(env: HostEnv, git: str, move dirs: Vec<str>, extra: Vec<(str, str)>, submodules: bool) -> Result<Guard, Finished>
+    needs { std.sys.Process, std.sys.Fs } fails { Error }
+{
+    let own = guard_env(env, extra, Guard { settings: ALWAYS.to_vec() })
+    let all: Vec<Setting> = []
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < dirs.len() {
+        let dir = dirs[i].clone()
+        i += 1
+        if !seen.insert(canonical_path(dir)) { continue }
+        let run = run_process(env, git, ["config", "--list", "--show-scope", "-z"], dir, own, .None)?
+        if !(run.end is .Ok) { return .Err(run) }
+        let found = parse_settings(run.stdout)
+        // Without this, the settings here are lost on git, and with them the guard.
+        if !takes_settings(found) { return .Err(Finished { end: .NotStarted { reason: "Nova needs git 2.31 or newer" } }) }
+        for s in found {
+            if s.garbled && !s.ours && names_program(s.key) { return .Err(Finished { end: .NotStarted { reason: "this repository's config has a program under a name that isn't UTF-8: ${s.key}" } }) }
+            all.push(s.clone())
+        }
+        if submodules { for sub in submodules_of(env, git, dir, own)? { dirs.push(sub.clone()) } }
+    }
+    .Ok(answer_settings(all))
+}
+
+/// The folders of `dir`'s checked-out submodules. Outside a repository there are none.
+priv fn submodules_of(env: HostEnv, git: str, dir: str, own: Vec<(str, str)>) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let run = run_process(env, git, ["ls-files", "--stage", "-z", "--", ":/"], dir, own, .None)?
+    if !(run.end is .Ok) { return [] }
+    let out: Vec<str> = []
+    for entry in split_bytes(run.stdout, 0) {
+        if !std.bytes.starts_with(entry, b"160000 ") { continue }
+        let path = lossy(entry).split_once("\t") catch { _ => continue }
+        let sub = std.path.normalize(std.path.join(dir, path.after))
+        if exists_nofollow(std.path.join(sub, ".git")) { out.push(sub) }
+    }
+    out
+}
+
+priv fn takes_settings(found: Vec<Setting>) -> bool {
+    for s in found { if s.key == "core.hookspath" && s.value == "/dev/null" { return true } }
+    false
+}
+
+/// Reads `git config --list --show-scope -z`: a scope, then a name and value.
+priv fn parse_settings(raw: [u8]) -> Vec<Setting> {
+    let words = split_bytes(raw, 0)
+    let out: Vec<Setting> = []
+    let i: u64 = 0
+    while i + 1 < words.len() {
+        let scope = lossy(words[i])
+        let entry = lossy(words[i + 1])
+        let name = split_bytes(words[i + 1], '\n')
+        let garbled = name.len() > 0 && !std.bytes.is_valid_utf8(name[0])
+        i += 2
+        let (key, value) = cut_at(entry, "\n")
+        out.push(Setting { ours: scope == "system" || scope == "global" || scope == "command", garbled, key, value })
+    }
+    out
+}
+
+/// `section`, what's between, and the name of a setting. Git gives the outer two in lower case.
+priv fn key_parts(key: str) -> (str, str, str) {
+    let first = key.len()
+    let last: u64 = 0
+    for i in 0..key.len() {
+        if key.byte(i) != '.' { continue }
+        if first == key.len() { first = i }
+        last = i
+    }
+    if first == key.len() { return (key.clone(), "", "") }
+    (key[..first].clone(), if last > first { key[first + 1..last].clone() } else { "" }, key[last + 1..].clone())
+}
+
+/// What git gets instead of a repository's `key` when the user has no value for it. `.None` for a
+/// setting that doesn't name a program.
+priv fn default_program(key: str) -> Option<str> {
+    let (section, sub, name) = key_parts(key)
+    match section {
+        "core" => match name {
+            "sshcommand" => .Some("ssh"),
+            "askpass" | "alternaterefscommand" => .Some(""),
+            "editor" => .Some(":"),
+            "pager" => .Some("cat"),
+            _ => .None,
+        },
+        "sequence" => if name == "editor" { .Some(":") } else { .None },
+        "filter" => match name { "clean" | "smudge" | "process" => .Some(""), _ => .None },
+        // A driver that fails leaves a conflict.
+        "merge" => if name == "driver" { .Some("false") } else { .None },
+        "gpg" => match name {
+            "program" => .Some(match sub { "ssh" => "ssh-keygen", "x509" => "gpgsm", _ => "gpg" }),
+            "defaultkeycommand" => .Some("false"),
+            _ => .None,
+        },
+        "lfs" => match name {
+            "path" if sub.starts_with("customtransfer.") => .Some("false"),
+            "clean" | "smudge" if sub.starts_with("extension.") => .Some("false"),
+            "standalonetransferagent" => .Some(""),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Whether [[answer_settings]] has to name `key`.
+priv fn names_program(key: str) -> bool {
+    let (section, _, _) = key_parts(key)
+    section == "hook" || section == "credential" || default_program(key) is .Some(_)
+}
+
+/// A repository's own value for `key` that may stay, as git gets it.
+priv fn harmless(key: str, value: str) -> Option<str> {
+    let (section, _, _) = key_parts(key)
+    match section {
+        "filter" => known_filter(value),
+        "core" => if key == "core.sshcommand" { plain_ssh(value) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Whether the shell and `ssh` take `s` for one word that names a file or a number.
+priv fn is_plain_word(s: str) -> bool {
+    !s.is_empty() && s.skip_bytes(0, { c => std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' || c == '/' || c == '=' || c == '%' || c == '~' || c == '@' || c == '+' }) == s.len()
+}
+
+/// The filters of Git LFS and git-crypt, whose installers may write them to a repository's config.
+/// Git gets the bare name, so the program is the one on the user's `PATH`.
+priv fn known_filter(value: str) -> Option<str> {
+    let words = value.trim().split(" ")
+    let program = base_name(words[0].trim_bytes({ c => c == '"' }))
+    if program != "git-lfs" && program != "git-crypt" { return .None }
+    let out: str = program
+    for w in words[1..] {
+        if !is_plain_word(w) { return .None }
+        out.push(" $w")
+    }
+    .Some(out)
+}
+
+/// `ssh` with nothing but a key file, a port and which keys to try.
+priv fn plain_ssh(value: str) -> Option<str> {
+    let words = value.trim().split_whitespace()
+    if words.is_empty() || words[0] != "ssh" { return .None }
+    let i: u64 = 1
+    while i < words.len() {
+        let next: str = if i + 1 < words.len() { words[i + 1].trim_bytes({ c => c == '"' || c == '\'' }) } else { "" }
+        let fits = match words[i] {
+            "-i" | "-p" => is_plain_word(next) && !next.starts_with("-"),
+            "-o" => is_one_of(["IdentitiesOnly=yes", "IdentitiesOnly=no", "IdentityAgent=none", "BatchMode=yes"], next),
+            _ => false,
+        }
+        if !fits { return .None }
+        i += 2
+    }
+    .Some(value.trim())
+}
+
+/// Whether `value` is the name of an installed `git credential-…`, or clears the list.
+priv fn is_named_helper(value: str) -> bool { value.skip_bytes(0, { c => std.text.is_ascii_alnum(c) || c == '-' }) == value.len() && !value.starts_with("-") }
+
+/// The answer to everything a repository configured.
+priv fn answer_settings(all: Vec<Setting>) -> Guard {
+    let g = Guard { settings: ALWAYS.to_vec() }
+    let ours: Map<str, str> = Map.new()
+    for s in all { if s.ours { ours.insert(s.key.clone(), s.value.clone()) } }
+
+    let programs: std.OrderedMap<str, Option<str>> = std.OrderedMap.new()
+    let hooks: std.OrderedMap<str, bool> = std.OrderedMap.new()
+    let helpers = false
+    for s in all {
+        let (section, sub, name) = key_parts(s.key)
+        // The user's own hooks aren't for Nova's commands either.
+        if section == "hook" && !sub.is_empty() { hooks.insert(sub, true) }
+        if s.ours { continue }
+        if default_program(s.key) is .Some(_) {
+            let kept = harmless(s.key, s.value)
+            if programs.get_cloned(s.key) is .Some(.None) { kept = .None }
+            programs.insert(s.key.clone(), kept)
+        }
+        if section == "credential" && name == "helper" { helpers = true }
+        // Git takes the first of these, so a later setting doesn't help.
+        if section == "remote" && name == "uploadpack" && !g.options.any({ o => o.starts_with("--upload-pack=") }) {
+            g.options.push("--upload-pack=git-upload-pack")
+            // It would fetch missing objects without the option.
+            g.env.push(("GIT_NO_LAZY_FETCH", "1"))
+        }
+        if section == "remote" && name == "receivepack" && !g.options.any({ o => o.starts_with("--receive-pack=") }) { g.options.push("--receive-pack=git-receive-pack") }
+        if s.key == "core.gitproxy" && !has_name(g.env, "GIT_PROXY_COMMAND") { g.env.push(("GIT_PROXY_COMMAND", "")) }
+        // `ext::` addresses are commands.
+        if section == "protocol" { programs.insert("protocol.ext.allow", .None) }
+    }
+    for (key, kept) in programs.entries() {
+        let default = default_program(key) ?? "never"
+        let value = kept ?? ours.lookup_str(key) ?? default
+        g.settings.push((key.clone(), value.clone()))
+        let (section, sub, name) = key_parts(key)
+        // Without its program a filter that's required fails, also where Nova only looks.
+        if section == "filter" && name != "smudge" && value.is_empty() { g.settings.push(("filter.$sub.required", "false")) }
+    }
+    for (name, _) in hooks.entries() { g.settings.push(("hook.$name.enabled", "false")) }
+    if helpers {
+        g.settings.push(("credential.helper", ""))
+        for s in all {
+            let (section, _, name) = key_parts(s.key)
+            if section == "credential" && name == "helper" && (s.ours || is_named_helper(s.value)) { g.settings.push((s.key.clone(), s.value.clone())) }
+        }
+    }
+    g
+}
+
+/// Makes git refuse to store files whose filter was turned off: they could be secrets that the filter
+/// encrypts. The user can allow the filter in their own config.
+priv fn insist_on_filters(mut settings: Vec<(str, str)>) {
+    for s in mut settings { if s.0.starts_with("filter.") && s.0.ends_with(".required") { s.1 = "true" } }
+}
