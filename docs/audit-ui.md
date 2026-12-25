@@ -11,14 +11,14 @@ Being written at that moment, and so only listed, not judged: the pages for thre
 | | What | A user notices | Original | Whose | Status |
 |---|---|---|---|---|---|
 | 1 | Tooltips never showed, though 146 controls were given one | often | `theme/button.go` and others | `pkg/ui`, `app/theme`, `app/ui/window`; each area for the list below | done in 249c521, e705ba2, c9a0c54; the list in progress |
-| 2 | The mouse pointer never changes its shape: no hand over links and rows, no arrows over the sidebar's edge and the dividers. `Window.set_cursor` exists and nothing calls it. Native text fields have their I-beam | often | `s.Cursor(…)` in 75 places, and MyGo's links and text | `pkg/ui`, then each area | given to its owner |
+| 2 | The mouse pointer never changes its shape: no hand over links and rows, no arrows over the sidebar's edge and the dividers. `Window.set_cursor` exists and nothing calls it. Native text fields have their I-beam | often | `s.Cursor(…)` in 75 places, and MyGo's links and text | `pkg/ui`, then each area | the engine can since e0cdcaa; places in progress, see the list below |
 | 3 | Scroll bars: only the chat, plain text areas, diffs and the terminal draw one. The sidebar, the palette, Settings, pages, dialogs and menus have none | often, with a mouse | `theme/palette.go:723`, MyGo's `ui/scrollbar.go` | `pkg/ui` | done in a953b2c and 6943d55; "always show" waits for `app/nova/desktop` |
 | 4 | When a run failed the chat doesn't say so: no "Thread error" or "Captain failed", no reason, no Retry, Models & Providers or Delete | whenever a run fails | `thread/timeline.go:2317` | `app/ui/thread` | done in 0a01caf |
 | 5 | A window tab has no menu: Pin Tab, Unpin Tab, Duplicate Tab, Close Tab, Close Other Tabs, Reopen Closed Tab. So a tab can't be pinned. `AppState.toggle_pin_tab` and `close_other_tabs` exist and nothing calls them | yes | `shell/tabstrip.go:323` | `app/ui/shell` | done in 41840d4 |
 | 6 | An artifact can't be opened: no preview of a screenshot, no way to a recording or a file. Its row has only Delete | in threads with artifacts | `artifacts/section.go:158`, `open.go` | `app/ui/artifacts` | asked `app/ui/panes` |
 | 7 | Window tabs that don't fit are cut off. The original's strip scrolls sideways | with many tabs | `shell/tabstrip.go:164` | `app/ui/shell` | done in 41840d4 |
 | 8 | Window tabs can't be dragged into another order (`AppState.move_tab` is unused) | yes | `shell/tabstrip.go:303` | `app/ui/shell` | done in 41840d4 |
-| 9 | The keyboard's Back and Forward keys don't step through the threads | rarely | `shell/thread_swipe.go:279` | `pkg/ui` for the keys, then `app/ui/shell` | given to its owner |
+| 9 | The keyboard's Back and Forward keys don't step through the threads | rarely | `shell/thread_swipe.go:279` | `pkg/ui` for the keys, then `app/ui/shell` | the keys reach the app since e0cdcaa; the shell's part open |
 | 10 | Opening a file of another machine in the editor should copy its path and say "Remote path copied" | with remote machines | `gui.go:595` | `app/ui/panes` | open |
 | 11 | Without an editor, the message lacks its second line, "Choose one in Settings > General" | rarely | `gui.go:440` | `app/ui/panes` | open |
 | 12 | The button that enlarges a diagram isn't called "Expand mermaid diagram" | screen readers only | `mermaid/block.go:252` | `app/richtext` | open |
@@ -57,6 +57,26 @@ A theme button, segment or pill with a `tooltip` shows it once the tooltips are 
 | | threads.go:812, 849; pages.go:488, 509, 514; pulls.go:658 | tags; the model; a row's cut texts; the base branch |
 | | drive.go:468, 858, 956 | volume and file names |
 | Settings | settings_machines.go:821, 823, 1056 | the machine's state; "Wakes automatically on message"; "Linked to Captain …" |
+
+## Mouse pointers
+
+`v.cursor(shape)` gives a node and what is in it a shape, since e0cdcaa. Fields and scroll bars have theirs by themselves. The original sets one at these places (`Cursor(` in `internal/ui`), a hand unless it says otherwise. None had one here when this list was made, on 25 December 2026 at `97cf4fa`; each owner has their lines.
+
+| Area | Where, in the original | Has one |
+|---|---|---|
+| Theme | button.go:109, 232; list.go:23; segmented.go:52; surfaces.go:72; action_pill.go:72 | not yet |
+| Shell | shell.go:193 the sidebar's edge (left-right arrows), 587; sidebar.go:517, 889, 1222, 1324, 1786, 2012, 2469, 2584, 2636, 2769, 2824, 2861, 2951; sidebar_usage.go:183; tabstrip.go:247, 493; needs_you_queue.go:149 | not yet |
+| Tile | surface.go:252 and 267, the dividers (up-down and left-right arrows) | not yet |
+| Chat | timeline.go:521, 1737, 2673, 2787, 2963, 3191, 3419; chat_toc.go:372, 489, 544, 564; shell_code_actions.go:56 | not yet |
+| Visuals | table_view.go:90; widget_view.go:577, 599; chrome.go:490; image_view.go:271, 333 | not yet |
+| Composer | composer.go:1891, 1957, 2179, 2212; composer_code_cards.go:221; effort_slider.go:500; home_style.go:71; takeovers.go:285, 546 | not yet |
+| Text | markdown/code.go:281, view.go:1211; mermaid/block.go:251, 261. Selectable text has an I-beam and its links a hand, from MyGo | not yet; `Reader.cursor()` says it, and nobody calls it |
+| Panes | overview.go:319 | not yet |
+| Terminal | MyGo's `plugins/terminal/view.go`, `pointerShape`: I-beam, arrow or what the program asks for | not yet |
+| Browser | floating_browser.go:489 its bar (an open hand), 201 to 208 its edges and corners (arrows in four directions) | not yet |
+| Pages | pages.go:314, 394; threads.go:449, 778, 882; issues.go:737; pulls.go:1338; automations.go:366 | not yet |
+| Drive | memory.go:213; explore.go:320 | not yet |
+| Settings | settings.go:2167; settings_projects.go:346; settings_machines.go:835; settings_account_pool.go:289 | not yet |
 
 ## What no picture shows
 
