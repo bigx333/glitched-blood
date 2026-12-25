@@ -1,11 +1,11 @@
 // hand COMMAND: a person's hands and eyes in the VM, with real events of the system. Points are from the
 // screen's top left corner. It refuses to run on a real Mac.
 //   windows [PID]              the system's windows, front to back, and which app is in front
-//   click X Y [right|double]   down, up
+//   click X Y [right|double]   down, up; says so if something else covers the app in front there
 //   drag X Y X2 Y2             in 20 steps
 //   scroll X Y DY              positive shows what is further down
 //   key CHORD                  Cmd+Shift+P, Escape, Ctrl+Left
-//   type TEXT
+//   type TEXT [fast]           fast: all of it at once, faster than any hand
 //   tree PID                   what VoiceOver finds in the app
 //   press PID LABEL            does what VoiceOver does to activate the element
 //   window PID minimise|restore|fullscreen|window|close|front
@@ -62,7 +62,7 @@ static int key(NSString *chord) {
     return 0;
 }
 
-static void type(NSString *text) {
+static void type(NSString *text, bool fast) {
     [text enumerateSubstringsInRange:NSMakeRange(0, text.length) options:NSStringEnumerationByComposedCharacterSequences usingBlock:^(NSString *s, NSRange a, NSRange b, BOOL *stop) {
         (void)a; (void)b; (void)stop;
         if ([s isEqualToString:@"\n"]) { key(@"Return"); return; }
@@ -76,8 +76,9 @@ static void type(NSString *text) {
             CGEventPost(kCGHIDEventTap, e);
             CFRelease(e);
         }
-        nap(0.01);
+        if (!fast) nap(0.01);
     }];
+    if (fast) nap(1); // What the system hasn't taken yet goes with the program that posted it.
 }
 
 static id attribute(AXUIElementRef e, CFStringRef name) {
@@ -106,6 +107,22 @@ static bool walk(AXUIElementRef e, int depth, bool (^each)(AXUIElementRef, int))
     if (depth > 60 || each(e, depth)) return depth <= 60;
     for (id kid in attribute(e, kAXChildrenAttribute)) if (walk((__bridge AXUIElementRef)kid, depth + 1, each)) return true;
     return false;
+}
+
+// Says so when a click won't reach the app in front, such as under a notification.
+static void look_before(CGPoint p) {
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    AXUIElementRef all = AXUIElementCreateSystemWide(), e = NULL;
+    pid_t pid = 0;
+    if (AXUIElementCopyElementAtPosition(all, p.x, p.y, &e) == kAXErrorSuccess && e) {
+        (void)AXUIElementGetPid(e, &pid);
+        CFRelease(e);
+    }
+    CFRelease(all);
+    if (!pid || pid == front.processIdentifier) return;
+    NSRunningApplication *there = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if ([there.bundleIdentifier hasPrefix:@"com.apple.WebKit"]) return; // The inside of a web view.
+    fprintf(stderr, "hand: at %g,%g is %s, not %s\n", p.x, p.y, (there.localizedName ?: @"another program").UTF8String, (front.localizedName ?: @"the app in front").UTF8String);
 }
 
 static int windows(pid_t only) {
@@ -203,6 +220,7 @@ int main(int argc, char **argv) {
         if ([cmd isEqualToString:@"click"] && a.count > 1) {
             bool right = a.count > 2 && [a[2] isEqualToString:@"right"];
             int times = a.count > 2 && [a[2] isEqualToString:@"double"] ? 2 : 1;
+            look_before(p);
             mouse(kCGEventMouseMoved, p, kCGMouseButtonLeft, 0);
             nap(0.05);
             for (int i = 1; i <= times; i++) {
@@ -226,7 +244,7 @@ int main(int argc, char **argv) {
                 left -= step;
             }
         } else if ([cmd isEqualToString:@"key"] && a.count) return key(a[0]);
-        else if ([cmd isEqualToString:@"type"] && a.count) type(a[0]);
+        else if ([cmd isEqualToString:@"type"] && a.count) type(a[0], a.count > 1 && [a[1] isEqualToString:@"fast"]);
         else if ([cmd isEqualToString:@"press"] && a.count > 1) return press(a[0].intValue, a[1]);
         else if ([cmd isEqualToString:@"window"] && a.count > 1) return window(a[0].intValue, a[1]);
         else { fprintf(stderr, "hand: what?\n"); return 2; }
