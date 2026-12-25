@@ -2,8 +2,9 @@
 // metal_mac.m before draw_layer.
 //
 // A subtree that turns has draw bands of its own, named by a quad of kind QUAD_TURN. Those bands are
-// drawn with the angle in buffer 5, which only the UI_NOVA_PAINT build of the shaders reads.
+// drawn with the angle in buffer 8, which only the UI_NOVA_PAINT build of the shaders reads.
 #define QUAD_TURN    35u
+#define TURN_SLOT    8   // The engine uses 0 to 4, and custom shaders (shader_mac.inc) 5 to 7 in the same encoder.
 #define UI_MAX_TURNS 32u // More turned subtrees than this in a layer are drawn straight.
 
 typedef struct { float at[2]; float c, s; } UiTurn;
@@ -19,8 +20,8 @@ static UiMetalPipelines g_turn_psos;
 
 static void turn_bind(id<MTLRenderCommandEncoder> enc, const UiTurn *t) {
     const UiTurn still = { { 0.0f, 0.0f }, 1.0f, 0.0f };
-    [enc setVertexBytes:t ? t : &still length:sizeof(UiTurn) atIndex:5];
-    [enc setFragmentBytes:t ? t : &still length:sizeof(UiTurn) atIndex:5];
+    [enc setVertexBytes:t ? t : &still length:sizeof(UiTurn) atIndex:TURN_SLOT];
+    [enc setFragmentBytes:t ? t : &still length:sizeof(UiTurn) atIndex:TURN_SLOT];
 }
 
 // The turns among a layer's quads, and the pipelines to draw them with. A window that blends linearly

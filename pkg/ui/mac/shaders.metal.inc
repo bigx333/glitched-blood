@@ -81,7 +81,7 @@ static inline float2 frag_pt(float4 pos, float2 viewport_pt, float2 target_px, f
 // Style.rotation (turn_mac.inc): what turns is placed about `at`, clockwise, and each pixel is taken back
 // to where it was, so distances, clips and texture coordinates stay those of the box at rest.
 struct Turn { float2 at; float c; float s; };
-#define TURN_ARG , constant Turn &turn [[buffer(5)]]
+#define TURN_ARG , constant Turn &turn [[buffer(8)]]
 #define IS_TURNED (turn.s != 0.0f || turn.c != 1.0f)
 #define TURNED(p) (turn.at + float2(turn.c * ((p).x - turn.at.x) - turn.s * ((p).y - turn.at.y), turn.s * ((p).x - turn.at.x) + turn.c * ((p).y - turn.at.y)))
 static inline float2 straight_pt(float2 p, constant Turn &turn) {
