@@ -441,6 +441,65 @@ def menus(a):
 
 
 @part
+def drags(a):
+    """A window tab, a pane's tab, a sidebar row and an issue's card, dragged with the real mouse. Look at the pictures
+    from the middle of each: the copy is faint, and what is under it can be seen."""
+    a.project()
+
+    def drag(what, x, y, x2, y2):
+        moves = subprocess.Popen([machine.ROOT + "/tools/vm.sh", "run", AREA, f"~/hand drag {x} {y} {x2} {y2} 2.4"])
+        time.sleep(1.3)
+        a.shot("carried-" + what)
+        moves.wait()
+        time.sleep(0.8)
+
+    for t in ("Second row", "Third row"): a.thread(t)
+    names = ("Hello project", "Second row", "Third row")
+    rows = lambda: [n.name for n in sorted((n for n in a.tree() if n.role == "AXButton" and n.x < 220 and n.w > 100 and n.name in names), key=lambda n: n.y)]
+    before = rows()
+    if a.equal("three rows are in the sidebar", sorted(before), sorted(names)):
+        top, last = (a.one(n, "Button", where=lambda n: n.x < 220 and n.w > 100) for n in (before[0], before[2]))
+        drag("row", *last.mid, last.mid[0] + 10, top.y + 6)
+        a.equal("the last row goes before the first", rows(), [before[2], before[0], before[1]])
+        first = a.one(before[2], "Button", where=lambda n: n.x < 220 and n.w > 100)
+        drag("row-away", *first.mid, 700, 400)
+        a.equal("one let go elsewhere stays where it was", rows(), [before[2], before[0], before[1]])
+
+    a.key("Cmd+T")
+    a.click("Issues", exact=True, where=lambda n: n.x < 220)
+    time.sleep(0.5)
+    tabs = lambda: [n.name[6:] for n in sorted((n for n in a.tree() if n.role == "AXButton" and n.name.startswith("Close ") and n.y < 60), key=lambda n: n.x)]
+    was = tabs()
+    one, two = (a.one("Close " + n, "Button", where=lambda n: n.y < 60) for n in was[:2])
+    drag("window-tab", one.x - 40, one.mid[1], two.x + 4, one.mid[1])
+    a.equal("a window tab goes behind the next", tabs(), [was[1], was[0]] + was[2:])
+
+    a.click("New Issue")
+    a.click("Issue title...", role="")
+    a.type("Carry me")
+    a.click("Create Issue")
+    a.until("an issue is made", lambda: a.sql("SELECT title FROM issues") == "Carry me")
+    state = lambda: a.sql("SELECT s.name FROM issues i JOIN issue_states s ON s.id = i.state_id")
+    if a.tree() and a.find("Close panel"): a.click("Close panel")
+    a.click("Board", role="", exact=True)
+    time.sleep(0.6)
+    card = a.one("", "", where=lambda n: "Carry me" in n.name + n.value and n.x > 220 and n.y > 100)
+    at = state()
+    to = next(n for n in a.nodes if n.name.startswith("New issue in ") and n.name != f"New issue in {at}" and n.x < 1300)
+    drag("card", *card.mid, to.mid[0], card.mid[1] + 10)
+    a.until("a card goes to the column where it is let go", lambda: state() == to.name[len("New issue in "):])
+
+    a.click("Hello project", where=lambda n: n.x < 220)
+    a.one("Echo: Hello project", role="")
+    files = a.one("Files", "Button", exact=True, where=lambda n: n.x > 800 and n.y < 110)
+    y, h = a.box()[1], a.box()[3]
+    drag("pane-tab", *files.mid, 960, y + h - 45)  # The zone at the bottom, beside a message that may stand there
+    f = next((n for n in a.tree() if n.name == "Files" and n.x > 800), None)
+    a.check("a pane's tab let go at the bottom gets a pane there", f and f.y > 300, f)
+    a.shot("two-panes")
+
+
+@part
 def worktrees(a):
     """New worktrees in a folder of the user's choice, and what is said when that is gone."""
     a.project()
