@@ -1,0 +1,62 @@
+#!/bin/bash
+# A Mac of our own for everything that shows a window: a macOS 14 VM without a window on this Mac.
+#   tools/vm.sh start              start it, unless it runs
+#   tools/vm.sh take AREA          wait for its one desktop and take it; free it as soon as you're done
+#   tools/vm.sh free AREA
+#   tools/vm.sh put AREA FILE...   copy files or folders into ~/t/AREA in the VM
+#   tools/vm.sh run AREA 'CMD'     run a shell command in ~/t/AREA
+#   tools/vm.sh app AREA PROGRAM [ARGS...]   start a program of ours in the desktop; its output is in PROGRAM.log
+#   tools/vm.sh shot AREA OUT.png  a picture of the whole screen
+#   tools/vm.sh get AREA NAME OUT  copy a file back
+#   tools/vm.sh quit AREA          stop what runs from ~/t/AREA
+# 4 cores, 8 GB, 1440x900 at 2x, no internet, no sound, no shared clipboard. The user is `admin`, with sudo.
+# `app` loads tools/vm/macos14.m, as our builds need macOS 15 for one call.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd -P) vm=nova-ui-test v=/tmp/nova-port/vm
+die() { echo "vm: $*" >&2; exit 1; }
+tart=/opt/homebrew/bin/tart
+in_vm() {
+  local ip; ip=$("$tart" ip "$vm" 2>/dev/null) || die "it isn't running; tools/vm.sh start"
+  /usr/bin/ssh -F /dev/null -o HostKeyAlias=$vm -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$v/known_hosts -o LogLevel=ERROR \
+    -o IdentityAgent=none -o IdentitiesOnly=yes -o ConnectTimeout=8 -i $v/key "admin@$ip" "$@"
+}
+running() { "$tart" list --source local --format json | /usr/bin/python3 -I -c "import json,sys; sys.exit(not any(m['Name']=='$vm' and m['State']=='running' for m in json.load(sys.stdin)))"; }
+holds() { [ "$(cat $v/lock/area 2>/dev/null)" = "$1" ] || die "take the desktop first: tools/vm.sh take $1"; touch $v/lock/area; }
+cmd=${1:-}; [ -n "$cmd" ] || { sed -n '2,15p' "$0" >&2; exit 2; }; shift
+if [ "$cmd" != start ]; then
+  area=${1:-}; [[ $area =~ ^[A-Za-z0-9_-]+$ ]] || die "which area?"; shift
+fi
+case "$cmd" in
+  start)
+    if ! running; then
+      mkdir -p $v
+      nohup "$tart" run "$vm" --no-graphics --no-audio --no-clipboard --net-host > $v/run.log 2>&1 < /dev/null &
+      disown
+    fi
+    for _ in $(seq 40); do (in_vm true) 2>/dev/null && { echo "vm: ready"; exit 0; }; sleep 1.5; done
+    die "it didn't come up in a minute: $(tail -3 $v/run.log 2>/dev/null)" ;;
+  take)
+    until mkdir $v/lock 2>/dev/null; do
+      [ "$(cat $v/lock/area 2>/dev/null)" = "$area" ] && break
+      # Whoever took it has done nothing with it for ten minutes.
+      if [ -n "$(find $v/lock/area -mmin +10 2>/dev/null)" ]; then echo "vm: taking over from $(cat $v/lock/area)" >&2; break; fi
+      sleep 2
+    done
+    echo "$area" > $v/lock/area; in_vm "mkdir -p ~/t/$area" ;;
+  free) [ "$(cat $v/lock/area 2>/dev/null)" = "$area" ] && rm $v/lock/area && rmdir $v/lock || true ;;
+  put) for f in "$@"; do COPYFILE_DISABLE=1 tar -C "$(dirname "$f")" -cf - "$(basename "$f")" | in_vm "mkdir -p ~/t/$area && tar -C ~/t/$area -xf -"; done ;;
+  run) in_vm "cd ~/t/$area && { $*
+}" ;;
+  app)
+    holds "$area"; p=$1; shift
+    if ! in_vm 'test -f ~/macos14.dylib'; then
+      /usr/bin/clang -dynamiclib -Wno-deprecated-declarations -mmacosx-version-min=14.0 -framework Metal -framework Foundation -o $v/macos14.dylib "$root/tools/vm/macos14.m"
+      in_vm 'cat > ~/macos14.dylib' < $v/macos14.dylib
+    fi
+    args=; for a in "$@"; do args+=" $(printf %q "$a")"; done
+    in_vm "cd ~/t/$area && mkdir -p home && trap '' HUP && export HOME=\$PWD/home NOVA_DISABLE_KEYCHAIN=1 && { DYLD_INSERT_LIBRARIES=/Users/admin/macos14.dylib ./$(printf %q "$p")$args > $(printf %q "$(basename "$p")").log 2>&1 < /dev/null & echo \$!; }" ;;
+  shot) holds "$area"; in_vm "/usr/sbin/screencapture -x /tmp/shot.png && cat /tmp/shot.png" > "$1"; echo "$1" ;;
+  get) in_vm "cat ~/t/$area/$(printf %q "$1")" > "$2" ;;
+  quit) in_vm "for p in \$(ps -axo pid=,comm= | grep \"/t/$area/\\|^ *[0-9]* \\./\" | awk '{print \$1}'); do kill \$p 2>/dev/null; done; true" ;;
+  *) sed -n '2,15p' "$0" >&2; exit 2 ;;
+esac
