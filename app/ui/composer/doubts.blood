@@ -1,0 +1,110 @@
+/// Messages nobody answered for. The connection dropped, or the hub took too long: it may have the message all
+/// the same. So it isn't given back at once, which would invite sending it twice, but looked for first, in the
+/// thread and its queue. Nothing here sends anything.
+namespace nova.ui.composer
+
+/// A message whose sending failed or wasn't answered, until that is settled on its own hub.
+@derive(Eq)
+pub struct Doubt {
+    sending: Sending
+    /// The hub refused it; there is nothing to look for
+    refused: Option<nova.ui.backend.CallError> = .None
+    looks: u64 = 0
+    looking: bool = false
+    /// When to look again
+    next: nova.protocol.Time = nova.protocol.Time {}
+}
+
+priv const SECOND: i64 = 1_000_000_000
+/// The waits after a look that found nothing. A slow hub can still be at it; after the last one the message goes
+/// back to the user.
+priv const WAITS: [i64; 3] = [3 * SECOND, 10 * SECOND, 20 * SECOND]
+
+/// Takes a message that wasn't sent, or may not have been.
+fn State.unanswered(mut s: State, mut app: nova.ui.state.AppState, move sending: Sending, e: nova.ui.backend.CallError) {
+    if !e.may_have_arrived() {
+        if sending.hub == app.active_hub.id { send_failed(mut app, sending, e) } else { s.doubts.push(Doubt { sending: move sending, refused: .Some(e.clone()) }) }
+        return
+    }
+    let _ = app.toast(.Info, "No answer from the hub", "Looking whether your message arrived. Please don't send it again yet.")
+    s.doubts.push(Doubt { sending: move sending })
+}
+
+/// Settles what can be settled, and looks for the rest once the hub can be asked.
+fn State.look(mut s: State, mut app: nova.ui.state.AppState, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if s.doubts.is_empty() || app.connection != .Connected { return }
+    let here = app.active_hub.id.clone()
+    let kept: Vec<Doubt> = []
+    for d in std.mem.replace(mut s.doubts, []) {
+        if d.sending.hub == here && d.refused is .Some(e) { send_failed(mut app, d.sending, e) } else { kept.push(d.clone()) }
+    }
+    s.doubts = move kept
+    let asked: Vec<str> = []
+    for d in s.doubts { if d.looking && d.sending.hub == here { asked.push(d.sending.params.thread_id.clone()) } }
+    for d in mut s.doubts {
+        let id = d.sending.params.thread_id.clone()
+        if d.sending.hub != here || d.looking || app.now < d.next { continue }
+        d.looking = true
+        if asked.contains(id) { continue }
+        asked.push(id.clone())
+        cx.run(.Look(id))
+    }
+}
+
+/// Whether what the hub has of a thread holds the message: one that wasn't known when it was sent, and that no
+/// other of the same words is taken for. Returns its ID.
+priv fn Doubt.found_in(d: Doubt, list: nova.protocol.MessageListResult, taken: Vec<str>) -> Option<str> {
+    let p = d.sending.params
+    for m in list.messages.items {
+        if m.role == .User && d.fits(m.id, m.text, m.attachments, m.created_at) && !taken.contains(m.id) { return .Some(m.id.clone()) }
+    }
+    for q in list.queue { if q.thread_id == p.thread_id && d.fits(q.id, q.text, q.attachments, q.created_at) && !taken.contains(q.id) { return .Some(q.id.clone()) } }
+    .None
+}
+
+priv fn Doubt.fits(d: Doubt, id: str, text: str, files: [nova.protocol.Attachment], at: nova.protocol.Time) -> bool {
+    let p = d.sending.params
+    if d.sending.known.contains(id) || at < d.sending.after || files.len != p.attachment_ids.len() { return false }
+    for f in files { if !p.attachment_ids.contains(f.id) { return false } }
+    nova.ui.state.trimmed(text) == nova.ui.state.trimmed(p.text)
+}
+
+/// Hears what the hub has of a thread.
+fn State.looked(mut s: State, mut app: nova.ui.state.AppState, thread_id: str, reply: Result<nova.protocol.MessageListResult, nova.ui.backend.CallError>, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let kept: Vec<Doubt> = []
+    let taken: Vec<str> = []
+    let arrived = false
+    let here = app.active_hub.id.clone()
+    for d in std.mem.replace(mut s.doubts, []) {
+        if d.sending.params.thread_id != thread_id || d.sending.hub != here || !d.looking { kept.push(d.clone()); continue }
+        let d = Doubt { looking: false, ..d.clone() }
+        match reply {
+            .Err(e) => {
+                // Without the thread there is nothing left to give it back to.
+                if e.is_permanent() { let _ = app.toast(.Error, "Your message didn't arrive", "Its thread is gone."); continue }
+                d.next = app.now.add_nanos(WAITS[0])
+            },
+            .Ok(list) => {
+                if d.found_in(list, taken) is .Some(id) {
+                    taken.push(id)
+                    arrived = true
+                    continue
+                }
+                if d.looks >= WAITS.len {
+                    undo_send(mut app, d.sending, "The hub didn't answer.")
+                    let _ = app.toast(.Warning, "Your message didn't arrive", "The hub doesn't have it, so it is back in the composer. If it still shows up in the chat, don't send it again.")
+                    continue
+                }
+                d.next = app.now.add_nanos(WAITS[d.looks])
+                d.looks += 1
+            },
+        }
+        cx.cmds.after(std.time.nanos(std.num.max(d.next.unix_nanos() - app.now.unix_nanos(), 0).to_u64()), .Nothing)
+        kept.push(move d)
+    }
+    // Each of the hub's messages is one of ours only once, also at the next look.
+    for d in mut kept { if d.sending.params.thread_id == thread_id && d.sending.hub == here { for id in taken { d.sending.known.push(id.clone()) } } }
+    s.doubts = move kept
+    // It takes the place of the copy shown so far.
+    if arrived && app.has_thread(thread_id) && reply is .Ok(list) { app.apply_message_list(thread_id, list) }
+}
