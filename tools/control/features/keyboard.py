@@ -1,5 +1,7 @@
-"""The menu bar's shortcuts. The menu gets them before the window does, so they take another way than a click."""
+"""The keyboard: the menu bar's shortcuts, which the menu gets before the window does, and Tab, Space and Escape."""
+import time
 from journeys_runner import journey
+from ui import Failed
 
 FIELD = "field:~Search threads, issues"
 
@@ -37,3 +39,47 @@ def menu_shortcuts(j):
     shown = w.has("button:Diffs")
     w.key("Cmd+\\")
     j.check("⌘\\ turns the side panel", w.has("button:Diffs") != shown)
+
+
+def focus(j):
+    t = j.ui.settle()
+    n = t.by_id.get(t.focus)
+    return n.line() if n else "nothing"
+
+
+def tab_to(j, name, most=70):
+    """Goes on with Tab until the control has the focus."""
+    for _ in range(most):
+        t = j.ui.tree()
+        n = t.by_id.get(t.focus)
+        if n and n.role == "button" and n.label.startswith(name): return n
+        j.ui.key("Tab", settle=False)
+        time.sleep(0.04)
+    raise Failed(f"Tab never came to {name!r}")
+
+
+def open_and_leave(j, name):
+    """Opens what a button opens with Space and closes it with Escape: it has the keyboard while it is open, and then the button has."""
+    w = j.ui
+    button = tab_to(j, name)
+    what = button.label.split(":")[0]
+    before = len(w.settle().nodes)
+    w.key("Space")
+    if not j.until(f"{what}: Space opens it", lambda: len(w.settle().nodes) > before + 1, limit=2.0): return
+    for _ in range(2):  # the first may only close the tip of what has the focus
+        w.key("Escape")
+        if len(w.settle().nodes) <= before + 1: break
+    j.until(f"{what}: Escape closes it", lambda: len(w.settle().nodes) <= before + 1, limit=2.0)
+    j.until(f"{what}: the button has the focus again", lambda: f'"{button.label}"' in focus(j), limit=2.0)
+
+
+@journey("Menu bar and shortcuts", daemons=("ours",))
+def menus_and_pickers_by_keyboard(j):
+    for name in ("Sidebar display options", "Claude Code usage limits", "Model: ", "Permissions: ", "Host: ", "Project: "): open_and_leave(j, name)
+
+
+@journey("Menu bar and shortcuts", daemons=("ours",))
+def menus_of_a_chat_by_keyboard(j):
+    t = j.thread("One")
+    j.turn(t["id"])
+    for name in ("Thread actions", "Open pane tab", "Model: ", "Context ", "Workspace ", "Branch "): open_and_leave(j, name)
