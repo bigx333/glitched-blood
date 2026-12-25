@@ -637,6 +637,46 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 
 ## Found by the backend audit (secrets, pty, sandbox)
 
+### 72. The daemon dies some time after the app has quit
+- **Where:** `spawnDetached` in `internal/daemon/lifecycle/manager.go` gives the daemon a pipe to the app as its standard error (`cmd.Stderr = m.stderrTail`).
+- **What happens:** the daemon is meant to outlive the app. Once the app is gone nobody reads the pipe, and the first line that the daemon writes there ends it with SIGPIPE, with every agent and terminal it runs. It writes such lines when looking for updates of the CLIs fails, about Tailscale, and about accounts of the pool.
+- **Fix:** give it a file instead of a pipe.
+- **Repeat:** a small Go program that starts itself like this and ends: the child is gone after its first `fmt.Fprintln(os.Stderr)`.
+- **Test:** none needed here: `spawn_detached` in `app/lifecycle/manager.blood` has always used a file.
+- **Status:** the port never had it.
+
+### 73. The daemon takes a new host ID when it can't read its own
+- **Where:** `EnsureHostID` in `internal/daemon/lifecycle/hostid.go`. Every error but "not found" counts as a damaged file.
+- **What happens:** if `host-id` can't be read for a moment (its rights, too many open files), it is replaced. The machine is then a stranger to the hosts it is paired with, and to what is stored under the old ID.
+- **Fix:** a new ID only for a file that is missing or holds no ID. Otherwise the daemon says why it doesn't start.
+- **Repeat:** `chmod 000 host-id`, then start the daemon.
+- **Test:** "processes that start together agree on one host id" in `app/lifecycle/lifecycle_tests.blood`.
+- **Status:** d0c6296
+
+### 74. Updating skills deletes the user's changes, and brings back skills they deleted
+- **Where:** `CheckUpdates`, `Update` and `Install` in `internal/daemon/skills/registry.go`.
+- **What happens:** an update replaces the skill's whole folder without looking at it, also when Nova updates on its own. A skill whose folder the user has deleted is installed again. Installing a skill replaces any other with the same name, also one the user wrote.
+- **Fix:** a changed skill is replaced only when it is named, else reported ("not updated, because it was changed here"); a deleted one stays deleted; installing refuses to replace a skill that came from elsewhere, and says which folder to move away.
+- **Repeat:** as in the tests.
+- **Test:** "skills are installed, checked and updated" and "an update finds the skill where it was, and what the user did stays" in `app/skills/registry_tests.blood`.
+- **Status:** d0c6296
+
+### 75. Some skills can't be updated, or are installed twice
+- **Where:** `skillIDFromLockEntry` and `locateSkillDir` in `internal/daemon/skills/registry.go`. An update looks for the skill by the name of its folder here, not where it was in the repository.
+- **What happens:** a repository that is one skill, with a name such as "Whole Thing!", and a skill whose folder in the repository is a link, fail with "SKILL.md not found" at every update, or land in a second folder.
+- **Fix:** go by the `skillPath` in the lock file and keep the name.
+- **Repeat:** as in the test.
+- **Test:** "an update finds the skill where it was, and what the user did stays" in `app/skills/registry_tests.blood`.
+- **Status:** d0c6296
+
+### 76. `stop`, `status` and `pair` pass over a word they don't know, and all that follows it
+- **Where:** `runDaemon`, `runStatus`, `runStop`, `runPair` and `runMCP` in `cmd/novad/main.go`, and their like in `cmd/nova/cli.go`. Go's `flag` stops at the first word that is no flag, and nobody looks at the rest.
+- **What happens:** `novad stop test --data-dir DIR` or `nova stop dev` stops the daemon that the user works with, and the agents in it. `novad daemon stop` starts one.
+- **Fix:** refuse it: `stop: unexpected argument "dev"`.
+- **Repeat:** `novad status --data-dir DIR dev --json` answers without JSON.
+- **Test:** "a word that is no flag is refused, not passed over with all that follows it" in `app/novad/cli/commands_tests.blood`.
+- **Status:** 35bdd27
+
 ### 100. Ending a shell with PID 1 would signal every process of the user
 - **Where:** `terminateProcessGroup` in `internal/daemon/runtime/pty/manager.go:1373`, used by every stop and reap path of the terminal manager.
 - **What happens:** it returns early only for `pid <= 0`, so `pid == 1` reaches `syscall.Kill(-pid, …)` with `-pid == -1`. `kill(-1, sig)` signals every process the user may signal, not one process group. A PTY child is never PID 1 on a normal host, so it is a latent footgun rather than a reachable bug, but the guard is off by one.

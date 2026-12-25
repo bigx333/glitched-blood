@@ -14,25 +14,19 @@ Found since, by the tests written after it and by going on reading, and fixed: a
 
 - The comparison of the two daemons (`conformance/`) covers all 285 methods, 19 routes, 41 CLI commands and 85 MCP tools. In the run for this audit 2 of its entries differed, both only in the words of an error: an invalid regular expression without `rg`, and a request to the pool's relay that is no WebSocket. The 12 CLI commands of `nova` itself weren't part of that run, and the event of an available CLI update isn't covered by any.
 - Of the list that `tools/audit` makes, every missing text was looked at. The functions with neither a text nor a namesake, some 1,300, were skimmed, those of `internal/daemon/server` and `cmd/nova` with more care. For most that means finding where a function went, not reading both sides line by line.
-- Read against each other in full: `internal/daemon/orchestrator`, `store`, `provider`, `runtime/git`, `runtime/workspace`, `accountpool`, `hosts`, `server` and `mcp`; in `internal/daemon/sandbox` Boat with its sign-in, Docker and setting up `novad`; `internal/client`; `cmd/nova` without the phone app; and, added by the backend audit, `internal/daemon/secrets`, `internal/daemon/runtime/pty`, and the rest of `internal/daemon/sandbox` (`adapter.go`, `registry.go`, `secrets.go`, `progress.go`). What that found is in `docs/original-bugs.md` (bug 100). The rest is only skimmed, and a fault in its logic, with every text in place, would only show in the comparison or the tests. The ones left that can do the most harm:
-
-  | Package | Lines | What it does |
-  |---|---|---|
-  | `internal/daemon/lifecycle` | 1,770 | The daemon's lock, its start and stop, tokens and the token proofs, paths, the host's ID. Bugs 5 and 6 are from here |
-  | `internal/daemon/skills` | 1,592 | Finds skills, installs and updates them from repositories, and lays them out for a run. It deletes folders and follows links |
-  | `internal/daemon/cliupdate` | 904 | Whether Claude Code, Codex or Antigravity has a newer version, how it was installed, and running its updater |
-  | `internal/browsermcp` | 864 | The browser's tools for agents: the socket between app and helper, and who may use it |
-  | `internal/visual` | 3,230 | Checks what an agent wants to show: pictures, HTML and widgets |
-  | `internal/webtarget` | 402 | Finds and names the elements of a page for agents, and acts on them |
-  | `internal/annotate` | 769 | Marks that the user makes on a page, and the picture cut to them |
-  | `internal/protocol` | 6,594 | Types and method names, mostly without logic. The comparison covers nearly all of it |
-  | `internal/poolcli` | 855 | The command `pool` of `nova` and `novad` |
-  | `internal/exteditor` | 152 | Which code editors are installed, and the command to open one |
-  | `internal/browse`, with `sysweb` | 344 | What the browser pane asks of an engine, and the system's own web view |
-  | `internal/browse/conformance` | 1,319 | Tests for such an engine |
-  | `cmd/novad` | 609 | The command line of `novad`; shares most of it with `cmd/nova` |
+- Read against each other in full: `internal/daemon/orchestrator`, `store`, `provider`, `runtime/git`, `runtime/workspace`, `accountpool`, `hosts`, `server` and `mcp`; in `internal/daemon/sandbox` Boat with its sign-in, Docker and setting up `novad`; `internal/client`; `cmd/nova` without the phone app; and, added by the backend audit, `internal/daemon/secrets`, `internal/daemon/runtime/pty`, and the rest of `internal/daemon/sandbox` (`adapter.go`, `registry.go`, `secrets.go`, `progress.go`). What that found is in `docs/original-bugs.md` (bug 100).
+- Read the same way after that: `internal/daemon/lifecycle`, `skills` and `cliupdate`, `internal/browsermcp`, `visual`, `annotate`, `poolcli`, `exteditor`, `browse` with `sysweb`, `cmd/novad`, the functions of `internal/protocol`, and `internal/webtarget`, whose `snapshot.js` is the original's byte for byte, as is `overlay.js` of `annotate`. That found bugs 72 to 76, in `lifecycle`, `skills` and `cmd/novad`; the others match.
+- Not read against each other: `internal/browse/conformance` (1,319 lines), tests for an engine of the browser pane, which here are `app/browse/conformance_*`; `palette.go` of `visual`, whose recorded calls are compared; the scripts in pages, as they are copies; and the types of `internal/protocol`, which the comparison and the recorded JSON cover.
 - Every use of `context.WithoutCancel` in the original was looked up here, since a cancelled task of ours can't send a request any more, except in a `defer`. That found two of the faults above.
 - The backend audit then read `secrets`, `runtime/pty` and the rest of `sandbox` line by line. The ports are faithful, security included: credential files stay `0600` with an atomic replace, the vault's name and thread-id checks and its redaction (text, stream and JSON) match, the terminal caps, the replay ring, the smallest-viewer size and the per-client input de-duplication match, and Boat keeps no static key and wipes the same ten token keys when its origin changes. The one original defect found is bug 100 (`kill(-1)`), which the port never had. Two differences that stay are a non-UTF-8 secret file refused instead of read (GAPS), with the side effect that such a thread's other secrets aren't redacted after a restart, and a shell's working directory falling back to `/` rather than the daemon's when `HOME` is unset. The sandbox HTTP helpers (16 MiB body cap, status→error mapping, URL redaction) live in the port's web and boat layer, out of this audit's scope.
+
+## Open points
+
+Behaviour of the original that is kept for now, though it can surprise:
+
+- After a message is edited, the agent's own session still holds the earlier version and what followed it. Decided: it stays as in the original.
+- Files attached to a deleted thread stay on the disk in `blobs/`, which Drive and forks use too. The user is being asked.
+- After an update of the app, a daemon without running agents is replaced though terminals are open, which ends their shells: `shouldRestartStaleDaemon` in `internal/daemon/lifecycle/manager.go`, `is_stale` in `app/lifecycle/manager.blood`. Not decided.
 
 ## How to repeat it
 
