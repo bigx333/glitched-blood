@@ -13,7 +13,12 @@ pub struct WorktreeOptions {
 pub struct WorktreeSettings {
     pub env: HostEnv
     pub data_dir: str
+    /// Where new worktrees go
     pub worktrees_dir: str
+    /// Where they go if the user has chosen no folder
+    pub usual_dir: str
+    /// Folders of the user's that they go to, or went to before
+    pub earlier_dirs: Vec<str> = []
     /// New worktrees are copy-on-write copies made by rift.
     pub use_rift: bool = false
     /// What the user wants the names of new branches to begin with; "" is the usual.
@@ -27,6 +32,8 @@ pub shareable service Worktrees {
     fn set_use_rift(enabled: bool);
     fn set_rift_binary(path: str);
     fn set_branch_prefix(prefix: str);
+    /// See [[Worktrees.follow]].
+    fn set_folders(dir: str, earlier: Vec<str>);
     /// Takes the one install slot, waiting for a running install.
     fn begin_install() fails { Error };
     fn end_install();
@@ -40,6 +47,7 @@ pub layer Worktrees.Live(move options: WorktreeOptions): Worktrees {
     fn set_use_rift(enabled: bool) { std.sync.Mutex.with(state) { mut s => s.use_rift = enabled } }
     fn set_rift_binary(path: str) { std.sync.Mutex.with(state) { mut s => s.rift_binary = path.trim() } }
     fn set_branch_prefix(prefix: str) { std.sync.Mutex.with(state) { mut s => s.branch_prefix = prefix.trim() } }
+    fn set_folders(dir: str, earlier: Vec<str>) { std.sync.Mutex.with(state) { mut s => s.worktrees_dir = dir.clone(); s.earlier_dirs = earlier.clone() } }
     fn begin_install() fails { Error } {
         check_cancelled()?
         while !installing.acquire_timeout(1, std.time.millis(QUEUE_SLICE_MS)) { check_cancelled()? }
@@ -51,7 +59,7 @@ priv fn worktree_state(o: WorktreeOptions) -> std.sync.Mutex<WorktreeSettings> {
     let dir = o.worktrees_dir.trim()
     if dir.is_empty() { dir = o.env.get("NOVA_WORKTREES_DIR").trim() }
     if dir.is_empty() { dir = std.path.join(o.data_dir, "worktrees") }
-    std.sync.Mutex.new(WorktreeSettings { env: o.env.clone(), data_dir: o.data_dir.clone(), worktrees_dir: dir })
+    std.sync.Mutex.new(WorktreeSettings { env: o.env.clone(), data_dir: o.data_dir.clone(), worktrees_dir: dir.clone(), usual_dir: dir })
 }
 
 pub struct EnsureWorktreeParams {
@@ -66,12 +74,6 @@ pub struct EnsureWorktreeParams {
     pub base_branch: str = ""
     /// Always a plain git worktree at `base_branch`, even with rift on.
     pub no_rift: bool = false
-}
-
-/// Takes over what the preferences say about new worktrees.
-pub fn Worktrees.follow(p: nova.protocol.AppPreferences) needs { Worktrees } {
-    Worktrees.set_use_rift(p.use_rift_worktrees)
-    Worktrees.set_branch_prefix(p.branch_prefix)
 }
 
 /// Creates the managed worktree `params` describe, or returns the one already there.
@@ -92,29 +94,48 @@ pub fn Worktrees.ensure_told(params: EnsureWorktreeParams) -> (nova.protocol.Wor
     if slug.is_empty() { slug = path_token(params.thread_id) }
     if slug.is_empty() { slug = "wt-${short_uuid()?}" }
 
-    let parent = std.path.join(settings.worktrees_dir, repo_slug)
-    let target = valid_arg("worktree path", std.path.normalize(std.path.join(parent, slug)))?
     let branch = valid_ref("branch", or_default(params.branch, "${nova.protocol.USUAL_BRANCH_PREFIX}$slug"))?
     let default_base = if ident.default_branch.is_empty() { "HEAD" } else { ident.default_branch.clone() }
     let base = valid_ref("baseBranch", or_default(params.base_branch, default_base))?
-    let plan = WorktreePlan { repo: ident.path.clone(), repo_slug, slug, branch, base }
+    let plan = WorktreePlan { repo: ident.path.clone(), repo_slug, slug: slug.clone(), branch, base }
 
-    if is_dir(target) {
-        let existing: Option<nova.protocol.CheckoutInfo> = try { .Some(Git.checkout_identity(target)?) } catch {
-            e => absent<nova.protocol.CheckoutInfo>(e)?
+    let git_knows = known_worktrees(plan.repo)?
+    let away = [d.clone() for d in settings.all_folders() if is_away(settings, d)]
+    let into = repo_folder(settings.worktrees_dir, plan.repo_slug)
+    let found_name = false
+    for n in 1..=MAX_NAMES {
+        let name = nth_name(slug, n)
+        // It stays where it was made, also when new ones go elsewhere now.
+        for dir in settings.all_folders() {
+            let at = std.path.join(repo_folder(dir, plan.repo_slug), name)
+            if !is_dir(at) || !is_ours(ident, git_knows, at) { continue }
+            let existing: Option<nova.protocol.CheckoutInfo> = try { .Some(Git.checkout_identity(at)?) } catch {
+                e => absent<nova.protocol.CheckoutInfo>(e)?
+            }
+            plan.slug = name.clone()
+            if existing is .Some(found) { return (describe(settings, params, plan, found, true)?, "") }
         }
-        if existing is .Some(found) { return (describe(settings, params, plan, found, true)?, "") }
+        if !is_taken(std.path.join(into, name)) && !is_name_away(away, git_knows, plan.repo_slug, name) { plan.slug = name; found_name = true; break }
     }
+    if !found_name { fail .Other { message: "git worktree: $into has something under every name for $slug" } }
     let told = ""
     if is_blank(params.branch) {
         let (name, note) = new_branch_name(settings.branch_prefix, plan.repo, plan.slug)?
         plan.branch = name.clone()
         told = note.clone()
     }
+    let parent = make_repo_folder(plan.repo_slug)?
+    let target = valid_arg("worktree path", std.path.normalize(std.path.join(parent, plan.slug)))?
+    // Somebody has thrown its folder away. Only this one is forgotten: others may be on a disk that isn't connected.
+    if git_knows.contains(target) { let _ = try_run(plan.repo, .Interactive, ["worktree", "remove", "--force", "--", target.clone()])? }
     let rift = settings.use_rift && !params.no_rift
     let was_there = path_exists(target)
     let known = !rift && try_text(plan.repo, .Interactive, ["rev-parse", "--verify", "refs/heads/${plan.branch}"])? is .Some(_)
-    let made = try { if rift { create_with_rift(settings, params, plan)? } else { create_with_git(settings, params, plan, target, known)? } } catch {
+    let made = try {
+        let wt = if rift { create_with_rift(settings, params, plan, parent)? } else { create_with_git(settings, params, plan, target, known)? }
+        mark_made(ident.common_git_dir, wt.path)?
+        wt
+    } catch {
         e => {
             // The next caller with this name would take half a checkout for a worktree.
             if std.tasks.scope_cancelled() && !was_there && path_exists(target) { take_back(settings, plan, target, rift, known) }
@@ -127,9 +148,6 @@ pub fn Worktrees.ensure_told(params: EnsureWorktreeParams) -> (nova.protocol.Wor
 priv fn create_with_git(settings: WorktreeSettings, params: EnsureWorktreeParams, plan: WorktreePlan, target: str, known: bool) -> nova.protocol.Worktree
     needs { Git, std.sys.Fs, std.sys.Clock } fails { Error }
 {
-    try { make_dirs(std.path.join(settings.worktrees_dir, plan.repo_slug), 493)? } catch {
-        e => fail Error.Other { message: "git worktree: mkdir parent: ${io_text("mkdir", e)}" },
-    }
     let _ = if known {
         Git.run(plan.repo, .Interactive, ["worktree", "add", "--", target.clone(), plan.branch.clone()])?
     } else {
@@ -147,7 +165,8 @@ priv fn take_back(settings: WorktreeSettings, plan: WorktreePlan, target: str, r
             let _ = try Git.run(plan.repo, .Interactive, ["worktree", "unlock", "--", target.clone()])
             let _ = try Git.run(plan.repo, .Interactive, ["worktree", "remove", "--force", "--", target.clone()])
             let _ = try delete_tree(target)
-            let _ = try Git.run(plan.repo, .Interactive, ["worktree", "prune"])
+            // Not `prune`, which would forget those on a disk that isn't connected.
+            let _ = try Git.run(plan.repo, .Interactive, ["worktree", "remove", "--force", "--", target.clone()])
             if !known { let _ = try Git.run(plan.repo, .Interactive, ["branch", "-D", "--", plan.branch.clone()]) }
         }
     }
@@ -301,6 +320,11 @@ pub fn Worktrees.delete(repo_path: str, worktree_path: str, force: bool, delete_
     let ident = Git.checkout_identity(repo_path)?
     let path = valid_path("worktree path", canonical_path(valid_path("worktree path", worktree_path)?))?
     if path == ident.path { fail .Other { message: "git worktree: refusing to delete primary repository checkout" } }
+    if path_exists(path) {
+        if !was_made_here(path) { fail .Other { message: "git worktree: $path wasn't made by Nova, so it stays" } }
+    } else if !force {
+        for dir in settings.all_folders() { if path.starts_with("$dir/") && is_away(settings, dir) { fail .Other { message: away_message(dir) } } }
+    }
     if has_rift_marker(path) {
         delete_rift_copy(settings, ident.path, path, force)?
         remove_quiet(archive_file(settings, path))
@@ -325,7 +349,6 @@ pub fn Worktrees.delete(repo_path: str, worktree_path: str, force: bool, delete_
         },
     }
     remove_quiet(archive_file(settings, path))
-    let _ = try_run(ident.path, .Background, ["worktree", "prune"])?
     if !branch.is_empty() {
         let name = valid_ref("branch", branch)?
         let _ = try_run(ident.path, .Interactive, ["branch", if force { "-D" } else { "-d" }, "--", name])?
