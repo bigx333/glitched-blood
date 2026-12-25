@@ -62,6 +62,7 @@ Nothing stands in the way of these. The row goes with the fix.
 | `app/theme/sound` | Sounds play on macOS only | The original's audio library also plays on Linux and Windows; `pkg/audio` has no output, so `sound_mac.c` is ours | `internal/ui/theme/sound.go` |
 | `app/ui/composer` | The composer's edge lights up when its text has the focus, not when Tab reaches one of its buttons | `pkg/ui` tells a box about its own focus, not about the focus of what is in it | `internal/ui/thread/composer.go` |
 | `app/ui/composer` | The light that sweeps over the composer leaves out a square around the send button instead of following the round notch, and the glow after a change of permissions follows the full box | As the shadow of `contour` above | `internal/ui/thread/access_fx.go` |
+| `app/ui/drive` | Every row of a volume's file tree in view is a Tab stop, where the original's tree is one. The arrow keys work as there | A row takes the focus itself, and `pkg/ui` has no group that counts as one stop | `internal/ui/pages/drive.go` (MyGo's tree) |
 | `app/ui/code` | The code editor has one caret: no others with Option+click, by columns, or on each match (Select All Occurrences, Split into Lines), and no Expand Selection | The editor is written for this app, with one selection throughout | MyGo's `ui/editor` |
 | `app/ui/code` | Code can't be folded, and find has neither regular expressions nor a search within the selection. A diff has no find | Not written yet | MyGo's `ui/editor` |
 | `app/ui/panes` | Without a daemon, the Files pane lists nothing, where the original reads the folder on this Mac | `Desk` can't list a folder; only a window without any hub needs it | `internal/ui/panes/files.go` (`scanLocalEntries`) |
@@ -84,6 +85,7 @@ Nothing stands in the way of these. The row goes with the fix.
 | `app/ui/terminal` | A trackpad's scrolling follows each event, where the original evens the events out over frames | To be judged by hand on a real trackpad first | `plugins/terminal/smooth.go` of MyGo |
 | `app/ui/visuals` | A slider's knob doesn't grow into a lens of glass while it is held | The glass effect is the toolkit's own drawing there; `pkg/ui` has none for a control | MyGo's `ui/slider.go` |
 | `app/ui/visuals` | A visual that the hub can't send isn't read from this Mac's data folder instead | `Backend.download_visual` takes no path; only daemons older than its route need it | `cmd/nova/visuals.go` |
+| `app/ui/visuals` | After an enlarged diagram, picture or widget is closed, nothing has the focus. The original gives it back to what had it before | Only Drive says where it goes (`EnlargeDiagram.back`). `CloseLightbox` asks for it there, but it doesn't arrive. The cause isn't known: with `pkg/ui` alone the same works. The check for it waits in `app/ui/window/window_tests.blood` | `internal/ui/visuals/chrome.go:410` (MyGo's `ui.DialogBase`) |
 | `app/svg/system` | SVGs have no text on Linux and Windows | Only Core Text is ported; Pango and DirectWrite are not | MyGo's `internal/text` |
 
 ## Text and diagrams
