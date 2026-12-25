@@ -2718,6 +2718,7 @@ static int32_t named_key_code(unsigned short kc) {
         case kVK_F10: return UI_KEY_F10;
         case kVK_F11: return UI_KEY_F11;
         case kVK_F12: return UI_KEY_F12;
+        case 114: return 0xF727; // Help, where a PC keyboard has Insert
         case 117: return 0xF728;
         case 115: return 0xF729;
         case 119: return 0xF72B;
