@@ -3,7 +3,7 @@ import glob, json
 from journeys_runner import journey
 
 
-@journey("Drive")
+@journey("Drive", original="forgotten topics are never loaded, so they can't be shown or restored")
 def memory_topic(j):
     w = j.ui
     w.press("button:Drive")

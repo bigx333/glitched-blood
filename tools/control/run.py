@@ -29,8 +29,12 @@ def profile(run, evidence):
 def alive(pid, what):
     """Whether `pid` still is the program we started, and not another that got its number."""
     if not pid: return False
-    out = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "stat=,command="], capture_output=True, text=True).stdout.strip()
-    return bool(out) and not out.startswith("Z") and what in out
+    for _ in range(5):
+        out = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "stat=,command="], capture_output=True, text=True).stdout.strip()
+        if not out or out.startswith("Z"): return False
+        if what in out: return True
+        time.sleep(0.05)  # a program that has just started may not show its arguments yet
+    return False
 
 
 def stop(pid, what, limit=6.0):

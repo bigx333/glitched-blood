@@ -24,3 +24,4 @@ Preconditions: a run on Home without topics.
 ## Gotchas
 
 - A new topic is only a draft until it is saved.
+- `Show forgotten` shows nothing, as in the original: neither app asks the daemon for forgotten topics. `memory_topic` fails there until that is decided.

@@ -16,10 +16,11 @@ import ui
 ALL = {}
 
 
-def journey(area, daemons=("ours", "original"), gui=True, needs=""):
-    """`area` groups the results; `needs` names a screen that isn't finished yet."""
+def journey(area, daemons=("ours", "original"), gui=True, needs="", original=""):
+    """`area` groups the results; `needs` names a screen that isn't finished yet; `original` says what the
+    original gets wrong in the same way, so that the journey fails for both."""
     def add(f):
-        ALL[f.__name__] = (f, area, daemons, gui, needs)
+        ALL[f.__name__] = (f, area, daemons, gui, f"unfinished: {needs}" if needs else f"same as the original: {original}" if original else "")
         return f
     return add
 
@@ -159,11 +160,12 @@ def main():
             failed = [c for c in d["checks"] if not c[1]]
             ok = not failed and not d["error"]
             bad += not ok
-            print(f"  {'pass' if ok else 'FAIL'}  {d['name']}  {len(d['checks']) - len(failed)}/{len(d['checks'])} checks, {d['seconds']} s" + (f"  [unfinished: {d['needs']}]" if d["needs"] and not ok else ""))
+            print(f"  {'pass' if ok else 'FAIL'}  {d['name']}  {len(d['checks']) - len(failed)}/{len(d['checks'])} checks, {d['seconds']} s" + (f"  [{d['needs']}]" if d["needs"] and not ok else ""))
             for what, _, seen in failed: print(f"        - {what}: {seen}")
             if d["error"]: print("        ! " + d["error"].strip().replace("\n", "\n          "))
             if not ok: print(f"        {d['evidence']}")
-    print(f"\n{len(done) - bad} of {len(done)} journeys pass, daemon: {a.daemon}")
+    told = sum(1 for d in done if d["needs"] and (d["error"] or any(not c[1] for c in d["checks"])))
+    print(f"\n{len(done) - bad} of {len(done)} journeys pass, daemon: {a.daemon}" + (f"; {told} of the others are expected to fail" if told else ""))
     if a.json: json.dump(done, open(a.json, "w"), indent=1)
     return 1 if bad else 0
 
