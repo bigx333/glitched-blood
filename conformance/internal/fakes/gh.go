@@ -170,6 +170,35 @@ func gh() {
 				return
 			}
 			print(obj{"login": "octotester", "id": 1, "name": "Octo Tester", "email": "octo@example.com"})
+		case strings.Contains(strings.Join(args, " "), "/pulls/") && strings.Contains(strings.Join(args, " "), "/comments"):
+			// Comments on files. The diff ends at line 100.
+			var n string
+			for _, a := range args {
+				if strings.HasPrefix(a, "repos/") {
+					n = strings.Split(strings.SplitN(a, "/pulls/", 2)[1], "/")[0]
+				}
+			}
+			p := find(n)
+			cs, _ := p["fileComments"].([]any)
+			if !has(args, "POST") {
+				if cs == nil {
+					cs = []any{}
+				}
+				print(cs)
+				return
+			}
+			body, _ := io.ReadAll(os.Stdin)
+			logLine("gh", obj{"in": string(body)})
+			var in obj
+			_ = json.Unmarshal(body, &in)
+			if line, ok := in["line"].(float64); ok && line > 100 {
+				fail("gh: Validation Failed (HTTP 422)")
+			}
+			c := obj{"id": 9000 + len(cs) + 1, "user": obj{"login": "octotester"}, "body": in["body"], "path": in["path"], "line": in["line"], "side": in["side"],
+				"created_at": "2020-02-03T00:00:00Z", "updated_at": "2020-02-03T00:00:00Z"}
+			p["fileComments"] = append(cs, c)
+			save()
+			print(c)
 		case strings.HasPrefix(arg(1), "user/repos"):
 			print(state["apiRepos"])
 		case has(args, "--input"):

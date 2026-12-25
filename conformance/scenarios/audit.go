@@ -618,4 +618,27 @@ func init() {
 		other.WaitExit(8 * time.Second)
 		w.Record("daemon exit", "stop, the word first", M{"exit": code, "stdout": out, "stderr": strings.TrimPrefix(strings.TrimPrefix(text, "nova: "), "novad: "), "named": d.Ending() == "running", "other": other.Ending() == "running"})
 	})
+
+	add("bugs/122-comment-on-a-file", func(w *World) {
+		d := w.Daemon("data")
+		dir, p := repoProject(w, d, "alpha")
+		w.Remote(dir, "octo/alpha")
+		w.MustWrite("gh.json", ghState)
+		c := d.Full()
+		say := func(label string, more M) {
+			more["repoPath"], more["number"], more["body"] = dir, 7, "About "+label
+			c.CallAs(label, "pr.comment", more)
+		}
+		say("the file", M{"path": "src/main.go"})
+		say("a line", M{"path": "src/main.go", "line": 2})
+		say("a removed line", M{"path": "src/main.go", "line": 1, "side": "LEFT"})
+		say("a line that isn't in the diff", M{"path": "src/main.go", "line": 900})
+		say("a line of no file", M{"line": 2})
+		say("nothing in particular", M{})
+		t := d.Call("thread.create", M{"title": "Reviewer", "projectId": p.Str("id"), "worktreeMode": "checkout"})
+		m := d.MCP(t.Str("id"), p.Str("id"), nil)
+		m.Tool("pr_comment", M{"number": 7, "body": "From a tool", "path": "src/main.go", "line": 2, "side": "RIGHT"})
+		c.CallAs("in the end", "pr.comments", M{"repoPath": dir, "number": 7})
+		w.Record("gh calls", "arguments sent to gh", w.FakeCalls("gh"))
+	})
 }

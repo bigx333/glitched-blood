@@ -810,10 +810,12 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 
 ### 122. A comment on a file doesn't say which file
 - **Where:** `Comment` at `internal/daemon/runtime/git/pulls.go:637`, which drops `Path`, `Line` and `Side`.
-- **What happens:** the diff's field says "Leave a review comment on a.go...", and the toast "a.go on #7". GitHub gets a general comment with the words alone. The MCP tool `pr_comment` takes a path, a line and a side, and drops them as well.
-- **Fix:** a real comment on the file through `gh api repos/{owner}/{repo}/pulls/N/comments` (`subject_type=file` without a line), or at least the path in front of the words.
+- **What happens:** the diff's field says "Leave a review comment on a.go...", and the toast "a.go on #7". GitHub gets a general comment with the words alone. The MCP tool `pr_comment` takes a path, a line and a side, and drops them as well. Comments that others leave on files never show in Nova: `Comments` at `:538` reads only the general ones, though the tool `pr_comments` promises both.
+- **Fix:** with a path, post to `repos/OWNER/REPO/pulls/N/comments` for the newest commit, on the line and side given, or on the whole file (`subject_type`). The repository is taken from the pull request's address, since `gh api` alone takes a fork's own. If GitHub refuses the line, the call fails, says so, and posts nothing elsewhere; so does a line without a path. `pr.comments` reads both kinds.
 - **Repeat:** write "Why?" about a file in the Diff tab and look at the pull request on GitHub.
-- **Status:** open, also in the port (`GitHub.comment` in `app/git/pulls.blood`)
+- **Scenario:** `bugs/122-comment-on-a-file` in `conformance/`
+- **Test:** "a comment on a file or a line becomes one on GitHub too, or none" and "pull request operations through a fake gh" in `app/git/github_tests.blood`.
+- **Status:** 6f74fab
 
 ### 123. Asking about a pull request takes it from the thread that made it
 - **Where:** `internal/ui/pages/pulls.go:1636`: `LinkedThreadID = created.ID`.
