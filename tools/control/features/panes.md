@@ -21,7 +21,7 @@ Preconditions: a project from `seed-repo`, and a thread in it that sent `[tool] 
 
 - **Diffs.** Press `button:Diffs` in the pane's bar. `notes.txt` is listed with `edited by claude`.
 - **Files.** Press `button:Files`, then `~README.md`. Click in the text, type, `ui key Cmd+S`: the file in the thread's worktree has it, the project's own copy doesn't.
-- **Terminal.** Press the shell's icon, `ui type "echo $((40+2))-shell"`, `ui key Enter`, `ui wait --text 42-shell`.
+- **Terminal.** Press `button:Shell`, wait for `Connected`, click into it, then `ui type "echo 42 > out"` and `ui key Enter`. What it shows isn't in the accessibility tree, so look for the file in the thread's worktree, or at a picture.
 - **Todos.** `control-nova mcp todos_set '{"todos": […]}'` shows them without a reload.
 - **Proof.** `journeys.py diffs_of_a_project files_of_a_project edit_a_file terminal overview_todos`
 

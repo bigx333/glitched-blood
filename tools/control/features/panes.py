@@ -1,5 +1,5 @@
 """The panes beside a chat: diffs, files, the terminal and the browser."""
-import struct, time, zlib
+import os, struct, time, zlib
 from journeys_runner import journey
 
 
@@ -39,10 +39,12 @@ def files_of_a_project(j):
     j.shows("A repository to test with.", called="a file opens")
 
 
+def folder(t, j): return j.run.sql("SELECT path FROM worktrees WHERE thread_id = ?", t["id"])[0]["path"]
+
+
 def on_disk(t, j, name):
-    """The thread's own copy of a file: in its worktree, or in the project."""
-    w = j.run.sql("SELECT path FROM worktrees WHERE thread_id = ?", t["id"])
-    return open(f"{w[0]['path']}/{name}").read()
+    """The thread's own copy of a file, in its worktree."""
+    return open(f"{folder(t, j)}/{name}").read()
 
 
 @journey("Panes")
@@ -161,12 +163,32 @@ def the_editor_follows_the_caret(j):
 
 @journey("Panes")
 def terminal(j):
+    """What the shell shows isn't in the accessibility tree, so its commands leave files."""
     _, t = in_project(j, "Hello")
-    j.ui.press("key=shell") if j.ui.has("key=shell") else j.ui.press(next(n for n in j.ui.tree().find("button:Shell")))
-    j.ui.settle()
-    j.ui.type("echo $((40+2))-shell")
-    j.ui.key("Enter")
-    j.shows("42-shell", called="the shell answers")
+    w = j.ui
+    w.press(next(n for n in w.tree().find("button:Shell")))
+    j.shows("Connected", called="a shell starts")
+    w.settle()
+    out = lambda name: on_disk(t, j, name).strip() if os.path.exists(folder(t, j) + "/" + name) else ""
+    w.click(1150, 500)  # it has no focus when it opens, as in the original
+    w.settle()
+    w.type("echo $((40+2)) > typed")
+    w.key("Enter")
+    j.until("after a click it takes commands, in the thread's own folder", lambda: out("typed") == "42")
+    w.type("seq 1 3000; echo done > long")
+    w.key("Enter")
+    j.until("a long output ends", lambda: out("long") == "done")
+    time.sleep(0.5)
+    left = w.undrawn()
+    j.check("and is drawn at once", not left, f"a redraw changes {left}")
+    w.type("sleep 60")
+    w.key("Enter")
+    time.sleep(0.5)
+    w.key("Ctrl+C")
+    w.type("echo $? > stopped")
+    w.key("Enter")
+    j.until("⌃C stops a command", lambda: out("stopped") == "130")
+    j.picture("shell")
 
 
 @journey("Panes")
