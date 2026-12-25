@@ -32,8 +32,9 @@ case "$cmd" in
   start)
     if ! running; then
       mkdir -p $v
-      nohup "$tart" run "$vm" --no-graphics --no-audio --no-clipboard --net-host > $v/run.log 2>&1 < /dev/null &
-      disown
+      # In a session of its own, so that it doesn't end with the shell of whoever started it.
+      echo "== $(date '+%F %T') started" >> $v/run.log
+      /usr/bin/python3 -I -c 'import os,sys; os.fork() and os._exit(0); os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' "$tart" run "$vm" --no-graphics --no-audio --no-clipboard --net-host >> $v/run.log 2>&1 < /dev/null
     fi
     for _ in $(seq 40); do (in_vm 'pgrep -qx Dock') 2>/dev/null && { echo "vm: ready"; exit 0; }; sleep 1.5; done
     die "it didn't come up in a minute: $(tail -3 $v/run.log 2>/dev/null)" ;;
