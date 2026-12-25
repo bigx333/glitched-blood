@@ -1079,6 +1079,118 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Test:** "earlier messages that don't come say why, and can be asked for again" in `app/ui/thread/timeline_tests.blood`
 - **Status:** 56a8db9
 
+## Found by reading Settings line by line
+
+### 150. Seven settings do nothing
+- **Where:** `internal/protocol/models.go:1372` to `:1440`. Nothing in `internal/daemon` or `cmd` reads `userEmail`, `gitSign`, `branchPrefix`, `titlePrompt`, `worktreeFolder` or `compactAtOverrides["archive_idle_days"]`; `userName` is only the author of comments (`pages/issues.go`, `pages/pulls.go`).
+- **What happens:** Settings takes and saves them, says "Saved", and nothing changes: commits aren't signed with "Sign commits" and have git's own name and address, new branches keep their prefix, titles ignore the instructions, worktrees stay in the usual folder, and idle threads are never archived.
+- **Fix:** the user decides, since each is something new the daemon would do: pass `-S` and `user.name`/`user.email` to `git.commit`; use the prefix and the folder for new worktrees; give the instructions to whatever writes titles, which today is a rule without a model (`GenerateLocalTitle`); archive settled threads once a day. Or take the settings away.
+- **Repeat:** turn on "Sign commits (GPG / SSH)" and commit from Nova: `git log --show-signature` shows none.
+- **Status:** the user decides
+
+### 151. Saving Boat's settings drops the organization that pays
+- **Where:** `internal/ui/pages/settings_boat.go:256` (the form begins empty) and `applyBoat` in `internal/daemon/sandbox/registry.go`, which deletes an organization that isn't sent.
+- **What happens:** the hub never says which organization is saved, so after a restart the field is empty. Saving anything else in Advanced, such as the base URL, forgets the organization, and sandboxes are billed to the user's own wallet from then on.
+- **Fix:** report `org` in the status of the credentials, and begin the form with it.
+- **Repeat:** save an organization wallet, restart the app, open Manage > Advanced and press "Save settings".
+- **Test:** "151: saving Boat's settings keeps the organization that pays" in `app/ui/settings/faults_tests.blood`; "151: the status of Boat says which organization pays" in `app/sandbox/secrets_tests.blood`
+- **Status:** ebabe6c, 7de9136
+
+### 152. The hub's preferences undo what isn't saved yet
+- **Where:** `cmd/nova/backend.go:1935`: after every save the hub's hint has all preferences read and put in the place of those in the window (`ApplyPreferences`).
+- **What happens:** what was typed in a field that waits for its Save button is lost when anybody saves a preference, on the phone for example. A switch turned while an older copy is on its way goes back, and the next save makes that last. Dragging the opacity slider with a hub far away jumps for the same reason.
+- **Fix:** remember what the hub had, and keep every field that differs from it here. Read again if a save began or ended since the read was asked for.
+- **Repeat:** with a slow hub, turn two switches in General within its round trip, then a third.
+- **Test:** "152: what is typed or chosen meanwhile stays when the hub's preferences come" in `app/nova/live/live_tests.blood`
+- **Status:** 1d0e4f1
+
+### 153. Settings says "Saved" when nothing was
+- **Where:** `internal/ui/state/thread_order.go:189` (`_, _ = s.Backend.UpdateSettings`), and `runRPC(…, nil)` for favorites (`pages/settings.go:2321`), the order of issue states (`:3023`) and a custom theme (`:978`).
+- **What happens:** "Profile saved", "Saved" and the like show as the button is pressed. When the hub refuses or is gone, nobody says so, and the change is gone at the next start.
+- **Fix:** say it, and take back what can be: a favorite, and an order.
+- **Repeat:** stop the daemon, change the profile and press Save.
+- **Test:** "153: …" in `app/ui/state/preferences_tests.blood` and `app/ui/settings/faults_tests.blood`
+- **Status:** 1d0e4f1, 4e61b76
+
+### 154. A code font size of 11 or 12 shows as 13
+- **Where:** `internal/ui/pages/settings.go:1091`: `max(CodeFontSize, 13)`.
+- **What happens:** the size is used, but Settings shows 13 when it is opened again.
+- **Fix:** show the size, and 13 only when there is none.
+- **Repeat:** choose 11, leave Settings and come back.
+- **Test:** "154: a small code font size shows as it was chosen" in `app/ui/settings/faults_tests.blood`
+- **Status:** 4e61b76
+
+### 155. What couldn't be loaded looks as if there were nothing
+- **Where:** `fetchUsageSummary` (`pages/settings.go:3035`), `fetchEnvVars` and `fetchWorktrees` (`settings_projects.go:145`, `:167`), `scanImportCandidates` (`settings.go:2365`).
+- **What happens:** when the hub can't answer, Settings says "No usage recorded yet", "No environment variables configured", "No active Nova worktrees" or "No local … sessions discovered yet". Refresh says nothing either.
+- **Fix:** keep the error, and show it in that place.
+- **Repeat:** open Usage & cost while the daemon is stopped.
+- **Test:** "155: what couldn't be loaded isn't shown as nothing" in `app/ui/settings/faults_tests.blood`
+- **Status:** 4e61b76
+
+### 156. A long import fails after 15 seconds, and a second one brings sessions twice
+- **Where:** `pages/settings.go:2439` (the limit of every call) and `import.run` in `internal/daemon/server/handlers.go:700`, which reads the list of imported sessions once and saves it at the end.
+- **What happens:** with many or long transcripts Settings says "Import failed". The call is cancelled with it: the sessions done so far are threads already, but the list isn't saved, so importing again brings them once more. In the port, whose daemon finished the first import, 40 sessions became 77 threads.
+- **Fix:** give it time (half an hour), note each session as it is in, and let two imports share the work.
+- **Repeat:** import some hundred sessions, and press Import again when it fails.
+- **Test:** "156: daemon: an import nobody waits for any more is not made twice" in `app/server/given_up_tests.blood`; "156: an import may take its time" in `app/ui/settings/faults_tests.blood`
+- **Status:** 7379959, 1e604c9
+
+### 157. An address that was only tried counts as saved
+- **Where:** `internal/ui/pages/settings_machines.go:533`: what Test answers becomes the provider's state.
+- **What happens:** after Test with another Docker socket the provider shows as Configured, and New sandbox offers it, though nothing was saved. A typing error there makes a provider that works look broken.
+- **Fix:** keep the answer only when it is the saved address that was tested.
+- **Repeat:** Configure Docker, type the path of another socket and press Test.
+- **Test:** "157: an address that was only tried isn't taken for a saved one" in `app/ui/settings/faults_tests.blood`
+- **Status:** 4e61b76
+
+### 158. Unsaved setup scripts are lost by looking at another project
+- **Where:** `reconcile` in `internal/ui/pages/settings_projects.go:105`.
+- **What happens:** the drafts are one pair for all projects and start over with each. Scripts that another client saved don't show either: the page takes its old text for an unsaved change, and Save would put it back.
+- **Fix:** keep the drafts by project, and let those nobody touched follow the hub.
+- **Repeat:** change an install script, choose another project in the switcher and come back.
+- **Test:** "158: scripts that aren't saved wait while another project is open" in `app/ui/settings/faults_tests.blood`
+- **Status:** 4e61b76
+
+### 159. Deleting a sandbox or removing a machine asks nothing
+- **Where:** `internal/ui/pages/settings_machines.go:1035` and `settings_machines_card.go:340`.
+- **What happens:** one click on Delete ends a sandbox with everything in it. Remove forgets a machine with its token, and pairing it again takes a code from that machine. Deleting a worktree, removing a project or an account does ask.
+- **Fix:** ask, as for a worktree.
+- **Repeat:** press Delete beside a sandbox.
+- **Status:** the user decides: each needs a new question, as in 36
+
+### 190. A port that is no number is taken for the usual one
+- **Where:** `addSSHMachine` in `internal/ui/pages/settings_machines_card.go:732`: `sshPort, _ := strconv.Atoi(…)`.
+- **What happens:** a typing error such as `22o2` adds the machine with port 22, which then can't be reached, and nothing says why.
+- **Fix:** refuse it, and say which field.
+- **Repeat:** add an SSH machine with the port `22o2`.
+- **Test:** "190: a port that is no number isn't taken for the usual one" in `app/ui/settings/faults_tests.blood`
+- **Status:** 4e61b76
+
+### 191. Docker sandboxes offer Fork and Snapshot, which always fail
+- **Where:** `internal/ui/pages/settings_machines.go:978` and `:1004`.
+- **What happens:** the buttons show for every sandbox, and for Docker's the hub answers "docker does not support fork". The provider's capabilities say so beforehand.
+- **Fix:** show them where the provider can do it.
+- **Repeat:** press Fork beside a Docker sandbox.
+- **Test:** "191: a Docker sandbox offers no fork or snapshot, which Docker's can't have" in `app/ui/settings/faults_tests.blood`
+- **Status:** 4e61b76
+
+### 192. A theme of one's own can't be changed or chosen again after a restart
+- **Where:** `newSettingsPageState` in `internal/ui/pages/settings.go:172`: the form always begins with the same example.
+- **What happens:** the hub keeps the themes, but nothing lists them. After a restart the card "Custom" shows the example's colors, also while the saved theme is in use. Changing one color there makes another theme without the rest, and after choosing a built-in theme there is no way back.
+- **Fix:** begin the form with the theme in use, or the one saved last.
+- **Repeat:** save a theme, restart, choose Rose Quartz, and try to go back.
+- **Test:** "192: the theme saved before is there to be changed, and chosen again" in `app/ui/settings/faults_tests.blood`. Of several saved themes only one shows; a list would be something new
+- **Status:** 1e604c9
+
+### 193. Two shortcuts with the same keys: one stops working without a word
+- **Where:** `internal/ui/pages/settings.go:1700`.
+- **What happens:** New Thread can be given ⌘K. The palette keeps it, and New Thread has no keys that work.
+- **Fix:** take them, as before, and say whose they are too.
+- **Repeat:** rebind New Thread to `Cmd+K`.
+- **Test:** "193: keys that another shortcut has already are said to be taken" in `app/ui/settings/faults_tests.blood`
+- **Status:** 1e604c9
+
 ## Found by reading the composer line by line
 
 Read in the original's code. The tests showed 160 to 166, 168 and 169 in the port, which had copied them; none was tried in the original's running app.
