@@ -101,7 +101,7 @@ The harness starts no daemon that listens on an open address with a token: it wo
 ## What it can't reach
 
 These need a real service behind a fixed `https` address, so only their failure is recorded: `pool.login.claudeComplete`, `pool.login.codexStart` and what follows it, `skill.search`, `worktree.installRift`, and the `cli.updates` event. Pool accounts that signed in earlier are covered: `pool/signed-in` puts them in the database.
-Setting `novad` up in a sandbox needs a Linux build, and `sandbox.fork` needs that set-up. The forwarding of federation calls is covered by `hosts/calls`, one call per method.
+Setting `novad` up in a sandbox needs a Linux build, and `sandbox.fork` needs that set-up. `tools/linux/sandboxes.py` tries the set-up with a real Docker engine, for the port and the original (a container can't be forked). The forwarding of federation calls is covered by `hosts/calls`, one call per method.
 
 `upgrade/*` start the daemon on databases of the original's first and fourteenth schema. `scenarios/old/migrations.json` holds the original's migrations up to 14 for that.
 
