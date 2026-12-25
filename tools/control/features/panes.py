@@ -47,7 +47,7 @@ def the_diff_viewer(j):
         left = w.undrawn()
         j.check(f"{what} is drawn at once", not left, f"a redraw changes {left}")
     w.undrawn()
-    for name in ("Unified", "Split", "Wrap", "Wrap", "Collapse", "Collapse", "Toggle file list", "Toggle file list"):
+    for name in ("Unified", "Split", "Wrap", "Wrap", "Collapse", "Expand", "Toggle file list", "Toggle file list"):
         if not j.check(f"there is a button {name}", w.has("button:" + name)): continue
         w.press("button:" + name)
         drawn(name)
