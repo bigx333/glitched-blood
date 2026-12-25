@@ -9,11 +9,15 @@ static bool surface_passes_wheel(NSView *v) {
     return [v respondsToSelector:@selector(uiSurfacePassesWheel)] && [(id<UiHostedSurface>)v uiSurfacePassesWheel];
 }
 
-// The topmost view the overlay layer goes above.
-static NSView *surface_top_below_overlay(NSView *root) {
-    NSView *top = nil;
-    for (NSView *v in root.subviews) if (!surface_is_overlay(v)) top = v;
-    return top;
+static bool surface_is_blocked(NSView *v) {
+    return [v respondsToSelector:@selector(uiSurfaceBlocked)] && [(id<UiHostedSurface>)v uiSurfaceBlocked];
+}
+
+// Whether a page drawn in an overlay takes the pointer at `p`, in points of `root`. The overlay layer above it is
+// cut open there.
+static bool surface_takes_point(NSView *root, NSPoint p) {
+    for (NSView *v in root.subviews) if (surface_is_overlay(v) && !v.isHidden && [v hitTest:p]) return true;
+    return false;
 }
 
 // app_mac.inc

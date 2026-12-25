@@ -8,6 +8,7 @@
 #define UI_IMAGE_SURFACE      0x20000000u
 #define UI_SURFACE_CLIP_RADII 1u
 #define UI_SURFACE_REGION     2u // A place of app_mac.inc: `image` holds its tag, `uv[0]` its kind.
+#define UI_SURFACE_OVER       8u // What takes the pointer over the page in slot `image`; whether it keeps the keys too, in `tint[3]`.
 #define UI_SURFACE_CAP        256u
 
 static _Atomic(UiSurfacePlacer) g_surface_placer;
@@ -43,12 +44,25 @@ static void shell_place_views(MacShell *s, const ImageInst *at, uint32_t n) {
     NSView *root = s->window.contentView;
     if (!place || !root || !s->metal_view) return;
     UiSurfacePlace *out = calloc(n ? n : 1u, sizeof(*out));
-    if (!out) return;
+    NSRect *over = calloc(n ? n : 1u, sizeof(*over));
+    if (!out || !over) { free(out); free(over); return; }
+    uint32_t over_n = 0u;
     double k = s->ui_scale > 0.0f ? (double)s->ui_scale : 1.0;
     uint32_t m = 0u;
     for (uint32_t i = 0u; i < n && m < UI_SURFACE_CAP; i++) {
         const ImageInst *in = &at[i];
         if ((in->flags & UI_SURFACE_REGION) != 0u) continue;
+        if ((in->flags & UI_SURFACE_OVER) != 0u) {
+            // Those of one page follow each other.
+            for (uint32_t j = 0u; j < m; j++) {
+                if (out[j].slot != (in->image & ~0xE0000000u)) continue;
+                if (out[j].over_n++ == 0u) out[j].over = &over[over_n];
+                over[over_n++] = NSMakeRect(in->rect[0] * k, in->rect[1] * k, in->rect[2] * k, in->rect[3] * k);
+                out[j].blocked = out[j].blocked || (float)in->tint[3] > 0.75f;
+                break;
+            }
+            continue;
+        }
         if ((in->flags & UI_SURFACE_CLIP_RADII) != 0u) {
             if (m > 0u) for (int c = 0; c < 4; c++) out[m - 1u].clip_radii[c] = (float)(in->uv[c] * k);
             continue;
@@ -70,4 +84,5 @@ static void shell_place_views(MacShell *s, const ImageInst *at, uint32_t n) {
     place(root, s->metal_view, ov.superview == root ? ov : nil, out, m);
     [CATransaction commit];
     free(out);
+    free(over);
 }

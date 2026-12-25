@@ -1360,6 +1360,80 @@ static bool ends(int n) {
 #ifdef UI_NOVA_PAGES
 #include "../webview/webview_abi.h"
 
+// The colour at a point of the window's contents, as the screen shows it, as 0xRRGGBB.
+static uint32_t seen_at(NSWindow *win, double x, double y) {
+    char cmd[200], path[] = "/tmp/nova-pages.png";
+    NSRect f = win.frame;
+    snprintf(cmd, sizeof(cmd), "/usr/sbin/screencapture -x -R%d,%d,4,4 %s", (int)(NSMinX(f) + x), (int)(NSScreen.screens[0].frame.size.height - NSMinY(f) - win.contentView.frame.size.height + y), path);
+    if (system(cmd) != 0) return 0xFFFFFFFFu;
+    NSColor *c = [[[NSBitmapImageRep imageRepWithData:[NSData dataWithContentsOfFile:@(path)]] colorAtX:2 y:2] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    return (uint32_t)lround(c.redComponent * 255.0) << 16 | (uint32_t)lround(c.greenComponent * 255.0) << 8 | (uint32_t)lround(c.blueComponent * 255.0);
+}
+
+static bool looks(uint32_t got, uint32_t want) {
+    for (int i = 0; i < 24; i += 8) if (abs((int)(got >> i & 255u) - (int)(want >> i & 255u)) > 70) return false;
+    return true;
+}
+
+// A page in an overlay, as the app's floating browser: the card it lies in is under it, and what opens later over
+// it, for the eye, the pointer and the keys. The page stays the same view, wherever it is in the order.
+static bool page_in_overlay(uint64_t host, NSWindow *win, uint32_t page) {
+    NSView *view = nil;
+    bool ok = true;
+    for (int k = 0; k < 7; k++) {
+        // 0 the card alone; 1 a box over a part of the page; 2 again without; 3 one over all of it that keeps
+        // the keys; 4 without; 5 docked, under the card; 6 back
+        const bool box = k == 1, whole = k == 3, docked = k == 5;
+        QuadInst q[4];
+        memset(q, 0, sizeof(q));
+        q[0].rect = (blood_f32x4){ 0.0f, 0.0f, 480.0f, 320.0f };
+        q[0].fill = (blood_f16x4){ (_Float16)0.0f, (_Float16)0.3f, (_Float16)0.0f, (_Float16)1.0f };
+        q[1].rect = (blood_f32x4){ 180.0f, 40.0f, 240.0f, 240.0f };
+        q[1].fill = (blood_f16x4){ (_Float16)1.0f, (_Float16)1.0f, (_Float16)1.0f, (_Float16)1.0f };
+        q[2].rect = (blood_f32x4){ 200.0f, 60.0f, 200.0f, 200.0f };
+        q[2].kind = docked ? 0u : 36u;
+        q[3].rect = whole ? q[0].rect : (blood_f32x4){ 300.0f, 100.0f, 60.0f, 60.0f };
+        q[3].fill = box || whole ? (blood_f16x4){ (_Float16)0.0f, (_Float16)0.0f, (_Float16)1.0f, (_Float16)1.0f } : (blood_f16x4){ 0 };
+        for (int i = 1; i < 4; i++) q[i].flags = 4u;
+        ImageInst at[2];
+        memset(at, 0, sizeof(at));
+        at[0].image = at[1].image = 0x20000000u | page;
+        at[0].rect = at[0].clip = q[2].rect;
+        at[0].tint = (blood_f16x4){ (_Float16)1.0f, (_Float16)1.0f, (_Float16)0.0f, (_Float16)0.0f };
+        at[0].flags = docked ? 0u : 4u;
+        at[1].rect = q[3].rect;
+        at[1].flags = 8u;
+        at[1].tint = (blood_f16x4){ (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)(whole ? 1.0f : 0.5f) };
+        ClipRect hits[2];
+        memset(hits, 0, sizeof(hits));
+        hits[whole ? 1 : 0].rect = q[1].rect;
+        hits[whole ? 0 : 1].rect = q[3].rect;
+        (void)blood_ui_set_overlay_hits(host, hits, box || whole ? 2uLL : 1uLL, whole ? 1uLL : 0uLL);
+        for (double end = now_s() + 0.5; now_s() < end;) {
+            HostEvent evs[32];
+            (void)blood_ui_poll(host, 20, evs, 32);
+            (void)blood_ui_present_frame(host, q, 4, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, at, box || whole ? 2u : 1u, NULL, 0, 6uLL, 0);
+        }
+        NSView *cv = win.contentView;
+        const uint32_t ground = seen_at(win, 60, 160), card = seen_at(win, 188, 160), low = seen_at(win, 250, 200), mid = seen_at(win, 330, 130);
+        const uint32_t brown = 0xb45309u, blue = 0x0000ffu, white = 0xffffffu;
+        const bool seen = whole ? looks(card, blue) && looks(low, blue) && looks(mid, blue) && looks(ground, blue)
+            : looks(card, white) && looks(low, docked ? white : brown) && looks(mid, box ? blue : docked ? white : brown);
+        NSView *(^under)(double, double) = ^NSView *(double x, double y) { return [cv hitTest:NSMakePoint(x, cv.isFlipped ? y : NSHeight(cv.bounds) - y)]; };
+        NSView *found = nil;
+        for (NSView *v in cv.subviews) if ([NSStringFromClass(v.class) isEqualToString:@"NovaClip"]) found = v;
+        if (!view) view = found;
+        NSView *a = under(250, 200), *b = under(330, 130), *c = under(188, 160);
+        const bool page_a = [a isDescendantOf:found], page_b = [b isDescendantOf:found];
+        const bool pointer = page_a == !(whole || docked) && page_b == !(whole || docked || box) && c && ![c isDescendantOf:found];
+        const bool keys = docked || [[found valueForKey:@"blocked"] boolValue] == whole;
+        const bool order = cv.subviews.lastObject != found && found == view;
+        printf("page in an overlay %d: %06x %06x %06x %06x, seen %d, pointer %d, keys %d, order %d\n", k, ground, card, low, mid, seen, pointer, keys, order);
+        ok = ok && seen && pointer && keys && order;
+    }
+    return ok;
+}
+
 // nova_smoke --pages N, built with ui/webview/mac/webview_mac.m: a real page over a part of the window, moved,
 // hidden and shown again, while the rest changes its colour N times. Each change must show. It doesn't take the
 // keyboard.
@@ -1383,6 +1457,8 @@ static bool pages(int n) {
     [win orderFrontRegardless];
     int wrong = 0, frames = 0, gone = 0;
     float now = 0.0f;
+    // Until its first picture a page shows WebKit's own ground.
+    for (double end = now_s() + 5.0; now_s() < end && ((blood_ui_webview_state(page) & WV_IS_LOADING) != 0u || now_s() < end - 4.0);) { HostEvent e[8]; (void)blood_ui_poll(host, 20, e, 8); }
     for (int k = 0; k < n; k++) {
         const float goal = k % 2 ? 0.05f : 0.6f, from = now;
         const double t0 = now_s();
@@ -1430,6 +1506,7 @@ static bool pages(int n) {
         if (k % 3 == 2) gone++;
         if (abs(got - want) > 40 || !marked) { wrong++; printf("%d: %d, not %d, mark %d, page %d\n", k, got, want, marked, k % 3 != 2); fflush(stdout); }
     }
+    if (!page_in_overlay(host, win, (uint32_t)page)) wrong++;
     const bool shown = (blood_ui_webview_state(page) & WV_IS_OPEN) != 0u;
     printf("pages: %d of %d wrong, the page gone %d times, %d frames, page open %d\n", wrong, n, gone, frames, shown);
     (void)blood_ui_webview_op(page, WV_OP_CLOSE, 0.0, NULL, 0);

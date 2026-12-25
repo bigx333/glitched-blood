@@ -63,12 +63,14 @@ static void push_event(uint32_t kind, uint64_t page, uint64_t request, int64_t c
 
 // Cuts what it holds to a rectangle, and lets nothing through while it is unseen.
 @interface NovaClip : NSView <UiHostedSurface>
-@property(nonatomic) BOOL overlay, wheelThrough;
+@property(nonatomic) BOOL overlay, blocked, wheelThrough;
+@property(nonatomic) NSData *over; // NSRects in here where something lies over it that takes the pointer.
 @property(nonatomic) NSEdgeInsets edges;
 @end
 @implementation NovaClip
 - (BOOL)isFlipped { return YES; }
 - (BOOL)uiSurfaceOverlay { return self.overlay; }
+- (BOOL)uiSurfaceBlocked { return self.blocked; }
 - (BOOL)uiSurfacePassesWheel { return self.wheelThrough; }
 - (NSView *)hitTest:(NSPoint)p {
     if (self.alphaValue < 0.01) return nil;
@@ -76,11 +78,13 @@ static void push_event(uint32_t kind, uint64_t page, uint64_t request, int64_t c
     NSPoint at = [self convertPoint:p fromView:self.superview];
     NSRect b = self.bounds;
     if (at.x < NSMinX(b) + self.edges.left || at.x >= NSMaxX(b) - self.edges.right || at.y < NSMinY(b) + self.edges.top || at.y >= NSMaxY(b) - self.edges.bottom) return nil;
+    const NSRect *over = self.over.bytes;
+    for (NSUInteger i = 0; i < self.over.length / sizeof(NSRect); i++) if (NSPointInRect(at, over[i])) return nil;
     return [super hitTest:p];
 }
 @end
 
-// Marks over a page's lower right corner, which only the page can show: it lies above the overlay layer.
+// Marks over a page's lower right corner.
 @interface NovaCorner : NSView
 @property(nonatomic) NSData *marks; // Their left and upper sides, from the corner.
 @property(nonatomic) CGFloat size;
@@ -549,9 +553,11 @@ static void round_layer(CALayer *layer, const float r[4], CGFloat scale) {
 static void place_pages(NSView *root, NSView *metal, NSView *above, const UiSurfacePlace *at, uint32_t n) {
     NSMutableSet<NovaPage *> *shown = [NSMutableSet set];
     NSView *under = nil;
-    for (uint32_t i = 0; i < n; i++) {
+    // Those in overlays come last, as the others are under all overlays.
+    for (uint32_t k = 0; k < 2u * n; k++) {
+        const uint32_t i = k % n;
         NovaPage *p = g_pages[@(at[i].slot)];
-        if (!p || [shown containsObject:p]) continue;
+        if (!p || at[i].overlay != (k >= n) || [shown containsObject:p]) continue;
         const UiSurfacePlace *t = &at[i];
         CGFloat scale = t->scale > 0.0f ? (CGFloat)t->scale : 1.0;
         NSRect clip = [root convertRect:t->clip fromView:metal];
@@ -576,21 +582,23 @@ static void place_pages(NSView *root, NSView *metal, NSView *above, const UiSurf
         round_layer(p.pane.layer, t->radii, 1.0);
         round_layer(p.clip.layer, t->clip_radii, 1.0);
         if (p.clip.alphaValue != (CGFloat)t->opacity) p.clip.alphaValue = (CGFloat)t->opacity;
-        bool moved_layer = p.clip.overlay != t->overlay;
         p.clip.overlay = t->overlay;
+        p.clip.blocked = t->blocked;
+        NSMutableData *over = t->over_n ? [NSMutableData dataWithBytes:t->over length:t->over_n * sizeof(NSRect)] : nil;
+        NSRect *r = over.mutableBytes;
+        for (uint32_t j = 0; j < t->over_n; j++) r[j] = NSOffsetRect(r[j], -t->clip.origin.x, -t->clip.origin.y);
+        p.clip.over = over;
         // Reordering takes a view out of the window for a moment, and its keyboard with it, so
         // it happens only when the order is wrong.
-        if (p.clip.superview != root || moved_layer) {
-            if (t->overlay || !above) [root addSubview:p.clip];
+        if (p.clip.superview != root) {
+            if (!above) [root addSubview:p.clip];
             else [root addSubview:p.clip positioned:NSWindowBelow relativeTo:above];
         }
-        if (!t->overlay) {
-            NSArray *subs = root.subviews;
-            if (under && [subs indexOfObjectIdenticalTo:p.clip] < [subs indexOfObjectIdenticalTo:under]) {
-                [root addSubview:p.clip positioned:NSWindowAbove relativeTo:under];
-            }
-            under = p.clip;
+        NSArray *subs = root.subviews;
+        if (under && [subs indexOfObjectIdenticalTo:p.clip] < [subs indexOfObjectIdenticalTo:under]) {
+            [root addSubview:p.clip positioned:NSWindowAbove relativeTo:under];
         }
+        under = p.clip;
         if (p.clipsToVisible) {
             NSRect seen = NSIntersectionRect([p.web convertRect:p.clip.bounds fromView:p.clip], p.web.bounds);
             [p.web prepareContentInRect:NSIntersectionRect(NSInsetRect(seen, 0.0, -NSHeight(seen)), p.web.bounds)];

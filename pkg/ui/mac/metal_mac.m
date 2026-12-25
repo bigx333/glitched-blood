@@ -6275,6 +6275,7 @@ uint64_t ui_metal_render_frame(
         uint32_t ov_q_start = base_q_end;
         qn = ov_q_start + ov_q_count;
         if (m->snap_edges) snap_quads(qdst, qn, m->scale);
+        if (m->overlay_layer && !use_offscreen) open_page_holes(qdst + ov_q_start, ov_q_count);
 
         // Overlay quads flagged QUAD_FROST frost what the base layer drew under them (border.w the opacity).
         FrostUniforms frost[MAX_FROSTED];

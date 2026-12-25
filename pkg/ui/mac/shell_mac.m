@@ -1241,7 +1241,8 @@ static inline void shell_clear_pointer_latch(MacShell *s) {
 // blood_ui_set_overlay_hits block everything while visible; explicit callers block only when a
 // `blocks_input: true` rect in `0..overlay_hits_blocking` covers `view`'s visible bounds in metal_view).
 static bool shell_overlay_blocks_view(MacShell *s, bool overlay_active, NSView *view) {
-    if (!s || !overlay_active || surface_is_overlay(view)) return false;
+    if (!s || !overlay_active) return false;
+    if (surface_is_overlay(view)) return surface_is_blocked(view);
     NSView *mv = s->metal_view;
     if (!view || !mv || view.window != mv.window) return false;
     NSRect sr = NSIntersectionRect([mv convertRect:view.bounds fromView:view], mv.bounds);
@@ -1382,7 +1383,8 @@ static void apply_overlay_cursor_rects(NSView *view, uint64_t handle) {
     NSPoint local = self.superview ? [self convertPoint:point fromView:self.superview] : point;
     bool inclusive_bottom = (self.superview != nil && !self.superview.isFlipped
         && local.y == self.bounds.origin.y + self.bounds.size.height);
-    return shell_overlay_hits_point(self.shellHandle, local, true, inclusive_bottom, self.bounds) ? self : nil;
+    if (!shell_overlay_hits_point(self.shellHandle, local, true, inclusive_bottom, self.bounds)) return nil;
+    return self.superview && surface_takes_point(self.superview, point) ? nil : self;
 }
 - (void)resetCursorRects {
     [super resetCursorRects];
@@ -3441,7 +3443,7 @@ static bool sync_overlay_metal_view_in(MacShell *s, NSView *root, bool want_ov) 
         fresh.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
         fresh.wantsLayer = YES;
         fresh.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        [root addSubview:fresh positioned:NSWindowAbove relativeTo:surface_top_below_overlay(root)];
+        [root addSubview:fresh positioned:NSWindowAbove relativeTo:nil];
         s->overlay_metal_view = fresh;
         ov = fresh;
         toggled = true;
@@ -3452,7 +3454,7 @@ static bool sync_overlay_metal_view_in(MacShell *s, NSView *root, bool want_ov) 
             ov.frame = s->metal_view.frame;
             [CATransaction commit];
         }
-        NSView *top = surface_top_below_overlay(root);
+        NSView *top = root.subviews.lastObject;
         if (top != ov) {
             [root addSubview:ov positioned:NSWindowAbove relativeTo:top];
         }

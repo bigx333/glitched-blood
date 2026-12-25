@@ -83,6 +83,11 @@ static bool frame_has_shadows(const QuadInst *quads, uint32_t count) {
     return false;
 }
 
+// Quads that cut the overlay layer open for a page (`ui.engine.QUAD_PAGE`). As the shader's vibrancy they clear
+// what the layer has there. In any other target there is no page below, and they stay the clear boxes they are.
+#define UI_QUAD_PAGE 36u
+static void open_page_holes(QuadInst *q, uint32_t n) { for (uint32_t i = 0; i < n; i++) if (q[i].kind == UI_QUAD_PAGE) q[i].kind = 1u; }
+
 // Options for windows opened from now on.
 void ui_metal_set_default_options(uint32_t bits) { atomic_store(&g_render_options, bits); }
 

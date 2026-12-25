@@ -15,12 +15,15 @@ typedef struct UiSurfacePlace {
     float    clip_radii[4]; // Of `clip`, when a rounded ancestor cuts it.
     float    opacity;
     float    scale;         // Points shown per point of the view's own layout.
-    bool     overlay;       // Belongs above the overlay layer, not under it.
+    bool     overlay;       // Drawn in an overlay, which is cut open where it shows.
+    bool     blocked;       // Something over all of it keeps its keys.
+    const NSRect *over;     // What lies over it and takes the pointer there, in the same points.
+    uint32_t over_n;
 } UiSurfacePlace;
 
 // Places every slot the window shows in this frame, in paint order; the window's others hide. Runs
-// on the main thread inside the transaction the frame commits in. New views go in `root`, below
-// `above` when there is one, except overlay ones, which go on top.
+// on the main thread inside the transaction the frame commits in. All views go in `root`, below `above`, the
+// overlay layer, when there is one, and overlay ones over the others.
 typedef void (*UiSurfacePlacer)(NSView *root, NSView *metal, NSView *above, const UiSurfacePlace *at, uint32_t n);
 
 // Reached by name (`NSClassFromString`), so a program with no window links without `ui`'s host.
@@ -31,7 +34,8 @@ typedef void (*UiSurfacePlacer)(NSView *root, NSView *metal, NSView *above, cons
 // What a hosted view (a direct child of the window's content view) may answer.
 @protocol UiHostedSurface <NSObject>
 @optional
-- (BOOL)uiSurfaceOverlay;      // It stays above the overlay layer, which doesn't cover it.
+- (BOOL)uiSurfaceOverlay;      // It is drawn in an overlay: where its `hitTest:` takes the pointer, the overlay layer doesn't.
+- (BOOL)uiSurfaceBlocked;      // An overlay over it keeps its keys.
 - (BOOL)uiSurfacePassesWheel;  // The wheel over it scrolls the interface around it.
 @end
 
