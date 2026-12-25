@@ -2,7 +2,7 @@
 
 What of the original's `internal/ui` (without `mobile`) and `cmd/nova/gui.go` has a counterpart here, what is missing or different, how much a user would notice, and which of its tests have no equivalent. Made on 25 December 2026 from the original at `3615bcc` and the port's files as they lay on disk at `6da4f5c`, other agents' uncommitted work included.
 
-Read a second time, function by function, on the same day at `acbad0f`: Settings, Drive, the pages for threads and issues, the panes, the terminal, the composer and Home. Their findings are rows 13 to 22. Not read yet: pull requests and automations, which aren't on `main`, and the browser, whose texts and tests were only compared by the tool.
+Read a second time, function by function, on the same day at `acbad0f`: Settings, Drive, the pages for threads and issues, the panes, the terminal, the composer and Home. Their findings are rows 13 to 22. The browser with the agents' tools (`app/ui/browser`, `app/browse`, `app/browsermcp`, `app/webviews`, `app/annotate`) and the desktop around the window (`app/nova/desktop`) followed at `157ccec`: rows 23 to 30. Not read yet: pull requests and automations, which aren't on `main`.
 
 ## Result
 
@@ -18,7 +18,7 @@ Read a second time, function by function, on the same day at `acbad0f`: Settings
 | 6 | An artifact can't be opened: no preview of a screenshot, no way to a recording or a file. Its row has only Delete | in threads with artifacts | `artifacts/section.go:158`, `open.go` | `app/ui/artifacts` | done in 1d6e983: a screenshot shows below its row, the rest opens on the Mac |
 | 7 | Window tabs that don't fit are cut off. The original's strip scrolls sideways | with many tabs | `shell/tabstrip.go:164` | `app/ui/shell` | done in 41840d4 |
 | 8 | Window tabs can't be dragged into another order (`AppState.move_tab` is unused) | yes | `shell/tabstrip.go:303` | `app/ui/shell` | done in 41840d4 |
-| 9 | The keyboard's Back and Forward keys don't step through the threads | rarely | `shell/thread_swipe.go:279` | `pkg/ui` for the keys, then `app/ui/shell` | the keys reach the app since e0cdcaa; the shell's part is written, not committed yet |
+| 9 | The keyboard's Back and Forward keys don't step through the threads | rarely | `shell/thread_swipe.go:279` | `pkg/ui` for the keys, then `app/ui/shell` | done in e0cdcaa and 157ccec |
 | 10 | Opening a file of another machine in the editor should copy its path and say "Remote path copied" | with remote machines | `gui.go:595` | `app/ui/panes` | done in 1d6e983 |
 | 11 | Without an editor, the message lacks its second line, "Choose one in Settings > General" | rarely | `gui.go:440` | `app/ui/panes` | done in 1d6e983 |
 | 12 | The button that enlarges a diagram isn't called "Expand mermaid diagram" | screen readers only | `mermaid/block.go:252` | `app/richtext` | open |
@@ -32,6 +32,14 @@ Read a second time, function by function, on the same day at `acbad0f`: Settings
 | 20 | A message to a sleeping machine that failed comes back into the composer, but a browser annotation in it shows as the name of its JSON file, with the screenshot beside it, not as a card | rarely | `thread/boat.go:101` | `app/ui/composer` | open |
 | 21 | Usage & cost asks the hub again every five minutes also while the window isn't the active one. The original waits (`AppState.focused` says it, and the sidebar's usage uses it) | no; it costs calls | `pages/settings.go:3079` | `app/ui/settings` | open |
 | 22 | Dropping a folder on the composer says "cannot open" and its path, not that a folder can't be attached | rarely | `thread/composer.go:2318` | `app/ui/composer`, `app/nova/desktop` | open |
+| 23 | A web page can open a file of this Mac: `window.open("file:///…")` makes a tab that shows it, and the thread's agent can read it there with `browser_snapshot`, though its tools open only http and https. A link to a file doesn't work, WebKit stops it. The original has the same bug (25 in `docs/original-bugs.md`) | no, and that is the trouble | `panes/preview.go:508` | `app/browse` | open |
+| 24 | After a click, typing or choosing, an agent is told of every tab opened meanwhile, with its address, also those of other threads. The original too (26 there) | no | `panes/agent_browser.go:920` | `app/browse` | open |
+| 25 | A page that wants the camera or microphone may ask the user. In the original a web page is refused without a question, as nothing there sets a permission handler | on such pages | MyGo's `permissions.go:38` | `pkg/ui/webview` | open |
+| 26 | A page's `prompt()` opens with the keyboard on a button, so what is typed doesn't reach the field until it is clicked | on such pages | MyGo's `dialog.go:308` | `pkg/ui/webview` | open |
+| 27 | A page that isn't on screen gets "Cancel" for `confirm()`, `prompt()` and choosing a file, and nobody is told. The original asks over the window. So "Delete", clicked by an agent of a thread the user isn't looking at, does nothing where the page asks first | rarely | MyGo's `dialog.go:21` | `pkg/ui/webview`, `app/browse` | open |
+| 28 | "Open in System Browser" does nothing, and says nothing, at a `file://` address. The original opens the file | rarely | `panes/preview.go:657` | `app/ui/browser` | open |
+| 29 | The Edit menu lacks Paste and Match Style (⌥⇧⌘V), Delete, and Speech with Start and Stop Speaking. The View menu says "Enter Full Screen", also in full screen, where the original says "Toggle Full Screen" | rarely | MyGo's `menu.go:1001`, `:856` | `pkg/ui` | open |
+| 30 | The app makes its data folder readable by the user alone only when it creates it. The original sets that at every start | no | `gui.go:685` | `app/nova/desktop` | open |
 
 Different on purpose, or better than the original, and so no gaps:
 
@@ -40,6 +48,8 @@ Different on purpose, or better than the original, and so no gaps:
 - Drive refuses to upload a file that isn't text. The original spoils it (22 in `docs/original-bugs.md`).
 - A side thread's pane has the whole chat with its composer, not a plain list with a field.
 - The pull request and issue panes say that nothing is linked. The original shows the first of all (20 there).
+- Closing the window while agents run asks first, and the window stays when the answer is Cancel. The original asks when the window is gone (27 there).
+- A float's page keeps 6 clear of its left, right and bottom edges, where the float is resized, as a page takes every press on it.
 
 The original's scroll bar: a thumb 6 wide in the text color at 16%, radius 3, at least 24 long, 2 clear of the track's ends, in a track 12 wide that takes the pointer. It shows while the pointer is over the container or drags the thumb, and for 0.7 s after a scroll, then fades in 0.25 s (at once with reduced motion). While dragged it is 2 wider toward the content. A press beside the thumb goes one page, 90% of the view. It always shows when macOS is set to always show scroll bars, and over the code in the Files pane (`KeepScrollbars`).
 
@@ -98,6 +108,18 @@ A theme button, segment or pill with a `tooltip` shows it once the tooltips are 
 | Drive | memory.go:213; explore.go:320 | yes |
 | Settings | settings.go:2167; settings_projects.go:346; settings_machines.go:835; settings_account_pool.go:289 | yes |
 
+## What agents reach through the browser
+
+Read on both sides; the same in both unless a row above says otherwise.
+
+- **Addresses:** `browser_tabs` and `browser_navigate` take http and https only, this Mac and the local network included. The user's address field also takes `file://` and `about:`. Links to other programs (`x-apple.systempreferences:` and such) aren't followed out of the app.
+- **Other threads' tabs:** a call that names its thread lists and reaches only that thread's, by id too; see 24 for the exception. A call that names none reaches all.
+- **Who may call:** programs of the same user that can read `browser.token` in the data folder. They choose the thread they name, so this keeps threads apart by agreement, not by force.
+- **Signed-in sites:** all tabs, the user's and every agent's, share one store of cookies. An agent uses a site as the user signed in to in Nova's browser.
+- **Downloads:** saved in Downloads without a question and without a word, never over another file. The second of a name is "name 2.ext", in the original "name (2).ext".
+- **Sign-in by the web server** (Basic and such): no question; the page shows the refusal.
+- **Marks for the chat:** the comment, the address and the decision to send are the app's. The page can forge only what it could show anyway.
+
 ## What no picture shows
 
 - **Shortcuts:** the list, the default keys, rebinding and what is refused match. The clarify card's letters and digits, ⌘↵ for a permission, ⌘. to stop, Tab and Escape on a suggestion, the arrow keys on a pane's divider and in the image gallery are there. The Back and Forward keys: see 9.
@@ -106,13 +128,14 @@ A theme button, segment or pill with a `tooltip` shows it once the tooltips are 
 - **Empty and failed states:** all texts are there, but for pull requests and automations.
 - **Menus:** threads, Captains, projects, text selections, links and pane tabs have theirs. So do the window's tabs since 41840d4.
 - **Animations:** dialogs, popovers, toasts, the working glow, shimmer, the snooze and settle effects and the backgrounds move, and hold still with reduced motion. `GAPS.md` has what differs.
-- **Saved between starts:** the window's place, the sidebar's width and state, its mode, grouping and order, theme and background are saved and read back by `app/nova/desktop` and the hub's preferences, as in the original. Open tabs and drafts aren't saved by either.
+- **Saved between starts:** the window's place, the sidebar's width and state, its mode, grouping and order, theme and background are saved and read back by `app/nova/desktop` and the hub's preferences, as in the original. Open tabs and drafts aren't saved by either. A window that filled the screen: see `GAPS.md`.
+- **Menu bar, status item, links and notifications:** the items, keys, order, texts, the eight threads and their badges, every `nova://` and `glitched-nova://` place, links that come before the window is there or with a second start, and when and how the Mac is told of a run or a question all match, but for 29. A click on a notification only brings the app to the front, in both.
 - **Quitting** asks when agents run, with the original's three answers. The dialog lacks the title "Active Agent Runs", which macOS doesn't show in an alert.
 
 ## How far to trust it
 
-- Of the texts the tool lists as missing, every one but those of pull requests, automations and the browser was looked at. The numbered rows were each checked in the port's code. Some first findings were wrong: a text put together from parts, and two things the original itself never uses or shows on a desktop.
-- Functions without a namesake, some 1,000, were skimmed by name; `AppState.RemoveThread`, the error banner, the tab strip, dividers and scrolling were read on both sides. A fault in logic whose texts are all in place would only show in the tests or in use. The areas of the second reading were read whole on both sides, without their styling: conditions, calls, messages, menus, keys and what is saved.
+- Of the texts the tool lists as missing, every one but those of pull requests and automations was looked at. The numbered rows were each checked in the port's code. Some first findings were wrong: a text put together from parts, and two things the original itself never uses or shows on a desktop.
+- Functions without a namesake, some 1,000, were skimmed by name; `AppState.RemoveThread`, the error banner, the tab strip, dividers and scrolling were read on both sides. A fault in logic whose texts are all in place would only show in the tests or in use. What a page can open (23) and where a prompt has the keyboard (26) were tried with small programs without a window; 24, 25 and 27 to 30 were only read. The areas of the second reading were read whole on both sides, without their styling: conditions, calls, messages, menus, keys and what is saved.
 - Colors, sizes and places are the business of the gallery and its pictures, not of this audit.
 
 ## How to repeat it
@@ -137,7 +160,7 @@ go build -o /tmp/audit-ui ./tools/audit-ui/main.go
 
 | Go file | Here | Missing or different |
 |---|---|---|
-| `gui.go` | app/nova/desktop, app/nova/live, app/ui/window | – |
+| `gui.go` | app/nova/desktop, app/nova/live, app/ui/window | 30. In `GAPS.md`: full screen at the next start |
 
 ### `internal/ui/shell`
 
@@ -146,7 +169,7 @@ go build -o /tmp/audit-ui ./tools/audit-ui/main.go
 | `add_project_modal.go` | shell/project, project_view | Tooltips |
 | `captain_modal.go` | shell/captain | – |
 | `cli_update_popup.go` | shell/updates | – |
-| `desktop.go` | app/nova/desktop/menu, tray, around | In `GAPS.md`: the status item's colors |
+| `desktop.go` | app/nova/desktop/menu, tray, around | 29. In `GAPS.md`: the status item's colors |
 | `gags.go` | shell/thread_actions, activity_rows | – |
 | `needs_you_queue.go` | shell/tabs, state/triage | Tooltips |
 | `overlays.go` | shell/overlays | – |
@@ -267,14 +290,14 @@ go build -o /tmp/audit-ui ./tools/audit-ui/main.go
 | `preview.go` | panes/preview, app/webvisual | – |
 | `shell.go` | ui/terminal | – |
 | `manager.go` | panes/area, view | – |
-| `agent_browser.go`, `browser_annotate.go`, `floating_browser.go` | ui/browser, app/browse, app/annotate | Not read; no text is missing that a user sees |
+| `agent_browser.go`, `browser_annotate.go`, `floating_browser.go` | ui/browser, app/browse, app/browsermcp, app/webviews, app/annotate | 23 to 28 |
 
 ## Tests
 
 | Go package | Tests there | Here | Without an equivalent, and why |
 |---|---|---|---|
 | `state` | 151 | 121 | None that matter. A test here often covers several of Go's. Two are about signals and goroutines, which don't exist here |
-| `shell` | 113 | 62 | The Captain dialog's cloud cases, the needs-you ring's order and the tray's menu are ported without a test |
+| `shell` | 113 | 62 | The Captain dialog's cloud cases and the needs-you ring's order are ported without a test. The status item and the menus are tested in `app/nova/desktop` |
 | `thread` | 264 | 49, and 65 in `composer` | Ported without a test: retrying downloads of sent images in the chat (tested in `state`), and the timeline's order of runs and notices |
 | `theme` | 42 | 29 | None. Shaders compile when the gallery is built |
 | `markdown`, `blockedit`, `mermaid` | 157 | 102 in `app/richtext` | Few by name; parsing is compared with MyGo's by its test data. Links, footnotes and tasks are tested there as part of larger tests |
