@@ -75,7 +75,7 @@ pub layer McpHost.Live(move env: std.sys.EnvMap): McpHost
     fn list_tools(server: nova.protocol.MCPServer) -> Vec<nova.protocol.MCPTool> fails { Error } {
         let e = connect_mcp(pool, env, server, false)?
         defer end_unkept(pool, e)
-        let tools = fetch_tools(pool, e)?
+        let tools = fetch_tools(pool, e) catch { why => if why.kind is .SessionEnded { return connect_mcp(pool, env, server, true)?.tools } else { fail why } }
         std.sync.Mutex.with(pool) { mut p => for i in 0..p.entries.len() { if p.entries[i].conn == e.conn { p.entries[i].tools = tools.clone() } } }
         tools
     }
@@ -86,7 +86,11 @@ pub layer McpHost.Live(move env: std.sys.EnvMap): McpHost
         defer end_unkept(pool, e)
         let given = args.text().trim()
         if given.is_empty() || given == "null" { given = "{}" }
-        let raw = ask_mcp(pool, e, "tools/call", "{\"arguments\":$given,\"name\":${nova.protocol.encode(tool)}}")?
+        let params = "{\"arguments\":$given,\"name\":${nova.protocol.encode(tool)}}"
+        let raw = ask_mcp(pool, e, "tools/call", params) catch {
+            // A server that has started anew doesn't know the session, and has done nothing.
+            why => if why.kind is .SessionEnded { ask_mcp(pool, connect_mcp(pool, env, server, true)?, "tools/call", params)? } else { fail why }
+        }
         let out = raw.decode<ToolReply>() ?? return nova.protocol.MCPCallResult { content: raw, is_error: false }
         nova.protocol.MCPCallResult { content: if out.content.is_none() { raw } else { out.content }, is_error: out.is_error }
     }
@@ -145,7 +149,11 @@ priv fn connect_mcp(pool: std.sync.Mutex<McpPool>, env: std.sys.EnvMap, server: 
     let digest = mcp_digest(server)
     if !anew && !server.id.is_empty() {
         let known = std.sync.Mutex.with(pool) { mut p => p.entries.find({ e => e.server == server.id && e.digest == digest }) }
-        if known is .Some(e) { return e.clone() }
+        if known is .Some(e) {
+            if !has_ended(pool, e) { return e.clone() }
+            // The server has crashed or was stopped. It gets another chance with each call.
+            drop_entries(pool, { x => x.conn == e.conn })
+        }
     }
     let http = server.transport is .HTTP || server.transport is .SSE
     if !http && !(server.transport is .Stdio) && !server.transport.text().is_empty() { fail other("mcp: unsupported transport ${nova.protocol.go_quoted(server.transport.text())}") }
@@ -171,6 +179,16 @@ priv fn connect_mcp(pool: std.sync.Mutex<McpPool>, env: std.sys.EnvMap, server: 
         std.sync.Mutex.with(pool) { mut p => p.entries.push(entry.clone()) }
     }
     entry
+}
+
+/// Whether there will be no more replies on a connection.
+priv fn has_ended(pool: std.sync.Mutex<McpPool>, e: McpEntry) -> bool needs { std.sys.Clock } {
+    if e.http { return false }
+    std.sync.Mutex.with(pool) { mut p =>
+        let .Some(at) = child_at(p, e.conn) else { return true }
+        pump(mut p.children[at], std.sys.Clock.now())
+        p.children[at].ended is .Some(_)
+    }
 }
 
 /// Closes a connection that nobody can find again.
@@ -264,14 +282,17 @@ priv fn tell_mcp(pool: std.sync.Mutex<McpPool>, e: McpEntry, method: str) needs 
 // Streamable HTTP
 
 priv fn ask_web(pool: std.sync.Mutex<McpPool>, conn: u64, method: str, params: str) -> nova.protocol.RawJson needs { nova.sandbox.Web, std.sys.Clock } fails { Error } {
-    let id = std.sync.Mutex.with(pool) { mut p =>
+    let (id, in_session) = std.sync.Mutex.with(pool) { mut p =>
         let at = p.webs.find_index({ w => w.conn == conn }) ?? fail mcp_closed()
         p.webs[at].next_id += 1
-        p.webs[at].next_id
+        (p.webs[at].next_id, !p.webs[at].session.is_empty())
     }
     let reply = post_mcp(pool, conn, rpc_text(.Some(id), method, params))?
     if reply.broken is .Some(e) { fail from_web(e) }
-    if reply.status < 200 || reply.status >= 300 { fail other("mcp http $method: status ${reply.status}: ${lossy(reply.body).trim()}") }
+    if reply.status < 200 || reply.status >= 300 {
+        // What MCP has a server answer that has ended a session.
+        fail err(if reply.status == 404 && in_session { .SessionEnded } else { .Other }, "mcp http $method: status ${reply.status}: ${lossy(reply.body).trim()}")
+    }
     let kind: str = ""
     for (name, value) in reply.headers { if name == "Content-Type" { kind = std.text.lower(value) } }
     if kind.contains("text/event-stream") { return reply_result(reply_in_events(reply.body, id) ?? fail other("mcp sse $method: no JSON-RPC response in event stream"))? }
