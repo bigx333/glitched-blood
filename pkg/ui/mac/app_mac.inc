@@ -593,6 +593,10 @@ uint64_t blood_ui_first_instance(const uint8_t *name, uint64_t name_len, const u
     }
 }
 
+uint64_t blood_ui_always_show_bars(void) {
+    @autoreleasepool { return NSScroller.preferredScrollerStyle == NSScrollerStyleLegacy ? 1u : 0u; }
+}
+
 uint64_t blood_ui_activate_app(void) {
     if (![NSThread isMainThread] || !NSApp) return 0u;
     [NSApp activateIgnoringOtherApps:YES];

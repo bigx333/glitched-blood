@@ -59,6 +59,7 @@ uint64_t blood_ui_set_app_menu(const uint8_t *packet, uint64_t len);
 uint64_t blood_ui_set_tray(const uint8_t *packet, uint64_t len);
 uint64_t blood_ui_first_instance(const uint8_t *name, uint64_t name_len, const uint8_t *args, uint64_t args_len);
 uint64_t blood_ui_activate_app(void);
+uint64_t blood_ui_always_show_bars(void);
 int32_t  blood_ui_app_event_fd(void);
 uint64_t blood_ui_app_event_next(uint8_t *out, uint64_t cap);
 // App shaders (mac/shader_mac.inc): 0, or 1 plus the length of the message in `err`.

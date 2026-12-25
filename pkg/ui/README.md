@@ -234,6 +234,8 @@ In `draw`, `v.window_drag()` makes a box move the window except where a control 
 
 ## Tooltips
 
+`v.bar_style(ui.BarStyle { color })` at the top of `draw` gives every `v.scroll` a scroll bar over its contents, and every `v.list` whose `ListAt` has its `offset` and `total` (`VList.shown` fills them). A box that scrolls its contents itself says where they are with `v.scrolled(ui.Scrolled { y, height, x, width })`. Lists and such boxes hear a dragged thumb, or a press beside it, as a precise `Wheel` in the `on_input` on them or around them. `v.bars(.Hidden)` and `v.bars(.Always)` are for a single node.
+
 `v.tip("Save the note (⌘S)")` gives the preceding node, or the open container, a tooltip's text. Any node can have one, also a disabled control or a text. The toolkit draws none. After each turn, `runner.tips(id)` (`scene.tips()` for a scene stepped by hand) says which node with a tip is under the pointer, and where; which one Tab brought the focus to; and counts presses, scrolls and moves, so that the app can decide when to show and hide one.
 
 ## Clicks and keys

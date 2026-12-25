@@ -26,5 +26,6 @@ uint64_t blood_ui_first_instance(const uint8_t *name, uint64_t name_len, const u
     return 1;
 }
 uint64_t blood_ui_activate_app(void) { return 0; }
+uint64_t blood_ui_always_show_bars(void) { return 0; }
 int32_t blood_ui_app_event_fd(void) { return -1; }
 uint64_t blood_ui_app_event_next(uint8_t *out, uint64_t cap) { (void)out; (void)cap; return 0; }

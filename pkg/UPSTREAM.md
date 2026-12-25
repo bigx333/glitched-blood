@@ -11,6 +11,13 @@ New files are ours alone; "hook" marks an edit to an upstream file to carry over
 
 - Hook, `http/client/ws_client.blood`: `WsConn.into_parts` and the private `socket_into_duplex`, at the end of the file. `app/rpc` needs the transport, the protocol state and the events already decoded to watch the socket together with a `std.sys.Waker` in one poller.
 
+### http: IPv6 for the clients that block
+
+They refused IPv6 addresses; the reactor already dialed them, after the IPv4 ones. Now they race the two families as Go does (RFC 6555).
+
+- New: `http/h1/dial_race.blood` (`fetch_families`, `fetch_dial_both`), `http/ipv6_tests.blood`.
+- Hooks: `http/h1/fetch.blood` (`fetch_ip_addr`, `fetch_dial_one`, `fetch_remaining_dialable`, the start of `fetch_dial`, which now needs `std.sys.Poll`) and `http/h1/stream_client.blood` (`stream_dial_addrs`). `FetchError.UnsupportedAddress` stays, unused. Tests: `http/fetch_tests.blood`. Docs: `http/README.md`.
+
 ### ui: right and middle mouse buttons (macOS)
 
 - New: `ui/context.blood` (`View.on_context`, `View.on_middle_click`), `ui/context_tests.blood`, `ui/mac/pointer_mac.inc`, `ui/mac/nova_smoke_mac.m`, `ui/nova_mac_tests.blood`.
@@ -146,6 +153,14 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - `nextDrawable` can wait a second. `take_drawable` asks on a queue of its own and gives up after 50 ms, or 4 ms behind other windows; the drawable brings a new frame when it comes. An occluded window ticks ten times a second instead of with the display.
 - Hook: both `nextDrawable` calls, `ui_metal_destroy` and the fields in `ui/mac/metal_mac.m`; `set_display_link_active`, `windowDidChangeOcclusionState:` and `detach_appkit` in `ui/mac/shell_mac.m`.
 
+### ui: scroll bars
+
+- New: `ui/bars.blood` (`View.bar_style`, `View.bars`, `View.scrolled`), `ui/bars_tests.blood`. Nothing changes for a window whose `draw` never calls `View.bar_style`.
+- The bars are worked out in `commit` from the frame before and where everything lies, and kept in `Shown.bars`. A bar that shows for having moved keeps its deadline there too, so nothing else has a timer.
+- Hook: `Decl.bar_style` and `Shown.bars`, `bar_at`, `bar_under` and `frame` in `ui/slab/slab.blood`; `Mark.bars` and `scrolled` in `ui/view.blood` and `ui/slab/memo.blood`; `ListAt.offset` and `total` in `ui/slab/fenwick.blood`; `Ephemera.bar_drag`; `fill_bars` in `commit`, and `reserve_bars` before both calls of it (`ui/step.blood`, `ui/window/shell.blood`), as `commit` may not allocate; `emit_bars` in `ui/gpu/encode.blood`.
+- Hook, `ui/step.blood`: `bar_input` first in `begin_input_with_meta`, `tell_scrolled`, and the deadlines in `moving`, `wants_frame` and `next_deadline_ns`.
+- `ui.always_show_bars` in `ui/app_host.blood` and `ui/mac/app_mac.inc`.
+
 ### ui.app: other packages may depend on it
 
 - Hook: `ffi: Ffi {}` in `ui/app/package.blood`, without which its tests are refused as soon as a package depends on it (a dependent then needs `allow_ffi: true`), and `main` in `ui/app/guide_tests.blood` needs `ui.WindowHost` instead of providing it.
@@ -153,3 +168,13 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 ### Files kept for upstream's tests
 
 - `tools/ui-preview/build.sh`, unchanged from `v0.0.22`: `ui/rounded_clip_tests.blood` reads it. The preview itself isn't vendored.
+
+### ui.terminal and vt: Ghostty's ways
+
+`PaneState.like_ghostty` makes a pane behave and look as MyGo's terminal, which is Ghostty's emulator. Without it nothing changes.
+
+- New: `ui/terminal/ghostty.blood` (key encoding, scrolling by points, clearing, searching, pasting at once, quoted paths, the scroll bar), `ui/terminal/ghostty_tests.blood`. A host draws the find bar and the menu itself.
+- Hook, `vt/snapshot.blood`: `build_snapshot_above_into`, which `build_snapshot_into` calls with 0; `vt/terminal.blood`: `Terminal.snapshot_above_into`.
+- Hook, `ui/terminal/session.blood`: `PaneState.ghostty`, `pull`, `link_key`, `show_bar`, `bar_hot`, `bar_held`; branches on `ghostty` in `handle_input` (find, paste, keys, text, links), `tick` and `next_tick_deadline_ns` (blink, edge scrolling), `se_handle_resize`, `se_ensure_abs_row_visible`; the snapshot and its comparison count `above_rows`.
+- Hook, `ui/terminal/render.blood`: branches on `ghostty` for dim text, matches and their text (`found`), the cursor's size, underline, strikethrough and link color, and the scroll bar; no find pill; the grid's top padding moves by `pull`.
+- `vt`'s tests have three failures that upstream's own code has too with this toolchain: "Idle constructors … allocate zero heap bytes", "Kitty pre-exec eviction prune …", "round 5 regression: height-only resize …".

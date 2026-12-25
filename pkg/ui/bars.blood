@@ -1,0 +1,413 @@
+/// Scroll bars, as MyGo has them: over the contents, taking no room. A bar shows while the pointer is over
+/// what it scrolls and for a moment after that moved; its thumb can be dragged, and a press beside the thumb
+/// goes a page toward it.
+///
+/// `View.bar_style`, once in the app's `draw`, turns them on for every `View.scroll` and every `View.list`
+/// whose `ListAt` comes from a `VList`. What scrolls its contents in some other way says where it is with
+/// `View.scrolled` and gets the same bars. Lists and those boxes hear of their bars as of a wheel, in the
+/// `on_input` on them or around them.
+namespace ui
+
+@derive(Copy, Eq)
+pub struct BarStyle {
+    /// The thumb's
+    pub color: ui.Color
+    pub width: f32 = 6.0
+    /// The strip at the edge that takes the presses, with the thumb in its middle
+    pub track: f32 = 12.0
+    /// The least length of a thumb
+    pub least: f32 = 24.0
+    /// How far a thumb stays from the ends of its strip
+    pub inset: f32 = 2.0
+    /// Shown all the time, as the system asks for (`ui.always_show_bars`)
+    pub always: bool = false
+}
+
+/// When the bars of a node show.
+@derive(Copy, Eq)
+pub enum Bars { Auto, Hidden, Always }
+
+/// Where the contents of a box that scrolls them itself are, in points. The view is the box.
+@derive(Copy, Eq)
+pub struct Scrolled {
+    pub y: f32 = 0.0
+    pub height: f32 = 0.0
+    pub x: f32 = 0.0
+    pub width: f32 = 0.0
+}
+
+/// Gives the window scroll bars from this draw on. Without it there are none.
+pub fn View.bar_style<Msg>(mut v: ui.View<Msg>, style: ui.BarStyle) { v.decl.bar_style = .Some(style) }
+
+/// Whether the bars of the target node (open container, just-closed container, or leaf) show.
+pub fn View.bars<Msg>(mut v: ui.View<Msg>, when: ui.Bars) {
+    if last_scoped_node(v) is .Some(node) {
+        ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark { node, bars: when, flags: 0, value_at: 0, value_len: 0 })
+        v.memo_edit(node.to_u64())
+    }
+}
+
+/// Gives the target node bars for contents it scrolls itself. Dragging one sends the node's `on_input`, or the
+/// one around it, a precise `Wheel` by as much as the contents must move.
+pub fn View.scrolled<Msg>(mut v: ui.View<Msg>, at: ui.Scrolled) {
+    if last_scoped_node(v) is .Some(node) {
+        ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark { node, scrolled: .Some(at), flags: 0, value_at: 0, value_len: 0 })
+        v.memo_edit(node.to_u64())
+    }
+}
+
+namespace ui.engine
+
+/// How long a bar stays after its contents moved, and then takes to fade.
+priv const HOLD_NS: u64 = 700000000
+priv const FADE_NS: u64 = 250000000
+/// The strips of two bars overlap by this much in the corner.
+priv const CORNER_OVERLAP: f32 = 3.0
+/// The share of the view a press beside the thumb goes.
+priv const PAGE: f32 = 0.9
+
+/// A bar as shown, in the window's points.
+@derive(Copy)
+pub struct Bar {
+    node: u32
+    id: ui.Id
+    sideways: bool
+    track: ui.Rect
+    thumb: ui.Rect
+    /// 1 while it shows, less while it fades
+    alpha: f32
+    /// It takes presses. One that shows only for having moved doesn't.
+    live: bool
+    /// Its thumb is being dragged.
+    held: bool = false
+    /// When it fades, unless `live`; 0 for one whose contents never moved
+    until: u64
+    view: f32
+    content: f32
+    offset: f32
+}
+
+/// Where the contents of a node were in a frame, and until when its bars stay for having moved.
+@derive(Copy)
+pub struct BarAt { id: ui.Id, x: f32, y: f32, until: u64 = 0 }
+
+/// The thumb being dragged.
+@derive(Copy)
+pub struct BarDrag {
+    id: ui.Id
+    sideways: bool
+    /// Where the pointer took it, the offset then, how far it goes and for how much of the contents
+    start: f32
+    from: f32
+    travel: f32
+    reach: f32
+    /// The offset last asked for, and the frame it was asked in: one yet to come shows it
+    asked: f32
+    frame: u64
+}
+
+/// Where a thumb starts from the start of its strip, and how long it is.
+@budget(max_heap_allocs: 0)
+fn thumb_span(st: ui.BarStyle, track: f32, view: f32, content: f32, offset: f32) -> (f32, f32) {
+    let inner = std.num.max(track - 2.0 * st.inset, 0.0)
+    let long = std.num.min(std.num.max(inner * view / std.num.max(content, 0.000001), st.least), inner)
+    let travel = inner - long
+    let at: f32 = if content > view { std.num.max(std.num.min(travel * offset / (content - view), travel), 0.0) } else { 0.0 }
+    (st.inset + at, long)
+}
+
+/// Where the contents of node `i` are, if it's one that scrolls: their offsets and their sizes.
+@budget(max_heap_allocs: 0)
+priv fn scrolled_of(decl: Decl, laid: Laid, eph: Ephemera, i: u64, own: Option<ui.Scrolled>, t_ns: u64) -> Option<ui.Scrolled> {
+    if own is .Some(_) { return own }
+    let h = laid.target[i].h
+    match decl.kind[i] {
+        Kind.Scroll => {
+            let most = laid_scroll_range(decl, laid, i, decl.id[i]).most
+            .Some(ui.Scrolled { y: eph.scroll_at(decl.id[i], t_ns).x, height: h + most })
+        }
+        Kind.List { at } => {
+            let l = decl.lists[at.to_u64()]
+            if l.total > 0.0 { .Some(ui.Scrolled { y: l.offset, height: l.total }) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn row_of(decl: Decl, id: ui.Id) -> Option<u64> { 
+    if id.is_none() { return .None }
+    let node = decl.find(id)?
+    .Some(node.to_u64())
+ }
+
+/// Makes room for them, as `commit` may not.
+fn reserve_bars(decl: Decl, mut shown: Shown) {
+    if decl.bar_style is .None { return }
+    let n = decl.lists.len()
+    for m in decl.marks { if m.scrolled is .Some(_) { n += 1 } }
+    for k in decl.kind { if k is Kind.Scroll { n += 1 } }
+    grow_vec(mut shown.bar_at, n)
+    grow_vec(mut shown.bars, n * 2)
+}
+
+/// Puts the bars of a frame in `shown`, from where everything in it lies.
+@budget(max_heap_allocs: 0)
+fn fill_bars(decl: Decl, laid: Laid, eph: Ephemera, prev: Shown, reduced: bool, t_ns: u64, mut shown: Shown) {
+    shown.frame = prev.frame.wrapping_add(1)
+    let .Some(st) = decl.bar_style else { return }
+    let m: u64 = 0
+    for i in 0..decl.len() {
+        let when = ui.Bars.Auto
+        let own: Option<ui.Scrolled> = .None
+        while m < decl.marks.len() && decl.marks[m].node.to_u64() <= i {
+            if decl.marks[m].node.to_u64() == i {
+                if !(decl.marks[m].bars is .Auto) { when = decl.marks[m].bars }
+                if decl.marks[m].scrolled is .Some(s) { own = .Some(s) }
+            }
+            m += 1
+        }
+        let .Some(s) = scrolled_of(decl, laid, eph, i, own, t_ns) else { continue }
+        let id = decl.id[i]
+        let at = BarAt { id, x: s.x, y: s.y }
+        for was in prev.bar_at {
+            if was.id == id { at.until = if was.x != s.x || was.y != s.y { t_ns + HOLD_NS } else { was.until }; break }
+        }
+        shown.bar_at.push(at)
+        if when is .Hidden { continue }
+        let w = laid.target[i].w
+        let h = laid.target[i].h
+        let down = h > 0.0 && s.height > h + 0.5
+        let along = w > 0.0 && s.width > w + 0.5
+        if !down && !along { continue }
+        push_bars(st, when, s, at.until, i, (down, along), decl, reduced, t_ns, mut shown)
+    }
+    // Which show for the pointer is known only now that all are placed.
+    let under = if eph.pointer is .Away { Option<u64>.None } else { bar_node_under(decl, shown, eph.pointer_x, eph.pointer_y) }
+    shown.bar_under = match under { .Some(i) => decl.id[i], .None => ui.Id.none() }
+    let held = match eph.bar_drag { .Some(d) => row_of(decl, d.id), .None => Option<u64>.None }
+    let kept: u64 = 0
+    for k in 0..shown.bars.len() {
+        let b = shown.bars[k]
+        let i = b.node.to_u64()
+        if b.live || (under is .Some(u) && holds(decl, i, u)) || (held is .Some(d) && holds(decl, i, d)) {
+            b.live = true
+            b.alpha = 1.0
+        }
+        if eph.bar_drag is .Some(d) && d.id == b.id && d.sideways == b.sideways { b.held = true }
+        if b.alpha > 0.0 {
+            shown.bars[kept] = b
+            kept += 1
+        }
+    }
+    shown.bars.truncate(kept)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn holds(decl: Decl, i: u64, inner: u64) -> bool { inner >= i && inner < decl.end[i].to_u64() }
+
+@budget(max_heap_allocs: 0)
+priv fn push_bars(st: ui.BarStyle, when: ui.Bars, s: ui.Scrolled, until: u64, i: u64, over: (bool, bool), decl: Decl, reduced: bool, t_ns: u64, mut shown: Shown) {
+    let at = shown.presented[i]
+    let k = shown.scale_at(i)
+    if !(k > 0.0) { return }
+    let live = st.always || when is .Always
+    let alpha: f32 = if live || t_ns < until { 1.0 } else if until == 0 || reduced || t_ns >= until + FADE_NS { 0.0 }
+        else { 1.0 - (t_ns - until).to_f32() / FADE_NS.to_f32() }
+    let corner = if over.0 && over.1 { std.num.max(st.track - CORNER_OVERLAP, 0.0) } else { 0.0 }
+    let across = (st.track - st.width) / 2.0
+    let (w, h) = (at.w / k, at.h / k)
+    let base = Bar { node: i.to_u32(), id: decl.id[i], sideways: false, track: ui.Rect.zero(), thumb: ui.Rect.zero(), alpha, live, until, view: h, content: s.height, offset: s.y }
+    if over.0 {
+        let long = std.num.max(h - corner, 0.0)
+        let (from, len) = thumb_span(st, long, h, s.height, s.y)
+        shown.bars.push(Bar {
+            track: placed(at, k, w - st.track, 0.0, st.track, long)
+            thumb: placed(at, k, w - st.track + across, from, st.width, len)
+            ..base
+        })
+    }
+    if over.1 {
+        let long = std.num.max(w - corner, 0.0)
+        let (from, len) = thumb_span(st, long, w, s.width, s.x)
+        shown.bars.push(Bar {
+            sideways: true, view: w, content: s.width, offset: s.x
+            track: placed(at, k, 0.0, h - st.track, long, st.track)
+            thumb: placed(at, k, from, h - st.track + across, len, st.width)
+            ..base
+        })
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn placed(at: ui.Rect, k: f32, x: f32, y: f32, w: f32, h: f32) -> ui.Rect { ui.Rect { x: at.x + x * k, y: at.y + y * k, w: w * k, h: h * k } }
+
+/// The innermost scrolling node under a point, unless something beside it lies over it there.
+@budget(max_heap_allocs: 0)
+fn bar_node_under(decl: Decl, s: Shown, x: f32, y: f32) -> Option<u64> {
+    if s.bar_at.is_empty() { return .None }
+    let live = std.num.min(decl.len(), s.exiting_from.to_u64())
+    let (from, to) = (0u64, live)
+    if decl.has_overlay {
+        for i in 0..live { if is_modal_backdrop(decl, i) && covers(s, i, x, y) { from = i; to = decl.end[i].to_u64() } }
+    }
+    let top: Option<u64> = .None
+    let floats = false
+    for i in from..to {
+        if s.style[i].overlay < floats || !covers(s, i, x, y) { continue }
+        let solid = decl.msg[i] is .Some(_) || s.style[i].gradient is .Some(_) || (s.style[i].bg is .Some(c) && c.a > 0.0)
+        if solid || scrolls(s, decl.id[i]) {
+            top = .Some(i)
+            floats = s.style[i].overlay
+        }
+    }
+    let i = top?
+    loop {
+        if scrolls(s, decl.id[i]) { return .Some(i) }
+        if decl.parent[i] == ui.NO_NODE { return .None }
+        i = decl.parent[i].to_u64()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn scrolls(s: Shown, id: ui.Id) -> bool { for b in s.bar_at { if b.id == id { break true } } else { false } }
+
+/// A bar shows only for having moved and it's time it faded, or it still does.
+@budget(max_heap_allocs: 0)
+fn bars_fade(s: Shown, now_ns: u64) -> bool { for b in s.bars { if !b.live && now_ns >= b.until { break true } } else { false } }
+
+/// When the next bar starts to fade.
+@budget(max_heap_allocs: 0)
+fn bars_deadline(s: Shown) -> Option<u64> {
+    let first: Option<u64> = .None
+    for b in s.bars { if !b.live && b.until < (first ?? std.u64.MAX) { first = .Some(b.until) } }
+    first
+}
+
+/// What an input did to the bars.
+priv enum BarHit {
+    /// Nothing: it goes its way.
+    Pass
+    /// The bar took it.
+    Taken
+    /// The bar took it, and its node, which scrolls itself, is to move by this much.
+    Move { id: ui.Id, dx: f32, dy: f32 }
+}
+
+fn bar_input<Msg>(mut w: ui.Scene<Msg>, ev: ui.Input, button: ui.Button) -> BarHit {
+    match ev {
+        ui.Input.Down { x, y } => {
+            w.eph.bar_drag = .None
+            if !(button is .Left) || w.eph.input_grip is .Some(_) { return .Pass }
+            press_bar(mut w, x, y)
+        }
+        ui.Input.Move { x, y } => {
+            if w.eph.bar_drag is .Some(d) {
+                w.eph.pointer_x = x
+                w.eph.pointer_y = y
+                return drag_bar(mut w, d, if d.sideways { x } else { y })
+            }
+            let under = bar_node_under(w.slab.v.decl, w.slab.shown, x, y)
+            let id = match under { .Some(i) => w.slab.v.decl.id[i], .None => ui.Id.none() }
+            if id != w.slab.shown.bar_under {
+                // More than the look of what is hovered changes, so the short way to paint that won't do.
+                ui.clear_hover_only_paint(mut w)
+                w.pending = w.pending.join(.Paint)
+            }
+            .Pass
+        }
+        ui.Input.Up { .. } => {
+            if w.eph.bar_drag is .None { return .Pass }
+            w.eph.bar_drag = .None
+            .Taken
+        }
+        ui.Input.Cancel => {
+            if w.eph.bar_drag is .Some(_) { w.pending = w.pending.join(.Paint) }
+            w.eph.bar_drag = .None
+            .Pass
+        }
+        _ => .Pass
+    }
+}
+
+priv fn press_bar<Msg>(mut w: ui.Scene<Msg>, x: f32, y: f32) -> BarHit {
+    let .Some(under) = bar_node_under(w.slab.v.decl, w.slab.shown, x, y) else { return .Pass }
+    // The innermost of those around the point comes last.
+    let hit: Option<Bar> = .None
+    for b in w.slab.shown.bars { if b.live && holds(w.slab.v.decl, b.node.to_u64(), under) && b.track.contains(x, y) { hit = .Some(b) } }
+    let .Some(b) = hit else { return .Pass }
+    w.eph.pointer_x = x
+    w.eph.pointer_y = y
+    let k = w.slab.shown.scale_at(b.node.to_u64())
+    let (at, from, long, track): (f32, f32, f32, f32) = if b.sideways { (x, b.thumb.x, b.thumb.w, b.track.w) } else { (y, b.thumb.y, b.thumb.h, b.track.h) }
+    if at >= from && at < from + long {
+        let inset = match w.slab.v.decl.bar_style { .Some(st) => st.inset, .None => 0.0 }
+        w.eph.bar_drag = .Some(BarDrag {
+            id: b.id, sideways: b.sideways, start: at, from: b.offset, travel: std.num.max(track - 2.0 * inset * k - long, 0.0), reach: b.content - b.view
+            asked: b.offset, frame: w.slab.shown.frame
+        })
+        return .Taken
+    }
+    let page = if at < from { 0.0 - b.view * PAGE } else { b.view * PAGE }
+    move_bar(mut w, b, page)
+}
+
+/// Moves the contents so that the thumb is as far along as the pointer took it. They can change their size
+/// meanwhile, as a list does when it measures more rows: the end of the strip stays their end.
+priv fn drag_bar<Msg>(mut w: ui.Scene<Msg>, d: BarDrag, at: f32) -> BarHit {
+    let found: Option<Bar> = .None
+    for b in w.slab.shown.bars { if b.id == d.id && b.sideways == d.sideways { found = .Some(b); break } }
+    let .Some(b) = found else { return .Taken }
+    let reach = b.content - b.view
+    if d.travel <= 0.0 || d.reach <= 0.0 || reach <= 0.0 { return .Taken }
+    let part = std.num.max(std.num.min(d.from / d.reach + (at - d.start) / d.travel, 1.0), 0.0)
+    let to = part * reach
+    // More than one move can come before the frame that shows the last.
+    let now = if d.frame == w.slab.shown.frame { d.asked } else { b.offset }
+    w.eph.bar_drag = .Some(BarDrag { asked: to, frame: w.slab.shown.frame, ..d })
+    if to == now { .Taken } else { move_bar(mut w, b, to - now) }
+}
+
+priv fn move_bar<Msg>(mut w: ui.Scene<Msg>, b: Bar, by: f32) -> BarHit {
+    if !(w.slab.v.decl.kind[b.node.to_u64()] is Kind.Scroll) {
+        return if b.sideways { .Move { id: b.id, dx: by, dy: 0.0 } } else { .Move { id: b.id, dx: 0.0, dy: by } }
+    }
+    if w.eph.scroll_by(b.id, by, b.content - b.view, w.now_ns) { w.scroll_moved = true }
+    .Taken
+}
+
+/// Draws the bars of the nodes that end by row `i`, over all that is in them.
+@budget(max_heap_allocs: 0)
+fn emit_bars(decl: Decl, shown: Shown, theme: ui.tokens.Theme, gctx: GhostTextCtx, i: u64, mut bands: DrawBands, mut fb: FrameBuffers) {
+    let .Some(st) = decl.bar_style else { return }
+    let next = std.u64.MAX
+    let flushed = false
+    // The outer of two that end together comes first in the list, and last on the screen.
+    for back in 0..shown.bars.len() {
+        let b = shown.bars[shown.bars.len() - 1 - back]
+        let node = b.node.to_u64()
+        let end = decl.end[node].to_u64()
+        if end > i { next = std.num.min(next, end); continue }
+        if end <= bands.bars_to { continue }
+        if !flushed { emit_sidecars_before(decl, shown, theme, gctx, i, mut bands, mut fb); flushed = true }
+        let k = shown.scale_at(node)
+        let r = b.thumb
+        let radius = std.num.min(r.w, r.h) / 2.0
+        if b.held && st.width + 2.0 <= st.track {
+            // Held, it's wider, toward the contents.
+            if b.sideways { r.y -= 2.0 * k; r.h += 2.0 * k } else { r.x -= 2.0 * k; r.w += 2.0 * k }
+            radius += k
+        }
+        let clip = safe_clip(shown.clip[node])
+        if !touches_clip(r, clip, 0.0) { continue }
+        let overlay = shown.style[node].overlay
+        let band = band_place_rect(mut bands, overlay, RANK_QUAD, r, clip)
+        let q = quad(r, clip, QUAD_RECT, quad_flags_for_band(band, overlay), std.num.min(radius, std.num.min(r.w, r.h) / 2.0), 0.0,
+            st.color, ui.Color.clear(), 0.0, 0.0, 0.0, b.alpha * shown.alpha[node])
+        fb.quads.push(apply_quad_clip(q, clip, shown.clip_radii_at(node), mut fb))
+    }
+    bands.bars_to = i
+    bands.bars_next = next
+}
