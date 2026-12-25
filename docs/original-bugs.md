@@ -1316,11 +1316,17 @@ Seen in the port, which had copied 221 and 222, and read in the original's code;
 Read in the original's code. The tests showed 160 to 166, 168 and 169 in the port, which had copied them; none was tried in the original's running app.
 
 ### 110. Compact doesn't compact anything
-- **Where:** `CompactThread` in `internal/daemon/orchestrator/engine.go:1903`; in the port `compact_held` in `app/orchestrator/threads.blood:65`.
+- **Where:** `CompactThread` in `internal/daemon/orchestrator/engine.go:1903`; in the port `app/orchestrator/compact.blood`.
 - **What happens:** the Compact button and `/compact` store a message "Context compacted" and divide the thread's `usedTokens` by three. The agent isn't asked to do anything: its conversation is as long as before, the next turn costs as much, and the meter shows a third until the next turn's usage arrives.
-- **Fix:** send the provider's own `/compact` in the thread's session, as the silent compaction of idle threads does (`idle_compact.go:539`), and take the usage from its answer. Say so where a provider has none (`ErrCompactDeclined`).
+- **Fix:** make it a run without a user's message, which the provider does, and store the note only when the provider says that it has compacted. The usage is the provider's.
+  - Claude Code takes `/compact INSTRUCTIONS` as a message of its stream, and answers with `system`/`compact_boundary`. When it fails, `system`/`status` has `compact_result` "failed" and the reason in `compact_error`, and the turn's result may still be a success. The result's own `usage` is zero; what it took is the difference in `modelUsage`.
+  - Codex has `thread/compact/start {threadId}`, without instructions. The answer is empty. A turn follows with an item of type `contextCompaction` (older: `thread/compacted`).
+  - Antigravity offers `/compact`, but ACP has no word for "compacted": the prompt's end looks the same if nothing was done. The port says that it can't compact on request.
+  - Refuse while a turn runs, before the agent has a conversation, and for a subagent, whose runs report to their parent. Never compact in a new session when the old one can't be resumed. Messages sent meanwhile wait in the queue, as neither CLI can take them into a compaction.
 - **Repeat:** a thread with some turns; note the usage, press Compact, send "hi" and compare the usage after that turn.
-- **Status:** open: found by reading, on both sides
+- **Scenario:** `bugs/110-compact-*`, against stand-ins for the CLIs. No real CLI was asked: Claude Code's lines are from a recording of 2.1.285 in another client's tests, Codex's from its published schema.
+- **Test:** "compacting: …" in `app/orchestrator/compact_tests.blood`, "… compacts on request, and says so or why not" in `app/provider/compact_tests.blood`; for the window "compacting is shown as asked for, not as done, and says what the hub says against it (110)" in `app/ui/composer/faults_tests.blood`
+- **Status:** 65cadd0 and, for the window, ff8e270
 
 ### 160. A message the hub doesn't take is gone
 - **Where:** `sendThreadMessage` in `internal/ui/thread/timeline.go:3540`: only `if boat { st.SaveUnsentMessage(…) }` keeps the text.
@@ -1748,3 +1754,10 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Fix:** ask nothing while the question is open.
 - **Test:** "quitting twice asks once, and again only after an answer" in `app/nova/desktop/desktop_tests.blood`
 - **Status:** a7aaec9
+
+### 320. Claude's cost counts every turn again with each one after it
+- **Where:** `handleResult` and `mergeUsage` in `internal/daemon/provider/claude.go` (`:1942`, `:2860`, `:3167`); `RecordUsage` stores it for each run, and the usage pages add the runs up (`internal/daemon/store/settings_misc.go:755`). In the port `claude_result` in `app/provider/claude_lines.blood` and `report_tokens` in `app/provider/claude_context.blood`.
+- **What happens:** `total_cost_usd` in a result is what the session has cost since the CLI started, not the turn. A process that answers three turns of $0.10 is stored as 0.10, 0.20 and 0.30, so the thread shows $0.60. Also, a figure that is zero in a turn keeps the value of the turn before: a turn without cache writes shows the last one's.
+- **Fix:** store the difference from the last result of the same process, and begin each turn's usage at zero. Look first at what a resumed session counts from.
+- **Repeat:** two turns in one Claude thread; compare the runs' `usage_json` with the results in the journal. Read in the code, and seen in a recording of Claude Code 2.1.285 (0.168 after one turn, 0.197 after the next); not tried.
+- **Status:** open for ordinary turns; the compaction of 110 counts the difference already
