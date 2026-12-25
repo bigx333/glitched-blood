@@ -1022,3 +1022,35 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Fix:** copy `qm.Attachments` too.
 - **Test:** "a queued message that is sent now shows with its files (169)" in `app/ui/composer/faults_tests.blood`
 - **Status:** efef983
+
+### 230. Updating a provider's tool, or moving a thread, is broken off after 20 seconds
+- **Where:** `runCLIUpdate` in `internal/ui/shell/cli_update_popup.go:363`, `moveThreadToHost` and `moveThreadToProject` in `internal/ui/shell/sidebar.go:198`, `:66`, all with the 20 seconds of `runShellBackendResult`; for the composer's menu `internal/ui/thread/composer.go:3386`.
+- **What happens:** `npm install -g`, a clone on the other machine or a new worktree often take longer. The window then gives up, and `client.Call` sends a cancel, which stops the work on the hub also for the calls that outlive a connection (`outlivesConnection` in `internal/daemon/server/launches.go:475`): the installer is killed where it is, and the row says "context deadline exceeded". "Update when idle" waits for the turn to end inside the same call, so it works only for a turn that ends within 20 seconds.
+- **Fix:** give these calls the minutes the hub allows them (10 for an update), and one that waits for a turn as long as that takes.
+- **Repeat:** start a turn that lasts a minute, press Update for its provider, then "Update when idle".
+- **Test:** "an update, and moving a thread, may take minutes, and one that waits for a turn hours" in `app/ui/shell/side_tests.blood`; the cancel itself was only read.
+- **Status:** 78af72c for the sidebar and the updates; the composer's menu is open
+
+### 231. An answer about one folder is taken for the next
+- **Where:** `scheduleFolderInspect` and `inspectFolderForModal` in `internal/ui/shell/add_project_modal.go:1521`, `:1561`.
+- **What happens:** when the path changes in Add Project while a folder is still being looked at, the answer that comes then counts for the new path until that one's own is there. Add Project pressed meanwhile, easily with a slow machine, gives the new project the repository, the branch and the setup scripts of the other folder.
+- **Fix:** raise `FolderInspectSeq` whenever the path changes.
+- **Repeat:** Add Project on a remote machine: type a repository's path, press Return, change the path at once and press Add Project.
+- **Test:** "an answer about the folder typed before says nothing about the one typed now" in `app/ui/shell/project_tests.blood`
+- **Status:** 78af72c
+
+### 232. The sidebar shows changes that the hub refused
+- **Where:** `internal/ui/shell/sidebar.go`: pinning (`:2368`), archiving (`:2378`, `:1301`), filing in a folder (`:1567`, `:1574`) and Demote (`:1283`) drop the error; snoozing, settling, Back to inbox (`:2083`, `:2158`, `:2228`) and deleting a Captain (`:1147`) report it, but leave the change.
+- **What happens:** as with the pages (23), the thread is gone, pinned, filed or settled in the window alone, until the next load. A Captain that couldn't be deleted disappears with its crew and sandbox while its agents go on.
+- **Fix:** take the change back and show the error.
+- **Repeat:** archive a thread of a machine that has just gone offline.
+- **Test:** "what the hub refuses goes back to how it was, with the reason" and "a Captain that couldn't be demoted or deleted is there again, with its crew and sandbox" in `app/ui/shell/side_tests.blood`. The Captain's tabs stay closed.
+- **Status:** 78af72c
+
+### 233. Words with a colon are missing from a prompt typed in the palette
+- **Where:** `parsePaletteQuery` in `internal/ui/shell/palette.go:410`, which takes every `key:value` for a filter.
+- **What happens:** "New thread: look at https://x.dev/a" starts a thread with "look at". So it goes with `main.go:12` and `12:30`. An address alone offers no new thread, and lists everything instead.
+- **Fix:** take only `kind:`, `status:` and `project:` out.
+- **Repeat:** press ⌘K, type `look at https://x.dev/a` and press Return.
+- **Test:** "words with a colon stay in the prompt, and only known filters are taken out of it" in `app/ui/shell/shell_tests.blood`
+- **Status:** 78af72c
