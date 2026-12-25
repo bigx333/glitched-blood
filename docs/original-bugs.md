@@ -1033,11 +1033,12 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 
 ### 230. Updating a provider's tool, or moving a thread, is broken off after 20 seconds
 - **Where:** `runCLIUpdate` in `internal/ui/shell/cli_update_popup.go:363`, `moveThreadToHost` and `moveThreadToProject` in `internal/ui/shell/sidebar.go:198`, `:66`, all with the 20 seconds of `runShellBackendResult`; for the composer's menu `internal/ui/thread/composer.go:3386`.
-- **What happens:** `npm install -g`, a clone on the other machine or a new worktree often take longer. The window then gives up, and `client.Call` sends a cancel, which stops the work on the hub also for the calls that outlive a connection (`outlivesConnection` in `internal/daemon/server/launches.go:475`): the installer is killed where it is, and the row says "context deadline exceeded". "Update when idle" waits for the turn to end inside the same call, so it works only for a turn that ends within 20 seconds.
+- **What happens:** `npm install -g`, a clone on the other machine or a new worktree often take longer. The window then gives up, and `client.Call` sends a cancel, which stops the work on the hub also for the calls that outlive a connection (`outlivesConnection` in `internal/daemon/server/launches.go:476`): the installer is killed where it is, and the row says "context deadline exceeded". Tried with both daemons and a stand-in `npm` that takes 8 seconds, cancelled after 2: the original's ends it after the first second, the port's lets it finish, so there the window called something failed that then went through. "Update when idle" waits for the turn to end inside the same call, so it works only for a turn that ends within 20 seconds.
+- **Elsewhere:** the same holds for every call that clones, checks out or makes a work tree, asks GitHub's tool, starts or connects a machine, signs in, or installs skills and MCP servers; most of them have 15 or 20 seconds, some even though the hub allows itself more (30 for a sign-in to an account, 25 for looking at a provider). `tools/call-limits.py` lists them.
 - **Fix:** give these calls the minutes the hub allows them (10 for an update), and one that waits for a turn as long as that takes.
 - **Repeat:** start a turn that lasts a minute, press Update for its provider, then "Update when idle".
-- **Test:** "an update, and moving a thread, may take minutes, and one that waits for a turn hours" in `app/ui/shell/side_tests.blood`; the cancel itself was only read.
-- **Status:** 78af72c for the sidebar and the updates; the composer's menu is open
+- **Test:** "an update, and moving a thread, may take minutes, and one that waits for a turn hours" in `app/ui/shell/side_tests.blood`; `tools/call-limits.py` for all calls.
+- **Status:** 78af72c for the sidebar and the updates, 34caf4c for the other areas; the composer's menu is open
 
 ### 231. An answer about one folder is taken for the next
 - **Where:** `scheduleFolderInspect` and `inspectFolderForModal` in `internal/ui/shell/add_project_modal.go:1521`, `:1561`.
@@ -1062,3 +1063,67 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Repeat:** press ⌘K, type `look at https://x.dev/a` and press Return.
 - **Test:** "words with a colon stay in the prompt, and only known filters are taken out of it" in `app/ui/shell/shell_tests.blood`
 - **Status:** 78af72c
+
+### 234. New File replaces a file of the same name
+- **Where:** `renderNewDriveFileModal` and `newFile` in `internal/ui/pages/drive.go:1165`, `:617`.
+- **What happens:** the dialog always offers `notes/untitled.md`. Whoever made a note there before and presses Create again gets the template in its place, without a word. Only the volume's history still has the note.
+- **Fix:** offer a name that is free, and refuse one that is taken. An upload still makes a new version of a file of its name.
+- **Repeat:** press New File and Create, write something, save, then press New File and Create again.
+- **Test:** "New File doesn't replace a file, and offers a name that is free" in `app/ui/drive/files_tests.blood`
+- **Status:** d46c6a1
+
+### 235. A link to a place in Drive works only once
+- **Where:** `syncDriveRoute` in `internal/ui/pages/drive.go:265`: it compares the route with the last one, also when the user has been elsewhere since.
+- **What happens:** follow a link to a file from a chat, pick another file, go back to the chat and follow the link again: Drive shows the other file. The same with "Drive · Memory" in the palette after another tab was picked.
+- **Fix:** go there on each navigation, but not with Back, Forward or a change of window tab.
+- **Test:** "a link followed again leads to its place again, and Back doesn't" in `app/ui/drive/area_tests.blood`
+- **Status:** d46c6a1
+
+### 236. A file that is gone stays open as if it were there
+- **Where:** `fetchDriveFile` in `internal/ui/pages/drive.go:178`, which drops the error.
+- **What happens:** when an agent deletes the file that is open, its old text stays with nothing to say so.
+- **Fix:** show the error, unless there are unsaved changes, which are then the only copy.
+- **Repeat:** open a file and have an agent delete it.
+- **Test:** "a file that is gone says so once it is read again, but not over what was typed" in `app/ui/drive/files_tests.blood`
+- **Status:** d46c6a1
+
+### 237. A topic made under Project reaches no agent
+- **Where:** the New Topic button in `internal/ui/pages/memory.go:161`, which sets the scope but no project. Prompts take a project's topics only by its ID.
+- **What happens:** a topic made while the filter is on Project or Project · User is saved and listed, and no agent ever gets it.
+- **Fix:** give it a project. The port takes the one of the thread that was last in view, else the first, and shows its name beside the scope. Without any project it says so and makes none. Choosing another one would be a new control, which the user decides (compare 170).
+- **Test:** "a topic made for a project belongs to the one of the last thread, and the page says which" in `app/ui/drive/part_tests.blood`
+- **Status:** d46c6a1
+
+### 238. A search in the skills directory is ignored while another one runs
+- **Where:** `searchSkillsRegistry` in `internal/ui/pages/explore.go:778`.
+- **What happens:** the directory looks for popular skills by itself as it opens. Whoever types and presses Enter before those are there gets the popular ones, and has to search again.
+- **Fix:** search for the new words as well, and drop the answer to the old ones.
+- **Test:** "words searched for while the directory still looks for others are looked for too" in `app/ui/drive/part_tests.blood`
+- **Status:** d46c6a1
+
+### 239. An update shows at another skill of the same name
+- **Where:** `findSkillUpdate` and `updateInstalledSkills` in `internal/ui/pages/explore.go:1056`, `:966`, which compare names without scopes.
+- **What happens:** with a skill installed globally and one of its name in a project, both say "Update available" when only one has an update. Updating it takes the notice from both.
+- **Fix:** compare the scope too, when the hub gives it.
+- **Test:** "an update is for the skill of its scope" in `app/ui/drive/part_tests.blood`
+- **Status:** d46c6a1
+
+### 240. An MCP server can't have an argument with a space
+- **Where:** the Add MCP Server button in `internal/ui/pages/explore.go:1169` (`strings.Fields`).
+- **What happens:** `"/Users/ada/My Files"` becomes two arguments with a quote each, and there is no other way to write it. Besides, a command typed before the transport was changed to HTTP is saved with the server, and its row shows that instead of the address.
+- **Fix:** read quotes and backslashes as a shell does, and save only the fields of the chosen transport.
+- **Test:** "an argument in quotes may have spaces, and a server has only what its transport needs" in `app/ui/drive/part_tests.blood`
+- **Status:** d46c6a1
+
+### 241. A template pressed twice adds two MCP servers
+- **Where:** Add & Probe in `internal/ui/pages/explore.go:1338`.
+- **What happens:** nothing shows that it is under way, and `npx` may take a minute to fetch the server. A second press adds it again. In the same way "Update all" for a single skill shows nothing until it is done: its busy mark goes under the skill's name.
+- **Fix:** disable the button until the answer is there.
+- **Test:** "a template pressed twice is added once" in `app/ui/drive/part_tests.blood`; "Update all" was only read.
+- **Status:** d46c6a1
+
+### 242. Saving a file replaces what an agent wrote meanwhile
+- **Where:** the watcher of volume versions in `internal/ui/pages/drive.go:500`: with unsaved changes the new version isn't read, and nothing says that there is one. A memory topic does the same.
+- **What happens:** Save Version puts the user's text over the agent's. The volume's history still has both; a topic has no history.
+- **Fix:** say that the file has changed, and let the user choose. That is a new control, so the user decides.
+- **Status:** open, the port does the same
