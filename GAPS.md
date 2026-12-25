@@ -8,7 +8,7 @@ Nothing stands in the way of these. The row goes with the fix.
 
 | Area | Gap | Why | Original file |
 |---|---|---|---|
-| `app/server`, `app/novad/cli` | No build listens on this Mac's Tailscale address or announces itself on the local network yet. Both are ported (`app/server/nearby.blood`) and off by default | The build that takes the original's place has to set `DaemonConfig.replaces_original` in `run_daemon_command` | `internal/daemon/server/mdns.go` |
+| `app/server`, `app/novad/cli` | No build listens on this Mac's Tailscale address or announces itself on the local network yet. Both are ported (`app/server/nearby.blood`) and off by default | `nova.release.main` does it. `tools/build-macos.sh --release-identity` has to build that program instead of `nova.nova.main`; `novad` has no such program yet | `internal/daemon/server/mdns.go` |
 | `app/rpc` | What follows `invalid params: ` in an error is worded differently, and so is the refusal of a request to `/api/pool/relay` that is no WebSocket | `nova.protocol.json_syntax_error` and `json_type_error` have Go's words, but aren't used here yet; the other text is of Go's WebSocket library | `internal/daemon/server/handlers.go`, `handlers_pool_relay.go` |
 | `app/ui/visuals` | HTML pages in a chat are live, but only their shutting in was tried with real web views, not how they show in a chat | It needs a window; being tried in the VM | `internal/ui/visuals/pool.go` |
 
@@ -67,7 +67,6 @@ Nothing stands in the way of these. The row goes with the fix.
 | `app/ui/panes` | Without a daemon, the Files pane lists nothing, where the original reads the folder on this Mac | `Desk` can't list a folder; only a window without any hub needs it | `internal/ui/panes/files.go` (`scanLocalEntries`) |
 | `app/ui/panes` | A file tab on the address of a picture on the web shows the address and Open in Browser, not the picture | The window itself loads nothing from the web | `internal/ui/panes/files.go` (`renderBinaryOrMediaFile`) |
 | `app/ui/panes` | A screen reader hears how a table is sorted as a description of the title, not as the column's own state | `pkg/ui` has no sort state | `internal/ui/panes/files.go`, MyGo's `ui/table.go` |
-| `app/nova/desktop` | An SVG shown as a picture has no text | `Desk.picture` draws without fonts unless the desktop gives it `nova.svg.system`'s, which is being joined | `internal/ui/visuals/image_view.go` (MyGo's `ui.ParseSVG`) |
 | `app/ui/settings` | The color wells of a custom theme show their color but don't open the Mac's color panel; a color is typed as hex | `pkg/ui` has no color well | `internal/ui/pages/settings.go` (`ui.ColorWell`) |
 | `app/ui/settings` | Pictures in the previews of the global instructions and the prompts show their descriptions | `app/ui/pictures` loads files, attachments and visuals, not links | `internal/ui/pages/settings.go` |
 | `app/ui/settings` | A browser that loads the boat.dev return page again right after signing in gets no page, where the original says "Already connected" for half a second more | The page stops listening once it has answered | `internal/ui/pages/boat_oauth_local.go` |
