@@ -484,3 +484,11 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Repeat:** Cmd+Shift+U while nothing waits for you, and slow down a recording of the toast as it goes.
 - **Test:** "a toast shrinks and slides to the right as it goes" in `app/ui/shell/shell_tests.blood`.
 - **Status:** the port never had it: 7ae5ace
+
+### 54. A thread started from the palette gets its prompt in lower case
+- **Where:** `parsePaletteQuery` in `internal/ui/shell/palette.go:424` lowers the words of the query to match with; `buildPaletteItemsForQuery` makes the prompt of "New thread: …" from these.
+- **What happens:** the answer shows the words as typed, but the composer gets them in lower case. File names, branches and code in the prompt are wrong then.
+- **Fix:** keep the words as typed beside those to match with, and make the prompt from them.
+- **Repeat:** Cmd+K, type "Fix README.md in API", Return.
+- **Test:** "words typed in the palette start a thread as they were typed, without the filters" in `app/ui/shell/shell_tests.blood`.
+- **Status:** 7cabf9b
