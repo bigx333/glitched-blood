@@ -1,4 +1,5 @@
-"""Scrolling by keyboard: the sidebar and a page's list."""
+"""Scrolling by keyboard: a chat, the sidebar and a page's list."""
+import time
 from collections import Counter
 from journeys_runner import journey
 
@@ -33,6 +34,29 @@ def keys_scroll(j, name, box):
         j.check(f"{name}: {down} shows something else", places(j, box) != top)
         went(j, box, up)
         j.equal(f"{name}: {up} goes back to the top", places(j, box), top)
+
+
+@journey("Scrolling by keyboard", daemons=("ours",))
+def keys_scroll_a_chat(j):
+    w = j.ui
+    t = j.thread("Hello")
+    j.turn(t["id"])
+    for i in range(14):
+        w.press(j.COMPOSER)
+        w.type(f"Message number {i}")
+        w.settle()
+        w.key("Enter")
+        j.until(f"answer {i}", lambda: w.has(f"~Echo: Message number {i}"), limit=12) if i in (0, 13) else j.turn(t["id"])
+    j.results = [r for r in j.results if not r[0].startswith("the run is stored")]
+    chat = next(n for n in w.settle().nodes if "Echo: Message number 13" in n.label)
+    w.click(chat.x + 300, chat.y + chat.h + 60)  # beside the words: the composer no longer has the focus
+    composer = w.one(j.COMPOSER)
+    box = (chat.x, 160, 600, composer.y - 180)
+    w.key("Home")
+    j.shows("Echo: Hello", called="Home goes to the first message")
+    keys_scroll(j, "a chat", box)
+    w.press(j.COMPOSER)
+    j.equal("in the composer they scroll nothing", went(j, box, "PageDown"), 0)
 
 
 def many(j, n=60):
