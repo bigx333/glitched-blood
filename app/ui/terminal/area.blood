@@ -1,0 +1,236 @@
+/// The terminals' messages, state and jobs. A Shell tab has one `Shell`, kept while the tab is open,
+/// in view or not, so its program's output is never missed.
+namespace nova.ui.terminal
+
+/// A Shell tab of a thread's workspace.
+@derive(Eq, Show)
+pub struct At { pub thread_id: str, pub tab: str }
+
+@derive(Eq)
+pub enum Msg {
+    Nothing,
+    In { at: At, act: Act },
+    /// What a connection says, posted by the live side
+    News(nova.ui.backend.TerminalNews),
+}
+
+/// What the controls of one terminal send and its jobs return.
+@derive(Eq)
+pub enum Act {
+    Input(ui.InputEvent),
+    /// The room the terminal was laid out in
+    Room(ui.Size),
+    Connect,
+    Restart,
+    Clear,
+    ToggleFind,
+    CloseFind,
+    /// Closes the bar and forgets what it looked for
+    ForgetFind,
+    Find(str),
+    FindStep { newer: bool },
+    Menu(nova.ui.menu.MenuMsg<Act>),
+    Copy,
+    Paste,
+    SelectAll,
+    Opened { turn: u64, reply: Result<nova.ui.backend.TerminalOpened, nova.ui.backend.CallError> },
+    Pasted { turn: u64, text: str, other: bool },
+}
+
+@derive(Eq)
+pub enum Job {
+    Nothing,
+    Open { at: At, turn: u64, place: nova.ui.backend.TerminalPlace },
+    Tell { id: u64, input: nova.ui.backend.TerminalInput },
+    Took(u64),
+    Close(u64),
+    ReadPaste { at: At, turn: u64 },
+    CopyText(str),
+    OpenUrl(str),
+}
+
+pub struct State {
+    /// By `At.key`
+    priv shells: Map<str, Shell> = Map.new()
+    /// The Shell tabs in view when `sync` last ran
+    priv shown: Vec<At> = []
+    /// What `sync` last saw
+    priv seen: u64 = 0
+    priv hub: u64 = 0
+    /// The cell of the font, by its size
+    priv cells: Vec<(f32, ui.terminal.CellMetrics)> = []
+    priv scale: f32 = 0.0
+}
+
+pub fn State.new() -> State { State {} }
+
+fn At.key(at: At) -> str { "${at.thread_id}:${at.tab}" }
+
+/// Runs `f` on a tab's shell, if it has one.
+fn State.with(mut s: State, at: At, f: |mut Shell| -> ()) { if s.shells.index_of_str_opt(at.key()) is .Some(i) { s.shells.with_value_mut(i, f) } }
+
+pub fn on(mut app: nova.ui.state.AppState, mut s: State, move msg: Msg, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    match move msg {
+        .Nothing => {},
+        .In { at, act } => {
+            if s.shells.index_of_str_opt(at.key()) is .None {
+                // The tab closed while its shell was being opened.
+                if act is .Opened { reply: .Ok(o), .. } { cx.run_quick(.Close(o.id)) }
+                return
+            }
+            s.with(at) { mut sh => sh.act(mut app, at, act, mut cx) }
+        },
+        .News(news) => {
+            let id = news.id()
+            for i in 0..s.shells.len() {
+                let mine = false
+                s.shells.with_value_mut(i) { mut sh =>
+                    mine = sh.conn == id && id != 0
+                    if mine { sh.hear(app, news, mut cx) }
+                }
+                if mine { break }
+            }
+        },
+    }
+}
+
+pub fn hear(app: nova.ui.state.AppState, mut s: State, ev: nova.ui.state.Event, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    match ev {
+        .ThreadGone(id) => s.forget(mut cx) { key => id == "" || key.starts_with("$id:") },
+        .FilesDropped { tag, paths } => for at in s.shown.clone() {
+            if tag == drop_tag(at) { s.with(at) { mut sh => sh.drop_files(app, at, paths, mut cx) } }
+        },
+        _ => {},
+    }
+}
+
+priv fn drop_tag(at: At) -> u32 { nova.ui.state.drop_tag("terminal:${at.key()}") }
+
+/// Lets go of the shells `gone` picks. Their programs go on in the daemon.
+fn State.forget(mut s: State, mut cx: nova.ui.state.Cx<Msg, Job>, gone: |str| -> bool) {
+    for key in s.shells.keys() {
+        if !gone(key) { continue }
+        if s.shells.remove(key) is .Some(sh) && sh.conn != 0 { cx.run_quick(.Close(sh.conn)) }
+    }
+}
+
+/// The Shell tabs that show, and every one that is open.
+priv fn shell_tabs(app: nova.ui.state.AppState) -> Vec<At> {
+    let thread_id = app.active_thread_id()
+    if thread_id == "" { return [] }
+    let l = app.layout(thread_id)
+    let out: Vec<At> = []
+    for id in l.root.leaves() {
+        if l.expanded_pane != "" && l.expanded_pane != id { continue }
+        if l.pane(id) is .Some(p) && p.shown() is .Some(t) && t.kind == .Shell { out.push(At { thread_id: thread_id.clone(), tab: t.id.clone() }) }
+    }
+    out
+}
+
+/// The tab a shell belongs to, in view or not.
+priv fn tab_of(app: nova.ui.state.AppState, at: At) -> Option<nova.ui.state.PaneTab> {
+    for p in app.layout(at.thread_id).panes { for t in p.tabs { if t.id == at.tab && t.kind == .Shell { return .Some(t.clone()) } } }
+    .None
+}
+
+priv fn is_open(app: nova.ui.state.AppState, key: str) -> bool {
+    let .Some(cut) = (try std.text.rfind(key, ":")).ok() else { return false }
+    tab_of(app, At { thread_id: key[..cut].clone(), tab: key[cut + 1..].clone() }) is .Some(_)
+}
+
+pub fn sync(mut app: nova.ui.state.AppState, mut s: State, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if s.hub != app.hub_epoch {
+        // The hub before had these; its connections end with it.
+        s.hub = app.hub_epoch
+        s.seen = 0
+        s.forget(mut cx) { _ => true }
+    }
+    let now = app.rev([.Nav, .Tiles, .Threads, .Data, .Connection, .Theme])
+    if s.seen != now {
+        s.seen = now
+        s.shown = shell_tabs(app)
+        s.forget(mut cx) { key => !is_open(app, key) }
+        let shown = s.shown.clone()
+        for at in shown {
+            let i = s.shells.ensure(at.key(), Shell.new())
+            let resource = match tab_of(app, at) { .Some(t) => t.resource_id, .None => "" }
+            s.shells.with_value_mut(i) { mut sh =>
+                sh.resource = resource.clone()
+                sh.follow(app, at, mut cx)
+            }
+        }
+        for i in 0..s.shells.len() { s.shells.with_value_mut(i) { mut sh => sh.dress(app) } }
+    }
+    for at in s.shown.clone() {
+        let left = app.take_command(at.thread_id, at.tab)
+        s.with(at) { mut sh => sh.stage(app, at, left, mut cx) }
+    }
+    let shown = s.shown.clone()
+    for i in 0..s.shells.len() {
+        let key = s.shells.keys_view()[i].clone()
+        let at = shown.find_index({ x => x.key() == key })
+        s.shells.with_value_mut(i) { mut sh =>
+            sh.in_view = at is .Some(_)
+            sh.tick(app, at_of(key), mut cx)
+        }
+    }
+}
+
+priv fn at_of(key: str) -> At {
+    let cut = (try std.text.rfind(key, ":")).ok() ?? 0
+    At { thread_id: key[..cut].clone(), tab: key[std.num.min(cut + 1, key.len())..].clone() }
+}
+
+pub fn next_frame(_app: nova.ui.state.AppState, s: State, now_ns: u64) -> Option<u64> {
+    let next: Option<u64> = .None
+    for sh in s.shells.values_view() {
+        let at = sh.due(now_ns)
+        if at is .Some(a) && (next is .None || (next is .Some(n) && a < n)) { next = .Some(a) }
+    }
+    next
+}
+
+/// Does the job, off the UI thread.
+pub fn run(move job: Job) -> Msg needs { nova.ui.backend.Backend, nova.ui.backend.Desk } {
+    match move job {
+        .Nothing => .Nothing,
+        .Open { at, turn, place } => {
+            let reply = try nova.ui.backend.Backend.open_terminal(place)
+            .In { at, act: .Opened { turn, reply } }
+        },
+        .Tell { id, input } => { nova.ui.backend.Backend.tell_terminal(id, input); .Nothing },
+        .Took(id) => { nova.ui.backend.Backend.took_terminal(id); .Nothing },
+        .Close(id) => { nova.ui.backend.Backend.close_terminal(id); .Nothing },
+        .ReadPaste { at, turn } => {
+            let p = nova.ui.backend.Desk.pasted()
+            .In { at, act: .Pasted { turn, text: p.text.clone(), other: p.files.len() > 0 || p.image is .Some(_) } }
+        },
+        .CopyText(text) => { nova.ui.backend.Desk.copy_text(text); .Nothing },
+        .OpenUrl(url) => { nova.ui.backend.Desk.open_url(url); .Nothing },
+    }
+}
+
+/// The rows of a tab's terminal that are on its screen, for tests and tools.
+pub fn screen_text(s: State, at: At) -> str {
+    let out = ""
+    if s.shells.get_view_str(at.key()) is .Some(sh) && sh.pane is .Some(p) {
+        for r in 0..p.term.rows() { out.push(trim_end(p.term.row_text(r))); out.push("\n") }
+    }
+    out
+}
+
+/// The same with the history above it.
+pub fn history_text(s: State, at: At) -> str {
+    let out = ""
+    if s.shells.get_view_str(at.key()) is .Some(sh) && sh.pane is .Some(p) {
+        for r in 0..p.term.scrollback_len() { out.push(trim_end(p.term.scrollback_row_text(r))); out.push("\n") }
+        out.push(screen_text(s, at))
+    }
+    out
+}
+
+priv fn trim_end(s: str) -> str {
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == ' ' { n -= 1 }
+    s[..n].clone()
+}

@@ -1,0 +1,244 @@
+/// `nova.ui.terminal.live --data-dir DIR --port 0 --folder FOLDER --thread ID` checks the terminal on the
+/// daemon that runs on DIR. It shows no window.
+namespace nova.ui.terminal.live
+
+/// Between the connection's threads and this one
+shareable service Mail {
+    fn put(move m: nova.ui.terminal.Msg)
+    fn get() -> Option<nova.ui.terminal.Msg>
+    fn order(move j: nova.ui.terminal.Job)
+    fn job() -> Option<nova.ui.terminal.Job>
+    fn connected() -> bool
+    fn connect()
+    fn end()
+}
+
+fn drop_msgs(move c: std.sync.Channel<nova.ui.terminal.Msg>) { std.sync.Channel.release(move c) }
+fn drop_jobs(move c: std.sync.Channel<nova.ui.terminal.Job>) { std.sync.Channel.release(move c) }
+
+layer Mail.Threads(): Mail {
+    let msgs: std.sync.Channel<nova.ui.terminal.Msg> = std.sync.Channel.unbounded<nova.ui.terminal.Msg>()
+    defer drop_msgs(move msgs)
+    let jobs: std.sync.Channel<nova.ui.terminal.Job> = std.sync.Channel.unbounded<nova.ui.terminal.Job>()
+    defer drop_jobs(move jobs)
+    let up: Atomic<u64> = Atomic.new(0u64)
+    fn put(move m: nova.ui.terminal.Msg) { let _ = msgs.try_send(move m) }
+    fn get() -> Option<nova.ui.terminal.Msg> { msgs.try_recv().ok() }
+    fn order(move j: nova.ui.terminal.Job) { let _ = jobs.try_send(move j) }
+    fn job() -> Option<nova.ui.terminal.Job> { (try jobs.recv()).ok() }
+    fn connected() -> bool { up.load(.Acquire) == 1 }
+    fn connect() { up.store(1, .Release) }
+    fn end() { jobs.close() }
+}
+
+layer Heard(): nova.hub.Audience needs { Mail } {
+    fn tell(move news: nova.ui.live.News) { if news is .Link(.Connected) { Mail.connect() } }
+    fn terminal(move news: nova.ui.backend.TerminalNews) { Mail.put(.News(move news)) }
+}
+
+/// A clipboard with two lines on it.
+layer Clipboard(): nova.ui.backend.Desk needs { std.sys.Clock } {
+    fn system_look() -> nova.ui.backend.SystemLook { nova.ui.backend.SystemLook {} }
+    fn notify(_title: str, _subtitle: str, _body: str, _group: str) {}
+    fn play_sound(_name: str) {}
+    fn open_url(_url: str) {}
+    fn copy_text(_text: str) {}
+    fn reveal(_path: str) {}
+    fn pick_folder() -> Option<str> { .None }
+    fn pasted() -> nova.ui.backend.Pasted { nova.ui.backend.Pasted { text: "echo from-the-clipboard" } }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+/// Openings and the clipboard, which may wait, on a thread of their own.
+fn work() needs { Mail, nova.ui.backend.Link, nova.ui.backend.Desk } {
+    while Mail.job() is .Some(j) {
+        let m = provide { nova.ui.backend.Backend.Pinned(0) } { nova.ui.terminal.run(j.clone()) }
+        Mail.put(move m)
+    }
+}
+
+struct Pane {
+    app: nova.ui.state.AppState
+    s: nova.ui.terminal.State = nova.ui.terminal.State.new()
+    failed: u64 = 0
+    /// The longest a message held this thread, which stands for the window's, and how much came
+    slowest: u64 = 0
+    messages: u64 = 0
+    bytes: u64 = 0
+}
+
+fn Pane.handle(mut p: Pane, move m: nova.ui.terminal.Msg) needs { Mail, nova.ui.backend.Link, nova.ui.backend.Desk, std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    p.app.motion_ns = from
+    if m is .News(.Output { bytes, .. }) { p.bytes += bytes.len(); p.messages += 1 }
+    let cx = nova.ui.state.Cx<nova.ui.terminal.Msg, nova.ui.terminal.Job> {}
+    nova.ui.terminal.on(mut p.app, mut p.s, move m, mut cx)
+    nova.ui.terminal.sync(mut p.app, mut p.s, mut cx)
+    nova.ui.terminal.lay_out(p.app, mut p.s, { _t, f => f.effective_pt() * 0.618 })
+    nova.ui.terminal.sync(mut p.app, mut p.s, mut cx)
+    p.slowest = std.num.max(p.slowest, std.sys.Clock.now() - from)
+    for j in cx.jobs {
+        match j.job {
+            .Open { .. } | .ReadPaste { .. } => Mail.order(j.job.clone()),
+            _ => { let _ = provide { nova.ui.backend.Backend.Pinned(0) } { nova.ui.terminal.run(j.job.clone()) } },
+        }
+    }
+}
+
+fn Pane.at(p: Pane) -> nova.ui.terminal.At {
+    let l = p.app.layout("t")
+    for x in l.panes { if x.shown() is .Some(t) && t.kind == .Shell { return nova.ui.terminal.At { thread_id: "t", tab: t.id.clone() } } }
+    nova.ui.terminal.At { thread_id: "t", tab: "" }
+}
+
+fn Pane.act(mut p: Pane, act: nova.ui.terminal.Act) needs { Mail, nova.ui.backend.Link, nova.ui.backend.Desk, std.sys.Clock } { let at = p.at(); p.handle(.In { at, act: act.clone() }) }
+
+fn Pane.input(mut p: Pane, kind: ui.InputKind, mods: ui.Mods = ui.Mods {}) needs { Mail, nova.ui.backend.Link, nova.ui.backend.Desk, std.sys.Clock } {
+    p.act(.Input(ui.InputEvent { kind: kind.clone(), x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 524.25, 764.0), mods, time_ns: 0 }))
+}
+
+/// Types a line, one key at a time.
+fn Pane.line(mut p: Pane, text: str) needs { Mail, nova.ui.backend.Link, nova.ui.backend.Desk, std.sys.Clock } {
+    for c in text.chars() { p.input(.Text { text: std.text.from_scalar(c) }) }
+    p.input(.Key { key: .Enter, repeat: false })
+}
+
+/// Handles what comes until `test` holds, and reports it.
+fn Pane.until(mut p: Pane, what: str, ms: u64, holds: |nova.ui.terminal.State| -> bool) needs { Mail, nova.ui.backend.Link, nova.ui.backend.Desk, std.sys.Clock, std.sys.Stdio } {
+    let from = std.sys.Clock.now()
+    let ok = false
+    loop {
+        // As the window: everything that came, then a frame.
+        while Mail.get() is .Some(m) { p.handle(m) }
+        if holds(p.s) { ok = true; break }
+        if std.sys.Clock.now() - from > ms * 1_000_000 { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+        p.handle(.Nothing)
+    }
+    let took = (std.sys.Clock.now() - from) / 1_000_000
+    std.sys.Stdio.eprintln("${if ok { "ok    " } else { "FAILED" }} $what (${took} ms)")
+    if !ok {
+        p.failed += 1
+        for r in nova.ui.terminal.screen_text(p.s, p.at()).lines() { if r.trim() != "" { std.sys.Stdio.eprintln("       | $r") } }
+    }
+}
+
+fn Pane.shows(mut p: Pane, what: str, text: str, ms: u64 = 5000) needs { Mail, nova.ui.backend.Link, nova.ui.backend.Desk, std.sys.Clock, std.sys.Stdio } {
+    let at = p.at()
+    p.until(what, ms) { s => "\n${nova.ui.terminal.screen_text(s, at)}".contains(text) }
+}
+
+/// Whether the history holds the numbers up to `last`, each a line, without one missing.
+fn counts_to(text: str, last: u64) -> bool {
+    let next: u64 = 0
+    for l in text.lines() {
+        let .Some(n) = (try std.num.parse_u64(l.trim())).ok() else { continue }
+        if next != 0 && n != next { return false }
+        next = n + 1
+    }
+    next == last + 1
+}
+
+fn checks(mut p: Pane, folder: str) needs { Mail, nova.ui.backend.Link, nova.ui.backend.Desk, std.sys.Clock, std.sys.Stdio } {
+    let room = ui.Size { w: 524.25, h: 764.0 }
+    let _ = p.app.open_tool("t", .Shell)
+    p.handle(.Nothing)
+    p.act(.Room(room))
+    p.shows("a shell opens", "$$")
+    p.line("echo in-$$(pwd)-in")
+    p.shows("in the thread's folder", "in-$folder-in")
+    p.line("stty size")
+    p.shows("the shell has the size of the pane", "48 60")
+    p.act(.Room(ui.Size { w: 270.0, h: 400.0 }))
+    p.line("clear; stty size")
+    p.shows("and follows it", "25 30")
+    p.act(.Room(room))
+    p.line("clear; echo abcdefghijklmnopqrstuvwxyz0123456789 | tr a-z A-Z")
+    p.shows("keys arrive in order", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+    p.input(.Text { text: "clear; " })
+    p.input(.Key { key: .Char { ch: 'v' }, repeat: false }, ui.Mods { cmd: true })
+    p.input(.Text { text: " after" })
+    p.input(.Key { key: .Enter, repeat: false })
+    p.shows("a paste keeps its place among the keys", "\nfrom-the-clipboard after")
+    let _ = p.app.stage_command("t", "echo one\necho two")
+    p.handle(.Nothing)
+    p.shows("a command from the chat is typed", "echo one && echo two")
+    p.input(.Key { key: .Enter, repeat: false })
+    p.shows("and runs when the user says so", "one\ntwo")
+    for n in [9_000u64, 2_000_000] {
+        p.slowest = 0; p.messages = 0; p.bytes = 0
+        let from = std.sys.Clock.now()
+        p.line("clear; seq 1 $n; echo the-'end'-$n")
+        let at = p.at()
+        p.until("a flood of $n lines comes through whole", 60_000) { s => nova.ui.terminal.screen_text(s, at).contains("the-end-$n\n") }
+        if !counts_to(nova.ui.terminal.history_text(p.s, at), n) { std.sys.Stdio.eprintln("FAILED a line is missing"); p.failed += 1 }
+        let ms = (std.sys.Clock.now() - from) / 1_000_000
+        std.sys.Stdio.eprintln("       ${p.bytes / 1024} KiB in $ms ms, ${p.messages} messages, the slowest ${p.slowest / 1000} µs")
+    }
+    p.line("cat /dev/zero | tr '\\\\0' x")
+    let start = std.sys.Clock.now()
+    p.until("an endless flood runs", 3000) { _s => std.sys.Clock.now() - start > 1_000_000_000 }
+    p.input(.Key { key: .Char { ch: 'c' }, repeat: false }, ui.Mods { ctrl: true })
+    p.line("clear; echo still-'here'")
+    p.shows("and Control+C stops it", "still-here")
+    p.line("exit 3")
+    p.shows("the end of the shell shows", "[Disconnected]")
+    p.act(.Restart)
+    p.shows("a new one starts", "$$")
+}
+
+fn background() needs { Mail, nova.hub.Manager, nova.ui.backend.Link, nova.ui.backend.Desk, std.tasks.Tasks } {
+    scope {
+        let link = fork { nova.hub.Manager.serve() }
+        let shells = fork { nova.hub.Manager.serve_terminals() }
+        nova.hub.Manager.start(.None)
+        work()
+        link.join_ok()
+        shells.join_ok()
+    }
+}
+
+fn session(folder: str) -> u64 needs { Mail, nova.hub.Manager, nova.ui.backend.Link, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    provide { Clipboard } {
+        scope {
+            let rest = fork { background() }
+            for _ in 0..500u64 { if Mail.connected() { break }; std.sys.Clock.sleep(std.time.millis(20)) }
+            let app = nova.ui.state.AppState.new(nova.protocol.Time.now())
+            app.preferences_loaded = true
+            app.threads = [nova.protocol.Thread { id: "t", title: "t", worktree_path: folder.clone() }]
+            app.touch(.Threads)
+            app.open_thread("t")
+            let p = Pane { app: move app }
+            if Mail.connected() { checks(mut p, folder) } else { std.sys.Stdio.eprintln("FAILED no connection"); p.failed = 1 }
+            nova.hub.Manager.close(false)
+            Mail.end()
+            rest.join_ok()
+            p.failed
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Mail.Threads, http.DnsLookup } {
+        let args = std.os.args()
+        let env = nova.git.HostEnv.capture()
+        let flags = nova.desktop.read_flags(args, env)
+        let folder = ""
+        let program = ""
+        for i in 0..args.len() {
+            if args[i] == "--folder" && i + 1 < args.len() { folder = args[i + 1].clone() }
+            if args[i] == "--program" && i + 1 < args.len() { program = args[i + 1].clone() }
+        }
+        if folder == "" || flags.data_dir == "" { std.sys.Stdio.eprintln("run it through run.py"); return 2 }
+        let paths = nova.daemoncli.resolve(flags.data_dir, flags.port, flags.dev) catch { e => { std.sys.Stdio.eprintln(e.message); return 1 } }
+        let dir = paths.data_dir.clone()
+        let options = nova.desktop.manager_options(paths, "", program)
+        let failed: u64 = 0
+        provide { Heard, nova.client.HubSecrets.File(dir), nova.client.ProviderCache.File(std.path.join(dir, nova.client.PROVIDER_CACHE_FILE)) } {
+            provide { nova.client.HubStore.File(dir) } {
+                provide { nova.hub.Manager.Live(move options) } { failed = session(folder) }
+            }
+        }
+        if failed == 0 { 0 } else { 1 }
+    }
+}

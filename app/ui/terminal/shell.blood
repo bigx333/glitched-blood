@@ -1,0 +1,400 @@
+/// One terminal: opening it, what its connection says, a command left for it, and its find bar.
+namespace nova.ui.terminal
+
+/// How long after opening a shell that says nothing gets its command, and how long after its first
+/// output one that doesn't ask for bracketed pastes does: its prompt may be still to come.
+priv const SILENT_NS: u64 = 1_500_000_000
+priv const SETTLE_NS: u64 = 250_000_000
+
+/// Turns off what a program asks of the terminal for itself: reports of the mouse, of focus and of
+/// keys, and a hidden cursor. A program that was killed leaves them on.
+priv const LEFT_MODES: str = "\x1b[?9;1000;1002;1003;1004;1005;1006;1015;1016l\x1b[=0;1u\x1b[>4;0m\x1b[?25h"
+
+/// Whether the shell is ready for a command that is typed, and how it takes several lines.
+@derive(Copy, Eq, Show)
+priv enum Ready { Waiting, Plain, Bracketed }
+
+@derive(Copy, Eq)
+priv struct Grid { cols: i64 = 0, rows: i64 = 0 }
+
+pub struct Shell {
+    /// The terminal's screen and history; `.None` before it has opened
+    priv pane: Option<ui.terminal.PaneState> = .None
+    /// The connection, or 0
+    priv conn: u64 = 0
+    /// Counts openings, so that an answer to one before is known as such
+    priv turn: u64 = 0
+    priv opening: bool = false
+    priv attempted: bool = false
+    priv session: str = ""
+    /// The session the tab came with
+    priv resource: str = ""
+    priv root: str = ""
+    priv host: str = ""
+    priv error: str = ""
+    priv exited: Option<i64> = .None
+    priv title: str = ""
+    priv ready: Ready = .Waiting
+    priv ready_at: Option<u64> = .None
+    priv command: Option<str> = .None
+    priv wants_focus: bool = false
+    /// Whether the shell runs a command, going by the marks (OSC 133) it may send
+    priv running: bool = false
+    priv in_view: bool = false
+    priv find_open: bool = false
+    priv find: str = ""
+    priv menu: nova.ui.menu.Menu = nova.ui.menu.Menu.new()
+    /// Where the terminal is in the window, as of its last event
+    box: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    /// Option is held, and is Meta: input methods leave the keys alone
+    opt: bool = false
+    priv room: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    /// The size of the font: the preference's, or what the user zoomed to
+    priv base: f32 = 13.0
+    priv zoom: f32 = 0.0
+    priv cell: Option<ui.terminal.CellMetrics> = .None
+    /// The cell was measured since the grid was last laid out
+    priv unfitted: bool = false
+    /// A size the shell was told last
+    priv told: Grid = Grid {}
+    /// While the clipboard is read, what is typed after the paste waits here
+    priv pasting: bool = false
+    priv held: Vec<nova.ui.backend.TerminalInput> = []
+    priv hand: Hand = Hand {}
+}
+
+pub fn Shell.new() -> Shell { Shell {} }
+
+fn Shell.size(sh: Shell) -> f32 { if sh.zoom > 0.0 { sh.zoom } else { sh.base } }
+
+/// Passes input on to the shell, in order.
+fn Shell.tell(mut sh: Shell, move input: nova.ui.backend.TerminalInput, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if sh.conn == 0 { return }
+    if sh.pasting { sh.held.push(move input); return }
+    cx.run_quick(.Tell { id: sh.conn, input: move input })
+}
+
+/// Follows the thread: opens the shell when its tab shows first, or its thread moved to another folder
+/// or host while it had none.
+fn Shell.follow(mut sh: Shell, app: nova.ui.state.AppState, at: At, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if sh.pane is .Some(_) || sh.opening { return }
+    let place = app.terminal_place(at.thread_id)
+    let moved = (place.root != "" && place.root != sh.root) || (place.host_id != "" && place.host_id != sh.host)
+    if !sh.attempted || moved { sh.open(app, at, if sh.session != "" { sh.session.clone() } else { sh.resource.clone() }, mut cx) }
+}
+
+/// Opens the shell: `session` when it still runs, else a new one.
+fn Shell.open(mut sh: Shell, app: nova.ui.state.AppState, at: At, session: str, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if sh.opening { return }
+    let place = app.terminal_place(at.thread_id)
+    sh.root = place.root.clone()
+    sh.host = place.host_id.clone()
+    place.session = session.clone()
+    sh.attempted = true
+    sh.opening = true
+    sh.turn += 1
+    sh.error = ""
+    sh.exited = .None
+    sh.ready = .Waiting
+    sh.ready_at = .None
+    // Whatever the hub by then: a terminal nobody wants any more has to be closed.
+    cx.run_any_hub(.Open { at: at.clone(), turn: sh.turn, place })
+}
+
+/// Lets go of the shell, which goes on in the daemon.
+fn Shell.close(mut sh: Shell, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if sh.conn != 0 { cx.run_quick(.Close(sh.conn)) }
+    sh.turn += 1
+    sh.conn = 0
+    sh.pane = .None
+    sh.opening = false
+    sh.ready = .Waiting
+    sh.ready_at = .None
+    sh.session = ""
+    sh.title = ""
+    sh.pasting = false
+    sh.held = []
+    sh.running = false
+    sh.told = Grid {}
+    sh.hand = Hand {}
+}
+
+fn Shell.act(mut sh: Shell, mut app: nova.ui.state.AppState, at: At, act: Act, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    match act {
+        .Input(e) => sh.input(mut app, at, e, mut cx),
+        .Room(size) => {
+            sh.room = size
+            sh.fit(app, mut cx)
+        },
+        .Connect => sh.open(app, at, if sh.session != "" { sh.session.clone() } else { sh.resource.clone() }, mut cx),
+        .Restart => {
+            sh.close(mut cx)
+            sh.command = .None
+            sh.wants_focus = false
+            sh.open(app, at, "", mut cx)
+        },
+        .Clear => sh.change(app, at, mut cx) { mut p, mut out => let _ = p.clear_screen(app.motion_ns, mut out) },
+        .ToggleFind => if sh.find_open { sh.close_find() } else {
+            sh.find_open = true
+            sh.search()
+            cx.cmds.focus(at.base(app).child("find").child("text"))
+        },
+        .CloseFind => sh.close_find(),
+        .ForgetFind => {
+            sh.close_find()
+            sh.find = ""
+        },
+        .Find(text) => {
+            sh.find = text.clone()
+            sh.search()
+        },
+        .FindStep { newer } => if sh.pane is .Some(_) { sh.on_pane { mut p => p.search_step(newer) } },
+        .Menu(m) => {
+            let part = ui.Cmds.new<Act>()
+            let chosen = sh.menu.on(m.clone(), mut part)
+            part.drain { move e => cx.cmds.push(e.map({ move a => .In { at: at.clone(), act: move a } })) }
+            if chosen is .Some(a) { sh.act(mut app, at, a, mut cx) }
+        },
+        .Copy => if sh.pane is .Some(p) && p.selected_text() != "" { cx.run_any_hub(.CopyText(p.selected_text())) },
+        .Paste => sh.ask_paste(at, mut cx),
+        .SelectAll => sh.on_pane { mut p => p.select_everything() },
+        .Opened { turn, reply } => sh.opened(app, at, turn, reply, mut cx),
+        .Pasted { turn, text, other } => if turn == sh.turn && sh.pasting {
+            sh.pasting = false
+            let held = std.mem.replace(mut sh.held, [])
+            if text != "" || other { sh.change(app, at, mut cx) { mut p, mut out => p.paste_text(text, mut out) } }
+            for i in move held { sh.tell(move i, mut cx) }
+        },
+    }
+}
+
+/// Changes the terminal's screen.
+fn Shell.on_pane(mut sh: Shell, f: |mut ui.terminal.PaneState| -> ()) {
+    let pane = std.mem.replace(mut sh.pane, .None)
+    match move pane {
+        .Some(p) => {
+            let p = move p
+            f(mut p)
+            sh.pane = .Some(move p)
+        },
+        .None => {},
+    }
+}
+
+/// Changes the terminal's screen, and does what comes of it.
+fn Shell.change(mut sh: Shell, app: nova.ui.state.AppState, at: At, mut cx: nova.ui.state.Cx<Msg, Job>, f: |mut ui.terminal.PaneState, mut Vec<ui.terminal.PaneAction>| -> ()) {
+    let out: Vec<ui.terminal.PaneAction> = []
+    sh.on_pane { mut p => f(mut p, mut out) }
+    sh.follow_up(app, at, move out, mut cx)
+}
+
+fn Shell.follow_up(mut sh: Shell, _app: nova.ui.state.AppState, at: At, move out: Vec<ui.terminal.PaneAction>, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    for a in move out {
+        match move a {
+            .SendBytes(b) => sh.tell(.Bytes(b.into_vec()), mut cx),
+            .ResizePty { size, .. } => sh.tell_size(size.cols.to_i64(), size.rows.to_i64(), mut cx),
+            .CopyText(text) => cx.run_any_hub(.CopyText(text)),
+            .RequestPaste => sh.ask_paste(at, mut cx),
+            .TitleChanged(text) => sh.title = text,
+            _ => {},
+        }
+    }
+}
+
+fn Shell.tell_size(mut sh: Shell, cols: i64, rows: i64, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if (sh.told.cols == cols && sh.told.rows == rows) || sh.conn == 0 { return }
+    sh.told = Grid { cols, rows }
+    sh.tell(.Size { cols, rows }, mut cx)
+}
+
+/// Reads the clipboard for a paste. What is typed until it's there comes after it.
+fn Shell.ask_paste(mut sh: Shell, at: At, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if sh.conn == 0 || sh.pasting { return }
+    sh.pasting = true
+    cx.run_any_hub(.ReadPaste { at: at.clone(), turn: sh.turn })
+}
+
+/// Files dropped on the terminal: their paths, quoted, as if pasted.
+fn Shell.drop_files(mut sh: Shell, app: nova.ui.state.AppState, at: At, paths: [str], mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let text = std.text.join([ui.terminal.quote_path(p) for p in paths], " ")
+    if sh.conn != 0 && text != "" { sh.change(app, at, mut cx) { mut p, mut out => p.paste_text(text, mut out) } }
+}
+
+fn Shell.opened(mut sh: Shell, app: nova.ui.state.AppState, at: At, turn: u64, reply: Result<nova.ui.backend.TerminalOpened, nova.ui.backend.CallError>, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if turn != sh.turn || !sh.opening {
+        if reply is .Ok(o) { cx.run_quick(.Close(o.id)) }
+        return
+    }
+    sh.opening = false
+    match reply {
+        .Err(e) => sh.error = "$e",
+        .Ok(o) => {
+            sh.conn = o.id
+            sh.session = o.session.clone()
+            sh.told = Grid {}
+            let p = ui.terminal.PaneState.with_scrollback(32, 120, if app.dark { .Dark } else { .Light }, 10_000, .MacOs)
+            p.like_ghostty()
+            p.bold_face = nova.ui.state.FACE_MONO_BOLD
+            p.italic_face = nova.richtext.draw.FACE_MONO_ITALIC
+            p.bold_italic_face = nova.ui.state.FACE_MONO_BOLD_ITALIC
+            sh.pane = .Some(move p)
+            sh.dress(app)
+            sh.fit(app, mut cx)
+            sh.ready_at = .Some(app.motion_ns + SILENT_NS)
+            cx.run_quick(.Took(o.id))
+            if sh.find_open { sh.search() }
+        },
+    }
+}
+
+/// Gives the terminal the look and the settings it has now.
+fn Shell.dress(mut sh: Shell, app: nova.ui.state.AppState) {
+    sh.base = if app.preferences.code_font_size > 0.0 { app.preferences.code_font_size } else { 13.0 }
+    let (dark, meta) = (app.dark, app.preferences.option_as_meta)
+    let kind: ui.terminal.ThemeKind = if dark { .Dark } else { .Light }
+    sh.on_pane { mut p =>
+        if p.theme_kind() != kind || p.theme != terminal_theme(dark) { p.set_custom_theme(move terminal_theme(dark), kind) }
+        p.set_option_as_alt(if meta { .Both } else { .None })
+    }
+}
+
+/// Lays the grid out in the room it has, in cells of the font, and tells the shell.
+fn Shell.fit(mut sh: Shell, app: nova.ui.state.AppState, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    sh.unfitted = false
+    let .Some(cell) = sh.cell else { return }
+    if !(sh.room.w > 0.0) || !(sh.room.h > 0.0) { return }
+    let (room, size, now) = (sh.room, sh.size(), app.motion_ns)
+    sh.change(app, At { thread_id: "", tab: "" }, mut cx) { mut p, mut out =>
+        if p.metrics != cell || p.font_size_pt != size { p.set_metrics(cell, size) }
+        p.handle_input(.Resize { width_pt: room.w, height_pt: room.h }, now, mut out)
+        p.tick(now, mut out)
+    }
+    let grid: Option<(i64, i64)> = if sh.pane is .Some(p) { .Some((p.term.cols().to_i64(), p.term.rows().to_i64())) } else { .None }
+    if grid is .Some((cols, rows)) { sh.tell_size(cols, rows, mut cx) }
+}
+
+/// Takes what the connection says.
+fn Shell.hear(mut sh: Shell, app: nova.ui.state.AppState, news: nova.ui.backend.TerminalNews, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let now = app.motion_ns
+    match news {
+        .Output { id, bytes } => {
+            sh.feed(app, bytes, now, mut cx)
+            cx.run_quick(.Took(id))
+            let bracketed = sh.pane is .Some(p) && p.term.modes().bracketed_paste
+            if bracketed {
+                sh.ready = .Bracketed
+                sh.ready_at = .None
+            } else if sh.ready == .Bracketed { sh.ready = .Plain }
+            else if sh.ready == .Waiting && sh.ready_at is .Some(at) && at > now + SETTLE_NS { sh.ready_at = .Some(now + SETTLE_NS) }
+        },
+        .Ended { .. } => {
+            sh.conn = 0
+            sh.pasting = false
+            sh.held = []
+            sh.ready_at = .None
+            // The hub's exit code isn't shown, as in the original, which never passes it on.
+            sh.exited = .Some(0)
+            let on_line = sh.pane is .Some(p) && p.term.cursor().col > 0
+            sh.feed(app, "${if on_line { "\r\n" } else { "" }}\x1b[0;2m[Disconnected]\x1b[0m", now, mut cx)
+        },
+    }
+}
+
+/// Shows output. Where the shell marks a new prompt after a command, what that command left on is
+/// turned off, before the shell sets what it wants again.
+fn Shell.feed(mut sh: Shell, app: nova.ui.state.AppState, bytes: [u8], now: u64, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let from: u64 = 0
+    let running = sh.running
+    sh.change(app, At { thread_id: "", tab: "" }, mut cx) { mut p, mut out =>
+        while next_mark(bytes, from) is .Some((at, kind)) {
+            p.feed_deferred(bytes[from..at], now, mut out)
+            from = at
+            if kind == 'C' { running = true }
+            if kind == 'A' && running {
+                running = false
+                if !p.term.is_alt_screen() { p.feed_deferred(LEFT_MODES, now, mut out) }
+            }
+            // The mark itself goes with what follows it.
+            p.feed_deferred(bytes[at..at + MARK.len()], now, mut out)
+            from = at + MARK.len()
+        }
+        p.feed_deferred(bytes[from..], now, mut out)
+    }
+    sh.running = running
+}
+
+priv const MARK: str = "\x1b]133;"
+
+/// The next mark a shell leaves around its prompt from `from` on, and which it is.
+priv fn next_mark(bytes: [u8], from: u64) -> Option<(u64, u8)> {
+    let n = bytes.len
+    let at = std.bytes.find(bytes, from, n, MARK)
+    if at + MARK.len() < n { .Some((at, bytes[at + MARK.len()])) } else { .None }
+}
+
+/// Takes the command left for this shell by a chat's code block. One that has ended starts again.
+fn Shell.stage(mut sh: Shell, app: nova.ui.state.AppState, at: At, left: Option<str>, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if left is .Some(text) {
+        sh.command = .Some(text.clone())
+        sh.wants_focus = true
+        let gone = sh.exited is .Some(_) || (sh.pane is .None && !sh.opening && sh.attempted)
+        if gone {
+            sh.close(mut cx)
+            sh.open(app, at, "", mut cx)
+            return
+        }
+    }
+    sh.flush(app, at, mut cx)
+}
+
+/// Types the command once the shell is ready, without running it: it never ends in a line break.
+fn Shell.flush(mut sh: Shell, app: nova.ui.state.AppState, at: At, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if sh.ready == .Waiting || sh.pane is .None || sh.exited is .Some(_) { return }
+    let .Some(text) = std.mem.replace(mut sh.command, .None) else { return }
+    if sh.ready != .Bracketed && (text.contains("\n") || text.contains("\r")) { text = nova.ui.state.one_line_command(text) }
+    while text.ends_with("\n") || text.ends_with("\r") { text = text[..text.len() - 1].clone() }
+    if text != "" { sh.change(app, at, mut cx) { mut p, mut out => p.paste_text(text, mut out) } }
+    if std.mem.replace(mut sh.wants_focus, false) { cx.cmds.focus(at.screen(app)) }
+}
+
+/// Searches for what the find bar holds.
+fn Shell.search(mut sh: Shell) {
+    let text = sh.find.clone()
+    sh.on_pane { mut p => p.search(text) }
+}
+
+fn Shell.close_find(mut sh: Shell) {
+    sh.find_open = false
+    sh.on_pane { mut p => p.end_search() }
+}
+
+/// "3 of 12"
+fn Shell.find_label(sh: Shell) -> str {
+    let n = if sh.pane is .Some(p) { p.search_count() } else { ui.terminal.FindCount {} }
+    if n.total > 0 { "${n.selected} of ${n.total}" } else if sh.find != "" { "No matches" } else { "0/0" }
+}
+
+/// Runs after every message: what is due by now.
+fn Shell.tick(mut sh: Shell, app: nova.ui.state.AppState, at: At, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let now = app.motion_ns
+    if sh.ready_at is .Some(due) && now >= due {
+        sh.ready_at = .None
+        if sh.ready == .Waiting { sh.ready = .Plain }
+    }
+    if sh.command is .Some(_) { sh.flush(app, at, mut cx) }
+    // Out of view, output is read but not laid out.
+    if !sh.in_view { return }
+    if sh.unfitted { sh.fit(app, mut cx) }
+    sh.glide(app)
+    let due = sh.pane is .Some(p) && p.next_tick_deadline_ns(now) is .Some(when) && when <= now
+    if due { sh.change(app, at, mut cx) { mut p, mut out => p.tick(now, mut out) } }
+}
+
+fn Shell.due(sh: Shell, now: u64) -> Option<u64> {
+    let next = sh.ready_at
+    if sh.in_view {
+        if sh.hand.moving() || sh.unfitted { return .Some(now) }
+        if sh.pane is .Some(p) && p.next_tick_deadline_ns(now) is .Some(at) && (next is .None || (next is .Some(n) && at < n)) { next = .Some(at) }
+    }
+    next
+}
