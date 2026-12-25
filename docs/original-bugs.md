@@ -469,6 +469,14 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Test:** "a large file has the time a slow line needs" in `app/client/downloads_tests.blood`.
 - **Status:** 127b35a
 
+### 52. A visual's card opens any file of the Mac that an agent names
+- **Where:** `OpenVisualSidePane` in `internal/ui/state/visuals.go:121`, which the card's "Open Visual" and "Open in side pane" call; `isSupportedPreviewURL` in `internal/ui/panes/preview.go:1129` then lets every `file://` address through. Only the copy that is read when the hub can't send a page is held to Nova's own folders (`readLocalVisualFallback` in `cmd/nova/visuals.go`).
+- **What happens:** a card without an ID opens the address in its `fileUrl`, which comes from the agent's tool call. With `"fileUrl":"/Users/me/.ssh/config"` and a harmless title, one click shows that file in a side pane. The card doesn't say which file it is. In a thread on another machine the path is looked up on this Mac.
+- **Fix:** before such a file opens, resolve its links and refuse it unless it is a file in the data folder's `visuals` or `html-artifacts`, in the thread's scratch folder, or in the thread's workspace, which has the mounted Drives in it. If the workspace is around the data folder, that folder's own files stay refused. Otherwise say "… is outside the thread's folders." with the path, and open nothing. Drop the address for a thread on another machine. Open the resolved path, not the one given, and show the path on the card. Addresses that the user types are not affected.
+- **Repeat:** a tool call `html_render` whose result is `{"visualKind":"html","title":"Report","fileUrl":"/etc/hosts"}`, then "Open Visual" on its card.
+- **Test:** "the file of a visual without an ID opens from the thread's own folders only" in `app/nova/desktop/desktop_tests.blood`, and "a page that is only a file opens from the thread's folders, and else says where it is" in `app/ui/visuals/visuals_tests.blood`.
+- **Status:** fdb22eb
+
 ### 53. A toast jumps down as it goes
 - **Where:** `ToastStack` in `internal/ui/shell/overlays.go:33`. The stack hangs from the window's bottom edge and is as high as its toasts.
 - **What happens:** a toast that leaves no longer takes room, so the stack gets lower and its top moves down. The leaving toast keeps its place from that top, so it jumps down by its own height and the gap. The last or only one is then mostly below the window, and hardly anything shows of its way out, 24 points to the right.
