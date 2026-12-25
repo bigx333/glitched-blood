@@ -361,7 +361,7 @@ static int64_t app_drop_tag(MacShell *s, NSPoint pt) {
     NSData *held = s->app.regions;
     const AppRegion *r = held.bytes;
     bool covered = s->overlay_metal_view && !s->overlay_metal_view.isHidden
-        && shell_overlay_hits_point(s->handle, pt, true, false, s->metal_view.bounds);
+        && shell_overlay_hits_point(s->handle, pt, true, false, s->metal_view.bounds, NULL);
     int64_t tag = -1;
     for (NSUInteger i = 0; i < held.length / sizeof(*r); i++) {
         if (r[i].kind == APP_REGION_DROP && (!covered || r[i].overlay) && NSPointInRect(pt, r[i].rect)) tag = r[i].tag;

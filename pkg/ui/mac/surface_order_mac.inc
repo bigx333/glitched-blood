@@ -14,9 +14,9 @@ static bool surface_is_blocked(NSView *v) {
 }
 
 // Whether a page drawn in an overlay takes the pointer at `p`, in points of `root`. The overlay layer above it is
-// cut open there.
-static bool surface_takes_point(NSView *root, NSPoint p) {
-    for (NSView *v in root.subviews) if (surface_is_overlay(v) && !v.isHidden && [v hitTest:p]) return true;
+// cut open there. With `by`, any page does: what lies over it lets the pointer by.
+static bool surface_takes_point(NSView *root, NSPoint p, bool by) {
+    for (NSView *v in root.subviews) if ((by ? [v respondsToSelector:@selector(uiSurfaceOverlay)] : surface_is_overlay(v)) && !v.isHidden && [v hitTest:p]) return true;
     return false;
 }
 

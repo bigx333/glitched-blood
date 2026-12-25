@@ -58,6 +58,7 @@ typedef struct {
     float y;
     float w;
     float h;
+    bool  by; // A page under it gets the pointer too (page_keys_mac.inc).
 } UiOverlayRect;
 // 'BlUI': base signature for the per-shell/per-generation Carbon hotkey tags below.
 #define HOTKEY_SIGNATURE 0x426C5549u
@@ -197,6 +198,13 @@ typedef struct MacShell {
     _Atomic uint32_t   cursor_kind;
     UiMacA11y         *a11y;
     UiImeCursor        ime_cursor;
+    // For page_keys_turn (page_keys_mac.inc), main thread only: what has the engine's focus, when that began, that a
+    // frame since shows it, and that a page had the keyboard at the last turn.
+    uint32_t           focus_mark;
+    uint64_t           focus_began;
+    bool               focus_shown;
+    bool               page_had;
+    NSView            *keys_lent; // The page's view that had the keyboard before what is typed over the page (keys_need_focus).
     char               ime_preedit[UI_IME_BUF_CAP];
     uint32_t           ime_preedit_len;
     uint32_t           ime_preedit_sel_start;
@@ -1275,7 +1283,9 @@ static bool shell_overlay_blocks_view(MacShell *s, bool overlay_active, NSView *
     return blocked;
 }
 
-static bool shell_overlay_hits_point(uint64_t handle, NSPoint local_pt, bool has_pt, bool inclusive_bottom, NSRect bounds) {
+// `what`, unless NULL, gets what it hits there: 1 something that lets the pointer by, 2 something else.
+static bool shell_overlay_hits_point(uint64_t handle, NSPoint local_pt, bool has_pt, bool inclusive_bottom, NSRect bounds, uint32_t *what) {
+    uint32_t found = 0u;
     BORROW_SHELL(s, handle);
     if (!s) return false;
     double ui_sc = (s->ui_scale > 0.0f) ? (double)s->ui_scale : 1.0;
@@ -1309,11 +1319,13 @@ static bool shell_overlay_hits_point(uint64_t handle, NSPoint local_pt, bool has
             bool hit_y = ly >= (double)r.y && (ly < ry2 || (flush_b && ((double)local_pt.y < max_pt_y || (inclusive_bottom && (double)local_pt.y <= max_pt_y))));
             if (hit_x && hit_y) {
                 hit = true;
-                break;
+                found |= r.by ? 1u : 2u;
+                if (!what) break;
             }
         }
     }
     pthread_mutex_unlock(&s->mu);
+    if (what) *what = found;
     return hit;
 }
 
@@ -1384,8 +1396,9 @@ static void apply_overlay_cursor_rects(NSView *view, uint64_t handle) {
     NSPoint local = self.superview ? [self convertPoint:point fromView:self.superview] : point;
     bool inclusive_bottom = (self.superview != nil && !self.superview.isFlipped
         && local.y == self.bounds.origin.y + self.bounds.size.height);
-    if (!shell_overlay_hits_point(self.shellHandle, local, true, inclusive_bottom, self.bounds)) return nil;
-    return self.superview && surface_takes_point(self.superview, point) ? nil : self;
+    uint32_t what = 0u;
+    if (!shell_overlay_hits_point(self.shellHandle, local, true, inclusive_bottom, self.bounds, &what)) return nil;
+    return self.superview && surface_takes_point(self.superview, point, what == 1u) ? nil : self;
 }
 - (void)resetCursorRects {
     [super resetCursorRects];
@@ -1396,7 +1409,7 @@ static void apply_overlay_cursor_rects(NSView *view, uint64_t handle) {
         bool has_pt = (event != nil);
         NSPoint local = has_pt ? [self convertPoint:event.locationInWindow fromView:nil] : NSZeroPoint;
         bool inclusive_bottom = (has_pt && local.y == NSMaxY(self.bounds));
-        if (shell_overlay_hits_point(self.shellHandle, local, has_pt, inclusive_bottom, self.bounds)
+        if (shell_overlay_hits_point(self.shellHandle, local, has_pt, inclusive_bottom, self.bounds, NULL)
             && apply_view_cursor_update(self.shellHandle)) return;
     }
     [super cursorUpdate:event];
@@ -3023,6 +3036,7 @@ static uint64_t blood_ui_poll_impl(
             : [NSDate dateWithTimeIntervalSinceNow:(double)wait_ms / 1000.0];
 
         app_pick_turn(host);
+        page_keys_turn(host);
         NSEvent *e = inbox_has_room(host) ? [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES] : nil;
         while (e) {
             uint64_t went_to = host;
@@ -3045,6 +3059,7 @@ static uint64_t blood_ui_poll_impl(
                     double inv_ui = (dst->ui_scale > 0.0f) ? (1.0 / (double)dst->ui_scale) : 1.0;
                     bool has_sibling = shell_has_sibling_above_metal(dst);
                     bool overlay_active = dst->overlay_metal_view && !dst->overlay_metal_view.isHidden;
+                    if (has_sibling && overlay_active) tell_press_by(dst, dst_handle, e);
                     if (resize_event(dst_handle, e)) {
                         // Applied once the loop below has seen every event.
                     } else if ((!has_sibling || !hosted_sibling_root(dst, shell_hit_view(dst, e.locationInWindow))) && back_event(dst, e, ts)) {
@@ -3162,6 +3177,7 @@ static uint64_t blood_ui_poll_impl(
                             tl_live_poll.in_appkit_send = true;
                             [NSApp sendEvent:e];
                             tl_live_poll.in_appkit_send = false;
+                            if (hit_sibling) page_pressed(dst_handle);
                         }
                     } else if (t == NSEventTypeLeftMouseUp) {
                         uint8_t drag_owner = dst->left_drag_owner;
@@ -3280,6 +3296,7 @@ static uint64_t blood_ui_poll_impl(
                             pthread_mutex_unlock(&dst->mu);
                             if (ime_on) {
                                 NSView *mv = dst->metal_view;
+                                keys_are_lent(dst);
                                 end_shell_borrow(dst);
                                 dst = NULL;
                                 tl_live_poll.in_appkit_send = true;
@@ -3548,6 +3565,7 @@ uint64_t blood_ui_present_frame(
             @autoreleasepool {
                 shell_place_views(s, images + img_n, all_images - img_n);
                 shell_place_regions(s, images + img_n, all_images - img_n);
+                focus_frame(s, (uint32_t)(flags >> UI_PRESENT_FOCUS_SHIFT), any_active);
                 bool has_sib = shell_has_sibling_above_metal(s);
                 bool want_ov = has_sib && (shell_overlay_has_hits(s)
                     || frame_has_overlay(quads, qn, tris, tn, icons, ic_n, runs, rn, strokes, sn, images, img_n));
@@ -4193,7 +4211,7 @@ uint64_t blood_ui_set_overlay_hits(uint64_t host, const ClipRect *rects, uint64_
         float w = rects[i].rect[2];
         float h = rects[i].rect[3];
         if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || !(w > 0.0f) || !(h > 0.0f)) continue;
-        tmp[valid_n++] = (UiOverlayRect){ .x = x, .y = y, .w = w, .h = h };
+        tmp[valid_n++] = (UiOverlayRect){ .x = x, .y = y, .w = w, .h = h, .by = i >= blocking_len && rects[i].radii[0] > 0.0f };
         if (i < blocking_len) valid_blocking_n++;
     }
     UiOverlayRect *old_heap = NULL;
@@ -4210,7 +4228,7 @@ uint64_t blood_ui_set_overlay_hits(uint64_t host, const ClipRect *rects, uint64_
                 const UiOverlayRect *cur = shell_overlay_rects_locked(s);
                 for (uint32_t i = 0u; i < valid_n; i++) {
                     if (cur[i].x != tmp[i].x || cur[i].y != tmp[i].y
-                        || cur[i].w != tmp[i].w || cur[i].h != tmp[i].h) {
+                        || cur[i].w != tmp[i].w || cur[i].h != tmp[i].h || cur[i].by != tmp[i].by) {
                         rects_same = false;
                         break;
                     }

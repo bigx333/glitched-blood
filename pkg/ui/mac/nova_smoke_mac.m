@@ -1446,12 +1446,50 @@ static bool page_in_overlay(uint64_t host, NSWindow *win, uint32_t page) {
         NSView *a = under(250, 200), *b = under(330, 130), *c = under(188, 160);
         const bool page_a = [a isDescendantOf:found], page_b = [b isDescendantOf:found];
         const bool pointer = page_a == !(whole || docked) && page_b == !(whole || docked || box) && c && ![c isDescendantOf:found];
+        // Beside a menu: what covers it only wants to hear of presses, so the page has the pointer, in a pane too.
+        ClipRect all[2];
+        memset(all, 0, sizeof(all));
+        all[0].rect = q[0].rect;
+        all[1].rect = q[3].rect;
+        all[0].radii[0] = 1.0f;
+        if (docked) {
+            (void)blood_ui_set_overlay_hits(host, all, 2uLL, 0uLL);
+            const bool by = [under(250, 200) isDescendantOf:found], item = ![under(330, 130) isDescendantOf:found];
+            all[0].radii[0] = 0.0f;
+            (void)blood_ui_set_overlay_hits(host, all, 2uLL, 0uLL);
+            const bool covered = ![under(250, 200) isDescendantOf:found];
+            printf("beside a menu: the page %d, its item %d, covered by another %d\n", by, item, covered);
+            ok = ok && by && item && covered;
+        }
         const bool keys = docked || [[found valueForKey:@"blocked"] boolValue] == whole;
         const bool order = cv.subviews.lastObject != found && found == view;
         printf("page in an overlay %d: %06x %06x %06x %06x, seen %d, pointer %d, keys %d, order %d\n", k, ground, card, low, mid, seen, pointer, keys, order);
         ok = ok && seen && pointer && keys && order;
     }
     return ok;
+}
+
+// A frame with the page in its card and, when `covered`, a palette over it all, as page_in_overlay's 6 and 3. `focus`
+// is what has the engine's focus. Says whether the page has the keyboard after.
+static bool page_frame(uint64_t host, NSWindow *win, uint32_t page, uint64_t focus, bool covered, bool moving) {
+    QuadInst q[2];
+    memset(q, 0, sizeof(q));
+    q[0].rect = (blood_f32x4){ 180.0f, 40.0f, 240.0f, 240.0f };
+    q[1].rect = (blood_f32x4){ 200.0f, 60.0f, 200.0f, 200.0f };
+    q[1].kind = 36u;
+    q[0].flags = q[1].flags = 4u;
+    ImageInst at[2];
+    memset(at, 0, sizeof(at));
+    at[0].image = at[1].image = 0x20000000u | page;
+    at[0].rect = at[0].clip = at[1].rect = q[1].rect;
+    at[0].tint = (blood_f16x4){ (_Float16)1.0f, (_Float16)1.0f, (_Float16)0.0f, (_Float16)0.0f };
+    at[0].flags = 4u;
+    at[1].flags = 8u;
+    at[1].tint = (blood_f16x4){ (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)1.0f };
+    (void)blood_ui_present_frame(host, q, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, at, covered ? 2u : 1u, NULL, 0, (moving ? 1uLL : 0uLL) | 6uLL | focus << UI_PRESENT_FOCUS_SHIFT, 0);
+    HostEvent evs[16];
+    (void)blood_ui_poll(host, 10, evs, 16);
+    return win.firstResponder != metal_view_of(host);
 }
 
 // The page has the keyboard. Command J and Escape come back from it, as it has no use for them, and a letter and
@@ -1481,8 +1519,62 @@ static bool keys_left(uint64_t host, NSWindow *win, uint64_t page) {
         printf(", %zu: %d%s", i, got, right ? "" : " WRONG");
         ok = ok && right;
     }
-    printf("\n");
-    return ok;
+    // What gets the engine's focus takes the keyboard from the page, but what had it all along doesn't. A press on
+    // the page gives it back, and the engine's focus goes.
+    HostEvent evs[16];
+    const bool page_first = win.firstResponder != metal_view_of(host);
+    // In a window that isn't the active one, a press only brings it to the front.
+    [NSApp activateIgnoringOtherApps:YES];
+    [win makeKeyAndOrderFront:nil];
+    for (double end = now_s() + 2.0; now_s() < end && !(win.isKeyWindow && NSApp.isActive);) (void)blood_ui_poll(host, 10, evs, 16);
+    // A palette fades in: its field has the focus before anything covers the page. It closes, and the page still has
+    // the keyboard.
+    const uint32_t slot = (uint32_t)page;
+    bool kept = page_frame(host, win, slot, 0uLL, false, false) && page_frame(host, win, slot, 5uLL, false, true);
+    for (int i = 0; i < 4; i++) { [NSThread sleepForTimeInterval:0.03]; kept = page_frame(host, win, slot, 5uLL, true, i < 3) && kept; }
+    kept = page_frame(host, win, slot, 0uLL, false, false) && kept;
+    // The same with a letter typed into it, which needs the window's own view
+    kept = page_frame(host, win, slot, 5uLL, true, false) && kept;
+    const UiImeCursor at = { .x = 10, .y = 10, .w = 1, .h = 16, .active = 1 }, none = { 0 };
+    (void)blood_ui_set_ime_cursor(host, &at, 1);
+    for (int up = 0; up < 2; up++) [NSApp postEvent:[NSEvent keyEventWithType:up ? NSEventTypeKeyUp : NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0
+        windowNumber:win.windowNumber context:nil characters:@"z" charactersIgnoringModifiers:@"z" isARepeat:NO keyCode:kVK_ANSI_Z] atStart:NO];
+    drain(host);
+    const bool lent = !page_frame(host, win, slot, 5uLL, true, false);
+    (void)blood_ui_set_ime_cursor(host, &none, 1);
+    (void)page_frame(host, win, slot, 0uLL, false, false);
+    const bool returned = page_frame(host, win, slot, 0uLL, false, false);
+    printf("; typed over the page: lent %d, given back %d", lent, returned);
+    ok = ok && lent && returned;
+    // It closes again, and what was chosen in it focuses something else.
+    kept = page_frame(host, win, slot, 5uLL, true, false) && kept;
+    const bool chosen = !page_frame(host, win, slot, 6uLL, false, false);
+    // Back to the page, and then to the shell while something else always moves
+    (void)blood_ui_webview_op(page, WV_OP_FOCUS, 0.0, NULL, 0);
+    drain(host);
+    kept = page_frame(host, win, slot, 6uLL, false, true) && kept;
+    for (int i = 0; i < 4; i++) { (void)page_frame(host, win, slot, 7uLL, false, true); [NSThread sleepForTimeInterval:0.03]; }
+    const bool field_first = chosen && win.firstResponder == metal_view_of(host);
+    NSView *cv = win.contentView;
+    const NSPoint on = [cv convertPoint:NSMakePoint(250, cv.isFlipped ? 200 : NSHeight(cv.bounds) - 200) toView:nil];
+    for (int up = 0; up < 2; up++) [NSApp postEvent:[NSEvent mouseEventWithType:up ? NSEventTypeLeftMouseUp : NSEventTypeLeftMouseDown location:on modifierFlags:0 timestamp:0
+        windowNumber:win.windowNumber context:nil eventNumber:1 clickCount:1 pressure:up ? 0 : 1] atStart:NO];
+    const bool was_key = win.isKeyWindow, active = NSApp.isActive;
+    ClipRect beside;
+    memset(&beside, 0, sizeof(beside));
+    beside.rect = (blood_f32x4){ 0.0f, 0.0f, 480.0f, 320.0f };
+    beside.radii[0] = 1.0f;
+    (void)blood_ui_set_overlay_hits(host, &beside, 1uLL, 0uLL);
+    bool let_go = false, had = false, told = false;
+    for (double end = now_s() + 1.5; now_s() < end;) {
+        const uint64_t n = blood_ui_poll(host, 10, evs, 16);
+        for (uint64_t k = 0; k < n; k++) told = told || (evs[k].kind == 4u && (evs[k].mods & UI_MOD_LEFT) != 0u);
+        had = had || win.firstResponder != metal_view_of(host);
+        for (uint64_t k = 0; k < n; k++) let_go = let_go || (evs[k].kind == UI_EV_A11Y_ACTION && evs[k].mods == UI_A11Y_ACT_FOCUS && evs[k].a == 0 && evs[k].b == 0);
+    }
+    const bool page_again = win.firstResponder != metal_view_of(host) && [win.firstResponder isKindOfClass:NSView.class];
+    printf("; page first %d, a palette leaves it the keyboard %d, then what gets the focus %d, after a press the page %d, focus gone %d, the menu told %d (key %d, active %d, had it %d, now %s)\n", page_first, kept, field_first, page_again, let_go, told, was_key, active, had, object_getClassName(win.firstResponder));
+    return ok && page_first && kept && field_first && page_again && let_go && told;
 }
 
 // nova_smoke --pages N, built with ui/webview/mac/webview_mac.m: a real page over a part of the window, moved,
