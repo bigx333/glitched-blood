@@ -1,6 +1,7 @@
 """The panes beside a chat: diffs, files, the terminal and the browser."""
-import os, struct, time, zlib
+import os, re, struct, time, zlib
 from journeys_runner import journey
+from ui import Failed
 
 
 def pane(j, name): j.ui.press(next(n for n in j.ui.tree().find("button:" + name) if n.y < 80))
@@ -225,3 +226,125 @@ def overview_todos(j):
     a = j.run.mcp("todos_set", {"todos": [{"title": "Write the test", "status": "in_progress"}, {"title": "Run it", "status": "pending"}]}, thread=t["id"])
     j.check("the tool takes them", "error" not in a, a)
     j.shows("Write the test", called="the agent's todos show up by themselves")
+
+
+def scrolled(w, name, pitch):
+    """How far a list or text in the side pane has gone up, by a line whose name has its number: `name` is the pattern, `pitch` how far such lines are apart."""
+    for _ in range(20):
+        seen = [(n.y, int(m[1])) for n in w.tree().nodes if n.x > 900 and 160 < n.y < 700 and (m := re.search(name, n.label))]
+        if seen: return min(seen)[1] * pitch - min(seen)[0]
+        time.sleep(0.05)
+    raise Failed(f"no line like {name!r}")
+
+
+def paragraphs_apart(w):
+    w.settle()
+    y = {int(m[1]): n.y for n in w.tree().nodes if n.x > 900 and (m := re.search(r"^Paragraph (\d+)", n.label))}
+    return (y[8] - y[1]) / 7
+
+
+def scrolls_by_keys(j, what, where, focus=None):
+    """Each key scrolls it: with nothing focused it is what the pointer is over, else what is around the focus. `where` says how far it is scrolled."""
+    w = j.ui
+    at = lambda: (w.settle(), where())[1]
+    def key(name):
+        w.key(name)
+        return at()
+    w.move(1180, 520)
+    if focus: focus()
+    how = f"{what}, with the focus in it" if focus else f"{what}, under the pointer"
+    top = key("Home")
+    page = key("PageDown") - top
+    j.check(f"{how}: Page Down goes on by a page", page > 200, page)
+    # A button that still has the focus is what Space presses.
+    space, back_space = ("Space", "Shift+Space") if focus else ("PageDown", "PageUp")
+    two = key(space) - top
+    j.check(f"{how}: so does {space}", abs(two - 2 * page) < 4, (page, two))
+    line = key("Down") - top - two
+    j.check(f"{how}: Down goes on by a line", abs(line - 40) < 3, line)
+    j.check(f"{how}: Up goes back", abs(key("Up") - top - two) < 3)
+    back = key("PageUp") - top
+    j.check(f"{how}: Page Up goes back by a page", abs(back - page) < 4, (page, back))
+    j.check(f"{how}: and {back_space}", abs(key(back_space) - top) < 4)
+    j.check(f"{how}: End goes to the end", key("End") - top > two)
+    j.check(f"{how}: Home goes to the start", abs(key("Home") - top) < 3)
+
+
+@journey("Panes", daemons=("ours",))
+def panes_scroll_by_the_keys(j):
+    """Nothing here is a Tab stop for its keys: those that nobody takes scroll it."""
+    guide = "# Guide\n\n" + "\n\n".join(f"Paragraph {i} says something about part {i} of the guide." for i in range(120))
+    repo, t = in_project(j, "Hello", {"guide.md": guide.encode(), "many.txt": LINES[:4000]})
+    w = j.ui
+    pane(j, "Files")
+    w.press("~guide.md")
+    w.press("button:Preview")
+    pane(j, "guide.md")  # Home would choose the first of the two segments
+    w.settle()
+    pitch = paragraphs_apart(w)
+    page = lambda: scrolled(w, r"^Paragraph (\d+)", pitch)
+    scrolls_by_keys(j, "a Markdown preview", page)
+    def in_text():
+        w.click(1100, 300)
+    scrolls_by_keys(j, "a Markdown preview", page, in_text)
+    w.click(1100, 300, times=2)
+    w.key("Cmd+C")
+    j.until("a word picked with two clicks is copied", lambda: w.clipboard().strip() and w.clipboard().strip() in guide)
+    path = folder(t, j) + "/many.txt"
+    with open(path, "a") as f: f.write("".join(f"added {i}\n" for i in range(300)))
+    pane(j, "Diffs")
+    if w.has("button:Refresh diffs"): w.press("button:Refresh diffs")
+    j.until("the diff shows the new lines", lambda: w.tree().find("added 3"), limit=12)
+    line = lambda: scrolled(w, r"^added (\d+)$", 19.5)
+    scrolls_by_keys(j, "a diff", line)
+    scrolls_by_keys(j, "a diff", line, lambda: w.click(1385, 420))
+    w.key("Cmd+A")
+    w.key("Cmd+C")
+    j.until("a diff's text is copied", lambda: "added 299" in w.clipboard())
+
+
+@journey("Panes", daemons=("ours",))
+def a_long_line_in_a_diff_scrolls_sideways(j):
+    """The bar over a side lets presses on the text through, and moves that side alone."""
+    repo, t = in_project(j, "Hello", {"wide.txt": b"start\n"})
+    w = j.ui
+    with open(folder(t, j) + "/wide.txt", "a") as f: f.write("".join(f"line {i} " + "goes on and on " * 12 + "\n" for i in range(80)))
+    pane(j, "Diffs")
+    if w.has("button:Refresh diffs"): w.press("button:Refresh diffs")
+    j.until("the diff shows the new lines", lambda: w.tree().find("~line 3 goes on"), limit=12)
+    w.click(1385, 420)
+    w.key("Cmd+A")
+    w.key("Cmd+C")
+    j.until("text under the bar can be picked and copied", lambda: "line 79 goes on" in w.clipboard())
+    seen = f"{j.run.state['evidence']}/before.png", f"{j.run.state['evidence']}/after.png"
+    w.move(1385, 884)
+    w.settle()
+    w.shot(seen[0])
+    w.drag(1335, 884, 1375, 884)
+    w.settle()
+    w.shot(seen[1])
+    j.check("the bar moves the text", open(seen[0], "rb").read() != open(seen[1], "rb").read())
+
+
+@journey("Panes", daemons=("ours",))
+def an_issue_and_a_captains_issues_scroll_by_the_keys(j):
+    repo = j.run.seed_repo("verify-sample")
+    j.ui.press("button:Add a project")
+    project = j.add_project(repo)
+    made = j.run.call("captain.create", title="Keeper", projectId=project["id"], meta={"alias": "Keeper"})
+    cap = made.get("thread", made)["id"]
+    long = "\n\n".join(f"Paragraph {i} of the description." for i in range(120))
+    for i in range(90): j.run.call("issue.create", title=f"Issue number {i}", captainId=cap, description=long)
+    w = j.ui
+    w.press("button:~Keeper")
+    j.until("the Overview has the button", lambda: [n for n in w.tree().find("button:Issues") if n.x > 900])
+    w.press(next(n for n in w.tree().find("button:Issues") if n.x > 900))
+    j.until("the list shows them", lambda: w.tree().find("~Issue number 3"))
+    row = lambda: scrolled(w, r"^CAP-\d+ Issue number (\d+)", 41)
+    scrolls_by_keys(j, "a Captain's issues", row)
+    w.press(next(n for n in w.tree().nodes if n.role == "button" and n.x > 900 and "Issue number" in n.label))
+    w.settle()
+    pitch = paragraphs_apart(w)
+    sheet = lambda: scrolled(w, r"^Paragraph (\d+)", pitch)
+    scrolls_by_keys(j, "an issue", sheet)
+    scrolls_by_keys(j, "an issue", sheet, lambda: w.click(1100, 480))
