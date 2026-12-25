@@ -17,3 +17,10 @@ static bool inbox_has_room(uint64_t handle) {
     pthread_mutex_unlock(&s->mu);
     return room;
 }
+
+// Text reaches an input method only through the view with AppKit's focus. A page that is covered or hidden may
+// have it still, while the keys are the engine's already.
+static void keys_need_focus(NSView *mv) {
+    NSWindow *win = mv.window;
+    if (win && win.firstResponder != mv) (void)[win makeFirstResponder:mv];
+}

@@ -233,6 +233,7 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 
 - New: `ui/mac/room_mac.inc`. The poll loop in `ui/mac/shell_mac.m` leaves events with AppKit while the window's inbox (255) or its committed texts (16) are nearly full. Upstream drops letters then: each key's release pushes one out of a full inbox. Keys that name no window go to the key window. `check_typed` in `ui/mac/nova_smoke_mac.m`.
 - Pointer moves carry the keys held (`mods` of `EV_MOVE`), as presses do.
+- `keys_need_focus` in `ui/mac/room_mac.inc`: before text goes to an input method, the Metal view takes AppKit's focus from a page that is covered or hidden.
 - `menu_perform_key` in `ui/mac/edit_mac.inc`: a chord is offered to the menu bar without its Services, since another program's service took the app's shortcut otherwise (the first press of Shift Command Y).
 - `resize_begin` in `ui/mac/resize_mac.inc` also takes over a resize that AppKit starts with the first drag, as macOS 14 does.
 

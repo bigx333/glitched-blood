@@ -3222,6 +3222,7 @@ static uint64_t blood_ui_poll_impl(
                                 end_shell_borrow(dst);
                                 dst = NULL;
                                 tl_live_poll.in_appkit_send = true;
+                                keys_need_focus(mv);
                                 [mv interpretKeyEvents:@[e]];
                                 tl_live_poll.in_appkit_send = false;
                                 dst = borrow_shell(dst_handle);

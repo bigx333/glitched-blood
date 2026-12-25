@@ -592,6 +592,46 @@ static bool resize_real(int ms) {
     return true;
 }
 
+// Stands in for a web page: a view of the window's that has the keyboard.
+@interface NovaPageView : NSTextView
+@end
+@implementation NovaPageView
+@end
+
+// A page that is covered or hidden still has AppKit's focus. Keys are ours then, and so must be the text.
+static bool check_page_keys(void) {
+    uint64_t host = open_hidden(300, 200);
+    CHECK(host != 0u, "open");
+    NSWindow *win = window_of(host);
+    NovaPageView *page = [[NovaPageView alloc] initWithFrame:NSMakeRect(0, 0, 100, 100)];
+    [win.contentView addSubview:page];
+    CHECK([win makeFirstResponder:page], "page focus");
+    page.hidden = YES;
+    if (win.firstResponder != page) [win makeFirstResponder:page];
+    UiImeCursor at = { .x = 10, .y = 10, .w = 1, .h = 16, .active = 1 };
+    CHECK(blood_ui_set_ime_cursor(host, &at, 1) == 1u, "input method");
+    drain(host);
+    int got = 0;
+    for (int i = 0; i < 3; i++) {
+        NSString *c = [NSString stringWithFormat:@"%c", 'a' + i];
+        [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:win.windowNumber
+            context:nil characters:c charactersIgnoringModifiers:c isARepeat:NO keyCode:110] atStart:NO];
+        for (int turn = 0; turn < 10 && got <= i; turn++) {
+            HostEvent evs[16];
+            uint64_t n = blood_ui_poll(host, 5, evs, 16);
+            for (uint64_t k = 0; k < n; k++) {
+                uint8_t text[1024] = { 0 };
+                if (evs[k].kind == UI_EV_COMMIT) { (void)blood_ui_ime_commit(host, text, sizeof(text)); got += text[0] == 'a' + i; }
+            }
+        }
+    }
+    CHECK(got == 3 && page.string.length == 0u, "%d of 3 letters, %lu in the page", got, (unsigned long)page.string.length);
+    CHECK(win.firstResponder == metal_view_of(host), "first responder");
+    blood_ui_close(host);
+    printf("page_keys=ok ");
+    return true;
+}
+
 // Three hundred letters typed while nobody reads the window's events: none is lost, in either way they come.
 static bool check_typed(void) {
     uint64_t host = open_hidden(300, 200);
@@ -1036,7 +1076,7 @@ int main(int argc, char **argv) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         if (argc == 2 && strcmp(argv[1], "--secure-exit") == 0) return secure_exit();
-        if (argc == 2 && strcmp(argv[1], "--typed") == 0) return check_typed() ? 0 : 1;
+        if (argc == 2 && strcmp(argv[1], "--typed") == 0) return check_typed() && check_page_keys() ? 0 : 1;
         if (argc >= 2 && strcmp(argv[1], "--resize") == 0) return resize_real(argc > 2 ? atoi(argv[2]) : 0) ? 0 : 1;
         if (argc >= 2 && strcmp(argv[1], "--watch") == 0) {
             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -1054,6 +1094,7 @@ int main(int argc, char **argv) {
         ok = check_secure() && ok;
         ok = check_own_text() && ok;
         ok = check_typed() && ok;
+        ok = check_page_keys() && ok;
         ok = check_cover() && ok;
         printf("done=%d\n", ok);
         return ok ? 0 : 1;
