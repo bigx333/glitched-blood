@@ -225,6 +225,7 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 
 - `ui/selection_color.blood` (`View.selection_color`): the colour of selected text in fields, fixed in upstream's `ui/slab/field.blood`. `Decl.selection` in `ui/slab/slab.blood`.
 - `PointerCursor.Crosshair` (macOS).
+- `Style.whole_pixels`: a node and what's in it shown from a whole pixel on, in `ui/routing/projection.blood`. Tests in `ui/scale_tests.blood`.
 - `cmds.focus` for a box with `on_click` also waits for an overlay to go, as for a button: `takes_focus` and `focus_shows` in `ui/routing/projection.blood`, used in `ui/step.blood`. Tests: `ui/waiting_focus_tests.blood`.
 
 ### ui: no typed letter is lost (macOS)
