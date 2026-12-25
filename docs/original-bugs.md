@@ -158,3 +158,38 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** the client names that size when it attaches, under a viewer name the daemon makes up. The daemon then ignores the sizes sent later under the client's own name.
 - **Fix:** attach without a size and send it separately, or use one viewer name for both.
 - **Status:** 80dad74
+
+### 20. The pull request and issue panes show a stranger's
+- **Where:** `internal/ui/panes/aux_panes.go:471` (pull request) and `:607` (issue).
+- **What happens:** when the tab names none and none is linked to the thread, the pane shows the first of all the hub knows, which can be of another project.
+- **Fix:** return `nil` there; both panes already say that nothing is linked.
+- **Repeat:** Open the issue pane in a thread without a linked issue while the hub has any issue.
+- **Status:** 1d6e983
+
+### 21. Archiving issues deletes them when the workflow has no Canceled state
+- **Where:** `internal/ui/pages/issues.go:527`, the bulk bar's Archive.
+- **What happens:** issues are archived by moving them to the first state of the category Canceled. Without one, each is deleted for good, without a question, and the message still says "Archived issues". A deletion that fails says nothing.
+- **Fix:** refuse, and say that the workflow has no Canceled state; or ask as Delete does.
+- **Repeat:** Delete the state Canceled in Settings, select issues on the page and press Archive.
+- **Status:** open
+
+### 22. Uploading a file that isn't text to Drive spoils it
+- **Where:** `internal/ui/pages/drive.go:594`: the bytes go into `writeDriveFile` as a `string`.
+- **What happens:** the file travels as text in JSON, which replaces every byte that isn't valid UTF-8. A picture arrives broken, and the message says "File uploaded".
+- **Fix:** refuse what isn't UTF-8, as the port does, or send the bytes as an attachment does.
+- **Repeat:** Upload a PNG on the Drive page and compare it with the file in `uploads/`. Read in the code, not tried.
+- **Status:** f67f974
+
+### 23. Several calls of the pages say nothing when they fail
+- **Where:** `runRPC(…, nil)` in `internal/ui/pages`: restoring, forgetting and saving memory (`memory.go:326`, `:340`, `:364`), a skill's switch (`explore.go:505`), deleting an MCP server (`explore.go:1288`).
+- **What happens:** the page shows the change and, for memory, "Memory saved" at once. When the hub refuses or is gone, nothing corrects it until the next load.
+- **Fix:** take the change back and show the error in the callback.
+- **Repeat:** Stop the daemon with the Memory page open and press Save: "Memory saved".
+- **Status:** f67f974
+
+### 24. A branch that can't be checked out shows as checked out
+- **Where:** `internal/ui/thread/composer.go:3746`, the branch menu under a thread's composer.
+- **What happens:** the new branch shows at once and the call's error is dropped. With changes in the way git refuses, and the thread goes on showing a branch it isn't on.
+- **Fix:** put the old branch back and show git's message.
+- **Repeat:** Change a file that differs between two branches, then pick the other branch in the menu.
+- **Status:** open
