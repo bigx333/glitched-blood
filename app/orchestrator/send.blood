@@ -84,18 +84,15 @@ priv fn can_steer(c: Core, thread_id: str, attachment_ids: Vec<str>) -> bool nee
 }
 
 priv fn send_message(c: Core, command_id: str, p: nova.protocol.MessageSendParams) -> nova.protocol.MessageSendResult needs { Deps } fails { nova.store.Error } {
-    send_as(c, command_id, p, .None)?
-}
-
-/// [[send_message]], for a user message that is stored already if `existing` has one.
-priv fn send_as(c: Core, command_id: str, p: nova.protocol.MessageSendParams, existing: Option<nova.protocol.Message>) -> nova.protocol.MessageSendResult
-    needs { Deps } fails { nova.store.Error }
-{
-    if is_blank(p.thread_id) { fail .InvalidInput("threadId is required") }
-    if is_blank(p.text) && p.attachment_ids.is_empty() { fail .InvalidInput("message text or attachment is required") }
+    check_input(p)?
     let slot = hold(c, p.thread_id)
     defer unhold(c, slot)
-    c.threads[slot].with { mut _held => send_held(c, command_id, p, existing)? }
+    c.threads[slot].with { mut _held => send_held(c, command_id, p, .None)? }
+}
+
+priv fn check_input(p: nova.protocol.MessageSendParams) fails { nova.store.Error } {
+    if is_blank(p.thread_id) { fail .InvalidInput("threadId is required") }
+    if is_blank(p.text) && p.attachment_ids.is_empty() { fail .InvalidInput("message text or attachment is required") }
 }
 
 /// Input of any kind ends a silent compaction and the guess at the next message.
@@ -105,6 +102,7 @@ priv fn before_input(c: Core, thread_id: str) needs { Deps } {
     thread_changed(c, thread_id)
 }
 
+/// Sends a message; one that is stored already, if `existing` has it.
 priv fn send_held(c: Core, command_id: str, given: nova.protocol.MessageSendParams, existing: Option<nova.protocol.Message>) -> nova.protocol.MessageSendResult
     needs { Deps } fails { nova.store.Error }
 {
@@ -291,11 +289,20 @@ priv fn steer_message(c: Core, command_id: str, p: nova.protocol.MessageSendPara
 priv fn edit_message(c: Core, command_id: str, p: nova.protocol.MessageEditParams) -> nova.protocol.MessageSendResult needs { Deps } fails { nova.store.Error } {
     let slot = hold(c, p.thread_id)
     defer unhold(c, slot)
-    let edited = c.threads[slot].with { mut _held => nova.store.edit_message_version(p)? }
+    c.threads[slot].with { mut _held => edit_held(c, command_id, p)? }
+}
+
+priv fn edit_held(c: Core, command_id: str, p: nova.protocol.MessageEditParams) -> nova.protocol.MessageSendResult needs { Deps } fails { nova.store.Error } {
+    if receipt_of(command_id)? is .Some(r) { return answer_again(r, p.text)? }
+    let edited = nova.store.edit_message_version(p)?
     hint(nova.protocol.TABLE_MESSAGES, .Update, edited.id, scopes_of("", p.thread_id, ""))
-    if edited.role != .User { return nova.protocol.MessageSendResult { message: .Some(edited) } }
+    if edited.role != .User {
+        note_command(c, command_id, "message.edit", p.thread_id, edited.created_at)?
+        return nova.protocol.MessageSendResult { message: .Some(edited) }
+    }
     let again = nova.protocol.MessageSendParams { thread_id: p.thread_id.clone(), text: p.text.clone(), delivery: "interrupt" }
-    let res = send_as(c, command_id, again, .Some(edited.clone()))?
+    check_input(again)?
+    let res = send_held(c, command_id, again, .Some(edited.clone()))?
     if !(res.message is .Some(m) && m.id == edited.id) { res.message = .Some(edited) }
     res
 }
@@ -311,10 +318,17 @@ priv fn retry_message(c: Core, command_id: str, p: nova.protocol.MessageRetryPar
     send_message(c, command_id, nova.protocol.MessageSendParams { thread_id: p.thread_id.clone(), text, model_id: p.model_id.clone(), delivery: "interrupt" })?
 }
 
-priv fn queue_cancel(c: Core, _command_id: str, thread_id: str, item_id: str) needs { Deps } fails { nova.store.Error } {
+priv fn queue_cancel(c: Core, command_id: str, thread_id: str, item_id: str) needs { Deps } fails { nova.store.Error } {
     let slot = hold(c, thread_id)
     defer unhold(c, slot)
-    c.threads[slot].with { mut _held => nova.store.delete_queued_message(thread_id, item_id)? }
+    let done = c.threads[slot].with { mut _held =>
+        if was_done(command_id, "message.queueCancel")? { true } else {
+            nova.store.delete_queued_message(thread_id, item_id)?
+            note_command(c, command_id, "message.queueCancel", thread_id, .{})?
+            false
+        }
+    }
+    if done { return }
     hint(nova.protocol.TABLE_QUEUED_MESSAGES, .Delete, item_id, scopes_of("", thread_id, ""))
 }
 
@@ -332,10 +346,18 @@ priv fn take_queued(thread_id: str, item_id: str) -> nova.protocol.QueuedMessage
 priv fn queue_send_now(c: Core, command_id: str, thread_id: str, item_id: str) -> nova.protocol.MessageSendResult needs { Deps } fails { nova.store.Error } {
     let slot = hold(c, thread_id)
     defer unhold(c, slot)
-    let item = c.threads[slot].with { mut _held => take_queued(thread_id, item_id)? }
+    c.threads[slot].with { mut _held => queue_send_held(c, command_id, thread_id, item_id)? }
+}
+
+priv fn queue_send_held(c: Core, command_id: str, thread_id: str, item_id: str) -> nova.protocol.MessageSendResult needs { Deps } fails { nova.store.Error } {
+    if receipt_of(command_id)? is .Some(r) { return answer_again(r, "")? }
+    let item = take_queued(thread_id, item_id)?
     let ids = [a.id.clone() for a in item.attachments]
     // Interrupting is only the fallback, since it ends the turn.
     let delivery = if can_steer(c, thread_id, ids) { "steer" } else { "interrupt" }
-    if item.mode == nova.protocol.QUEUED_MESSAGE_MODE_STEER_REDISPATCH { return send_quietly(c, thread_id, item.text, ids, delivery, item.mode)? }
-    send_message(c, command_id, nova.protocol.MessageSendParams { thread_id: thread_id.clone(), text: item.text.clone(), attachment_ids: ids, delivery })?
+    if item.mode == nova.protocol.QUEUED_MESSAGE_MODE_STEER_REDISPATCH {
+        note_command(c, command_id, "message.queueSendNow", thread_id, .{})?
+        return send_quietly_held(c, thread_id, trimmed(item.text), ids, delivery, item.mode)?
+    }
+    send_held(c, command_id, nova.protocol.MessageSendParams { thread_id: thread_id.clone(), text: item.text.clone(), attachment_ids: ids, delivery }, .None)?
 }

@@ -82,6 +82,43 @@ priv struct Caller { agent: bool = false, command_id: str = "" }
 
 priv fn caller(ctx: nova.rpc.Ctx) -> Caller { Caller { agent: ctx.scope is .Agent, command_id: ctx.command_id.clone() } }
 
+/// Remembers which thread the caller's command made, so that the same command finds it again.
+priv fn note_created(by: Caller, thread_id: str) needs { nova.store.Db } {
+    if !by.command_id.is_empty() { let _ = (try nova.store.commit_events(.{ command_id: by.command_id.clone(), command_type: "thread.create", thread_id: thread_id.clone() })).ok() }
+}
+
+/// The first prompt is a command of its own.
+priv fn prompt_command(by: Caller) -> str { if by.command_id.is_empty() { "" } else { "${by.command_id}:prompt" } }
+
+/// `thread.create`, `thread.createSide` or `captain.create`. Repeated with the same command ID it gives
+/// the thread that was made the first time.
+priv fn create_once(ctx: nova.rpc.Ctx, params: str) -> nova.protocol.Thread needs { Threads, Locks } fails { nova.rpc.Error } {
+    if ctx.command_id.is_empty() { return create_as_asked(ctx, params)? }
+    let out: Option<Result<nova.protocol.Thread, nova.rpc.Error>> = .None
+    // The first call may still be at it.
+    Locks.hold("command:${ctx.command_id}") { => out = .Some(try create_or_find(ctx, params)) }
+    (out ?? .Err(internal_error("not created")))?
+}
+
+priv fn create_or_find(ctx: nova.rpc.Ctx, params: str) -> nova.protocol.Thread needs { Threads } fails { nova.rpc.Error } {
+    let before = nova.store.get_receipt(ctx.command_id) catch { e => fail store_error(e) }
+    if before is .Some(r) && r.command_type == "thread.create" { return nova.store.get_thread(r.thread_id) catch { e => fail store_error(e) } }
+    create_as_asked(ctx, params)?
+}
+
+priv fn create_as_asked(ctx: nova.rpc.Ctx, params: str) -> nova.protocol.Thread needs { Threads } fails { nova.rpc.Error } {
+    try {
+        match ctx.method {
+            "thread.createSide" => create_side_thread(caller(ctx), nova.rpc.decode_params<nova.protocol.ThreadCreateSideParams>(params)?)?,
+            "captain.create" => create_captain(caller(ctx), nova.rpc.decode_params<nova.protocol.CaptainCreateParams>(params)?)?,
+            _ => create_thread(caller(ctx), nova.rpc.decode_params<nova.protocol.ThreadCreateParams>(params)?)?,
+        }
+    } catch {
+        nova.rpc.Error { code, message, retryable, details } => fail nova.rpc.Error { code, message, retryable, details },
+        e => fail store_error(e),
+    }
+}
+
 priv fn create_thread(by: Caller, given: nova.protocol.ThreadCreateParams) -> nova.protocol.Thread needs { Threads } fails { nova.store.Error, nova.rpc.Error } {
     let p = given.clone()
     let agent = by.agent
@@ -125,12 +162,13 @@ priv fn create_thread(by: Caller, given: nova.protocol.ThreadCreateParams) -> no
             fail e
         },
     }
+    note_created(by, th.id)
     if !th.worktree_path.is_empty() { let _ = (try nova.server.engine.Engine.scan_thread_artifacts(th)).ok() }
     if !p.captain_id.is_empty() && !(th.kind is .Captain) { nova.store.add_captain_crew(p.captain_id, th.id) ?? () }
     hint(nova.protocol.TABLE_THREADS, .Insert, th.id, .{ project_id: th.project_id.clone(), thread_id: th.id.clone(), root_thread_id: th.parent_thread_id.clone() })
     if !trimmed(p.initial_prompt).is_empty() {
         // The thread exists either way. A prompt that can't be sent leaves it idle.
-        let _ = (try nova.server.engine.Engine.send_message(by.command_id, .{
+        let _ = (try nova.server.engine.Engine.send_message(prompt_command(by), .{
             thread_id: th.id.clone(),
             text: p.initial_prompt.clone(),
             attachment_ids: p.attachment_ids.clone(),
@@ -160,8 +198,9 @@ priv fn create_side_thread(by: Caller, p: nova.protocol.ThreadCreateSideParams) 
         worktree_path: up.worktree_path.clone(),
         worktree_mode: up.worktree_mode.clone(),
     })?
+    note_created(by, side.id)
     hint(nova.protocol.TABLE_THREADS, .Insert, side.id, .{ project_id: side.project_id.clone(), thread_id: side.id.clone(), root_thread_id: up.id.clone() })
-    if !trimmed(p.initial_prompt).is_empty() { let _ = (try nova.server.engine.Engine.send_message(by.command_id, .{ thread_id: side.id.clone(), text: p.initial_prompt.clone() })).ok() }
+    if !trimmed(p.initial_prompt).is_empty() { let _ = (try nova.server.engine.Engine.send_message(prompt_command(by), .{ thread_id: side.id.clone(), text: p.initial_prompt.clone() })).ok() }
     side
 }
 
@@ -254,7 +293,7 @@ priv fn list_threads(p: nova.protocol.ThreadListParams) -> nova.protocol.ThreadL
     nova.protocol.ThreadListResult { threads: nova.protocol.List.made(move items), total: res.total }
 }
 
-priv fn thread_call(ctx: nova.rpc.Ctx, params: str) -> str needs { Threads } fails { nova.store.Error, nova.rpc.Error } {
+priv fn thread_call(ctx: nova.rpc.Ctx, params: str) -> str needs { Threads, Locks } fails { nova.store.Error, nova.rpc.Error } {
     match ctx.method {
         "thread.list" => nova.protocol.encode(list_threads(nova.rpc.decode_params<nova.protocol.ThreadListParams>(params)?)?),
         "thread.get" => {
@@ -262,7 +301,7 @@ priv fn thread_call(ctx: nova.rpc.Ctx, params: str) -> str needs { Threads } fai
             add_attention(mut one)
             nova.protocol.encode(one[0])
         },
-        "thread.create" => nova.protocol.encode(create_thread(caller(ctx), nova.rpc.decode_params<nova.protocol.ThreadCreateParams>(params)?)?),
+        "thread.create" | "thread.createSide" => nova.protocol.encode(create_once(ctx, params)?),
         "thread.update" => nova.protocol.encode(update_thread(ctx, nova.rpc.decode_params<nova.protocol.ThreadUpdateParams>(params)?)?),
         "thread.delete" => {
             remove_thread(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?
@@ -291,7 +330,6 @@ priv fn thread_call(ctx: nova.rpc.Ctx, params: str) -> str needs { Threads } fai
             thread_hint(.Update, th)
             nova.protocol.encode(th)
         },
-        "thread.createSide" => nova.protocol.encode(create_side_thread(caller(ctx), nova.rpc.decode_params<nova.protocol.ThreadCreateSideParams>(params)?)?),
         "thread.children" => {
             let children = nova.store.list_thread_children(nova.rpc.decode_params<nova.protocol.IDParams>(params)?.id)?
             add_attention(mut children)
@@ -340,7 +378,7 @@ priv fn thread_call(ctx: nova.rpc.Ctx, params: str) -> str needs { Threads } fai
 }
 
 /// `thread.*` but `thread.moveHost`, which needs other hosts.
-pub layer ThreadRpc: nova.rpc.Methods needs { nova.rpc.Methods, Threads } {
+pub layer ThreadRpc: nova.rpc.Methods needs { nova.rpc.Methods, Threads, Locks } {
     fn register(mut r: nova.rpc.Registry) {
         register_calls(mut r, ["thread.list", "thread.get", "thread.children", "thread.readToolOutput", "thread.contextPreview", "thread.promptSuggestion"], ["thread.create", "thread.update", "thread.delete", "thread.archive", "thread.pin", "thread.settle", "thread.markRead", "thread.createSide", "thread.fork", "thread.stop", "thread.compact", "thread.regenerateTitle", "thread.rollback", "thread.notify"])
         nova.rpc.Methods.register(mut r)
