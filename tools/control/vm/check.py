@@ -386,32 +386,58 @@ def effort_slider(a):
 
 @part
 def menus(a):
-    """What lies beside an open menu: a click there only closes it, and what is under the pointer shows it."""
+    """What lies beside an open menu, as in the original: it shows the pointer, and a click there closes the menu and is
+    taken as well. Only dialogs and lists to pick from keep that click."""
     a.project()
     side = lambda name: a.one(name, "Button", where=lambda n: n.x < 220, exact=True)
-    is_open = lambda: any(n.role == "AXMenu" and n.h > 60 and n.y > 30 for n in a.tree())
-    there = lambda: a.has("Echo: Hello project")
+    menu = lambda: next((n for n in a.tree() if n.role == "AXMenu" and n.h > 60 and n.y > 30), None)
     issues, threads = side("Issues"), side("Threads")
+
+    def look(name):
+        """The row Issues in a picture of now, as pixels."""
+        a.shot(name)
+        p = f"{a.pictures}/{a.name}-{name}.png"
+        crop = ["sips", "-c", str(int(issues.h * 2)), str(int(issues.w * 2)), "--cropOffset", str(int(issues.y * 2)), str(int(issues.x * 2) or 1), "-s", "format", "bmp", p, "--out", p + ".bmp"]
+        subprocess.run(crop, capture_output=True, check=True)
+        with open(p + ".bmp", "rb") as f: data = f.read()
+        os.remove(p + ".bmp")
+        return data
+
     a.hover(600, 500)
-    a.shot("at-rest")
+    time.sleep(0.5)
+    rests = look("rests")
     a.hover(*issues.mid)
-    a.shot("hover-without-menu")
-    for what, opens in (("the + menu", lambda: a.click("Open pane tab", role="", where=lambda n: n.x > 900)),
-                        ("a thread's menu", lambda: a.click("Hello project", "right", where=lambda n: n.x < 220)),
-                        ("a message's menu", lambda: a.click(a.one("Echo: Hello project", role=""), "right"))):
-        opens()
+    time.sleep(0.5)
+    lit = look("lit")
+    a.check("a row lights up under the pointer", lit != rests)
+    row = lambda: a.one("Hello project", "Button", where=lambda n: n.x < 220)
+    for what, at, how in (("the + menu", lambda: a.one("Open pane tab", role="", where=lambda n: n.x > 900), ()), ("a thread's menu", row, ("right",)),
+                          ("a message's menu", lambda: a.one("Echo: Hello project", role=""), ("right",))):
+        n = at()
+        a.click(n, *how)
         time.sleep(0.6)
-        if not a.check(f"{what} opens", is_open()): continue
-        m = next(n for n in a.nodes if n.role == "AXMenu" and n.h > 60 and n.y > 30)
-        a.say(f"{what} is at {m.x:g},{m.y:g}")
+        m = menu()
+        if not a.check(f"{what} opens", m): continue
+        if how: a.check(f"{what} has its corner where the click was", abs(m.x - n.mid[0]) <= 0.5 and abs(m.y - n.mid[1]) <= 0.5, f"{m} for a click at {n.mid}")
         a.hover(*issues.mid)
-        a.shot("hover-beside-" + re.sub(r"\W+", "-", what))
+        time.sleep(0.5)
+        a.check(f"beside {what} a row lights up as without it", look("beside-" + re.sub(r"\W+", "-", what)) == lit)
         a.click(threads)
-        time.sleep(0.4)
-        a.check(f"a click beside {what} closes it", not is_open())
-        a.check("and does nothing else", there())
+        a.until(f"a click beside {what} closes it and is taken", lambda: not menu() and a.has("Search threads by title"))
+        a.click(row())
+        a.one("Echo: Hello project", role="")
+    a.click("New Captain")
+    time.sleep(0.8)
+    a.hover(*issues.mid)
+    time.sleep(0.5)
+    behind = look("behind-a-dialog")
+    a.hover(600, 780)
+    time.sleep(0.5)
+    a.check("behind a dialog nothing lights up", behind == look("behind-a-dialog-too"))
     a.click(threads)
-    a.until("the next click goes through", lambda: a.has("Search threads by title"))
+    time.sleep(0.6)
+    a.check("a click beside a dialog isn't taken by what is under it", not a.has("Search threads by title"))
+    a.key("Escape")
 
 
 @part
