@@ -23,14 +23,14 @@ Read a second time, function by function, on the same day at `acbad0f`: Settings
 | 11 | Without an editor, the message lacks its second line, "Choose one in Settings > General" | rarely | `gui.go:440` | `app/ui/panes` | done in 1d6e983 |
 | 12 | The button that enlarges a diagram isn't called "Expand mermaid diagram" | screen readers only | `mermaid/block.go:252` | `app/richtext` | written, in a patch of its owner's |
 | 13 | On Home, threads linked to the draft stay linked after another machine is picked, though they live on the first one and its agent can't reach them. The original drops those that can't be linked there | when linking, then changing the machine | `thread/home.go:364` | `app/ui/composer` | 75981a7 |
-| 14 | A diagram can be enlarged only in the chat and the panes. In an issue's description and comments, in Drive's files, memory and skills, and in the prompts of Settings its header has no Expand button (`expand: false`) | with diagrams | `pages/pages.go:127` | `app/ui/pages`, `app/ui/drive`, `app/ui/settings` | Drive's: 13b4401, with an event for all of them (`EnlargeDiagram`, d6b6792); open for the others |
-| 15 | What is copied from Markdown outside the chat arrives as plain text: in issues, Drive, the prompts of Settings and the panes. The original puts the text, HTML and Markdown on the clipboard. `Desk.copy_rich` does it (6e90f84) and only the chat calls it | when pasting into a document | `markdown/view.go` | the same, and `app/ui/panes` | Drive's: 13b4401; written for Settings and the panes, being written for pages |
+| 14 | A diagram can be enlarged only in the chat and the panes. In an issue's description and comments, in Drive's files, memory and skills, and in the prompts of Settings its header has no Expand button (`expand: false`) | with diagrams | `pages/pages.go:127` | `app/ui/pages`, `app/ui/drive`, `app/ui/settings` | Drive's: 13b4401, with an event for all of them (`EnlargeDiagram`, d6b6792); Settings': 39e907d; open for the pages |
+| 15 | What is copied from Markdown outside the chat arrives as plain text: in issues, Drive, the prompts of Settings and the panes. The original puts the text, HTML and Markdown on the clipboard. `Desk.copy_rich` does it (6e90f84) and only the chat calls it | when pasting into a document | `markdown/view.go` | the same, and `app/ui/panes` | Drive's: 13b4401; Settings': 39e907d; written for the panes, being written for pages |
 | 16 | Diffs: Collapse reaches only the files looked at so far. One picked afterwards opens unfolded | with several files | `panes/diffs.go:875` | `app/ui/panes` | done in 118792d |
 | 17 | Diffs: a double click on the file list's divider doesn't put it back to 220, and the arrow keys don't move it | rarely | `panes/diffs.go:1052` | `app/ui/panes` | done in 118792d |
 | 18 | Issues, board: a dragged card has no copy under the pointer, only the card it left is dimmed | yes | `pages/issues.go`, MyGo's `Drag` | `app/ui/pages` | being written |
 | 19 | Issues, board: a card that Tab reaches out of view isn't scrolled to. The list does it | with the keyboard | MyGo's focus | `app/ui/pages` | being written |
 | 20 | A message to a sleeping machine that failed comes back into the composer, but a browser annotation in it shows as the name of its JSON file, with the screenshot beside it, not as a card | rarely | `thread/boat.go:101` | `app/ui/composer` | 75981a7 |
-| 21 | Usage & cost asks the hub again every five minutes also while the window isn't the active one. The original waits (`AppState.focused` says it, and the sidebar's usage uses it) | no; it costs calls | `pages/settings.go:3079` | `app/ui/settings` | written |
+| 21 | Usage & cost asks the hub again every five minutes also while the window isn't the active one. The original waits (`AppState.focused` says it, and the sidebar's usage uses it) | no; it costs calls | `pages/settings.go:3079` | `app/ui/settings` | done in 39e907d |
 | 22 | Dropping a folder on the composer says "cannot open" and its path, not that a folder can't be attached | rarely | `thread/composer.go:2318` | `app/ui/composer`, `app/nova/desktop` | 75981a7 in the composer; `read_up_to` in `app/nova/desktop/desk.blood` still has to answer `.Folder` |
 | 23 | A web page can open a file of this Mac: `window.open("file:///…")` makes a tab that shows it, and the thread's agent can read it there with `browser_snapshot`, though its tools open only http and https. A link to a file doesn't work, WebKit stops it. The original has the same bug (25 in `docs/original-bugs.md`) | no, and that is the trouble | `panes/preview.go:508` | `app/browse` | open |
 | 24 | After a click, typing or choosing, an agent is told of every tab opened meanwhile, with its address, also those of other threads. The original too (26 there) | no | `panes/agent_browser.go:920` | `app/browse` | open |
@@ -108,7 +108,7 @@ A theme button, segment or pill with a `tooltip` shows it once the tooltips are 
 | Pages | pages.go:314 the tabs, 394 the filters; threads.go:449 the filters, 778 a thread, 882 the check boxes; issues.go:737 an issue | yes |
 | Pages | pulls.go:1338; automations.go:366 | yes |
 | Drive | memory.go:213; explore.go:320 | 13b4401 |
-| Settings | settings.go:2167; settings_projects.go:346; settings_machines.go:835; settings_account_pool.go:289 | written |
+| Settings | settings.go:2167; settings_projects.go:346; settings_machines.go:835; settings_account_pool.go:289 | done in 39e907d |
 
 ## What agents reach through the browser
 
@@ -279,7 +279,7 @@ go build -o /tmp/audit-ui ./tools/audit-ui/main.go
 | `drive.go` | drive/files, files_view, tree | 14, 15 |
 | `memory.go` | drive/memory, memory_view | 14, 15 |
 | `explore.go` | drive/skills, mcp and their views | 14, 15 |
-| `settings.go` | settings/general, appearance, colors, simple, notifications, shortcuts, models, import, instructions, issue_states, usage, chart | 14, 15 in the prompts' previews; 21 |
+| `settings.go` | settings/general, appearance, colors, simple, notifications, shortcuts, models, import, instructions, issue_states, usage, chart | – |
 | `settings_projects.go` | settings/projects | – |
 | `settings_account_pool.go` | settings/pool | – |
 | `settings_machines_card.go`, `settings_machines.go` | settings/machines, sandboxes | – |
