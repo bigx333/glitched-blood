@@ -4,8 +4,14 @@
 // `nextDrawable` waits up to a second when the window server keeps the layer's drawables, as it does with
 // those of a window behind others. It's asked on a queue of its own, and the thread that draws waits only
 // this long; then it skips the frame, and the drawable, once it's there, brings a new one.
+//
+// A frame that wasn't shown, for whatever reason, is owed: the engine thinks it's on the screen and, with
+// nothing left to move, stops. So frame_owed asks for another, soon at first and then more seldom, until one
+// is shown. A window nobody sees is left alone, as it draws itself anew when it's seen again.
 #define DRAWABLE_WAIT_MS         50
-#define DRAWABLE_WAIT_COVERED_MS 4
+#define DRAWABLE_WAIT_PENDING_MS 4 // For one asked for by a frame before, or behind other windows.
+#define OWED_FIRST_MS            16
+#define OWED_MOST_MS             250
 
 @interface UiDrawableGate : NSObject {
 @public
@@ -16,6 +22,10 @@
     UiMetal *owner;
     id<CAMetalDrawable> got;
     atomic_bool late; // The drawing thread gave up on the request under way.
+    atomic_bool covered; // As the renderer's.
+    atomic_bool owing; // A new frame will be asked for.
+    atomic_uint misses; // How many frames in a row weren't shown.
+    atomic_ullong last; // The latest frame handed over.
     bool asked;
 }
 @end
@@ -38,6 +48,7 @@ static UiDrawableGate *drawable_gate(UiMetal *m, UiDrawableGate *old, CAMetalLay
     g->done = dispatch_semaphore_create(0);
     pthread_mutex_init(&g->mu, NULL);
     g->owner = m;
+    atomic_store(&g->covered, atomic_load(&m->covered));
     return g;
 }
 
@@ -54,9 +65,34 @@ static void drawable_wake(UiDrawableGate *g) {
     pthread_mutex_unlock(&g->mu);
 }
 
+static void frame_owed(UiDrawableGate *g) {
+    if (!g || atomic_load(&g->covered) || atomic_exchange(&g->owing, true)) return;
+    const uint32_t n = atomic_fetch_add(&g->misses, 1u);
+    const int64_t ms = n < 5u ? OWED_FIRST_MS << n : OWED_MOST_MS;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, MIN(ms, OWED_MOST_MS) * (int64_t)NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        atomic_store(&g->owing, false);
+        drawable_wake(g);
+    });
+}
+
+// Follows a frame handed to the GPU, `serial` of its window. It's owed when the GPU fails it, or when the
+// window server lets the last one go without showing it; one before the last doesn't matter.
+static void frame_follow(UiDrawableGate *g, id<MTLCommandBuffer> cb, id<CAMetalDrawable> d, uint64_t serial) {
+    if (!g) return;
+    atomic_store(&g->last, serial);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.status != MTLCommandBufferStatusCompleted && atomic_load(&g->last) == serial) frame_owed(g);
+    }];
+    [d addPresentedHandler:^(id<MTLDrawable> shown) {
+        if (atomic_load(&g->last) != serial) return;
+        if (shown.presentedTime > 0.0) atomic_store(&g->misses, 0u);
+        else if (atomic_load(&g->misses) < 8u) frame_owed(g); // A window off every screen never shows one.
+    }];
+}
+
 static id<CAMetalDrawable> take_drawable(UiMetal *m, UiDrawableGate *g) {
     if (!g) return nil;
-    const int64_t wait = (atomic_load(&m->covered) ? DRAWABLE_WAIT_COVERED_MS : DRAWABLE_WAIT_MS) * (int64_t)NSEC_PER_MSEC;
+    const int64_t wait = (atomic_load(&m->covered) || g->asked ? DRAWABLE_WAIT_PENDING_MS : DRAWABLE_WAIT_MS) * (int64_t)NSEC_PER_MSEC;
     const dispatch_time_t until = dispatch_time(DISPATCH_TIME_NOW, wait);
     for (int tries = 0; tries < 2; tries++) {
         if (!g->asked) {
@@ -67,8 +103,8 @@ static id<CAMetalDrawable> take_drawable(UiMetal *m, UiDrawableGate *g) {
                     bool any = d != nil;
                     g->got = d;
                     dispatch_semaphore_signal(g->done);
-                    // Late with nothing, behind other windows: asking again would only wait again.
-                    if (atomic_exchange(&g->late, false) && any) drawable_wake(g);
+                    if (!atomic_exchange(&g->late, false)) return;
+                    if (any) drawable_wake(g); else frame_owed(g);
                 }
             });
         }
@@ -88,5 +124,12 @@ static id<CAMetalDrawable> take_drawable(UiMetal *m, UiDrawableGate *g) {
 }
 
 void ui_metal_set_covered(UiMetal *m, bool covered) {
-    if (m) atomic_store(&m->covered, covered);
+    if (!m) return;
+    atomic_store(&m->covered, covered);
+    if (m->gate) atomic_store(&m->gate->covered, covered);
+}
+
+// The host calls it after a frame for the screen that drew nothing there, or only a part.
+void ui_metal_frame_missed(UiMetal *m) {
+    if (m && !m->headless) frame_owed(m->gate);
 }

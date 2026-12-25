@@ -3502,6 +3502,7 @@ uint64_t blood_ui_present_frame(
     tl_test_last_present_sync_tx = sync_tx;
     tl_test_present_seq++;
 #endif
+    const uint64_t missed_before = ui_metal_dropped_frames(s->metal);
     uint64_t mus = ui_metal_render_frame(
         s->metal,
         quads, qn,
@@ -3515,6 +3516,7 @@ uint64_t blood_ui_present_frame(
         side_w,
         frame_flags
     );
+    if (!offscreen_only && ui_metal_dropped_frames(s->metal) != missed_before) ui_metal_frame_missed(s->metal);
 
     uint64_t sync_flush_ns = 0uLL;
     bool sync_flushed = false;

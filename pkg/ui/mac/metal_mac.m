@@ -423,6 +423,7 @@ struct UiMetal {
     // Optional transparent overlay CAMetalLayer drawn above hosted sibling NSViews when live.
     CAMetalLayer              *overlay_layer;
     UiDrawableGate            *gate, *overlay_gate; // drawable_mac.inc
+    uint64_t                   frame_serial;
     atomic_bool                covered; // Nobody sees the window.
     bool                       overlay_dirty;
     bool                       overlay_allocated;
@@ -6111,6 +6112,7 @@ uint64_t ui_metal_render_frame(
     @autoreleasepool {
         bool use_offscreen = m->headless || offscreen_only;
         m->frame_offscreen = use_offscreen;
+        if (!use_offscreen) m->gate = drawable_gate(m, m->gate, m->layer);
         m->frame_atlas_reset = false;
         const bool tracing = __builtin_expect(m->trace.enabled, 0);
         UiMetalTraceFrame tf = { 0 };
@@ -6549,7 +6551,6 @@ uint64_t ui_metal_render_frame(
             target_tex = m->offscreen_tex;
         } else {
             m->layer.presentsWithTransaction = sync_transaction ? YES : NO;
-            m->gate = drawable_gate(m, m->gate, m->layer);
             drawable = take_drawable(m, m->gate);
             if (!drawable) {
                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);
@@ -6793,6 +6794,8 @@ uint64_t ui_metal_render_frame(
         }];
 
         if (!use_offscreen) {
+            frame_follow(m->gate, cb, drawable, ++m->frame_serial);
+            if (skip_overlay_on_base && (has_overlay || m->overlay_dirty) && !ov_drawable) frame_owed(m->gate);
             release_windowed_offscreen(m, false);
             if (sync_transaction) {
                 [cb commit];

@@ -7,6 +7,7 @@
 #import <Carbon/Carbon.h>
 #include <math.h>
 #include <objc/message.h>
+#include <stdatomic.h>
 #include <objc/runtime.h>
 #include <stdio.h>
 #include <string.h>
@@ -599,11 +600,41 @@ static void hear(uint64_t host, double secs, int *ticks, int *sizes) {
     }
 }
 
+// The same with nothing left to move.
+static double present_still(uint64_t host) {
+    QuadInst q;
+    memset(&q, 0, sizeof(q));
+    q.rect = (blood_f32x4){ 0.0f, 0.0f, 400.0f, 300.0f };
+    double t = now_s();
+    (void)blood_ui_present_frame(host, &q, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 6uLL, 0);
+    return now_s() - t;
+}
+
+// Draws whenever a frame is asked for, until none has been for 0.7 s; answers how many were.
+static int hear_out(uint64_t host) {
+    int all = 0, ticks, sizes;
+    for (double quiet = now_s(); now_s() - quiet < 0.7 && all < 60;) {
+        hear(host, 0.02, &ticks, &sizes);
+        if (!sizes) continue;
+        all++;
+        (void)present_still(host);
+        quiet = now_s();
+    }
+    return all;
+}
+
 static double g_drawable_delay;
+static atomic_int g_refusals, g_drawables; // How many are still refused, and how many were given.
 static id slow_drawable(id self, SEL cmd) {
     if (g_drawable_delay > 0.0) usleep((useconds_t)(g_drawable_delay * 1e6));
+    if (atomic_load(&g_refusals) > 0) {
+        atomic_fetch_sub(&g_refusals, 1);
+        return nil;
+    }
     struct objc_super up = { self, class_getSuperclass(object_getClass(self)) };
-    return ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&up, cmd);
+    id d = ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&up, cmd);
+    if (d) atomic_fetch_add(&g_drawables, 1);
+    return d;
 }
 static bool g_seen = true;
 static NSWindowOcclusionState seen_state(id self, SEL cmd) { (void)self; (void)cmd; return g_seen ? NSWindowOcclusionStateVisible : 0; }
@@ -644,6 +675,23 @@ static bool check_cover(void) {
     hear(host, 1.0, &ticks, &sizes);
     CHECK(sizes >= 1, "no frame asked for when the drawable came");
     CHECK(present_red(host) < 0.3, "slow after that");
+
+    // The last frame of an animation: whatever keeps it from the screen, others are asked for until one
+    // gets there, and then no more.
+    const struct { double delay; int refusals; const char *name; } ends[] = {
+        { 0.0, 1, "refused once" }, { 0.0, 5, "refused five times" }, { 0.2, 0, "late" }, { 0.2, 2, "late, and refused twice" },
+    };
+    for (size_t e = 0; e < sizeof(ends) / sizeof(ends[0]); e++) {
+        hear_out(host);
+        g_drawable_delay = ends[e].delay;
+        atomic_store(&g_refusals, ends[e].refusals);
+        atomic_store(&g_drawables, 0);
+        (void)present_still(host);
+        int asks = hear_out(host);
+        CHECK(atomic_load(&g_drawables) >= 1 && atomic_load(&g_refusals) == 0, "%s: never drawn, after %d asks", ends[e].name, asks);
+        CHECK(asks >= 1 && asks < 40, "%s: %d asks", ends[e].name, asks);
+    }
+    g_drawable_delay = 0.0;
 
     tell_seen(win, false);
     hear(host, 0.2, &ticks, &sizes);

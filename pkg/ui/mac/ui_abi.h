@@ -129,6 +129,7 @@ bool     ui_metal_set_external(UiMetal *m, uint32_t slot, uint32_t kind, void *o
 bool     ui_metal_upload_external(UiMetal *m, uint32_t slot, const uint8_t *px, uint64_t len, uint32_t w, uint32_t h, uint64_t row_bytes, uint32_t order);
 bool     ui_metal_clear_external(UiMetal *m, uint32_t slot);
 uint64_t ui_metal_evict_icon(UiMetal *m, const uint8_t *key, uint64_t key_len);
+void     ui_metal_frame_missed(UiMetal *m); // A frame for the screen wasn't shown (drawable_mac.inc).
 void     ui_metal_set_covered(UiMetal *m, bool covered); // Nobody sees the window (cover_mac.inc).
 void     ui_metal_set_icon_ready_cb(UiMetal *m, void (*cb)(void *), void *ctx);
 void     ui_metal_set_shader_ready_cb(UiMetal *m, void (*cb)(void *), void *ctx);

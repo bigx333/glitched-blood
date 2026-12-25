@@ -151,6 +151,7 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 
 - New: `ui/mac/cover_mac.inc`, `ui/mac/drawable_mac.inc`; `check_cover` in `ui/mac/nova_smoke_mac.m`, and by hand `nova_smoke --cover SECONDS`.
 - `nextDrawable` can wait a second. `take_drawable` asks on a queue of its own and gives up after 50 ms, or 4 ms behind other windows; the drawable brings a new frame when it comes. An occluded window ticks ten times a second instead of with the display.
+- A frame for the screen that isn't shown is owed (`frame_owed`): dropped in the renderer, failed by the GPU, or let go by the window server. Another is asked for until one is, since the engine believes the last was. `blood_ui_present_frame` compares `ui_metal_dropped_frames` for that.
 - Hook: both `nextDrawable` calls, `ui_metal_destroy` and the fields in `ui/mac/metal_mac.m`; `set_display_link_active`, `windowDidChangeOcclusionState:` and `detach_appkit` in `ui/mac/shell_mac.m`.
 
 ### ui: scroll bars
