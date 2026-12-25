@@ -31,8 +31,6 @@ pub struct Sending {
     pub steered: bool = false
     /// The thread's status before
     pub was: nova.protocol.ThreadStatus
-    /// Its machine may sleep: a message that fails goes back to the composer
-    pub boat: bool = false
     pub attachments: Vec<nova.protocol.Attachment> = []
 }
 
@@ -49,7 +47,7 @@ pub fn begin_send(mut app: nova.ui.state.AppState, s: Setup, text: str, files: [
             thread_id: thread_id.clone(), text: text.clone(), attachment_ids: [f.id.clone() for f in files], delivery: if queue { "queue" } else { "auto" }
             provider_id: s.provider_id.clone(), model_id: s.model_id.clone(), effort: s.effort.clone(), speed: s.speed.clone(), permission_mode: if captain { .FullAccess } else { s.permission.clone() }
         }
-        limit_ns: app.message_limit(thread_id, nova.ui.backend.default_limit()).ns, steered, was, boat: app.thread_boat_status(thread_id) is .Some(_), attachments: attachments.clone()
+        limit_ns: app.message_limit(thread_id, nova.ui.backend.default_limit()).ns, steered, was, attachments: attachments.clone()
     }
     if queue {
         out.queued_id = app.next_id("qm")
@@ -71,8 +69,6 @@ pub fn begin_send(mut app: nova.ui.state.AppState, s: Setup, text: str, files: [
 
 /// Takes a refused message back.
 pub fn send_failed(mut app: nova.ui.state.AppState, s: Sending, e: nova.ui.backend.CallError) {
-    // Without a daemon there is nobody to complain about, unless it's a machine that sleeps.
-    if !s.boat && e is .Unavailable { return }
     let id = s.params.thread_id.clone()
     if !s.steered {
         if app.find_thread(id) is .Some(t) && t.status == .Working && t.active_run_id == "" { app.set_thread_status(id, s.was) }
@@ -82,7 +78,8 @@ pub fn send_failed(mut app: nova.ui.state.AppState, s: Sending, e: nova.ui.backe
     if s.shown_id != "" { app.messages.edit(id) { mut list => drop_message(mut list, s.shown_id) } }
     if s.queued_id != "" { app.queued.edit(id) { mut list => drop_queued(mut list, s.queued_id) } }
     app.touch(.Messages)
-    if s.boat { app.save_unsent(id, s.params.text, s.attachments) }
+    // The text goes back into the composer. The original keeps it only for a machine that sleeps (docs/original-bugs.md, 160).
+    app.save_unsent(id, s.params.text, s.attachments)
     let _ = app.toast(.Error, "Failed to send message", "$e")
 }
 
@@ -104,7 +101,7 @@ pub fn begin_send_now(mut app: nova.ui.state.AppState, thread_id: str, item_id: 
     let .Some(item) = found else { return .None }
     app.queued.edit(thread_id) { mut list => drop_queued(mut list, item_id) }
     let now = app.now
-    app.messages.add(thread_id, nova.protocol.Message { id: "msg-steer-$item_id", thread_id: thread_id.clone(), role: .User, status: "complete", text: item.text.clone(), created_at: now, updated_at: now })
+    app.messages.add(thread_id, nova.protocol.Message { id: "msg-steer-$item_id", thread_id: thread_id.clone(), role: .User, status: "complete", text: item.text.clone(), attachments: item.attachments.clone(), created_at: now, updated_at: now })
     app.touch(.Messages)
     .Some(item)
 }
@@ -124,24 +121,57 @@ pub fn send_now_failed(mut app: nova.ui.state.AppState, thread_id: str, item_id:
 
 // The run.
 
-/// Shows the thread as stopped at once; the hub follows.
-pub fn show_stopped(mut app: nova.ui.state.AppState, thread_id: str) {
+/// Shows the thread as stopped at once; the hub follows. Returns how it was.
+fn show_stopped(mut app: nova.ui.state.AppState, thread_id: str) -> Shown {
+    let (status, run) = match app.find_thread(thread_id) { .Some(t) => (t.status.clone(), t.active_run_id.clone()), .None => (nova.protocol.ThreadStatus.Idle, "") }
     let _ = app.update_thread(thread_id) { mut t =>
         t.status = .Idle
         t.active_run_id = ""
     }
+    .Stopped { status, run }
 }
 
-/// Marks in the chat that earlier turns were summarized.
-pub fn show_compacted(mut app: nova.ui.state.AppState, thread_id: str) {
+/// What the hub said to something shown as done. If it refused, that is taken back, and said. The
+/// original asks nobody (docs/original-bugs.md, 162).
+fn tried(mut app: nova.ui.state.AppState, thread_id: str, what: Shown, error: Option<nova.ui.backend.CallError>) {
+    let .Some(e) = error else {
+        if what is .Compacted(_) { let _ = app.toast(.Info, "Context compacted", "Earlier turns summarized.") }
+        return
+    }
+    match what {
+        .Stopped { status, run } => {
+            let _ = app.update_thread(thread_id) { mut t => if t.status == .Idle && t.active_run_id == "" { t.status = status.clone(); t.active_run_id = run.clone() } }
+            let _ = app.toast(.Error, "The run may still be going", "It couldn't be stopped: $e")
+        },
+        .Compacted(mark) => {
+            app.messages.edit(thread_id) { mut list => drop_message(mut list, mark) }
+            app.touch(.Messages)
+            let _ = app.toast(.Error, "Context not compacted", "$e")
+        },
+        .Unqueued(m) => {
+            if !app.queued.of(thread_id).any({ x => x.id == m.id }) { app.queued.add(thread_id, m.clone()) }
+            app.touch(.Messages)
+            let _ = app.toast(.Error, "The message is still queued", "$e")
+        },
+        .Answered(id) => {
+            // The error isn't told: it may quote the answer, which can hold a credential.
+            if e.is_permanent() { let _ = app.toast(.Error, "Your answer wasn't taken", "The request is gone, or settled already."); return }
+            unsettle_request(mut app, thread_id, id)
+            let _ = app.toast(.Error, "Your answer didn't get through", "The agent still waits for it.")
+        },
+    }
+}
+
+/// Marks in the chat that earlier turns were summarized. Returns the mark's ID.
+fn show_compacted(mut app: nova.ui.state.AppState, thread_id: str) -> str {
     let id = app.next_id("msg-compact")
     let now = app.now
     app.messages.add(thread_id, nova.protocol.Message {
-        id, thread_id: thread_id.clone(), role: .System, status: "complete", text: "Earlier conversation turns were summarized to keep the active context window focused."
+        id: id.clone(), thread_id: thread_id.clone(), role: .System, status: "complete", text: "Earlier conversation turns were summarized to keep the active context window focused."
         parts: [nova.protocol.ContentPart { r#type: "compact", text: "Context compacted" }], created_at: now, updated_at: now
     })
     app.touch(.Messages)
-    let _ = app.toast(.Info, "Context compacted", "Earlier turns summarized.")
+    id
 }
 
 /// The latest checkpoint of a list.
