@@ -298,7 +298,7 @@ static NovaDeskQuit *quit_events;
 
 static void do_nothing(int s) { (void)s; }
 
-// Quits when `s` comes, as the original does; a second one ends the app at once. One the parent ignores
+// Quits when `s` comes, as Command Q does, with its question about runs; a second one ends the app at once. One the parent ignores
 // stays ignored. The handler does nothing by itself but keep the signal from ending the app: unlike an
 // ignored signal, it isn't passed on to the programs the app starts.
 static void quit_at(int s) {
@@ -312,8 +312,6 @@ static void quit_at(int s) {
     dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)s, 0, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
     dispatch_source_set_event_handler(source, ^{
         if (atomic_fetch_add(&came, 1) > 0) _exit(128 + s);
-        // Nobody may be there to answer, so the app doesn't ask about its runs.
-        atomic_store(&session_ends, 1);
         dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
     });
     dispatch_resume(source);
@@ -330,7 +328,7 @@ void nova_desk_hear_quits(void) {
     [NSAppleEventManager.sharedAppleEventManager setEventHandler:quit_events andSelector:@selector(quit:reply:) forEventClass:kCoreEventClass andEventID:kAEQuitApplication];
 }
 
-// Whether the app is to end without asking: the Mac logs out, restarts or shuts down, or a signal came.
+// Whether the app is to end without asking: the Mac logs out, restarts or shuts down.
 uint32_t nova_desk_session_ends(void) { return atomic_load(&session_ends); }
 
 // Shows the main window again, also from the Dock.

@@ -97,6 +97,7 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - Places that drag the window or take files travel in the frame as surfaces do, with `UI_SURFACE_REGION` in `flags` (`emit_places` in `ui/gpu/surface_images.blood`).
 - Hook, `ui/mac/shell_mac.m`: `MacShell.app`; `UiMetalView` asks `app_mouse_down` first, doesn't pass a press on to AppKit's title bar when the app has drag places, and answers `mouseDownCanMoveWindow`; `app_window_opened` at the end of `blood_ui_open`; `shell_place_regions` in `blood_ui_present_frame`; the include after the menus, whose `g_edit_menu` and `g_close_menu_item` an app's menu bar replaces.
 - Hook, Blood: `Mark.place` in `ui/view.blood`, read in `ui/a11y.blood` and `ui/slab/memo.blood`; `is_clickable` is no longer private.
+- `NativeItem.Item.badge_color` writes the badge into the item's title with that color behind it, as MyGo does (`app_color_badges`). A `WindowFrame` with `full_screen` opens the window at its frame and takes it into full screen once it shows (`app_window_shown`, called in `blood_ui_set_visible`); `nova_smoke --fullscreen` checks that in a virtual machine.
 
 ### ui: gradients at any angle, edges on whole pixels, a bobbing drift
 

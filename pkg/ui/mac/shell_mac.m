@@ -2609,6 +2609,7 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
             [s->window makeKeyAndOrderFront:nil];
             [NSApp activateIgnoringOtherApps:YES];
         }
+        if (visible) app_window_shown(s);
         if (visible && !s->no_key && s->metal_view) [s->window makeFirstResponder:s->metal_view];
     }
     return 1;

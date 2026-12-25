@@ -49,13 +49,10 @@ Nothing stands in the way of these. The row goes with the fix.
 
 | Area | Gap | Why | Original file |
 |---|---|---|---|
-| `app/nova` | A window that filled the screen opens at its normal size at the next start | `ui.set_window_chrome` places and zooms a window but can't make it full screen | `cmd/nova/gui.go` (MyGo's `window_state.go`) |
-| `app/nova` | The menu of the status item says `Needs you`, `Active` or `Error` in the system's own badge, without the original's colors, and only from macOS 14 | `ui.NativeItem` has a badge text only | `internal/ui/shell/desktop.go` |
 | `app/nova` | Nova for phones isn't ported | Left out of this port so far. `pkg/ui` has parts for iOS and Android, which nobody has tried with Nova | `cmd/nova/mobile_*.go`, `internal/ui/mobile` |
 | `app/nova` | A shell's output is acknowledged chunk by chunk, not every fourth chunk. On purpose: the daemon stops at 64 KiB without an acknowledgement and a chunk can have over 16 KiB, so in the original a flood of output leaves both sides waiting for each other for good | Our client is right to differ; the calls are the same | `internal/client/terminal_conn.go:23`, `internal/daemon/server/server.go:60` |
 | `app/nova` | A shell is attached without a size, and told its size separately. On purpose: the original names 120 by 32 as it attaches, under a viewer name the daemon makes up, and from then on the daemon ignores the sizes it sends under its own, so the shell keeps that size however large the pane is | As above | `cmd/nova/gui.go:293`, `internal/daemon/server/handlers_workspace.go:890` |
 | `app/nova` | A shell opens on the machine of its thread. On purpose: the original looks the machine up by folder, using the thread drawn last, so two threads with the same path on different machines can get each other's | As above | `cmd/nova/gui.go:182` |
-| `app/nova` | `SIGTERM` and `SIGINT` quit without asking about runs in progress; the runs go on. The original asks | Whoever sends a signal may not be at the screen to answer | `cmd/nova/gui.go:548` (MyGo's `signal_unix.go`) |
 | `app/browse` | Pages show on macOS only; elsewhere a tab says it couldn't start | `ui.webview` has no engine on Linux and Windows | `internal/browse/sysweb/sysweb.go` |
 | `app/annotate` | A cropped screenshot is always written as 8-bit RGBA | `pkg/image` decodes to RGBA8 only | `internal/annotate/crop.go` |
 | `app/ui/code` | Of a text over 32 kB, a screen reader gets the 128 to 192 lines around the caret, so reading on by itself stops at their end | The text is handed over with every frame; all of a large file would slow down typing | MyGo's `ui/editor` |

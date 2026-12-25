@@ -101,7 +101,7 @@ typedef struct { NSRect rect; uint32_t kind, tag; bool overlay; } AppRegion;
 enum { APP_REGION_DRAG = 1, APP_REGION_HOLD, APP_REGION_DROP };
 
 typedef struct {
-    bool   lights, bg, framed, zoomed;
+    bool   lights, bg, framed, zoomed, full;
     NSPoint light_at;
     float  rgb[3];
     NSRect frame;
@@ -114,7 +114,7 @@ static bool g_app_chrome_set;
 @property(nonatomic) uint64_t handle;
 @property(nonatomic, weak) NSWindow *window;
 @property(nonatomic) NSData *regions;
-@property(nonatomic) BOOL hasLights, laying, again, later, takesFiles;
+@property(nonatomic) BOOL hasLights, laying, again, later, takesFiles, fullOnShow;
 @property(nonatomic) NSPoint lightAt;
 @property(nonatomic) CGFloat gap;
 @property(nonatomic) NSArray<NSView *> *watched;
@@ -190,6 +190,18 @@ static bool g_app_chrome_set;
     [self performSelector:@selector(settled) withObject:nil afterDelay:0.3 inModes:@[NSRunLoopCommonModes]];
 }
 
+// A window that is to fill the screen goes there in the turn after it shows: AppKit shows a hidden one
+// when asked earlier.
+- (void)shown {
+    if (!self.fullOnShow || !self.window.visible) return;
+    self.fullOnShow = NO;
+    __weak UiAppWindow *weak = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSWindow *win = weak.window;
+        if (win && !(win.styleMask & NSWindowStyleMaskFullScreen)) [win toggleFullScreen:nil];
+    });
+}
+
 - (void)settled {
     NSWindow *win = self.window;
     if (!win) return;
@@ -241,12 +253,19 @@ static void app_apply_chrome(MacShell *s, const AppChrome *c) {
         [win setFrame:f display:NO];
         if (!seen) [win center];
         a.plain = win.frame;
-        if (c->zoomed && !win.isZoomed) [win zoom:nil];
+        if (c->full) {
+            a.fullOnShow = !(win.styleMask & NSWindowStyleMaskFullScreen);
+            [a shown];
+        } else if (c->zoomed && !win.isZoomed) {
+            [win zoom:nil];
+        }
     }
     a.hasLights = c->lights;
     a.lightAt = c->light_at;
     [a layLights];
 }
+
+static void app_window_shown(MacShell *s) { [s->app shown]; }
 
 static void app_window_opened(MacShell *s) {
     if (s->headless || s->is_panel || !g_app_chrome_set) return;
@@ -255,14 +274,14 @@ static void app_window_opened(MacShell *s) {
 }
 
 // `v`: whether there are lights, their x and y; whether there is a background, its sRGB; whether there
-// is a frame, its x, y, width and height, and whether it was zoomed.
+// is a frame, its x, y, width and height, and whether it was zoomed (1) or filled the screen (2).
 uint64_t blood_ui_set_window_chrome(uint64_t host, const float *v, uint64_t n) {
     if (!v || n != 13u || ![NSThread isMainThread]) return 0u;
     for (uint64_t i = 0; i < n; i++) if (!isfinite(v[i])) return 0u;
     AppChrome c = {
         .lights = v[0] != 0.0f, .light_at = { v[1], v[2] },
         .bg = v[3] != 0.0f, .rgb = { v[4], v[5], v[6] },
-        .framed = v[7] != 0.0f, .frame = { { v[8], v[9] }, { v[10], v[11] } }, .zoomed = v[12] != 0.0f,
+        .framed = v[7] != 0.0f, .frame = { { v[8], v[9] }, { v[10], v[11] } }, .zoomed = v[12] == 1.0f, .full = v[12] == 2.0f,
     };
     @autoreleasepool {
         if (host == 0u) {
@@ -502,11 +521,34 @@ static NSMenuItem *app_role_item(uint32_t role, NSMenu **edit) {
     return top;
 }
 
-// An item is its kind and flags (1 off, 2 checked), then for APP_ITEM its id, label, shortcut and badge,
-// for APP_SUBMENU its label and items.
+// Writes the badges with a color of their own into the titles, in a column after the longest one, as
+// MyGo does: the system's badge has no colors, and came with macOS 14. `badges`: an item, its text and color.
+static void app_color_badges(NSMenu *m, NSArray<NSArray *> *badges) {
+    if (badges.count == 0u) return;
+    NSDictionary *plain = @{ NSFontAttributeName: [NSFont menuFontOfSize:0.0] };
+    NSFont *digits = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightRegular];
+    CGFloat longest = 0.0, widest = 0.0;
+    for (NSMenuItem *item in m.itemArray) if (!item.separatorItem) longest = MAX(longest, [item.title sizeWithAttributes:plain].width);
+    for (NSArray *b in badges) widest = MAX(widest, [b[1] sizeWithAttributes:@{ NSFontAttributeName: digits }].width);
+    NSMutableParagraphStyle *column = [NSMutableParagraphStyle new];
+    column.tabStops = @[[[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentRight location:longest + 24.0 + widest options:@{}]];
+    for (NSArray *b in badges) {
+        NSMenuItem *item = b[0];
+        NSString *lead = [item.title stringByAppendingString:@"\t"];
+        NSMutableAttributedString *title = [[NSMutableAttributedString alloc] initWithString:[lead stringByAppendingString:b[1]] attributes:plain];
+        [title addAttribute:NSParagraphStyleAttributeName value:column range:NSMakeRange(0, title.length)];
+        [title addAttributes:@{ NSFontAttributeName: digits, NSBackgroundColorAttributeName: b[2], NSForegroundColorAttributeName: NSColor.whiteColor }
+            range:NSMakeRange(lead.length, title.length - lead.length)];
+        item.attributedTitle = title;
+    }
+}
+
+// An item is its kind and flags (1 off, 2 checked), then for APP_ITEM its id, label, shortcut, badge and
+// the badge's color (0xFFRRGGBB, or 0 for the system's own), for APP_SUBMENU its label and items.
 static NSMenu *app_take_menu(AppPacket *p, NSString *title, int depth, NSMenu **edit) {
     NSMenu *m = [[NSMenu alloc] initWithTitle:title];
     m.autoenablesItems = NO;
+    NSMutableArray<NSArray *> *colored = [NSMutableArray array];
     uint32_t n = app_take_u32(p);
     for (uint32_t i = 0; i < n && p->ok && depth < 8; i++) {
         uint32_t kind = app_take_u32(p), flags = app_take_u32(p);
@@ -519,11 +561,15 @@ static NSMenu *app_take_menu(AppPacket *p, NSString *title, int depth, NSMenu **
             item.submenu = app_take_menu(p, item.title, depth + 1, edit);
         } else if (kind == APP_ITEM) {
             NSString *ident = app_take_string(p), *label = app_take_string(p), *keys = app_take_string(p), *badge = app_take_string(p);
+            uint32_t color = app_take_u32(p);
             item = [[NSMenuItem alloc] initWithTitle:label action:@selector(pick:) keyEquivalent:@""];
             item.target = g_app_center;
             item.representedObject = ident;
             app_set_key(item, keys);
-            if (badge.length) {
+            if (badge.length && color != 0u) {
+                NSColor *ink = [NSColor colorWithSRGBRed:((color >> 16) & 255u) / 255.0 green:((color >> 8) & 255u) / 255.0 blue:(color & 255u) / 255.0 alpha:1.0];
+                [colored addObject:@[item, [NSString stringWithFormat:@"\u2002%@\u2002", badge], ink]];
+            } else if (badge.length) {
                 if (@available(macOS 14.0, *)) item.badge = [[NSMenuItemBadge alloc] initWithString:badge];
             }
         } else if (kind <= APP_ROLE_FULLSCREEN) {
@@ -536,6 +582,7 @@ static NSMenu *app_take_menu(AppPacket *p, NSString *title, int depth, NSMenu **
         if (flags & 2u) item.state = NSControlStateValueOn;
         [m addItem:item];
     }
+    app_color_badges(m, colored);
     return m;
 }
 

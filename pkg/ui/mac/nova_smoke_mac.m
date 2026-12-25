@@ -292,9 +292,9 @@ static bool next_app_event(uint32_t kind, AppEvent *out) {
 
 static void put_u32(NSMutableData *d, uint32_t x) { [d appendBytes:&x length:4]; }
 static void put_text(NSMutableData *d, const char *s) { put_u32(d, (uint32_t)strlen(s)); [d appendBytes:s length:strlen(s)]; }
-static void put_item(NSMutableData *d, const char *ident, const char *label, const char *keys, uint32_t flags) {
+static void put_item(NSMutableData *d, const char *ident, const char *label, const char *keys, uint32_t flags, const char *badge, uint32_t color) {
     put_u32(d, 0); put_u32(d, flags);
-    put_text(d, ident); put_text(d, label); put_text(d, keys); put_text(d, "");
+    put_text(d, ident); put_text(d, label); put_text(d, keys); put_text(d, badge); put_u32(d, color);
 }
 
 static ImageInst place(float kind, uint32_t tag, float x, float y, float w, float h) {
@@ -383,14 +383,18 @@ static bool check_app(const char *self_path) {
     put_u32(bar, 4);
     put_u32(bar, 3); put_u32(bar, 0);
     put_u32(bar, 2); put_u32(bar, 0); put_text(bar, "File"); put_u32(bar, 3);
-    put_item(bar, "file.new", "New", "cmd+n", 0);
+    put_item(bar, "file.new", "New", "cmd+n", 0, "", 0);
     put_u32(bar, 1); put_u32(bar, 0);
-    put_item(bar, "file.reopen", "Reopen", "cmd+shift+t", 2);
+    put_item(bar, "file.reopen", "Reopen", "cmd+shift+t", 2, "Active", 0xFF22C55Eu);
     put_u32(bar, 4); put_u32(bar, 0);
     put_u32(bar, 5); put_u32(bar, 0);
     CHECK(blood_ui_set_app_menu(bar.bytes, bar.length) == 1u, "menu");
     CHECK(blood_ui_set_app_menu(bar.bytes, bar.length - 9u) == 0u, "cut packet");
     CHECK(NSApp.mainMenu.itemArray.count == 4u && [NSApp.mainMenu.itemArray[1].submenu.itemArray[2] state] == NSControlStateValueOn, "menu items");
+    // A badge with a color is part of the title, which others can read without it.
+    NSMenuItem *colored = NSApp.mainMenu.itemArray[1].submenu.itemArray[2];
+    NSColor *ink = [colored.attributedTitle attribute:NSBackgroundColorAttributeName atIndex:colored.attributedTitle.length - 1 effectiveRange:NULL];
+    CHECK([colored.attributedTitle.string isEqualToString:@"Reopen\t\u2002Active\u2002"] && fabs(ink.greenComponent - 197.0 / 255.0) < 0.001, "colored badge: %s", colored.attributedTitle.string.UTF8String);
     for (int i = 0; i < 2; i++) {
         NSEvent *key = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
             modifierFlags:NSEventModifierFlagCommand | (i ? NSEventModifierFlagShift : 0) timestamp:0 windowNumber:win.windowNumber
@@ -722,6 +726,22 @@ static bool fullscreen_real(void) {
         CHECK(((win.styleMask & NSWindowStyleMaskFullScreen) != 0) == (to == 1), "full screen %s", to ? "on" : "off");
     }
     CHECK(NSEqualRects(win.frame, want), "back from full screen at %s, not %s", NSStringFromRect(win.frame).UTF8String, NSStringFromRect(want).UTF8String);
+    blood_ui_close(host);
+
+    // A window that filled the screen last time does so again once it shows, and goes back to its frame.
+    float chrome[13] = { 0, 0, 0, 0, 0, 0, 0, 1, (float)f.origin.x, (float)f.origin.y, 640, 420, 2 };
+    CHECK(blood_ui_set_window_chrome(0, chrome, 13) == 1u, "chrome");
+    host = open_hidden(500, 300);
+    win = window_of(host);
+    want = NSMakeRect(f.origin.x, f.origin.y, 640, 420);
+    for (double end = CACurrentMediaTime() + 0.5; CACurrentMediaTime() < end;) (void)resize_turn(host);
+    CHECK(!(win.styleMask & NSWindowStyleMaskFullScreen) && !win.visible && NSEqualRects(win.frame, want), "hidden: %s", NSStringFromRect(win.frame).UTF8String);
+    CHECK(blood_ui_set_visible(host, 1) == 1u, "show");
+    for (double end = CACurrentMediaTime() + 3.0; CACurrentMediaTime() < end;) (void)resize_turn(host);
+    CHECK((win.styleMask & NSWindowStyleMaskFullScreen) != 0, "opens in full screen");
+    [win toggleFullScreen:nil];
+    for (double end = CACurrentMediaTime() + 3.0; CACurrentMediaTime() < end;) (void)resize_turn(host);
+    CHECK(!(win.styleMask & NSWindowStyleMaskFullScreen) && NSEqualRects(win.frame, want), "left full screen to %s", NSStringFromRect(win.frame).UTF8String);
     blood_ui_close(host);
     printf("fullscreen=ok\n");
     return true;
