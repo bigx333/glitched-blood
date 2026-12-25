@@ -2,7 +2,8 @@
 namespace nova.sandbox
 
 /// boat.dev's sign-in. `Memo` keys: `token refused`, `no service`, `bad page`, `polls` (an answer for
-/// each question), `hold profile`, `hold poll`, `revoke fails`.
+/// each question), `hold profile`, `hold poll`, `revoke fails`, `slow` (renewing
+/// and revoking).
 priv layer BoatSignIn: Fake needs { Memo, std.sys.Clock } {
     fn answer(req: Req) -> Res {
         let body = body_text(req)
@@ -28,6 +29,7 @@ priv layer BoatSignIn: Fake needs { Memo, std.sys.Clock } {
             },
             "POST /api/boat/oauth2/revoke" => {
                 Memo.note("revoke $body")
+                if Memo.get("slow") == "yes" { std.sys.Clock.sleep(std.time.millis(200)) }
                 reply(if Memo.get("revoke fails") == "yes" { 502 } else { 200 }, "{}")
             },
             _ => reply(404, "{}"),
@@ -47,7 +49,7 @@ priv fn token_reply(grant: str, form: Vec<(str, str)>) -> Res needs { Memo, std.
         "refresh_token" => {
             let _ = Memo.bump("refreshes")
             if Memo.get("token refused") == "yes" { return reply(400, r#"{"error":"invalid_grant","error_description":"refresh token revoked"}"#) }
-            std.sys.Clock.sleep(std.time.millis(25))
+            std.sys.Clock.sleep(std.time.millis(if Memo.get("slow") == "yes" { 200 } else { 25 }))
             reply(200, r#"{"access_token":"boat_access_v2","refresh_token":"boat_refresh_v2","expires_in":7200}"#)
         },
         "urn:workos:agent-auth:grant-type:claim" => {
@@ -84,6 +86,8 @@ priv fn eventually(ready: () -> bool from { ready }) -> bool needs { std.sys.Clo
 priv fn renewed(creds: Map<str, str>) -> str needs { Sandboxes, Secrets, BoatAuth, Web, std.sys.Clock } {
     boat_bearer_token(fresh_creds(Limit {}, creds) catch { e => return "error: ${e.message}" })
 }
+
+priv fn renew_stored() needs { Sandboxes, Secrets, BoatAuth, Web, std.sys.Clock } { let _ = renewed(Secrets.get(.Boat) ?? Map.new()) }
 
 priv fn expire(creds: Map<str, str>, seconds: i64) -> Map<str, str> needs { std.sys.Clock } {
     let out = creds.clone()
@@ -300,6 +304,55 @@ test "sign-in: cancelling, running out of time and changing the address" {
                 client.insert(CRED_OAUTH_CLIENT_ID.clone(), "boat_stored_client")
                 Secrets.set(.Boat, client)?
                 assert (try BoatAuth.start(SignIn { mode: "claim" })) is .Err(e) && e.kind is .EmailRequired
+            }
+        }
+    }
+}
+
+test "sign-in: what boat.dev has done is recorded, though the caller has gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(WEB_HTTP), Web.Live, MemoryMemo, BoatSignIn, NotedEvents, Progress.None } {
+        let t = std.r#test.TempDir.with_prefix("nova-gone")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let server = tcp_server()?
+        defer close_server(server)
+        provide { Secrets.File(t.path().clone(), std.sys.EnvMap.empty()), Sandboxes.Live(test_options(t.path(), "")), BoatAuth.Live } {
+            scope {
+                let serving = fork { serve(server.raw) }
+                defer std.tasks.Task.cancel(move serving)
+                Memo.set("slow", "yes")
+                let old = expire(signed_in("boat_access_v1"), -60)
+                old.insert(CRED_REFRESH_TOKEN.clone(), "boat_refresh_v1")
+                old.insert(CRED_OAUTH_CLIENT_ID.clone(), "boat_client_123")
+                old.insert(CRED_BASE_URL.clone(), "${server.url}/api/v1")
+
+                // The old refresh token is dead by now, so losing the new one would end the sign-in.
+                Secrets.set(.Boat, old)?
+                let asked = scope {
+                    let renewing = fork { renew_stored() }
+                    let asked = eventually({ => times("refreshes") == 1 })
+                    std.tasks.Task.cancel(move renewing)
+                    asked
+                }
+                assert asked && cred(Secrets.get(.Boat)?, CRED_REFRESH_TOKEN) == "boat_refresh_v2" && renewed(Secrets.get(.Boat)?) == "boat_access_v2"
+
+                let told = scope {
+                    let leaving = fork { let _ = try BoatAuth.disconnect() }
+                    let told = eventually({ => noted("revoke token=boat_refresh_v2") == 1 })
+                    std.tasks.Task.cancel(move leaving)
+                    told
+                }
+                assert told && Secrets.status(.Boat).source == "none"
+
+                // Deleted credentials don't come back with the renewal that was under way.
+                Secrets.set(.Boat, old)?
+                let again = scope {
+                    let late = fork { renew_stored() }
+                    let again = eventually({ => times("refreshes") == 2 })
+                    let deleted = (try Sandboxes.delete_credentials(.Boat)) is .Ok(_)
+                    late.join_ok()
+                    again && deleted
+                }
+                assert again && Secrets.get(.Boat)?.is_empty()
             }
         }
     }
