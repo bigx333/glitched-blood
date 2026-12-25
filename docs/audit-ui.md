@@ -2,7 +2,7 @@
 
 What of the original's `internal/ui` (without `mobile`) and `cmd/nova/gui.go` has a counterpart here, what is missing or different, how much a user would notice, and which of its tests have no equivalent. Made on 25 December 2026 from the original at `3615bcc` and the port's files as they lay on disk at `6da4f5c`, other agents' uncommitted work included.
 
-Read a second time, function by function, on the same day at `acbad0f`: Settings, Drive, the pages for threads and issues, the panes, the terminal, the composer and Home. Their findings are rows 13 to 22. The browser with the agents' tools (`app/ui/browser`, `app/browse`, `app/browsermcp`, `app/webviews`, `app/annotate`) and the desktop around the window (`app/nova/desktop`) followed at `157ccec`: rows 23 to 30, then pull requests and automations at `c71badc`, where nothing is missing but what 14 and 15 say of all pages. Everything has been read now. Every row was done on `main` at `2781bd3`.
+Read a second time, function by function, on the same day at `acbad0f`: Settings, Drive, the pages for threads and issues, the panes, the terminal, the composer and Home. Their findings are rows 13 to 22. The browser with the agents' tools (`app/ui/browser`, `app/browse`, `app/browsermcp`, `app/webviews`, `app/annotate`) and the desktop around the window (`app/nova/desktop`) followed at `157ccec`: rows 23 to 30, then pull requests and automations at `c71badc`, where nothing is missing but what 14 and 15 say of all pages. Everything has been read now. Rows 1 to 30 were done on `main` at `2781bd3`; 31 came after.
 
 ## Result
 
@@ -40,6 +40,7 @@ Read a second time, function by function, on the same day at `acbad0f`: Settings
 | 28 | "Open in System Browser" does nothing, and says nothing, at a `file://` address. The original opens the file | rarely | `panes/preview.go:657` | `app/ui/browser` | done in 8040bc0: the button is off there and says why, as the system would open the file with any app |
 | 29 | The Edit menu lacks Paste and Match Style (⌥⇧⌘V), Delete, and Speech with Start and Stop Speaking. The View menu says "Enter Full Screen", also in full screen, where the original says "Toggle Full Screen" | rarely | MyGo's `menu.go:1001`, `:856` | `pkg/ui` | done in f87b597, tried in the VM. A click on Edit > Copy or Paste, which did nothing in the app's own fields, works with it |
 | 30 | The app makes its data folder readable by the user alone only when it creates it. The original sets that at every start | no | `gui.go:685` | `app/nova/desktop` | done in a007e9f |
+| 31 | What the keyboard has reached has no ring around it. MyGo rings everything that can have the focus, once a key brought it there. Here only switches and the color picker have a ring, in another color; buttons and rows take their look under the pointer instead, and what has none, such as the active window tab and its close button, shows nothing. Found by the rich text agent with real Tab presses | always, with the keyboard | MyGo's `ui/paint.go:1137` and `ui/focusring.go:180`; `theme/palette.go:582`, `:718` | `pkg/ui`, then `app/theme` | open |
 
 Different on purpose, or better than the original, and so no gaps:
 
@@ -125,7 +126,7 @@ Read on both sides; the same in both unless a row above says otherwise.
 ## What no picture shows
 
 - **Shortcuts:** the list, the default keys, rebinding and what is refused match. The clarify card's letters and digits, ⌘↵ for a permission, ⌘. to stop, Tab and Escape on a suggestion, the arrow keys on a pane's divider and in the image gallery are there. The Back and Forward keys: see 9.
-- **Focus:** the palette, renaming, the boat.dev sign-in and a question's dialog take the focus as they open, and a composer when its thread asks. `pkg/ui` keeps Tab inside a dialog. The order of Tab follows the order of the views in both. It was read, not walked through in the running app.
+- **Focus:** the palette, renaming, the boat.dev sign-in and a question's dialog take the focus as they open, and a composer when its thread asks. `pkg/ui` keeps Tab inside a dialog. The order of Tab follows the order of the views in both. It was read, not walked through in the running app, and so the reading missed row 31.
 - **Hover and pressed:** rows, tabs and buttons have both, from `app/theme`. Pointer shapes: see the list above.
 - **Empty and failed states:** all texts are there.
 - **Menus:** threads, Captains, projects, text selections, links and pane tabs have theirs. So do the window's tabs since 41840d4.
