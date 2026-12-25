@@ -2,7 +2,7 @@
 // screen's top left corner. It refuses to run on a real Mac.
 //   windows [PID]              the system's windows, front to back, and which app is in front
 //   click X Y [right|double]   down, up; says so if something else covers the app in front there
-//   drag X Y X2 Y2 [SECONDS]   in 20 steps, or over so long a time, to take pictures of it
+//   drag X Y X2 Y2 [SECONDS]   in 20 steps of 20 ms, or over so long a time: 0.1 for a flick, 3 to take pictures of it
 //   scroll X Y DY              positive shows what is further down
 //                              click, drag and scroll hold no keys, or those of a last word such as holding=Cmd+Shift
 //   key CHORD                  Cmd+Shift+P, Escape, Ctrl+Left
@@ -264,7 +264,7 @@ int main(int argc, char **argv) {
             CGPoint to = CGPointMake(a[2].doubleValue, a[3].doubleValue);
             mouse(kCGEventMouseMoved, p, kCGMouseButtonLeft, 0);
             mouse(kCGEventLeftMouseDown, p, kCGMouseButtonLeft, 1);
-            int steps = a.count > 4 ? MAX(20, (int)(a[4].doubleValue * 50)) : 20; // One takes 20 ms.
+            int steps = a.count > 4 ? MAX(3, (int)(a[4].doubleValue * 50)) : 20; // One takes 20 ms.
             for (int i = 1; i <= steps; i++) mouse(kCGEventLeftMouseDragged, CGPointMake(p.x + (to.x - p.x) * i / steps, p.y + (to.y - p.y) * i / steps), kCGMouseButtonLeft, 1);
             mouse(kCGEventLeftMouseUp, to, kCGMouseButtonLeft, 1);
         } else if ([cmd isEqualToString:@"scroll"] && a.count > 2) {
