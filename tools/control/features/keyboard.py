@@ -133,3 +133,16 @@ def writing_goes_on_after_a_right_click(j):
         j.until("Escape closes it", lambda: len(w.settle().nodes) <= had, limit=2.0)
         w.type(more)
         j.equal(f"and one writes on after the menu of {what}", text(), before + more)
+
+
+@journey("Menu bar and shortcuts", daemons=("ours",))
+def letters_around_a_shortcut_stay_in_order(j):
+    w = j.ui
+    value = lambda name: next((n.value for n in w.settle().nodes if n.role == "field" and n.label.startswith(name)), None)
+    w.press(j.COMPOSER)
+    w.type("abc")
+    w.key("Cmd+K", settle=False)
+    w.type("ghijkl")
+    j.equal("what comes after the shortcut is in the palette", value("Search threads"), "ghijkl")
+    w.key("Escape")
+    j.equal("and what came before in the composer", value("Ask anything"), "abc")

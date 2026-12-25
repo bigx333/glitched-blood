@@ -188,11 +188,20 @@ static NSData *ask_window(NSData *q) {
 
 void nova_drive_answer(const uint8_t *p, size_t n);
 
+// The system has one queue for letters and shortcuts, and its poll loop keeps what follows a pick from the menu
+// bar until the app has read it (`app_pick_waits` in pkg/ui/mac/app_mac.inc). Events posted here pass that by, so
+// they wait here: a shortcut for the letters before it, and the letters after it for the app to show what it did.
+static uint64_t turns, held_until;
+static void wait_for_turn(uint64_t turn) {
+    for (int i = 0; i < 2000 && __atomic_load_n(&turns, __ATOMIC_ACQUIRE) < turn; i++) usleep(500);
+}
+
 static NSData *handle(NSData *line) {
     static NSString *const OK = @"{\"ok\":true}";
     NSString *q = [[NSString alloc] initWithData:line encoding:NSUTF8StringEncoding] ?: @"";
     if ([q hasPrefix:@"ev "]) {
         long long kind = 0, mods = 0, a = 0, b = 0;
+        wait_for_turn(held_until);
         bool sent = sscanf(q.UTF8String, "ev %lld %lld %lld %lld", &kind, &mods, &a, &b) == 4
             && blood_ui_post_event(__atomic_load_n(&window_host, __ATOMIC_ACQUIRE), (uint64_t)kind, (uint64_t)mods, a, b) == 1;
         return [sent ? OK : @"{\"ok\":false,\"error\":\"the window took no event\"}" dataUsingEncoding:NSUTF8StringEncoding];
@@ -204,6 +213,7 @@ static NSData *handle(NSData *line) {
         if (sscanf(q.UTF8String, "menu %u %n", &mods, &at) == 1 && (NSUInteger)at < strlen(q.UTF8String)) {
             NSString *c = @(q.UTF8String + at);
             NSEventModifierFlags f = (mods & 1 ? NSEventModifierFlagCommand : 0) | (mods & 2 ? NSEventModifierFlagShift : 0) | (mods & 4 ? NSEventModifierFlagOption : 0) | (mods & 8 ? NSEventModifierFlagControl : 0);
+            wait_for_turn(__atomic_load_n(&turns, __ATOMIC_ACQUIRE) + 2);
             dispatch_sync(dispatch_get_main_queue(), ^{
                 NSString *typed = mods & 2 ? c.uppercaseString : c;
                 NSEvent *e = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:f timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:0 context:nil characters:typed charactersIgnoringModifiers:typed isARepeat:NO keyCode:0];
@@ -213,6 +223,7 @@ static NSData *handle(NSData *line) {
                     if ([top.submenu performKeyEquivalent:e]) { took = YES; break; }
                 }
             });
+            if (took) held_until = __atomic_load_n(&turns, __ATOMIC_ACQUIRE) + 4;
         }
         return [NSJSONSerialization dataWithJSONObject:@{ @"ok": @YES, @"took": @(took) } options:0 error:nil];
     }
@@ -435,6 +446,7 @@ static void tick(uint64_t host, bool busy) {
 }
 
 uint64_t nova_drive_turn(uint64_t host, uint32_t wait_ms) {
+    (void)__atomic_add_fetch(&turns, 1, __ATOMIC_RELEASE);
     @autoreleasepool {
         tick(host, wait_ms == 0);
         __atomic_store_n(&window_host, host, __ATOMIC_RELEASE);
