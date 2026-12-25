@@ -19,6 +19,12 @@ OURS is the gallery's output directory. OUT gets, per scene, one picture with th
 
 `dumps/<scene>.json` holds what each original scene shows: text lines with their x and baseline, accessible elements, and filled boxes. `original/dump.sh [outdir] [scene]` makes them again in about 20 seconds, from a scratch copy of the original and of MyGo with two files added.
 
+## Scenes `reference/desktop` lacks
+
+`original/rest.sh OUTDIR` draws the original's version of the gallery's own scenes in about three minutes: the shell, menus, tips, the editor, rich text, the browser, and Drive with too much in it. Home and New Tab come with their shaders. Compare with `nova.parity --ref OUTDIR OURS OUT`. The scenes are in `original/rest/`; to add one, give it the name it has in `app/gallery`.
+
+The ribbon's clock counts painted frames, so the scenes that show it set the phase the original's picture has (`ribbon_at` in `app/gallery/app_scenes.blood`).
+
 ## Shader effects
 
 The references were drawn without a GPU, so `nova.parity.effects` compares the live effects instead: the wind's field and glyphs, the aurora, dots, stars, wave, electricity, shimmer, effort ring, composer edge, usage rings and usage summaries, 165 pictures at fixed inputs and times, dark and light. It also compares every sample of the sounds.
