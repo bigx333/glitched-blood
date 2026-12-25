@@ -1,5 +1,5 @@
 """Settings, and what of them survives a restart."""
-import json, os, time
+import json, os, signal, time
 
 from journeys_runner import journey
 
@@ -104,10 +104,13 @@ def an_import_that_takes_long(j):
     j.shows(f"Long session {n - 1}, line 0.", limit=60)
     for i in range(n): w.press(f"key=row-claude:long-{i}/what/pick")
     w.press(f"button:Import Selected ({n})")
-    began = time.time()
+    daemon = j.run.state["daemon_pid"]
+    time.sleep(0.5)
+    os.kill(daemon, signal.SIGSTOP)  # so that it takes longer than the 15 s that used to end it, however fast the Mac is
+    try: time.sleep(16)
+    finally: os.kill(daemon, signal.SIGCONT)
+    j.check("after 16 s it is still under way", not w.has("Import complete") and not w.has("Import failed"))
     j.shows("Import complete", limit=240)
-    took = time.time() - began
-    j.check("it took longer than the 15 s that used to end it", took > 15, f"{took:.0f} s")
     j.check("nothing says that it failed", not w.has("Import failed"))
     j.equal("each session is one thread", len(j.run.sql("SELECT id FROM threads")), n)
     j.equal("with all its messages", j.run.sql("SELECT count(*) AS n FROM messages")[0]["n"], n * lines)
