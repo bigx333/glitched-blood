@@ -914,6 +914,45 @@ def compact(a):
 
 
 @part
+def long_card(a):
+    """A card with a command of 4,000 characters in the smallest window: scrolled to its end by the wheel, and answered
+    with a click (original bug 335)."""
+    long = "".join(f"echo step-{i:03} of-a-long-command && " for i in range(110)) + "echo the-very-end"
+    a.stop()
+    run("mkdir -p kept && ln -sf $PWD/fakes kept/claude && rm bin/claude && cat > bin/claude && chmod +x bin/claude", stdin=f"""#!/bin/sh
+{DIR}/kept/claude "$@" | sed -l 's/"command":"rm -rf build"/"command":"{long.replace("&", chr(92) + "&")}"/g'
+""")
+    a.start()
+    a.project()
+    x, y, w, h = a.box()
+    hand("drag", x + w - 1, y + h - 1, x + 300, y + 200, 0.6)
+    time.sleep(1)
+    x, y, w, h = a.box()
+    a.say(f"the smallest window is {w} x {h}")
+    a.check("the window is small", w <= 960 and h <= 680, a.box())
+    whole = lambda n: n and n.w > 20 and n.x >= x and n.x + n.w <= x + w and n.y >= y and n.y + n.h <= y + h
+    text = lambda: next((n for n in a.tree() if "echo step-000" in n.value or "echo step-000" in n.name), None)
+    for answer, says in (("Allow", "Permission: allow"), ("Deny", "Permission: deny")):
+        a.thread(f"[ask] {answer} it", answer=False)
+        a.one("Deny", "Button", limit=10)
+        time.sleep(0.6)
+        a.tree()
+        buttons = {n: next(iter(a.find(n, "Button")), None) for n in ("Deny", "Later", "Always allow", "Allow")}
+        a.check(f"{answer}: all four buttons are in view", all(whole(b) for b in buttons.values()), buttons)
+        before = text()
+        if not a.check(f"{answer}: the command is there", before): continue
+        a.shot(f"{answer}-top")
+        at = (before.x + before.w / 2, buttons["Allow"].y - 40)
+        hand("scroll", *at, 6000)
+        time.sleep(0.8)
+        a.shot(f"{answer}-end")
+        after = text()
+        a.check(f"{answer}: the wheel scrolls it to its end", after and after.y < before.y - 100 and after.y + after.h <= buttons["Allow"].y + 2, f"{before} then {after}")
+        a.click(answer)
+        a.shows(says, limit=10, called=f"{answer} by a click is taken")
+
+
+@part
 def every_day(a):
     """A permission, an edit, files, a pull request, Settings and quitting."""
     a.project()
