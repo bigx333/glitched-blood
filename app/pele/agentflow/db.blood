@@ -1,0 +1,731 @@
+/// Agent flows: what the parser collects.
+namespace nova.pele.agentflow
+
+/// agentflowDbOptions configure an agentflowDb. Upstream's log callback is never set by the
+/// diagram type, so it is left out.
+priv struct AgentflowDbOptions {
+    pub max_edges: f64 = 0.0
+    pub inherit_dir: bool = false
+    /// direction is "" when unset.
+    pub direction: str = ""
+    /// source is the text the parser sees, where errors are located with origin.
+    pub source: str = ""
+    pub origin: nova.pele.Origin = nova.pele.Origin {}
+}
+
+priv fn label_type(typ: str) -> str {
+    if typ == "string" || typ == "text" { return typ.clone() }
+    "markdown"
+}
+
+/// unquote is upstream's: substring(1, length - 1), which leaves a lone `"` as it is.
+priv fn unquote(text: str) -> str {
+    if text.len().to_i64() >= 2 && text.starts_with("\"") && text.ends_with("\"") {
+        return text[1..(text.len().to_i64() - 1).to_u64()].clone()
+    }
+    text.clone()
+}
+
+/// strip_prototype_keys drops `__proto__`, `constructor` and `prototype` keys at every level, so
+/// that a consumer merging metadata into its own objects cannot be made to pollute a
+/// prototype. The YAML reader nests at most 64 levels, so this may recurse.
+priv fn strip_prototype_keys(value: nova.pele.Value) -> nova.pele.Value {
+    match value {
+        .List(v) => {
+            let out: Vec<nova.pele.Value> = Vec.filled(v.len().to_i64().to_u64(), .Null)
+            for i in 0..v.len() {
+                let entry = v[i]
+                out[i] = strip_prototype_keys(entry)
+            }
+            return .List(out)
+        }
+        .Object(v) => {
+            let out = nova.pele.Object.new()
+            for key in v.keys() {
+                if key == "__proto__" || key == "constructor" || key == "prototype" { continue }
+                let entry = v.get_cloned(key) ?? .Null
+                out.set(key.clone(), strip_prototype_keys(entry))
+            }
+            return .Object(out)
+        }
+        _ => value.clone(),
+    }
+}
+
+/// is_block_scalar_line matches /:\s*[>|][\d+-]*\s*$/: every part is a run of characters the
+/// next cannot hold, so reading back from the end finds the one way it can match.
+priv fn is_block_scalar_line(code: str) -> bool {
+    let end = code.js_trim_end().len().to_i64()
+    while end > 0 && (code.byte((end - 1).to_u64()) >= '0' && code.byte((end - 1).to_u64()) <= '9' || code.byte((end - 1).to_u64()) == '+' || code.byte((end - 1).to_u64()) == '-') {
+        end -= 1
+    }
+    if end == 0 || code.byte((end - 1).to_u64()) != '>' && code.byte((end - 1).to_u64()) != '|' { return false }
+    let before = code[..(end - 1).to_u64()].clone().js_trim_end()
+    before.ends_with(":")
+}
+
+/// drop_trailing_comma is code.replace(/,([\t ]*)$/, '$1').
+priv fn drop_trailing_comma(code: str) -> str {
+    let end = code.len().to_i64()
+    while end > 0 && (code.byte((end - 1).to_u64()) == ' ' || code.byte((end - 1).to_u64()) == '\t') {
+        end -= 1
+    }
+    if end > 0 && code.byte((end - 1).to_u64()) == ',' {
+        return "${code[..(end - 1).to_u64()]}${code[end.to_u64()..]}"
+    }
+    code.clone()
+}
+
+/// indent_of is line.length - line.trimStart().length.
+priv fn indent_of(line: str) -> i64 { line.utf16_len() - line.js_trim_start().utf16_len() }
+
+/// strip_line_trailing_commas removes the comma that ends a line of a multi-line metadata body,
+/// which block YAML does not allow. Commas inside quoted scalars, flow collections and block
+/// scalars are content and stay. The scan reads bytes where upstream reads UTF-16 units: it
+/// only looks for ASCII, which neither encoding uses inside another character.
+priv fn strip_line_trailing_commas(body: str) -> str {
+    let in_single = false
+    let in_double = false
+    let flow_depth: i64 = 0
+    let block_scalar_indent: i64 = -1
+    let out: Vec<str> = []
+    for line in body.split("\n") {
+        if block_scalar_indent >= 0 {
+            if line.js_trim().is_empty() || indent_of(line) > block_scalar_indent {
+                out.push(line.clone())
+                continue
+            }
+            block_scalar_indent = -1
+        }
+        let comment_start: i64 = -1
+        let i: i64 = 0
+        while i < line.len().to_i64() && comment_start < 0 {
+            let ch = line.byte(i.to_u64())
+            if in_double {
+                if ch == '\\' {
+                    i += 1
+                } else if ch == '"' {
+                    in_double = false
+                }
+            } else if in_single {
+                if ch == '\'' { in_single = false }
+            } else if ch == '"' {
+                in_double = true
+            } else if ch == '\'' {
+                in_single = true
+            } else if ch == '#' && (i == 0 || line.byte((i - 1).to_u64()) == ' ' || line.byte((i - 1).to_u64()) == '\t') {
+                comment_start = i
+            } else if ch == '[' || ch == '{' {
+                flow_depth += 1
+            } else if ch == ']' || ch == '}' {
+                flow_depth = std.num.max<i64>(0, flow_depth - 1)
+            }
+            i += 1
+        }
+        if in_single || in_double || flow_depth > 0 {
+            out.push(line.clone())
+            continue
+        }
+        let code = line.clone()
+        let comment = ""
+        if comment_start >= 0 {
+            code = line[..comment_start.to_u64()].clone()
+            comment = line[comment_start.to_u64()..].clone()
+        }
+        if is_block_scalar_line(code) {
+            block_scalar_indent = indent_of(line)
+            out.push(line.clone())
+            continue
+        }
+        out.push("${drop_trailing_comma(code)}$comment")
+    }
+    nova.pele.join(out, "\n")
+}
+
+/// destruct_end_link reads a link token, which is ASCII once trimmed.
+priv fn destruct_end_link(raw: str) -> LinkInfo {
+    let text = raw.js_trim()
+    let line = text[..std.num.max<i64>(0, text.len().to_i64() - 1).to_u64()].clone()
+    let typ = "arrow_open"
+    if !text.is_empty() {
+        match text.byte((text.len().to_i64() - 1).to_u64()) {
+            'x' => { typ = "arrow_cross" }
+            '>' => { typ = "arrow_point" }
+            '-' | '.' => { line = text }
+            _ => {}
+        }
+    }
+    let stroke = "normal"
+    let length = (line.len().to_i64() - 1).to_f64()
+    let dots = line.count(".").to_i64()
+    if dots > 0 {
+        stroke = "dotted"
+        length = dots.to_f64()
+    }
+    LinkInfo { typ, stroke, length }
+}
+
+/// stringify is JSON.stringify for a YAML value.
+priv fn stringify(v: nova.pele.Value) -> str {
+    match v {
+        .Null => { return "null" }
+        .Bool(v) => { return "$v" }
+        .Num(v) => {
+            if v != v || v > 1.7976931348623157e+308 || v < -1.7976931348623157e+308 { return "null" }
+            return v.js()
+        }
+        .Str(v) => { return quote_json(v) }
+        .List(v) => {
+            let parts: Vec<str> = Vec.filled(v.len().to_i64().to_u64(), "")
+            for i in 0..v.len() {
+                let e = v[i]
+                parts[i] = stringify(e)
+            }
+            return "[${nova.pele.join(parts, ",")}]"
+        }
+        .Object(v) => {
+            let parts: Vec<str> = []
+            for k in v.keys() {
+                let e = v.get_cloned(k) ?? .Null
+                parts.push("${quote_json(k)}:${stringify(e)}")
+            }
+            return "{${nova.pele.join(parts, ",")}}"
+        }
+    }
+    "null"
+}
+
+priv fn hex_digit(u: u16) -> str { "0123456789abcdef"[u..u + 1].clone() }
+
+/// quote_json quotes s as JSON.stringify does, writing lone surrogates as escapes.
+priv fn quote_json(s: str) -> str {
+    let units = s.utf16()
+    let b: str = ""
+    b.push("\"")
+    let i: i64 = 0
+    while i < units.len().to_i64() {
+        let u = units[i.to_u64()]
+        if u == '"' {
+            b.push("\\\"")
+        } else if u == '\\' {
+            b.push("\\\\")
+        } else if u == 0x8 {
+            b.push("\\b")
+        } else if u == 0xc {
+            b.push("\\f")
+        } else if u == '\n' {
+            b.push("\\n")
+        } else if u == '\r' {
+            b.push("\\r")
+        } else if u == '\t' {
+            b.push("\\t")
+        } else if u < 0x20 {
+            b.push("\\u00${hex_digit(u >> 4)}${hex_digit(u & 15)}")
+        } else if u >= 0xd800 && u <= 0xdbff && i + 1 < units.len().to_i64() && units[(i + 1).to_u64()] >= 0xdc00 && units[(i + 1).to_u64()] <= 0xdfff {
+            b.push(nova.pele.from_utf16(units[i.to_u64()..(i + 2).to_u64()]))
+            i += 1
+        } else if u >= 0xd800 && u <= 0xdfff {
+            b.push("\\u${hex_digit(u >> 12)}${hex_digit(u >> 8 & 15)}${hex_digit(u >> 4 & 15)}${hex_digit(u & 15)}")
+        } else {
+            b.push(nova.pele.from_utf16(units[i.to_u64()..(i + 1).to_u64()]))
+        }
+        i += 1
+    }
+    b.push("\"")
+    b
+}
+
+/// agentflowDb is the agentflow model the parser builds. Upstream also records where each statement
+/// is, and what it finds odd about the diagram's meaning, for tools; no drawing shows either.
+pub struct AgentflowDb {
+    /// direction is "" when unset.
+    pub direction: str = ""
+    /// nodes are the vertices and the connectors.
+    pub nodes: Vec<AgentNode> = []
+    pub node_index: Map<str, i64> = Map.new()
+    pub edges: Vec<AgentEdge> = []
+    pub subgraphs: Vec<AgentSubgraph> = []
+    pub subgraph_index: Map<str, i64> = Map.new()
+    pub classes: Map<str, AgentClassDef> = Map.new()
+    pub tooltips: Map<str, str> = Map.new()
+    pub default_edge_style: Vec<str> = []
+    pub default_interpolate: str = ""
+    pub title: str = ""
+    pub acc_title: str = ""
+    pub acc_descr: str = ""
+    pub global_nodes: Set<str> = Set.new()
+    pub members: Set<str> = Set.new()
+    pub edge_index: Map<str, i64> = Map.new()
+    pub pair_count: Map<str, i64> = Map.new()
+    pub sub_count: i64 = 0
+    pub options: AgentflowDbOptions = AgentflowDbOptions {}
+}
+
+priv fn new_agentflow_db(options: AgentflowDbOptions) -> AgentflowDb {
+    AgentflowDb {
+        node_index: [],
+        subgraph_index: [],
+        classes: [],
+        tooltips: [],
+        global_nodes: [],
+        members: [],
+        edge_index: [],
+        pair_count: [],
+        options: options.clone(),
+    }
+}
+
+pub fn AgentflowDb.node_at(db: AgentflowDb, id: str) -> i64 {
+    if db.node_index.get_cloned(id) is .Some(i) { return i }
+    -1
+}
+
+pub fn AgentflowDb.edge_named(db: AgentflowDb, id: str) -> i64 {
+    if db.edge_index.get_cloned(id) is .Some(i) { return i }
+    -1
+}
+
+pub fn AgentflowDb.subgraph_at(db: AgentflowDb, id: str) -> i64 {
+    if db.subgraph_index.get_cloned(id) is .Some(i) { return i }
+    -1
+}
+
+pub fn AgentflowDb.is_connector(db: AgentflowDb, id: str) -> bool {
+    let i = db.node_at(id)
+    i >= 0 && db.nodes[i.to_u64()].is_connector
+}
+
+pub fn AgentflowDb.error_at(db: AgentflowDb, l: Loc) -> (i64, i64) {
+    let source = db.options.source.utf16()
+    let start: i64 = 0
+    for n in 1..l.first_line.to_u64() {
+        start = index_of(source, '\n', start) + 1
+    }
+    let (at, _) = nova.pele.locate(db.options.origin, source, start + l.first_column)
+    (at.line, at.column)
+}
+
+priv fn index_of(text: [u16], c: u16, from: i64) -> i64 {
+    for i in from..text.len().to_i64() {
+        if text[i.to_u64()] == c { return i }
+    }
+    -1
+}
+
+pub fn AgentflowDb.located(db: AgentflowDb, message: str, code: nova.pele.ErrorCode, l: Loc) fails { nova.pele.Error } {
+    let (line, column) = db.error_at(l)
+    let e = nova.pele.new_error(message, code)
+    e.kind = "agentflow"
+    e.line = line
+    e.column = column
+    fail e
+}
+
+pub fn AgentflowDb.metadata(db: AgentflowDb, id: str, source: str, l: Loc) -> nova.pele.Value fails { nova.pele.Error } {
+    let multiline = source.contains("\n")
+    let text = "{\n$source\n}"
+    if multiline { text = "$source\n" }
+    let parsed = nova.pele.yaml.parse(text) catch {
+        nova.pele.yaml.Bad { message } => db.metadata_again(id, source, l, message)?,
+    }
+    if parsed.is_null() { parsed = .Object(nova.pele.Object.new()) }
+    strip_prototype_keys(parsed)
+}
+
+/// Block YAML rejects the comma-separated style of the single-line form, so this tries once more
+/// without the commas.
+pub fn AgentflowDb.metadata_again(db: AgentflowDb, id: str, source: str, l: Loc, why: str) -> nova.pele.Value fails { nova.pele.Error } {
+    if source.contains("\n") {
+        let stripped = strip_line_trailing_commas(source)
+        if stripped != source && (try nova.pele.yaml.parse("$stripped\n")) is .Ok(v) { return v.clone() }
+    }
+    let (line, column) = db.error_at(l)
+    db.located("Metadata of \"$id\" is not valid YAML. $why ($line:$column)", .Syntax, l)?
+    .Null
+}
+
+/// add_vertex adds a vertex, or updates one. text is nil, and typ "", when not given.
+pub fn AgentflowDb.add_vertex(mut db: AgentflowDb, id: str, text: Option<FlowText>, typ: str) {
+    let _ = db.vertex(id, text, typ)
+}
+
+/// style_vertex adds to the style of a vertex, which may be new.
+pub fn AgentflowDb.style_vertex(mut db: AgentflowDb, id: str, style: [str]) {
+    let i = db.vertex(id, .None, "")
+    if i >= 0 { for x in style { db.nodes[i.to_u64()].styles.push(x.clone()) } }
+}
+
+/// vertex is the vertex of an id after what is given has been noted, or -1 when the id isn't one's.
+pub fn AgentflowDb.vertex(mut db: AgentflowDb, id: str, text: Option<FlowText>, typ: str) -> i64 {
+    if id.is_empty() || id.js_trim().is_empty() { return -1 }
+    // Mermaid reserves this id and creates no node for it.
+    if id == "connectors" || db.edge_named(id) >= 0 { return -1 }
+    let i = db.node_at(id)
+    let is_new = i < 0
+    if is_new {
+        i = db.nodes.len().to_i64()
+        db.node_index.insert(id.clone(), i)
+        db.nodes.push(AgentNode { id: id.clone(), label_type: "text" })
+    }
+    if text.is_some() {
+        db.nodes[i.to_u64()].label_type = (text ?? FlowText {}).typ.clone()
+        db.nodes[i.to_u64()].text = unquote((text ?? FlowText {}).text.js_trim())
+    } else if is_new {
+        db.nodes[i.to_u64()].text = id.clone()
+    }
+    if !typ.is_empty() { db.nodes[i.to_u64()].typ = typ.clone() }
+    i
+}
+
+/// add_metadata applies a metadata block to whatever has the id.
+pub fn AgentflowDb.add_metadata(mut db: AgentflowDb, id: str, metadata: str, at: Loc) fails { nova.pele.Error } {
+    if id.is_empty() || id.js_trim().is_empty() { return }
+    let doc = db.metadata(id, metadata, at)?
+    let found = doc.as_object()
+    let is_object = found.is_some()
+    let fields = found ?? nova.pele.Object {}
+    let authored = ""
+    let has_authored = false
+    if is_object {
+        let (next_0, next_1) = get_string(fields, "shape")
+        authored = next_0
+        has_authored = next_1
+    }
+    let has_doc = doc.truthy()
+    let sg = db.subgraph_at(id)
+    if sg >= 0 && has_doc {
+        let found = fields.get_cloned("view")
+        let ok = found.is_some()
+        let shown = found ?? .Null
+        if is_object && ok { db.subgraphs[sg.to_u64()].is_collapsed = shown is .Str("collapsed") }
+        return
+    }
+    if db.is_connector(id) && has_doc { return }
+    if id == "connectors" { return }
+    let e = db.edge_named(id)
+    if e >= 0 {
+        let found = fields.get_cloned("curve")
+        let given = found.is_some()
+        let curve = found ?? .Null
+        if is_object && given {
+            let (name, ok) = get_string(fields, "curve")
+            db.edges[e.to_u64()].interpolate = name
+            db.edges[e.to_u64()].has_other_curve = !ok && curve.truthy()
+        }
+        return
+    }
+    let i = db.vertex(id, .None, "")
+    if i < 0 || !has_doc || !is_object { return }
+    let shape_value = fields.get_cloned("shape") ?? .Null
+    if shape_value.truthy() || has_authored && !authored.is_empty() {
+        if !has_authored { db.located("No such shape: ${stringify(shape_value)}.", .Semantic, at)? }
+        if nova.pele.changes_when_lowered(authored) || authored.contains("_") {
+            db.located("No such shape: $authored. Shape names should be lowercase.", .Semantic, at)?
+        }
+        let shape = resolve_shape_alias(authored)
+        if !is_valid_shape(shape) { db.located("No such shape: $shape.", .Semantic, at)? }
+        db.nodes[i.to_u64()].typ = shape
+    }
+    let label = fields.get_cloned("label") ?? .Null
+    if label.truthy() {
+        db.nodes[i.to_u64()].text = label.js()
+        let (kind, _) = get_string(fields, "labelType")
+        db.nodes[i.to_u64()].label_type = label_type(kind)
+    }
+}
+
+priv fn get_string(obj: nova.pele.Object, key: str) -> (str, bool) {
+    let v = obj.get_cloned(key) ?? .Null
+    let found = v.as_str()
+    let ok = found.is_some()
+    let s = found ?? ""
+    (s, ok)
+}
+
+pub fn AgentflowDb.add_single_link(mut db: AgentflowDb, start: str, end: str, info: LinkInfo, id: str) fails { nova.pele.Error } {
+    let edge = AgentEdge {
+        start: start.clone(),
+        end: end.clone(),
+        label_type: "text",
+        interpolate: db.default_interpolate.clone(),
+    }
+    if info.text.is_some() {
+        edge.text = unquote((info.text ?? FlowText {}).text.js_trim())
+        edge.label_type = (info.text ?? FlowText {}).typ.clone()
+    }
+    edge.typ = info.typ.clone()
+    edge.stroke = info.stroke.clone()
+    edge.length = info.length.minimum(10.0)
+    let pair = "$start\u{0}$end"
+    let existing = db.pair_count.get_cloned(pair) ?? 0
+    if !id.is_empty() && db.edge_named(id) < 0 {
+        edge.id = id.clone()
+    } else {
+        let n: i64 = 0
+        if existing != 0 { n = existing + 1 }
+        edge.id = "L_${start}_${end}_$n"
+    }
+    let limit = db.options.max_edges
+    if db.edges.len().to_i64().to_f64() >= limit {
+        let e = nova.pele.new_error("Edge limit exceeded. The limit is ${limit.js()}.", .Limit)
+        e.kind = "agentflow"
+        fail e
+    }
+    if db.edge_named(edge.id) < 0 { db.edge_index.insert(edge.id.clone(), db.edges.len().to_i64()) }
+    db.edges.push(edge)
+    db.pair_count.insert(pair, existing + 1)
+}
+
+/// add_link adds an edge from each of starts to each of ends.
+pub fn AgentflowDb.add_link(mut db: AgentflowDb, starts: [str], ends: [str], info: LinkInfo) fails { nova.pele.Error } {
+    let id = info.id.replace_first("@", "")
+    let last_start = starts[(starts.len().to_i64() - 1).to_u64()].clone()
+    let first_end = ends[0].clone()
+    for start in starts {
+        for end in ends {
+            let edge_id = ""
+            if start == last_start && end == first_end { edge_id = id.clone() }
+            db.add_single_link(start, end, info, edge_id)?
+        }
+    }
+}
+
+pub fn AgentflowDb.update_link_interpolate(mut db: AgentflowDb, positions: [str], interpolate: str) fails { nova.pele.Error } {
+    for pos in positions {
+        if pos == "default" {
+            db.default_interpolate = interpolate.clone()
+        } else {
+            let e = db.edge_at(pos)?
+            db.edges[e.to_u64()].interpolate = interpolate.clone()
+            db.edges[e.to_u64()].has_other_curve = false
+        }
+    }
+}
+
+pub fn AgentflowDb.update_link(mut db: AgentflowDb, positions: [str], given: [str]) fails { nova.pele.Error } {
+    // Upstream gives every edge the one array, and adds fill:none to it at the first edge.
+    let style = given.to_vec()
+    let styled: Vec<i64> = []
+    for pos in positions {
+        if pos == "default" {
+            db.default_edge_style = style.clone()
+            continue
+        }
+        styled.push(db.edge_at(pos)?)
+        let has_fill = false
+        for s in style {
+            if s.starts_with("fill") { has_fill = true }
+        }
+        if !style.is_empty() && !has_fill { style.push("fill:none") }
+        for e in styled {
+            db.edges[e.to_u64()].style = style.clone()
+        }
+    }
+}
+
+pub fn AgentflowDb.edge_at(db: AgentflowDb, pos: str) -> i64 fails { nova.pele.Error } {
+    let i = nova.pele.parse_number(pos)
+    if !(i >= 0.0 && i < db.edges.len().to_i64().to_f64() && i == i.trunc()) {
+        let e = nova.pele.new_error("The index $pos for linkStyle is out of bounds. Valid indices for linkStyle are between 0 and ${db.edges.len().to_i64() - 1}. (Help: Ensure that the index is within the range of existing edges.)", .Semantic)
+        e.kind = "agentflow"
+        fail e
+    }
+    i.to_i64()
+}
+
+pub fn AgentflowDb.add_class(mut db: AgentflowDb, ids: str, styles: [str]) {
+    let joined = nova.pele.join(styles, ",")
+    joined = joined.replace("\\,", "§§§")
+    joined = joined.replace(",", ";")
+    joined = joined.replace("§§§", ",")
+    let style = joined.split(";")
+    for id in ids.split(",") {
+        let class_node = db.classes.get_cloned(id) ?? AgentClassDef {}
+        for s in style {
+            if s.contains("color") { class_node.text_styles.push(s.replace_first("fill", "bgFill")) }
+            class_node.styles.push(s.clone())
+        }
+        db.classes.insert(id.clone(), class_node)
+    }
+}
+
+pub fn AgentflowDb.set_direction(mut db: AgentflowDb, dir: str) {
+    let d = dir.js_trim()
+    if d.contains("<") { d = "RL" }
+    if d.contains("^") { d = "BT" }
+    if d.contains(">") { d = "LR" }
+    if d.contains("v") { d = "TB" }
+    if d == "TD" { d = "TB" }
+    db.direction = d
+}
+
+pub fn AgentflowDb.set_class(mut db: AgentflowDb, ids: str, class_name: str) {
+    for id in ids.split(",") {
+        let v = db.node_at(id)
+        if v >= 0 { db.nodes[v.to_u64()].classes.push(class_name.clone()) }
+        let e = db.edge_named(id)
+        if e >= 0 { db.edges[e.to_u64()].classes.push(class_name.clone()) }
+        let sg = db.subgraph_at(id)
+        if sg >= 0 { db.subgraphs[sg.to_u64()].classes.push(class_name.clone()) }
+    }
+}
+
+pub fn AgentflowDb.set_tooltip(mut db: AgentflowDb, ids: str, tooltip: str) {
+    for id in ids.split(",") {
+        db.tooltips.insert(id.clone(), tooltip.clone())
+    }
+}
+
+/// set_link links the nodes ids to link. target is nil when not given.
+pub fn AgentflowDb.set_link(mut db: AgentflowDb, ids: str, link: str, target: Option<str>) {
+    let url = link.js_trim()
+    for id in ids.split(",") {
+        let v = db.node_at(id)
+        if v >= 0 {
+            db.nodes[v.to_u64()].link = .None
+            if !url.is_empty() {
+                let safe = nova.pele.safe_url(url)
+                db.nodes[v.to_u64()].link = .Some(safe)
+            }
+            db.nodes[v.to_u64()].link_target = target.clone()
+        }
+    }
+    db.set_class(ids, "clickable")
+}
+
+/// set_click_event marks the nodes clickable. Callbacks are never executed, as in Mermaid's
+/// strict mode.
+pub fn AgentflowDb.set_click_event(mut db: AgentflowDb, ids: str) { db.set_class(ids, "clickable") }
+
+pub fn AgentflowDb.set_acc_title(mut db: AgentflowDb, text: str) { db.acc_title = text.js_trim_start() }
+
+pub fn AgentflowDb.set_acc_description(mut db: AgentflowDb, text: str) {
+    db.acc_descr = nova.pele.collapse_indented_breaks(text)
+}
+
+/// add_sub_graph adds a flow and returns its id. idText and titleText are nil when not given;
+/// the parser never passes the one object as both, as Mermaid's flowchart can.
+pub fn AgentflowDb.add_sub_graph(mut db: AgentflowDb, id_text: Option<FlowText>, list: [DocItem], title_text: Option<FlowText>) -> str {
+    let id = ""
+    if id_text.is_some() { id = (id_text ?? FlowText {}).text.js_trim() }
+    let title = ""
+    if title_text.is_some() { title = (title_text ?? FlowText {}).text.clone() }
+    let seen: Set<str> = []
+    let node_list: Vec<str> = []
+    let dir = ""
+    for entry in list {
+        if !entry.dir.is_empty() {
+            dir = entry.dir.clone()
+            continue
+        }
+        for item in entry.ids {
+            if !item.js_trim().is_empty() && !seen.contains(item) {
+                let _ = seen.insert(item.clone())
+                node_list.push(item.clone())
+            }
+        }
+    }
+    if dir.is_empty() && db.options.inherit_dir {
+        dir = db.direction.clone()
+        if dir.is_empty() { dir = db.options.direction.clone() }
+    }
+    if id_text.is_none() { id = "subGraph${db.sub_count}" }
+    db.sub_count += 1
+    // A flow never contains itself, a globally scoped node, or a node another flow already holds.
+    let nodes: Vec<str> = []
+    for node_id in node_list {
+        if node_id != id && !db.global_nodes.contains(node_id) && !db.members.contains(node_id) {
+            nodes.push(node_id.clone())
+        }
+    }
+    for node_id in nodes {
+        let _ = db.members.insert(node_id.clone())
+    }
+    let known = db.subgraph_at(id)
+    if known >= 0 {
+        // A repeated id adds its members to the first flow; its title and direction win.
+        for x in nodes { db.subgraphs[known.to_u64()].nodes.push(x.clone()) }
+        let t = title.js_trim()
+        if !t.is_empty() { db.subgraphs[known.to_u64()].title = t }
+        if !dir.is_empty() { db.subgraphs[known.to_u64()].dir = dir.clone() }
+        return id.clone()
+    }
+    let kind = "markdown"
+    if title_text.is_some() { kind = (title_text ?? FlowText {}).typ.clone() }
+    db.subgraph_index.insert(id.clone(), db.subgraphs.len().to_i64())
+    db.subgraphs.push(AgentSubgraph { id: id.clone(), nodes, title: title.js_trim(), classes: [], dir, label_type: kind })
+    id
+}
+
+/// add_global keeps every node named inside a `global` block out of the flows that mention it.
+pub fn AgentflowDb.add_global(mut db: AgentflowDb, list: [DocItem]) {
+    let release = false
+    for entry in list {
+        for item in entry.ids {
+            let id = item.js_trim()
+            if id.is_empty() { continue }
+            let _ = db.global_nodes.insert(id.clone())
+            if db.members.contains(id) {
+                let _ = db.members.remove(id)
+                release = true
+            }
+        }
+    }
+    if !release { return }
+    for i in 0..db.subgraphs.len() {
+        let kept: Vec<str> = []
+        for node_id in db.subgraphs[i].nodes {
+            if !db.global_nodes.contains(node_id) { kept.push(node_id.clone()) }
+        }
+        db.subgraphs[i].nodes = kept
+    }
+}
+
+pub fn AgentflowDb.add_connector(mut db: AgentflowDb, text_obj: Option<FlowText>, title_obj: Option<FlowText>) -> str {
+    if text_obj.is_none() { return "" }
+    let id = (text_obj ?? FlowText {}).text.js_trim()
+    if id.is_empty() { return "" }
+    let title = ""
+    if title_obj.is_some() { title = (title_obj ?? FlowText {}).text.js_trim() }
+    let i = db.node_at(id)
+    if i < 0 || !db.nodes[i.to_u64()].is_connector {
+        let created = AgentNode { id: id.clone(), label_type: "text", is_connector: true, text: id.clone() }
+        if !title.is_empty() { created.text = title.clone() }
+        if i < 0 {
+            db.node_index.insert(id.clone(), db.nodes.len().to_i64())
+            db.nodes.push(created.clone())
+        } else {
+            db.nodes[i.to_u64()] = created
+        }
+    } else if !title.is_empty() {
+        db.nodes[i.to_u64()].text = title
+    }
+    id
+}
+
+/// destruct_link reads a link, end and the start of a split one, or "" for start.
+pub fn AgentflowDb.destruct_link(db: AgentflowDb, end: str, start: str) -> LinkInfo {
+    let info = destruct_end_link(end)
+    if !start.is_empty() {
+        // The first half of a split arrow only says whether the line is dotted.
+        let stroke = "normal"
+        if start.contains(".") { stroke = "dotted" }
+        if stroke != info.stroke { return LinkInfo { typ: "INVALID", stroke: "INVALID" } }
+    }
+    info
+}
+
+priv fn vertex_kind(shape: str) -> str {
+    match shape {
+        "subroutine" | "subprocess" | "subproc" | "framed-rectangle" | "tool" => { return "tool" }
+        _ => {}
+    }
+    match resolve_shape_alias(shape) {
+        "hexagon" | "hex" => { return "action" }
+        "lean-right" | "lean_right" => { return "input" }
+        "lin-doc" | "lined-document" => { return "refdoc" }
+        "diamond" => { return "decision" }
+        _ => {}
+    }
+    "task"
+}

@@ -51,7 +51,7 @@ setup)
     cp -R "$module" "$scratch/$copy"
     chmod -R u+w "$scratch/$copy"
   done
-  (cd "$scratch/go" && patch -s -p1 < "$here/pele-go.patch" && mkdir -p cmd && cp -R "$here/draft" cmd/draft)
+  (cd "$scratch/go" && cat "$here"/pele-go*.patch | patch -s -p1 -E && mkdir -p cmd && cp -R "$here/draft" cmd/draft)
   # The published module lacks the recorded answers of the TypeScript library, which the exporter doesn't need.
   (cd "$scratch/oracle" && cp "$here/export_test.go" . &&
     perl -pi -e 's/if _, err := os.Stat\(shardPath\(typ\)\); !ok \|\| err != nil/if !ok/' parity_test.go) ;;
