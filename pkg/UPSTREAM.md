@@ -226,6 +226,11 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - New: `ui/access_role.blood` (`View.role`, `View.splitter`), `ui/mac/a11y_role_mac.inc`, `ui/mac/a11y_table_mac.inc` (tables, their cells' places, headers and order), `ui/access_role_tests.blood`. The role travels in `A11yNode.reserved`; Linux keeps the role of what the node is made of.
 - Hook: `Mark.reads` in `ui/view.blood` and `ui/slab/memo.blood`; `build` and `speak` in `ui/a11y.blood`; `asBits` in `ui/mac/a11y_mac.m`. `View.skip_bare_groups` leaves boxes out that only place things (`Decl.skips_groups`, in `build`). VoiceOver's increment and decrement of a splitter or slider come as arrow keys, by `on_a11y_action` in `ui/mac/shell_mac.m`.
 
+### ui: the ring around what the keyboard has reached
+
+- New: `ui/focus_ring.blood` (`View.focus_ring`), `ui/focus_ring_tests.blood`. As in MyGo, every control that Tab or its own keys brought the focus to has a ring, without asking for one by `Style.focus_for`, and a control with the focus no longer looks pressed; fields still do. Without the call everything is upstream's.
+- Hook: `Decl.ring` and `Shown.ring` in `ui/slab/slab.blood`; `Ephemera.by_keys` in `ui/routing/ephemera.blood`, set in `ui/step.blood` where Tab, Enter, Space or a handled key uses a control and taken back by a press; `ring_wanted` and `settle_ring` in `ui/routing/projection.blood`; `ring_corner` and the ring's size in `ui/gpu/encode.blood`.
+
 ### ui: smaller additions
 
 - `ui/selection_color.blood` (`View.selection_color`): the colour of selected text in fields, fixed in upstream's `ui/slab/field.blood`. `Decl.selection` in `ui/slab/slab.blood`.
