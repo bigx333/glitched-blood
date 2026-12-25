@@ -111,6 +111,15 @@ class Journey:
         while last() != status and time.time() < end: time.sleep(0.05)
         return self.equal(f"the run is stored as {status}", last(), status)
 
+    def add_project(self, repo):
+        """Adds a folder through the dialog and the file panel, and gives its row."""
+        self.run.ui.pick(repo)
+        self.ui.press("button:Choose Folder…")
+        self.ui.wait(repo)
+        self.ui.press(next(n for n in self.ui.settle().nodes if n.role == "button" and "Add Project" in n.label and not n.label.startswith("Close")))
+        rows = self.until("the project is stored", lambda: self.run.sql("SELECT * FROM projects WHERE root_path = ?", repo))
+        return rows and rows[0]
+
     def restart(self):
         self.run.stop_gui()
         self.run.start_gui()

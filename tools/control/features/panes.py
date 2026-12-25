@@ -7,11 +7,8 @@ def pane(j, name): j.ui.press(next(n for n in j.ui.tree().find("button:" + name)
 
 def in_project(j, text):
     repo = j.run.seed_repo("verify-sample")
-    j.run.ui.pick(repo)
     j.ui.press("button:Add a project")
-    j.ui.press("button:~Choose")
-    j.ui.press("button:~Add Project")
-    j.until("the project is stored", lambda: j.run.sql("SELECT id FROM projects WHERE root_path = ?", repo))
+    j.add_project(repo)
     j.shows("verify-sample")
     t = j.thread(text)
     j.turn(t["id"])

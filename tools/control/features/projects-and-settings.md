@@ -18,7 +18,7 @@ A user adds a folder as a project, starts threads in it, and changes settings th
 
 Preconditions: a run on Home, and `REPO="$(control-nova seed-repo verify-sample)"`.
 
-- **Add.** `ui pick "$REPO"`, `ui press "button:Add a project"`, `ui press "button:~Choose"`, `ui press "button:~Add Project"`. `sql "SELECT name, root_path, default_branch FROM projects"` has it with `main`.
+- **Add.** `ui pick "$REPO"`, `ui press "button:Add a project"`, `ui press "button:Choose Folder…"`, then the button that confirms (`Close Add Project` is another). `sql "SELECT name, root_path, default_branch FROM projects"` has it with `main`.
 - **Change.** `ui press "button:Settings (⌘,)"`, `ui press "switch:Toggle Suggest next prompt"`, `ui press button:Appearance`, `ui press button:Light`.
 - **Restart.** `control-nova restart`. The switch is still off and the window light.
 - **Proof.** `journeys.py add_a_project settings_survive_a_restart every_settings_page_opens`
