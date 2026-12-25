@@ -4,6 +4,8 @@
 # With the second word only that half. Everything is in /tmp/nova-port/control/COMMIT.
 # Then: tools/control/vm/check.py BUNDLE --fakes FAKES
 set -u; R=$(cd "$(dirname "$0")/../.." && pwd -P); C=$(git -C "$R" rev-parse --short "$1") || exit 1
+# The clone builds with its own tools/blood. Older ones let several release builds run at once, of 18 GB each.
+git -C "$R" merge-base --is-ancestor e1a6df9 "$C" || { echo "$C is from before e1a6df9, when tools/blood learned to build one at a time"; exit 1; }
 O=/tmp/nova-port/control/$C F=/tmp/nova-port/control/$C/src half=${2:-}
 export BLOOD_DB=$O/store MACOSX_DEPLOYMENT_TARGET=13.0 NOVA_CONTROL_BIN=$O/bin PYTHONDONTWRITEBYTECODE=1
 one() { # The compiler only warns when it takes another folder's code.
