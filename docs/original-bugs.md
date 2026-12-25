@@ -938,3 +938,87 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Fix:** a notice with the reason.
 - **Test:** "earlier messages that don't come say why, and can be asked for again" in `app/ui/thread/timeline_tests.blood`
 - **Status:** 56a8db9
+
+## Found by reading the composer line by line
+
+Read in the original's code. The tests showed 160 to 166, 168 and 169 in the port, which had copied them; none was tried in the original's running app.
+
+### 110. Compact doesn't compact anything
+- **Where:** `CompactThread` in `internal/daemon/orchestrator/engine.go:1903`; in the port `compact_held` in `app/orchestrator/threads.blood:65`.
+- **What happens:** the Compact button and `/compact` store a message "Context compacted" and divide the thread's `usedTokens` by three. The agent isn't asked to do anything: its conversation is as long as before, the next turn costs as much, and the meter shows a third until the next turn's usage arrives.
+- **Fix:** send the provider's own `/compact` in the thread's session, as the silent compaction of idle threads does (`idle_compact.go:539`), and take the usage from its answer. Say so where a provider has none (`ErrCompactDeclined`).
+- **Repeat:** a thread with some turns; note the usage, press Compact, send "hi" and compare the usage after that turn.
+- **Status:** open: found by reading, on both sides
+
+### 160. A message the hub doesn't take is gone
+- **Where:** `sendThreadMessage` in `internal/ui/thread/timeline.go:3540`: only `if boat { st.SaveUnsentMessage(…) }` keeps the text.
+- **What happens:** the draft is emptied as the message is sent. If the call fails, for an error of the hub, a dropped connection or after 20 seconds, the message is taken out of the chat and a toast says "Failed to send message". Unless the thread's machine is a boat.dev one, its text, files and linked threads are lost.
+- **Fix:** save it for every thread, as for boat.dev machines; the composer brings it back once it is empty. After a timeout the hub may have the message all the same, so look before sending it again.
+- **Repeat:** stop the daemon with `kill -STOP`, send a long message, wait 20 seconds.
+- **Test:** "a message the hub doesn't take comes back into the draft (160)" in `app/ui/composer/faults_tests.blood`
+- **Status:** efef983
+
+### 161. A question's card turns into another one while it is read
+- **Where:** `activeTakeover` in `internal/ui/thread/takeovers.go:42` and `ActiveIndex`: the card that shows is kept as its place in the list.
+- **What happens:** with several requests waiting, one that is settled elsewhere or withdrawn moves the others up, and the card in view changes to the next one, also while an answer is being typed.
+- **Fix:** keep the request's ID, and go by its place only once it is gone.
+- **Repeat:** three requests wait in a thread, the second shows; answer the first in another window.
+- **Test:** "a card stays while another request goes (161)" in `app/ui/composer/faults_tests.blood`
+- **Status:** efef983
+
+### 162. What the hub refuses shows as done
+- **Where:** calls whose error nobody looks at (`runBackend(…, nil)`): `resolveRuntimeRequest` in `internal/ui/thread/takeovers.go:1025`, `stopActiveRun` and `compactThread` in `timeline.go:361` and `:372`, `cancelQueuedMessage` in `composer.go:1075`, `selectMode` in `access_fx.go:396`.
+- **What happens:** each shows its result before the hub has answered, and a failure changes nothing. The agent waits for an answer that the user thinks was given; a thread looks stopped while its agent works on; the chat says "Context compacted" though it wasn't; a cancelled message is sent later; the composer shows "Ask for approval" while the run still has full access.
+- **Fix:** take it back when the call fails, and say so. Don't quote the error of an answer: it can hold a credential.
+- **Repeat:** as in 160, with each of the five.
+- **Test:** the three tests with (162) in `app/ui/composer/faults_tests.blood`
+- **Status:** efef983
+
+### 163. Without a project, `@` offers another project's files
+- **Where:** the end of `composerWorkspaceRoot` in `internal/ui/thread/composer.go:2238`, which falls back to `st.Projects[0]`.
+- **What happens:** on Home with "No project (Scratch)", or in a thread without a folder, `@` lists the files of the first project in the sidebar, maybe one of another machine. The agent can't find what is mentioned then. A path typed for an attachment is looked for there too.
+- **Fix:** no folder without a project.
+- **Test:** "files are looked for on the thread's machine, and nowhere without a project (163, 164)" in `app/ui/composer/faults_tests.blood`
+- **Status:** efef983
+
+### 164. `@` looks for files on the wrong machine
+- **Where:** `ensureMentionSearch` in `internal/ui/thread/composer.go:2659` calls `search.files` without `hostId`, and keeps the answers by folder alone.
+- **What happens:** in a thread on another machine the hub looks in its own folder of that path. It finds nothing, or offers files of another checkout.
+- **Fix:** send the host's ID, as `git.branches` does, and keep the answers by machine and folder. Don't ask a machine that sleeps.
+- **Test:** as 163
+- **Status:** efef983
+
+### 165. `/plan` in a Captain promises what isn't so
+- **Where:** `case "/plan"` in `internal/ui/thread/composer.go:2983`; `sendThreadMessage` sends full access for every Captain.
+- **What happens:** "Plan mode enabled. Agent will operate read-only until switched back." The Captain's next message goes out with full access as always.
+- **Fix:** don't offer it there, and say why when it is typed.
+- **Test:** "a Captain has no plan mode to promise (165)" in `app/ui/composer/faults_tests.blood`
+- **Status:** efef983
+
+### 166. A skill without a text is named twice
+- **Where:** `availableSlashCommands` in `internal/ui/thread/composer.go:2820` fills an empty description with "Apply skill X", which `formatSkillPrompt` (`:2862`) puts after "Apply skill X: ".
+- **What happens:** the prompt reads "Apply skill Deploy: Apply skill Deploy".
+- **Fix:** pass the skill's own description.
+- **Test:** "a skill without a text of its own is named once (166)" in `app/ui/composer/faults_tests.blood`
+- **Status:** efef983
+
+### 167. Plan mode on Home ends by itself
+- **Where:** `case "/plan"` in `internal/ui/thread/composer.go:2983` doesn't set `UserPickedPerm`; `computeComposerDefaults` (`:654`) then puts back the default permissions.
+- **What happens:** after `/plan` on Home, the next change of projects, providers or preferences, or an answer of the hub, sets the permissions back without a word. The thread then starts with them, full access too, where the user asked for a plan.
+- **Fix:** `cs.UserPickedPerm = true` in `/plan`, as `selectMode` does.
+- **Test:** "Home starts from the preferences as they are, and forgets what the last launch ran with" in `app/ui/composer/faults_tests.blood` launches in plan mode
+- **Status:** never in the port, whose `toggle_plan` sets `picked_access`
+
+### 168. An open chat goes back to the model it had
+- **Where:** `computeComposerDefaults` in `internal/ui/thread/composer.go:626` takes a thread's model, effort and speed only as the chat opens.
+- **What happens:** when they are changed elsewhere, on the phone or in another window, an open chat still shows the old ones, and its next message sends them, which changes the thread back.
+- **Fix:** take them over when the thread's change and nothing was picked here since.
+- **Test:** "back in a thread, the composer runs with what the thread runs with now" in `app/ui/composer/faults_tests.blood`
+- **Status:** efef983
+
+### 169. A queued message that is sent now loses its files in the chat
+- **Where:** `steerQueuedMessage` in `internal/ui/thread/composer.go:1029`, which copies the text alone.
+- **What happens:** after "Send now" the message stands in the chat without its attachments until the hub's own copy comes.
+- **Fix:** copy `qm.Attachments` too.
+- **Test:** "a queued message that is sent now shows with its files (169)" in `app/ui/composer/faults_tests.blood`
+- **Status:** efef983
