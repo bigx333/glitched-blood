@@ -1191,6 +1191,34 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Test:** "193: keys that another shortcut has already are said to be taken" in `app/ui/settings/faults_tests.blood`
 - **Status:** 1e604c9
 
+## Found by using the chat and reading Boat and the usage banner
+
+Seen in the port, which had copied 221 and 222, and read in the original's code; none was tried in the original's running app.
+
+### 220. Retry gives a Captain more rights than it has
+- **Where:** `retryFailedThread` in `internal/ui/thread/timeline.go:2272` goes through `sendThreadMessage`, which sends every message to a Captain with full access (`:3609`).
+- **What happens:** the daemon lets an agent create a Captain that may only ask (`captain.create` in `internal/daemon/server`). If its start fails, Retry starts it with full access, and it keeps that. Nobody chose that, and the access isn't shown for a Captain.
+- **Fix:** the prompt of Retry names no permissions, so the daemon goes by the thread's own.
+- **The same elsewhere:** what the user writes to such a Captain goes out with full access too, and so does Retry in the sidebar (`internal/ui/shell/sidebar.go:1190`). Decided on 25 December that nothing sent to a Captain may give it more than it has: number 137.
+- **Test:** "a retry asks for no rights, also for a Captain: the hub gives the thread those it has" in `app/ui/thread/timeline_tests.blood`, "basics: a thread or a Captain that is asked again may do what it could before, and no more" in `app/orchestrator/basics_tests.blood`
+- **Status:** 09834f8
+
+### 221. The banner promises to go on after a limit that the daemon doesn't wait for
+- **Where:** `willAutoResume` in `internal/ui/thread/ratelimits.go:101` leaves out `limitResumeMaxWait` of `internal/daemon/server/handlers_ratelimits.go:127`.
+- **What happens:** "will resume automatically" stands there for a limit that ends in more than eight days. The daemon never planned that.
+- **Fix:** the same eight days in the banner.
+- **Left as it is:** the plan ends with the daemon, as the setting says. The banner of a window that stays open meanwhile goes on promising.
+- **Test:** "resuming isn't promised when the hub waits no longer for a limit that is so far off" in `app/ui/composer/limit_tests.blood`
+- **Status:** c27b26c
+
+### 222. A widget shows "Widget payload unavailable" unless it is tiny
+- **Where:** `truncatePreview(outputText, 500)` in `internal/daemon/provider/claude.go:2586` and its like for the other agents; `decodeVisualTurnJSON` in `internal/ui/state/turn_cards.go:485` reads only whole JSON.
+- **What happens:** the answer of `show_visual` holds the whole widget, and the daemon keeps 500 bytes of it. What is left is no JSON, so the ID in front is lost with the rest, and the chat can't ask for the widget that the daemon has stored.
+- **Fix:** read the whole members of an answer that was cut off, also inside the envelope of `tool_call` and in the `truncatedResult` it makes of more than 16,000 characters. The ID leads to the widget.
+- **Repeat:** have Claude Code show a chart with a dozen categories.
+- **Test:** "of a visual's result that was cut off, what came whole counts" in `app/ui/state/text_tests.blood`, "a widget whose result was cut off is loaded by its ID" in `app/ui/thread/timeline_tests.blood`; `a_chart_of_a_year` in `tools/control/features/long_chats.py`
+- **Status:** 963aff0
+
 ## Found by reading the composer line by line
 
 Read in the original's code. The tests showed 160 to 166, 168 and 169 in the port, which had copied them; none was tried in the original's running app.
