@@ -54,7 +54,8 @@ def tab_to(j, name, most=70):
         n = t.by_id.get(t.focus)
         if n and n.role == "button" and n.label.startswith(name): return n
         j.ui.key("Tab", settle=False)
-        time.sleep(0.04)
+        end = time.time() + 1.0  # on a busy computer it takes a while, and another press would go past it
+        while j.ui.tree().focus == t.focus and time.time() < end: time.sleep(0.01)
     raise Failed(f"Tab never came to {name!r}")
 
 
