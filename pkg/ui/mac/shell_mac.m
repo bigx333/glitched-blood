@@ -2966,6 +2966,7 @@ static uint64_t blood_ui_poll_impl(
             ? [NSDate distantPast]
             : [NSDate dateWithTimeIntervalSinceNow:(double)wait_ms / 1000.0];
 
+        app_pick_turn(host);
         NSEvent *e = inbox_has_room(host) ? [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES] : nil;
         while (e) {
             uint64_t went_to = host;

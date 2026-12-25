@@ -11,6 +11,8 @@ enum {
 
 static NSMutableArray<NSData *> *g_app_events;
 static int g_app_pipe[2] = { -1, -1 };
+static bool g_app_heard;   // Whether the app reads them,
+static double g_app_put;   // and when the last pick from a menu came.
 static NSStatusItem *g_app_tray;
 static NSStatusBarButton *g_app_tray_button;
 static CFMessagePortRef g_app_port;
@@ -51,9 +53,33 @@ static void app_push(uint32_t kind, uint64_t host, const double num[6], NSArray<
         [d appendBytes:&n length:4];
         [d appendData:b];
     }
+    if (kind == APP_EV_MENU) g_app_put = CACurrentMediaTime();
     bool wake = g_app_events.count == 0u;
     [g_app_events addObject:d];
     if (wake) (void)!write(g_app_pipe[1], "e", 1);
+}
+
+// A window's events and picks from the menus come in two queues. So that letters typed right after Command K are
+// for the palette, the poll loop takes no more events until the app has read a pick, and none in the turn after:
+// the app reads picks between turns, and its views change by a message at the end of the next.
+static bool g_app_picked;         // One was read, and no window has been polled since.
+static uint64_t g_app_pick_first; // The window polled first since, or 0,
+static double g_app_pick_at;      // and when: it may be closed, or polled no more.
+
+static bool app_pick_waits(void) {
+    if (g_app_picked) return true;
+    // An app that reads none for a second has stopped doing so, and still wants its keys.
+    if (!g_app_heard || g_app_events.count == 0u || CACurrentMediaTime() - g_app_put > 1.0) return false;
+    for (NSData *d in g_app_events) if (*(const uint32_t *)d.bytes == APP_EV_MENU) return true;
+    return false;
+}
+
+// A turn begins to read the events of this window.
+static void app_pick_turn(uint64_t handle) {
+    if (!g_app_picked) return;
+    double now = CACurrentMediaTime();
+    if (g_app_pick_first == 0u) { g_app_pick_first = handle; g_app_pick_at = now; }
+    else if (g_app_pick_first == handle || now - g_app_pick_at > 0.1) g_app_picked = false;
 }
 
 @implementation UiAppCenter
@@ -611,13 +637,18 @@ uint64_t blood_ui_activate_app(void) {
     return 1u;
 }
 
-int32_t blood_ui_app_event_fd(void) { return app_ready() ? g_app_pipe[0] : -1; }
+int32_t blood_ui_app_event_fd(void) {
+    if (!app_ready()) return -1;
+    g_app_heard = true;
+    return g_app_pipe[0];
+}
 
 uint64_t blood_ui_app_event_next(uint8_t *out, uint64_t cap) {
     if (!app_ready()) return 0u;
     NSData *d = g_app_events.firstObject;
     if (d && d.length <= cap) {
         [d getBytes:out length:d.length];
+        if (*(const uint32_t *)d.bytes == APP_EV_MENU) { g_app_picked = true; g_app_pick_first = 0u; }
         [g_app_events removeObjectAtIndex:0];
     }
     if (g_app_events.count == 0u) {

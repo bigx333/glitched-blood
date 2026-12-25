@@ -10,6 +10,7 @@
 // Asked of the window that's read, before the first event of a turn, and then of the one each went to: a window
 // that nobody reads mustn't keep the others' events back.
 static bool inbox_has_room(uint64_t handle) {
+    if (app_pick_waits()) return false;
     BORROW_SHELL(s, handle);
     if (!s) return true;
     pthread_mutex_lock(&s->mu);

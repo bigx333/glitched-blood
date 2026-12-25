@@ -364,9 +364,29 @@ static bool check_app(const char *self_path) {
             modifierFlags:NSEventModifierFlagCommand | (i ? NSEventModifierFlagShift : 0) timestamp:0 windowNumber:win.windowNumber
             context:nil characters:i ? @"T" : @"n" charactersIgnoringModifiers:i ? @"T" : @"n" isARepeat:NO keyCode:i ? 17 : 45];
         [NSApp postEvent:key atStart:NO];
+        drain(host); // The turn after a pick takes no events.
         drain(host);
         CHECK(next_app_event(1, &ev) && strcmp(ev.text[0], i ? "file.reopen" : "file.new") == 0, "picked %s", ev.text[0]);
     }
+
+    // Letters typed right after a shortcut of the menu wait until the app has read its pick, those before don't.
+    drain(host);
+    for (int i = 0; i < 4; i++) {
+        NSString *c = i == 1 ? @"n" : [NSString stringWithFormat:@"%c", 'a' + i];
+        [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:i == 1 ? NSEventModifierFlagCommand : 0 timestamp:0
+            windowNumber:win.windowNumber context:nil characters:c charactersIgnoringModifiers:c isARepeat:NO keyCode:i == 1 ? 45 : 110] atStart:NO];
+    }
+    char typed[2][8] = { { 0 } };
+    for (int read = 0; read < 2; read++) {
+        if (read) CHECK(next_app_event(1, &ev) && strcmp(ev.text[0], "file.new") == 0, "pick among letters");
+        for (int turn = 0; turn < 10; turn++) {
+            HostEvent evs[16];
+            uint64_t n = blood_ui_poll(host, 5, evs, 16);
+            for (uint64_t k = 0; k < n; k++) if (evs[k].kind == 8u && strlen(typed[read]) < 7u) typed[read][strlen(typed[read])] = (char)evs[k].b;
+            if (read && turn == 0) CHECK(!typed[1][0], "%s in the turn that shows what the pick does", typed[1]);
+        }
+    }
+    CHECK(strcmp(typed[0], "a") == 0 && strcmp(typed[1], "cd") == 0, "%s before the pick is read and %s after", typed[0], typed[1]);
 
     // A click on an item of the Edit menu is its key, for the fields the engine draws.
     NSMenu *edit = NSApp.mainMenu.itemArray[2].submenu;
