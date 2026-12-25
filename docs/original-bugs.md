@@ -858,7 +858,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** an agent writes a sentence and then thinks, or runs a long command. If the daemon crashes or is killed meanwhile, that sentence was on the screen and is gone afterwards. If the whole reply came within 120 ms, all of it is.
 - **Fix:** it is also stored once 120 ms have passed without another piece. One timer for each run that streams, none at rest; text that flows is written as often as before.
 - **Repeat:** kill the daemon while a reply pauses.
-- **Test:** `app/orchestrator/pause_tests.blood`; the journey `the_daemon_is_killed_while_a_reply_streams` in `tools/control`.
+- **Test:** `app/orchestrator/pause_tests.blood`; the journey `the_daemon_is_killed_while_a_reply_streams` in `tools/control`; `threads/restart` and `bugs/08-repeated-send` in `conformance`, whose stored replies differ from the original's for it.
 - **Status:** fixed in `app/orchestrator`
 
 ### 120. Merging or closing a pull request can hit another repository's

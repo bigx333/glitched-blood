@@ -310,7 +310,7 @@ func init() {
 		settle(d, id)
 		c.Command("[gate:one]", "cmd-2", "message.send", M{"threadId": id, "text": "[gate:one] hold"})
 		w.WaitFake("claude", "[gate:one]")
-		sleep(150)
+		pausedAt(d, id, "At gate one.")
 		messages(d, id, "while it runs")
 		c.Command("again while it runs", "cmd-2", "message.send", M{"threadId": id, "text": "[gate:one] hold"})
 		c.Command("queue", "cmd-3", "message.send", M{"threadId": id, "text": "Queued", "delivery": "queue"})

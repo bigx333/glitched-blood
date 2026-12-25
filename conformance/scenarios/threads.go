@@ -126,7 +126,7 @@ func init() {
 		d.Full().CallAs("[hang]", "message.send", M{"threadId": id, "text": "[hang]"})
 		d.WaitThread(id, "working")
 		w.WaitFake("claude", "[hang]")
-		sleep(1000) // what it said is on the screen, and nothing follows (bug 139)
+		pausedAt(d, id, "Working on it")
 		d.Kill()
 		d.Launch()
 		d.Full().CallAs("after crash", "thread.get", M{"id": id})

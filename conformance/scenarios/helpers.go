@@ -90,6 +90,16 @@ func scheduling(w *World, d *harness.Daemon) {
 // openGate lets a turn with the prompt tag [gate:name] finish.
 func openGate(w *World, name string) { w.MustWrite("gates/"+name, "") }
 
+// pausedAt waits until a running turn's reply is stored as far as text, after which the agent says
+// nothing for now. The original never stores it (bug 139), so it has had plenty of time by the end.
+func pausedAt(d *harness.Daemon, thread, text string) {
+	for end := time.Now().Add(1500 * time.Millisecond); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if strings.Contains(d.Peek("message.list", M{"threadId": thread}).Text(), text) {
+			return
+		}
+	}
+}
+
 // messages records a thread's conversation.
 func messages(d *harness.Daemon, thread, label string) *harness.Res {
 	return d.Full().CallAs(label, "message.list", M{"threadId": thread})
