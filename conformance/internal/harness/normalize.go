@@ -180,15 +180,10 @@ func (n *normalizer) name(raw, name string) {
 	}
 }
 
-// decodeErrors matches messages that end in the JSON library's own words,
-// which no port has to repeat.
-var decodeErrors = regexp.MustCompile(`(?s)^(.*?(?:invalid params|invalid json body|invalid arguments|invalid tools/call params|parse error): ).*$`)
-
 func (n *normalizer) text(s string) string {
 	if n.literal[s] {
 		return s
 	}
-	s = decodeErrors.ReplaceAllString(s, "${1}<decoder message>")
 	s = fixRE.ReplaceAllString(s, "${1}<random>")
 	for _, k := range n.sorted() {
 		if strings.Contains(s, k) {
