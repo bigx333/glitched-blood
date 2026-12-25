@@ -123,7 +123,11 @@ class App:
     def click(self, name, *how, role="Button", **which):
         """Clicks a node or a place. Buttons unless told otherwise."""
         if isinstance(name, str): name = self.one(name, role, **which)
-        out = hand("click", *(name.mid if isinstance(name, Node) else name), *how)
+        at = name.mid if isinstance(name, Node) else name
+        out = hand("click", *at, *how)
+        if "Notification Center" in out:  # It lies over the window's upper right corner for five seconds.
+            time.sleep(6)
+            out = hand("click", *at, *how)
         if out.strip(): self.say(out.strip())
         time.sleep(0.25)
 

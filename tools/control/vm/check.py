@@ -128,7 +128,7 @@ def two_reverts(a):
     now, said = a.file("long.txt"), sum(n.role == "AXStaticText" and n.value == "Change reverted" for n in a.tree())
     a.shot("both")
     back = ("FIVE\n" not in now) + ("TWO HUNDRED\n" not in now)
-    a.check("as many changes are back as it says", back == said, f"{back} are back, {said} said so")
+    a.check(f"as many changes are back as it says ({said})", back == said, f"{back} are back")
     for _ in range(said):
         a.click("Undo", exact=True)
         time.sleep(1)
@@ -188,15 +188,17 @@ def editor(a):
 
 @part
 def questions(a):
-    """A menu by Tab, a comment on a line, the cost, and quitting with a half-written issue."""
+    """A menu by keys, a comment on a line, the cost, and quitting with a half-written issue."""
     a.project()
-    a.click("Open pane tab", where=lambda n: n.x > 800)
+    a.click("Open pane tab", role="", where=lambda n: n.x > 800)
     time.sleep(0.5)
-    a.key("Tab")
     f = a.focused()
     a.shot("menu")
-    a.check("Tab goes from the menu's button into the menu", f and "Menu" in f.role or f and f.y > 100 and f.x > 1000, f)
-    a.key("Escape")
+    a.check("an open menu has the keys", f and f.role in ("AXMenu", "AXMenuItem"), f)
+    a.key("Tab")
+    time.sleep(0.3)
+    f = a.focused()
+    a.check("Tab closes it and goes back to its button", f and f.name == "Open pane tab" and not [n for n in a.nodes if n.role == "AXMenu" and n.h > 100 and n.y > 30], f)
     a.put("long.txt", a.file("long.txt").replace("line 5\n", "FIVE\n"))
     a.tab("Diffs")
     a.click("Refresh diffs")
@@ -209,7 +211,15 @@ def questions(a):
     if a.check("the + shows over a line of the diff", plus, n):
         a.shot("plus")
         a.click(plus)
-        a.one("Review comment", role="")
+        time.sleep(0.4)
+        if not a.check("its comment has a field to write in", next((n for n in a.tree() if n.name == "Review comment" and n.w > 60), None)):
+            a.key("Escape")
+            a.click("Unified", role="", exact=True)
+            time.sleep(0.6)
+            n = a.new_text()
+            a.hover(n.x + 20, n.y + 90)
+            a.click(next(b for b in a.tree() if b.role == "AXButton" and re.fullmatch(r"Line \d+", b.name)))
+            a.shot("unified")
         a.type("Seen in the VM")
         a.shows("Seen in the VM", called="its comment takes the keys")
         a.key("Escape")
@@ -362,6 +372,40 @@ def codex(a):
         a.shot(f"edge{d}")
 
 
+def spent(a):
+    """The seconds of CPU the app has used."""
+    m, s = run(f"ps -o time= -p {a.pid}").strip().rsplit(":", 1)
+    return int(m.split(":")[-1]) * 60 + float(s)
+
+
+@part
+def at_rest(a):
+    """What the app computes when nothing happens."""
+    a.project()
+    a.send("Lines: " + "a long line of words that wraps " * 60)
+    a.one("Echo: Lines", role="", limit=10)
+    a.send("More: " + "a long line of words that wraps " * 60)
+    a.one("Echo: More", role="", limit=10)
+    time.sleep(6)  # A notification, and what is still on its way
+
+    def used(what, most, wait=3):
+        time.sleep(wait)
+        before = spent(a)
+        time.sleep(10)
+        n = spent(a) - before
+        a.check(f"{what} the app takes less than {most:g} s of CPU in 10 s ({n:.1f})", n < most)
+
+    a.key("Cmd+N")
+    a.one("What should we build?", role="")
+    a.click("Hello project", where=lambda n: n.x < 220)
+    used("after a long chat has opened", 2)
+    a.key("Cmd+N")
+    a.one("What should we build?", role="")
+    run("open -a TextEdit")
+    used("behind another app, on Home,", 1.5)
+    run("osascript -e 'quit app \"TextEdit\"' >/dev/null 2>&1 || true")
+
+
 @part
 def compact(a):
     a.project()
@@ -444,7 +488,7 @@ def over_page(a):
     a.check("Command K opens the palette, which takes the letters", any(n.value == "Issues" and "focused" in n.flags for n in a.tree()), a.focused())
     a.equal("and the page gets none", field(a), "in")
     a.key("Escape")
-    a.click("Open pane tab", where=lambda n: n.x > 800)
+    a.click("Open pane tab", role="", where=lambda n: n.x > 800)
     time.sleep(0.6)
     a.shot("plus-menu")
     a.key("Escape")
@@ -475,9 +519,9 @@ def text(a):
     """Pasting, copying, selecting, and typing fast."""
     a.project()
     a.click(a.composer())
-    a.paste("> pasted")
-    a.type(" within a line")
-    a.shows("> pasted within a line", called="a pasted > stays")
+    a.type("echo hi ")
+    a.paste("> out.txt")
+    a.shows("echo hi > out.txt", called="a > pasted within a line stays")
     a.key("Cmd+A", "Backspace")
     a.paste("Look:\n\n```sh\ntouch ran.txt\n```")
     a.click("Send", exact=True)
@@ -498,9 +542,12 @@ def text(a):
         a.key("Cmd+A", "Backspace")
     a.key("Cmd+J")
     shell(a, "sh")
-    a.paste("touch ran.txt\n")
+    a.click("Copy", role="", where=lambda n: n.x < 850 and (n.name or n.value) in ("Copy", "Copy code"))
+    a.equal("Copy takes a command without a line end", a.copied(), "touch ran.txt")
+    a.click((1150, 400))
+    a.key("Cmd+V")
     time.sleep(1)
-    a.equal("a pasted command doesn't run by itself", run("find home/.nova-blood -name ran.txt"), "")
+    a.equal("a copied command doesn't run by itself", run("find home/.nova-blood -name ran.txt"), "")
     a.key("Return")
     a.until("but on Return", lambda: run("find home/.nova-blood -name ran.txt") != "")
     command(a, f"echo {many} > many")
