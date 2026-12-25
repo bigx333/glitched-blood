@@ -369,6 +369,45 @@ def open_a_pull_request(j):
     j.shows("Second one", limit=12, called="the list has it")
 
 
+@journey("Issues")
+def choose_the_project_of_a_new_issue(j):
+    w = j.ui
+    ids = {n: j.run.call("project.create", name=n, rootPath=j.run.seed_repo(n))["id"] for n in ("alpha", "beta")}
+    open_issues(j)
+    def made(title, choose):
+        w.press(next(n for n in w.settle().find("button:New Issue")))
+        w.press("button:~Project: ")
+        w.press(choose)
+        w.fill("field:Issue title...", title)
+        w.press("button:Create Issue")
+        row = j.until(f"{title} is stored", lambda: j.run.sql("SELECT * FROM issues WHERE title = ?", title))
+        return (row[0]["project_id"] or "") if row else None
+    j.equal("in the project that was chosen", made("For beta", "~beta"), ids["beta"])
+    j.equal("and in none", made("For nobody", "~No project"), "")
+    w.press(next(n for n in w.settle().find("button:New Issue")))
+    w.press("button:~Project: ")
+    j.picture("the choice")
+
+
+@journey("Pull requests")
+def choose_the_project_of_a_new_pull_request(j):
+    w = j.ui
+    with_pulls(j)
+    j.run.call("project.create", name="beta", rootPath=j.run.seed_repo("beta"))
+    j.run.call("project.create", name="gamma", repoUrl="https://example.invalid/org/gamma.git")
+    w.press("button:New PR")
+    w.press("button:~Project: ")
+    j.shows("This project has no folder", called="one without a folder says why it can't be chosen")
+    j.picture("the choice")
+    w.press("~alpha")
+    w.fill("field:Pull request title...", "From alpha")
+    w.fill("field:Head branch (e.g. feat/ui)", "feature")
+    w.press("button:Create PR")
+    j.until("gh made it", lambda: any(p["title"] == "From alpha" for p in j.run.pulls().values()))
+    where = [x["start"]["cwd"] for x in j.run.heard("gh") if "start" in x and x["start"]["argv"][:2] == ["pr", "create"]]
+    j.check("in the folder of the project that was chosen", where and where[-1].endswith("alpha"), where)
+
+
 @journey("Automations")
 def automations(j):
     w = j.ui
