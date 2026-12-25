@@ -227,6 +227,13 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - `PointerCursor.Crosshair` (macOS).
 - `cmds.focus` for a box with `on_click` also waits for an overlay to go, as for a button: `takes_focus` and `focus_shows` in `ui/routing/projection.blood`, used in `ui/step.blood`. Tests: `ui/waiting_focus_tests.blood`.
 
+### ui: no typed letter is lost (macOS)
+
+- New: `ui/mac/room_mac.inc`. The poll loop in `ui/mac/shell_mac.m` leaves events with AppKit while the window's inbox (255) or its committed texts (16) are nearly full. Upstream drops letters then: each key's release pushes one out of a full inbox. Keys that name no window go to the key window. `check_typed` in `ui/mac/nova_smoke_mac.m`.
+- Pointer moves carry the keys held (`mods` of `EV_MOVE`), as presses do.
+- `menu_perform_key` in `ui/mac/edit_mac.inc`: a chord is offered to the menu bar without its Services, since another program's service took the app's shortcut otherwise (the first press of Shift Command Y).
+- `resize_begin` in `ui/mac/resize_mac.inc` also takes over a resize that AppKit starts with the first drag, as macOS 14 does.
+
 ### ui.app: other packages may depend on it
 
 - Hook: `ffi: Ffi {}` in `ui/app/package.blood`, without which its tests are refused as soon as a package depends on it (a dependent then needs `allow_ffi: true`), and `main` in `ui/app/guide_tests.blood` needs `ui.WindowHost` instead of providing it.

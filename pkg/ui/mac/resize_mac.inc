@@ -21,6 +21,7 @@ static struct {
     bool     moved, even;
 } g_resize;
 static NSCursor *g_resize_cursor;
+static struct { NSInteger window; NSPoint at; } g_resize_press; // Where the button went down last.
 
 // Where an event happened on the screen. The window it names may have moved since, so not from there.
 static NSPoint resize_point(NSEvent *e) {
@@ -40,11 +41,20 @@ static uint32_t resize_edges(NSRect f, NSPoint p) {
     return edges;
 }
 
-// Takes over the resize AppKit is about to follow for `win`, if a press on its edge started it.
+static void resize_note_press(NSEvent *e) {
+    if (e.type != NSEventTypeLeftMouseDown) return;
+    g_resize_press.window = e.windowNumber;
+    g_resize_press.at = resize_point(e);
+}
+
+// Takes over the resize AppKit is about to follow for `win`, if a press on its edge started it: with that
+// press, or, on macOS 14, with the first drag after it.
 static void resize_begin(uint64_t handle, NSWindow *win) {
     NSEvent *e = NSApp.currentEvent;
-    if (!tl_live_poll.in_appkit_send || tl_live_poll.in_callback || !win || e.type != NSEventTypeLeftMouseDown || e.window != win) return;
-    NSPoint at = resize_point(e);
+    if (!tl_live_poll.in_appkit_send || tl_live_poll.in_callback || !win || e.window != win) return;
+    bool dragged = e.type == NSEventTypeLeftMouseDragged && g_resize_press.window == win.windowNumber;
+    if (e.type != NSEventTypeLeftMouseDown && !dragged) return;
+    NSPoint at = dragged ? g_resize_press.at : resize_point(e);
     uint32_t edges = resize_edges(win.frame, at);
     NSEvent *up = edges ? [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:e.locationInWindow modifierFlags:0
         timestamp:e.timestamp windowNumber:win.windowNumber context:nil eventNumber:e.eventNumber clickCount:1 pressure:0.0f] : nil;
@@ -52,8 +62,9 @@ static void resize_begin(uint64_t handle, NSWindow *win) {
     g_resize.handle = handle;
     g_resize.edges = edges;
     g_resize.from = win.frame;
-    g_resize.at = g_resize.now = at;
-    g_resize.moved = false;
+    g_resize.at = at;
+    g_resize.now = resize_point(e);
+    g_resize.moved = dragged;
     g_resize_cursor = NSCursor.currentSystemCursor;
     [NSApp postEvent:up atStart:YES];
 }

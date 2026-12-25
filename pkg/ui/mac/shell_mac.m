@@ -2235,6 +2235,7 @@ static bool event_is_close_key(NSEvent *e) {
 // fields rather than being swallowed by AppKit or an obscured hosted sibling view. When
 // `skip_close_key` is true (a Cmd chord addressed to a non-key tabbed window), skips the Window
 // submenu on W/keyCode 13 without mutating `g_close_menu_item` or closing the key window.
+static bool menu_perform_key(NSMenu *menu, NSEvent *e);
 static bool menu_bar_perform_key(NSEvent *e, bool skip_close_key) {
     NSMenu *bar = [NSApp mainMenu];
     if (!bar || !e || e.type != NSEventTypeKeyDown) return false;
@@ -2243,7 +2244,7 @@ static bool menu_bar_perform_key(NSEvent *e, bool skip_close_key) {
     for (NSMenuItem *top in bar.itemArray) {
         NSMenu *sub = top.submenu;
         if (!sub || sub == g_edit_menu || sub == skip_menu) continue;
-        if ([sub performKeyEquivalent:e]) return true;
+        if (menu_perform_key(sub, e)) return true;
     }
     return false;
 }
@@ -2916,6 +2917,7 @@ static NSView *shell_hit_view(const MacShell *s, NSPoint win_pt) {
 #include "pointer_mac.inc"
 #include "back_mac.inc"
 #include "edit_mac.inc"
+#include "room_mac.inc"
 
 static uint64_t blood_ui_poll_impl(
     uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap,
@@ -2957,14 +2959,16 @@ static uint64_t blood_ui_poll_impl(
             ? [NSDate distantPast]
             : [NSDate dateWithTimeIntervalSinceNow:(double)wait_ms / 1000.0];
 
-        NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
+        NSEvent *e = inbox_has_room(host) ? [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES] : nil;
         while (e) {
+            uint64_t went_to = host;
             NSEventType t = e.type;
             if (t != NSEventTypeApplicationDefined) {
                 uint64_t dst_handle = 0uLL;
                 MacShell *dst __attribute__((cleanup(shell_borrow_cleanup))) =
                     borrow_shell_for_nswindow(e.window, &dst_handle);
-                if (!dst && e.window == nil && t == NSEventTypeFlagsChanged) {
+                resize_note_press(e);
+                if (!dst && e.window == nil && (t == NSEventTypeFlagsChanged || t == NSEventTypeKeyDown || t == NSEventTypeKeyUp)) {
                     dst = borrow_shell_for_nswindow([NSApp keyWindow], &dst_handle);
                 }
                 if (!dst) {
@@ -2972,6 +2976,7 @@ static uint64_t blood_ui_poll_impl(
                     [NSApp sendEvent:e];
                     tl_live_poll.in_appkit_send = false;
                 } else {
+                    went_to = dst_handle;
                     uint64_t ts = shell_now_ns(dst);
                     double inv_ui = (dst->ui_scale > 0.0f) ? (1.0 / (double)dst->ui_scale) : 1.0;
                     bool has_sibling = shell_has_sibling_above_metal(dst);
@@ -3031,7 +3036,7 @@ static uint64_t blood_ui_poll_impl(
                             if (dst->metal_view && !sibling_drag) {
                                 dst->pointer_on_sibling = false;
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 3u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 3u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                             }
                             // Forward standard-window motion to AppKit (matching LeftMouseDown/Up and
                             // RightMouse*) so native resize-edge tracking, titlebar hover, and cursor
@@ -3136,7 +3141,7 @@ static uint64_t blood_ui_poll_impl(
                             if (dst->metal_view) {
                                 dst->pointer_on_sibling = false;
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 3u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 3u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                             }
                             bool precise = e.hasPreciseScrollingDeltas;
                             // 640.0 (40 pt * 16) for discrete wheel steps (40 pt per notch at 1/16 pt fixed-point).
@@ -3274,6 +3279,8 @@ static uint64_t blood_ui_poll_impl(
                     }
                 }
             }
+            // What finds no room stays with AppKit until this turn's events are read.
+            if (!inbox_has_room(went_to)) break;
             e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
         }
         resize_apply();

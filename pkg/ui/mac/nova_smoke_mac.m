@@ -592,6 +592,58 @@ static bool resize_real(int ms) {
     return true;
 }
 
+// Three hundred letters typed while nobody reads the window's events: none is lost, in either way they come.
+static bool check_typed(void) {
+    uint64_t host = open_hidden(300, 200);
+    CHECK(host != 0u, "open");
+    NSWindow *win = window_of(host);
+    for (int ime = 0; ime < 2; ime++) {
+        UiImeCursor at = { .x = 10, .y = 10, .w = 1, .h = 16, .active = (uint32_t)ime };
+        CHECK(blood_ui_set_ime_cursor(host, &at, 1) == 1u, "input method");
+        drain(host);
+        for (int i = 0; i < 300; i++) {
+            NSString *c = [NSString stringWithFormat:@"%c", 'a' + i % 26];
+            for (int up = 0; up < 2; up++) {
+                NSEvent *key = [NSEvent keyEventWithType:up ? NSEventTypeKeyUp : NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:win.windowNumber
+                    context:nil characters:c charactersIgnoringModifiers:c isARepeat:NO keyCode:110];
+                [NSApp postEvent:key atStart:NO];
+            }
+        }
+        int seen = 0;
+        for (int turn = 0; turn < 200 && seen < 300; turn++) {
+            HostEvent evs[64];
+            uint64_t n = blood_ui_poll(host, 5, evs, 64);
+            for (uint64_t i = 0; i < n; i++) {
+                uint8_t text[1024] = { 0 };
+                if (evs[i].kind == UI_EV_COMMIT) CHECK(blood_ui_ime_commit(host, text, sizeof(text)) == 1u, "commit %d", seen);
+                else if (evs[i].kind == 8u) text[0] = (uint8_t)evs[i].b;
+                else continue;
+                CHECK(text[0] == 'a' + seen % 26, "letter %d is %c", seen, text[0]);
+                seen++;
+            }
+        }
+        CHECK(seen == 300, "%d of 300 letters, input method %d", seen, ime);
+    }
+    // Shift Command Y is a service's, and Option Command U nobody's. Both are the app's, the first time too.
+    for (int i = 0; i < 4; i++) {
+        bool y = i % 2 == 0;
+        drain(host);
+        NSString *c = y ? @"y" : @"u";
+        [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:NSEventModifierFlagCommand | (y ? NSEventModifierFlagShift : NSEventModifierFlagOption)
+            timestamp:0 windowNumber:win.windowNumber context:nil characters:c charactersIgnoringModifiers:y ? @"Y" : c isARepeat:NO keyCode:y ? 16 : 32] atStart:NO];
+        HostEvent evs[16];
+        int got = 0;
+        for (int turn = 0; turn < 20 && !got; turn++) {
+            uint64_t n = blood_ui_poll(host, 5, evs, 16);
+            for (uint64_t k = 0; k < n; k++) got = got || (evs[k].kind == 7u && evs[k].a == (y ? 'y' : 'u'));
+        }
+        CHECK(got, "press %d of %s went elsewhere", i / 2 + 1, y ? "Shift Command Y" : "Option Command U");
+    }
+    blood_ui_close(host);
+    printf("typed=ok ");
+    return true;
+}
+
 // A text field of the app's own, as VoiceOver asks for it: byte places become UTF-16 ones.
 static bool check_own_text(void) {
     uint64_t host = open_hidden(200, 100);
@@ -862,7 +914,7 @@ static bool watch(int secs) {
     uint32_t shape = 0;
     (void)present_red(host);
     for (int at = 0; at < secs; at++) {
-        int ticks = 0, sizes = 0, frames = 0;
+        int ticks = 0, sizes = 0, frames = 0, w16 = 0;
         double worst = 0.0;
         for (double end = now_s() + 1.0; now_s() < end;) {
             HostEvent evs[32];
@@ -870,7 +922,7 @@ static bool watch(int secs) {
             bool draw = false;
             for (uint64_t i = 0; i < n; i++) {
                 if (evs[i].kind == 1u) { ticks++; draw = true; }
-                if (evs[i].kind == 2u) { sizes++; draw = true; }
+                if (evs[i].kind == 2u) { sizes++; draw = true; w16 = evs[i].a; }
                 if (evs[i].kind == 7u) { printf("key %x mods %x\n", (unsigned)evs[i].a, evs[i].mods); }
                 if (evs[i].kind == 4u) { shape = (shape + 1u) % 10u; (void)blood_ui_set_cursor(host, shape); printf("shape %u\n", shape); }
             }
@@ -878,6 +930,7 @@ static bool watch(int secs) {
             worst = fmax(worst, present_red(host));
             frames++;
         }
+        if (w16) printf("last width %d\n", w16 / 16);
         printf("%d: seen=%d mini=%d ticks=%d asks=%d frames=%d worst=%.0f ms\n", at,
                (win.occlusionState & NSWindowOcclusionStateVisible) != 0, win.isMiniaturized, ticks, sizes, frames, worst * 1000.0);
         fflush(stdout);
@@ -962,6 +1015,7 @@ int main(int argc, char **argv) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         if (argc == 2 && strcmp(argv[1], "--secure-exit") == 0) return secure_exit();
+        if (argc == 2 && strcmp(argv[1], "--typed") == 0) return check_typed() ? 0 : 1;
         if (argc >= 2 && strcmp(argv[1], "--resize") == 0) return resize_real(argc > 2 ? atoi(argv[2]) : 0) ? 0 : 1;
         if (argc >= 2 && strcmp(argv[1], "--watch") == 0) {
             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -978,6 +1032,7 @@ int main(int argc, char **argv) {
         ok = check_app(argv[0]) && ok;
         ok = check_secure() && ok;
         ok = check_own_text() && ok;
+        ok = check_typed() && ok;
         ok = check_cover() && ok;
         printf("done=%d\n", ok);
         return ok ? 0 : 1;
