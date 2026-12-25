@@ -250,11 +250,8 @@ func init() {
 		sleep(900)
 		n := len(s.Items())
 		w.Record("terminal output", "without credit", M{"atMostEightChunks": n <= 8, "finished": strings.Contains(output(s.Items()), "\r\nfinished")})
-		for range 60 {
-			s.Ack(8)
-			sleep(10)
-		}
-		s.Until(5*second, func(it []any) bool { return strings.Contains(output(it), "\r\nfinished") })
+		// Credit for as long as the shell prints, however slow the machine is.
+		d.Poll(8*second, func() bool { s.Ack(8); return strings.Contains(output(s.Items()), "\r\nfinished") })
 		w.Record("terminal output", "with credit", strings.Contains(output(s.Items()), "line-39"))
 		d.Call("terminal.close", M{"id": id})
 	})

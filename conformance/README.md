@@ -16,7 +16,8 @@ go run . list -shallow                          # what only errors, empty answer
 ```
 
 `-bin` takes `nova` or `novad`; `version` tells which it is. Scenarios for the other binary's own commands are skipped.
-The exit code is 1 when anything differs. `-json FILE` writes the results for other tools.
+Build `nova.novad.release.main` and `nova.release.main` for it: they are the port with the original's identity, so global skills and Antigravity's sign-in are where the original keeps them. The development builds keep them in the data folder and differ there.
+The last line says how it went, also when no scenario could run, and the exit code is 1 when anything differs. Don't go by whether a line starts with `FAILED`. `-json FILE` writes the results for other tools.
 
 ## Reading the table
 

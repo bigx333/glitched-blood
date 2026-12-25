@@ -648,5 +648,6 @@ func check(args []string) error {
 	if rep.Bad > 0 {
 		return fmt.Errorf("%d entries differ from what is expected", rep.Bad)
 	}
+	fmt.Println("conformance: everything is as expected")
 	return nil
 }

@@ -3,7 +3,9 @@ package scenarios
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -208,6 +210,37 @@ func init() {
 		d.WaitExit(15 * time.Second)
 		// SIGTERM ends it, or SIGKILL five seconds later: that is a race.
 		w.Record("daemon exit", "how it ended", M{"byItself": d.Ending() == "exit 0", "files": d.Files("daemon.json")})
+	})
+
+	addSlow("bugs/06-stop-a-slow-one", func(w *World) {
+		// It has agreed to shut down, and needs seven seconds for that. A
+		// stand-in answers for it meanwhile, since the process is frozen.
+		d := w.Daemon("data")
+		info, _ := parseJSON(readFile(d.DataDir + "/daemon.json")).(M)
+		door := http.NewServeMux()
+		door.HandleFunc("POST /api/shutdown", func(rw http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(rw, `{"ok":true}`) })
+		door.HandleFunc("GET /healthz", func(rw http.ResponseWriter, _ *http.Request) {
+			raw, _ := json.Marshal(M{"ok": true, "ready": false, "pid": info["pid"]})
+			_, _ = rw.Write(raw)
+		})
+		info["httpUrl"] = w.Serve("DOOR", door)
+		raw, _ := json.Marshal(info)
+		w.MustWrite("data/daemon.json", string(raw))
+		d.Freeze()
+		timer := time.AfterFunc(7*time.Second, func() { d.Thaw(); d.Terminate() })
+		defer timer.Stop()
+		w.Record("daemon exit", "stop", exitAndText(w, "stop", "--data-dir", d.DataDir))
+		d.WaitExit(15 * time.Second)
+		w.Record("daemon exit", "how it ended", M{"state": d.Ending(), "files": d.Files("daemon.json")})
+	})
+
+	addSlow("bugs/06-stop-a-hung-one", func(w *World) {
+		// One that answers nothing at all still has to go.
+		d := w.Daemon("data")
+		d.Freeze()
+		w.Record("daemon exit", "stop", exitAndText(w, "stop", "--data-dir", d.DataDir))
+		d.WaitExit(5 * time.Second)
+		w.Record("daemon exit", "how it ended", d.Ending())
 	})
 
 	add("bugs/07-answered-twice", func(w *World) {

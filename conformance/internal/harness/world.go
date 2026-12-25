@@ -678,6 +678,15 @@ func (d *Daemon) WaitExit(max time.Duration) bool {
 	}
 }
 
+// Freeze stops the process where it is, as a busy machine might, until Thaw.
+func (d *Daemon) Freeze() { _ = d.cmd.Process.Signal(syscall.SIGSTOP) }
+
+// Thaw lets a frozen process go on.
+func (d *Daemon) Thaw() { _ = d.cmd.Process.Signal(syscall.SIGCONT) }
+
+// Terminate asks the process to end, without waiting for it.
+func (d *Daemon) Terminate() { _ = d.cmd.Process.Signal(syscall.SIGTERM) }
+
 // Ending says how the process ended: "exit 0", "signal: killed", or "running".
 func (d *Daemon) Ending() string {
 	select {

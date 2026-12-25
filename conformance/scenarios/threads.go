@@ -142,8 +142,11 @@ func init() {
 			d.Call("tag.create", M{"name": fmt.Sprintf("t%d", i)})
 		}
 		s := c.Stream("from the start", "subscribe.events", M{"tables": L{"tags"}, "afterSeq": 1})
+		has := func(n int) { s.Until(5*second, func(it []any) bool { return len(it) >= n }) }
+		has(2) // what was missed
 		s.Quiet(150 * ms).RecordWith(seqs)
 		d.Call("tag.create", M{"name": "live"})
+		has(3)
 		s.Quiet(150 * ms).RecordWith(seqs)
 		s.Cancel()
 		sleep(100)
@@ -156,6 +159,7 @@ func init() {
 		d.Call("issue.create", M{"title": "in p", "projectId": p.Str("id")})
 		d.Call("issue.create", M{"title": "in q", "projectId": q.Str("id")})
 		d.Call("issue.create", M{"title": "nowhere"})
+		byProject.UntilHint("issues", "insert")
 		byProject.Quiet(200 * ms).Record()
 		d.Agent().Stream("agent", "subscribe.events", nil).Quiet(50 * ms).Record()
 	})

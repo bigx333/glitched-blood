@@ -336,8 +336,17 @@ func Suggest(golden, got *Transcript) Differences {
 		names[n] = true
 	}
 	for _, n := range sortedNames(names) {
-		w, g := golden.Databases[n], got.Databases[n]
-		walk(append([]any{}, w...), append([]any{}, g...), []any{n}, add("database"))
+		w, wok := golden.Databases[n]
+		g, gok := got.Databases[n]
+		switch {
+		case len(w) == 0 && len(g) == 0:
+		case !wok:
+			add("database")([]any{n}, absent, []any(g))
+		case !gok:
+			add("database")([]any{n}, []any(w), absent)
+		default:
+			walk(append([]any{}, w...), append([]any{}, g...), []any{n}, add("database"))
+		}
 	}
 	walk(map[string]any(anyMap(golden.Files).(M)), map[string]any(anyMap(got.Files).(M)), nil, add("files"))
 	return out
