@@ -339,16 +339,17 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Status:** 0f2f4e8
 
 ### 36. Drive, memory and MCP Servers lose things without asking
-- **Where:** `internal/ui/pages/drive.go:1294` (restoring a version), `:975` (Delete), `:1189` (New File), `:583` (Upload), `:1166` and `:1210` (the dialogs); `internal/ui/pages/explore.go:1285` (deleting an MCP server).
-- **What happens:** nothing asks before any of these, and the port does the same:
-  - Restoring a version drops the unsaved edits in the files of that volume. They are nowhere else.
-  - Deleting a file drops its unsaved edits. The file itself stays in the volume's history.
+- **Where:** `internal/ui/pages/drive.go:1294` (restoring a version), `:975` (Delete), `:1189` (New File), `:583` (Upload), `:1166` and `:1210` (the dialogs); `internal/ui/pages/explore.go:1285` (deleting an MCP server); leaving the page and quitting.
+- **What happens:** nothing asks before any of these:
+  - Going to another file, topic or page, closing the tab and quitting drop what was typed and not saved.
+  - Restoring a version drops the unsaved edits in the files of that volume. Deleting a file drops its own; the file itself stays in the volume's history.
   - New File and Upload write over a file of the same name. The old text stays in the history, but nothing says that there was one. Every upload goes to `uploads/` under its own name, so a second `notes.txt` replaces the first.
   - Deleting an MCP server is final: its command, address, headers and variables are gone.
   - Escape, Cancel or a click beside a dialog drops what was typed in it, such as the text of a new file.
-- **Fix:** the user decides, since each needs a new question or something else new on the page. Possible without a question: keep unsaved edits as drafts when a version is restored, give an upload a free name (`notes-2.txt`), keep a dialog's text until it is opened again. A question fits a file that is already there, and an MCP server.
-- **Repeat:** in Drive, change a file without saving, and restore an older version in the history: the change is gone.
-- **Status:** the user decides
+- **Fix:** a question, `Save changes to "a.md"?` with Save, Discard and Cancel, before unsaved edits are left. It is one for the whole window (`app/ui/state/unsaved.blood`): areas say what is unsaved and where it stays open, and going elsewhere, closing tabs and quitting ask by themselves. Without edits nothing asks. Another tab doesn't either: the page stays open in its own, and Drive keeps the edits. At a logout or shutdown nothing asks, as with running agents. New File refuses a name that is taken (236), also when somebody else took it a moment ago; an upload gets a free name, `notes-2.txt`.
+- **Repeat:** in Drive, change a file without saving, and press another one.
+- **Test:** `app/ui/state/unsaved_tests.blood`; "another file, part or volume asks about unsaved edits first" and the four after it in `app/ui/drive/files_tests.blood`; "another topic, a new one and another page ask about unsaved edits first" in `app/ui/drive/part_tests.blood`; "closing the window asks about unsaved edits, and goes on after the answer" in `app/ui/window/window_tests.blood`; the journey `unsaved_edits_are_asked_about`
+- **Status:** 4d7064a for files and topics. Open: an MCP server is deleted without a question, and a dialog drops its text
 
 ### 37. Secrets get out in pieces, in questions and in the journal
 - **Where:** `redactAgentEvent` at `internal/daemon/orchestrator/engine.go:3271`; the journal line at `:3335`; command output at `:3605`; `CreateRuntimeRequest` at `:1537`.
@@ -1466,8 +1467,11 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 ### 242. Saving a file replaces what an agent wrote meanwhile
 - **Where:** the watcher of volume versions in `internal/ui/pages/drive.go:500`: with unsaved changes the new version isn't read, and nothing says that there is one. A memory topic does the same.
 - **What happens:** Save Version puts the user's text over the agent's. The volume's history still has both; a topic has no history.
-- **Fix:** say that the file has changed, and let the user choose. That is a new control, so the user decides.
-- **Status:** open, the port does the same
+- **Fix:** Save compares what the hub has with what the edit began from. If it is something else, a question says so, when it was saved and by which thread's agent if the hub knows: Replace, Keep Both or Cancel. Keep Both saves the user's text beside the other, as `a-2.md` or as a topic "Rules (my version)". The hub checks again as it writes: `drive.write` takes `baseSha256` and `memory.save` `baseUpdatedAt`, and a write that isn't made from the version it replaces is refused as a conflict, so nothing slips in between. The original's daemon doesn't know these fields and writes; with it only the window's own look a moment before protects the other text.
+- **Limit:** a volume's history names the thread for what an agent wrote in its Drive folder, but not for a file written over MCP. A topic notes only the thread it last came from, so the question names nobody if that is the same as before.
+- **Repeat:** open a file in Drive and type; have an agent change the same file; press Save Version.
+- **Test:** "a file that somebody else has changed since is saved only after a question" and the two after it in `app/ui/drive/files_tests.blood`; "a topic that an agent has changed since is replaced only after a question" in `app/ui/drive/part_tests.blood`; "daemon: an edit replaces only the text it was made from" in `app/server/repeat_tests.blood`; the journey `somebody_else_changed_it_too`
+- **Status:** 4d7064a
 
 ### 290. Saving a file turns its "\r\n" line ends into "\n"
 - **Where:** `saveFileContent` in `internal/ui/panes/files.go:992`, which saves `Buffer.String()`. That text has "\n" for every break; MyGo's `Buffer.WriteTo` would write each line with its own.
