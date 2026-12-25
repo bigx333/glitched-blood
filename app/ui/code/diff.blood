@@ -91,15 +91,21 @@ pub struct Diff {
     /// The lines the user selected by their numbers
     pub selected: Option<LineRange> = .None
     priv anchor: u64 = 0
-    /// The text the user selected
-    picked: Option<Picked> = .None
+    /// The sides' editors, for their carets, and the one that has the keys or had them last
+    one: Editor
+    two: Editor
+    active: Side = .New
+    /// The steady clock at the last message, for the carets
+    now_ns: u64 = 0
     /// One search for both sides: `find.found` are the new text's matches, and these the old one's
     find: Find = Find {}
     found_old: Vec<Match> = []
     find_for: u64 = 0
-    /// The match that was gone to isn't in view yet
-    reveal_match: bool = false
-    /// The viewer's own ID, since a bar was opened
+    /// The side of the current match
+    match_on: Side = .New
+    /// Brings a side's caret into view at the next layout; `true` into its middle
+    reveal: Option<(Side, bool)> = .None
+    /// The viewer's own ID
     place: ui.Id = ui.Id.none()
     /// The line being typed into "Go to line", and where the view was before
     go: Option<str> = .None
@@ -114,6 +120,9 @@ pub struct Diff {
     gaps: Vec<Gap> = []
     /// The top of each row, and the bottom of the last
     tops: Vec<f64> = [0.0]
+    /// The row of each line of the old text, and of the new; `no_line()` for one that doesn't show
+    priv rows_old: Vec<u64> = []
+    priv rows_new: Vec<u64> = []
     built: u64 = 0
     /// By hunk, each made as it comes into view
     words: Vec<Words> = []
@@ -129,9 +138,12 @@ pub struct Diff {
     x: [f32; 2] = [0.0, 0.0]
     /// The line under the pointer
     hovered: Option<(Side, u64)> = .None
+    /// It is over the line's number
+    at_number: bool = false
+    near_number: bool = false
     pointer_in: bool = false
-    /// It has the keys
-    focused: bool = false
+    /// The side that has the keys
+    focused: Option<Side> = .None
     drag: Dragging = .None
     /// The size or what shows changed since the last `lay_out`
     stale: bool = true
@@ -142,7 +154,7 @@ pub struct Diff {
 
 /// What the pointer holds.
 @derive(Copy, Eq, Show)
-enum Dragging { None, Lines(Side), Text, Divider }
+enum Dragging { None, Lines(Side), Text(Side), Divider }
 
 /// How many unchanged lines show around a change, and come with each press on an arrow.
 priv const CONTEXT: u64 = 3
@@ -164,11 +176,11 @@ pub fn Diff.of_file(path: str, old: str, new: str, patch: Option<FilePatch>) -> 
         if (try p.apply(old)) is .Ok(made) && made == new {
             let hunks: Vec<Hunk> = []
             for h in p.hunks { push_runs(mut hunks, h, hunk_line(h.old_start, h.old_lines), hunk_line(h.new_start, h.new_lines)) }
-            return Diff { old: move a, new: move b, hunks: move hunks }
+            return Diff { one: side_editor(a), two: side_editor(b), old: move a, new: move b, hunks: move hunks }
         }
     }
     let hunks = compare_lines(a.lines, a.ends, b.lines, b.ends)
-    Diff { old: move a, new: move b, hunks: move hunks }
+    Diff { one: side_editor(a), two: side_editor(b), old: move a, new: move b, hunks: move hunks }
 }
 
 /// A patch without its files: the lines of its hunks, numbered as in the files, each hunk under its
@@ -203,7 +215,7 @@ pub fn Diff.of_patch(p: FilePatch) -> Diff {
     }
     a.restarts = part.old_starts.clone()
     b.restarts = part.new_starts.clone()
-    Diff { old: move a, new: move b, hunks: move hunks, partial: .Some(move part) }
+    Diff { one: side_editor(a), two: side_editor(b), old: move a, new: move b, hunks: move hunks, partial: .Some(move part) }
 }
 
 pub fn Diff.text(d: Diff, side: Side) -> view Text from { d } { if side == .Old { d.old } else { d.new } }
@@ -273,6 +285,13 @@ priv fn Diff.key(d: Diff) -> u64 {
 /// Whether it has to be laid out and drawn again.
 pub fn Diff.wants_frame(d: Diff) -> bool { d.stale || d.fresh }
 
+/// When the carets next show or hide, on the steady clock.
+pub fn Diff.next_blink(d: Diff, now_ns: u64) -> Option<u64> {
+    let side = d.focused?
+    let since = if side == .Old { d.one.caret_ns } else { d.two.caret_ns }
+    if now_ns < since { .None } else { .Some(since + ((now_ns - since) / BLINK_NS + 1) * BLINK_NS) }
+}
+
 /// Lays out what the next frame shows. `size` is the code font's. While the highlighter has
 /// more to do, `wants_frame` stays true.
 pub fn Diff.lay_out(mut d: Diff, mut h: nova.richtext.Highlighter, size: f32, width: |[u8], ui.Font| -> f32) {
@@ -290,7 +309,9 @@ pub fn Diff.lay_out(mut d: Diff, mut h: nova.richtext.Highlighter, size: f32, wi
         d.hold_line(hold)
     }
     d.find_now()
+    if std.mem.replace(mut d.reveal, .None) is .Some(to) && d.size.h > 0.0 { d.show_caret(to.0, to.1); d.fresh = true }
     d.keep_in_bounds()
+    d.pair_brackets()
     let (from, to) = d.shown()
     let (a0, a1, b0, b1) = (no_line(), 0u64, no_line(), 0u64)
     for i in from..to {
@@ -360,9 +381,29 @@ priv fn Diff.build(mut d: Diff) {
         rows[i].run_end = if runs { rows[i + 1].run_end } else { i }
     }
     d.tops = Vec.with_capacity(rows.len() + 1)
+    d.rows_old = Vec.filled(n_old, no_line())
+    d.rows_new = Vec.filled(n_new, no_line())
     let y: f64 = 0.0
-    for r in rows { d.tops.push(y); y += r.h.to_f64() }
+    for i in 0..rows.len() {
+        let r = rows[i]
+        d.tops.push(y)
+        y += r.h.to_f64()
+        if r.kind != .Line { continue }
+        if r.a != no_line() { d.rows_old[r.a] = i }
+        if r.b != no_line() { d.rows_new[r.b] = i }
+    }
     d.tops.push(y)
+    // What the carets go past.
+    let (old, new): (Vec<Hidden>, Vec<Hidden>) = ([], [])
+    let before: u64 = 0
+    for g in d.gaps {
+        if g.hidden == 0 { continue }
+        old.push(Hidden { from: g.hide_a, to: g.hide_a + g.hidden - 1, before })
+        new.push(Hidden { from: g.hide_b, to: g.hide_b + g.hidden - 1, before })
+        before += g.hidden
+    }
+    d.one.hide(move old)
+    d.two.hide(move new)
     d.rows = move rows
 }
 
@@ -530,7 +571,7 @@ fn Diff.max_x(d: Diff, side: Side) -> f32 {
     std.f32.max(w + d.metrics.advance - d.text_room(side), 0.0)
 }
 
-priv fn Diff.keep_in_bounds(mut d: Diff) {
+fn Diff.keep_in_bounds(mut d: Diff) {
     d.y = std.f64.max(std.f64.min(d.y, d.max_y()), 0.0)
     for side in [Side.Old, .New] { let k = side.index(); d.x[k] = std.f32.max(std.f32.min(d.x[k], d.max_x(side)), 0.0) }
 }
@@ -564,13 +605,15 @@ priv fn Diff.hold_line(mut d: Diff, was: Option<(u64, u64, f64)>) {
     }
 }
 
+/// The row that shows a line of a side.
+fn Diff.row_with(d: Diff, side: Side, line: u64) -> Option<u64> {
+    let all: [u64] = if side == .Old { d.rows_old } else { d.rows_new }
+    if line < all.len && all[line] != no_line() { .Some(all[line]) } else { .None }
+}
+
 /// Brings a line of the texts into the middle of the view.
 pub fn Diff.show_line(mut d: Diff, side: Side, line: u64) {
-    for i in 0..d.rows.len() {
-        if d.rows[i].kind == .Line && (if side == .Old { d.rows[i].a } else { d.rows[i].b }) == line {
-            d.y = d.tops[i] - (d.size.h / 2.0).to_f64()
-            d.keep_in_bounds()
-            return
-        }
-    }
+    let .Some(i) = d.row_with(side, line) else { return }
+    d.y = d.tops[i] - (d.size.h / 2.0).to_f64()
+    d.keep_in_bounds()
 }

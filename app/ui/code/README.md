@@ -12,7 +12,7 @@ e.lay_out(mut highlighter, font_size, measure)
 nova.ui.code.draw_editor(e, t, mut v, "editor", "main.go", { m => .Edit(m.clone()) })
 ```
 
-A diff is `Diff.of_file(path, old, new, patch)` or `Diff.of_patch(p)`, with `on`, `lay_out` and `draw_diff` alike. The last closure of `draw_diff` draws what goes under a line: `Diff.notes` says where, and how high.
+A diff is `Diff.of_file(path, old, new, patch)` or `Diff.of_patch(p)`, with `on`, `lay_out`, `next_blink` and `draw_diff` alike. Each side is an `Editor` that only looks: it has its own carets, keys and text field, and borrows its text while a command runs (`diff_select`). In one column there is only the new text's. The last closure of `draw_diff` draws what goes under a line: `Diff.notes` says where, and how high.
 
 | File | What |
 |---|---|
