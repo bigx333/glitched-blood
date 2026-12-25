@@ -166,7 +166,7 @@ each. All 133,152 drawings and errors are the same, byte for byte:
 | `gantt` | 6,954 | `railroad` | 3,021 | `wardley` | 3,363 |
 | `git` | 3,762 | `requirement` | 6,156 | `xychart` | 2,451 |
 
-pele-go's own fixtures, on the same build:
+pele-go's own fixtures, on the same commit:
 
 | Fixture | Cases | Differ |
 |---|---:|---:|
