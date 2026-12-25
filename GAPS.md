@@ -10,10 +10,8 @@ Nothing stands in the way of these. The row goes with the fix.
 |---|---|---|---|
 | `app/server`, `app/novad/cli` | No build listens on this Mac's Tailscale address or announces itself on the local network yet. Both are ported (`app/server/nearby.blood`) and off by default | The build that takes the original's place has to set `DaemonConfig.announces` in `run_daemon_command` | `internal/daemon/server/mdns.go` |
 | `app/rpc` | What follows `invalid params: ` in an error is worded differently, and so is the refusal of a request to `/api/pool/relay` that is no WebSocket | `nova.protocol.json_syntax_error` and `json_type_error` have Go's words, but aren't used here yet; the other text is of Go's WebSocket library | `internal/daemon/server/handlers.go`, `handlers_pool_relay.go` |
-| `app/ui/thread` | The header has no button for the thread's browser | It waits for `AppState.browser_toggle`, which is being written | `internal/ui/thread/timeline.go` |
-| `app/ui/thread` | A message's exact time, and what the header's title and lamps say on hover, reach assistive technology but show no tooltip | It waits for `v.tip`, which is being written | `internal/ui/thread/timeline.go` |
-| `app/ui/thread` | Copying a selection from a message puts plain text on the clipboard, without the HTML beside it | `Desk.copy_text` takes text only; `ui.desktop` can do both since 848d062 | `internal/ui/markdown/view.go` |
-| `app/ui/visuals` | HTML pages in a chat show as a card that opens them, not live | The window has to call `nova.ui.visuals.step_pages` and provide the web views, which is being written | `internal/ui/visuals/pool.go` |
+| `app/nova/desktop` | Copying a selection from a message puts plain text on the clipboard, without the HTML and Markdown beside it | The chat gives all three to `Desk.copy_rich`; the Mac's `Desk` has to write them with `ui.desktop.clipboard_write_rich` | `internal/ui/markdown/view.go` |
+| `app/ui/visuals` | HTML pages in a chat are live, but only their shutting in was tried with real web views, not how they show in a chat | It needs a window; being tried in the VM | `internal/ui/visuals/pool.go` |
 
 ## Reaching other machines and services
 
