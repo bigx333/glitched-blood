@@ -468,3 +468,11 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Repeat:** attach a file of 60 MB in a thread on a hub that is reached at 10 Mbit/s.
 - **Test:** "a large file has the time a slow line needs" in `app/client/downloads_tests.blood`.
 - **Status:** 127b35a
+
+### 53. A toast jumps down as it goes
+- **Where:** `ToastStack` in `internal/ui/shell/overlays.go:33`. The stack hangs from the window's bottom edge and is as high as its toasts.
+- **What happens:** a toast that leaves no longer takes room, so the stack gets lower and its top moves down. The leaving toast keeps its place from that top, so it jumps down by its own height and the gap. The last or only one is then mostly below the window, and hardly anything shows of its way out, 24 points to the right.
+- **Fix:** keep the leaving toast where it was in the window, as the port does.
+- **Repeat:** Cmd+Shift+U while nothing waits for you, and slow down a recording of the toast as it goes.
+- **Test:** "a toast shrinks and slides to the right as it goes" in `app/ui/shell/shell_tests.blood`.
+- **Status:** the port never had it: 7ae5ace
