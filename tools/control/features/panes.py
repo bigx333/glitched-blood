@@ -100,6 +100,48 @@ def edit_a_file(j):
 
 
 @journey("Panes")
+def a_file_tab_with_unsaved_text_asks_before_it_closes(j):
+    _, t = in_project(j, "Hello", {"note.txt": b"one"})
+    w = j.ui
+    asked = lambda: w.has("text:~Save changes to")
+    typed = lambda: next((n.value for n in w.settle().nodes if n.role == "field" and n.label == "Code editor"), "")
+    def opened():
+        pane(j, "Files")
+        w.press("~note.txt")
+        text = next(n for n in w.settle().nodes if n.role == "field" and n.label == "Code editor")
+        w.click(text.x + 200, text.y + 8)
+        w.key("Cmd+Right")
+    opened()
+    w.press("button:Close note.txt")
+    j.check("without edits the tab closes at once", not asked() and not w.has("button:Close note.txt"))
+    opened()
+    w.type(" two")
+    w.press("button:Close note.txt")
+    j.shows('Save changes to "note.txt"?', called="with edits it asks first")
+    j.picture("the question")
+    w.press("button:Cancel")
+    j.check("Cancel keeps the tab and the text", w.has("button:Close note.txt") and typed() == "one two" and on_disk(t, j, "note.txt") == "one")
+    w.press("button:Close note.txt")
+    w.press("button:Discard")
+    j.check("Discard closes it and writes nothing", not asked() and not w.has("button:Close note.txt") and on_disk(t, j, "note.txt") == "one")
+    opened()
+    w.type(" three")
+    w.settle()
+    with open(f"{folder(t, j)}/note.txt", "w") as f: f.write("theirs")
+    w.press("button:Close note.txt")
+    w.press("button:Save", limit=5)
+    j.shows("conflict", called="a file that changed meanwhile isn't overwritten, and the question says why")
+    j.check("and has what was written", on_disk(t, j, "note.txt") == "theirs")
+    w.press("button:Cancel")
+    j.check("the tab and the text are still there", w.has("button:Close note.txt") and typed() == "one three")
+    with open(f"{folder(t, j)}/note.txt", "w") as f: f.write("one")
+    w.press("button:Close note.txt")
+    w.press("button:Save", limit=5)
+    j.until("Save writes it", lambda: on_disk(t, j, "note.txt") == "one three")
+    j.check("and the tab closes", not asked() and not w.has("button:Close note.txt"))
+
+
+@journey("Panes")
 def a_file_keeps_its_line_ends_and_what_was_typed(j):
     _, t = in_project(j, "Hello", {"mixed.txt": b"one\r\ntwo\nthree\r\n"})
     w = j.ui
@@ -120,7 +162,8 @@ def a_file_keeps_its_line_ends_and_what_was_typed(j):
     j.shows("Save failed", called="a file changed on the disk isn't overwritten")
     j.check("the disk keeps it", raw() == b"theirs\n")
     w.press("button:Reload file")
-    j.shows("theirs", called="Reload shows it")
+    w.press("button:Discard")
+    j.shows("theirs", called="Reload shows it, once what was typed is given up")
     w.click(text.x + 200, text.y + 8)
     w.key("Cmd+Z")
     j.shows("mine", called="and undoing brings back what was typed")
