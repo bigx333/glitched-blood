@@ -737,3 +737,57 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** it returns early only for `pid <= 0`, so `pid == 1` reaches `syscall.Kill(-pid, …)` with `-pid == -1`. `kill(-1, sig)` signals every process the user may signal, not one process group. A PTY child is never PID 1 on a normal host, so it is a latent footgun rather than a reachable bug, but the guard is off by one.
 - **Fix:** return early for `pid <= 1`, as the port does. `kill(0, …)` (whole group of the caller) and `kill(-1, …)` are both too broad for a single session.
 - **Status:** never in the port, which refuses `pid <= 1` in `signal_group` (`app/ptyhost/serve.blood:161`); `pkg/pty` also signals only verified members of the child's own session (`Pty.kill_and_close`).
+
+### 130. A deleted thread keeps its tab, and Back leads to it
+- **Where:** `RemoveThread` in `internal/ui/state/state.go:1596`. It leaves the active tab to `Navigate(RouteNew)`, which goes to the New thread tab instead when one is open. No tab's history is cleaned.
+- **What happens:** with a New thread tab open, deleting the thread in view leaves its tab in the strip, with an empty chat of a thread that is gone. In every tab that has shown the thread, Back and Forward still lead to it. Dismissing a launch that failed does the same.
+- **Fix:** go to the new thread first, then close every tab that still shows the deleted one, and take it out of the histories.
+- **Repeat:** Open a thread beside a New thread tab and delete it.
+- **Test:** "a deleted thread leaves no tab behind and no way back to it" in `app/ui/state/navigation_tests.blood`
+- **Status:** 4f6e6b8
+
+### 131. A window tab can't be dragged to the right by one, nor to the end
+- **Where:** `MoveTab` in `internal/ui/state/routes.go:392`: after it has taken the tab out, it lowers the target's index, so the tab lands left of the one it was dropped on.
+- **What happens:** dropped on its right neighbour a tab stays where it is. Dropped further to the right it lands one short, so never last. To the left it is right.
+- **Fix:** insert at the index the target had.
+- **Repeat:** With three tabs, drag the first onto the second.
+- **Test:** "a tab goes to where it is dropped, to the right as well" in `app/ui/state/navigation_tests.blood`
+- **Status:** 4f6e6b8
+
+### 132. Opening a thread takes its "Needs you" away when PR Autopilot raised it
+- **Where:** `syncThreadAttention` in `internal/ui/state/state.go:2422`. Each list of messages runs it, and it knows only requests. PR Autopilot flags a thread without one (`internal/daemon/store/pr_autopilot.go:108`).
+- **What happens:** as soon as the thread's messages load, it leaves "Needs you" in the sidebar and the queue, though nothing was done about it. It comes back with the next list of threads.
+- **Fix:** without a request, clear the flag only on a thread that waited for one: its status is waiting, or it has a reason.
+- **Repeat:** Let Autopilot give up on a pull request, then open its thread.
+- **Test:** "a thread the hub flags without a question stays flagged when its messages load" in `app/ui/state/live_tests.blood`
+- **Status:** 58cb4c6
+
+### 133. PR Autopilot looks off when it couldn't be read
+- **Where:** `callPRAutopilot` in `internal/ui/state/pulls.go:205` marks it as loaded after an error too.
+- **What happens:** if the first read fails, as while reconnecting, Autopilot and Auto-Review show as off and can be pressed, whatever they are on the hub. It is read again only once something about it changes.
+- **Fix:** after a failed read leave it unloaded, which keeps the buttons off, and read again a little later.
+- **Repeat:** Open a pull request with Autopilot on while the hub is out of reach.
+- **Test:** "an Autopilot that couldn't be read isn't taken for one that is off" in `app/ui/state/calls_tests.blood`
+- **Status:** 58cb4c6
+
+### 134. A thread shows the branch and changes of another machine's folder
+- **Where:** `DeltaGitChange` in `applyDelta`, `internal/ui/state/state.go:3425`, which looks for the threads by their folder alone.
+- **What happens:** two servers with the same user and project have the same worktree paths. A commit on one changes the branch and the counts shown for the thread on the other, until the next list of threads.
+- **Fix:** compare the event's host too.
+- **Test:** "a branch changes only on its own machine" in `app/ui/state/live_tests.blood`
+- **Status:** 58cb4c6
+
+### 135. Words of a reply can show twice while it is written
+- **Where:** `ApplyMessageList` in `internal/ui/state/state.go:2237` and the text events after it. The daemon stores a piece of text before it sends it (`internal/daemon/orchestrator/engine.go:3430`).
+- **What happens:** a list of messages can hold pieces of text whose events are still on their way. Each of those is then added a second time: "The quick brownquick brown". It is right again with the next list. It takes a list that overtakes an event, so it is rare on one machine and likelier with a remote one.
+- **Fix:** remember what the list had beyond the stream, and pass over it as the events bring it. Better: number the text events, so that nobody has to guess.
+- **Test:** "a list that is ahead of the stream doesn't double what the stream still brings" in `app/ui/state/live_tests.blood`
+- **Status:** 58cb4c6
+
+### 136. ⌘T seems to do nothing while a New thread tab is open
+- **Where:** `NewTab` in `internal/ui/state/routes.go:206`: when it goes to the New thread tab there is, it tells no view. `Navigate` does.
+- **What happens:** after ⌘T or New Window Tab in the palette the other tab is active, but the window goes on showing the old one until something else changes. From the menu bar it works.
+- **Fix:** `Touch(DomainNav)` there too.
+- **Repeat:** With a New thread tab open, go to a thread in another tab and press ⌘T.
+- **Test:** "New Tab says that it went to the New thread tab" in `app/ui/state/navigation_tests.blood`
+- **Status:** never in the port's window, which draws the tabs anew after every message; its state says so too since 4f6e6b8
