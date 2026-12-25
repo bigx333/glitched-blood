@@ -192,7 +192,8 @@ class App:
         self.click("Add a project")
         self.click("Folder path", role="")
         self.type(DIR + "/work/alpha")
-        time.sleep(0.6)
+        self.one("Git repository", role="", limit=15)  # The dialog has looked at the folder; before, its button does nothing.
+        time.sleep(0.3)
         self.click("Add Project", last=True, exact=True)
         self.shows("Runs in alpha")
         self.thread("Hello project")

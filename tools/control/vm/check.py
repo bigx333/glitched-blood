@@ -708,6 +708,46 @@ def idle_agents(a):
 
 
 @part
+def limit_after_rest(a):
+    """An agent put to rest meets a limit with the next message, and the one after that works. Each time the old
+    conversation is resumed, and no message is said twice."""
+    a.stop()
+    run("mkdir -p kept && ln -sf $PWD/fakes kept/claude && rm bin/claude && cat > bin/claude && chmod +x bin/claude", stdin=f"""#!/bin/sh
+{DIR}/kept/claude "$@" | sed -l "s/The fake provider failed\\./You've hit your session limit/"
+""")
+    a.start(env="NOVA_AGENT_REST_MS=8000")
+    daemon = lambda: json.loads(run("cat home/.nova-blood/daemon.json") or "{}").get("pid", 0)
+    agents = lambda: run(f"pgrep -P {daemon()} | xargs -n1 ps -o pid=,args= -p | grep -- --print").strip()
+    heard = lambda: [json.loads(l) for l in run("cat $(find . -name claude.jsonl -path '*fakelog*')").splitlines() if l.startswith("{")]
+    turns = lambda: a.sql("SELECT group_concat(status) FROM (SELECT status FROM runs ORDER BY rowid)")
+    a.project()
+    session = a.sql("SELECT provider_session_id FROM runs LIMIT 1")
+    a.check("the first turn has a conversation", session)
+    a.until("the agent is put to rest", lambda: not agents(), limit=40)
+    a.send("[error] First after the rest")
+    a.shows("hit your session limit", limit=10, called="the limit is said")
+    a.until("and the turn has failed", lambda: turns() == "completed,failed")
+    a.shot("limit")
+    end = time.time() + 30
+    while agents() and time.time() < end: time.sleep(1)
+    again = not agents()
+    a.say("the agent is put to rest again" if again else "its process stays after a turn that failed")
+    a.send("Second after the rest")
+    a.shows("Echo: Second after the rest", limit=10, called="the next message is answered")
+    a.equal("three turns, one after the other", turns(), "completed,failed,completed")
+    log = heard()
+    spoken = [x["pid"] for x in log if x.get("prompt")]
+    # Nova also starts the CLI ahead of time, and to ask what it can do.
+    starts = [x["start"]["argv"] for x in log if "start" in x and x["pid"] in spoken]
+    resumed = [v[v.index("--resume") + 1] if "--resume" in v else "" for v in starts]
+    a.equal("after each rest it goes on with the old conversation", resumed, ["", session, session][:3 if again else 2])
+    prompts = [json.dumps(x["in"]) for x in log if x.get("prompt")]
+    for text in ("Hello project", "First after the rest", "Second after the rest"):
+        a.equal(f"it got {text!r} once", sum(text in p for p in prompts), 1)
+    a.equal("and nothing else", len(prompts), 3)
+
+
+@part
 def compact(a):
     a.project()
     notes = lambda t: a.sql(f"SELECT count(*) FROM messages m JOIN threads t ON t.id = m.thread_id WHERE t.title LIKE '{t}%' AND m.role = 'system'")
