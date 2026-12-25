@@ -198,6 +198,108 @@ priv fn send_message(p: nova.protocol.MessageSendParams) -> nova.protocol.Messag
     ask(nova.protocol.METHOD_MESSAGE_SEND, nova.protocol.encode(p))?
 }
 
+/// How long a tool waits on a cross-thread card before it returns and lets the agent call again. Short,
+/// because a CLI gives a tool call about a minute; the card lives as long as the turn, so a later call
+/// in the same turn finds it still open.
+priv const CARD_WAIT_SECONDS: i64 = 55
+
+/// What a refused cross-thread `message.send` carries in its `details` (bug 42): the id of the card the
+/// daemon raised, and that the user must answer it.
+@derive(nova.protocol.Wire)
+priv struct CardRefusal {
+    @nova.protocol.Wire(name: "requestId") request_id: str = ""
+    @nova.protocol.Wire(name: "needsUser") needs_user: bool = false
+}
+
+/// What a tool reports back about a cross-thread card.
+@derive(nova.protocol.Wire)
+priv struct CardWaited {
+    request_id: str = ""
+    status: nova.protocol.RuntimeRequestStatus = .Unknown("")
+    sent: bool = false
+    @nova.protocol.Wire(omitempty: true) timed_out: bool = false
+    @nova.protocol.Wire(omitempty: true) outcome: str = ""
+    @nova.protocol.Wire(omitempty: true) note: str = ""
+    message: str = ""
+}
+
+/// The request id of a cross-thread card in a refusal's `details`, or "" when it is an ordinary one.
+priv fn card_request_id(details: str) -> str {
+    if trim(details).is_empty() { return "" }
+    let c = nova.protocol.decode<CardRefusal>(details) catch { _ => return "" }
+    if c.needs_user { trim(c.request_id) } else { "" }
+}
+
+/// Sends `p` with `mayAskUser`, so a higher local thread outside the caller's crew raises the user's
+/// card instead of a bare refusal (bug 42). A send that goes straight through, or any other refusal,
+/// is returned as before; when a card is raised, waits on it a short while and reports what the user
+/// chose.
+priv fn send_maybe_card(p: nova.protocol.MessageSendParams) -> Answer needs { Daemon, std.sys.Clock } fails { ToolError } {
+    let q = p.clone()
+    q.may_ask_user = true
+    let refusal = match try Daemon.call(nova.protocol.METHOD_MESSAGE_SEND, nova.protocol.encode(q), 0) {
+        .Ok(json) => return .Json(json),
+        .Err(.Rpc(e)) => e.clone(),
+        .Err(other) => fail tool_error(other),
+    }
+    let request_id = card_request_id(refusal.details)
+    if request_id.is_empty() { fail tool_error(.Rpc(refusal)) }
+    wait_on_card(request_id)?
+}
+
+/// Whether the user allowed the card; the hub may still be sending.
+priv fn card_allowed(q: nova.protocol.RuntimeRequest) -> bool {
+    match q.resolution { .Some(r) => { let d = lower(r.decision); d == "allow" || d == "always" }, .None => false }
+}
+
+/// Polls the card `request_id` up to [[CARD_WAIT_SECONDS]], then tells the agent what the user did. It
+/// waits while the card is pending, and also while it is allowed but the hub hasn't recorded the send
+/// yet (an empty `outcome`): only a final outcome ("sent", "failed" or "unknown") ends the wait. On a
+/// timeout the agent is told to call again with the same message in this turn, or go on without sending.
+priv fn wait_on_card(request_id: str) -> Answer needs { Daemon, std.sys.Clock } fails { ToolError } {
+    let start = std.sys.Clock.now()
+    let request: nova.protocol.RuntimeRequest = ask(nova.protocol.METHOD_REQUEST_GET, id_param(request_id))?
+    loop {
+        let outcome = if request.resolution is .Some(r) { lower(r.outcome) } else { "" }
+        let note = if request.resolution is .Some(r) { r.note.clone() } else { "" }
+        if !outcome.is_empty() {
+            // The hub finished: the message went, or it couldn't.
+            let sent = outcome == "sent"
+            // "sent": delivered. "failed": note has the reason. "unknown": the hub ended after the
+            // allow and can't tell whether it went — note says so, so don't claim it wasn't delivered.
+            return json_of(CardWaited {
+                request_id: request_id.clone(),
+                status: request.status.clone(),
+                sent,
+                outcome,
+                note: note.clone(),
+                message: if sent { "The user allowed the send; your message was delivered." } else { first_of([note, "The send could not be completed."]) },
+            })
+        }
+        let waiting = request.status is .Pending || card_allowed(request)
+        if !waiting {
+            // Answered, but not an allow and no outcome: the user denied, dismissed or deferred it.
+            return json_of(CardWaited {
+                request_id: request_id.clone(),
+                status: request.status.clone(),
+                note: note.clone(),
+                message: first_of([note, "The user didn't allow the send; nothing was delivered."]),
+            })
+        }
+        let left = CARD_WAIT_SECONDS * 1000 - elapsed_ms(start)
+        if left <= 0 {
+            return json_of(CardWaited {
+                request_id: request_id.clone(),
+                status: request.status.clone(),
+                timed_out: true,
+                message: if card_allowed(request) { "The user allowed the send; it is still going out. Call again with the same message in this turn to see the result." } else { "The user hasn't answered the card yet. To keep waiting, call again with the same message in this turn; or go on without it. When your turn ends, the card goes away." },
+            })
+        }
+        pause(std.num.min<u64>(left.to_u64(), POLL_MS))?
+        request = ask<nova.protocol.RuntimeRequest>(nova.protocol.METHOD_REQUEST_GET, id_param(request_id))?
+    }
+}
+
 /// The `thread_id` argument, which must be there.
 priv fn target_arg(a: Args) -> str fails { ToolError } {
     let id = first_arg(a, "thread_id threadId")
@@ -205,6 +307,9 @@ priv fn target_arg(a: Args) -> str fails { ToolError } {
     id
 }
 
+// `crew_message` only reaches threads its caller owns — a child or a crew-mate (see `owned_thread`) —
+// which are never "above" the caller, so it never raises a cross-thread card. `message_agent` is the
+// tool that can ask the user (bug 42).
 priv fn crew_message(s: Session, raw: str) -> Answer needs { Daemon, std.Log } fails { ToolError } {
     let a = read_args(raw, "thread_id threadId text delivery provider_id providerId model_id modelId effort permission_mode permissionMode")?
     let target = target_arg(a)?
@@ -529,7 +634,7 @@ priv struct Reported {
 }
 
 /// Sends a report to another thread, or to the one the caller works for.
-priv fn message_agent(s: Session, raw: str) -> Answer needs { Daemon } fails { ToolError } {
+priv fn message_agent(s: Session, raw: str) -> Answer needs { Daemon, std.sys.Clock } fails { ToolError } {
     let a = read_args(raw, "to message text state delivery")?
     let body = first_arg(a, "message text")
     if body.is_empty() { fail bad_args("message is required") }
@@ -566,14 +671,27 @@ priv fn message_agent(s: Session, raw: str) -> Answer needs { Daemon } fails { T
         },
         .Err(.Failed { code: "not_found", .. }) => {
             // The thread can't take a notice: send it as a message.
-            let from = first_of([me.code.clone(), me.title.clone(), me.id.clone()])
             r.result = .Some(send_message(nova.protocol.MessageSendParams {
                 thread_id: target.id.clone(),
-                text: "[agent report from $from (${me.id}) | state=$state]\n$body",
+                text: report_text(me, state, body),
                 delivery,
             })?)
+        },
+        .Err(.Failed { code: "forbidden", .. }) => {
+            // A higher thread outside the crew won't take a notice; offer the user the card for a send.
+            return send_maybe_card(nova.protocol.MessageSendParams {
+                thread_id: target.id.clone(),
+                text: report_text(me, state, body),
+                delivery,
+            })?
         },
         .Err(e) => fail e.clone(),
     }
     json_of(r)
+}
+
+priv fn report_text(me: nova.protocol.Thread, state: str, body: str) -> str {
+    // The thread's id alone, never its (agent-settable, changeable) title, so a retried report is the
+    // same text and the hub gives back the same open card instead of raising a second one.
+    "[agent report from ${me.id} | state=$state]\n$body"
 }

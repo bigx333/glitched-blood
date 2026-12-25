@@ -66,6 +66,8 @@ Handling reports doesn't take the thread lock. It changes `ActiveSession` under 
 
 **Rest** (`rest.blood`). An agent's process that had nothing to do for an hour (`AGENT_REST_MS`; `NOVA_AGENT_REST_MS` for tests) is ended as at archiving, and the next message resumes its session. One timer looks at all sessions. The engine rules out what it knows of (runs, questions, queue, crew, compactions), and `Providers.rest` the rest: background tasks, timers and programs the agent started, and rights that only the CLI knows. Rights that Nova keeps go to the next session in `SessionRequest.rights`. In doubt the process stays. `ensure_session` waits for the old process to be gone.
 
+**Asking to send** (`ask_to_send.blood`). An agent that wants to write to a thread with more rights asks the user on a card in its own thread. What would be sent waits in `State.asks`, in memory only: a card without an entry sends nothing. Whoever takes the entry out (`take_ask`) is the only one to act on it: the answer, the end of the turn, a stop, the deletion of either thread, or a send that the agent may do by itself by then (`before_agent_send`). After a yes the job `SendAsked` takes the target's lock, looks at everything once more and sends; `outcome` in the card's resolution says what came of it. Unlike other cards, these go with the turn.
+
 ## Events
 
 `commit` writes rows, events and effects together and publishes the stored events with their sequence numbers. `hint` stores and publishes one alone, `send_delta` publishes without storing. All go through `Realtime`.

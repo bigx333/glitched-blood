@@ -1,0 +1,312 @@
+/// An agent wants to send a message to a thread that may do more than its own. The user is asked on a card in
+/// the agent's thread, and the message goes out only if they allow it (bug 42 in `docs/original-bugs.md`).
+///
+/// What would be sent is kept here and nowhere else: a card alone, such as one an agent made itself or one from
+/// before a restart, sends nothing. The card goes with the agent's turn.
+///
+/// Two threads take part, and their locks are never held together. The card is asked and answered under the
+/// asker's; the message is sent by a job of its own under the target's, which looks once more, right before,
+/// whether everything is still as the user saw it.
+namespace nova.orchestrator
+
+/// The card's tool name, by which the window knows it. It means nothing here.
+priv const SEND_CARD: str = "cross_thread_send"
+/// So that the card can show all of it.
+priv const MAX_ASKED_TEXT: i64 = 4000
+/// Cards a thread may have open.
+priv const MAX_ASKS: u64 = 3
+
+/// A message that waits for the user's word, or for its sending.
+@derive(Eq)
+priv struct AskToSend {
+    request_id: str
+    asker_id: str
+    /// The run that asked, and the thread's stops until then.
+    run_id: str
+    stop_epoch: u64
+    target_id: str
+    text: str
+    delivery: str
+    /// How much the target was allowed to do when the user was asked.
+    rank: u64
+}
+
+/// What the user has answered. It's kept until the run that asked is over.
+priv struct AnsweredAsk {
+    ask: AskToSend
+    was_allowed: bool
+    /// It was allowed, and couldn't be sent.
+    has_failed: bool = false
+}
+
+priv fn ask_to_send(c: Core, asker_id: str, run_id: str, p: nova.protocol.MessageSendParams) -> nova.protocol.RuntimeRequest needs { Deps } fails { nova.store.Error } {
+    let slot = hold(c, asker_id)
+    defer unhold(c, slot)
+    c.threads[slot].with { mut _held => ask_to_send_held(c, asker_id, run_id, p)? }
+}
+
+priv fn ask_to_send_held(c: Core, asker_id: str, run_id: str, p: nova.protocol.MessageSendParams) -> nova.protocol.RuntimeRequest needs { Deps } fails { nova.store.Error } {
+    let asker = nova.store.get_thread(asker_id)?
+    if asker.subagent.is_some() || !is_blank(asker.parent_thread_id) || !is_blank(asker.captain_id) {
+        fail refused("forbidden", "only a thread of the user's own can ask to send there. Report to the thread you work for, and let it ask")
+    }
+    let target_id = trimmed(p.thread_id)
+    if target_id == asker.id { fail refused("invalid_request", "this is your own thread") }
+    let delivery = check_asked_message(p)?
+    let target = nova.store.get_thread(target_id) catch { nova.store.Error.NotFound(_) => fail refused("not_found", "thread ${nova.protocol.go_quoted(target_id)} not found"), _ => ? }
+    if is_archived(target) { fail refused("precondition_failed", "that thread is archived, so nothing can be sent to it") }
+    if !is_local(target) { fail refused("forbidden", "that thread is on another machine. Ask the user to send it there themselves") }
+    let .Some((rank, mode)) = nova.store.permission_rank(nova.store.effective_mode(target)) else { fail refused("forbidden", "it isn't known what that thread may do. Ask the user to send it there themselves") }
+
+    // The card shows what will be sent, so a secret of the asker's isn't in either.
+    let secrets = nova.secrets.Vault.redact_values(asker.id)
+    let text = nova.secrets.redact(trimmed(p.text), secrets)
+    if chars_of(text) > MAX_ASKED_TEXT { fail refused("invalid_request", "a message that the user has to allow may have at most $MAX_ASKED_TEXT characters. Shorten it") }
+    // Whoever waited may have missed the answer and ask again. The same message isn't sent twice for that.
+    if answered_card(c, asker.id, run_id, target.id, text, delivery) is .Some(id) { return nova.store.get_runtime_request(id)? }
+    let same = c.state.with { mut st =>
+        for a in st.asks { if a.asker_id == asker.id && a.target_id == target.id { return Option<AskToSend>.Some(a.clone()) } }
+        .None
+    }
+    if same is .Some(a) {
+        if a.run_id == run_id && a.text == text && a.delivery == delivery { return nova.store.get_runtime_request(a.request_id)? }
+        fail refused("conflict", "a question about another message to that thread is still open. Wait for the user's answer")
+    }
+
+    let ask = AskToSend { request_id: new_uuid()?, asker_id: asker.id.clone(), run_id: run_id.clone(), stop_epoch: 0, target_id: target.id.clone(), text, delivery, rank }
+    keep_ask(c, ask)?
+    let made = try show_send_card(asker, target, mode, ask, ask.text != trimmed(p.text))
+    // The turn may have ended before the card was there to be taken away.
+    if made is .Err(_) || !is_kept(c, ask.request_id) {
+        withdraw_cards(c, [take_ask(c, ask.request_id) ?? ask])
+        let _ = made?
+        fail turn_over()
+    }
+    clear_prompt_suggestion(c, asker.id)
+    made?
+}
+
+priv fn turn_over() -> nova.store.Error { refused("precondition_failed", "the turn is over, so the user can't be asked any more") }
+
+priv fn is_local(t: nova.protocol.Thread) -> bool { is_blank(t.host_id) || t.host_id == "local" }
+
+priv fn is_archived(t: nova.protocol.Thread) -> bool { t.archived || t.archived_at.is_some() }
+
+/// Refuses what the user couldn't see on the card. Gives how the message is to arrive.
+priv fn check_asked_message(p: nova.protocol.MessageSendParams) -> str fails { nova.store.Error } {
+    if is_blank(p.text) { fail refused("invalid_request", "message text is required") }
+    if !p.attachment_ids.is_empty() { fail refused("invalid_request", "a message that the user has to allow goes without attachments. Describe them in the text") }
+    let plain = nova.protocol.MessageSendParams { thread_id: p.thread_id.clone(), text: p.text.clone(), delivery: p.delivery.clone(), may_ask_user: p.may_ask_user }
+    if p != plain { fail refused("invalid_request", "a message that the user has to allow is only the text: leave out provider, model, effort, speed and permission mode") }
+    let delivery = folded(p.delivery)
+    match delivery {
+        "" | "auto" => "auto",
+        "queue" | "steer" => delivery,
+        _ => fail refused("invalid_request", "a message that the user has to allow can't interrupt a turn. Use delivery auto, queue or steer"),
+    }
+}
+
+/// Keeps the message, if the run still goes on and may ask. In one step, so that the end of the turn either
+/// finds it or comes first.
+priv fn keep_ask(c: Core, given: AskToSend) needs { Deps } fails { nova.store.Error } {
+    let problem = c.state.with { mut st =>
+        if !is_running(st, given.asker_id, given.run_id) { return Option<nova.store.Error>.Some(turn_over()) }
+        if st.answered_asks.any({ r => !r.was_allowed && r.ask.run_id == given.run_id && r.ask.target_id == given.target_id }) {
+            return .Some(refused("forbidden", "the user has said no to a message to that thread. Go on without it"))
+        }
+        let open: u64 = 0
+        for a in st.asks { if a.asker_id == given.asker_id { open += 1 } }
+        if open >= MAX_ASKS { return .Some(refused("conflict", "$MAX_ASKS questions of this kind are open already. Wait for the user's answers")) }
+        st.asks.push(AskToSend { stop_epoch: st.stop_epochs.lookup(given.asker_id) ?? 0, ..given.clone() })
+        .None
+    }
+    if problem is .Some(e) { fail e.clone() }
+}
+
+/// Whether the run is the one that the thread's session works on now.
+priv fn is_running(st: State, thread_id: str, run_id: str) -> bool {
+    if st.closed || run_id.is_empty() { return false }
+    match current_index(st, thread_id) { .Some(i) => !st.sessions[i].closed && st.sessions[i].run_id == run_id, .None => false }
+}
+
+priv fn is_kept(c: Core, request_id: str) -> bool { c.state.with { mut st => st.asks.any({ a => a.request_id == request_id }) } }
+
+priv fn find_ask(c: Core, request_id: str) -> Option<AskToSend> {
+    c.state.with { mut st =>
+        for a in st.asks { if a.request_id == request_id { return Option<AskToSend>.Some(a.clone()) } }
+        .None
+    }
+}
+
+/// Takes the message out. Whoever gets it is the only one to act on it.
+priv fn take_ask(c: Core, request_id: str) -> Option<AskToSend> {
+    c.state.with { mut st =>
+        let .Some(i) = st.asks.find_index({ a => a.request_id == request_id }) else { return Option<AskToSend>.None }
+        (try st.asks.remove(i)).ok()
+    }
+}
+
+/// The card, in the words of the message as it will be sent. `is_redacted`: these aren't the agent's own.
+priv fn show_send_card(asker: nova.protocol.Thread, target: nova.protocol.Thread, mode: nova.protocol.PermissionMode, a: AskToSend, is_redacted: bool) -> nova.protocol.RuntimeRequest
+    needs { Deps } fails { nova.store.Error }
+{
+    let at = nova.store.now()
+    let (title, description) = nova.server.engine.card_words(asker, target, mode.text(), a.text, is_redacted, a.delivery)
+    let secrets = nova.secrets.Vault.redact_values(asker.id)
+    let created = nova.store.create_request_of_run(nova.protocol.RuntimeRequest {
+        id: a.request_id.clone(), thread_id: asker.id.clone(), run_id: a.run_id.clone(), kind: .Permission, status: .Pending, tool_name: SEND_CARD,
+        title: nova.secrets.redact(title, secrets), description: nova.secrets.redact(description, secrets), created_at: at,
+    })?
+    hint(nova.protocol.TABLE_RUNTIME_REQUESTS, .Insert, created.id, scopes_of(asker.project_id, asker.id, a.run_id))
+    hint_thread(asker)
+    nova.server.engine.Realtime.publish(request_event(created, at))
+    created
+}
+
+// --- The answer ---
+
+/// The message that waits for this card, if the answer is one that counts: a yes for this once, or a no.
+priv fn asked_by(c: Core, request_id: str, resolution: nova.protocol.RuntimeRequestResolution) -> Option<AskToSend> fails { nova.store.Error } {
+    let found = find_ask(c, request_id)
+    let decision = folded(resolution.decision)
+    if found.is_some() && decision != "allow" && !is_refusal(decision) && !(decision is "later" | "dismiss") {
+        fail refused("invalid_request", "this question can only be answered with allow or deny")
+    }
+    found
+}
+
+/// Acts on the stored answer to a card that had a message. The asker's lock is held, so the sending is left to
+/// a job.
+priv fn answer_ask(c: Core, a: AskToSend, decision: str) needs { Deps } {
+    let is_first = take_answer(c, a, decision == "allow")
+    if decision != "allow" { return }
+    if is_first { push_job(c, .SendAsked(a.clone())) } else { note_outcome(c, a.request_id, "failed", NOT_WAITING) }
+}
+
+/// Said on a card that is allowed when no message waits for it any more, or never did.
+priv const NOT_WAITING: str = "no message was waiting for this any more: the turn that asked was over, or the agent could send it itself by then"
+
+/// Takes the message out and keeps the answer, in one step. `false` if somebody else has taken it: then a yes
+/// counts for nothing.
+priv fn take_answer(c: Core, a: AskToSend, was_allowed: bool) -> bool {
+    c.state.with { mut st =>
+        let is_first = st.asks.any({ x => x.request_id == a.request_id })
+        st.asks.retain({ x => x.request_id != a.request_id })
+        if (is_first || !was_allowed) && is_running(st, a.asker_id, a.run_id) { st.answered_asks.push(AnsweredAsk { ask: a.clone(), was_allowed }) }
+        is_first
+    }
+}
+
+/// The agent of `asker_id` is about to send `text` to the thread itself, as it may by now. If the user is still being
+/// asked about a message to that thread, that is taken back, so that a late yes doesn't send it again. If they
+/// have already allowed this very text, it's on its way or there, and this one is refused.
+priv fn before_agent_send(c: Core, asker_id: str, target_id: str, text: str) needs { Deps } fails { nova.store.Error } {
+    let target = trimmed(target_id)
+    let own = nova.secrets.redact(trimmed(text), nova.secrets.Vault.redact_values(asker_id))
+    let (open, was_sent) = c.state.with { mut st =>
+        for x in st.answered_asks {
+            if !x.was_allowed || x.has_failed || x.ask.asker_id != asker_id || x.ask.target_id != target { continue }
+            // A report has a line of its own above what the agent said.
+            if x.ask.text == own || x.ask.text.ends_with("\n$own") { return (Vec<AskToSend>.new(), true) }
+        }
+        let out = [a.clone() for a in st.asks if a.asker_id == asker_id && a.target_id == target]
+        st.asks.retain({ a => a.asker_id != asker_id || a.target_id != target })
+        (out, false)
+    }
+    if was_sent { fail refused("conflict", "the user has allowed this very message, so it's already sent or on its way. Don't send it again") }
+    if !open.is_empty() { withdraw_cards(c, open) }
+}
+
+/// The card on which the user has allowed this very message in this run. One that couldn't be sent may be asked again.
+priv fn answered_card(c: Core, asker_id: str, run_id: str, target_id: str, text: str, delivery: str) -> Option<str> {
+    c.state.with { mut st =>
+        for x in st.answered_asks {
+            let a: view AskToSend = x.ask
+            if x.was_allowed && !x.has_failed && a.asker_id == asker_id && a.run_id == run_id && a.target_id == target_id && a.text == text && a.delivery == delivery { return Option<str>.Some(a.request_id.clone()) }
+        }
+        .None
+    }
+}
+
+/// Sends a message that the user has allowed, or says why not.
+priv fn send_asked(c: Core, a: AskToSend) needs { Deps } {
+    let slot = hold(c, a.target_id)
+    let sent = c.threads[slot].with { mut _held => try send_asked_held(c, a) }
+    unhold(c, slot)
+    match sent {
+        .Ok(_) => note_outcome(c, a.request_id, "sent", ""),
+        .Err(e) => {
+            c.state.with { mut st => for x in mut st.answered_asks { if x.ask.request_id == a.request_id { x.has_failed = true } } }
+            note_outcome(c, a.request_id, "failed", e.text())
+        },
+    }
+}
+
+priv fn send_asked_held(c: Core, a: AskToSend) needs { Deps } fails { nova.store.Error } {
+    // This can take seconds, and has to be over before the last look.
+    preempt_idle_compaction(c, a.target_id)
+    let found = try nova.store.get_thread(a.target_id)
+    let target = match found { .Ok(t) => t, .Err(.NotFound(_)) => fail other("the thread is no longer there"), .Err(e) => fail e.clone() }
+    if is_archived(target) { fail other("the thread is archived by now") }
+    if !is_local(target) { fail other("the thread is on another machine by now") }
+    let rank = nova.store.permission_rank(nova.store.effective_mode(target))
+    if !(rank is .Some(r) && r.0 <= a.rank) { fail other("the thread may do more by now than when you were asked") }
+    let goes_on = c.state.with { mut st => is_running(st, a.asker_id, a.run_id) && (st.stop_epochs.lookup(a.asker_id) ?? 0) == a.stop_epoch }
+    if !goes_on { fail other("the turn that asked was stopped or is over") }
+    let _ = send_held(c, "", nova.protocol.MessageSendParams { thread_id: a.target_id.clone(), text: a.text.clone(), delivery: a.delivery.clone() }, .None)?
+}
+
+/// Writes on the card what came of the yes, where the user and the agent that waits both read it.
+priv fn note_outcome(c: Core, request_id: str, outcome: str, note: str) needs { Deps } {
+    let found = (try nova.store.get_runtime_request(request_id)).ok()
+    // It's gone with the asker's thread.
+    let .Some(r) = found else { return }
+    let was = r.resolution ?? nova.protocol.RuntimeRequestResolution {}
+    let now = nova.protocol.RuntimeRequestResolution { outcome: outcome.clone(), note: note.clone(), ..was.clone() }
+    if (try nova.store.set_request_resolution(r.id, now)) is .Err(e) { log("say what came of request ${r.id}: ${e.text()}"); return }
+    let told = nova.protocol.RuntimeRequest { resolution: .Some(now), ..r.clone() }
+    hint(nova.protocol.TABLE_RUNTIME_REQUESTS, .Update, r.id, scopes_of("", r.thread_id, r.run_id))
+    nova.server.engine.Realtime.publish(request_event(told, nova.store.now()))
+}
+
+// --- The end ---
+
+/// Takes back what the thread's agent has asked in the run, or in any if that's "": it's over, or stopped. A yes
+/// that isn't carried out yet finds that out by itself.
+priv fn withdraw_asks_of(c: Core, asker_id: str, run_id: str) needs { Deps } {
+    let gone = c.state.with { mut st =>
+        let out = [a.clone() for a in st.asks if a.asker_id == asker_id && (run_id.is_empty() || a.run_id == run_id)]
+        st.asks.retain({ a => a.asker_id != asker_id || !(run_id.is_empty() || a.run_id == run_id) })
+        out
+    }
+    if !gone.is_empty() { withdraw_cards(c, gone) }
+}
+
+/// The run is over, and with it what the user answered it.
+priv fn forget_answers(c: Core, run_id: str) { c.state.with { mut st => st.answered_asks.retain({ r => r.ask.run_id != run_id }) } }
+
+/// A thread that is deleted can neither ask nor be written to.
+priv fn withdraw_asks_about(c: Core, thread_id: str) needs { Deps } {
+    let gone = c.state.with { mut st =>
+        let out = [a.clone() for a in st.asks if a.asker_id == thread_id || a.target_id == thread_id]
+        st.asks.retain({ a => a.asker_id != thread_id && a.target_id != thread_id })
+        out
+    }
+    if !gone.is_empty() { withdraw_cards(c, gone) }
+}
+
+/// Dismisses the cards of messages that were taken out. One that was answered at the same moment stays answered.
+priv fn withdraw_cards(c: Core, all: Vec<AskToSend>) needs { Deps } {
+    for a in all {
+        let found = (try nova.store.get_runtime_request(a.request_id)).ok()
+        let .Some(r) = found else { continue }
+        if !((try nova.store.withdraw_runtime_request(r.id, a.asker_id)) is .Ok(true)) { continue }
+        let gone = nova.protocol.RuntimeRequest { status: .Dismissed, resolved_at: .Some(nova.store.now()), ..r.clone() }
+        let scopes = scopes_of("", a.asker_id, a.run_id)
+        hint(nova.protocol.TABLE_RUNTIME_REQUESTS, .Update, r.id, scopes)
+        hint(nova.protocol.TABLE_THREADS, .Update, a.asker_id, scopes)
+        nova.server.engine.Realtime.publish(request_event(gone, nova.store.now()))
+        // As after any answer, what its subagents have reported may reach it now.
+        schedule_subagent_wake(c, a.asker_id)
+    }
+}

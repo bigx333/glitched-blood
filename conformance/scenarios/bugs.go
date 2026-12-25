@@ -585,6 +585,96 @@ func init() {
 		reported(d, cap.Str("id"), 1)
 	})
 
+	// Bug 42, step 2: the card. An agent mid-turn asks, through message_agent, to send to a thread that
+	// may do more than it. The original sends at once (the hole); the port raises a card and sends only
+	// when the user allows it. One scenario each for allow, deny and a stop while the card is open; the
+	// first real path from the tool to the other thread. The golden is the original's (no card); the
+	// port's card and its waiting go into deliberate.json under 42.
+	cardFlow := func(name string, answer func(w *World, d *harness.Daemon, asks, card string)) {
+		add("bugs/42-card-"+name, func(w *World) {
+			d := w.Daemon("data")
+			_, p := repoProject(w, d, "alpha")
+			pid := p.Str("id")
+			mk := func(title, mode string) string {
+				return providerThread(d, "claude", "sonnet", title, M{"projectId": pid, "worktreeMode": "checkout", "permissionMode": mode}).Str("id")
+			}
+			asks := mk("Must ask first", "supervised")
+			higher := mk("May do all", "full_access")
+			// The asker must be mid-turn to ask, so hold its turn at a gate.
+			d.Full().CallAs("the asker's turn", "message.send", M{"threadId": asks, "text": "[gate:ask] working"})
+			w.WaitFake("claude", "[gate:ask]")
+			pausedAt(d, asks, "At gate ask.")
+			// Mid-turn, its agent asks the user to send up. The tool waits for the card; on the original
+			// it sends at once and returns straight away.
+			m := d.MCP(asks, pid, nil)
+			finish := m.StartTool("ask to send up", "message_agent", M{"to": higher, "message": "Please deploy the build", "state": "working"})
+			// The card lands on the asking thread; the original raises none, so wait only briefly.
+			d.Poll(3*second, func() bool {
+				id, _ := d.Peek("request.list", M{"threadId": asks, "status": "pending"}).Get("requests.0.id").(string)
+				return id != ""
+			})
+			card, _ := d.Full().CallAs("the card is up", "request.list", M{"threadId": asks, "status": "pending"}).Get("requests.0.id").(string)
+			if card == "" {
+				card = "no card"
+			}
+			answer(w, d, asks, card)
+			finish().Loose("message")
+			// What reached the higher thread: once after an allow, nothing after a deny or a stop.
+			settle(d, higher)
+			messages(d, higher, "the higher thread in the end")
+			openGate(w, "ask")
+			settle(d, asks)
+		})
+	}
+	cardFlow("allow", func(w *World, d *harness.Daemon, asks, card string) {
+		d.Full().CallAs("the user allows", "request.resolve", M{"id": card, "resolution": M{"decision": "allow"}})
+	})
+	cardFlow("deny", func(w *World, d *harness.Daemon, asks, card string) {
+		d.Full().CallAs("the user denies", "request.resolve", M{"id": card, "resolution": M{"decision": "deny"}})
+	})
+	cardFlow("stop", func(w *World, d *harness.Daemon, asks, card string) {
+		// Stopping the asker takes the open card away; nothing is sent.
+		d.Full().CallAs("the user stops the asker", "thread.stop", M{"threadId": asks})
+		d.Full().CallAs("and answers the gone card", "request.resolve", M{"id": card, "resolution": M{"decision": "allow"}})
+	})
+
+	// The user gives the asker more rights while the card is open. Its next send goes straight out and
+	// takes the card back, so the message reaches the higher thread exactly once, never twice.
+	add("bugs/42-card-rights-up", func(w *World) {
+		d := w.Daemon("data")
+		_, p := repoProject(w, d, "alpha")
+		pid := p.Str("id")
+		mk := func(title, mode string) string {
+			return providerThread(d, "claude", "sonnet", title, M{"projectId": pid, "worktreeMode": "checkout", "permissionMode": mode}).Str("id")
+		}
+		asks := mk("Must ask first", "supervised")
+		higher := mk("May do all", "full_access")
+		d.Full().CallAs("the asker's turn", "message.send", M{"threadId": asks, "text": "[gate:ask] working"})
+		w.WaitFake("claude", "[gate:ask]")
+		pausedAt(d, asks, "At gate ask.")
+		m := d.MCP(asks, pid, nil)
+		finish := m.StartTool("ask to send up", "message_agent", M{"to": higher, "message": "Please deploy the build", "state": "working"})
+		d.Poll(3*second, func() bool {
+			id, _ := d.Peek("request.list", M{"threadId": asks, "status": "pending"}).Get("requests.0.id").(string)
+			return id != ""
+		})
+		card, _ := d.Full().CallAs("the card is up", "request.list", M{"threadId": asks, "status": "pending"}).Get("requests.0.id").(string)
+		if card == "" {
+			card = "no card"
+		}
+		// Up they go, while the card still waits.
+		d.Full().CallAs("the user raises the asker's rights", "thread.update", M{"id": asks, "permissionMode": "full_access"})
+		// Now the agent may send on its own; the direct send goes out and takes the open card back.
+		a := d.AgentOf(asks, d.Token(false))
+		a.CallAs("the agent sends it itself now", "message.send", M{"threadId": higher, "text": "Please deploy the build", "mayAskUser": true})
+		finish().Loose("message")
+		d.Full().CallAs("the card is gone", "request.resolve", M{"id": card, "resolution": M{"decision": "allow"}})
+		settle(d, higher)
+		messages(d, higher, "the higher thread, once only")
+		openGate(w, "ask")
+		settle(d, asks)
+	})
+
 	compact := func(d *harness.Daemon, label, id string, more M) {
 		more["threadId"] = id
 		d.Full().CallAs(label, "thread.compact", more)
