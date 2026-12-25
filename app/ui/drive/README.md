@@ -1,0 +1,31 @@
+# nova.ui.drive
+
+Drive's page: Files, Memory, Skills and MCP Servers. Ports `internal/ui/pages/drive.go`, `memory.go` and `explore.go`. `app/ui/pages` shows it for the routes `.Drive`, `.Memory` and `.Explore` (`is_drive`).
+
+It is an area like the others (`app/ui/README.md`), nested in `pages`. Call `sync` after every message on every page: it forgets a hub's files when another takes over. The dialogs lie over the whole window: draw `draw_over` in the window's own layer, and let Escape call `close_dialog` while `has_dialog`.
+
+| File | What |
+|---|---|
+| `area.blood` | Messages, state, jobs, and which part a route shows |
+| `files.blood`, `files_view.blood` | Volumes, the open file, versions, the last thread's folder |
+| `tree.blood` | A volume's files as a tree, and what the keys do in it |
+| `memory.blood`, `skills.blood`, `mcp.blood`, and their `_view` | The other parts |
+| `texts.blood` | Text areas, Markdown, and where links lead |
+| `parts.blood` | The bar, the entries of a list, a switch |
+
+## Rules
+
+- **An answer never replaces what was typed.** `Doc.take` and `sync_memory` keep a draft that differs from what the hub had. Reads and writes are numbered (`Doc.token`), so an older answer is dropped.
+- **A volume is loaded again when its version grows**, by a hint or by a write from here (`Files.follow_versions`).
+- The tree, the history and both lists are virtual. `lay_out` measures the history's cards, whose messages wrap.
+
+## Differs on purpose
+
+The original loses data in these places:
+
+- Unsaved text survives going to another file or topic and back.
+- A file that failed to load, isn't text, or came cut can't be edited or saved. The original shows it as empty, and saving stores that.
+- Uploading a file that isn't UTF-8 fails with a message. The original stores a damaged copy.
+- Saving, forgetting and restoring a topic, turning a skill on or off, and deleting an MCP server report a failure and take back what they showed. The original ignores it.
+- A topic changed by an agent shows its new text unless there is a draft. The original keeps the old text, and saving stores that.
+- A link to a volume of another scope switches to that scope. The original opens the first volume of the scope that shows.
