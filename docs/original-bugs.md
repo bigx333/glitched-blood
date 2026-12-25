@@ -732,6 +732,14 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Test:** none
 - **Status:** open, the port does the same
 
+### 81. A web page without colours of its own can't be read
+- **Where:** `Background` at `internal/browse/sysweb/sysweb.go:22`, which has MyGo switch off WebKit's own ground (`drawsBackground`) for as long as the page lives.
+- **What happens:** black text on `#0c0c0e`, also in the light app, for every page that sets no background, as plain HTML files and old sites do. The dark colour is meant for the time before a page paints.
+- **Fix:** give the page WebKit's ground back: white, or what its `color-scheme` says. Not simply when the document arrives: that ground shows at once and the page's picture later, so a dark page flashes white. The port asks the page whether it sets a ground. If not, it changes at the first layout with content; else when the page has loaded and shows. Till then the last page's colour stays, or the dark one at first. `about:blank` keeps the dark one.
+- **Repeat:** open a page with `<p>Hello` and nothing else in a Browser pane.
+- **Test:** "a page without colours is on white, as in any browser, and only an empty one shows the app's surface" in `app/browse/web_tests.blood`. That nothing flashes was watched on the screen of the VM, with slow pages (macOS 14).
+- **Status:** bf2d8e5, whose message calls it bug 79
+
 ### 100. Ending a shell with PID 1 would signal every process of the user
 - **Where:** `terminateProcessGroup` in `internal/daemon/runtime/pty/manager.go:1373`, used by every stop and reap path of the terminal manager.
 - **What happens:** it returns early only for `pid <= 0`, so `pid == 1` reaches `syscall.Kill(-pid, …)` with `-pid == -1`. `kill(-1, sig)` signals every process the user may signal, not one process group. A PTY child is never PID 1 on a normal host, so it is a latent footgun rather than a reachable bug, but the guard is off by one.
