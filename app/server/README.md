@@ -26,6 +26,7 @@ With `replaces_original: true` it also listens on this machine's Tailscale addre
 | `pool_lending.blood` | Lending the account pool to sandboxes |
 | `locks.blood` | `Locks.hold(name)`: one at a time per name. Never hold two |
 | `attachments.blood`, `http_files.blood`, `visual_files.blood` | The HTTP routes for files |
+| `open_files.c` | Raises the limit of open files when a program starts, and gives the first one back to the programs it starts |
 | `engine/` | The interface of the orchestrator. It belongs to `app/orchestrator` |
 
 ## Adding a group

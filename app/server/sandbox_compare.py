@@ -35,7 +35,7 @@ class WS:
             o=json.loads(s.frame())
             if o["id"]==i and "item" not in o: return o
 
-PARTS = ['life', 'launch', 'idle', 'boat', 'crew', 'inside', 'pool', 'start']
+PARTS = ['life', 'launch', 'idle', 'boat', 'crew', 'inside', 'pool', 'start', 'files']
 if sys.argv[1] != '--one':
     original, port, cli = map(os.path.abspath, sys.argv[1:4]); parts = sys.argv[4:] or PARTS
     run = {(p, b): subprocess.Popen([sys.executable, os.path.abspath(__file__), '--one', b, cli, p], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for p in parts for b in (original, port)}
@@ -183,7 +183,15 @@ class H(http.server.BaseHTTPRequestHandler):
 
 srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H); srv.daemon_threads = True; threading.Thread(target=srv.serve_forever, daemon=True).start()
 env = {**BASE, 'HOME': f'{R}/home', 'DOCKER_HOST': f'tcp://127.0.0.1:{srv.server_port}', 'BOAT_API_URL': f'http://127.0.0.1:{srv.server_port}/api/v1', 'NOVA_LINUX_NOVAD_BIN': f'{R}/novad-linux', 'NOVA_LINUX_SQLITECORE_LIB': f'{R}/sqlite.so'}
-d = subprocess.Popen([BIN, 'daemon', '--data-dir', f'{R}/data', '--port', '0'], env=env, stdout=subprocess.PIPE, stderr=open(f'{R}/err', 'w'), cwd=R)
+few = {}
+if PART == 'files':
+    # As macOS starts programs. Both CLIs say what limit they get.
+    import resource
+    few = {'preexec_fn': lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (256, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))}
+    for n, real in (('claude', CLI), ('git', '/usr/bin/git')):
+        os.path.lexists(f'{R}/bin/{n}') and os.unlink(f'{R}/bin/{n}')
+        open(f'{R}/bin/{n}', 'w').write(f'#!/bin/bash\necho "{n} $(ulimit -Sn)" >> {R}/limits\nexec -a {n} {real} "$@"\n'); os.chmod(f'{R}/bin/{n}', 0o755)
+d = subprocess.Popen([BIN, 'daemon', '--data-dir', f'{R}/data', '--port', '0'], env=env, stdout=subprocess.PIPE, stderr=open(f'{R}/err', 'w'), cwd=R, **few)
 d.stdout.readline(); w = WS(f'{R}/data'); T0 = time.time()
 def say(l, o=''): print(f'{l}: {o if isinstance(o, str) else json.dumps(o)}'[:330], flush=True)
 def call(m, p=None, t=60):
@@ -291,6 +299,19 @@ try:
             for (n,) in db.execute("select name from sqlite_master where type='table' and name like 'pool_%'").fetchall(): db.execute(f'alter table {n} rename to broken_{n}')
             db.commit(); db.close()
         again(break_pool); say('threads', threads()); say('pool', str('ERR' in call('pool.status')))
+    if PART == 'files':
+        import resource
+        resource.setrlimit(resource.RLIMIT_NOFILE, (4096, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+        p = call('project.create', {'name': 'w', 'rootPath': f'{R}/repo'}); t = call('thread.create', {'title': 'T', 'projectId': p.get('id'), 'providerId': 'claude', 'modelId': 'sonnet', 'worktreeMode': 'checkout'})
+        call('git.status', {'worktreePath': f'{R}/repo'}); call('message.send', {'threadId': t.get('id'), 'text': 'hello'}); say('answered', str(until(lambda: any(m['role'] == 'assistant' for m in call('message.list', {'threadId': t.get('id')}).get('messages') or []), 20)))
+        s_ = call('terminal.create', {'threadId': t.get('id'), 'cwd': f'{R}/repo', 'cols': 80, 'rows': 24}); say('terminal', str('ERR' not in s_))
+        call('terminal.write', {'terminalId': s_.get('id'), 'dataBase64': base64.b64encode(f'echo "terminal $(ulimit -Sn)" >> {R}/limits\n'.encode()).decode()}); until(lambda: 'terminal' in open(f'{R}/limits').read(), 10)
+        say('limits', sorted(set(open(f'{R}/limits').read().splitlines())))
+        many = []
+        for i in range(600):
+            try: c = WS(f'{R}/data'); c.call('daemon.health'); many.append(c)
+            except Exception as e: say('stopped at', f'{i} {type(e).__name__}'); break
+        say('connections', str(len(many))); say('still works', pick(call('git.status', {'worktreePath': f'{R}/repo'}), 'branch'))
     if PART == 'idle':
         a = call('sandbox.create', {'providerId': 'docker', 'name': 'Idle', 'image': 'debian:12', 'autoStopIdleMs': 1000}); h = (a.get('host') or {}).get('id'); say('create', str('ERR' not in a))
         t = call('thread.create', {'title': 'kept', 'hostId': h, 'worktreeMode': 'scratch', 'providerId': 'claude', 'modelId': 'sonnet'}); say('thread', pick(t, 'title'))
