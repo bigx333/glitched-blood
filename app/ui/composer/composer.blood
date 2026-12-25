@@ -10,6 +10,10 @@ pub struct Composer {
     pub uploads: Uploads = Uploads {}
     /// The annotation shown in full, by its attachment
     pub open_card: str = ""
+    /// The card's size, as last laid out: its shadows are drawn around it
+    card: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    /// Whether the focus is on something in the card
+    within: bool = false
     /// Files are dragged over the card
     pub files_over: bool = false
     /// A thread that can be linked is dragged over the chat
@@ -86,6 +90,9 @@ pub const RUN_NS: u64 = 280_000_000
 @derive(Eq)
 pub enum ComposerMsg {
     Nothing,
+    CardSized(ui.Size),
+    /// The focus came into the card, or left it
+    Within(bool),
     Setup(SetupMsg),
     Pop(nova.ui.menu.PopoverMsg),
     Menu(nova.ui.menu.MenuMsg<ComposerMsg>),
@@ -114,6 +121,7 @@ pub enum ComposerMsg {
     RemoveFile(str),
     ToggleCard(str),
     Uploaded(Result<Attached, UploadError>),
+    CardRead { id: str, card: nova.annotate.card.Card },
     AnnotationSaved(Result<Vec<str>, str>),
     Link(str),
     Unlink(str),
@@ -137,6 +145,8 @@ pub enum ComposerMsg {
     // The thread's place.
     OpenDiffs,
     Checkout(str),
+    /// git kept the thread on `was`
+    CheckoutRefused { was: str, branch: str, error: nova.ui.backend.CallError },
     Workspace(Workspace),
     WorkspaceChanged { asked: Workspace, reply: Result<nova.protocol.Thread, nova.ui.backend.CallError>, worktrees: Option<Vec<nova.protocol.Worktree>> },
     AddProject,
@@ -162,6 +172,8 @@ pub enum ComposerJob {
     PickFiles,
     Upload { thread_id: str, root: str, path: str, refused: str },
     SaveAnnotation { name: str, json: str, png: Vec<u8> },
+    ReadCard { id: str, path: str },
+    Checkout { params: nova.protocol.GitCheckoutParams, was: str },
     /// Looks for files, after `wait_ms` so that typing doesn't ask for every letter
     Find { key: str, params: nova.protocol.SearchFilesParams, wait_ms: i64 },
     Suggest { key: str, thread_id: str },
@@ -233,10 +245,14 @@ pub fn Composer.on(mut c: Composer, mut app: nova.ui.state.AppState, move msg: C
     let thread = c.setup.thread_id.clone()
     match move msg {
         .Nothing => {},
+        .CardSized(size) => c.card = size,
+        .Within(on) => c.within = on,
         .Setup(m) => {
             if m is .AddProject { app.open_add_project(c.setup.host(app), "", .Composer(thread)) }
             let own = nova.ui.state.Cx<SetupMsg, SetupJob> {}
+            let host = c.setup.host_id.clone()
             c.setup.on(mut app, move m, mut own)
+            if c.setup.host_id != host { c.drop_far_links(app) }
             cx.absorb(move own, { move m => .Setup(move m) }, { move j => .Setup(move j) })
         },
         .Pop(m) => {
@@ -331,6 +347,7 @@ pub fn Composer.on(mut c: Composer, mut app: nova.ui.state.AppState, move msg: C
             }
             c.upload_next(app, mut cx)
         },
+        .CardRead { id, card } => for a in mut c.files { if a.id == id { a.card = .Some(card.clone()) } },
         .AnnotationSaved(reply) => match reply {
             .Ok(paths) => c.add_files(app, paths, mut cx),
             .Err(why) => { let _ = app.toast(.Error, "Annotation not attached", why) },
@@ -385,6 +402,7 @@ pub fn Composer.on(mut c: Composer, mut app: nova.ui.state.AppState, move msg: C
 
         .OpenDiffs => { let _ = app.open_tool(thread, .Diffs) },
         .Checkout(branch) => c.checkout(mut app, branch, mut cx),
+        .CheckoutRefused { was, branch, error } => c.checkout_refused(mut app, was, branch, error),
         .Workspace(to) => cx.run(.Workspace { thread_id: thread, to }),
         .WorkspaceChanged { asked, reply, worktrees } => c.workspace_changed(mut app, asked, reply, worktrees),
         .AddProject => app.open_add_project(c.setup.host(app), "", .Composer(thread)),
@@ -473,6 +491,11 @@ priv fn Composer.remove_file(mut c: Composer, id: str) {
 priv fn Composer.link(mut c: Composer, app: nova.ui.state.AppState, thread_id: str) {
     let .Some(l) = linkable(app, c.setup, thread_id) else { return }
     if c.links.find_index({ x => x.thread_id == l.thread_id }) is .None { c.links.push(l) }
+}
+
+/// Drops the links to threads that an agent on the machine now picked can't reach.
+priv fn Composer.drop_far_links(mut c: Composer, app: nova.ui.state.AppState) {
+    if c.is_home() { c.links = [l.clone() for l in c.links if linkable(app, c.setup, l.thread_id) is .Some(_)] }
 }
 
 /// Takes the quotes and annotations other areas have for this composer. Returns whether there were
@@ -651,7 +674,7 @@ pub fn Composer.sync(mut c: Composer, mut app: nova.ui.state.AppState, mut cx: n
     c.requests.follow(app.pending_requests(thread))
     if c.take_quotes(mut app, mut cx) { c.take_focus(app, mut cx) }
     if thread == "" { c.take_home_draft(mut app, mut cx) } else {
-        c.restore_unsent(mut app)
+        c.restore_unsent(mut app, mut cx)
         if app.take_composer_focus(thread) && !app.has_pending_request(thread) { c.take_focus(app, mut cx) }
         if c.may_suggest(app) {
             let key = suggestion_moment(app, thread)
@@ -666,9 +689,9 @@ pub fn Composer.sync(mut c: Composer, mut app: nova.ui.state.AppState, mut cx: n
     c.color_draft(app)
     for a in c.files { if is_image(a.mime_type) { let _ = app.want_picture(picture_of(app, a), nova.ui.state.THUMBNAIL) } }
     let now = app.motion_ns
-    // A picker has the focus while it is open, and so does the list of languages; the context's popover
-    // leaves it alone.
-    c.edge.focus.turn(c.editor.is_focused() || c.setup.pop.open != "" || c.pop.is_open("language"), now, FOCUS_NS)
+    // An open picker counts, and so does the list of languages: in the original they take the focus. The
+    // context's popover leaves it alone.
+    c.edge.focus.turn(c.within || c.setup.pop.open != "" || c.pop.is_open("language"), now, FOCUS_NS)
     c.edge.run.turn(c.is_running(app), now, RUN_NS)
     if c.edge_moves(now) { c.edge.phase_ns += std.num.min<u64>(now.saturating_sub(c.edge.last_ns), 100_000_000) }
     c.edge.last_ns = now
@@ -736,7 +759,10 @@ priv fn Composer.take_home_draft(mut c: Composer, mut app: nova.ui.state.AppStat
             }
         }
     }
-    if host != "" { c.setup.set_host(app, host) }
+    if host != "" {
+        c.setup.set_host(app, host)
+        c.drop_far_links(app)
+    }
     if nova.ui.state.trimmed(draft) != "" {
         c.editor.reset(draft)
         c.take_focus(app, mut cx)
@@ -744,7 +770,7 @@ priv fn Composer.take_home_draft(mut c: Composer, mut app: nova.ui.state.AppStat
 }
 
 /// Brings a message back that couldn't be sent, once the composer is empty.
-priv fn Composer.restore_unsent(mut c: Composer, mut app: nova.ui.state.AppState) {
+priv fn Composer.restore_unsent(mut c: Composer, mut app: nova.ui.state.AppState, mut cx: nova.ui.state.Cx<ComposerMsg, ComposerJob>) {
     if c.has_parts() || c.editor.is_composing() || !app.unsent.has(c.setup.thread_id) { return }
     let list = app.unsent.take(c.setup.thread_id)
     let .Some(m) = list.try_remove(0) else { return }
@@ -753,6 +779,7 @@ priv fn Composer.restore_unsent(mut c: Composer, mut app: nova.ui.state.AppState
     c.editor.reset(body)
     c.links = move links
     c.files = [Attached { id: a.id.clone(), name: a.filename.clone(), path: a.local_path.clone(), mime_type: a.mime_type.clone(), size: a.size } for a in m.attachments]
+    for a in c.files { if a.mime_type == nova.protocol.ANNOTATION_MIME { cx.run(.ReadCard { id: a.id.clone(), path: a.path.clone() }) } }
     c.restored = true
 }
 
@@ -798,6 +825,8 @@ pub fn ComposerJob.run(move job: ComposerJob) -> ComposerMsg needs { nova.ui.bac
             .Uploaded(reply)
         },
         .SaveAnnotation { name, json, png } => match try save_annotation(name, json, png) { .Ok(paths) => .AnnotationSaved(.Ok(paths.clone())), .Err(e) => .AnnotationSaved(.Err("$e")) },
+        .ReadCard { id, path } => match load_card(id, path) { .Some(card) => .CardRead { id, card: card.clone() }, .None => .Nothing },
+        .Checkout { params, was } => match try nova.ui.backend.run(nova.protocol.METHOD_GIT_CHECKOUT, params, limit) { .Ok(_) => .Nothing, .Err(e) => .CheckoutRefused { was, branch: params.branch.clone(), error: e.clone() } },
         .Find { key, params, wait_ms } => {
             if wait_ms > 0 { nova.ui.backend.Desk.sleep(std.time.millis(wait_ms)) }
             let reply: Result<nova.protocol.SearchResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_SEARCH_FILES, params, limit)
