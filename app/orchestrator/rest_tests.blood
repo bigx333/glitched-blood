@@ -1,0 +1,176 @@
+/// Agents' processes that have nothing to do (bug 224 of the original), against the mock provider and
+/// with a much shorter hour.
+namespace nova.orchestrator
+
+priv const SHORT_HOUR: u64 = 200
+
+priv fn rest_rig(name: str) -> Option<Rig> {
+    let config = Config { poll_ms: 20, agent_rest_ms: SHORT_HOUR }
+    let asks = nova.provider.MockTurn { requests: [nova.provider.MockRequest { id: "Bash", title: "Allow Bash" }], text: ["Done"] }
+    let rig = match name {
+        "a rest" | "a rest that can't be resumed" | "a rest with crew at work" | "a rest with a queue" => Rig { config },
+        "no rest while something runs" => Rig { config, turns: [nova.provider.MockTurn { text: ["Started"], leaves_running: true }, nova.provider.MockTurn { text: ["Stopped"] }] },
+        "rights across a rest" => Rig { config, turns: [asks] },
+        "no compaction while something runs" => Rig { adapters: [mock_named("claude", [nova.provider.MockTurn { text: ["Started"], leaves_running: true }])] },
+        _ => return .None,
+    }
+    .Some(rig)
+}
+
+priv fn rest_case(c: Core, name: str) -> bool needs { Deps, Stage } fails { nova.store.Error } {
+    match name {
+        "a rest" => case_rest(c)?,
+        "a rest that can't be resumed" => case_rest_lost(c)?,
+        "a rest with crew at work" => case_rest_with_crew(c)?,
+        "a rest with a queue" => case_rest_with_queue(c)?,
+        "no rest while something runs" => case_no_rest(c)?,
+        "rights across a rest" => case_rest_rights(c)?,
+        "no compaction while something runs" => case_no_compaction(c)?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn is_resting(c: Core, id: str) -> bool needs { nova.provider.Providers } { c.state.with({ mut st => !st.sessions.any({ s => s.thread_id == id }) }) && sessions_of(id).is_empty() }
+
+priv fn until_rest(c: Core, id: str) needs { Deps } fails { nova.store.Error } { until("the process is ended", { => is_resting(c, id) })? }
+
+/// Longer than a session may rest, and than it takes to look at it again.
+priv fn wait_past_rest() needs { std.sys.Clock } { pause((SHORT_HOUR * 4).to_i64()) }
+
+/// A side thread at work, which holds the process of `parent` until it's idle. On a busy machine the short
+/// hour may be over before a test has done its next step.
+priv fn working_child(parent: str) -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
+    let child = nova.store.create_thread(nova.protocol.ThreadCreateParams { title: "Child", provider_id: "mock", model_id: "mock-fast", parent_thread_id: parent.clone(), kind: .SideThread })?
+    nova.store.update_thread_runtime_state(child.id, .Working, "", false)?
+    child
+}
+
+priv fn has_effects(c: Core, id: str) -> bool { c.state.with { mut st => st.work.lanes.contains(id) } }
+
+priv fn case_rest(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let t = mock_thread("Rests")?
+    let child = working_child(t.id)?
+    let _ = full_turn(c, say(t.id, "First", ""))?
+    let name = runs(t.id)[0].provider_session_id.clone()
+    let used = sessions_of(t.id)[0].request.clone()
+    until("what follows the turn is done", { => !has_effects(c, t.id) })?
+    let row = nova.protocol.encode(nova.store.get_thread(t.id)?)
+    let said = messages(t.id).len()
+    Stage.forget_events()
+    nova.store.update_thread_runtime_state(child.id, .Idle, "", false)?
+    until_rest(c, t.id)?
+    // The thread shows nothing of it.
+    pause(50)
+    assert Stage.events().is_empty() && nova.protocol.encode(nova.store.get_thread(t.id)?) == row && messages(t.id).len() == said
+    // With nothing left to look at, no timer runs.
+    assert c.state.with { mut st => st.upkeep.rest.timer == 0 }
+
+    let run = full_turn(c, say(t.id, "Second", ""))?
+    assert run.status == .Completed && run.provider_session_id == name
+    let now = sessions_of(t.id)[0].clone()
+    assert now.request.provider_session_id == name && now.request.model == used.model && now.request.permission_mode == used.permission_mode && now.request.cwd == used.cwd
+    // It's the same conversation, so there's nothing to tell it.
+    assert now.turns.len() == 1 && now.turns[0].text == "Second"
+    until_rest(c, t.id)?
+}
+
+priv fn case_rest_lost(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let t = mock_thread("Rests")?
+    let _ = full_turn(c, say(t.id, "First", ""))?
+    Stage.lose(runs(t.id)[0].provider_session_id)
+    until_rest(c, t.id)?
+    let run = full_turn(c, say(t.id, "Second", ""))?
+    // A new session hears what was said, as after a restart.
+    assert run.status == .Completed && run.provider_session_id != runs(t.id)[0].provider_session_id
+    let sent = turns_sent()
+    assert sent.len() == 1 && sent[0].starts_with("# Context handoff") && sent[0].contains("First") && sent[0].ends_with("Second")
+}
+
+priv fn case_rest_with_crew(c: Core) needs { Deps } fails { nova.store.Error } {
+    let t = mock_thread("Parent")?
+    let child = working_child(t.id)?
+    let crew = nova.store.create_thread(nova.protocol.ThreadCreateParams { title: "Crew", provider_id: "mock", model_id: "mock-fast", captain_id: t.id.clone() })?
+    let _ = full_turn(c, say(t.id, "First", ""))?
+    wait_past_rest()
+    assert live_session(c, t.id) is .Some(_)
+    nova.store.update_thread_runtime_state(crew.id, .Working, "", false)?
+    nova.store.update_thread_runtime_state(child.id, .Idle, "", false)?
+    wait_past_rest()
+    assert live_session(c, t.id) is .Some(_)
+    nova.store.update_thread_runtime_state(crew.id, .Idle, "", false)?
+    until_rest(c, t.id)?
+}
+
+priv fn case_rest_with_queue(c: Core) needs { Deps } fails { nova.store.Error } {
+    let t = mock_thread("Queue")?
+    let child = working_child(t.id)?
+    let _ = full_turn(c, say(t.id, "First", ""))?
+    let q = nova.store.enqueue_message(nova.protocol.QueuedMessage { id: "qm_1", thread_id: t.id.clone(), text: "Later" })?
+    nova.store.update_thread_runtime_state(child.id, .Idle, "", false)?
+    wait_past_rest()
+    assert live_session(c, t.id) is .Some(_)
+    nova.store.delete_queued_message(t.id, q.id)?
+    until_rest(c, t.id)?
+}
+
+priv fn case_no_rest(c: Core) needs { Deps } fails { nova.store.Error } {
+    let t = mock_thread("Dev server")?
+    let _ = full_turn(c, say(t.id, "Start it", ""))?
+    let .Some(before) = live_session(c, t.id) else { fail other("no session") }
+    wait_past_rest()
+    let _ = full_turn(c, say(t.id, "Stop it", ""))?
+    assert live_session(c, t.id) is .Some(now) && now.id == before.id
+    until_rest(c, t.id)?
+}
+
+priv fn allow_always(c: Core, id: str) needs { Deps } fails { nova.store.Error } {
+    until("it asks", { => pending_requests(id) == .Some(1) })?
+    let all = nova.store.list_runtime_requests(nova.protocol.RequestListParams { thread_id: id.clone(), status: .Pending })?
+    let _ = respond_request(c, "", nova.protocol.RequestResolveParams { id: all[0].id.clone(), resolution: nova.protocol.RuntimeRequestResolution { decision: "always" } })?
+}
+
+priv fn case_rest_rights(c: Core) needs { Deps } fails { nova.store.Error } {
+    for mode in ["", "full_access"] {
+        let t = mock_thread("Rights")?
+        let _ = send_message(c, "", say(t.id, "First", ""))?
+        allow_always(c, t.id)?
+        until("the turn is over", { => is_over(c, runs(t.id)[0]) })?
+        until_rest(c, t.id)?
+        let _ = send_message(c, "", nova.protocol.MessageSendParams { permission_mode: nova.protocol.PermissionMode.from_text(mode), ..say(t.id, "Second", "") })?
+        until("it's resumed", { => sessions_of(t.id).len() == 1 })?
+        // Another mode is another agreement: what was allowed under the old one ends with it.
+        let given = sessions_of(t.id)[0].request.rights.allowed.clone()
+        assert if mode.is_empty() { given.len() == 1 } else { given.is_empty() }
+        allow_always(c, t.id)?
+    }
+}
+
+priv fn case_no_compaction(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let t = thread_on("claude", "claude-opus-5-5", .Thread)?
+    tell(c, t.id, "Start it", "")?
+    let .Some(before) = live_session(c, t.id) else { fail other("no session") }
+    make_due(c, t.id)?
+    until("it's ruled out", { => cache_of(t.id) is .None })?
+    assert live_session(c, t.id) is .Some(now) && now.id == before.id && compacting(t.id) is .None
+}
+
+test "resting: an idle agent's process is ended unseen, and resumed with the next message" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } {
+        run_case("a rest")?
+        run_case("a rest that can't be resumed")?
+    }
+}
+
+test "resting: it stays while crew works, messages wait or something it started runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } {
+        run_case("a rest with crew at work")?
+        run_case("a rest with a queue")?
+        run_case("no rest while something runs")?
+        run_case("no compaction while something runs")?
+    }
+}
+
+test "resting: what the user allowed for the session goes along, but not into another mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("rights across a rest")? }
+}

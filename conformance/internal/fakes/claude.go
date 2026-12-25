@@ -3,6 +3,7 @@ package fakes
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -297,6 +298,15 @@ func (c *claudeCLI) oneTurn(m obj) {
 		c.tool(fmt.Sprintf("toolu_edit_%d", c.turn), "Write", obj{"file_path": p, "content": "edited by claude\n"}, "File written", false)
 		c.tool(fmt.Sprintf("toolu_fail_%d", c.turn), "Bash", obj{"command": "false"}, "exit status 1", true)
 		c.text(2, "Edited notes.txt.")
+	case strings.Contains(prompt, "[server]"):
+		// It lets a program run on, as a dev server would.
+		c.tool(fmt.Sprintf("toolu_server_%d", c.turn), "Bash", obj{"command": "sleep 60 &"}, "", false)
+		time.Sleep(300 * time.Millisecond)
+		server := exec.Command("/bin/sleep", "60")
+		if err := server.Start(); err != nil {
+			panic(err)
+		}
+		c.text(1, "It serves.")
 	case strings.Contains(prompt, "[ask]"):
 		a := c.ask("Bash", obj{"command": "rm -rf build", "description": "Delete the build directory"})
 		c.text(1, "Permission: "+str(a["behavior"])+".")

@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """A long working day in one app and one daemon, for before a release: what single journeys can't see.
 
-    day.py [--rounds 6] [--threads 60] [--laps 10] [--keep] [--json FILE]
+    day.py [--rounds 6] [--threads 60] [--laps 10] [--rest 90] [--keep] [--json FILE]
 
 Each round is some hours of work: turns side by side, cards while one types elsewhere, queue and steering,
 forks, edits, a Captain with crew, subagents, long outputs, visuals, panes, terminals, tabs by the dozen, the
 theme and the size changed. Half way the daemon is restarted in a turn, later the app. `--threads` older threads
 with their messages are added each round, so that costs can be told by how much there is. Between the rounds it
 measures the same things in the same place. At the end `--laps` go through the same screens again and add nothing:
-what grows there is a leak. Runs off the screen on a machine of its own, as the journeys do. Exit code 1 when
+what grows there is a leak. With `--rest` agents are ended after so many seconds without work instead of an hour,
+and the day waits for that at its end. Runs off the screen on a machine of its own, as the journeys do. Exit code 1 when
 something was wrong.
 """
 import argparse, collections, ctypes, json, os, re, sqlite3, subprocess, sys, time, traceback
@@ -512,7 +513,15 @@ if (/"content":"hello\\\\n"/) {{ my $f = -e "{self.run.dir}/shown" ? "{self.run.
                 a, b = self.laps[2][k], self.laps[-1][k]
                 self.j.check(f"the {what} doesn't grow by going through the same screens", b - a < 4 * (len(self.laps) - 3), f"{a} MB after the third lap, {b} after the last, {len(self.laps)}")
         self.attempt("measuring", self.measure, "end")
+        if self.a.rest: self.attempt("agents at rest", self.resting)
 
+    def agents(self): return [c for _, c in below(self.run.state["daemon_pid"]) if "claude" in c]
+
+    def resting(self):
+        """An agent without work is ended after a while, and comes back with the next message."""
+        before = len(self.agents())
+        self.j.until("agents without work are ended", lambda: not self.agents(), limit=3 * self.a.rest + 30)
+        self.say(f"   agents: {before} at the end of the day, {len(self.agents())} after a rest")
 
     def leftovers(self):
         """What is there after everything was quit."""
@@ -532,8 +541,9 @@ if (/"content":"hello\\\\n"/) {{ my $f = -e "{self.run.dir}/shown" ? "{self.run.
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--rounds", type=int, default=6); p.add_argument("--threads", type=int, default=60); p.add_argument("--laps", type=int, default=10)
-    p.add_argument("--keep", action="store_true"); p.add_argument("--json")
+    p.add_argument("--rest", type=int, default=0); p.add_argument("--keep", action="store_true"); p.add_argument("--json")
     a = p.parse_args()
+    if a.rest: os.environ["NOVA_AGENT_REST_MS"] = str(1000 * a.rest)
     r = runs.Run(f"nd-{time.strftime('%H%M%S')}")
     r.create(f"/tmp/nova-evidence/day-{time.strftime('%H%M%S')}")
     day = None

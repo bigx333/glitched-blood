@@ -1,0 +1,165 @@
+/// Ends agents' processes that have had nothing to do for an hour. The next message resumes the session
+/// with its conversation, as after a restart of the daemon. (The original keeps every process until its
+/// thread is archived: bug 224.) Whatever leaves a doubt keeps the process: it's looked at again later.
+///
+/// One timer serves all sessions, on the clock that the other timers use too. It neither wakes the
+/// machine, nor can time asleep count twice.
+namespace nova.orchestrator
+
+/// How long a session has to be idle.
+pub const AGENT_REST_MS: u64 = 3_600_000
+/// When one that couldn't be ended is looked at again.
+priv const REST_AGAIN_MS: u64 = 600_000
+
+/// What the next session of a thread has to know of the one that was ended.
+priv struct Rested {
+    provider_id: str
+    provider_session_id: str
+    permission_mode: nova.protocol.PermissionMode
+    rights: nova.provider.SessionRights
+}
+
+priv struct RestState {
+    timer: u64 = 0
+    rested: Map<str, Rested> = Map.new()
+}
+
+priv fn rest_ns(c: Core) -> u64 { c.config.agent_rest_ms * 1_000_000 }
+
+/// Has the sessions looked at once the newest may be idle long enough. Ring the bell after.
+priv fn arm_rest(c: Core, mut st: State, now: u64) {
+    if st.upkeep.rest.timer == 0 && !st.closed { st.upkeep.rest.timer = set_timer(mut st, now + rest_ns(c), .Part(.Upkeep(.Rest))) }
+}
+
+/// When the session may end, if nothing happens to it.
+priv fn rests_at(c: Core, s: ActiveSession) -> u64 { std.num.max<u64>(s.active_at + rest_ns(c), s.rest_again_at) }
+
+/// Whether the engine has nothing to do with the session. `holders` is how many hold the thread's lock,
+/// or wait for it, on the caller's own behalf.
+priv fn is_unoccupied(st: State, i: u64, holders: u64) -> bool {
+    let s: view ActiveSession = st.sessions[i]
+    if s.closed || s.detached || !s.run_id.is_empty() || s.settling || s.follow_up != 0 { return false }
+    // One that hasn't ended a turn may have written nothing yet. An isolated one can't be resumed.
+    if !s.turn_ended || s.isolated || is_blank(s.provider_session_id) { return false }
+    if !s.open_requests.is_empty() || !s.open_items.is_empty() || !s.pending_steers.is_empty() || !s.ledger_notifications.is_empty() { return false }
+    if st.compactions.contains(s.thread_id) || st.upkeep.compact.running.any({ r => r.thread_id == s.thread_id }) { return false }
+    if st.pulls.preparing.contains(s.thread_id) || st.crew.batches.any({ b => b.target_id == s.thread_id }) || st.work.lanes.contains(s.thread_id) { return false }
+    if st.reports.any({ r => r.id == s.id && (r.busy || !r.waiting.is_empty()) }) { return false }
+    !st.locks.any({ l => l.refs > holders && l.key == s.thread_id })
+}
+
+/// Ends the sessions whose time has come, one after the other, and sets the timer for the next.
+priv fn rest_agents(c: Core) needs { Deps } {
+    let now = std.sys.Clock.now()
+    let due = c.state.with { mut st =>
+        st.upkeep.rest.timer = 0
+        let out: Vec<u64> = []
+        for i in 0..st.sessions.len() {
+            if rests_at(c, st.sessions[i]) > now { continue }
+            // Counted from here on, whether it's ended or not.
+            st.sessions[i].rest_again_at = now + std.num.min<u64>(REST_AGAIN_MS * 1_000_000, rest_ns(c))
+            if is_unoccupied(st, i, 0) { out.push(st.sessions[i].id) }
+        }
+        out
+    }
+    for sid in due { if !is_closed(c) { rest_agent(c, sid) } }
+    let clock = std.sys.Clock.now()
+    c.state.with { mut st =>
+        // A session that began meanwhile may have set it.
+        if st.closed || st.upkeep.rest.timer != 0 { return }
+        let next = std.u64.MAX
+        for s in st.sessions { if !s.closed && !s.detached { next = std.num.min<u64>(next, rests_at(c, s)) } }
+        if next != std.u64.MAX { st.upkeep.rest.timer = set_timer(mut st, std.num.max<u64>(next, clock + 1_000_000), .Part(.Upkeep(.Rest))) }
+    }
+    ring(c)
+}
+
+/// Ends the session if really nothing needs it. The thread's lock is held while that is decided: a
+/// message comes either before, and the thread is busy, or after, and resumes the session.
+priv fn rest_agent(c: Core, sid: u64) needs { Deps } {
+    let known = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<(str, nova.provider.Session)>.None }
+        .Some((st.sessions[i].thread_id.clone(), st.sessions[i].session))
+    }
+    let .Some((thread_id, session)) = known else { return }
+    let slot = hold(c, thread_id)
+    let ends = c.threads[slot].with { mut _held =>
+        if !is_thread_idle(c, thread_id) { return false }
+        let at_rest = nova.provider.Providers.rest(session)
+        if !at_rest.can_end { return false }
+        put_to_rest(c, sid, 1, at_rest.rights)
+    }
+    unhold(c, slot)
+    // As when a thread is archived. It closes the CLI's input and asks it to end before it's killed.
+    if ends { nova.provider.Providers.cancel(session) }
+}
+
+/// Takes the session off its thread, and keeps what the next one needs. `false` if it's occupied after all.
+priv fn put_to_rest(c: Core, sid: u64, holders: u64, rights: nova.provider.SessionRights) -> bool {
+    c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return false }
+        if st.closed || !is_unoccupied(st, i, holders) { return false }
+        st.sessions[i].detached = true
+        keep_rights(mut st, i, rights)
+        true
+    }
+}
+
+priv fn keep_rights(mut st: State, i: u64, rights: nova.provider.SessionRights) {
+    let s = st.sessions[i].clone()
+    st.upkeep.rest.rested.insert(s.thread_id.clone(), Rested {
+        provider_id: s.provider_id.clone(), provider_session_id: trimmed(s.provider_session_id), permission_mode: s.permission_mode.clone(), rights: rights.clone(),
+    })
+}
+
+/// What the user allowed for the session `resume`, if it was ended here and still runs in the same mode.
+/// It's handed out once: whoever starts the session has it then.
+priv fn take_rights(c: Core, thread_id: str, provider_id: str, resume: str, mode: nova.protocol.PermissionMode) -> nova.provider.SessionRights {
+    c.state.with { mut st =>
+        let .Some(r) = st.upkeep.rest.rested.remove(thread_id) else { return nova.provider.SessionRights {} }
+        if !resume.is_empty() && r.provider_id == provider_id && r.provider_session_id == trimmed(resume) && r.permission_mode == mode { r.rights.clone() } else { nova.provider.SessionRights {} }
+    }
+}
+
+/// Whether the store knows of nothing that the thread waits for, or will soon do.
+priv fn is_thread_idle(c: Core, thread_id: str) -> bool needs { Deps } {
+    let found = (try nova.store.get_thread(thread_id)).ok()
+    let .Some(t) = found else { return false }
+    if t.status is .Working | .Waiting || !t.active_run_id.is_empty() || pending_requests(thread_id) != .Some(0) { return false }
+    let queued = (try nova.store.list_queued_messages(thread_id)).ok()
+    if !(queued is .Some(q) && q.is_empty()) { return false }
+    let pull = try nova.store.get_pr_autopilot(thread_id)
+    if pull is .Ok(a) && !a.automatic_run_id.is_empty() { return false }
+    let session = resumable_session(c, thread_id, t.provider_id)
+    let caps = (try nova.provider.Providers.capabilities(t.provider_id)).ok()
+    let resumes = c.state.with { mut st => match current_index(st, thread_id) { .Some(i) => st.sessions[i].provider_id == t.provider_id && trimmed(st.sessions[i].provider_session_id) == session, .None => false } }
+    resumes && caps is .Some(k) && k.resume_session && !has_workers(thread_id, 0)
+}
+
+/// Whether a subagent or crew thread of it is at work, or one of theirs.
+priv fn has_workers(thread_id: str, depth: u64) -> bool needs { Deps } {
+    if depth > nova.protocol.MAX_SUBAGENT_DEPTH.to_u64() { return false }
+    let children = (try nova.store.list_thread_children(thread_id)).ok()
+    let crew = (try nova.store.list_threads(nova.protocol.ThreadListParams { captain_id: thread_id.clone() })).ok()
+    let (.Some(below), .Some(page)) = (children, crew) else { return true }
+    let all = below.clone()
+    for t in page.threads.items { all.push(t.clone()) }
+    for t in all {
+        if t.id == thread_id || t.archived { continue }
+        if t.status is .Working | .Waiting || !t.active_run_id.is_empty() || has_workers(t.id, depth + 1) { return true }
+    }
+    false
+}
+
+/// Longer than a CLI may take to end before it's killed.
+priv const REST_WAIT_NS: u64 = 20_000_000_000
+
+/// Waits until the thread's ended session is really over, so that two processes don't work on one
+/// conversation.
+priv fn wait_for_rest(c: Core, thread_id: str) needs { std.sys.Clock } {
+    let give_up = std.sys.Clock.now() + REST_WAIT_NS
+    while std.sys.Clock.now() < give_up && !std.tasks.scope_cancelled() {
+        if !c.state.with({ mut st => st.sessions.any({ s => s.thread_id == thread_id && s.detached && !s.isolated }) }) { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}

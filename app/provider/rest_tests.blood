@@ -1,0 +1,132 @@
+/// Whether a session can be ended and resumed later (bug 224 of the original), against stand-ins.
+namespace nova.provider
+
+/// Does what the message says, and tells of it as Claude Code does.
+priv const RESTING_CLAUDE: str = r#"say() { printf '%s\n' "$1"; }
+sys() { say "{\"type\":\"system\",\"session_id\":\"s1\",$1}"; }
+tool() { say "{\"type\":\"assistant\",\"session_id\":\"s1\",\"message\":{\"id\":\"m$n\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t$n\",\"name\":\"$1\",\"input\":{}}]}}"; }
+ask() { say "{\"type\":\"control_request\",\"request_id\":\"r$n\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"$1\",\"input\":{},\"permission_suggestions\":$2}}"; }
+result() { say '{"type":"result","subtype":"success","session_id":"s1","result":""}'; }
+printf '%s\n' "$*" >> "$HOME/args"
+/bin/sleep 60 & helper=$!
+trap 'kill $helper' EXIT
+n=0
+sys '"subtype":"init","model":"claude-sonnet-4-6","cwd":"."'
+while IFS= read -r line; do
+  n=$((n + 1))
+  case "$line" in
+  *'"plain"'*) result;;
+  *'"task"'*) tool Bash; sys '"subtype":"task_started","task_id":"b1"'; sys '"subtype":"background_tasks_changed","tasks":[{"task_id":"b1"}]'; result;;
+  *'"task over"'*) sys '"subtype":"background_tasks_changed","tasks":[]'; result;;
+  *'"old task"'*) sys '"subtype":"task_started","task_id":"b2"'; result;;
+  *'"old task over"'*) sys '"subtype":"task_notification","task_id":"b2","status":"completed"'; result;;
+  *'"cron"'*) tool CronCreate; result;;
+  *'"cron over"'*) tool CronDelete; result;;
+  *'"server"'*) tool Bash; /bin/sleep 0.4; /bin/sleep 60 & echo $! > "$HOME/server"; result;;
+  *'"let go"'*) tool Bash; /bin/sleep 0.4; (/bin/sleep 60 & echo $! > "$HOME/server"); result;;
+  *'"wakeup"'*) tool ScheduleWakeup; result;;
+  *'"bash"'*) ask Bash '[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ls:*"}],"behavior":"allow","destination":"session"}]';;
+  *'"edit"'*) ask Edit '[{"type":"setMode","mode":"acceptEdits","destination":"session"}]';;
+  *'"folder"'*) ask Read '[{"type":"addDirectories","directories":["/x"],"destination":"session"}]';;
+  *'"control_response"'*) result;;
+  esac
+done
+"#
+
+priv fn stop_server(home: str) needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    let pid: Option<i64> = try nova.protocol.decode<i64>(trimmed(std.sys.Fs.read_text("$home/server") ?? ""))
+    if pid is .Some(p) && p > 1 { let _ = std.sys.ProcSys.kill(p.to_i32(), SIGKILL) }
+    std.sys.Clock.sleep(std.time.millis(100))
+}
+
+/// Has the session do something, and says why it can't end now; blank if it can.
+priv fn after(inbox: Inbox, s: Session, text: str) -> str needs { Providers } fails { Error } {
+    Providers.send_turn(s, TurnInput { text: text.clone() })?
+    loop {
+        let .Some(e) = next_event(inbox) else { return "nothing came" }
+        match e.event {
+            .RuntimeRequest(r) => Providers.respond(s, r.id, object([("decision", text_of("always"))]))?,
+            .TurnCompleted(_) => return Providers.rest(s).why,
+            _ => (),
+        }
+    }
+}
+
+priv fn text_of(s: str) -> std.json.Value { .Str(s.clone()) }
+
+test "Claude Code can rest unless a task, a timer or something it started goes on" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("nova-rest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.path().clone()
+        let env = install(home, "claude", RESTING_CLAUDE)?
+        provide { Providers.Live(claude_options(home, env)) } {
+            scope {
+                let serving = fork { Providers.serve() ?? () }
+                defer std.tasks.Task.cancel(move serving)
+                let inbox = inbox_new()
+                defer inbox_drop(move inbox)
+                let s = Providers.start_session("claude", SessionRequest { grace_ms: 200 }, inbox.events.sink())?
+                // Its own helper, which runs from the start as an MCP server does, doesn't count.
+                assert after(inbox, s, "plain")? == ""
+                std.sys.Clock.sleep(std.time.millis(300))
+                let runs = "a task of it runs in the background"
+                assert after(inbox, s, "task")? == runs && after(inbox, s, "task over")? == ""
+                assert after(inbox, s, "old task")? == runs && after(inbox, s, "old task over")? == ""
+                assert after(inbox, s, "cron")? == "it has set itself a time to go on" && after(inbox, s, "cron over")? == ""
+                for how in ["server", "let go"] {
+                    assert after(inbox, s, how)? == "something it started still runs"
+                    stop_server(home)
+                    assert Providers.rest(s).can_end
+                }
+                assert after(inbox, s, "wakeup")? == "it has set itself a time to go on"
+                Providers.release(s)
+                assert !Providers.rest(s).can_end
+            }
+        }
+    }
+}
+
+test "what was allowed for a Claude Code session goes to the next one, or keeps the process" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("nova-rest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.path().clone()
+        let env = install(home, "claude", RESTING_CLAUDE)?
+        provide { Providers.Live(claude_options(home, env)) } {
+            scope {
+                let serving = fork { Providers.serve() ?? () }
+                defer std.tasks.Task.cancel(move serving)
+                let inbox = inbox_new()
+                defer inbox_drop(move inbox)
+                let s = Providers.start_session("claude", SessionRequest { grace_ms: 200 }, inbox.events.sink())?
+                for tool in ["bash", "edit"] {
+                    let why = after(inbox, s, tool)?
+                    assert why == ""
+                }
+                let rights = Providers.rest(s).rights
+                assert rights == SessionRights { allowed: ["Bash", "Edit"], mode: "acceptEdits" }
+                Providers.cancel(s)
+                // The other one closes with its session.
+                let later = inbox_new()
+                defer inbox_drop(move later)
+                let next = Providers.start_session("claude", SessionRequest { provider_session_id: "s1", rights: rights.clone(), grace_ms: 200 }, later.events.sink())?
+                // Allowed already, so nobody is asked.
+                Providers.send_turn(next, TurnInput { text: "bash" })?
+                let asked = false
+                loop {
+                    let .Some(e) = next_event(later) else { break }
+                    if e.event is .RuntimeRequest(_) { asked = true }
+                    if e.event is .TurnCompleted(_) { break }
+                }
+                assert !asked && Providers.rest(next).rights == rights
+                let args = std.sys.Fs.read_text("$home/args")?
+                assert args.contains("--resume s1") && args.contains("--permission-mode acceptEdits")
+                // Claude Code keeps folders to itself.
+                assert after(later, next, "folder")? == "the user allowed it something for the session"
+                Providers.release(s)
+                Providers.release(next)
+            }
+        }
+    }
+}

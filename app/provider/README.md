@@ -68,6 +68,10 @@ They go to the sink given to `start_session`, one channel per session or one for
 
 `TurnInput.compact` has the CLI compact its conversation instead of answering. `Compacted` comes when the CLI says it has done so, and only for such a turn. One that ends without it has the outcome `error`, also when the CLI calls it a success. Ask `compacting` first: Claude Code takes instructions for it, Codex doesn't, and ACP agents can't confirm a compaction, so they refuse.
 
+### Ending a session for a while
+
+`rest` says whether a session without a turn can be ended and resumed with nothing lost, and which rights "for the session" to give the next one. It looks at what the driver knows and, once the agent has used a tool, at the processes (`running.c`): whatever began after that and is below the CLI, in its group, or has the thread's `NOVA_SECRETS_ENV` in its environment. macOS hides the environment of its own programs, so one of those that has left both the CLI and its group isn't found.
+
 ### Steering
 
 `steer` puts the message in the ledger, then sends it. `Steered` confirms that the CLI took it into the conversation. `SteerDropped` says the CLI threw it away: it has left the ledger and must be sent again. `TurnCompleted.queued_steer_ids` are steers the CLI still holds and answers next, in a turn of its own. What's left when the process dies comes from `drain_steers`.

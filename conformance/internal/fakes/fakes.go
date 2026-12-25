@@ -13,6 +13,7 @@
 //	[gate:x]   answer partly, then finish when <root>/gates/x exists (claude only)
 //	[slow]     answer in ten chunks, 40 ms apart
 //	[error]    end the turn with an error
+//	[server]   start a program that runs on after the turn (claude only)
 //	[free]     end a turn that used no tokens (claude only)
 //	[crash]    exit with code 3 in the middle of the turn
 package fakes

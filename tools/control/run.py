@@ -113,7 +113,7 @@ class Run:
             "HOME": self.home, "CFFIXED_USER_HOME": self.home, "PATH": self.dir + "/bin:/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": self.dir + "/tmp", "SHELL": "/bin/sh",
             "USER": "nova", "LOGNAME": "nova", "LANG": "en_US.UTF-8", "TZ": "UTC", "NOVA_SKIP_SHELL_PATH": "1", "NOVA_DISABLE_KEYCHAIN": "1", "NOVA_DISABLE_TAILSCALE_LISTEN": "1",
             "NOVA_APP_NAME": "nova-control-" + self.id, "DOCKER_HOST": f"unix://{self.dir}/no-docker.sock", "BOAT_API_URL": "http://127.0.0.1:1/api/v1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
-            "XDG_RUNTIME_DIR": self.dir + "/tmp", **more}
+            "XDG_RUNTIME_DIR": self.dir + "/tmp", **{k: os.environ[k] for k in ("NOVA_AGENT_REST_MS",) if k in os.environ}, **more}
 
     def _start(self, args, log, cwd=None, **env):
         out = open(f"{self.dir}/{log}", "ab")

@@ -618,6 +618,35 @@ func init() {
 		c.CallAs("stopped", "thread.get", M{"id": id})
 	})
 
+	// The port ends agents that had nothing to do for an hour, here for 0.7 s.
+	short := map[string]string{"NOVA_AGENT_REST_MS": "700"}
+	for _, p := range providers {
+		add("bugs/224-idle-"+p.id, func(w *World) {
+			d := w.DaemonEnv("data", short)
+			id := providerThread(d, p.id, p.model, "Rests", nil).Str("id")
+			say(d, id, "First")
+			d.Full().CallAs("before", "thread.get", M{"id": id})
+			sleep(2500)
+			d.Full().CallAs("idle", "thread.get", M{"id": id})
+			say(d, id, "Second")
+			messages(d, id, "after the rest")
+			d.Full().CallAs("after the rest", "usage.thread", M{"id": id})
+			d.Stop()
+			w.Record("driver", p.id+" protocol", w.FakeSessions(fakeOf[p.id]))
+		})
+	}
+
+	add("bugs/224-idle-with-a-server", func(w *World) {
+		d := w.DaemonEnv("data", short)
+		id := providerThread(d, "claude", "sonnet", "Serves", nil).Str("id")
+		say(d, id, "[server] please")
+		sleep(2500)
+		say(d, id, "Second")
+		messages(d, id, "still the same process")
+		d.Stop()
+		w.Record("driver", "claude protocol", w.FakeSessions("claude"))
+	})
+
 	add("bugs/320-running-cost", func(w *World) {
 		w.MustWrite("claude-counts", "")
 		d := w.Daemon("data")

@@ -64,6 +64,8 @@ Handling reports doesn't take the thread lock. It changes `ActiveSession` under 
 
 **Compactions** (`compact.blood`). `thread.compact` starts a run with a `TurnStart` whose `compact` is set. It has no user's message and no reply; "Context compacted" is stored when the provider reports `Compacted`. `State.compactions` names it while it runs: messages queue instead of steering, and a stop, or a restart, before the provider has it calls it off. It never moves to a new session. Hooks, captains and parents aren't told of its end.
 
+**Rest** (`rest.blood`). An agent's process that had nothing to do for an hour (`AGENT_REST_MS`; `NOVA_AGENT_REST_MS` for tests) is ended as at archiving, and the next message resumes its session. One timer looks at all sessions. The engine rules out what it knows of (runs, questions, queue, crew, compactions), and `Providers.rest` the rest: background tasks, timers and programs the agent started, and rights that only the CLI knows. Rights that Nova keeps go to the next session in `SessionRequest.rights`. In doubt the process stays. `ensure_session` waits for the old process to be gone.
+
 ## Events
 
 `commit` writes rows, events and effects together and publishes the stored events with their sequence numbers. `hint` stores and publishes one alone, `send_delta` publishes without storing. All go through `Realtime`.
@@ -76,7 +78,7 @@ Each part has a file with its state, jobs, start and stop; `parts.blood` joins t
 |---|---|---|
 | `crew.blood` | `reactor`, `scheduler` with `cron`, `subagents`, `subagent_git` with `publisher` | `captain_reactor.go` from `CaptainReactorConfig` on, `scheduler.go`, `subagent_manager.go`, `subagent_git.go` |
 | `pulls.blood` | `autopilot`, `publish_fix`, `review`, `errands` (calls of `git` and `gh` that can be called off), `drive_mount`, `drive_mount_fs` | `pr_autopilot.go`, `pr_review_agent.go`, `drive_mount.go`, `drive_mount_fs.go` |
-| `upkeep.blood` | `handoff`, `idle_compact`, `keep_awake`, `suggestions` | `handoff.go`, `idle_compact.go`, `keepawake.go`, `prompt_suggestions.go` |
+| `upkeep.blood` | `handoff`, `idle_compact`, `keep_awake`, `rest`, `suggestions` | `handoff.go`, `idle_compact.go`, `keepawake.go`, `prompt_suggestions.go`; `rest` is the port's own |
 
 For a provider session the thread doesn't see, use `ask_aside` (`side.blood`) in a slow job.
 

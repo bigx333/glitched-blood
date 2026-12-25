@@ -1,0 +1,129 @@
+/// What stands against ending a session that has nothing to do, and what the next one has to be given so
+/// that the user's "for this session" stays true. (The original keeps every process: bug 224.)
+namespace nova.provider
+
+/// What the user allowed for the rest of a session, as far as Nova itself keeps it. Give it to the
+/// session that resumes this one in [[SessionRequest.rights]].
+@derive(Eq)
+pub struct SessionRights {
+    /// Tools that Nova allows without asking.
+    pub allowed: Vec<str> = []
+    /// The CLI's own name for the mode it went to, as when a plan was approved; blank for the thread's.
+    pub mode: str = ""
+}
+
+/// Whether a session can end now and be resumed later.
+pub struct Resting {
+    pub can_end: bool = false
+    /// What it would lose, for logs.
+    pub why: str = ""
+    pub rights: SessionRights = SessionRights {}
+}
+
+/// A process that began just before the first tool did isn't told apart from one that the tool started.
+priv const START_SLACK_MS: i64 = 200
+
+/// What the driver knows.
+priv struct Holds {
+    why: str = ""
+    rights: SessionRights = SessionRights {}
+}
+
+priv fn rest_of(c: Core, s: Session) -> Resting needs { SpawnDir, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let known = at(c, s).with { mut slot =>
+        if !has(slot, s) || slot.is_over || slot.link.closed { return Option<(Holds, i32, i64, str)>.None }
+        let mark = match slot.link.req.env.lookup("NOVA_SECRETS_ENV") { .Some(path) => "NOVA_SECRETS_ENV=$path", .None => "" }
+        .Some((driver_holds(slot.driver, now), slot.link.control.pid, slot.link.tools_since_ms, mark))
+    }
+    let .Some((holds, pid, since, mark)) = known else { return Resting { why: "it's over" } }
+    if !holds.why.is_empty() { return Resting { why: holds.why } }
+    // An agent that never used a tool has started nothing but its own helpers.
+    if pid > 0 && since > 0 {
+        let left = SpawnDir.left_running(pid, since - START_SLACK_MS, mark)
+        if left != 0 { return Resting { why: if left > 0 { "something it started still runs" } else { "its processes can't be listed" } } }
+    }
+    Resting { can_end: true, rights: holds.rights }
+}
+
+priv fn driver_holds(d: Driver, now: u64) -> Holds {
+    if !d.claude.is_empty() { return claude_holds(d.claude[0], now) }
+    if !d.codex.is_empty() { return if d.codex[0].has_granted { granted() } else { Holds {} } }
+    if !d.acp.is_empty() { return if d.acp[0].has_granted { granted() } else { Holds {} } }
+    if !d.mock.is_empty() { return mock_holds(d.mock[0]) }
+    Holds { why: "it's of no known kind" }
+}
+
+/// The CLI keeps this to itself, and would forget it.
+priv fn granted() -> Holds { Holds { why: "the user allowed it something for the session" } }
+
+priv fn claude_holds(m: ClaudeState, now: u64) -> Holds {
+    if !m.tasks.is_empty() { return Holds { why: "a task of it runs in the background" } }
+    if m.crons > 0 || now < m.wakes_until { return Holds { why: "it has set itself a time to go on" } }
+    if m.has_granted { return granted() }
+    let allowed = m.allowed.items()
+    allowed.sort()
+    Holds { rights: SessionRights { allowed, mode: m.mode.clone() } }
+}
+
+// --- Claude Code's background tasks ---
+
+@derive(nova.protocol.Wire)
+priv struct TaskPatch { status: str = "" }
+
+@derive(nova.protocol.Wire)
+priv struct TaskFrame {
+    subtype: str = ""
+    @nova.protocol.Wire(name: "task_id") task_id: str = ""
+    patch: TaskPatch = TaskPatch {}
+}
+
+@derive(nova.protocol.Wire)
+priv struct TaskName { @nova.protocol.Wire(name: "task_id") task_id: str = "" }
+
+@derive(nova.protocol.Wire)
+priv struct TasksFrame { tasks: Vec<TaskName> = [] }
+
+/// Follows the tasks Claude Code tells of. Newer versions tell the whole list with each change.
+priv fn claude_task(mut m: ClaudeState, line: str) {
+    let f = nova.protocol.decode<TaskFrame>(line) ?? return
+    match f.subtype {
+        "background_tasks_changed" => {
+            let all = (nova.protocol.decode<TasksFrame>(line) ?? return).tasks
+            m.tasks = Set.new()
+            for t in all { let _ = m.tasks.insert(t.task_id.clone()) }
+        },
+        "task_started" => if !f.task_id.is_empty() { let _ = m.tasks.insert(f.task_id.clone()) },
+        "task_notification" => { let _ = m.tasks.remove(f.task_id) },
+        "task_updated" => if f.patch.status is "completed" | "failed" | "stopped" | "killed" | "cancelled" { let _ = m.tasks.remove(f.task_id) },
+        _ => (),
+    }
+}
+
+/// `ScheduleWakeup` waits an hour at most.
+priv const WAKE_LIMIT_NS: u64 = 3_660_000_000_000
+
+/// Takes note of a tool by which Claude Code goes on by itself later. Its process keeps the time.
+priv fn claude_sets_time(mut m: ClaudeState, tool: str, now: u64) {
+    match tool {
+        "ScheduleWakeup" => m.wakes_until = now + WAKE_LIMIT_NS,
+        "CronCreate" => m.crons += 1,
+        "CronDelete" => if m.crons > 0 { m.crons -= 1 },
+        _ => (),
+    }
+}
+
+// --- Rights ---
+
+/// Takes note of what an answer lets the session do from now on.
+priv fn claude_note_rights(mut m: ClaudeState, updates: Vec<std.json.Value>) {
+    for u in updates {
+        // Anything else is in the settings, where the next process finds it.
+        if member_string(u, "destination") != "session" { continue }
+        match member_string(u, "type") {
+            "setMode" => m.mode = member_string(u, "mode"),
+            "addRules" => for r in items_of(member(u, "rules") ?? .Null) { if !m.allowed.contains(trimmed(member_string(r, "toolName"))) { m.has_granted = true } },
+            _ => m.has_granted = true,
+        }
+    }
+}
