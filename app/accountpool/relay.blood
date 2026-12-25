@@ -6,6 +6,11 @@ namespace nova.accountpool
 priv const RELAY_HOST: str = "nova-hub.relay"
 priv const RELAY_AVAILABILITY_MS: i64 = 2_000
 priv const RELAY_WORKERS: u64 = 64
+/// The most that all requests of one relay may hold: two of the largest.
+priv const RELAY_HELD_MAX: u64 = 2 * MAX_REQUEST_BYTES
+/// Requests that wait for a worker beyond what the other daemon may have open: it opened them only to
+/// give them up.
+priv const RELAY_WAITING_MAX: u64 = 4_000
 
 /// The pool at the far end of [[Pool.attach_relay]].
 priv struct RelayParent {
@@ -188,6 +193,7 @@ priv fn run_served(c: Core, host_id: str) needs { Deps, RelayPipe } {
                     workers.push_linear(fork { relay_worker(c, l, generation, work, idle, host_id) })
                 }
             }
+            if work.len() > RELAY_WAITING_MAX { break }
         }
         link_drop(l, generation)
         work.close()
@@ -206,13 +212,14 @@ priv fn relay_worker(c: Core, l: LinkCell, generation: u64, work: std.sync.Chann
 /// Handles one relayed request, and stops when the other daemon gives it up.
 priv fn serve_relayed(c: Core, l: LinkCell, generation: u64, id: u32, host_id: str) needs { Deps } {
     let done = std.sync.WaitFlag.new()
+    let held: u64 = 0
     scope {
         let me = std.tasks.scope_token()
         let watch = fork {
             while !done.wait_timeout(50_000_000) { if !link_has(l, generation, id) { me.cancel(); break } }
         }
         provide { RelayResponder(l, generation, id) } {
-            if relayed_request(l, generation, id) is .Some(req) {
+            if relayed_request(l, generation, id, mut held) is .Some(req) {
                 match (try hub_token_for(c.secrets, host_id, PoolTime.now_ms())) {
                     .Ok(token) => {
                         req.headers.push((HUB_TOKEN_HEADER, token.clone()))
@@ -228,18 +235,22 @@ priv fn serve_relayed(c: Core, l: LinkCell, generation: u64, id: u32, host_id: s
         watch.join_ok()
     }
     std.sync.WaitFlag.close(move done)
+    let _ = l.held.fetch_sub(held, .AcqRel)
     let ended = link_send_body(l, generation, id, [], true)
     link_end_stream(l, generation, id, !ended)
 }
 
-/// The whole request, without any credentials the other daemon sent. None when it broke off.
-priv fn relayed_request(l: LinkCell, generation: u64, id: u32) -> Option<PoolRequest> {
+/// The whole request, without any credentials the other daemon sent. None when it broke off or is too
+/// large. Counts its body in `held`, and in the link's.
+priv fn relayed_request(l: LinkCell, generation: u64, id: u32, mut held: u64) -> Option<PoolRequest> {
     let .Head { headers, .. } = link_read(l, generation, id, true) else { return .None }
     let body = std.bytes.Bytes.new()
     loop {
         match link_read(l, generation, id, false) {
             .Chunk(bytes) => {
-                if body.len() + bytes.len() > MAX_REQUEST_BYTES { return .None }
+                held += bytes.len()
+                let all = l.held.fetch_add(bytes.len(), .AcqRel) + bytes.len()
+                if held > MAX_REQUEST_BYTES || all > RELAY_HELD_MAX { return .None }
                 body.push_bytes(bytes)
             },
             .End => break,

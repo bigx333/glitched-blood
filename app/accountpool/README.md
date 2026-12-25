@@ -44,10 +44,10 @@ A refresh token works once. So a refresh runs inside a `defer`, which nothing ca
 
 ## Differences from Go
 
-- A client that closes its connection ends its provider request with the next event, not at once: `nova.rpc` still writes to a client that has closed its side.
 - The body limit of 256 MiB answers 413 before the body is read. Go answers 400 after it.
 - Provider requests ask for no compression, where Go asks for gzip and unpacks it. They send `Accept: */*` when the client sent no `Accept`.
-- An answer that streams holds one of the server's slow workers, and a relay's owner serves at most 64 requests at a time. More wait.
+- An answer that streams holds one of the server's slow workers, and a relay's owner serves at most 64 requests at a time. More wait. All requests of one relay hold at most 512 MiB.
+- A relay ends when its peer has 32 MiB of answers unread, sends a million frames in a row that do nothing, or has given up 10,000 requests more than it finished. A sandbox may be hostile.
 - What an error says about a failed connection is worded differently.
 
 ## Checking it
