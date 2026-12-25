@@ -787,7 +787,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 
 ### 135. Words of a reply can show twice while it is written
 - **Where:** `ApplyMessageList` in `internal/ui/state/state.go:2237` and the text events after it. The daemon stores a piece of text before it sends it (`internal/daemon/orchestrator/engine.go:3430`).
-- **What happens:** a list of messages can hold pieces of text whose events are still on their way. Each of those is then added a second time: "The quick brownquick brown". It is right again with the next list. It takes a list that overtakes an event, so it is rare on one machine and likelier with a remote one.
+- **What happens:** a list of messages can hold pieces of text whose events are still on their way. Each of those is then added a second time: "The quick brownquick brown". It is right again with the next list. The daemon stores text every 120 ms and holds events back for up to 50 ms, so a list read in the middle of a reply is often ahead, also on one machine.
 - **Fix:** remember what the list had beyond the stream, and pass over it as the events bring it. Better: number the text events, so that nobody has to guess.
 - **Test:** "a list that is ahead of the stream doesn't double what the stream still brings" in `app/ui/state/live_tests.blood`
 - **Status:** 58cb4c6
@@ -1030,6 +1030,50 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Fix:** copy `qm.Attachments` too.
 - **Test:** "a queued message that is sent now shows with its files (169)" in `app/ui/composer/faults_tests.blood`
 - **Status:** efef983
+
+### 200. After a break of the link, words of a reply stay missing
+- **Where:** `ApplyMessageList` in `internal/ui/state/state.go:2237` keeps the longer of two streamed texts; `maybeLoadHistory` in `internal/ui/thread/timeline.go:294` reads the messages again when the connection is back, before `RunEventStream` has asked for the events again.
+- **What happens:** the daemon doesn't replay streamed text. What it wrote while the link was down is missing in the text here, and what comes after is added to it: "one three four". A list that has the missing part is passed over when the text with the hole is longer. It stays so until the reply is complete, or a later list is longer. What is written between the list and the first new event is in neither.
+- **Fix:** remember what came since the stream began again, and join the list's text and that where they overlap. Read an open chat's messages when the event stream has started (`EventStreamSeq`, which only the mobile app uses), not when the connection is back.
+- **Repeat:** Have an agent on a remote hub write a long reply, and cut the network for some seconds.
+- **Test:** "words that were written while the link was down come with the next list" in `app/ui/state/live_tests.blood`
+- **Status:** b15daaa for the joining; the chat's reading is still open
+
+### 201. A second question disappears for a moment
+- **Where:** `refreshTable` for runtime requests in `cmd/nova/backend.go:1812`, which has the list replace what is there (`ReconcileRuntimeRequests` with `false`).
+- **What happens:** an agent asks two things shortly after each other. The list read because of the first question doesn't have the second yet, and takes its card away. It comes back with the next list, or stays away if that fails.
+- **Fix:** if the thread's requests changed since the list was asked for, keep those it lacks.
+- **Test:** "a question that came while an older list of them was read stays" in `app/nova/live/live_tests.blood`
+- **Status:** 97faa58
+
+### 202. What changes while the app reads everything at the start isn't shown
+- **Where:** `connectTargetLocked` in `cmd/nova/hub_manager.go:565` starts `RunEventStream` once `Hydrate` has returned, and the daemon replays nothing without a sequence number to start from.
+- **What happens:** `Hydrate` waits for the slowest of 25 calls, up to 25 seconds when a machine doesn't answer. A tag, project, issue or setting that another window or an agent changes meanwhile is missing here until something of its kind changes again. Only threads and launches are read again.
+- **Fix:** ask for the events first and then read everything, or ask for both at once.
+- **Repeat:** as in the entry: read everything, make a tag from elsewhere, then start the event stream. The tag never shows.
+- **Status:** hardly in the port, which asks for the events and for everything at the same time (`connect` in `app/nova/hub/manager.blood`)
+
+### 203. A question asked while the link was down isn't told of
+- **Where:** `handleSideEffectsOnUI` in `cmd/nova/backend.go:1524` notifies for events only. The daemon sends a new question as an event that isn't stored, so it isn't replayed; the end of a run is.
+- **What happens:** a laptop wakes up, and the Mac tells of the runs that ended on the hub meanwhile, but not of an agent that waits for an answer. The sidebar has it.
+- **Fix:** after a break, tell of the open questions that weren't known before.
+- **Test:** "questions asked while the link was down are told of once it is back, and not at the start" in `app/nova/live/live_tests.blood`
+- **Status:** 97faa58
+
+### 204. A removed hub leaves the accounts of its agents behind
+- **Where:** `RemoveHub` in `cmd/nova/hub_manager.go:758`. `internal/client/model_cache.go` can only load and save.
+- **What happens:** the profile and the token go, but `client-models-cache.json` keeps the hub's providers: the accounts and plans they are signed in with, and the paths of their programs.
+- **Fix:** remove the hub's entry too.
+- **Repeat:** Remove a hub and look for its ID in the file.
+- **Test:** "the provider cache keeps hubs apart and survives damage" in `app/client/hub_store_tests.blood`, and `app/nova/headless/drive.py`
+- **Status:** 6104409
+
+### 205. After a break a chime sounds for every run that ended, all at once
+- **Where:** `applyDelta` for the end of a run in `internal/ui/state/state.go:3251`, and `Play` in `internal/ui/theme/sound.go:85`, which starts a new player each time.
+- **What happens:** the daemon replays up to 128 stored events when the link is back. If several runs ended meanwhile, as overnight, their chimes sound over each other.
+- **Fix:** don't play the same sound twice within a second.
+- **Test:** "runs that ended while the link was down ring once" in `app/ui/state/live_tests.blood`
+- **Status:** b15daaa
 
 ### 230. Updating a provider's tool, or moving a thread, is broken off after 20 seconds
 - **Where:** `runCLIUpdate` in `internal/ui/shell/cli_update_popup.go:363`, `moveThreadToHost` and `moveThreadToProject` in `internal/ui/shell/sidebar.go:198`, `:66`, all with the 20 seconds of `runShellBackendResult`; for the composer's menu `internal/ui/thread/composer.go:3386`.
