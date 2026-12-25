@@ -1308,7 +1308,8 @@ Seen in the port, which had copied 221 and 222, and read in the original's code;
 - **What happens:** an app left on Home goes on drawing while one works in another. In the port, off the screen, that took about 8 % of a core, and 2 % in a thread at rest. How much of it falls away when the window is covered wasn't measured.
 - **Fix:** let it rest in a window that isn't in front, as the light does.
 - **Repeat:** leave the app on Home, work in another and watch its CPU.
-- **Status:** open; the port does the same
+- **Test:** "Home draws nothing behind another app, and its ribbon goes on from where it stood" in `app/ui/composer/home_tests.blood`
+- **Status:** c71eeb6
 
 ## Found by reading the composer line by line
 
