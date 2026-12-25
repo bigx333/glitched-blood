@@ -27,6 +27,7 @@ Behaviour of the original that is kept for now, though it can surprise:
 - After a message is edited, the agent's own session still holds the earlier version and what followed it. Decided: it stays as in the original.
 - Files attached to a deleted thread stay on the disk in `blobs/`, which Drive and forks use too. The user is being asked.
 - After an update of the app, a daemon without running agents is replaced though terminals are open, which ends their shells: `shouldRestartStaleDaemon` in `internal/daemon/lifecycle/manager.go`, `is_stale` in `app/lifecycle/manager.blood`. Not decided.
+- A clone goes on when the user cancels it, since the protocol has the same message for that and for a client whose time is up (bug 47).
 
 ## How to repeat it
 

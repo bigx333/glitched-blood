@@ -437,6 +437,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Where:** `Ensure` in `internal/daemon/runtime/git/worktree.go:210` and `:214`; `project.clone` in `internal/daemon/server/handlers_threads.go`. Both run git with `exec.CommandContext`, which kills it when the caller cancels: a client whose time is up, or a launch that is dismissed.
 - **What happens:** `git worktree add` leaves the folder with the files it got to. The next thread of the same title finds a valid worktree there and works in it, with the missing files shown as deleted. `git clone` leaves its folder too, and the next attempt says that the destination already exists.
 - **Fix:** what a client asked for goes on when the client leaves. Where it is stopped all the same, remove the folder, the entry and the new branch with `context.WithoutCancel`.
+- **Left:** a clone also goes on when the user cancels it on purpose, and its answer says that it worked. The daemon can't tell: the original's client and ours send the same `{"id":…,"cancel":true}` when the user cancels and when their time is up. Telling them apart needs a new field.
 - **Repeat:** dismiss the launch of a thread in a new worktree of a large repository while it says "Creating git worktree", then launch one with the same title.
 - **Scenario:** `bugs/47-given-up-clone` in `conformance/`
 - **Test:** "a worktree whose making was cancelled leaves nothing, and can be made again" in `app/git/worktree_tests.blood`; "daemon: a thread nobody waits for any more is made to the end" and "daemon: a clone nobody waits for any more becomes a project" in `app/server/given_up_tests.blood`.
@@ -602,11 +603,11 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 ### 66. A fork made while the agent writes has an answer that never ends
 - **Where:** `ForkThread` in `internal/daemon/store/threads.go:811`, which copies the state `streaming`. The copy belongs to no run, so nothing ends it, not even a restart.
 - **What happens:** the fork shows an agent at work for ever, and a summary for another provider leaves that answer out.
-- **Fix:** copy what was said so far as `aborted`, and leave out an answer without any text.
+- **Fix:** copy what was said so far as `aborted`, and leave out an answer without any text. The text comes from the running session: the stored one lacks what was said just before a pause, since text is stored only when more of it comes.
 - **Repeat:** "Fork here" on a message while the thread works.
 - **Scenario:** `bugs/66-fork-of-a-running-turn` in `conformance/`
-- **Test:** "threads: a fork takes along what was said of a reply that is still being written" in `app/store/threads_tests.blood`.
-- **Status:** 9391d39
+- **Test:** "threads: a fork takes along what was said of a reply that is still being written" in `app/store/threads_tests.blood`; "repeats: a fork made in a pause of the agent has all it has said" in `app/orchestrator/repeats_tests.blood`.
+- **Status:** 9391d39, 3835e8b
 
 ### 67. Crew that an agent started disappears with its Captain
 - **Where:** `DemoteCaptain` and `RemoveCaptainCrew` in `internal/daemon/store/threads.go:1041` and `:1098`, and `ON DELETE SET NULL` for `captain_id` when a Captain is deleted. Crew that a Captain creates has the kind `subagent`, which `ListThreads` leaves out.
@@ -628,13 +629,13 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 
 ### 69. A deleted thread leaves its log and its secrets behind
 - **Where:** `internal/daemon/server/handlers_threads.go:1694` and `deleteThreadProjection` in `internal/daemon/store/subagents.go:298`. Nothing deletes `journals/<thread>.jsonl`, and the tables `events`, `effect_outbox` and `env_vars` have no foreign key.
-- **What happens:** all that the agent's commands printed stays on the disk, and the prompts and the thread's own environment variables in the database.
-- **Fix:** delete the journal with its shutdown marker, and take no more entries for it; delete the rows with the thread. The newest event has to stay, since clients go by its number.
+- **What happens:** all that the agent's commands printed stays on the disk, as do the files it changed, with their contents, in `snapshots/<thread>`, and the prompts and the thread's own environment variables in the database.
+- **Fix:** delete the journal with its shutdown marker, and take no more entries for it; delete the thread's folder of snapshots, also when one is taken while the thread is deleted. Only the thread's own diffs and rollbacks read them, and forks copy no checkpoints; delete the rows with the thread. The newest event has to stay, since clients go by its number.
 - **Left:** attached files stay in `blobs/`, which Drive and forks use too.
 - **Repeat:** delete a thread and look for its ID in the data directory.
 - **Scenario:** `bugs/69-deleted-thread`; also `threads/family`, `threads/crud`, `worktrees/threads` and `events/notifications` in `conformance/`
-- **Test:** "threads: a deleted one leaves nothing of it in the database, and another's stays" in `app/store/threads_tests.blood`; "journal: a deleted thread's is gone for good" in `app/store/journal_tests.blood`; "daemon: a deleted thread's journal is deleted too" in `app/server/repeat_tests.blood`.
-- **Status:** 9391d39
+- **Test:** "threads: a deleted one leaves nothing of it in the database, and another's stays" in `app/store/threads_tests.blood`; "journal: a deleted thread's is gone for good" in `app/store/journal_tests.blood`; "daemon: a deleted thread's journal and snapshots are deleted too" in `app/server/repeat_tests.blood`; "a deleted thread's snapshots go, and nothing else" in `app/git/snapshot_tests.blood`; "repeats: a snapshot taken after its thread was deleted isn't kept" in `app/orchestrator/repeats_tests.blood`.
+- **Status:** 9391d39, 3835e8b
 
 ### 70. Older messages can be missing between two pages
 - **Where:** `ListMessages` in `internal/daemon/store/threads.go:2037`, which asks for messages created before the oldest one loaded.
@@ -675,11 +676,11 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 ### 74. Updating skills deletes the user's changes, and brings back skills they deleted
 - **Where:** `CheckUpdates`, `Update` and `Install` in `internal/daemon/skills/registry.go`.
 - **What happens:** an update replaces the skill's whole folder without looking at it, also when Nova updates on its own. A skill whose folder the user has deleted is installed again. Installing a skill replaces any other with the same name, also one the user wrote.
-- **Fix:** a changed skill is replaced only when it is named, else reported ("not updated, because it was changed here"); a deleted one stays deleted; installing refuses to replace a skill that came from elsewhere, and says which folder to move away.
+- **Fix:** a changed skill is replaced only when it is named, else reported ("not updated, because it was changed here"); a deleted one stays deleted; installing refuses to replace a skill that came from elsewhere, and says which folder to move away. The Skills page asks for `keepChanged`, so that naming a skill isn't enough: it says that the skill was changed and offers Replace.
 - **Repeat:** as in the tests.
 - **Scenario:** `bugs/74-skill-updates` in `conformance/`
 - **Test:** "skills are installed, checked and updated" and "an update finds the skill where it was, and what the user did stays" in `app/skills/registry_tests.blood`.
-- **Status:** d0c6296
+- **Status:** d0c6296, e84c868
 
 ### 75. Some skills can't be updated, or are installed twice
 - **Where:** `skillIDFromLockEntry` and `locateSkillDir` in `internal/daemon/skills/registry.go`. An update looks for the skill by the name of its folder here, not where it was in the repository.
@@ -698,6 +699,14 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Scenario:** `bugs/76-stray-words` in `conformance/`
 - **Test:** "a word that is no flag is refused, not passed over with all that follows it" in `app/novad/cli/commands_tests.blood`.
 - **Status:** 35bdd27
+
+### 77. The Skills page takes a failed update for done, and reports errors that are none
+- **Where:** `updateInstalledSkills` in `internal/ui/pages/explore.go:966`; `updateSkillsForScopes` in `internal/daemon/server/handlers_features.go:924`.
+- **What happens:** if no skill could be updated, the page marks all of them as updated, and the button to try again is gone. With skills in two places (global and a project, say), "Update all" always ends with "not found in lockfile", because each place reports the skills of the other.
+- **Fix:** only what the daemon says was updated is done, unless it reports neither updates nor errors; a name is missing only if every place lacks it.
+- **Repeat:** update a skill without a network connection.
+- **Test:** "an update that failed is still there to try again" in `app/ui/drive/part_tests.blood`; "a skill that one place lacks and another has is no error" in `app/server/skill_tests.blood`.
+- **Status:** e84c868
 
 ### 78. After the paper clip's panel the composer doesn't have the keyboard
 - **Where:** the button's `OnClick` in `internal/ui/thread/composer.go:1791`, and `pickComposerAttachments` in `internal/ui/thread/composer_images.go:153`.
