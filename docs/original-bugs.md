@@ -279,9 +279,10 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 ### 28. "Always keep running in background" can't be taken back
 - **Where:** `internal/ui/shell/desktop.go:729`; nothing else sets it.
 - **What happens:** the box in the question before quitting is saved, and no setting shows or clears it. From then on the app quits without asking, with agents running.
-- **Fix:** a switch in Settings > General.
+- **Fix:** "Keep running in background" in Settings > General shows it and turns it off; then quitting asks again. The question says where to change it. It is kept on this Mac at once, not on the hub.
 - **Repeat:** Quit while an agent runs, check the box, choose "Keep Running in Background". Start again and look for a way to be asked again.
-- **Status:** open
+- **Test:** "28: a switch shows and undoes that quitting always leaves agents running" in `app/ui/settings/settings_tests.blood`; the journey `quitting_with_agents_at_work`
+- **Status:** 821fe72
 
 ### 29. A second press sends a comment, a review or a thread twice
 - **Where:** `internal/ui/pages/pulls.go`: Comment (`:1124`, `:1496`), Submit Review (`:1526`), Open in Thread (`:1618`), Create PR (`:1701`), Squash & Merge; `automations.go`: Save Automation on a new one (`:764`), Run Now (`:834`); `issues.go`: Comment, Add Relation and Create Issue.
@@ -1169,16 +1170,21 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 ### 150. Seven settings do nothing
 - **Where:** `internal/protocol/models.go:1372` to `:1440`. Nothing in `internal/daemon` or `cmd` reads `userEmail`, `gitSign`, `branchPrefix`, `titlePrompt`, `worktreeFolder` or `compactAtOverrides["archive_idle_days"]`; `userName` is only the author of comments (`pages/issues.go`, `pages/pulls.go`).
 - **What happens:** Settings takes and saves them, says "Saved", and nothing changes: commits aren't signed with "Sign commits" and have git's own name and address, new branches keep their prefix, titles ignore the instructions, worktrees stay in the usual folder, and idle threads are never archived.
-- **Fix:** the user decides, setting by setting. What each would take in the daemon, and what could go wrong:
+- **Decided** by the user on 25 December:
+  - **Title instructions and Archive idle threads** are gone from Settings, and nothing of them runs. What was saved of them stays in the data, unread.
+  - **Branch prefix** takes the place of `glitched-nova/` for new worktrees whose branch nobody has named. Subagents keep `nova/`, which can't be chosen. A prefix that git could make no branch of is refused in the field and by the daemon. Where a branch is in its way (`ada` and `ada/fix`), the usual prefix is taken, and the step of the launch and a message in the window say so. It is saved only with its button, never half typed along with another switch.
+  - **Name and email** go to git as `user.name` and `user.email`, each only where git knows none for that repository from its configuration or the environment. That is for commits that Nova makes: from the Diffs pane, a subagent's pull request and the autopilot's fixes. Agents that commit by themselves aren't touched.
+  - **Worktree folder** and **Sign commits** will work too; they are being made.
+- **What there was to think of:**
   - **Sign commits:** `-S` on `git.commit`, which only the Diffs pane calls; agents commit by themselves and wouldn't be signed. git obeys `commit.gpgsign` of the user already, so the switch matters only without it. Without a key every commit fails. A passphrase can't be asked for: the daemon has no terminal, so it needs a pinentry with a window, or `ssh-agent`, whose address a daemon started by launchd may not have. The error has to be shown as it is.
   - **Git email and name:** `-c user.name=… -c user.email=…` on the same call. It would win over what a repository sets for itself, so a work address could end up in a private project or the other way round. Better only where git knows none. Agents would need `GIT_AUTHOR_*` in their environment, with the same doubt.
   - **Branch prefix:** in the place of `glitched-nova/` in `internal/daemon/runtime/git/worktree.go:164`. Subagents have `nova/` of their own (`subagent_git.go:86`). The text has to be a valid start of a branch name, and a prefix `x/` fails in a repository that has a branch `x`. Branches there are keep their names.
   - **Worktree folder:** in the place of `{data}/worktrees`; the variable `NOVA_WORKTREES_DIR` does that already at the start. Existing worktrees must stay where they are: git and the database have their full paths, and agents work in them. Three checks take `worktrees/` in the data folder for the only one (`workspace/fs.go:185`, `handlers_threads.go:3219`, `skills/overlay.go:85`): without a change there an agent couldn't read its own files. Rift needs the folder on the volume of the repository. The path is the hub's, not this Mac's.
   - **Title instructions:** titles come from a rule that shortens the first message, without a model, so there is nothing to instruct. It would take a call to a model for each new thread: it costs, takes seconds, and sends the message to that provider once more. The rule would stay for when it fails.
   - **Archive idle threads:** once a day, `thread.archive` for what was settled longer ago. Left out must be: a thread that runs, waits for an answer, has messages queued or an open question, is pinned or a Captain or in one's crew, or has uncommitted changes in its worktree, since archived threads are out of sight. The page shows 30 also when nothing was ever saved, so only a saved number may count; and who saved one long ago would see a hundred threads go on the first day, so it should say what it did, with a way back.
-  Or take away those that aren't worth it.
 - **Repeat:** turn on "Sign commits (GPG / SSH)" and commit from Nova: `git log --show-signature` shows none.
-- **Status:** the user decides
+- **Test:** "150: …" in `app/ui/settings/settings_tests.blood` and `app/ui/state/calls_tests.blood`; `app/protocol/branch_prefix_tests.blood`, `app/git/branch_name_tests.blood`, `app/git/commit_by_tests.blood`; the journey `a_prefix_and_an_author_of_ones_own`
+- **Status:** 4b0dd97 for the two that are gone, 347f6bf for the prefix, fa51091 for name and email. Open: worktree folder and signing
 
 ### 151. Saving Boat's settings drops the organization that pays
 - **Where:** `internal/ui/pages/settings_boat.go:256` (the form begins empty) and `applyBoat` in `internal/daemon/sandbox/registry.go`, which deletes an organization that isn't sent.
