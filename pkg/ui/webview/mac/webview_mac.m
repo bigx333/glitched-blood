@@ -10,6 +10,7 @@
 #import <QuartzCore/QuartzCore.h>
 #include <fcntl.h>
 #include <objc/message.h>
+#include <signal.h>
 #include <unistd.h>
 #include "../webview_abi.h"
 #include "../../mac/ui_surface.h"
@@ -122,7 +123,7 @@ static void push_event(uint32_t kind, uint64_t page, uint64_t request, int64_t c
 @property(nonatomic) NSColor *fill; // What shows until a page paints; nil for WebKit's own white.
 @property(nonatomic) NSColor *between; // What shows till the next page paints: the last one's colour.
 @property(nonatomic) uint64_t document; // Counts them.
-@property(nonatomic) BOOL settled; // Its document has loaded.
+@property(nonatomic) BOOL loaded, settled; // Its document has; and lies on its own ground.
 @property(nonatomic) NSMutableSet<NSNumber *> *evals, *snapshots;
 @property(nonatomic) NSString *downloads;
 @property(nonatomic) NSMapTable<WKDownload *, NSString *> *saving;
@@ -138,6 +139,39 @@ static bool same_origin(NSURL *a, NSURL *b) {
     bool scheme = a.scheme && b.scheme && [a.scheme caseInsensitiveCompare:b.scheme] == NSOrderedSame;
     bool host = (a.host ?: @"").length == (b.host ?: @"").length && [(a.host ?: @"") caseInsensitiveCompare:(b.host ?: @"")] == NSOrderedSame;
     return scheme && host && (a.port == b.port || [a.port isEqual:b.port]);
+}
+
+// How long a picture that fails is taken again.
+#define WV_PICTURE_SECONDS 8.0
+
+// `img` as a PNG, on `under`, if any, where it is see-through. `clear`: whether nothing is in it at all.
+static NSData *png_of(CGImageRef img, CGColorRef under, bool *clear) {
+    @autoreleasepool {
+        size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
+        CGRect all = CGRectMake(0.0, 0.0, (CGFloat)w, (CGFloat)h);
+        CGContextRef alpha = CGBitmapContextCreate(NULL, w, h, 8, w, NULL, (CGBitmapInfo)kCGImageAlphaOnly);
+        if (!alpha) return nil;
+        CGContextDrawImage(alpha, all, img);
+        const uint8_t *at = CGBitmapContextGetData(alpha);
+        uint8_t some = 0, every = 255;
+        for (size_t i = 0; i < w * h; i++) { some |= at[i]; every &= at[i]; }
+        CGContextRelease(alpha);
+        *clear = some == 0;
+        CGImageRef on = NULL;
+        if (under && every != 255) {
+            CGContextRef c = CGBitmapContextCreate(NULL, w, h, 8, 0, CGImageGetColorSpace(img), (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+            if (c) {
+                CGContextSetFillColorWithColor(c, under);
+                CGContextFillRect(c, all);
+                CGContextDrawImage(c, all, img);
+                on = CGBitmapContextCreateImage(c);
+                CGContextRelease(c);
+            }
+        }
+        NSData *png = [[[NSBitmapImageRep alloc] initWithCGImage:on ?: img] representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        CGImageRelease(on);
+        return png;
+    }
 }
 
 @implementation NovaPage
@@ -177,6 +211,9 @@ static bool same_origin(NSURL *a, NSURL *b) {
     if (c) self.pane.layer.backgroundColor = c.CGColor;
 }
 
+// Whether the ground of the page before may still lie under this one.
+- (BOOL)unsettled { return self.hasGround && self.loaded && !self.settled; }
+
 - (BOOL)hasGround { return self.fill && ![page_url(self) isEqualToString:@"about:blank"]; }
 
 // `then`, unless another document has come by then.
@@ -214,6 +251,7 @@ static bool same_origin(NSURL *a, NSURL *b) {
 // The document has loaded. Its picture may still be on its way, unless nobody sees the page.
 - (void)groundLoaded {
     if (!self.hasGround) return;
+    self.loaded = YES;
     [self askGround:^(NovaPage *p, NSString *own) {
         int r, g, b;
         if (sscanf(own.UTF8String, "rgb(%d, %d, %d)", &r, &g, &b) == 3) p.between = [NSColor colorWithSRGBRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:1.0];
@@ -236,7 +274,7 @@ static bool same_origin(NSURL *a, NSURL *b) {
     // A page on WebKit's own ground: WebKit knows which that is.
     if (self.settled && !self.between) self.between = self.web.underPageBackgroundColor;
     if (!self.hasGround) self.between = nil;
-    self.settled = NO;
+    self.loaded = self.settled = NO;
     self.document++;
     [self ground:self.between ?: self.fill];
     self.lastURL = page_url(self);
@@ -258,9 +296,10 @@ static bool same_origin(NSURL *a, NSURL *b) {
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)w {
     (void)w;
-    self.settled = NO;
+    self.loaded = self.settled = NO;
     self.between = nil;
     [self ground:self.fill];
+    for (NSNumber *r in self.snapshots.copy) [self picture:r.unsignedLongLongValue png:nil why:@"The page's process ended."];
     [self push:WV_EV_GONE request:0 code:0 strings:@[page_url(self)]];
 }
 
@@ -444,33 +483,67 @@ static NSData *request_body(NSURLRequest *r) {
     return request;
 }
 
+// WebKit's graphics process, which draws every page's pictures. Private; 0 for none, or if WebKit doesn't tell.
+- (pid_t)drawer {
+    SEL tells = sel_registerName("_gpuProcessIdentifier");
+    return [self.web respondsToSelector:tells] ? ((pid_t (*)(id, SEL))objc_msgSend)(self.web, tells) : 0;
+}
+
 - (uint64_t)snapshot {
     uint64_t request = g_next_request++;
     [self.snapshots addObject:@(request)];
+    [self picture:request until:CACurrentMediaTime() + WV_PICTURE_SECONDS];
+    return request;
+}
+
+- (void)picture:(uint64_t)request png:(NSData *)png why:(NSString *)why {
+    if (![self.snapshots containsObject:@(request)]) return;
+    [self.snapshots removeObject:@(request)];
+    [self push:WV_EV_SNAPSHOT request:request code:png ? 1 : 0 strings:@[png ?: [NSData data], why ?: @""]];
+}
+
+- (void)pictureAgain:(uint64_t)request until:(double)end why:(NSString *)why {
+    if (CACurrentMediaTime() > end) { [self picture:request png:nil why:why]; return; }
     __weak NovaPage *weak = self;
-    void (^done)(NSData *, NSString *) = ^(NSData *png, NSString *why) {
-        NovaPage *p = weak;
-        if (!p || ![p.snapshots containsObject:@(request)]) return;
-        [p.snapshots removeObject:@(request)];
-        [p push:WV_EV_SNAPSHOT request:request code:png ? 1 : 0 strings:@[png ?: [NSData data], why ?: @""]];
-    };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [weak picture:request until:end]; });
+}
+
+// WebKit's picture has the page as it is now, painted or not. But when the graphics process ends meanwhile, and
+// WebKit ends one that answers too slowly on a busy computer, it is clear, whole or in part, and no error tells.
+// So then, and while the page has drawn nothing, another is taken.
+- (void)picture:(uint64_t)request until:(double)end {
+    if (![self.snapshots containsObject:@(request)]) return;
+    __weak NovaPage *weak = self;
     if (self.web.bounds.size.width < 1.0 || self.web.bounds.size.height < 1.0) {
-        dispatch_async(dispatch_get_main_queue(), ^{ done(nil, @""); });
-        return request;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weak picture:request png:nil why:@""]; });
+        return;
     }
+    // Loaded, but what lies under it is still the last page's (see `ground:`). It takes a second at most.
+    if (self.unsettled && !self.web.loading) {
+        [self pictureAgain:request until:end why:@"The page has not been drawn yet."];
+        return;
+    }
+    bool may_be_clear = (self.flags & WV_TRANSPARENT) != 0u || (self.fill && !self.hasGround);
+    bool grounded = self.fill && (self.flags & WV_TRANSPARENT) == 0u && ![[self.web valueForKey:@"drawsBackground"] boolValue];
+    CGColorRef under = grounded ? CGColorRetain(self.pane.layer.backgroundColor) : NULL;
+    pid_t drawer = self.drawer;
     [self.web takeSnapshotWithConfiguration:nil completionHandler:^(NSImage *img, NSError *e) {
         CGImageRef cg = img ? CGImageRetain([img CGImageForProposedRect:NULL context:nil hints:nil]) : NULL;
-        if (!cg) { done(nil, e.localizedDescription ?: @"The page drew nothing."); return; }
+        NSString *none = e.localizedDescription ?: @"The page drew nothing.";
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSData *png = nil;
-            @autoreleasepool {
-                png = [[[NSBitmapImageRep alloc] initWithCGImage:cg] representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-            }
+            bool clear = false;
+            NSData *png = cg ? png_of(cg, under, &clear) : nil;
             CGImageRelease(cg);
-            dispatch_async(dispatch_get_main_queue(), ^{ done(png, png ? nil : @"The picture could not be encoded."); });
+            CGColorRelease(under);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NovaPage *p = weak;
+                if (drawer > 0 && p.drawer != drawer) [p pictureAgain:request until:end why:@"The system's graphics process ended while the picture was taken."];
+                else if (!cg) [p pictureAgain:request until:end why:none]; // As after that end, for a page out of the window.
+                else if (clear && !may_be_clear) [p pictureAgain:request until:end why:@"The page has drawn nothing, or the system's graphics process ended."];
+                else [p picture:request png:png why:png ? nil : @"The picture could not be encoded."];
+            });
         });
     }];
-    return request;
 }
 
 - (void)close {
@@ -801,6 +874,7 @@ uint64_t blood_ui_webview_op(uint64_t view, uint32_t op, double arg, const uint8
         case WV_OP_FORWARD: if (!p.web.canGoForward) return 0u; p.asked = YES; [p.web goForward]; return 1u;
         case WV_OP_EVAL: return [p eval:s];
         case WV_OP_SNAPSHOT: return [p snapshot];
+        case WV_OP_END_DRAWER: { pid_t d = p.drawer; return d > 1 && kill(d, SIGKILL) == 0 ? 1u : 0u; }
         case WV_OP_ZOOM: if (!(arg > 0.0) || !isfinite(arg)) return 0u; if (p.web.pageZoom != arg) p.web.pageZoom = arg; return 1u;
         case WV_OP_FOCUS: return p.web.window && [p.web.window makeFirstResponder:p.web] ? 1u : 0u;
         case WV_OP_EDGES: {
