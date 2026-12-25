@@ -21,6 +21,7 @@ an installed Nova.
   -h, --help
 
 NOVA_CODESIGN_IDENTITY signs with a certificate; without it the signature is ad hoc.
+MACOSX_DEPLOYMENT_TARGET is the oldest macOS the app starts on: 13.0, as for the original.
 BLOOD_DB is the compiler's store, as always.
 HELP
 }
@@ -70,6 +71,9 @@ slim() {
   /usr/bin/codesign --remove-signature "$1"
   /usr/bin/strip -S -x "$1"
 }
+# Blood builds for macOS 15 unless told otherwise. Calls to newer systems are behind @available, which only
+# looks at the system when the build is for an older one.
+export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0}
 # compile ENTRY FILE: a release build.
 compile() {
   say "building $1"
