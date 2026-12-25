@@ -136,6 +136,8 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Where:** `LabelIDs` in `IssueUpdateParams`, `internal/protocol/methods.go:1485`; `linkedThreadIds` and `linkedPrUrls` beside it are the same.
 - **What happens:** `omitempty` leaves an empty list out of the request, so the hub keeps the label: the page shows none, and the next load brings it back. The MCP tool `issue_update` loses an agent's `[]` in the same way.
 - **Fix:** `omitzero` instead of `omitempty` on the three fields (Go 1.24; `go.mod` has 1.27.3). It leaves out a `nil` slice and writes an empty one as `[]`, which the hub already takes as "clear" (`p.LabelIDs != nil`, `internal/daemon/store/issues.go:422`). No pointer is needed: the page's slice (`internal/ui/pages/issues.go:1190`) and the tool's (`internal/daemon/mcp/tools.go:640`) aren't `nil` once they have been emptied.
+- **Repeat:** The MCP tool `issue_update` with `"labelIds":[]`: the label stays. The same call as plain JSON over RPC removes it, so only Go clients are affected.
+- **Scenario:** `bugs/16-last-label` in `conformance/`
 - **Test:** "an issue's update tells a list that was emptied from one that wasn't given" in `app/protocol/behaviour_tests.blood`; for the tool, "an issue's labels and links are cleared by an empty list, and left alone without one" in `app/mcp/tools_tests.blood`.
 - **Status:** 82ee984
 
