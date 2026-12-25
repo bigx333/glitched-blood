@@ -13,37 +13,67 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 ## Security
 
 ### 1. An agent can get full access through an automation
-- **Where:** `internal/daemon/server/handlers_features.go:242` (create), `:266` (update), `:343` (trigger); `internal/protocol/methods.go:409` lets agents call all three.
-- **What happens:** nothing compares the automation's permission mode with the caller's. An agent that must ask before it acts can create an automation with `full_access` and trigger it.
-- **Fix:** for a call with an agent's token, refuse a mode above that of the agent's own thread, when creating, changing and triggering. `tools_multihost.go:613` has the order of the modes. The user's own calls stay as they are.
+- **Where:** `internal/daemon/server/handlers_features.go:242` (create), `:266` (update), `:343` (trigger); `internal/protocol/methods.go:409` lets agents call all three. The deeper cause is in `ValidateTokenScope`, `internal/daemon/lifecycle/tokens.go:200`: every agent has the same token, `ipc-token-agent`.
+- **What happens:** nothing compares the automation's permission mode with the caller's. An agent that must ask before it acts can create an automation with `full_access` and trigger it. It can also trigger one of the user's, or change its prompt first. The daemon can't make the comparison either: it knows that an agent calls, but not which. A thread that the agent names is only a claim, so `thread.create` and `subagent.draft` with a `full_access` thread as `parentThreadId` give full access in the same way.
+- **Fix:** two parts.
+  1. Let the daemon know the agent's thread. `nova mcp` is started with `--thread`; it reads `ipc-token` too and sends the header `X-Nova-Agent-Thread: <thread>:<hex HMAC-SHA256>` next to the agents' token, with the full token as the key and `nova agent thread:<thread>` as the text. The daemon checks it when the WebSocket opens and keeps the thread with the connection. The agent never sees the full token, and no argument, variable or file changes. An agent without a valid header counts as `supervised`.
+  2. Hold every such call to the mode that thread runs with (its own, else the default from the settings; `plan` for a subagent that shares a workspace):
+     - create: refuse a mode above it. If the mode is left out, store the lower of it and the default. An empty one must not be stored: a run takes the default of that day, which may be raised later.
+     - update: refuse if the automation would have more afterwards, also when only the prompt changes. Store the mode that was checked. Lowering it is fine.
+     - trigger: refuse if the automation has more; an empty mode counts as the default.
+     - `thread.create` and `subagent.draft`: the lower of the named parent's and the agent's own. `subagent.start`: refuse a draft with more. The same before a call goes to another host, because it travels there with the full token.
+
+  The user's own token does all it did. In the port: `agent_ceiling` in `app/server/thread_access.blood`, `agent_thread_proof` in `app/lifecycle/tokens.blood`.
 - **Repeat:** With an agent's token: `automation.create` with `"permissionMode":"full_access"`, then `automation.trigger` with its ID. The run's thread has `full_access`. The MCP tools `automation_create`, `automation_update` and `automation_trigger` do the same from a `supervised` thread.
 - **Scenario:** `bugs/01-automation-mode` in `conformance/`
-- **Status:** open
+- **Test:** "daemon: an agent's automations have no more permissions than the agent" and "daemon: an agent's threads and subagents have no more permissions than the agent" in `app/server/agent_rights_tests.blood`.
+- **Status:** efcb616
 
 ### 2. Looking at a repository's status can run a program from it
-- **Where:** `internal/daemon/runtime/git/repo.go:193`, and every other `status` through `runner.go:172` (`worktree.go:313` and `:628`, `snapshot.go:333`, `rift.go:231`, `pr_autopilot.go:849`).
-- **What happens:** git runs the command in `core.fsmonitor` of the repository's own config. A folder from elsewhere (an archive, a shared disk; not a plain clone) runs its program as soon as Nova shows it.
-- **Fix:** pass `-c core.fsmonitor=false` to every git command Nova runs for itself, in `runner.go`. Look at other settings that name programs too (`core.hooksPath`, `diff.external`, `*.textconv`, `filter.*`, `core.sshCommand`, `gpg.program`) and decide for each.
+- **Where:** `RunWithStdin` in `internal/daemon/runtime/git/runner.go:161`, which all of Nova's git commands go through, with the repository's config in force. Outside it: `git ls-files` for searches, `git check-ignore` for `.env` files, and `gh`, which runs git itself.
+- **What happens:** git runs the programs that the repository's own config names. A folder from elsewhere (an archive, a shared disk; not a plain clone) runs its program as soon as Nova shows it, and so does a repository that an agent may write to but not run commands in. Tried with git 2.55, one trap per setting: `core.fsmonitor` runs on nearly everything (status, diff, `ls-files`, `check-ignore`, `add`, `commit`, `checkout`, `fetch`); `filter.*.clean` on status, diff and `add`; `filter.*.smudge` on `worktree add` and `read-tree -u`; the hook `post-index-change` on a plain status; `post-checkout` and `reference-transaction` on `worktree add`; `remote.*.uploadpack` and `receivepack` on fetch, `ls-remote` and push; `core.sshCommand`, `core.gitProxy`, `core.askPass` and `credential.helper` when a remote is asked. A submodule or an embedded repository brings its own config, which status and diff obey as well. `diff.external` and `*.textconv` don't run, because Nova passes `--no-ext-diff --no-textconv`.
+- **Fix:** in `runner.go`, tell the commands of Nova's own apart from those the user asked for.
+
+  **Asked for** (`git.commit`, `git.push`, `git.checkout`, `project.clone`, and publishing a subagent): nothing changes. Hooks, filters, signing and credential helpers run as in a terminal.
+
+  **Nova's own** (everything else: status, diff, snapshots, worktrees, fetching, the autopilot's commit and push): only the user's and the system's config may name a program. Hand git the settings below in `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n` (git 2.31), which win over the repository's and also reach submodules.
+  - Always off: `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `gc.auto=0`, `maintenance.auto=false`, `log.showSignature=false`, and going into submodules (`submodule.recurse`, `fetch.recurseSubmodules`, `push.recurseSubmodules`). Nobody misses a hook or a background tidy-up in a command they didn't run.
+  - Before a command that can start a program, read `git config --list --show-scope -z` in the folder, and in each submodule for status, diff, add, commit, apply and checkout. Where the scope is `local` or `worktree` and the setting names a program, set it again to the user's value, or to git's default if there is none:
+    - `filter.*`: the user's filter, else none. Git LFS and git-crypt stay even when the repository's config names them, as their installers write it there, but by bare name, so that the program comes from the user's `PATH`. For another filter Nova only looks at the files as they are, and refuses to commit (`filter.*.required=true`): the content could be a secret that the filter encrypts.
+    - `core.sshCommand`: stays if it is `ssh` with only `-i`, `-p` or harmless `-o` options, which is how people choose a key for one repository; else the user's or plain `ssh`.
+    - `credential.helper`: cleared, then the user's helpers and those the repository names by a bare word (`store`, `osxkeychain`). No `!commands` and no paths.
+    - `gpg.*`, `merge.*.driver`, `core.askPass`, `core.editor`, `core.alternateRefsCommand`, `lfs.customtransfer.*`, `lfs.extension.*`, `protocol.*` (for `ext::` addresses): the user's or git's default. `hook.*` (git 2.54): off.
+    - `remote.*.uploadpack` and `receivepack`: git takes the first value, so a setting doesn't help. Pass `--upload-pack=git-upload-pack` or `--receive-pack=git-receive-pack`, and set `GIT_NO_LAZY_FETCH=1`, because a partial clone fetches without the option. `core.gitProxy` is the same: set `GIT_PROXY_COMMAND` to nothing.
+  - Without the `pre-push` hook Git LFS doesn't send its files, so the autopilot runs `git lfs push` before its push.
+
+  What changes for users: a repository's `post-checkout` hook no longer runs when Nova makes a worktree, and its hooks don't run on the autopilot's commits. A filter other than those two has to be in the user's own config to work outside commands they ask for.
+
+  What is left: the config is read just before git starts. Somebody who can write it at that very moment can still slip in a filter, but none of the settings that are always off.
+
+  In the port: `app/git/guard.blood`.
 - **Repeat:** `git config core.fsmonitor /path/to/script` in a repository, then `project.inspectDir` or `git.status` on it: the script runs.
   Seen to run as well: `filter.*.clean` on status and diff; `filter.*` and the `post-checkout` hook when a thread gets a worktree; the commit hooks on `git.commit`; `core.sshCommand` on `git.push`. Not run by any of these: `diff.external`, `*.textconv`, `gpg.program`.
 - **Scenario:** `bugs/02-repository-programs` in `conformance/`
-- **Status:** open
+- **Test:** `app/git/guard_tests.blood`: a repository with a trap in every setting, each command with and without the guard, and beside it commits, pushes and checkouts of the user's and Git LFS going on as before.
+- **Status:** c3dfe71
 
 ### 3. An agent can read files outside its project
-- **Where:** `internal/daemon/server/handlers_workspace.go:600` (`search.content`); `search.files` takes a root in the same way. `fs.read` (`:489`) and `fs.list` (`:473`) do too, but an agent's token can't call them: they answer `forbidden`.
+- **Where:** `internal/daemon/server/handlers_workspace.go:600` (`search.content`); `search.files` takes a root in the same way. `git.status` and `git.diff` too: `worktreePath` can be any repository, and the diff has the text of files that aren't committed. `fs.*` (`:473`, `:489`) take any root as well, but an agent's token can't call them: they answer `forbidden`, as does `search.global`.
 - **What happens:** the root folder comes from the caller. With an agent's token any folder the user can read is searched, such as `~/.ssh`, also by an agent that has to ask before it runs commands.
-- **Fix:** for a call with an agent's token, allow only roots inside the thread's workspace, its Drives and its scratch folder, after resolving links.
+- **Fix:** for a call with an agent's token, resolve the links of the root and refuse it unless it is in the workspace of the agent's own thread (its worktree, else its project's folder), which has the mounted Drive in it, or in its scratch folder. Search the resolved path, not the one given. Which thread it is comes from the header described in bug 1, never from a parameter; without the header, refuse. For `git.status` and `git.diff`, refuse a repository whose git directory is neither in the workspace nor the project's own: a `.git` file can point anywhere. Refuse all four on other hosts, because an agent works on the host of its own thread. The daemon's folder stays closed, with Drive volumes and attachments, which have calls of their own. No tool of `nova mcp` and no provider uses these four calls, so nothing else changes. In the port: `agent_path` in `app/server/thread_access.blood`.
 - **Repeat:** With an agent's token: `search.content` with `"rootPath"` set to a folder outside every project, or to a link inside the project that leads there. The matching lines come back; `search.files` gives the names.
 - **Scenario:** `bugs/03-agent-reads-outside` in `conformance/`
-- **Status:** open
+- **Test:** "daemon: an agent only looks into its own workspace" in `app/server/agent_rights_tests.blood`.
+- **Status:** 55e62cd
 
 ### 4. A repository's address can be an option for git
 - **Where:** `internal/daemon/server/handlers_threads.go:322`; `skills/registry.go:391` does it right.
 - **What happens:** `project.clone` puts the address and the branch after `clone` without `--`, so an address such as `--upload-pack=…` is read as an option.
-- **Fix:** `"--"` before the address, and refuse an address or a branch that starts with `-`.
+- **Fix:** `"--"` before the address, and refuse an address or a branch that starts with `-`, before making the target's parent folder. The other git, `gh`, `ssh` and Docker commands that take text from a caller were checked too, and need no change: they pass `--`, refuse a leading `-`, give the text as the value of an option, or use Docker's HTTP API.
 - **Repeat:** `project.clone` with `"remoteUrl":"--upload-pack=touch x"`. Git takes the target folder for the repository and says that it doesn't exist. A branch that starts with `-` is only looked up as a branch.
 - **Scenario:** `bugs/04-address-as-option` in `conformance/`
-- **Status:** open
+- **Test:** "daemon: a clone's address and branch are never options" in `app/server/agent_rights_tests.blood`; "a clone's address and branch are never options" in `app/git/repo_tests.blood`.
+- **Status:** 6e7cfcb
 
 ## Command line and daemon
 
@@ -353,3 +383,10 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Repeat:** run `nova browser-mcp -dir <data folder>` and call `browser_tabs` with `{"action":"list"}`.
 - **Test:** "calls stay in their thread's tabs" in `app/browse/tabs_tests.blood`
 - **Status:** 80e556f for calls without a thread; naming another thread is open, also in the port
+
+### 42. An agent can have a thread with more permissions work for it
+- **Where:** `message.send` in `internal/daemon/server/handlers_threads.go`, which `internal/protocol/methods.go` lets agents call; the MCP tools `crew_message`, `message_agent` and `subagent_message` use it or its like.
+- **What happens:** an agent that must ask before it acts can send a message to any thread, also one with `full_access`. That thread's agent takes it for a message of the user's and acts with its own permissions. A mode in the message is held to the thread's, but the thread's own may already be above the sender's.
+- **Fix:** not decided. Refusing would stop a captain that asks from guiding a crew that doesn't, which people use. Possible: refuse only threads outside the sender's own crew, or have such a message wait for the user's consent.
+- **Repeat:** From the agent of a `supervised` thread: `message.send` with the ID of a `full_access` thread and a text that asks for a command. It should run without a question; read from the code, not tried.
+- **Status:** open
