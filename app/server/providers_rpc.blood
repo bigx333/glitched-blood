@@ -376,29 +376,44 @@ priv fn waits_on_run(thread_id: str, run_id: str) -> Option<(nova.protocol.Threa
     .Some((th, last))
 }
 
-/// When the limit that stopped the run resets. Nothing for a run that failed for another reason.
-priv fn limit_resets_at(thread_id: str, run_id: str) -> Option<nova.protocol.Time> needs { nova.provider.Providers, nova.store.Db, std.sys.Clock } {
+/// When the limit that stopped the run resets, or with `is_over`, when it did if that was after the run
+/// ended. Nothing for a run that failed for another reason.
+priv fn limit_resets_at(thread_id: str, run_id: str, is_over: bool) -> Option<nova.protocol.Time> needs { nova.provider.Providers, nova.store.Db, std.sys.Clock } {
     let .Some((th, run)) = waits_on_run(thread_id, run_id) else { return .None }
     let provider_id = first_text([trimmed(run.provider_id), trimmed(th.provider_id)])
     let refused = if nova.provider.Providers.last_rejected_at(provider_id) is .Some(at) { !at.before(run.started_at) } else { false }
     if !refused && !nova.protocol.is_usage_limit_error(run.error) { return .None }
     let .Some(limits) = nova.provider.Providers.reported_rate_limits(provider_id) else { return .None }
     let now = nova.protocol.Time.now()
-    let .Some(window) = limits.rejected_window(now, first_text([trimmed(run.model_id), trimmed(th.model_id)])) else { return .None }
+    let model = first_text([trimmed(run.model_id), trimmed(th.model_id)])
+    if is_over {
+        // A window that is over no longer says that it refused.
+        let last: Option<nova.protocol.Time> = .None
+        for w in limits.windows {
+            if w.resets_at is .Some(at) && w.applies_to_model(model) && at.after(run.completed_at ?? now) && !at.after(now) {
+                if !(last is .Some(x) && !at.after(x)) { last = .Some(at) }
+            }
+        }
+        return last
+    }
+    let .Some(window) = limits.rejected_window(now, model) else { return .None }
     let .Some(at) = window.resets_at else { return .None }
     if at.sub(now) > LIMIT_MAX_WAIT_NS { .None } else { .Some(at) }
 }
 
-/// Plans the thread's next message for when the limit is over.
+/// Plans the thread's next message for when the limit is over. It may be over already: the machine can have
+/// slept since the run failed.
 priv fn plan_limit_resume(thread_id: str, run_id: str) needs { Jobs, nova.provider.Providers, nova.store.Db, std.sys.Clock } {
-    let .Some(at) = limit_resets_at(thread_id, run_id) else { return }
+    let resets = limit_resets_at(thread_id, run_id, false)
+    if resets is .None { resets = limit_resets_at(thread_id, run_id, true) }
+    let .Some(at) = resets else { return }
     let wait = std.num.max<i64>(at.sub(nova.protocol.Time.now()) + LIMIT_GRACE_NS, 0)
     Jobs.add_later("limit $thread_id", wait.to_u64(), .ResumeAfterLimit { thread_id: thread_id.clone(), run_id: run_id.clone() })
 }
 
 /// Goes on with the thread, unless something changed while it waited.
 priv fn resume_after_limit(thread_id: str, run_id: str) needs { Jobs, nova.provider.Providers, nova.server.engine.Engine, nova.store.Db, std.sys.Clock } {
-    if limit_resets_at(thread_id, run_id) is .Some(_) { plan_limit_resume(thread_id, run_id); return }
+    if limit_resets_at(thread_id, run_id, false) is .Some(_) { plan_limit_resume(thread_id, run_id); return }
     if waits_on_run(thread_id, run_id) is .None { return }
     // If it can't be sent the thread stays failed, as the user last saw it.
     let _ = (try nova.server.engine.Engine.send_message("", .{ thread_id: thread_id.clone(), text: LIMIT_PROMPT })).ok()
