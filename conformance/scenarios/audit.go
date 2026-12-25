@@ -619,6 +619,46 @@ func init() {
 		w.Record("daemon exit", "stop, the word first", M{"exit": code, "stdout": out, "stderr": strings.TrimPrefix(strings.TrimPrefix(text, "nova: "), "novad: "), "named": d.Ending() == "running", "other": other.Ending() == "running"})
 	})
 
+	// Codex and Antigravity number what they ask from the start in every process.
+	for _, p := range providers {
+		add("bugs/223-same-number-"+p.id, func(w *World) {
+			d := w.Daemon("data")
+			thread := func(title string) string {
+				return providerThread(d, p.id, p.model, title, M{"permissionMode": "supervised"}).Str("id")
+			}
+			ask := func(label, id string) string {
+				d.Full().CallAs(label+" asks", "message.send", M{"threadId": id, "text": "[ask] " + label})
+				d.WaitThread(id, "waiting")
+				return d.Full().CallAs(label+" asks", "request.list", M{"threadId": id, "status": "pending"}).Str("requests.0.id")
+			}
+			// Where no card came, the turn would wait for good.
+			answer := func(label, id, card, decision string) {
+				if card == "" {
+					card = "no card"
+				}
+				r := d.Full().CallAs(label+" is answered", "request.resolve", M{"id": card, "resolution": M{"decision": decision}})
+				if r.Err() != "" {
+					d.Call("thread.stop", M{"threadId": id})
+				}
+				d.WaitThread(id, "idle")
+				messages(d, id, label+" in the end")
+			}
+			first, second := thread("First"), thread("Second")
+			answer("first", first, ask("first", first), "allow")
+			answer("second", second, ask("second", second), "allow")
+			if p.id != "codex" {
+				return
+			}
+			d.WaitQuiet()
+			d.Restart()
+			answer("first after a restart", first, ask("first after a restart", first), "allow")
+			one, two := thread("One"), thread("Two")
+			cardOne, cardTwo := ask("one of two", one), ask("the other", two)
+			answer("the other", two, cardTwo, "deny")
+			answer("one of two", one, cardOne, "allow")
+		})
+	}
+
 	add("bugs/122-comment-on-a-file", func(w *World) {
 		d := w.Daemon("data")
 		dir, p := repoProject(w, d, "alpha")

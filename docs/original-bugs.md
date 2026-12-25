@@ -1228,6 +1228,14 @@ Seen in the port, which had copied 221 and 222, and read in the original's code;
 - **Test:** "of a visual's result that was cut off, what came whole counts" in `app/ui/state/text_tests.blood`, "a widget whose result was cut off is loaded by its ID" in `app/ui/thread/timeline_tests.blood`; `a_chart_of_a_year` in `tools/control/features/long_chats.py`
 - **Status:** 963aff0
 
+### 223. A question from an agent never shows if another process used its number
+- **Where:** `internal/daemon/provider/codex.go:1990` makes `codex_req_` and Codex's own number the request's ID, the Antigravity driver does the same with `acp_req_`, and Claude Code's name is taken as it is. `internal/daemon/orchestrator/engine.go:3704` stores it under that ID, a primary key, and ignores the error.
+- **What happens:** Codex counts from the start in every process. The first question of a second thread, or of the same thread after a restart, has a number that is taken. No card shows, the agent waits for good, and the run stays `running`. An answer could also reach another process's question with the same number, such as one to a card from before a restart.
+- **Fix:** the hub gives every request an ID of its own and keeps the agent's beside it, for the process that asked. If a request can't be stored, the agent is told no and goes on, and the chat shows a failed step that says why. Requests stored before keep their IDs.
+- **Repeat:** let two Codex threads ask for permission, one after the other.
+- **Test:** `app/orchestrator/request_ids_tests.blood`; `bugs/223-same-number-codex`, `-claude` and `-antigravity` in `conformance`.
+- **Status:** fixed in `app/orchestrator`; the drivers still report the agent's own name
+
 ## Found by reading the composer line by line
 
 Read in the original's code. The tests showed 160 to 166, 168 and 169 in the port, which had copied them; none was tried in the original's running app.

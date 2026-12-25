@@ -91,9 +91,12 @@ priv fn redacted(ev: nova.provider.AgentEvent, secrets: Map<str, str>) -> nova.p
 /// A question or a permission without the secrets in its texts, its command and its choices.
 priv fn redacted_request(q: nova.protocol.RuntimeRequest, secrets: Map<str, str>) -> nova.protocol.RuntimeRequest {
     if secrets.is_empty() { return q.clone() }
-    nova.protocol.decode<nova.protocol.RuntimeRequest>(nova.secrets.redact_json(nova.protocol.encode(q), secrets)) ?? nova.protocol.RuntimeRequest {
+    let out = nova.protocol.decode<nova.protocol.RuntimeRequest>(nova.secrets.redact_json(nova.protocol.encode(q), secrets)) ?? nova.protocol.RuntimeRequest {
         title: "", description: "", command: "", target_path: "", questions: [], ..q.clone()
     }
+    // The agent finds its request by it.
+    out.id = q.id.clone()
+    out
 }
 
 priv fn journal_event(place: Place, ev: nova.provider.AgentEvent, at: nova.protocol.Time) needs { Deps } {
@@ -363,34 +366,85 @@ priv fn put_command_output(c: Core, sid: u64, place: Place, o: nova.provider.Com
 
 /// The agent asks something, or takes a question back.
 priv fn take_request(c: Core, sid: u64, place: Place, given: nova.protocol.RuntimeRequest, at: nova.protocol.Time) needs { Deps } {
+    let agent_id = given.id.clone()
     let r = given.clone()
-    if r.id.is_empty() { r.id = (try new_uuid()).ok() ?? "" }
     r.thread_id = place.thread_id.clone()
     if r.run_id.is_empty() { r.run_id = place.run_id.clone() }
     if r.status.text().is_empty() { r.status = .Pending }
     if r.created_at.is_zero() { r.created_at = at }
-    let asked = r.status == .Pending
+    if r.status != .Pending {
+        if forget_asked(c, sid, agent_id) is .Some(id) { withdraw_request(place, nova.protocol.RuntimeRequest { id, ..r.clone() }, at) }
+        return
+    }
+    // An agent that uses a name again no longer waits for what it asked under it before.
+    if forget_asked(c, sid, agent_id) is .Some(id) && (try nova.store.get_runtime_request(id)) is .Ok(old) {
+        withdraw_request(place, nova.protocol.RuntimeRequest { status: .Canceled, ..old.clone() }, at)
+    }
+    match (try store_request(c, sid, r, agent_id)) {
+        .Err(e) => refuse_request(c, sid, place, r, agent_id, e.text(), at),
+        .Ok(saved) => {
+            clear_prompt_suggestion(c, place.thread_id)
+            let _ = try nova.store.update_thread_runtime_state(place.thread_id, .Waiting, place.run_id, true)
+            tell_request(place, saved, .Insert, place.run_id, at)
+        },
+    }
+}
+
+/// Stores what an agent asks under a name of the hub's own.
+priv fn store_request(c: Core, sid: u64, r: nova.protocol.RuntimeRequest, agent_id: str) -> nova.protocol.RuntimeRequest needs { Deps } fails { nova.store.Error } {
+    let named = nova.protocol.RuntimeRequest { id: "req_${new_uuid()?}", ..r.clone() }
+    // Before anyone can see it and answer.
     c.state.with { mut st =>
         let .Some(i) = session_index(st, sid) else { return }
-        st.sessions[i].open_requests.retain({ x => x.id != r.id })
-        if asked { st.sessions[i].open_requests.push(r.clone()) }
+        st.sessions[i].asked.push(Asked { id: named.id.clone(), agent_id: agent_id.clone() })
+        st.sessions[i].open_requests.push(named.clone())
     }
-    if asked {
-        if (try nova.store.create_runtime_request(r)) is .Ok(saved) { r = saved }
-        clear_prompt_suggestion(c, place.thread_id)
-        let _ = try nova.store.update_thread_runtime_state(place.thread_id, .Waiting, place.run_id, true)
-    } else if (try nova.store.get_runtime_request(r.id)) is .Ok(now) && now.status == .Pending {
+    nova.store.create_runtime_request(named)?
+}
+
+/// Nobody can answer a request that isn't stored, so the agent is told no and goes on, and the chat
+/// says why.
+priv fn refuse_request(c: Core, sid: u64, place: Place, r: nova.protocol.RuntimeRequest, agent_id: str, why: str, at: nova.protocol.Time) needs { Deps } {
+    let _ = forget_asked(c, sid, agent_id)
+    let note = "Nova couldn't store this request, so it was refused: $why"
+    log("request of ${place.thread_id} refused: $why")
+    if session_of(c, sid) is .Some(session) { respond_to_agent(session, agent_id, nova.protocol.RuntimeRequestResolution { decision: "deny", note: note.clone() }) }
+    update_item(c, sid, nova.provider.ToolCallUpdate {
+        item_id: "refused_${(try new_uuid()).ok() ?? agent_id}", kind: .ToolCall, phase: .Failed, tool_name: r.tool_name.clone(), title: first_of([r.title.clone(), "Request"]),
+        input_summary: r.command.clone(), error: note,
+    }, nova.secrets.Vault.redact_values(place.thread_id), at)
+}
+
+/// Drops the request that the session's process knows as `agent_id`, and gives the hub's name for it.
+priv fn forget_asked(c: Core, sid: u64, agent_id: str) -> Option<str> {
+    c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<str>.None }
+        let id = ""
+        for a in st.sessions[i].asked { if a.agent_id == agent_id { id = a.id.clone() } }
+        if id.is_empty() { return .None }
+        st.sessions[i].asked.retain({ a => a.id != id })
+        st.sessions[i].open_requests.retain({ x => x.id != id })
+        .Some(id)
+    }
+}
+
+/// The agent goes on without this answer.
+priv fn withdraw_request(place: Place, r: nova.protocol.RuntimeRequest, at: nova.protocol.Time) needs { Deps } {
+    if (try nova.store.get_runtime_request(r.id)) is .Ok(now) && now.status == .Pending {
         let _ = try nova.store.dismiss_runtime_request(r.id)
-        // The agent goes on without this answer.
         if !place.run_id.is_empty() && pending_requests(place.thread_id) == .Some(0) {
             let _ = try nova.store.update_thread_runtime_state_if_run(place.thread_id, place.run_id, .Working, place.run_id, false)
             hint(nova.protocol.TABLE_THREADS, .Update, place.thread_id, scopes_of("", place.thread_id, place.run_id))
         }
     }
-    let run_id = if asked { place.run_id.clone() } else { r.run_id.clone() }
-    hint(nova.protocol.TABLE_RUNTIME_REQUESTS, if asked { .Insert } else { .Update }, r.id, scopes_of("", place.thread_id, run_id))
+    tell_request(place, r, .Update, r.run_id, at)
+}
+
+priv fn tell_request(place: Place, r: nova.protocol.RuntimeRequest, op: nova.protocol.HintOp, run_id: str, at: nova.protocol.Time) needs { Deps } {
+    hint(nova.protocol.TABLE_RUNTIME_REQUESTS, op, r.id, scopes_of("", place.thread_id, run_id))
     send_delta(nova.protocol.DeltaEvent {
-        kind: .RuntimeRequest, thread_id: place.thread_id.clone(), run_id, timestamp: at, runtime_request: .Some(nova.protocol.RuntimeRequestDelta { request: r }),
+        kind: .RuntimeRequest, thread_id: place.thread_id.clone(), run_id: run_id.clone(), timestamp: at,
+        runtime_request: .Some(nova.protocol.RuntimeRequestDelta { request: r.clone() }),
     })
 }
 
