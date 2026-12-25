@@ -297,6 +297,52 @@ def comments(a):
 
 
 @part
+def no_traps(a):
+    """What once ended the app: a frame drawn between a change and the next layout."""
+    a.project()
+
+    def goes_on(what):
+        time.sleep(0.6)
+        if not a.check(f"{what}: the app goes on", a.alive() and len(a.tree()) > 20): raise Missing(what)
+
+    a.tab("Files")
+    a.click("code.go", where=lambda n: n.x > 800 and n.y > 110)
+    a.one("Code editor", role="")
+    a.click((1100, 300))
+    a.key("Cmd+Down")
+    a.type("".join(f"func f{i}() {{\n\tprintln({i})\n}}\n" for i in range(60)))
+    hand("scroll", 1100, 400, -1500)
+    hand("scroll", 1100, 400, 900)
+    a.key("Cmd+A", "Backspace")
+    goes_on("all of a scrolled file is deleted")
+    a.key("Cmd+Z")
+    goes_on("and brought back")
+    a.key("Cmd+A")
+    a.paste("\u041f\u0440\u0438\u0432\u0435\u0442 \u4f60\u597d \U0001f600\n" * 3)
+    goes_on("another script takes the place of a selection")
+    a.key("Shift+Up", "Shift+Up", "Shift+Left")
+    a.type("x")
+    goes_on("and is typed over")
+    a.close("code.go")
+    a.click("Discard", exact=True)
+    a.click("Open pane tab", role="", where=lambda n: n.x > 800)
+    time.sleep(0.4)
+    hand("window", a.pid, "fullscreen")
+    time.sleep(1.5)
+    goes_on("a menu is open while the window fills the screen")
+    a.key("Escape")
+    hand("window", a.pid, "window")
+    time.sleep(1.5)
+    x, y, w, h = a.box()
+    a.click("Model: ")
+    time.sleep(0.4)
+    hand("drag", x + w - 1, y + h // 2, x + w - 301, y + h // 2, 0.3)
+    goes_on("or gets narrower")
+    a.key("Escape")
+    a.thread("After all that")
+
+
+@part
 def worktrees(a):
     """New worktrees in a folder of the user's choice, and what is said when that is gone."""
     a.project()
