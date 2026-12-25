@@ -1,0 +1,191 @@
+/// Ending the shells of tabs that close, and going back to those that go on without a tab: after a start of the app,
+/// or a visit to another hub. The original only lets go of a shell, which then runs on out of reach (264 in
+/// `docs/original-bugs.md`).
+namespace nova.ui.terminal
+
+/// How long the user waits at most for what runs in a shell.
+priv fn look_limit() -> std.time.Duration { std.time.seconds(3) }
+
+/// What runs in a shell.
+@derive(Eq, Show)
+priv enum Runs {
+    Nothing,
+    Program(str),
+    /// The machine has a Nova that doesn't tell
+    Unknown,
+}
+
+priv fn what_runs(t: nova.protocol.TerminalSession) -> Runs {
+    if !t.running || t.foreground == t.shell && t.shell != "" { .Nothing } else if t.foreground == "" { .Unknown } else { .Program(t.foreground.clone()) }
+}
+
+/// The shells of some machines.
+fn sessions(hosts: [str]) -> Result<Vec<nova.protocol.TerminalSession>, nova.ui.backend.CallError> needs { nova.ui.backend.Backend } {
+    let out: Vec<nova.protocol.TerminalSession> = []
+    for h in hosts {
+        let r: Result<nova.protocol.TerminalListResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_TERMINAL_LIST, nova.protocol.TerminalListParams { host_id: h.clone() }, look_limit())
+        match r { .Ok(l) => for t in l.sessions.items { out.push(t.clone()) }, .Err(e) => return .Err(e) }
+    }
+    .Ok(out)
+}
+
+/// The machines that threads run on, each once.
+fn hosts_of(app: nova.ui.state.AppState, threads: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in threads {
+        let h = app.terminal_place(id).host_id
+        if !out.contains(h) { out.push(h) }
+    }
+    out
+}
+
+/// "vim", "vim and node", "vim, node and make"
+priv fn listing(names: Vec<str>) -> str {
+    if names.len() < 2 { return if names.len() == 1 { names[0].clone() } else { "" } }
+    "${std.text.join(names.slice(0, names.len() - 1), ", ")} and ${names[names.len() - 1]}"
+}
+
+/// What runs in those of `found` that `wanted` picks: the programs' names, and whether one can't be told.
+priv fn running(found: [nova.protocol.TerminalSession], wanted: |nova.protocol.TerminalSession| -> bool) -> (Vec<str>, bool) {
+    let names: Vec<str> = []
+    let unsure = false
+    for t in found {
+        if !wanted(t) { continue }
+        match what_runs(t) { .Nothing => {}, .Program(n) => if !names.contains(n) { names.push(n) }, .Unknown => unsure = true }
+    }
+    (names, unsure)
+}
+
+/// The sessions of tabs that are to go, but of shells that have ended.
+priv fn State.live(s: State, going: nova.ui.state.ShellsGoing) -> Vec<str> {
+    let out: Vec<str> = []
+    for tab in going.tabs {
+        if s.shells.get_view_str(At { thread_id: going.thread_id.clone(), tab: tab.clone() }.key()) is .Some(sh) && sh.session != "" && (sh.exited is .None || sh.exited == .Some(Ending.Lost)) { out.push(sh.session.clone()) }
+    }
+    out
+}
+
+/// Tabs are to go: looks what runs in their shells.
+fn State.look(mut s: State, mut app: nova.ui.state.AppState, going: nova.ui.state.ShellsGoing, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if s.live(going).is_empty() { s.end(mut app, going, mut cx) } else { cx.run(.Look { going: going.clone(), host_id: app.terminal_place(going.thread_id).host_id }) }
+}
+
+fn State.looked(mut s: State, mut app: nova.ui.state.AppState, going: nova.ui.state.ShellsGoing, found: Result<Vec<nova.protocol.TerminalSession>, nova.ui.backend.CallError>, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let live = s.live(going)
+    let all = match found { .Ok(l) => l, .Err(_) => {
+        // It is out of reach, and so is what runs there. The shell is remembered.
+        if !going.restart { close_tabs(mut app, going); let _ = app.toast(.Warning, "The shell goes on", "Its machine can't be reached now. It comes back with the next Shell tab of this thread.") }
+        else { let _ = app.toast(.Error, "Couldn't restart the shell", "Its machine can't be reached.") }
+        return
+    } }
+    let (names, unsure) = running(all, { t => live.contains(t.id) })
+    if names.is_empty() && !unsure { s.end(mut app, going, mut cx); return }
+    let one = going.tabs.len() == 1
+    let what = if one { "this shell" } else { "these shells" }
+    let body = if names.is_empty() { "This machine's Nova can't tell whether something still runs in $what. Whatever does ends too." }
+        else if names.len() == 1 { "${names[0]} is still running in $what and ends too." } else { "${listing(names)} are still running in $what and end too." }
+    app.ask(nova.ui.state.Modal {
+        title: if going.restart { "Restart the shell?" } else if one { "Close the shell?" } else { "Close the shells?" }
+        body, confirm_label: if names.len() > 1 { "End them" } else { "End it" }, danger: true, confirm: .EndShells(going.clone())
+    })
+}
+
+/// Ends the shells and closes their tabs, or starts anew in them.
+fn State.end(mut s: State, mut app: nova.ui.state.AppState, going: nova.ui.state.ShellsGoing, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let live = s.live(going)
+    for session in live {
+        app.drop_shell(session)
+        cx.run(.End { thread_id: going.thread_id.clone(), session: session.clone() })
+    }
+    if !going.restart { close_tabs(mut app, going); return }
+    for tab in going.tabs {
+        let at = At { thread_id: going.thread_id.clone(), tab: tab.clone() }
+        s.with(at) { mut sh => sh.start_anew(app, at, mut cx) }
+    }
+}
+
+priv fn close_tabs(mut app: nova.ui.state.AppState, going: nova.ui.state.ShellsGoing) {
+    if going.whole_pane { let _ = app.close_pane(going.thread_id, going.pane); return }
+    // A tab can have moved while the user was asked.
+    for tab in going.tabs {
+        let l = app.layout(going.thread_id)
+        for p in l.panes { if p.tabs.any({ t => t.id == tab }) { let _ = app.close_pane_tab(going.thread_id, p.id, tab) } }
+    }
+}
+
+/// The daemon ended a shell. One it can't reach any more has ended too.
+fn over(mut app: nova.ui.state.AppState, thread_id: str, session: str, error: Option<nova.ui.backend.CallError>) {
+    let .Some(e) = error else { return }
+    if e is .Rpc { code: "not_found", .. } { return }
+    app.keep_shell(thread_id, session)
+    let _ = app.toast(.Error, "Couldn't end the shell", "$e")
+}
+
+/// A connection that nobody waits for any more. A shell that was made for it goes too.
+fn drop_opened(app: nova.ui.state.AppState, at: At, o: nova.ui.backend.TerminalOpened, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    cx.run_quick(.Close(o.id))
+    if !app.left_shells.any({ x => x.session == o.session }) { cx.run(.End { thread_id: at.thread_id.clone(), session: o.session.clone() }) }
+}
+
+/// Names what runs in the shells of threads in the question about them.
+fn name_running(mut app: nova.ui.state.AppState, threads: Vec<str>, question: Option<nova.ui.state.Modal>, found: Result<Vec<nova.protocol.TerminalSession>, nova.ui.backend.CallError>) {
+    let names = match found { .Ok(l) => running(l, { t => threads.contains(t.thread_id) }).0, .Err(_) => [] }
+    let says = if names.is_empty() { "" } else { " Still running in ${if threads.len() == 1 { "its" } else { "their" }} shells: ${listing(names)}. ${if names.len() == 1 { "It ends" } else { "They end" }} too." }
+    if question is .Some(q) {
+        if says == "" { app.tell(q.confirm.clone()) } else { app.ask(nova.ui.state.Modal { body: "${q.body}$says".trim().clone(), ..q.clone() }) }
+        return
+    }
+    if says == "" { return }
+    if app.modal is .Some(m) && m.confirm == .DeleteThreads(threads.clone()) && !m.body.ends_with(says) { app.ask(nova.ui.state.Modal { body: "${m.body}$says", ..m.clone() }) }
+}
+
+/// The shells of a thread that go on without a tab.
+fn State.waiting(s: State, app: nova.ui.state.AppState, thread_id: str) -> Vec<str> {
+    let held: Vec<str> = []
+    for p in app.layout(thread_id).panes { for t in p.tabs { if t.resource_id != "" { held.push(t.resource_id.clone()) } } }
+    for sh in s.shells.values_view() { if sh.session != "" { held.push(sh.session.clone()) } }
+    [x.clone() for x in app.shells_left(thread_id) if !held.contains(x)]
+}
+
+/// Asks which of the thread's shells still run, before a tab without one opens.
+fn Shell.ask_back(mut sh: Shell, app: nova.ui.state.AppState, at: At, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    if sh.opening { return }
+    sh.attempted = true
+    sh.opening = true
+    sh.turn += 1
+    cx.run(.Recall { at: at.clone(), turn: sh.turn, host_id: app.terminal_place(at.thread_id).host_id })
+}
+
+/// Goes back to the shell used last. Others that still run get tabs beside it.
+fn State.recall(mut s: State, mut app: nova.ui.state.AppState, at: At, turn: u64, found: Result<Vec<nova.protocol.TerminalSession>, nova.ui.backend.CallError>, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let mine = false
+    let commands = false
+    s.with(at) { mut sh => mine = sh.turn == turn && sh.opening; if mine { sh.opening = false; commands = sh.command is .Some(_) } }
+    if !mine { return }
+    let left = s.waiting(app, at.thread_id)
+    let first = ""
+    if found is .Ok(all) {
+        let live: Vec<str> = []
+        for x in left {
+            let t = all.find_index({ t => t.id == x && t.running })
+            if t is .Some(i) {
+                live.push(x.clone())
+                // A command from the chat isn't for a program that runs.
+                if !commands || what_runs(all[i]) == .Nothing { first = x.clone() }
+            } else { app.drop_shell(x) }
+        }
+        let holder = ""
+        for p in app.layout(at.thread_id).panes { if p.tabs.any({ t => t.id == at.tab }) { holder = p.id.clone() } }
+        for x in live { if x != first { let _ = app.open_pane(at.thread_id, holder, nova.ui.state.PaneTab { kind: .Shell, resource_id: x.clone() }) } }
+        if live.len() > 1 || (live.len() == 1 && first == "") { let _ = app.focus_pane(at.thread_id, holder, at.tab) }
+    }
+    s.with(at) { mut sh => sh.open(app, at, first, mut cx) }
+}
+
+/// A new shell in the same tab.
+fn Shell.start_anew(mut sh: Shell, app: nova.ui.state.AppState, at: At, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    sh.close(mut cx)
+    sh.command = .None
+    sh.wants_focus = false
+    sh.open(app, at, "", mut cx)
+}

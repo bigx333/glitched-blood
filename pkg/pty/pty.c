@@ -14,6 +14,7 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -862,6 +863,49 @@ int32_t blood_pty_line_mode(int32_t fd) {
     if ((tio.c_lflag & ICANON) != 0) mode |= 2;
     if ((tio.c_lflag & ECHO) != 0) mode |= 1;
     return mode;
+}
+
+/* The program in the foreground of the terminal: its name goes to `out`. Returns the name's length plus 1 (so 1 when
+ * it has none to tell), 0 while the shell `leader_in` itself is in front, and -1 when that can't be told. */
+int32_t blood_pty_foreground(int32_t fd, int32_t leader_in, uint8_t *out, uint64_t cap) {
+    if (fd < 0 || leader_in <= 1) return -1;
+    pid_t pg = tcgetpgrp((int)fd);
+    if (pg <= 1) return -1;
+    if (pg == (pid_t)leader_in) return 0;
+    char name[256];
+    size_t n = 0u;
+    memset(name, 0, sizeof(name));
+#ifdef __APPLE__
+    /* The first of the group that has a name: its leader may have ended before the others. */
+    pid_t pids[64];
+    pids[0] = pg;
+    int got = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pg, pids + 1, (int)(sizeof(pids) - sizeof(pids[0])));
+    size_t count = 1u + (got > 0 ? (size_t)got / sizeof(pid_t) : 0u);
+    for (size_t i = 0u; i < count && n == 0u; ++i) {
+        if (pids[i] <= 1) continue;
+        int len = proc_name(pids[i], name, (uint32_t)sizeof(name) - 1u);
+        if (len > 0) { n = strnlen(name, sizeof(name) - 1u); continue; }
+        /* Another user's, as sudo's */
+        struct proc_bsdshortinfo b;
+        if (proc_pidinfo(pids[i], PROC_PIDT_SHORTBSDINFO, 0, &b, (int)sizeof(b)) == (int)sizeof(b)) {
+            n = strnlen(b.pbsi_comm, sizeof(b.pbsi_comm));
+            memcpy(name, b.pbsi_comm, n);
+        }
+    }
+#else
+    char path[64];
+    int plen = snprintf(path, sizeof(path), "/proc/%ld/comm", (long)pg);
+    int f = (plen > 0 && (size_t)plen < sizeof(path)) ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+    if (f >= 0) {
+        ssize_t r = read(f, name, sizeof(name) - 1u);
+        close(f);
+        n = r > 0 ? (size_t)r : 0u;
+        while (n > 0u && (name[n - 1u] == '\n' || name[n - 1u] == '\0')) n--;
+    }
+#endif
+    if (n > cap) n = (size_t)cap;
+    if (n > 0u) memcpy(out, name, n);
+    return (int32_t)n + 1;
 }
 
 int32_t blood_pty_signal(

@@ -6,7 +6,7 @@ namespace nova.ptyhost
 priv const FLUSH_BYTES: u64 = 65_536
 /// The most output read from one session before the others get a turn.
 priv const READ_TURN_BYTES: u64 = 262_144
-/// How long a process group has between SIGTERM and SIGKILL.
+/// How long the shell and what runs in it have between SIGHUP and SIGKILL.
 priv const TERM_GRACE_NS: u64 = 300_000_000
 /// How often a dying process is looked at.
 priv const REAP_POLL_NS: u64 = 10_000_000
@@ -14,7 +14,6 @@ priv const REAP_POLL_NS: u64 = 10_000_000
 priv const WRITE_RETRY_NS: u64 = 20_000_000
 /// Clients whose last input number is remembered per session.
 priv const MAX_INPUT_CLIENTS: u64 = 16
-priv const SIGTERM: i32 = 15
 priv const SIGKILL: i32 = 9
 
 @derive(Copy, Eq)
@@ -22,7 +21,7 @@ priv enum Phase {
     Running
     /// The terminal closed. The process may still be ending.
     Hungup
-    /// SIGTERM is out; SIGKILL follows at `deadline`.
+    /// SIGHUP is out; SIGKILL follows at `deadline`.
     Terminating { deadline: u64 }
     /// The group is gone or was sent SIGKILL.
     Killed
@@ -148,7 +147,7 @@ priv fn step(mut s: Session, options: Options, now: u64) needs { pty.PtySys, std
     if s.phase is .Terminating { deadline } {
         let gone = signal_group(s.meta.pid, 0) != 0
         if gone || now >= deadline {
-            if !gone { let _ = signal_group(s.meta.pid, SIGKILL) }
+            if !gone { signal_session(mut s, .Kill) }
             s.phase = .Killed
         }
     }
@@ -328,6 +327,30 @@ priv fn find(h: Host, id: str) -> Option<u64> {
     .None
 }
 
+/// What a client is told of a session. `foreground` names the program that runs in it, and while the shell waits at
+/// its prompt repeats `shell`. The original always leaves it out, by which a client knows that it can't tell.
+priv fn described(s: Session) -> nova.protocol.TerminalSession needs { pty.PtySys } {
+    let out = s.meta.clone()
+    if !out.running || s.handle.is_empty() { return out }
+    match s.handle[0].foreground() {
+        .Own => out.foreground = out.shell.clone(),
+        .Program(name) => out.foreground = if name == "" { "a program" } else if name == out.shell { "another $name" } else { name },
+        .Unknown => {},
+    }
+    out
+}
+
+/// Makes room by forgetting the shell that ended first. The original refuses a new one while 32 are kept, up to
+/// half an hour after each has ended.
+priv fn make_room(mut h: Host) needs { pty.PtySys, std.os.Libc } {
+    if h.sessions.len() < h.options.max_terminals { return }
+    let first: Option<(u64, u64)> = .None
+    for i in 0..h.sessions.len() {
+        if h.sessions[i].phase is .Exited { at } && h.sessions[i].handle.is_empty() && (first is .None || (first is .Some(f) && at < f.1)) { first = .Some((i, at)) }
+    }
+    if first is .Some(f) { if move h.sessions.try_remove(f.0) is .Some(s) { drop_session(move s) } }
+}
+
 priv fn room_for(h: Host, id: str) -> Option<Error> {
     if h.is_closing { return .Some(.SessionClosed) }
     if find(h, id) is .Some(_) { return .Some(.SessionExists { id: id.clone() }) }
@@ -342,6 +365,7 @@ priv fn handle_request(mut h: Host, move r: Request)
     match move ask {
         .Check { id } => {
             drop_expired(mut h, std.sys.Clock.now())
+            if find(h, id) is .None { make_room(mut h) }
             answer(move reply, match room_for(h, id) { .Some(e) => .Failed(e), .None => .Done })
         },
         .Adopt { meta, handle } => match room_for(h, meta.id) {
@@ -358,13 +382,13 @@ priv fn handle_request(mut h: Host, move r: Request)
         .List { thread_id } => {
             let out: Vec<nova.protocol.TerminalSession> = []
             for i in 0..h.sessions.len() {
-                if thread_id.is_empty() || h.sessions[i].meta.thread_id == thread_id { out.push(h.sessions[i].meta.clone()) }
+                if thread_id.is_empty() || h.sessions[i].meta.thread_id == thread_id { out.push(described(h.sessions[i])) }
             }
             out.sort_by { a, b => match a.created_at.cmp(b.created_at) { .Equal => a.id.cmp(b.id), o => o } }
             answer(move reply, .Sessions(out))
         },
         .Get { id } => answer(move reply, match find(h, id) {
-            .Some(i) => .Session(h.sessions[i].meta.clone()),
+            .Some(i) => .Session(described(h.sessions[i])),
             .None => .Failed(.SessionNotFound),
         }),
         .Attach { id, viewer_id, token, after_seq, cols, rows, sink, queue } => {
@@ -486,12 +510,19 @@ priv fn refuse_jobs(mut s: Session) {
 
 // --- Ending ---
 
-/// Asks the shell's process group to end. It counts as stopped from here on.
-priv fn terminate(mut s: Session) needs { std.sys.Clock, std.sys.ProcSys } {
+/// Signals the shell and every process group of its session: a shell puts each command, and each job in the
+/// background, in a group of its own. The original reaches the shell's group only, so a server started with `&`
+/// goes on. What has left the session, as with `setsid`, isn't signalled.
+priv fn signal_session(mut s: Session, sig: pty.Signal) needs { pty.PtySys } {
+    if !s.handle.is_empty() { let _ = try s.handle[0].signal(sig) }
+}
+
+/// Hangs up, as when a terminal's window closes. The session counts as stopped from here on.
+priv fn terminate(mut s: Session) needs { pty.PtySys, std.sys.Clock } {
     if s.phase != .Running && s.phase != .Hungup { return }
     s.meta.running = false
     refuse_jobs(mut s)
-    let _ = signal_group(s.meta.pid, SIGTERM)
+    signal_session(mut s, .Hangup)
     s.phase = .Terminating { deadline: std.sys.Clock.now() + TERM_GRACE_NS }
 }
 
