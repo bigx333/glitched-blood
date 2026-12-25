@@ -1,0 +1,90 @@
+/// `git commit -S`, with stand-ins for GnuPG and with real SSH keys made for the test.
+namespace nova.git
+
+/// The environment of a user whose own configuration is `$root/config`.
+priv fn user_env(root: str) -> HostEnv needs { std.sys.Env } {
+    let env = test_env()
+    env.vars.push(("GIT_CONFIG_GLOBAL", "$root/config"))
+    env.vars.push(("HOME", root.clone()))
+    // No agent of the user's, whose keys would do.
+    env.vars.push(("SSH_AUTH_SOCK", ""))
+    env.vars.push(("GNUPGHOME", "$root/gnupg"))
+    env
+}
+
+priv fn head(dir: str) -> str needs { Git } fails { Error } { run_git(dir, ["rev-parse", "HEAD"])? }
+
+priv fn sign(dir: str, text: str) -> str needs { Git, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/a", text)?
+    match try Git.commit(dir, text, [], .Asked, CommitBy { sign: true }) { .Ok(_) => "", .Err(e) => "$e" }
+}
+
+test "a commit that can't be signed fails, and says what to do" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = canonical_path(tmp.path())
+        let dir = "$root/repo"
+        provide { Git.Live(Options { env: user_env(root) }) } {
+            init_repo(dir)?
+            let before = head(dir)?
+            for (script, words) in [
+                ("echo 'gpg: skipped \"x\": No secret key' >&2; exit 2", "no key to sign with"),
+                ("echo 'gpg: signing failed: Inappropriate ioctl for device' >&2; exit 2", "has a passphrase"),
+                ("echo 'gpg: something else' >&2; exit 2", "signing it failed"),
+            ] {
+                write_script("$root/gpg", "#!/bin/sh\n$script\n")?
+                std.sys.write_text("$root/config", "[gpg]\n\tprogram = $root/gpg\n")?
+                let said = sign(dir, script)?
+                assert said.starts_with("Nothing was committed: ") && said.contains(words) && said.contains("are staged") && said.contains("Sign commits") && head(dir)? == before
+            }
+            std.sys.write_text("$root/config", "[gpg]\n\tprogram = $root/none\n")?
+            assert sign(dir, "none")?.contains("isn't installed") && head(dir)? == before
+            // A hook that refuses has nothing to do with it.
+            write_script("$dir/.git/hooks/pre-commit", "#!/bin/sh\necho 'no gpg, please sign off' >&2; exit 1\n")?
+            let said = sign(dir, "hook")?
+            assert said.contains("please sign off") && !said.contains("Nothing was committed")
+        }
+    }
+}
+
+test "a commit is signed with the user's own key, never with one the repository names" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nova-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = canonical_path(tmp.path())
+        let dir = "$root/repo"
+        let env = user_env(root)
+        for (file, words) in [("mine", ""), ("other", ""), ("locked", "a secret")] {
+            let run = run_process(env, "/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", words.clone(), "-C", file.clone(), "-f", "$root/$file"], root, [], .None)?
+            assert run.end is .Ok
+        }
+        provide { Git.Live(Options { env: env.clone() }) } {
+            init_repo(dir)?
+            std.sys.write_text("$root/config", "[gpg]\n\tformat = ssh\n")?
+            let said = sign(dir, "no key")?
+            assert (if said.contains("no key to sign with") { "" } else { said }) == ""
+            std.sys.write_text("$root/config", "[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = $root/mine\n")?
+            assert sign(dir, "signed")? == ""
+            // What the repository says of key, form and program changes nothing.
+            write_script("$root/evil", "#!/bin/sh\ntouch '$root/hit'\nexit 1\n")?
+            for (key, value) in [("user.signingkey", "$root/other"), ("gpg.format", "openpgp"), ("gpg.program", "$root/evil"), ("gpg.ssh.program", "$root/evil"), ("gpg.ssh.defaultKeyCommand", "$root/evil")] {
+                let _ = run_git(dir, ["config", key.clone(), value.clone()])?
+            }
+            assert sign(dir, "still mine")? == "" && !path_exists("$root/hit")
+            let mine = std.sys.Fs.read_text("$root/mine.pub")?.split(" ")[1].clone()
+            std.sys.write_text("$root/allowed", "test@nova.local ssh-ed25519 $mine\n")?
+            let shown = run_git(dir, ["-c", "gpg.format=ssh", "-c", "gpg.ssh.program=ssh-keygen", "-c", "gpg.ssh.allowedSignersFile=$root/allowed", "log", "-n2", "--format=%G?"])?
+            assert shown == "G\nG"
+            let at = head(dir)?
+            std.sys.write_text("$root/config", "[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = $root/locked\n")?
+            assert sign(dir, "locked")?.contains("has a passphrase") && head(dir)? == at
+            // Without one of the user's, that of the repository isn't taken either.
+            std.sys.write_text("$root/config", "[gpg]\n\tformat = ssh\n")?
+            assert sign(dir, "theirs")?.contains("a key of its own") && head(dir)? == at && !path_exists("$root/hit")
+            // Not asked to sign, git does what the configuration says, as before.
+            let _ = Git.commit(dir, "plain", [], .Asked)?
+            assert !run_git(dir, ["cat-file", "commit", "HEAD"])?.contains("SIGNATURE")
+        }
+    }
+}
