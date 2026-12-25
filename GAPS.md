@@ -10,7 +10,6 @@ Nothing stands in the way of these. The row goes with the fix.
 |---|---|---|---|
 | `app/server`, `app/novad/cli` | No build listens on this Mac's Tailscale address or announces itself on the local network yet. Both are ported (`app/server/nearby.blood`) and off by default | The build that takes the original's place has to set `DaemonConfig.replaces_original` in `run_daemon_command` | `internal/daemon/server/mdns.go` |
 | `app/rpc` | What follows `invalid params: ` in an error is worded differently, and so is the refusal of a request to `/api/pool/relay` that is no WebSocket | `nova.protocol.json_syntax_error` and `json_type_error` have Go's words, but aren't used here yet; the other text is of Go's WebSocket library | `internal/daemon/server/handlers.go`, `handlers_pool_relay.go` |
-| `app/nova/desktop` | Copying a selection from a message puts plain text on the clipboard, without the HTML and Markdown beside it | The chat gives all three to `Desk.copy_rich`; the Mac's `Desk` has to write them with `ui.desktop.clipboard_write_rich` | `internal/ui/markdown/view.go` |
 | `app/ui/visuals` | HTML pages in a chat are live, but only their shutting in was tried with real web views, not how they show in a chat | It needs a window; being tried in the VM | `internal/ui/visuals/pool.go` |
 
 ## Reaching other machines and services
