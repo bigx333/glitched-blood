@@ -287,7 +287,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Status:** open
 
 ### 36. Drive, memory and MCP Servers lose things without asking
-- **Where:** `internal/ui/pages/drive.go:1296` (restoring a version), `:970` (Delete), `:1189` (New File), `:583` (Upload), `:1166` and `:1208` (the dialogs); `internal/ui/pages/explore.go:1285` (deleting an MCP server).
+- **Where:** `internal/ui/pages/drive.go:1294` (restoring a version), `:975` (Delete), `:1189` (New File), `:583` (Upload), `:1166` and `:1210` (the dialogs); `internal/ui/pages/explore.go:1285` (deleting an MCP server).
 - **What happens:** nothing asks before any of these, and the port does the same:
   - Restoring a version drops the unsaved edits in the files of that volume. They are nowhere else.
   - Deleting a file drops its unsaved edits. The file itself stays in the volume's history.
