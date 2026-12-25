@@ -35,6 +35,29 @@ An entry gets the worst result of all steps that use it.
 
 When at most 12 scenarios fail they run once more, and the better run counts. A `note:` line says so. `-retry=false` turns that off.
 
+## Where the port differs on purpose
+
+The port fixes bugs of the original, which `docs/original-bugs.md` numbers. The goldens keep the original's answers. `deliberate.json` holds what the port answers instead, one entry for each value:
+
+```json
+{"bug": 14, "scenario": "bugs/14-next-run-missing", "step": "automation.create#1", "at": ["ok", "nextRunAt"], "port": "<ahead, on the minute>"}
+```
+
+- `step` is a step's key, `database` or `files`. `at` leads to the value, in the database from the table on. Without `at` the entry is the whole answer.
+- `original` and `port` are both sides in full. One that is left out has no such key. For a list of another length, give the whole list.
+- `wording` with a reason takes the place of `bug` where the port only says the same in other words.
+- There are no wildcards. `<loose>` and `<unstable>` are refused unless the original's side has them in the same place.
+
+The original is compared with the goldens alone, anything else with the goldens and all entries. `check` tells them apart by itself and says which it did. An entry whose bug, step or original value no longer exists stops every `check`. Where the port gives the original's answer although an entry expects another, the entry fails and says so.
+
+Each bug that shows in a daemon has its own scenario in `scenarios/bugs.go`, so that a fix changes little else. After a fix:
+
+```sh
+go run . check -bin PORT -scenario bugs/12 -suggest /tmp/new.json
+```
+
+This writes what differs as entries. They say what the port did, not what is right: compare each with the fix that was meant, add the number, and move it to `deliberate.json`.
+
 ## How it works
 
 - **World.** Each scenario gets a temporary root with its own `HOME`, `PATH`, data directory and daemon on a free port.
@@ -66,7 +89,7 @@ go run . record -scenario tags/ -novad PATH-TO-ORIGINAL-NOVAD
 ```
 
 This runs the original (`../reference/nova-go` by default) three times and masks what differs. It also names dates that would make the golden fail on another day. Look at the `masked` lines: a mask is a hole in the test, so prefer to remove the cause.
-Never record from the port.
+`record` refuses anything but the original.
 
 The Go binary needs MyGo's SQLite library, which it would otherwise download. The harness copies it from the user's MyGo cache, or from `-natives DIR`. The port doesn't need it.
 `cli/novad-*` is recorded from `../reference/novad-go`.
