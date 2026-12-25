@@ -28,6 +28,7 @@ enum { WV_SCRIPT_AT_END = 1u, WV_SCRIPT_ALL_FRAMES = 2u };
 enum {
     WV_OP_LOAD_URL = 1, WV_OP_LOAD_HTML, WV_OP_RELOAD, WV_OP_RELOAD_FRESH, WV_OP_STOP, WV_OP_BACK,
     WV_OP_FORWARD, WV_OP_EVAL, WV_OP_SNAPSHOT, WV_OP_ZOOM, WV_OP_CLOSE, WV_OP_FOCUS, WV_OP_USER_AGENT,
+    WV_OP_EDGES, /* The text is four numbers, for left, top, right and bottom. */
 };
 
 /* Bits of `blood_ui_webview_state`. */

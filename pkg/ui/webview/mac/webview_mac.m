@@ -64,12 +64,20 @@ static void push_event(uint32_t kind, uint64_t page, uint64_t request, int64_t c
 // Cuts what it holds to a rectangle, and lets nothing through while it is unseen.
 @interface NovaClip : NSView <UiHostedSurface>
 @property(nonatomic) BOOL overlay, wheelThrough;
+@property(nonatomic) NSEdgeInsets edges;
 @end
 @implementation NovaClip
 - (BOOL)isFlipped { return YES; }
 - (BOOL)uiSurfaceOverlay { return self.overlay; }
 - (BOOL)uiSurfacePassesWheel { return self.wheelThrough; }
-- (NSView *)hitTest:(NSPoint)p { return self.alphaValue < 0.01 ? nil : [super hitTest:p]; }
+- (NSView *)hitTest:(NSPoint)p {
+    if (self.alphaValue < 0.01) return nil;
+    // What's in `edges`, in points of the window, is for the interface around the page.
+    NSPoint at = [self convertPoint:p fromView:self.superview];
+    NSRect b = self.bounds;
+    if (at.x < NSMinX(b) + self.edges.left || at.x >= NSMaxX(b) - self.edges.right || at.y < NSMinY(b) + self.edges.top || at.y >= NSMaxY(b) - self.edges.bottom) return nil;
+    return [super hitTest:p];
+}
 @end
 
 @interface NovaPane : NSView
@@ -648,6 +656,13 @@ uint64_t blood_ui_webview_op(uint64_t view, uint32_t op, double arg, const uint8
         case WV_OP_SNAPSHOT: return [p snapshot];
         case WV_OP_ZOOM: if (!(arg > 0.0) || !isfinite(arg)) return 0u; if (p.web.pageZoom != arg) p.web.pageZoom = arg; return 1u;
         case WV_OP_FOCUS: return p.web.window && [p.web.window makeFirstResponder:p.web] ? 1u : 0u;
+        case WV_OP_EDGES: {
+            double e[4] = { 0 };
+            if (sscanf(s.UTF8String ?: "", "%lf %lf %lf %lf", &e[0], &e[1], &e[2], &e[3]) != 4) return 0u;
+            for (int i = 0; i < 4; i++) if (!(e[i] >= 0.0) || !isfinite(e[i])) return 0u;
+            p.clip.edges = NSEdgeInsetsMake(e[1], e[0], e[3], e[2]);
+            return 1u;
+        }
         case WV_OP_USER_AGENT: p.web.customUserAgent = s.length ? s : nil; return 1u;
         case WV_OP_CLOSE:
             [p close];

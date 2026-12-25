@@ -86,7 +86,7 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 
 ### ui: web pages in a window (macOS)
 
-- New package `ui/webview/` (`ui.webview`), `ui/examples/nova/pages.blood`, `ui/mac/ui_surface.h`, `ui/mac/surface_mac.inc`, `ui/mac/surface_order_mac.inc`, `ui/gpu/surface_images.blood`.
+- New package `ui/webview/` (`ui.webview`), `ui/examples/nova/pages.blood`, `ui/mac/ui_surface.h`, `ui/mac/surface_mac.inc`, `ui/mac/surface_order_mac.inc`, `ui/gpu/surface_images.blood`. `WebView.pass_edges` leaves strips along a page's sides to the interface around it.
 - A frame carries its `View.surface` placements as its last images, marked by bit 29 of `image`. `blood_ui_present_frame` cuts them off before anything counts or draws images and hands them to the package that registered with `UiSurfaceHost`. No host ABI struct, `WindowHost` call or run loop changed.
 - Hook, `ui/mac/shell_mac.m`: the includes; `surface_split` and `shell_place_views` in `blood_ui_present_frame`; `surface_top_below_overlay` in `sync_overlay_metal_view_in` and `surface_is_overlay` in `shell_overlay_blocks_view`, so a page inside an overlay stays above it; the wheel branch asks `surface_passes_wheel`.
 - Hook, Blood: `SurfacePlacement.opacity` and `scale` in `ui/window/surface.blood`; `emit_surfaces` at the end of `encode_gpu`, and room for it in `reserve`.
