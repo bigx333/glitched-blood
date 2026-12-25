@@ -181,11 +181,11 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Status:** f67f974
 
 ### 23. Several calls of the pages say nothing when they fail
-- **Where:** `runRPC(…, nil)` in `internal/ui/pages`: restoring, forgetting and saving memory (`memory.go:326`, `:340`, `:364`), a skill's switch (`explore.go:505`), deleting an MCP server (`explore.go:1288`).
-- **What happens:** the page shows the change and, for memory, "Memory saved" at once. When the hub refuses or is gone, nothing corrects it until the next load.
+- **Where:** `runRPC(…, nil)` in `internal/ui/pages`: restoring, forgetting and saving memory (`memory.go:326`, `:340`, `:364`), a skill's switch (`explore.go:505`), deleting an MCP server (`explore.go:1288`), saving, pausing and deleting an automation (`automations.go:807`, `:823`, `:604`), marking a pull request's file as viewed (`pulls.go:1335`, `:1397`).
+- **What happens:** the page shows the change and, for memory and automations, "Memory saved" or "Automation saved" at once. When the hub refuses or is gone, nothing corrects it until the next load.
 - **Fix:** take the change back and show the error in the callback.
 - **Repeat:** Stop the daemon with the Memory page open and press Save: "Memory saved".
-- **Status:** f67f974
+- **Status:** f67f974; open for automations and viewed files
 
 ### 24. A branch that can't be checked out shows as checked out
 - **Where:** `internal/ui/thread/composer.go:3746`, the branch menu under a thread's composer.
@@ -221,3 +221,17 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Fix:** a switch in Settings > General.
 - **Repeat:** Quit while an agent runs, check the box, choose "Keep Running in Background". Start again and look for a way to be asked again.
 - **Status:** open
+
+### 29. A second press sends a comment, a review or a thread twice
+- **Where:** `internal/ui/pages/pulls.go`: Comment (`:1124`, `:1496`), Submit Review (`:1526`), Open in Thread (`:1618`), Create PR (`:1701`), Squash & Merge; `automations.go`: Save Automation on a new one (`:764`), Run Now (`:834`).
+- **What happens:** nothing shows that a call is under way, and the button goes on working. The calls go through `gh` and may take up to 15 seconds. A second press posts the comment again, or starts a second agent.
+- **Fix:** disable the button until the call has answered.
+- **Repeat:** Press Open in Thread on a pull request twice, quickly: two threads run.
+- **Status:** open, but for merging, closing, drafting and reopening (c71badc)
+
+### 30. An automation opened by a link can't be closed, and edits in it are lost
+- **Where:** the `ui.Watch` at `internal/ui/pages/automations.go:198`.
+- **What happens:** on the page of `nova://automation/ID`, each change of the app's data loads the automation into the editor again whenever another one, a new one or none is open there. Closing the editor lasts until the next change, and a new automation being written is replaced.
+- **Fix:** load it once for each navigation, as `sync_automations` in `app/ui/pages/automations.blood` does.
+- **Repeat:** Open `nova://automation/ID` with a real ID, press New Automation, type a name, and press Pause on any row.
+- **Status:** c71badc
