@@ -48,7 +48,10 @@ pub enum IssuesMsg {
     Create,
     // What calls returned.
     Comments { id: str, reply: Result<nova.protocol.IssueCommentsResult, nova.ui.backend.CallError> },
-    Deleted { id: str, quiet: bool, error: Option<nova.ui.backend.CallError> },
+    /// The hub took a change that shows already, or refused it
+    Moved { id: str, to: str, error: Option<nova.ui.backend.CallError> },
+    Updated { params: nova.protocol.IssueUpdateParams, error: Option<nova.ui.backend.CallError> },
+    Deleted { id: str, error: Option<nova.ui.backend.CallError> },
     RelationRemoved { issue: str, id: str, error: Option<nova.ui.backend.CallError> },
     RelationAdded { target: str, kind: nova.protocol.IssueRelationKind, issue: str, reply: Result<nova.protocol.IssueRelation, nova.ui.backend.CallError> },
     Commented { id: str, reply: Result<nova.protocol.IssueComment, nova.ui.backend.CallError> },
@@ -61,8 +64,10 @@ pub enum BoardMsg {
     Slide(f32),
     Sized(ui.Size),
     Scroll { state: str, m: nova.ui.pagekit.LaneMsg },
-    /// The card is the `row`th of its column, and was at `card` when it was pressed.
-    Drag { id: str, column: u64, row: u64, card: ui.Rect, at: (f32, f32), far: f32 },
+    /// The card is the `row`th of its column, and was at `card` when it was pressed at `from`.
+    Drag { id: str, column: u64, row: u64, card: ui.Rect, from: (f32, f32), at: (f32, f32), far: f32 },
+    /// A card took the focus
+    Reveal { column: u64, row: u64 },
     Drop(str),
     Cancel,
     /// Escape: the card stays where it was
@@ -72,10 +77,9 @@ pub enum BoardMsg {
 @derive(Eq)
 pub enum IssuesJob {
     Comments(str),
-    /// As in the original, a move or a change that fails says nothing: the next list puts things right.
     Move { id: str, state: str },
     Update(nova.protocol.IssueUpdateParams),
-    Delete { id: str, quiet: bool },
+    Delete(str),
     RemoveRelation { issue: str, id: str },
     AddRelation(nova.protocol.IssueRelationAddParams),
     Comment(nova.protocol.IssueAddCommentParams),
@@ -124,6 +128,9 @@ pub struct IssuesState {
     board_size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
     /// What the user was asked about deleting
     asked: Vec<str> = []
+    undo: Undo<nova.protocol.Issue> = Undo {}
+    /// "comment", "relation" or "create" while one is on its way: a second press does nothing
+    busy: Set<str> = Set.new()
     changes: u64 = 0
     seen: u64 = 0
     hub_epoch: u64 = 0
@@ -138,6 +145,9 @@ struct HeldCard {
     id: str
     at: (f32, f32)
     origin: (f32, f32)
+    /// How large the card is, and where on it the pointer took it
+    size: ui.Size
+    grab: (f32, f32)
     /// Given up; the button is still down
     off: bool = false
 }
@@ -292,9 +302,10 @@ priv fn edit_issue(mut app: nova.ui.state.AppState, id: str, change: |mut nova.p
     app.touch(.Data)
 }
 
-fn move_issue(mut app: nova.ui.state.AppState, s: IssuesState, id: str, state: str, mut cx: nova.ui.state.Cx<Msg, Job>) {
+fn move_issue(mut app: nova.ui.state.AppState, mut s: IssuesState, id: str, state: str, mut cx: nova.ui.state.Cx<Msg, Job>) {
     let .Some(i) = find_issue(app, id) else { return }
     if app.issues[i].state_id == state { return }
+    s.undo.keep("state:$id", app.issues[i])
     edit_issue(mut app, id) { mut x => x.state_id = state.clone() }
     cx.run(.Issues(.Move { id: id.clone(), state: state.clone() }))
     let _ = app.toast(.Info, "Issue moved", "${app.issues[i].code} moved to ${state_name(s.states, state)}")
@@ -324,23 +335,23 @@ fn on_issues(mut app: nova.ui.state.AppState, mut s: State, move msg: IssuesMsg,
         },
         .SelectNone => s.issues.selected.clear(),
         .MoveSelected(state) => {
-            for id in chosen { move_issue(mut app, s.issues, id, state, mut cx) }
+            for id in chosen { move_issue(mut app, mut s.issues, id, state, mut cx) }
             s.issues.selected.clear()
         },
         .Prioritize(p) => {
-            for id in chosen { set_priority(mut app, id, p, mut cx) }
+            for id in chosen { set_priority(mut app, mut s.issues, id, p, mut cx) }
             s.issues.selected.clear()
             let _ = app.toast(.Info, "Priority updated", "Updated $n issue(s)")
         },
         .Archive => {
-            // Archived issues are canceled ones. A workflow without such a state has no place for them.
-            let canceled = s.issues.states.find_index({ x => x.category == .Canceled })
-            for id in chosen {
-                match canceled {
-                    .Some(k) => { let state = s.issues.states[k].id.clone(); move_issue(mut app, s.issues, id, state, mut cx) },
-                    .None => cx.run(.Issues(.Delete { id: id.clone(), quiet: true })),
-                }
+            // Archived issues are canceled ones. The original deletes them for good when the workflow has
+            // no such state (docs/original-bugs.md, 21).
+            let Option.Some(k) = s.issues.states.find_index({ x => x.category == .Canceled }) else {
+                let _ = app.toast(.Warning, "Nothing archived", "Archived issues go to a Canceled state, and this workflow has none. Add one in Settings, or use Delete.")
+                return
             }
+            let state = s.issues.states[k].id.clone()
+            for id in chosen { move_issue(mut app, mut s.issues, id, state, mut cx) }
             s.issues.selected.clear()
             let _ = app.toast(.Info, "Archived issues", "Updated $n issue(s)")
         },
@@ -360,9 +371,10 @@ fn on_issues(mut app: nova.ui.state.AppState, mut s: State, move msg: IssuesMsg,
             let query = "${app.issues[i].code}: ${app.issues[i].title}"
             app.navigate(nova.ui.state.Route { kind: .New, query })
         },
-        .Move { id, state } => move_issue(mut app, s.issues, id, state, mut cx),
-        .SetPriority { id, priority } => set_priority(mut app, id, priority, mut cx),
+        .Move { id, state } => move_issue(mut app, mut s.issues, id, state, mut cx),
+        .SetPriority { id, priority } => set_priority(mut app, mut s.issues, id, priority, mut cx),
         .SetLabel { id, label } => {
+            if find_issue(app, id) is .Some(i) { s.issues.undo.keep("labels:$id", app.issues[i]) }
             edit_labels(mut app, id, label)
             if find_issue(app, id) is .Some(i) { cx.run(.Issues(.Update(nova.protocol.IssueUpdateParams { id: id.clone(), label_ids: nova.protocol.List.made(app.issues[i].label_ids.clone()) }))) }
         },
@@ -374,6 +386,7 @@ fn on_issues(mut app: nova.ui.state.AppState, mut s: State, move msg: IssuesMsg,
         .SaveDescription => {
             let id = s.issues.opened.clone()
             let text = s.texts.get("issue-description")
+            if find_issue(app, id) is .Some(i) { s.issues.undo.keep("description:$id", app.issues[i]) }
             edit_issue(mut app, id) { mut x => x.description = text.clone() }
             s.issues.editing = false
             cx.run(.Issues(.Update(nova.protocol.IssueUpdateParams { id, description: .Some(text.clone()) })))
@@ -383,13 +396,14 @@ fn on_issues(mut app: nova.ui.state.AppState, mut s: State, move msg: IssuesMsg,
         .AddRelation => {
             let id = s.issues.opened.clone()
             let target = nova.ui.state.trimmed(s.issues.relation_target)
-            if target == "" || target == id { return }
+            if target == "" || target == id || !s.issues.busy.insert("relation") { return }
             cx.run(.Issues(.AddRelation(nova.protocol.IssueRelationAddParams { issue_id: id, target_issue_id: target, kind: s.issues.relation_kind.clone() })))
         },
         .RemoveRelation { issue, id } => cx.run(.Issues(.RemoveRelation { issue: issue.clone(), id: id.clone() })),
         .PostComment => {
             let body = nova.ui.state.trimmed(s.texts.get("issue-comment"))
             if body == "" { return }
+            if !s.issues.busy.insert("comment") { return }
             let author = if app.preferences.user_name == "" { "local" } else { app.preferences.user_name.clone() }
             cx.run(.Issues(.Comment(nova.protocol.IssueAddCommentParams { issue_id: s.issues.opened.clone(), author, body })))
         },
@@ -399,7 +413,7 @@ fn on_issues(mut app: nova.ui.state.AppState, mut s: State, move msg: IssuesMsg,
                 match drop_card(mut s.issues) {
                     .Opened => {},
                     .Nowhere => return,
-                    .On(state) => { move_issue(mut app, s.issues, id, state, mut cx); return },
+                    .On(state) => { move_issue(mut app, mut s.issues, id, state, mut cx); return },
                 }
                 on_issues(mut app, mut s, .Open(id.clone()), mut cx)
             } else { on_board(mut s.issues, m) }
@@ -417,7 +431,7 @@ fn on_issues(mut app: nova.ui.state.AppState, mut s: State, move msg: IssuesMsg,
         .CancelNew => s.issues.new_open = false,
         .Create => {
             let title = nova.ui.state.trimmed(s.issues.new_title)
-            if title == "" { return }
+            if title == "" || !s.issues.busy.insert("create") { return }
             cx.run(.Issues(.Create(nova.protocol.IssueCreateParams {
                 project_id: if app.projects.is_empty() { "" } else { app.projects[0].id.clone() }
                 title, description: s.texts.get("issue-new"), state_id: s.issues.new_state.clone(), priority: nova.protocol.IssuePriority.from_number(s.issues.new_priority)
@@ -425,11 +439,29 @@ fn on_issues(mut app: nova.ui.state.AppState, mut s: State, move msg: IssuesMsg,
             })))
         },
         .Comments { id, reply } => if reply is .Ok(r) { s.issues.comments.insert(id.clone(), r.comments.items.clone()) },
-        .Deleted { id, quiet, error } => {
-            if error is .Some(e) {
-                if !quiet { let _ = app.toast(.Error, "Delete failed", "$e") }
-                return
+        .Moved { id, to, error } => {
+            let was = s.issues.undo.take("state:$id")
+            let .Some(e) = error else { return }
+            refused(mut app, "Move failed", e)
+            if was is .Some(old) && find_issue(app, id) is .Some(i) && app.issues[i].state_id == to { app.issues[i].state_id = old.state_id.clone(); app.touch(.Data) }
+        },
+        .Updated { params, error } => {
+            // Each update is of one thing.
+            let what = if params.priority is .Some(_) { "priority" } else if params.description is .Some(_) { "description" } else { "labels" }
+            let was = s.issues.undo.take("$what:${params.id}")
+            let .Some(e) = error else { return }
+            refused(mut app, "Update failed", e)
+            if was is .Some(old) && find_issue(app, params.id) is .Some(i) {
+                match what {
+                    "priority" => if params.priority == .Some(app.issues[i].priority) { app.issues[i].priority = old.priority },
+                    "description" => if params.description == .Some(app.issues[i].description.clone()) { app.issues[i].description = old.description.clone() },
+                    _ => if params.label_ids.items == app.issues[i].label_ids { app.issues[i].label_ids = old.label_ids.clone() },
+                }
+                app.touch(.Data)
             }
+        },
+        .Deleted { id, error } => {
+            if error is .Some(e) { let _ = app.toast(.Error, "Delete failed", "$e"); return }
             app.issues.retain({ x => x.id != id })
             if s.issues.opened == id { s.issues.opened = "" }
             app.touch(.Data)
@@ -441,8 +473,9 @@ fn on_issues(mut app: nova.ui.state.AppState, mut s: State, move msg: IssuesMsg,
                 app.touch(.Data)
             }
         },
-        .RelationAdded { target, kind, issue, reply } => relation_added(mut app, mut s.issues, target, kind, issue, reply),
+        .RelationAdded { target, kind, issue, reply } => { let _ = s.issues.busy.remove("relation"); relation_added(mut app, mut s.issues, target, kind, issue, reply) },
         .Commented { id, reply } => {
+            let _ = s.issues.busy.remove("comment")
             match reply {
                 .Err(e) => { let _ = app.toast(.Error, "Comment failed", "$e") },
                 .Ok(c) => {
@@ -453,6 +486,7 @@ fn on_issues(mut app: nova.ui.state.AppState, mut s: State, move msg: IssuesMsg,
             }
         },
         .Created(reply) => {
+            let _ = s.issues.busy.remove("create")
             match reply {
                 .Err(e) => { let _ = app.toast(.Error, "Create issue failed", "$e") },
                 .Ok(x) => {
@@ -473,8 +507,9 @@ fn on_issues(mut app: nova.ui.state.AppState, mut s: State, move msg: IssuesMsg,
     s.issues.changes += 1
 }
 
-priv fn set_priority(mut app: nova.ui.state.AppState, id: str, n: i64, mut cx: nova.ui.state.Cx<Msg, Job>) {
+priv fn set_priority(mut app: nova.ui.state.AppState, mut s: IssuesState, id: str, n: i64, mut cx: nova.ui.state.Cx<Msg, Job>) {
     let p = nova.protocol.IssuePriority.from_number(n)
+    if find_issue(app, id) is .Some(i) { s.undo.keep("priority:$id", app.issues[i]) }
     edit_issue(mut app, id) { mut x => x.priority = p }
     cx.run(.Issues(.Update(nova.protocol.IssueUpdateParams { id: id.clone(), priority: .Some(p) })))
 }
@@ -508,7 +543,7 @@ priv fn relation_added(mut app: nova.ui.state.AppState, mut s: IssuesState, targ
 fn issues_deleted(mut app: nova.ui.state.AppState, mut s: State, ids: Vec<str>, mut cx: nova.ui.state.Cx<Msg, Job>) {
     if ids.is_empty() || s.issues.asked != ids { return }
     s.issues.asked = []
-    for id in ids { cx.run(.Issues(.Delete { id: id.clone(), quiet: false })) }
+    for id in ids { cx.run(.Issues(.Delete(id.clone()))) }
     s.issues.selected.clear()
     s.issues.changes += 1
     let _ = app.toast(.Info, "Deleted issues", "Removed ${ids.len()} issue(s)")
@@ -523,11 +558,17 @@ fn run_issues(move job: IssuesJob) -> Msg needs { nova.ui.backend.Backend } {
             let reply: Result<nova.protocol.IssueCommentsResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_ISSUE_COMMENTS, nova.protocol.IDParams { id: id.clone() }, limit)
             .Issues(.Comments { id, reply })
         },
-        .Move { id, state } => { let _ = try nova.ui.backend.run(nova.protocol.METHOD_ISSUE_MOVE, nova.protocol.IssueMoveParams { id, state_id: state }, limit); .Nothing },
-        .Update(p) => { let _ = try nova.ui.backend.run(nova.protocol.METHOD_ISSUE_UPDATE, p, limit); .Nothing },
-        .Delete { id, quiet } => {
+        .Move { id, state } => {
+            let error = failure(try nova.ui.backend.run(nova.protocol.METHOD_ISSUE_MOVE, nova.protocol.IssueMoveParams { id: id.clone(), state_id: state.clone() }, limit))
+            .Issues(.Moved { id, to: state, error })
+        },
+        .Update(p) => {
+            let error = failure(try nova.ui.backend.run(nova.protocol.METHOD_ISSUE_UPDATE, p, limit))
+            .Issues(.Updated { params: p.clone(), error })
+        },
+        .Delete(id) => {
             let error = failure(try nova.ui.backend.run(nova.protocol.METHOD_ISSUE_DELETE, nova.protocol.IDParams { id: id.clone() }, limit))
-            .Issues(.Deleted { id, quiet, error })
+            .Issues(.Deleted { id, error })
         },
         .RemoveRelation { issue, id } => {
             let error = failure(try nova.ui.backend.run(nova.protocol.METHOD_ISSUE_RELATION_DELETE, nova.protocol.IDParams { id: id.clone() }, limit))

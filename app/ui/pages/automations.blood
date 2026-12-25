@@ -33,6 +33,8 @@ pub enum AutomationsMsg {
     GoThread(str),
     Probe,
     // What calls returned.
+    /// The hub took a change that shows already, or refused it
+    Kept { id: str, what: AutomationChange, error: Option<nova.ui.backend.CallError> },
     Created(Result<nova.protocol.Automation, nova.ui.backend.CallError>),
     Ran { id: str, name: str, reply: Result<nova.protocol.AutomationRun, nova.ui.backend.CallError>, thread: Option<nova.protocol.Thread> },
     Runs { id: str, reply: Result<nova.protocol.AutomationRunsResult, nova.ui.backend.CallError> },
@@ -40,10 +42,12 @@ pub enum AutomationsMsg {
     Probed(Result<nova.protocol.ProviderListResult, nova.ui.backend.CallError>),
 }
 
+@derive(Copy, Eq)
+pub enum AutomationChange { Saved, Toggled, Deleted }
+
 @derive(Eq)
 pub enum AutomationsJob {
     Create(nova.protocol.AutomationCreateParams),
-    /// As in the original, saving, pausing and deleting say nothing when they fail.
     Update(nova.protocol.AutomationUpdateParams),
     Toggle(nova.protocol.AutomationToggleParams),
     Delete(str),
@@ -64,6 +68,9 @@ pub struct AutomationsState {
     /// What the editor is for: `""` while it is closed, `"new"`, or an automation
     pub editing: str = ""
     draft: AutomationDraft = AutomationDraft {}
+    undo: Undo<nova.protocol.Automation> = Undo {}
+    /// "create", or "run:" with an automation, while one is on its way: a second press does nothing
+    busy: Set<str> = Set.new()
     /// Whose runs were asked for
     asked_runs: Set<str> = Set.new()
     route: str = ""
@@ -256,6 +263,7 @@ priv fn save_automation(mut app: nova.ui.state.AppState, mut s: State, mut cx: n
     if name == "" { let _ = app.toast(.Warning, "Name required", "Enter a name for this automation."); return }
     let prompt = s.texts.get("automation-prompt")
     if s.automations.editing == "new" {
+        if !s.automations.busy.insert("create") { return }
         cx.run(.Automations(.Create(nova.protocol.AutomationCreateParams {
             name, description: d.about.clone(), project_id: d.project.clone(), prompt, cron_expr: d.cron.clone(), enabled: d.on
             provider_id: d.provider.clone(), model_id: d.model.clone(), permission_mode: d.access.clone()
@@ -263,6 +271,7 @@ priv fn save_automation(mut app: nova.ui.state.AppState, mut s: State, mut cx: n
         return
     }
     let .Some(i) = find_automation(app, s.automations.editing) else { return }
+    s.automations.undo.keep("save:${s.automations.editing}", app.automations[i])
     app.automations[i] = nova.protocol.Automation {
         name: name.clone(), description: d.about.clone(), project_id: d.project.clone(), prompt: prompt.clone(), cron_expr: d.cron.clone(), enabled: d.on
         provider_id: d.provider.clone(), model_id: d.model.clone(), permission_mode: d.access.clone(), updated_at: app.now
@@ -286,8 +295,9 @@ fn on_automations(mut app: nova.ui.state.AppState, mut st: State, move msg: Auto
         .New(from) => new_automation(app, mut st, from),
         .Open(id) => if find_automation(app, id) is .Some(i) { edit_automation(mut st, app.automations[i]) },
         .Close => st.automations.editing = "",
-        .Run(id) => if find_automation(app, id) is .Some(i) { cx.run(.Automations(.Run { id: id.clone(), name: app.automations[i].name.clone() })) },
+        .Run(id) => if find_automation(app, id) is .Some(i) && st.automations.busy.insert("run:$id") { cx.run(.Automations(.Run { id: id.clone(), name: app.automations[i].name.clone() })) },
         .Enable { id, on } => if find_automation(app, id) is .Some(i) {
+            st.automations.undo.keep("toggle:$id", app.automations[i])
             app.automations[i].enabled = on
             app.touch(.Data)
             cx.run(.Automations(.Toggle(nova.protocol.AutomationToggleParams { id: id.clone(), enabled: on })))
@@ -303,6 +313,7 @@ fn on_automations(mut app: nova.ui.state.AppState, mut st: State, move msg: Auto
         .Delete => {
             let id = st.automations.editing.clone()
             if id == "" || id == "new" { return }
+            if find_automation(app, id) is .Some(i) { st.automations.undo.keep("delete:$id", app.automations[i]) }
             app.automations.retain({ a => a.id != id })
             app.touch(.Data)
             st.automations.editing = ""
@@ -312,7 +323,19 @@ fn on_automations(mut app: nova.ui.state.AppState, mut st: State, move msg: Auto
         .CancelRun(run) => cx.run(.Automations(.CancelRun { id: st.automations.editing.clone(), run: run.clone() })),
         .GoThread(id) => app.open_thread(id),
         .Probe => { app.providers_loading = true; app.touch(.Data); cx.run(.Automations(.Probe)) },
-        .Created(reply) => match reply {
+        .Kept { id, what, error } => {
+            let was = st.automations.undo.take("${match what { .Saved => "save", .Toggled => "toggle", .Deleted => "delete" }}:$id")
+            let .Some(e) = error else { return }
+            refused(mut app, match what { .Saved => "Save failed", .Toggled => "Update failed", .Deleted => "Delete failed" }, e)
+            let .Some(old) = was else { return }
+            match find_automation(app, id) {
+                // The editor still has what was written.
+                .Some(i) => if what == .Toggled { app.automations[i].enabled = old.enabled } else if what == .Saved { app.automations[i] = old.clone() },
+                .None => if what == .Deleted { app.automations.push(old.clone()) },
+            }
+            app.touch(.Data)
+        },
+        .Created(reply) => { let _ = st.automations.busy.remove("create"); match reply {
             .Err(e) => { let _ = app.toast(.Error, "Create automation failed", "$e") },
             .Ok(a) => {
                 if a.id == "" { let _ = app.toast(.Error, "Create automation failed", "daemon returned empty automation ID"); return }
@@ -321,11 +344,11 @@ fn on_automations(mut app: nova.ui.state.AppState, mut st: State, move msg: Auto
                 st.automations.editing = a.id.clone()
                 let _ = app.toast(.Success, "Automation created", a.name)
             },
-        },
-        .Ran { id, name, reply, thread } => match reply {
+        } },
+        .Ran { id, name, reply, thread } => { let _ = st.automations.busy.remove("run:$id"); match reply {
             .Err(e) => { let _ = app.toast(.Error, "Trigger failed", "$e") },
             .Ok(r) => ran(mut app, id, name, r, thread),
-        },
+        } },
         .Runs { id, reply } => if reply is .Ok(r) { app.automation_runs.put(id, r.runs.items.clone()); app.touch(.Data) },
         .Canceled { id, run, error } => {
             if error is .Some(e) { let _ = app.toast(.Error, "Cancel failed", "$e"); return }
@@ -372,9 +395,9 @@ fn run_automations(move job: AutomationsJob) -> Msg needs { nova.ui.backend.Back
             let reply: Result<nova.protocol.Automation, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_AUTOMATION_CREATE, p, limit)
             .Automations(.Created(reply))
         },
-        .Update(p) => { let _ = try nova.ui.backend.run(nova.protocol.METHOD_AUTOMATION_UPDATE, p, limit); .Nothing },
-        .Toggle(p) => { let _ = try nova.ui.backend.run(nova.protocol.METHOD_AUTOMATION_TOGGLE, p, limit); .Nothing },
-        .Delete(id) => { let _ = try nova.ui.backend.run(nova.protocol.METHOD_AUTOMATION_DELETE, nova.protocol.IDParams { id }, limit); .Nothing },
+        .Update(p) => { let error = failure(try nova.ui.backend.run(nova.protocol.METHOD_AUTOMATION_UPDATE, p, limit)); .Automations(.Kept { id: p.id.clone(), what: .Saved, error }) },
+        .Toggle(p) => { let error = failure(try nova.ui.backend.run(nova.protocol.METHOD_AUTOMATION_TOGGLE, p, limit)); .Automations(.Kept { id: p.id.clone(), what: .Toggled, error }) },
+        .Delete(id) => { let error = failure(try nova.ui.backend.run(nova.protocol.METHOD_AUTOMATION_DELETE, nova.protocol.IDParams { id: id.clone() }, limit)); .Automations(.Kept { id, what: .Deleted, error }) },
         .Run { id, name } => {
             let reply: Result<nova.protocol.AutomationRun, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_AUTOMATION_TRIGGER, nova.protocol.IDParams { id: id.clone() }, limit)
             let thread: Option<nova.protocol.Thread> = .None
