@@ -87,6 +87,12 @@ def tables_pictures_and_binaries(j):
     open_file("people.csv")
     if w.has("button:Table"): w.press("button:Table")
     j.shows("Lovelace, A.", called="a table keeps a comma inside quotes")
+    first = lambda: min((n for n in w.settle().nodes if n.role == "text" and n.label in ("Ada", "Lovelace, A.") and n.x > 880), key=lambda n: n.y).label
+    was = first()
+    title = next(n for n in w.tree().nodes if n.label == "name" and n.x > 880 and n.y < 200)
+    w.press(title)
+    w.press(title) if first() == was else None
+    j.check("a click on a title sorts", first() != was, first())
     j.picture("table")
     open_file("square.png")
     j.picture("picture")
@@ -98,26 +104,62 @@ def tables_pictures_and_binaries(j):
     j.picture("binary")
 
 
+LINES = b"".join(b"line %d\n" % i for i in range(5000))
+
+
+def try_editor(j, editor):
+    """Moves through a file of 5,000 lines every way there is. Each must be drawn at once, without a redraw."""
+    w = j.ui
+    def drawn(what):
+        time.sleep(0.3)
+        left = w.undrawn()
+        j.check(f"{what} is drawn at once", not left, f"a redraw changes {left}")
+        path = f"{j.run.state['evidence']}/{what.replace(' ', '-')}.png"
+        w.shot(path)
+        return w.part(path, editor)
+    w.undrawn()
+    top = drawn("the open file")
+    w.click(editor.x + 80, editor.y + 200)
+    drawn("a click")
+    w.key("Cmd+Down")
+    end = drawn("⌘↓")
+    j.check("⌘↓ goes elsewhere", end != top)
+    w.key("Cmd+Up")
+    j.check("⌘↑ leaves the end", drawn("⌘↑") != end)
+    for key in ("PageDown", "Down"):
+        w.key(key)
+        drawn(key)
+    w.key("Cmd+F")
+    if j.check("⌘F opens Find", w.has("field:Find")):
+        before = drawn("Find")
+        w.type("line 4321")
+        w.settle()
+        j.check("Find goes to what it found", drawn("a match") != before)
+        w.key("Escape")
+        j.check("Escape closes it", not w.has("field:Find"))
+    w.key("Ctrl+G")
+    if j.check("⌃G opens Go to line", w.has("field:Go to line")):
+        before = drawn("Go to line")
+        w.type("2500")
+        w.key("Enter")
+        j.check("Go to line goes there", drawn("line 2500") != before)
+    before = drawn("rest")
+    w.move(editor.x + 80, editor.y + 200)
+    w.event(6, 0, 0, round(-400 * 16))
+    j.check("the wheel scrolls", drawn("the wheel") != before)
+
+
 @journey("Panes")
 def the_editor_follows_the_caret(j):
-    """What a key does must be drawn by itself, not only once the pointer moves."""
-    in_project(j, "Hello", {"long.txt": b"".join(b"line %d\n" % i for i in range(5000))})
-    w = j.ui
+    in_project(j, "Hello", {"long.txt": LINES})
     pane(j, "Files")
-    w.press("~long.txt")
+    j.ui.press("~long.txt")
     j.shows("line 0")
-    w.settle()
-    editor = [n for n in w.tree().nodes if n.label == "long.txt" and n.h > 200][-1]
-    w.undrawn()
-    w.click(editor.x + 80, editor.y + 200)
-    for key in ("", "Cmd+Down", "Cmd+Up", "PageDown", "Down"):
-        if key: w.key(key)
-        time.sleep(0.5)
-        left = w.undrawn()
-        j.check(f"{key or 'a click'} is drawn at once", not left, f"a redraw changes {left}")
+    j.ui.settle()
+    try_editor(j, [n for n in j.ui.tree().nodes if n.label == "long.txt" and n.h > 200][-1])
 
 
-@journey("Panes", needs="the app doesn't pass on the daemon's terminal news yet")
+@journey("Panes")
 def terminal(j):
     _, t = in_project(j, "Hello")
     j.ui.press("key=shell") if j.ui.has("key=shell") else j.ui.press(next(n for n in j.ui.tree().find("button:Shell")))

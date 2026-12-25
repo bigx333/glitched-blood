@@ -376,7 +376,7 @@ static NSData *undrawn(void) {
 static NSData *failed(void) { return [@"{\"ok\":false,\"error\":\"the picture could not be read\"}" dataUsingEncoding:NSUTF8StringEncoding]; }
 
 // One turn of it. True when the window has to draw again.
-static bool step_check(uint64_t host) {
+static bool step_check(uint64_t host, bool busy) {
     double now = NSProcessInfo.processInfo.systemUptime;
     NSData *a = nil;
     switch (check.phase) {
@@ -386,6 +386,7 @@ static bool step_check(uint64_t host) {
         check.phase = SETTLING;
         return false;
     case SETTLING:
+        if (busy && now - check.began < LONGEST) { check.since = now; return false; }
         if (now - check.since < REST) return false;
         if (!take(host, 1)) { a = failed(); break; }
         check.moving = [NSMutableData dataWithLength:(size_t)check.across * check.down];
@@ -421,8 +422,21 @@ static bool is_stale(NSData *q) { return q.length == 5 && memcmp(q.bytes, "stale
 static const char REDRAW[] = "redraw";
 static bool redraw;
 
+// What moves goes on with the display's refresh, which a window without a screen doesn't have. `busy`: something
+// moves, or waits to be drawn.
+static void tick(uint64_t host, bool busy) {
+    static double last;
+    double now = NSProcessInfo.processInfo.systemUptime, left = last + 1.0 / 60 - now;
+    if (!busy) return;
+    if (left > 0) (void)CFRunLoopRunInMode(kCFRunLoopDefaultMode, MIN(left, 0.004), true);
+    if (NSProcessInfo.processInfo.systemUptime < last + 1.0 / 60) return;
+    last = NSProcessInfo.processInfo.systemUptime;
+    (void)blood_ui_post_event(host, 1, 0, 0, 0);
+}
+
 uint64_t nova_drive_turn(uint64_t host, uint32_t wait_ms) {
     @autoreleasepool {
+        tick(host, wait_ms == 0);
         __atomic_store_n(&window_host, host, __ATOMIC_RELEASE);
         for (NSWindow *w in NSApp.windows) {
             if (!w.visible) continue;
@@ -437,7 +451,7 @@ uint64_t nova_drive_turn(uint64_t host, uint32_t wait_ms) {
         bool stale = any && is_stale(pending);
         pthread_mutex_unlock(&mu);
         if (stale) {
-            redraw = step_check(host);
+            redraw = step_check(host, wait_ms == 0);
             if (!redraw && wait_ms > 0) (void)CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.004, true);
             return redraw ? sizeof(REDRAW) - 1 : 0;
         }

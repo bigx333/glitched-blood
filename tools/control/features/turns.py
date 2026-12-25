@@ -108,7 +108,7 @@ def approve_and_deny(j):
     j.shows("rm -rf build", called="and shows the command")
     j.check("the sidebar says who needs me", j.ui.has("button:Needs you") and j.ui.has("button:1 Needs you"))
     j.equal("it waits in the database", [x["status"] for x in j.run.sql("SELECT status FROM runtime_requests")], ["pending"])
-    j.ui.press("button:~Allow ⌘")
+    j.ui.press("button:Allow")
     j.shows("Permission: allow.", called="the agent hears yes")
     j.turn(t["id"])
     j.say("[ask] Second")

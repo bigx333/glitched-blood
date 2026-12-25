@@ -40,7 +40,7 @@ tools/control/control-nova cleanup
 | `button:Start` | role and label. Roles: button, field, switch, text, heading, group, item, dialog, list, scroll |
 | `button:~Model: ` | part of a label |
 | `key=side/filter/options` | the keys the views give their boxes, outermost first; some may be left out |
-| `box=body/room/text` | the same, for a box without an accessible element, such as the composer's text |
+| `box=body/room` | the same, for a box without an accessible element |
 | `@11f3569` | a reference from `ui snapshot`. It stays the same as long as the element's key does |
 
 `press` waits until the window is still, turns the wheel if the element is below the edge, and fails if it is disabled or something lies over it. Pointer and keys go through the window's own queue, as if the system had sent them.

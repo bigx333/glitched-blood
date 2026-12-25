@@ -1,6 +1,7 @@
 """Drive: files with versions, memory, skills and MCP servers."""
 import glob, json
 from journeys_runner import journey
+from features.panes import LINES, try_editor
 
 
 @journey("Drive")
@@ -50,4 +51,16 @@ def volume_and_versions(j):
     w.press("button:Create")
     j.until("the volume is stored", lambda: [v for v in j.run.sql("SELECT * FROM drive_volumes") if "notes" in str(v)])
     w.press("button:New File")
+    w.fill("field:path/to/file.md", "long.txt")
+    w.press("button:Create File")
+    j.until("the file is stored", lambda: j.run.sql("SELECT * FROM drive_entries WHERE path LIKE '%long.txt'"))
     j.picture("new file")
+    editor = max((n for n in w.settle().nodes if n.label == "Code editor" and n.h > 200), key=lambda n: n.w * n.h, default=None)
+    if not j.check("its editor is there", editor): return
+    w.click(editor.x + 80, editor.y + 20)
+    w.copy(LINES.decode())
+    w.key("Cmd+A")
+    w.key("Cmd+V")
+    w.press("button:Save Version")
+    j.until("Save Version stores the text", lambda: any(v["size"] == len(LINES) for v in j.run.sql("SELECT size FROM drive_entries WHERE path LIKE '%long.txt'")))
+    try_editor(j, editor)

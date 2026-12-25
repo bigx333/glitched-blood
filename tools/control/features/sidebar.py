@@ -61,6 +61,24 @@ def tabs(j):
 
 
 @journey("Sidebar and tabs")
+def clicks_on_what_can_be_dragged(j):
+    """A box that can be dragged gets no click from the engine by itself, so each kind is clicked here."""
+    w = j.ui
+    a, b = two(j)
+    j.shows("Echo: Beta task")
+    w.press(row(j, "Alpha task"))
+    j.shows("Echo: Alpha task", called="a click on a thread's row opens it")
+    w.press(row(j, "Beta task"), button=1)
+    w.press("button:Open in New Tab")
+    j.shows("Echo: Beta task")
+    w.press(next(n for n in w.tree().find("button:Alpha task") if n.x >= 240 and n.y < 16))
+    j.shows("Echo: Alpha task", called="a click on a window tab shows it")
+    for name in ("Diffs", "Files", "Overview"):
+        w.press(next(n for n in w.tree().find("button:" + name) if n.y < 80 and n.x > 880))
+        j.check(f"a click on the pane's tab {name} shows it", any("selected" in n.flags for n in w.settle().find("button:" + name) if n.y < 80 and n.x > 880))
+
+
+@journey("Sidebar and tabs")
 def toggle_the_sidebar(j):
     j.ui.key("CmdOrCtrl+B")
     j.check("⌘B hides it", not j.ui.has("field:Filter threads..."))

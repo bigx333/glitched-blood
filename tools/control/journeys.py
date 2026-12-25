@@ -69,7 +69,7 @@ class Journey:
         try: self.ui.wait(what, gone=gone, limit=limit); return self.check(called or f"{'no longer shows' if gone else 'shows'} {what!r}", True)
         except ui.Failed as e: return self.check(called or f"{'no longer shows' if gone else 'shows'} {what!r}", False, e)
 
-    COMPOSER = "box=body/room/text"
+    COMPOSER = "key=room/text/editor"  # its name is its hint, which changes while a turn runs
 
     def model(self, provider="Anthropic", name="Sonnet 5.6"):
         """Chooses who answers; the fake CLIs answer for all of them."""

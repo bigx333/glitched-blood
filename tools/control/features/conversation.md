@@ -23,16 +23,16 @@ A user writes to an agent from Home or in a thread, watches it work, steers or s
 
 Preconditions: a fresh run on Home. The fake Claude answers; choose it with `button:~Model: `, `button:Anthropic`, `button:Sonnet 5.6`, Escape.
 
-- **First turn.** `ui press "box=body/room/text"`, `ui type "Say hello"`, `ui press button:Start`, `ui wait --text "Echo: Say hello"`. `sql "SELECT role, text FROM messages"` has both messages, `sql "SELECT status FROM runs"` says `completed`.
+- **First turn.** `ui press "field:~Ask anything"`, `ui type "Say hello"`, `ui press button:Start`, `ui wait --text "Echo: Say hello"`. `sql "SELECT role, text FROM messages"` has both messages, `sql "SELECT status FROM runs"` says `completed`.
 - **Stop.** Send `[hang] Wait`, wait for `Working on it`, `ui press button:Stop`. The run is `interrupted` and the message says `Stopped`.
 - **Steer.** Send `[until-steer] Start`, then another message. Both are stored once, and the second is answered.
-- **Permission.** Send `[ask] x`. `ui press "button:~Allow ⌘"`, or `button:Deny`. `sql "SELECT status, resolution_json FROM runtime_requests"` has the decision.
+- **Permission.** Send `[ask] x`. `ui press button:Allow`, or `button:Deny`. `sql "SELECT status, resolution_json FROM runtime_requests"` has the decision.
 - **Question.** Send `[clarify] x`. `ui press button:Blue`, `ui press button:Confirm`.
 - **File.** `ui pick PATH` first, then `ui press "button:Attach files"`.
 - **Proof.** `journeys.py home_to_finished_turn stop_a_turn steer_a_running_turn approve_and_deny answer_a_question`
 
 ## Gotchas
 
-- The composer's text isn't in the accessibility tree, so it needs `box=`, and what it holds is only known once it is sent.
+- The composer is a text field named by its hint, `Ask anything, …`, or `Steer the agent... …` while a turn runs. `key=room/text/editor` is always it.
 - Without choosing a model, the first provider that is installed answers, which isn't Claude.
 - Enter sends. `ui type` sends a line break as Shift+Enter.
