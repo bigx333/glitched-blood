@@ -287,11 +287,11 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Status:** add24b5
 
 ### 35. A draft with two quotes in a row gains a blank line
-- **Where:** `internal/ui/blockedit/doc.go:422` (writing a draft's Markdown). The port does the same in `write_draft`, `app/richtext/draft/draft.blood`.
+- **Where:** `internal/ui/blockedit/doc.go:422` (writing a draft's Markdown).
 - **What happens:** "Add to chat" twice puts `> one`, a blank line and `> two` in the draft. The editor reads the blank line as an empty line of prose and writes it back as two, so the message goes out with one more blank line than it was given. It happens once, doesn't grow, and looks the same when shown. The line is meant to keep prose after a quote out of it, and an empty line does that by itself; the code before it makes that exception for a code block that follows, but not for another quote.
-- **Fix:** don't write the extra line when the paragraph is empty and the next one is a quote. Reading then gives the same paragraphs back.
-- **Test:** "quotes go after the draft, each on its own" in `app/ui/composer/submit_tests.blood` holds what happens now.
-- **Status:** open
+- **Fix:** between two quotes blank lines count one for one, in reading (`doc.go:227`, which drops the first of several) and in writing. Changing only the writer would lose one of two blank lines somebody typed. Before prose and before code everything stays.
+- **Test:** "blank lines between two quotes stay as many" in `app/richtext/draft/draft_tests.blood`; "quotes go after the draft, each on its own" in `app/ui/composer/submit_tests.blood`.
+- **Status:** 0f2f4e8
 
 ### 36. Drive, memory and MCP Servers lose things without asking
 - **Where:** `internal/ui/pages/drive.go:1294` (restoring a version), `:975` (Delete), `:1189` (New File), `:583` (Upload), `:1166` and `:1210` (the dialogs); `internal/ui/pages/explore.go:1285` (deleting an MCP server).
