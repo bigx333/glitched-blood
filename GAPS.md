@@ -76,7 +76,6 @@ Nothing stands in the way of these. The row goes with the fix.
 | `app/ui/terminal` | In a pane that starts between two pixels, a terminal's letters are up to half a pixel off their cells and a little softer | The original starts the grid on a whole pixel; `pkg/ui` doesn't tell a node its position while it is drawn | `plugins/terminal/view.go` of MyGo (`grid`) |
 | `app/ui/terminal` | A program in a terminal that asks for a pointer such as "wait", "help" or "crosshair" (OSC 22) gets the arrow | `ui.PointerCursor` has the hand, the I-beam, the resizing and the grabbing ones | `plugins/terminal/view.go` of MyGo (`cursorOf`) |
 | `app/ui/terminal` | A trackpad's scrolling follows each event, where the original evens the events out over frames | To be judged by hand on a real trackpad first | `plugins/terminal/smooth.go` of MyGo |
-| `app/ui/visuals` | A slider's knob doesn't grow into a lens of glass while it is held | The glass effect is the toolkit's own drawing there; `pkg/ui` has none for a control | MyGo's `ui/slider.go` |
 | `app/ui/visuals` | A widget's description that the hub can't send isn't read from this Mac's data folder instead, as pages and pictures are | Its job carries no path; only daemons older than the hub's route need it | `cmd/nova/visuals.go` |
 | `app/svg/system` | SVGs have no text on Linux and Windows | Only Core Text is ported; Pango and DirectWrite are not | MyGo's `internal/text` |
 
