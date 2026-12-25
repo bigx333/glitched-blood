@@ -112,7 +112,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Repeat:** On a new branch: `git.push` with `"setUpstream":true` and no branch. It runs `git push -u -- origin` (`Push` in `internal/daemon/runtime/git/repo.go`), which git refuses without a branch name.
 - **Scenario:** `bugs/12-push-new-branch` in `conformance/`
 - **Test:** "push, upstream and ahead/behind against a local bare remote" in `app/git/repo_tests.blood`
-- **Status:** ac1ab4f
+- **Status:** ac1ab4f, b95b8a3
 
 ### 13. A required credential can be empty
 - **Where:** `RespondRequest`, at `internal/daemon/orchestrator/engine.go:1644`, looks only at the values that were sent, never at `existing.EnvFields`. The cards don't check either: `saveEnv` at `internal/ui/thread/takeovers.go:902`, and the values at `internal/ui/mobile/chat.go:1986`.
