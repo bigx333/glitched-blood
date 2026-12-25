@@ -695,6 +695,14 @@ def alerts(a):
     a.click("Stop", exact=True)
 
 
+def enough_memory():
+    """Waits while the Mac is short of memory: a build beside the VM can take 18 GB."""
+    free = lambda: int(re.search(r"(\d+)%", subprocess.run(["memory_pressure", "-Q"], capture_output=True, text=True).stdout)[1])
+    if free() >= 15: return
+    print(f"   waiting, {free()} % of the Mac's memory is free", flush=True)
+    while free() < 20: time.sleep(5)
+
+
 def main():
     args, fakes, pictures = sys.argv[1:], "", f"/tmp/nova-port/control/vm-{time.strftime('%H%M%S')}"
     if not args or args[0] in ("-h", "--help"): print(__doc__); print("\nParts:", " ".join(PARTS)); return 2
@@ -714,6 +722,7 @@ def main():
         if bundle != "-": ready(os.path.realpath(bundle))
         else: vm("put", AREA, machine.HERE + "/vmsetup.sh"); machine.hand_is_new()
         for name in args or PARTS:
+            enough_memory()
             a, t = App(pictures), time.time()
             a.name = name
             print(f"== {name} {time.strftime('%T')}", flush=True)
