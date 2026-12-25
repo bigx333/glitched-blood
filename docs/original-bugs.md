@@ -48,20 +48,22 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 ## Command line and daemon
 
 ### 5. A missing token file is ignored
-- **Where:** `cmd/nova/cli.go:175`, `cmd/novad/main.go:184`; `ReadRemoteTokenWithEnv` in `internal/daemon/lifecycle/tokens.go:308`.
+- **Where:** `cmd/nova/cli.go:178` and `cmd/novad/main.go:185`, which both let `os.ErrNotExist` pass. `ReadRemoteTokenWithEnv` (`internal/daemon/lifecycle/tokens.go:308`) gives that error for a missing file and for "nothing configured" alike.
 - **What happens:** `--remote-token-file` with a wrong path starts the daemon without remote access and says nothing, because "file not found" is treated like "nothing configured".
-- **Fix:** ignore `ErrNotExist` only when no file was named.
+- **Fix:** in both places, let it pass only without a file name: `errors.Is(tokErr, os.ErrNotExist) && strings.TrimSpace(remoteTokenFile) == ""`. The message is then `read remote token: open /no/such/file: no such file or directory`, exit 1. The variable doesn't stand in for the file.
 - **Repeat:** `novad daemon --remote-token-file /no/such/file`: it starts and listens. An empty file is refused, and a variable that isn't set is no error, which is right.
 - **Scenario:** `bugs/05-missing-token-file` in `conformance/`
-- **Status:** open
+- **Test:** "daemon: a token file that was named has to be there" in `app/novad/cli/commands_tests.blood`
+- **Status:** 5a11fba
 
 ### 6. Stopping the daemon can kill another program, or cut its shutdown short
-- **Where:** `Stop` at `internal/daemon/lifecycle/manager.go:473`, `resolveTargetPID` at `:750`.
-- **What happens:** (a) when nobody holds the lock, the PID comes from an old `daemon.json`. That number may belong to another program by now, which gets SIGTERM and then SIGKILL. (b) A daemon still shutting down in an orderly way is killed. `stop` first asks for it with `POST /api/shutdown`, whose `OnShutdown` calls `stopSignals()` (`cmd/novad/main.go:262`, `cmd/nova/cli.go:225`). So the SIGTERM that `stop` sends next is no longer caught and ends the daemon at once. A daemon that does catch it gets SIGKILL after 5 seconds, though it allows itself 10.
-- **Fix:** (a) use a PID only while the daemon's lock is held, or after checking that it is a Nova daemon with this data folder. (b) Wait longer while it answers that it is shutting down.
+- **Where:** `Stop` at `internal/daemon/lifecycle/manager.go:473`, `resolveTargetPID` at `:750`, `tryHTTPShutdown` at `:727`; `OnShutdown` at `cmd/novad/main.go:262` and `cmd/nova/cli.go:225`.
+- **What happens:** (a) When nobody holds the lock, the PID comes from an old `daemon.json`. That number may belong to another program by now, which gets SIGTERM and then SIGKILL. (b) A daemon still shutting down in an orderly way is killed. `stop` first asks for it with `POST /api/shutdown`, whose `OnShutdown` calls `stopSignals()`. So the SIGTERM that `stop` sends next is no longer caught and ends the daemon at once: one of three plain stops of an idle daemon ended that way (exit 143) and left the `daemon.json` that (a) needs. A daemon that does catch it gets SIGKILL after 5 seconds, though it allows itself 10.
+- **Fix:** (a) Without a held lock there is no daemon: drop the fallback to `daemon.json`, and keep `m.lastPID` only for a child that hasn't been waited for. With a held lock, the number in `daemon.lock` can still be old for a moment, so check before each signal that the process has that file open (`lsof -a -p PID -- daemon.lock` on macOS, the links in `/proc/PID/fd` on Linux). Use the address in `daemon.json` only if its PID is that process. (b) Send no signal once `/api/shutdown` has answered 200, or `/healthz` says `ready: false` or refuses connections. Send SIGKILL only after the grace period, and only if the daemon still says it's ready, or never agreed and doesn't answer. Otherwise wait, 60 seconds in the port, then report the PID and leave it alone. In the daemon, `OnShutdown` should cancel a context of its own instead of calling `stopSignals()`, so that older `stop`s do no harm either. When the app stops the daemon as it closes, it shouldn't wait for the end.
 - **Repeat:** (a) Kill a daemon with SIGKILL, put the PID of a program of your own (`sleep 60`) into its `daemon.json`, then `novad stop`: the program gets SIGTERM. (b) Start an upload to `/api/attachments` that never ends, then `novad stop`: the daemon dies of the signal and leaves `daemon.json` behind.
 - **Scenario:** `bugs/06-stop-a-stranger` and `bugs/06-stop-too-soon` in `conformance/`
-- **Status:** open
+- **Test:** in `app/lifecycle/manager_tests.blood`: "another program that has the daemon's old number is left alone", "a daemon that shuts down slowly gets to its end, asked or signalled", "a daemon that hangs is killed, but not one that agreed to shut down". By hand, the port's `novad stop` also ended the original's daemon: in order, and frozen with SIGSTOP.
+- **Status:** 4bd8a9d. A daemon that agrees to shut down and then hangs for good isn't killed: `stop` fails after a minute and names the PID.
 
 ## Threads
 
@@ -104,25 +106,31 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 ## Other calls
 
 ### 12. `git.push` fails on a new branch
-- **Where:** `git.push` with `setUpstream` but no branch.
-- **What happens:** it fails instead of pushing the current branch.
+- **Where:** `Push` at `internal/daemon/runtime/git/repo.go:389`: `-u` at `:399`, the branch at `:402`.
+- **What happens:** with `setUpstream` and no branch it runs `git push -u -- origin`. A new branch has no upstream yet, so git refuses instead of pushing the current branch.
+- **Fix:** with `setUpstream` and a blank branch, take the name from `git symbolic-ref --short HEAD` and push that. Without a branch checked out, say so. Without `setUpstream` nothing changes: git's configuration decides.
 - **Repeat:** On a new branch: `git.push` with `"setUpstream":true` and no branch. It runs `git push -u -- origin` (`Push` in `internal/daemon/runtime/git/repo.go`), which git refuses without a branch name.
 - **Scenario:** `bugs/12-push-new-branch` in `conformance/`
-- **Status:** open
+- **Test:** "push, upstream and ahead/behind against a local bare remote" in `app/git/repo_tests.blood`
+- **Status:** ac1ab4f
 
 ### 13. A required credential can be empty
-- **Where:** submitting a credential request.
-- **What happens:** an empty value is accepted for a field that is required.
+- **Where:** `RespondRequest`, at `internal/daemon/orchestrator/engine.go:1644`, looks only at the values that were sent, never at `existing.EnvFields`. The cards don't check either: `saveEnv` at `internal/ui/thread/takeovers.go:902`, and the values at `internal/ui/mobile/chat.go:1986`.
+- **What happens:** an empty value, only spaces, or none at all is accepted for a field that is required. The agent is told that the credential was saved.
+- **Fix:** before anything is stored, refuse with `ErrInvalidInput` when a field with `Required` has no value or only white space, unless the decision is a refusal, `later` or `dismiss`. The request then goes on waiting. Values are stored as typed, not trimmed. On the cards, disable both Save buttons until every required field has a value: they show the request as settled before the hub has answered.
 - **Repeat:** `request.create` with kind `env_request` and a field with `"required":true`, then `request.resolve` with `"envValues":{}`, with an empty text or with blanks: all three resolve it.
 - **Scenario:** `bugs/13-empty-credential` in `conformance/`
-- **Status:** open
+- **Test:** "requests: a credential that is required can't be left empty" in `app/orchestrator/crew_tests.blood`; for the card, "variables can't be saved while a required one is empty" in `app/ui/composer/request_tests.blood`
+- **Status:** bc0261c
 
 ### 14. A new automation may come back without its next run
-- **Where:** `internal/daemon/server/handlers_features.go:253`, `Reload` and then `GetAutomation`.
-- **What happens:** just after the daemon's start the answer can lack the time of the next run.
+- **Where:** `Reload` at `internal/daemon/orchestrator/scheduler.go:126`, which returns at `:135` while the scheduler hasn't started; `internal/daemon/server/server.go:815` starts it after the server has begun to answer. The calls are at `internal/daemon/server/handlers_features.go:256` (create), `:302` (update) and `:333` (toggle).
+- **What happens:** just after the daemon's start the answer can lack the time of the next run. The scheduler's start fills it in later, without telling clients.
+- **Fix:** start the scheduler before the server serves, or let `Reload` work out and store `next_run_at` also when it isn't started, from the parsed schedule instead of `s.cron.Entry`. The port does the second, and writes only if the automation still has the schedule that was read. It had a second gap that Go's mutex rules out: two reloads at once.
 - **Repeat:** Create an automation in the first milliseconds after the start: the server answers before `s.scheduler.Start` (`internal/daemon/server/server.go:815`), and `Reload` does nothing until then. The preferences are read in between, so a very long text in them makes the gap wide enough to hit every time.
 - **Scenario:** `bugs/14-next-run-missing` in `conformance/`
-- **Status:** open
+- **Test:** "automations: they are checked, planned and run by hand in a thread of their own" in `app/orchestrator/crew_tests.blood`, and "automations: permissions, schedule and runs" in `app/store/automations_tests.blood`
+- **Status:** 1f53fd7
 
 ## App
 
