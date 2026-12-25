@@ -626,3 +626,11 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Repeat:** five messages with the same `created_at`, then `message.list` with a limit of 2 and with `beforeId`.
 - **Test:** "messages: pages lose none of several from the same moment" in `app/store/messages_tests.blood`.
 - **Status:** 9391d39
+
+### 71. A thread doesn't go on after its limit if the machine slept through it
+- **Where:** `limitResumeTarget` in `internal/daemon/server/handlers_ratelimits.go:211`, which `evaluateLimitResume` asks three seconds after the turn failed.
+- **What happens:** it asks which limit holds now. If the Mac falls asleep in those seconds and wakes up when the limit is over, none does. So nothing is planned, and the thread stays stopped, though the setting says that it goes on by itself.
+- **Fix:** if no limit holds any more, look for one of the account's windows that ended after the run did, and go on right away.
+- **Repeat:** as in the test, by moving the daemon's clock past the reset as soon as the turn has failed.
+- **Test:** "daemon: a thread goes on though the machine slept when its limit was reached" in `app/server/limit_tests.blood`.
+- **Status:** 9de5747

@@ -14,7 +14,26 @@ Found since, by the tests written after it and by going on reading, and fixed: a
 
 - The comparison of the two daemons (`conformance/`) covers all 285 methods, 19 routes, 41 CLI commands and 85 MCP tools. In the run for this audit 2 of its entries differed, both only in the words of an error: an invalid regular expression without `rg`, and a request to the pool's relay that is no WebSocket. The 12 CLI commands of `nova` itself weren't part of that run, and the event of an available CLI update isn't covered by any.
 - Of the list that `tools/audit` makes, every missing text was looked at. The functions with neither a text nor a namesake, some 1,300, were skimmed, those of `internal/daemon/server` and `cmd/nova` with more care. For most that means finding where a function went, not reading both sides line by line.
-- Read against each other in full: `internal/daemon/orchestrator`, half of `internal/daemon/store`, `internal/daemon/accountpool`, `internal/daemon/hosts`, `internal/daemon/server`, in `internal/daemon/sandbox` Boat with its sign-in, Docker and setting up `novad`, and in `internal/daemon/runtime/git` all but `rift_install.go`, `github_repos.go` and `sandbox_creds.go`; of `internal/daemon/provider` the registry, the models and what the drivers share; `internal/daemon/runtime/workspace`; `internal/daemon/mcp`; `internal/client`; `cmd/nova` without the phone app. Still only skimmed: the rest of `store`, `runtime/git` and `provider`, and what isn't named here. A fault in the logic of those, with every text in place, would only show in the comparison or the tests.
+- Read against each other in full: `internal/daemon/orchestrator`, `store`, `provider`, `runtime/git`, `runtime/workspace`, `accountpool`, `hosts`, `server` and `mcp`; in `internal/daemon/sandbox` Boat with its sign-in, Docker and setting up `novad`; `internal/client`; `cmd/nova` without the phone app. What that found is in `docs/original-bugs.md`. The rest is only skimmed, and a fault in its logic, with every text in place, would only show in the comparison or the tests. The first five can do the most harm:
+
+  | Package | Lines | What it does |
+  |---|---|---|
+  | `internal/daemon/lifecycle` | 1,770 | The daemon's lock, its start and stop, tokens and the token proofs, paths, the host's ID. Bugs 5 and 6 are from here |
+  | `internal/daemon/secrets` | 964 | The folder of credentials for each thread, `.env` files, and hiding secrets in texts. Bug 37 was found from the engine's side |
+  | `internal/daemon/skills` | 1,592 | Finds skills, installs and updates them from repositories, and lays them out for a run. It deletes folders and follows links |
+  | `internal/daemon/runtime/pty` | 1,534 | The shells of the terminal pane: starting, output kept for later, size, end |
+  | `internal/daemon/sandbox`, the rest | 1,598 | `adapter.go`, `registry.go`, `secrets.go`, `progress.go`: which providers there are and their stored sign-ins |
+  | `internal/daemon/cliupdate` | 904 | Whether Claude Code, Codex or Antigravity has a newer version, how it was installed, and running its updater |
+  | `internal/browsermcp` | 864 | The browser's tools for agents: the socket between app and helper, and who may use it |
+  | `internal/visual` | 3,230 | Checks what an agent wants to show: pictures, HTML and widgets |
+  | `internal/webtarget` | 402 | Finds and names the elements of a page for agents, and acts on them |
+  | `internal/annotate` | 769 | Marks that the user makes on a page, and the picture cut to them |
+  | `internal/protocol` | 6,594 | Types and method names, mostly without logic. The comparison covers nearly all of it |
+  | `internal/poolcli` | 855 | The command `pool` of `nova` and `novad` |
+  | `internal/exteditor` | 152 | Which code editors are installed, and the command to open one |
+  | `internal/browse`, with `sysweb` | 344 | What the browser pane asks of an engine, and the system's own web view |
+  | `internal/browse/conformance` | 1,319 | Tests for such an engine |
+  | `cmd/novad` | 609 | The command line of `novad`; shares most of it with `cmd/nova` |
 - Every use of `context.WithoutCancel` in the original was looked up here, since a cancelled task of ours can't send a request any more, except in a `defer`. That found two of the faults above.
 
 ## How to repeat it
