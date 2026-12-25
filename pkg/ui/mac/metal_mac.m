@@ -6549,7 +6549,7 @@ uint64_t ui_metal_render_frame(
             }
             target_tex = m->offscreen_tex;
         } else {
-            m->layer.presentsWithTransaction = sync_transaction ? YES : NO;
+            layer_transaction(m->layer, sync_transaction);
             drawable = take_drawable(m, m->gate);
             if (!drawable) {
                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);
@@ -6561,7 +6561,7 @@ uint64_t ui_metal_render_frame(
                 // to clear previously drawn content so stale pixels never freeze if clipped away.
                 // Never fall back to the base layer underneath sibling NSViews when nextDrawable returns nil.
                 if (has_overlay || m->overlay_dirty) {
-                    m->overlay_layer.presentsWithTransaction = sync_transaction ? YES : NO;
+                    layer_transaction(m->overlay_layer, sync_transaction);
                     uint64_t t_ov0 = tracing ? now_ns(m) : 0uLL;
                     m->overlay_gate = drawable_gate(m, m->overlay_gate, m->overlay_layer);
                     ov_drawable = take_drawable(m, m->overlay_gate);

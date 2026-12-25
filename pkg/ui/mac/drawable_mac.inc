@@ -75,6 +75,9 @@ static void frame_owed(UiDrawableGate *g) {
     });
 }
 
+// Whether this Mac's displays say when they showed a frame; a virtual one may give 0 for every frame.
+static atomic_bool g_times_told;
+
 // Follows a frame handed to the GPU, `serial` of its window. It's owed when the GPU fails it, or when the
 // window server lets the last one go without showing it; one before the last doesn't matter.
 static void frame_follow(UiDrawableGate *g, id<MTLCommandBuffer> cb, id<CAMetalDrawable> d, uint64_t serial) {
@@ -85,9 +88,15 @@ static void frame_follow(UiDrawableGate *g, id<MTLCommandBuffer> cb, id<CAMetalD
     }];
     [d addPresentedHandler:^(id<MTLDrawable> shown) {
         if (atomic_load(&g->last) != serial) return;
-        if (shown.presentedTime > 0.0) atomic_store(&g->misses, 0u);
+        if (shown.presentedTime > 0.0) atomic_store(&g_times_told, true);
+        if (shown.presentedTime > 0.0 || !atomic_load(&g_times_told)) atomic_store(&g->misses, 0u);
         else if (atomic_load(&g->misses) < 8u) frame_owed(g); // A window off every screen never shows one.
     }];
+}
+
+// Changes the layer only when it must, as a drawable may be on its way from it.
+static void layer_transaction(CAMetalLayer *layer, bool with) {
+    if (layer.presentsWithTransaction != (BOOL)with) layer.presentsWithTransaction = with;
 }
 
 static id<CAMetalDrawable> take_drawable(UiMetal *m, UiDrawableGate *g) {

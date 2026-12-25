@@ -5,6 +5,8 @@
 #endif
 #import <Cocoa/Cocoa.h>
 #import <Carbon/Carbon.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 #include <math.h>
 #include <objc/message.h>
 #include <stdatomic.h>
@@ -158,8 +160,8 @@ static bool check_text_style(void) {
     uint64_t stops[2] = { 0, 13 };
     float xs[2] = { 0 };
     CHECK(blood_ui_field_offsets(host, (const uint8_t *)"Pull requests", 13, 20.0f, tight, stops, 2, xs, 2) == 2u, "offsets");
-    // CoreText puts the last caret at the ink, before the last glyph's own spacing.
-    CHECK(fabsf(xs[1] - tracked - 0.5f) < 0.02f, "field end %.3f", xs[1]);
+    // CoreText puts the last caret at the ink, before the last glyph's own spacing; on macOS 14, after it.
+    CHECK(fabsf(xs[1] - tracked - 0.5f) < 0.02f || fabsf(xs[1] - tracked) < 0.02f, "field end %.3f of %.3f", xs[1], tracked);
 
     // Tight text keeps the ink of its last glyph: as many inked columns as the same letters loose.
     static uint8_t px[600 * 400 * 4];
@@ -364,6 +366,22 @@ static bool check_app(const char *self_path) {
         [NSApp postEvent:key atStart:NO];
         drain(host);
         CHECK(next_app_event(1, &ev) && strcmp(ev.text[0], i ? "file.reopen" : "file.new") == 0, "picked %s", ev.text[0]);
+    }
+
+    // A click on an item of the Edit menu is its key, for the fields the engine draws.
+    NSMenu *edit = NSApp.mainMenu.itemArray[2].submenu;
+    CHECK([[edit itemWithTitle:@"Speech"].submenu.itemArray[1].title isEqualToString:@"Stop Speaking"], "speech");
+    const struct { SEL act; int key; uint32_t mods; } picks[] = {
+        { @selector(paste:), 'v', 1u }, { @selector(pasteAsPlainText:), 'v', 1u }, { @selector(delete:), 127, 0u }, { @selector(redo:), 'z', 3u },
+    };
+    for (size_t i = 0; i < sizeof(picks) / sizeof(picks[0]); i++) {
+        CHECK([edit indexOfItemWithTarget:nil andAction:picks[i].act] >= 0, "no %s", sel_getName(picks[i].act));
+        drain(host);
+        [NSApp sendAction:picks[i].act to:mv from:nil];
+        HostEvent evs[8];
+        uint64_t told = blood_ui_poll(host, 20, evs, 8), at_key = 0;
+        while (at_key < told && evs[at_key].kind != 7u) at_key++;
+        CHECK(at_key < told && evs[at_key].a == picks[i].key && evs[at_key].mods == picks[i].mods, "%s gave %d", sel_getName(picks[i].act), at_key < told ? evs[at_key].a : 0);
     }
 
     [(id<NSApplicationDelegate>)NSApp.delegate application:NSApp openURLs:@[[NSURL URLWithString:@"nova://thread/42"]]];
@@ -574,6 +592,32 @@ static bool resize_real(int ms) {
     return true;
 }
 
+// A text field of the app's own, as VoiceOver asks for it: byte places become UTF-16 ones.
+static bool check_own_text(void) {
+    uint64_t host = open_hidden(200, 100);
+    CHECK(host != 0u, "open");
+    static const char text[] = "Message" "h\u00e9 \U0001F600\nyou";
+    UiA11yNode n = { .id = 7, .w = 100, .h = 20, .label_len = 7, .value_at = 7, .value_len = 12, .pos_in_set = 3, .set_size = 8, .role = UI_A11Y_ROLE_TEXT_FIELD, .reserved = 3 };
+    CHECK(blood_ui_a11y_update(host, &n, 1, NULL, 0, (const uint8_t *)text, sizeof(text) - 1, 0, 0) == 1u, "update");
+    id el = nil;
+    for (id c in metal_view_of(host).accessibilityChildren) if ([[c accessibilityLabel] isEqualToString:@"Message"]) el = c;
+    CHECK(el != nil, "not found");
+    CHECK([[el accessibilityRole] isEqualToString:NSAccessibilityTextAreaRole], "role %s", [[el accessibilityRole] UTF8String]);
+    CHECK([[el accessibilityValue] isEqualToString:@"h\u00e9 \U0001F600\nyou"] && [el accessibilityNumberOfCharacters] == 9, "value %s", [[el accessibilityValue] UTF8String]);
+    NSRange r = [el accessibilitySelectedTextRange];
+    CHECK(r.location == 2 && r.length == 3 && [[el accessibilitySelectedText] isEqualToString:@" \U0001F600"], "selection %lu, %lu", r.location, r.length);
+    CHECK([[el accessibilityStringForRange:NSMakeRange(6, 99)] isEqualToString:@"you"], "string for range");
+    CHECK([el accessibilityLineForIndex:7] == 1 && NSEqualRanges([el accessibilityRangeForLine:1], NSMakeRange(6, 3)), "lines");
+    // Empty, it's still found, with the caret at its start.
+    n.value_len = n.pos_in_set = n.set_size = 0;
+    n.reserved = 1;
+    CHECK(blood_ui_a11y_update(host, &n, 1, NULL, 0, (const uint8_t *)text, sizeof(text) - 1, 0, 0) == 1u, "update");
+    CHECK([[el accessibilityRole] isEqualToString:NSAccessibilityTextFieldRole] && [el accessibilitySelectedTextRange].location == 0, "empty");
+    blood_ui_close(host);
+    printf("own_text=ok ");
+    return true;
+}
+
 static double now_s(void) { return CACurrentMediaTime(); }
 
 // Draws one red quad with ticks asked for; answers how long that took.
@@ -600,13 +644,17 @@ static void hear(uint64_t host, double secs, int *ticks, int *sizes) {
     }
 }
 
+static bool g_overlay; // Whether part of it lies in the overlay.
+
 // The same with nothing left to move.
 static double present_still(uint64_t host) {
-    QuadInst q;
-    memset(&q, 0, sizeof(q));
-    q.rect = (blood_f32x4){ 0.0f, 0.0f, 400.0f, 300.0f };
+    QuadInst q[2];
+    memset(q, 0, sizeof(q));
+    q[0].rect = (blood_f32x4){ 0.0f, 0.0f, 400.0f, 300.0f };
+    q[1].rect = (blood_f32x4){ 10.0f, 10.0f, 100.0f, 100.0f };
+    q[1].flags = UI_FLAG_OVERLAY;
     double t = now_s();
-    (void)blood_ui_present_frame(host, &q, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 6uLL, 0);
+    (void)blood_ui_present_frame(host, q, g_overlay ? 2 : 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 6uLL, 0);
     return now_s() - t;
 }
 
@@ -624,9 +672,14 @@ static int hear_out(uint64_t host) {
 }
 
 static double g_drawable_delay;
+static _Atomic int g_refuse_overlay;
 static atomic_int g_refusals, g_drawables; // How many are still refused, and how many were given.
 static id slow_drawable(id self, SEL cmd) {
     if (g_drawable_delay > 0.0) usleep((useconds_t)(g_drawable_delay * 1e6));
+    if (g_refuse_overlay > 0 && strcmp(object_getClassName(self), "SlowOverlay") == 0) {
+        g_refuse_overlay--;
+        return nil;
+    }
     if (atomic_load(&g_refusals) > 0) {
         atomic_fetch_sub(&g_refusals, 1);
         return nil;
@@ -636,6 +689,17 @@ static id slow_drawable(id self, SEL cmd) {
     if (d) atomic_fetch_add(&g_drawables, 1);
     return d;
 }
+// Stands in for a GPU that fails: the next command buffers say they ended in an error.
+static atomic_int g_failures;
+static IMP g_real_status;
+static MTLCommandBufferStatus failed_status(id self, SEL cmd) {
+    if (atomic_load(&g_failures) > 0) {
+        atomic_fetch_sub(&g_failures, 1);
+        return MTLCommandBufferStatusError;
+    }
+    return ((MTLCommandBufferStatus (*)(id, SEL))g_real_status)(self, cmd);
+}
+
 static bool g_seen = true;
 static NSWindowOcclusionState seen_state(id self, SEL cmd) { (void)self; (void)cmd; return g_seen ? NSWindowOcclusionStateVisible : 0; }
 
@@ -644,9 +708,9 @@ static void tell_seen(NSWindow *win, bool seen) {
     [win.delegate windowDidChangeOcclusionState:[NSNotification notificationWithName:NSWindowDidChangeOcclusionStateNotification object:win]];
 }
 
-static void slow_down(CALayer *layer) {
+static void slow_down(CALayer *layer, const char *name) {
     SEL sel = @selector(nextDrawable);
-    Class c = objc_allocateClassPair(object_getClass(layer), "SlowLayer", 0);
+    Class c = objc_allocateClassPair(object_getClass(layer), name, 0);
     class_addMethod(c, sel, (IMP)slow_drawable, method_getTypeEncoding(class_getInstanceMethod(object_getClass(layer), sel)));
     objc_registerClassPair(c);
     object_setClass(layer, c);
@@ -667,14 +731,46 @@ static bool check_cover(void) {
     (void)present_red(host);
     hear(host, 0.1, &ticks, &sizes);
 
-    slow_down(metal_view_of(host).layer);
+    slow_down(metal_view_of(host).layer, "SlowLayer");
+    // One that comes late: frames are skipped, not waited for, and asked for again once it's there.
+    (void)hear_out(host);
+    atomic_store(&g_drawables, 0);
     g_drawable_delay = 0.6;
-    double first = present_red(host), second = present_red(host);
+    double first = present_still(host), second = present_still(host);
     CHECK(first < 0.3 && second < 0.3, "waited %.3f and %.3f s", first, second);
     g_drawable_delay = 0.0;
-    hear(host, 1.0, &ticks, &sizes);
-    CHECK(sizes >= 1, "no frame asked for when the drawable came");
-    CHECK(present_red(host) < 0.3, "slow after that");
+    (void)hear_out(host);
+    CHECK(atomic_load(&g_drawables) >= 1, "nothing drawn once it came");
+
+    // A frame is asked for again too after a command buffer the GPU fails. The renderer asks twice for the status, and frame_follow once.
+    id<MTLDevice> dev = ((CAMetalLayer *)metal_view_of(host).layer).device;
+    Class cb = object_getClass([[dev newCommandQueue] commandBuffer]);
+    Method status = class_getInstanceMethod(cb, @selector(status));
+    g_real_status = method_getImplementation(status);
+    (void)class_replaceMethod(cb, @selector(status), (IMP)failed_status, method_getTypeEncoding(status));
+    (void)hear_out(host);
+    atomic_store(&g_failures, 3);
+    (void)present_still(host);
+    int again = hear_out(host);
+    CHECK(again >= 1 && again < 40 && atomic_load(&g_failures) == 0, "failed by the GPU: %d asks, %d left", again, atomic_load(&g_failures));
+    (void)class_replaceMethod(cb, @selector(status), g_real_status, method_getTypeEncoding(status));
+
+    // And for the layer above other views, whose drawable is its own.
+    NSView *above = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 50, 50)];
+    [win.contentView addSubview:above];
+    g_overlay = true;
+    (void)present_still(host);
+    CALayer *over = nil;
+    for (NSView *v in win.contentView.subviews) if ([NSStringFromClass(v.class) isEqualToString:@"UiOverlayMetalView"]) over = v.layer;
+    CHECK(over != nil, "no overlay view");
+    slow_down(over, "SlowOverlay");
+    (void)hear_out(host);
+    g_refuse_overlay = 2;
+    (void)present_still(host);
+    again = hear_out(host);
+    CHECK(again >= 1 && again < 40 && g_refuse_overlay == 0, "overlay refused: %d asks, %d left", again, g_refuse_overlay);
+    g_overlay = false;
+    [above removeFromSuperview];
 
     // The last frame of an animation: whatever keeps it from the screen, others are asked for until one
     // gets there, and then no more.
@@ -746,6 +842,92 @@ static bool cover_real(double secs) {
     return true;
 }
 
+// nova_smoke --watch SECONDS: an ordinary window that draws all the time and says each second how that went,
+// to be minimised, covered, moved to another space or pointed at by hand. A click gives the pointer its
+// next shape, and keys are named, so Back and Forward can be tried.
+static bool watch(int secs) {
+    uint64_t host = blood_ui_open(400, 300, (const uint8_t *)"nova-watch", 10, UI_WINDOW_STANDARD);
+    CHECK(host != 0u, "open");
+    NSWindow *win = window_of(host);
+    uint32_t shape = 0;
+    (void)present_red(host);
+    for (int at = 0; at < secs; at++) {
+        int ticks = 0, sizes = 0, frames = 0;
+        double worst = 0.0;
+        for (double end = now_s() + 1.0; now_s() < end;) {
+            HostEvent evs[32];
+            uint64_t n = blood_ui_poll(host, 4, evs, 32);
+            bool draw = false;
+            for (uint64_t i = 0; i < n; i++) {
+                if (evs[i].kind == 1u) { ticks++; draw = true; }
+                if (evs[i].kind == 2u) { sizes++; draw = true; }
+                if (evs[i].kind == 7u) { printf("key %x mods %x\n", (unsigned)evs[i].a, evs[i].mods); }
+                if (evs[i].kind == 4u) { shape = (shape + 1u) % 9u; (void)blood_ui_set_cursor(host, shape); printf("shape %u\n", shape); }
+            }
+            if (!draw) continue;
+            worst = fmax(worst, present_red(host));
+            frames++;
+        }
+        printf("%d: seen=%d mini=%d ticks=%d asks=%d frames=%d worst=%.0f ms\n", at,
+               (win.occlusionState & NSWindowOcclusionStateVisible) != 0, win.isMiniaturized, ticks, sizes, frames, worst * 1000.0);
+        fflush(stdout);
+    }
+    blood_ui_close(host);
+    return true;
+}
+
+// The colour in the middle of the window as the screen shows it, from a picture taken by the system.
+static int seen_shade(NSWindow *win) {
+    char cmd[200], path[] = "/tmp/nova-ends.png";
+    NSRect f = win.frame;
+    const double top = NSScreen.screens[0].frame.size.height - NSMaxY(f);
+    snprintf(cmd, sizeof(cmd), "/usr/sbin/screencapture -x -R%d,%d,20,20 %s", (int)(NSMinX(f) + 200), (int)(top + 150), path);
+    if (system(cmd) != 0) return -1;
+    NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:[NSData dataWithContentsOfFile:@(path)]];
+    NSColor *c = [[rep colorAtX:rep.pixelsWide / 2 y:rep.pixelsHigh / 2] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    return (int)lround(c.greenComponent * 255.0);
+}
+
+// nova_smoke --ends N: an animation of half a second that ends N times, each time on another shade. After
+// each the screen must show the last one.
+static bool ends(int n) {
+    uint64_t host = blood_ui_open(400, 300, (const uint8_t *)"nova-ends", 9, UI_WINDOW_STANDARD);
+    CHECK(host != 0u, "open");
+    NSWindow *win = window_of(host);
+    int wrong = 0, frames = 0;
+    double worst = 0.0;
+    float now = 0.0f;
+    for (int k = 0; k < n; k++) {
+        const float goal = k % 2 ? 0.2f : 0.8f, from = now;
+        const double t0 = now_s();
+        bool moving = true;
+        for (double end = t0 + 0.9; now_s() < end;) {
+            HostEvent evs[32];
+            bool draw = now_s() - t0 < 0.02 && moving;
+            const uint64_t got = blood_ui_poll(host, 8, evs, 32);
+            for (uint64_t i = 0; i < got; i++) draw = draw || evs[i].kind == 1u || evs[i].kind == 2u;
+            if (!draw) continue;
+            const double p = fmin((now_s() - t0) / 0.5, 1.0);
+            now = from + (goal - from) * (float)p;
+            moving = p < 1.0;
+            QuadInst q;
+            memset(&q, 0, sizeof(q));
+            q.rect = (blood_f32x4){ 0.0f, 0.0f, 400.0f, 300.0f };
+            q.fill = (blood_f16x4){ (_Float16)0.0f, (_Float16)now, (_Float16)0.0f, (_Float16)1.0f };
+            const double t = now_s();
+            (void)blood_ui_present_frame(host, &q, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, (moving ? 1uLL : 0uLL) | 6uLL, 0);
+            worst = fmax(worst, now_s() - t);
+            frames++;
+        }
+        // Linear light in, sRGB on the screen; the VM's colours may be off by a little.
+        const int want = (int)lround((1.055 * pow(goal, 1.0 / 2.4) - 0.055) * 255.0), got = seen_shade(win);
+        if (abs(got - want) > 40) { wrong++; printf("%d: %d, not %d\n", k, got, want); fflush(stdout); }
+    }
+    printf("ends: %d of %d wrong, %d frames, worst %.0f ms\n", wrong, n, frames, worst * 1000.0);
+    blood_ui_close(host);
+    return wrong == 0;
+}
+
 static int second_instance(const char *name) {
     NSMutableData *args = [NSMutableData data];
     put_u32(args, 2);
@@ -771,12 +953,21 @@ int main(int argc, char **argv) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         if (argc == 2 && strcmp(argv[1], "--secure-exit") == 0) return secure_exit();
         if (argc >= 2 && strcmp(argv[1], "--resize") == 0) return resize_real(argc > 2 ? atoi(argv[2]) : 0) ? 0 : 1;
+        if (argc >= 2 && strcmp(argv[1], "--watch") == 0) {
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+            return watch(argc > 2 ? atoi(argv[2]) : 20) ? 0 : 1;
+        }
+        if (argc >= 2 && strcmp(argv[1], "--ends") == 0) {
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+            return ends(argc > 2 ? atoi(argv[2]) : 60) ? 0 : 1;
+        }
         if (argc >= 2 && strcmp(argv[1], "--cover") == 0) return cover_real(argc > 2 ? atof(argv[2]) : 2.0) ? 0 : 1;
         if (argc == 2 && strcmp(argv[1], "--secure-real") == 0) return secure_real();
         bool ok = check_pointer();
         ok = check_text_style() && ok;
         ok = check_app(argv[0]) && ok;
         ok = check_secure() && ok;
+        ok = check_own_text() && ok;
         ok = check_cover() && ok;
         printf("done=%d\n", ok);
         return ok ? 0 : 1;
