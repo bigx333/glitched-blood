@@ -81,7 +81,10 @@ export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0}
 # build ENTRY FILE: an optimised build, with its symbols.
 build() {
   say "building $1"
-  (cd "$source" && "$here/blood" build "$1" -o "$2") || die "$1 doesn't build"
+  (cd "$source" && "$here/blood" build "$1" -o "$2") 2>&1 | tee "$stage/build.log" || die "$1 doesn't build"
+  # A compiler store belongs to one folder of source. With another's, Blood builds that one, and only warns.
+  if grep -q 'using its checkout root' "$stage/build.log"; then die "BLOOD_DB is another folder's, whose source this would be; give $source one of its own"; fi
+  rm "$stage/build.log"
 }
 sign() { /usr/bin/codesign --force --sign "${NOVA_CODESIGN_IDENTITY:--}" "$@"; }
 
