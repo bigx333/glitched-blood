@@ -3,10 +3,12 @@
 # Options of `blood test` may follow a package: "app/git -k cancelled". LIVE="PATHS" takes those as they are on
 # disk, PATCH=FILE applies a patch, AGAIN=1 runs tests again that have passed.
 # Results go to build/linux/packages/<package>.txt as they come, so that a restart of the Mac costs one package.
+# Eleven test files of app/server that start a whole daemon can't be compiled here: the compiler needs more than
+# 6 GB for them (tried 25 Dec, one thread, one file). The conformance suite has to do for those.
 # The compiler's store stays in the volume nova-port-blood; remove it with docker volume rm nova-port-blood.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); root=$(cd "$here/../.." && pwd); out=$root/build/linux/packages
-[ $# -gt 0 ] || { sed -n '2,7p' "$0" >&2; exit 2; }
+[ $# -gt 0 ] || { sed -n '2,9p' "$0" >&2; exit 2; }
 mkdir -p "$out"; chmod 777 "$out"
 src=$(mktemp -d /tmp/linux-packages.XXXXXX); trap 'rm -rf "$src"' EXIT
 git -C "$root" archive HEAD | tar -xf - -C "$src"
