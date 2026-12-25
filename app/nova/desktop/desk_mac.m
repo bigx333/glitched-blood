@@ -83,6 +83,20 @@ double nova_desk_screen_height(void) {
     @autoreleasepool { return NSScreen.screens.count > 0 ? NSScreen.screens[0].frame.size.height : 0; }
 }
 
+// The room for windows, without the menu bar and the Dock, on the screen that holds a point, measured from the top
+// left as saved places are, or on the main one: the width in the upper half, the height in the lower. 0 without a
+// screen.
+uint64_t nova_desk_screen_room(double x, double y) {
+    @autoreleasepool {
+        if (NSScreen.screens.count == 0) return 0;
+        NSScreen *on = NSScreen.mainScreen ?: NSScreen.screens[0];
+        NSPoint at = NSMakePoint(x, NSScreen.screens[0].frame.size.height - y);
+        for (NSScreen *s in NSScreen.screens) if (NSPointInRect(at, s.frame)) on = s;
+        NSSize room = on.visibleFrame.size;
+        return (uint64_t)room.width << 32 | (uint64_t)room.height;
+    }
+}
+
 // Asks for a file, or with bit 0 of `kind` a folder, with bit 1 several files, with bit 2 an image.
 // The paths go to `out`, with a NUL between them; 0 when the user cancels.
 uint64_t nova_desk_pick(const uint8_t *title_p, uint64_t title_n, const uint8_t *button_p, uint64_t button_n, uint32_t kind, uint8_t *out, uint64_t cap) {

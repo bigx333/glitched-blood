@@ -7,6 +7,7 @@ void nova_desk_copy(const uint8_t *p, uint64_t n) { (void)p; (void)n; }
 uint32_t nova_desk_open(const uint8_t *p, uint64_t n, uint32_t is_path) { (void)p; (void)n; (void)is_path; return 0; }
 void nova_desk_reveal(const uint8_t *p, uint64_t n) { (void)p; (void)n; }
 double nova_desk_screen_height(void) { return 0; }
+uint64_t nova_desk_screen_room(double x, double y) { (void)x; (void)y; return 0; }
 uint64_t nova_desk_pick(const uint8_t *t, uint64_t tn, const uint8_t *b, uint64_t bn, uint32_t kind, uint8_t *out, uint64_t cap) {
     (void)t; (void)tn; (void)b; (void)bn; (void)kind; (void)out; (void)cap;
     return 0;
