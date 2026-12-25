@@ -225,14 +225,17 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** `window.open("file:///…")` in any page opens a tab that shows the file. WebKit stops links to files, but asks the app about `window.open`, also without a click. The tab belongs to the page's thread, so its agent can read the text with `browser_snapshot`, though its own tools open only http and https. A page can so hand an agent a file the agent may not read itself.
 - **Fix:** take only http and https (and `about:blank`) in `Opened`. The address field, which the user fills in, can go on taking files. Better still, have the agents' tools refuse a tab that isn't at http or https.
 - **Repeat:** Serve a page with `<script>window.open("file:///etc/hosts")</script>` on 127.0.0.1 and open it in a Browser pane: a second tab shows the file.
-- **Status:** open
+- **Learned:** the tab's own address isn't enough for the check, as it isn't told of `about:` and `data:` pages and a page can move between the check and the script. The port asks where the document is, as each script or picture starts and again as it answers. In a hostile page on macOS 14, WebKit itself stopped links to files, with a target or `download`, `location`, a redirect, a frame and `fetch`, and pages at `data:` and `blob:`.
+- **Test:** "a page can open windows on the web, and nowhere else", "the tools that take an address open only the web", "no tool looks at or acts on a tab off the web" and "a page that leaves the web while a tool runs shows nothing of where it went" in `app/browse/agent_tests.blood`
+- **Status:** c9661ed
 
 ### 26. A click tells an agent the addresses of other threads' tabs
 - **Where:** `internal/ui/panes/agent_browser.go:920`: `before` and `after` hold the tabs of all threads.
 - **What happens:** "The page opened tab N at …" also names tabs that the user or another agent opened while the click ran. Everywhere else a thread sees only its own. An address can hold a secret.
 - **Fix:** keep to the tabs of the caller's thread.
 - **Repeat:** With agents of two threads: one clicks a link whose page loads slowly, the other opens a tab meanwhile. The first is told of it.
-- **Status:** open
+- **Test:** "an action tells of the tabs its own page opened, not of others" in `app/browse/agent_tests.blood`
+- **Status:** d960566
 
 ### 27. Closing the window while agents run ends the app before it asks
 - **Where:** `cmd/nova/gui.go:867` (`OnClosed` cleans up) and `:548` (`OnBeforeQuit` asks), which MyGo calls in that order when the last window closes.
@@ -342,3 +345,11 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Repeat:** in Drive, save a file twice and look at Volume History.
 - **Test:** "the history has the newest version first, in whatever order the hub sends them" in `app/ui/drive/files_tests.blood`.
 - **Status:** ecf67cf
+
+### 41. A call of the browser's tools that names no thread reaches every tab
+- **Where:** `internal/ui/panes/agent_browser.go:398`, `:423` and `:541`; `internal/browsermcp/bridge.go:296`.
+- **What happens:** the daemon always starts `nova browser-mcp` with the agent's thread. Whoever starts it by hand without one, as an agent with a shell can, sees the titles and addresses of all threads' tabs, and can read and use those that no thread leases. Found by reading, not tried.
+- **Fix:** refuse calls without a thread. That leaves one way: the app takes the caller's word for which thread it is, so an agent with a shell can name another. Closing it needs a secret per thread, made by the daemon and known to the app.
+- **Repeat:** run `nova browser-mcp -dir <data folder>` and call `browser_tabs` with `{"action":"list"}`.
+- **Test:** "calls stay in their thread's tabs" in `app/browse/tabs_tests.blood`
+- **Status:** 80e556f for calls without a thread; naming another thread is open, also in the port
