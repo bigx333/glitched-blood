@@ -67,6 +67,9 @@ func ssh() {
 		fmt.Fprintln(os.Stderr, "ssh: connect to host fake port 22: Connection refused")
 		os.Exit(255)
 	}
+	if _, err := os.Stat(filepath.Join(root(), "slow-ssh")); err == nil {
+		time.Sleep(1500 * time.Millisecond)
+	}
 	c := exec.Command(filepath.Join(root(), "bin/git"), strings.TrimPrefix(verb, "git-"), filepath.Join(root(), "remotes", filepath.Clean("/"+strings.Trim(repo, "'/"))))
 	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := c.Run(); err != nil {

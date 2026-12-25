@@ -182,6 +182,33 @@ func (c *codexCLI) run(turn string, n int, prompt string) {
 		codexNote("item/completed", obj{"item": obj{"id": item + "-mcp", "type": "mcpToolCall", "server": "docs", "tool": "lookup", "status": "completed"}})
 		codexNote("item/completed", obj{"item": obj{"id": item + "-bad", "type": "commandExecution", "command": "false", "status": "failed", "exitCode": 1}})
 		say("Edited notes.txt.")
+	case strings.Contains(prompt, "[new-items]"):
+		// As newer releases write them: objects where there were texts.
+		ch := list{obj{"path": editNotes("codex"), "kind": obj{"type": "update", "move_path": nil}, "diff": "@@ -0,0 +1 @@\n+edited by codex\n"}}
+		codexNote("item/started", obj{"threadId": c.thread, "turnId": turn, "item": obj{"id": item + "-edit", "type": "fileChange", "changes": ch, "status": "inProgress"}})
+		codexNote("item/completed", obj{"threadId": c.thread, "turnId": turn, "item": obj{"id": item + "-edit", "type": "fileChange", "changes": ch, "status": "completed"}})
+		call := obj{"id": item + "-mcp", "type": "mcpToolCall", "server": "docs", "tool": "lookup", "arguments": obj{"q": 5}, "status": "inProgress"}
+		codexNote("item/started", obj{"threadId": c.thread, "turnId": turn, "item": call})
+		codexNote("item/completed", obj{"threadId": c.thread, "turnId": turn, "item": obj{"id": item + "-mcp", "type": "mcpToolCall", "server": "docs", "tool": "lookup", "arguments": obj{"q": 5}, "status": "failed", "error": obj{"message": "q must be a text"}}})
+		say("Edited and looked up.")
+	case strings.Contains(prompt, "[subagent]"):
+		// Its own subagents are further threads on the same connection.
+		say("Asking a helper. ")
+		codexNote("turn/started", obj{"threadId": "codex-child", "turn": obj{"id": "child-turn"}})
+		codexNote("item/agentMessage/delta", obj{"threadId": "codex-child", "turnId": "child-turn", "itemId": "child-item", "delta": "The helper speaks. "})
+		codexNote("turn/completed", obj{"threadId": "codex-child", "turn": obj{"id": "child-turn", "status": "completed"}})
+		time.Sleep(400 * time.Millisecond)
+		say("The helper is done, and so am I.")
+	case strings.Contains(prompt, "[takeback]"):
+		write(obj{"jsonrpc": "2.0", "id": "withdrawn", "method": "item/commandExecution/requestApproval", "params": obj{"threadId": c.thread, "turnId": turn, "itemId": item + "-cmd", "command": "rm -rf build", "reason": "Delete the build directory"}})
+		for !passed("asked") {
+			time.Sleep(10 * time.Millisecond)
+		}
+		codexNote("serverRequest/resolved", obj{"threadId": c.thread, "requestId": "withdrawn"})
+		for !passed("seen") {
+			time.Sleep(10 * time.Millisecond)
+		}
+		say("Went on without an answer.")
 	case strings.Contains(prompt, "[ask]"):
 		a := c.request("item/commandExecution/requestApproval", obj{"itemId": item + "-cmd", "command": "rm -rf build", "reason": "Delete the build directory"})
 		say(fmt.Sprintf("Decision: %v.", dig(a, "decision")))

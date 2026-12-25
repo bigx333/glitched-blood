@@ -597,5 +597,7 @@ func init() {
 // exitAndText runs the program under test and returns its exit code and output.
 func exitAndText(w *World, args ...string) M {
 	code, out, errText := w.Run(args...)
+	// nova and novad put their own name first.
+	errText = strings.TrimPrefix(strings.TrimPrefix(errText, "nova: "), "novad: ")
 	return M{"exit": code, "stdout": out, "stderr": errText}
 }

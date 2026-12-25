@@ -42,6 +42,9 @@ func mcpServer() {
 	readLines(func(m obj) {
 		if a := MCPAnswer(m, strings.TrimSpace(" "+os.Getenv("FAKE_SUFFIX"))); a != nil {
 			write(a)
+			if m["method"] == "tools/call" && has(os.Args, "--once") {
+				os.Exit(0)
+			}
 		}
 	})
 }

@@ -368,6 +368,9 @@ func newDocker() *fakeAPI {
 			}
 			switch parts[2] {
 			case "start":
+				if b["Config"].(M)["Image"] == "nostart:1" {
+					return 500, M{"message": "port is already allocated"}
+				}
 				b["State"] = M{"Status": "running"}
 				return 204, nil
 			case "stop":

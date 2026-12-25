@@ -363,6 +363,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** that an agent's button stays in its thread's workspace is checked when the button is made. When the user presses it, the path is resolved again but only compared with the daemon's own folder. An agent can put a link in the folder's place meanwhile, and the new agent works wherever it leads, with nothing on the button to show it. The port worked there before the fix.
 - **Fix:** the path that is kept was resolved when it was checked, so at the press it must still resolve to itself; else refuse, and say that the folder is no longer the one the button was made for. That needs nothing new in the database. The port also refuses a folder whose name ends in a space, which is trimmed on the way and then names another one.
 - **Repeat:** as an agent, make a button with `reply_action.create` for a folder of the project, put a link to a folder outside in its place, and press the button.
+- **Scenario:** `bugs/38-button-folder` in `conformance/`
 - **Test:** "daemon: a reply's button only leads to the folder it was made for" in `app/server/agent_path_tests.blood`.
 - **Status:** da5bf3a
 
@@ -371,6 +372,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** when the start or the look at the container after it fails, the call returns the error and the container stays, without a sandbox in Nova's list that would delete it. It costs no money, but keeps its disk.
 - **Fix:** delete the container on those two ways out, with `context.WithoutCancel`. Creating it should go on without the caller too, or a container that Docker makes while the caller leaves is never known.
 - **Repeat:** publish a port that is taken, or let a stand-in Docker answer `POST /containers/{id}/start` with 500.
+- **Scenario:** `bugs/39-container-left` in `conformance/`
 - **Test:** "Docker: a container that doesn't come up is deleted" in `app/sandbox/docker_tests.blood`.
 - **Status:** d87c5f8
 
@@ -418,6 +420,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** once a server's program has crashed or was killed, each call of its tools fails with "mcp stdio exited", until somebody probes it on the MCP page, changes its settings or restarts Nova. The same with a server over HTTP that was restarted: it answers 404 for the session it doesn't know, for ever, where MCP asks for a new session.
 - **Fix:** connect anew when the kept connection has ended. On a 404 with a session, start a new one and send the request again, once: the server has done nothing with it.
 - **Repeat:** add a server that is a program, use one of its tools, `kill` it, and use the tool again.
+- **Scenario:** `bugs/45-mcp-server-ended` in `conformance/`
 - **Test:** "stdio servers: calls overlap, and nothing is left running" and "HTTP servers: JSON or events, with a session" in `app/workspace/mcp_tests.blood`.
 - **Status:** fba0292
 
@@ -426,6 +429,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** deleting a link to a folder deletes the folder with all that is in it, and leaves the link, which now leads nowhere. Renaming a link moves the file it leads to. Only links within the workspace are affected; others are refused.
 - **Fix:** check the resolved path as now, but delete or move the entry itself: the resolved folder with the last name of the path.
 - **Repeat:** `ln -s src link` in a workspace, then `fs.delete` with `"path":"link"`: `src` is gone.
+- **Scenario:** `bugs/46-links` in `conformance/`
 - **Test:** "deleting or moving a link leaves alone what it leads to" in `app/workspace/files_tests.blood`.
 - **Status:** 2b73280
 
@@ -434,6 +438,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** `git worktree add` leaves the folder with the files it got to. The next thread of the same title finds a valid worktree there and works in it, with the missing files shown as deleted. `git clone` leaves its folder too, and the next attempt says that the destination already exists.
 - **Fix:** what a client asked for goes on when the client leaves. Where it is stopped all the same, remove the folder, the entry and the new branch with `context.WithoutCancel`.
 - **Repeat:** dismiss the launch of a thread in a new worktree of a large repository while it says "Creating git worktree", then launch one with the same title.
+- **Scenario:** `bugs/47-given-up-clone` in `conformance/`
 - **Test:** "a worktree whose making was cancelled leaves nothing, and can be made again" in `app/git/worktree_tests.blood`; "daemon: a thread nobody waits for any more is made to the end" and "daemon: a clone nobody waits for any more becomes a project" in `app/server/given_up_tests.blood`.
 - **Status:** 4a8cc08
 
@@ -442,6 +447,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** boat.dev takes the old refresh token out of use when it gives a new one. If the client that needed a sandbox leaves or runs out of time just then, the answer is lost and the old token stays stored. The next renewal is refused, Nova notes the sign-in as revoked, and the user has to sign in again.
 - **Fix:** ask with a context of its own, 15 seconds long, and store the answer whatever became of the caller. The same for signing out.
 - **Repeat:** with tokens about to end, call `sandbox.list` and close the connection while boat.dev answers. A slow stand-in for boat.dev makes the moment long enough.
+- **Scenario:** `bugs/48-boat-renewal` in `conformance/`
 - **Test:** "sign-in: what boat.dev has done is recorded, though the caller has gone" in `app/sandbox/oauth_tests.blood`.
 - **Status:** 5a43cb2
 
@@ -450,6 +456,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** the renewal stores the new tokens a moment after `sandbox.deleteCredentials` has said that they are gone.
 - **Fix:** delete under the same lock.
 - **Repeat:** as 48, with `sandbox.deleteCredentials` while boat.dev answers.
+- **Scenario:** `bugs/48-boat-renewal` in `conformance/`
 - **Test:** the same as for 48.
 - **Status:** 5a43cb2
 
@@ -458,6 +465,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** `nova daemon --listen … --remote-token-file …` while a daemon runs says that one is already running and ends, but has written tokens that the running one doesn't know. From then on the app, `nova status` and the agents' tools are refused, until the daemon is restarted. The app itself tells the user to give this command, when they want to make the machine a peer of a hub and the daemon listens on this machine only.
 - **Fix:** write the files once the lock is held.
 - **Repeat:** start a daemon, start a second one on the same `--data-dir` with `--remote-token-file`, then `nova pair --data-dir …`: unauthorized.
+- **Scenario:** `bugs/50-second-daemon` in `conformance/`
 - **Test:** "daemon: one that finds another running leaves the other's tokens alone" in `app/novad/cli/commands_tests.blood`.
 - **Status:** df87655
 
@@ -514,6 +522,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** a password with a `^` or a lone `%`, pasted into the address as it is, makes the address unreadable for Go. It is then shown whole in errors and progress, and isn't hidden in git's output either.
 - **Fix:** without a readable address, take what stands between `://` and the last `@` before the path as the credentials.
 - **Repeat:** clone `https://me:pa^ss@example.com/x.git`: the error has the password.
+- **Scenario:** `bugs/57-address-with-password` in `conformance/`
 - **Test:** "credentials are kept out of messages" in `app/git/creds_tests.blood`.
 - **Status:** 8f9ad6d
 
@@ -522,6 +531,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** no edit of Codex appears in the thread, so its files aren't listed either. An MCP call that fails stays "running" until the turn ends.
 - **Fix:** read both forms.
 - **Repeat:** a turn of Codex (0.160 or newer) that edits a file, and one that calls an MCP tool with wrong arguments.
+- **Scenario:** `bugs/58-codex-items` in `conformance/`
 - **Test:** "Codex: edits and failed calls are shown, and a subagent's turn isn't taken for the session's" in `app/provider/claude_tests.blood`.
 - **Status:** 54a8168
 
@@ -530,6 +540,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** Codex runs its own subagents as further threads over the same connection. Their text gets into the reply, and the end of the first one's turn counts as the end of the thread's, while Codex still works.
 - **Fix:** leave out what names another thread than the session's.
 - **Repeat:** ask Codex to have a subagent look something up.
+- **Scenario:** `bugs/59-codex-subagent` in `conformance/`
 - **Test:** the same as for 58.
 - **Status:** 54a8168
 
@@ -538,6 +549,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** when the agent takes a question back, for example because its time ran out, the card stays and the thread says that it waits. An answer goes nowhere.
 - **Fix:** close the request as cancelled, and let the thread go back to working if no other is open.
 - **Repeat:** a fake CLI that sends `control_request` and then `control_cancel_request` with the same `request_id`.
+- **Scenario:** `bugs/60-question-taken-back` in `conformance/`
 - **Test:** "a question Claude Code takes back is over, and a failure says why" in `app/provider/claude_tests.blood`; "own: a thread goes on when the agent no longer waits for an answer" in `app/orchestrator/own_tests.blood`.
 - **Status:** 54a8168
 
@@ -546,6 +558,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** the thread shows `error_during_execution` and no more.
 - **Fix:** show the lines of `errors` when `error` and `result` are empty.
 - **Repeat:** a fake CLI that ends with `{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found"]}`.
+- **Scenario:** `bugs/61-why-it-failed` in `conformance/`
 - **Test:** the first one of 60.
 - **Status:** 54a8168
 
@@ -554,6 +567,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** the agent knows nothing of what was said, and nobody is told.
 - **Fix:** compare the ID of the session that started with the one that was asked for, and hand over the history if it is another.
 - **Repeat:** delete a conversation in the CLI's folder, restart Nova and go on in its thread.
+- **Scenario:** `bugs/62-forgotten-conversation` in `conformance/`
 - **Test:** "basics: an agent that opens a new session instead of the old one is told the conversation" in `app/orchestrator/basics_tests.blood`.
 - **Status:** 54a8168
 
@@ -562,6 +576,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** (a) a session that goes on from another one starts with the messages of that one, under the same IDs. If both are imported, the second thread lacks them. (b) What Claude Code's subagents were told and said is imported as if the user and the agent had said it, and so are texts that Claude Code writes in the user's name ("Caveat: The messages below …"), also as the thread's title.
 - **Fix:** (a) give the messages and steps new IDs if one is taken. (b) Leave out lines with `isSidechain`, and texts of the user with `isMeta`.
 - **Repeat:** `claude --resume … --fork-session`, then import both.
+- **Scenario:** `bugs/63-imported-sessions` in `conformance/`
 - **Test:** "daemon: a session that goes on from another one is imported whole" in `app/server/repeat_tests.blood`; "a session is read without its subagents and what Claude Code wrote in the user's name" in `app/provider/importer_tests.blood`.
 - **Status:** 54a8168
 
@@ -571,7 +586,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Fix:** before an edit or a change of version, write down for the messages that are shown which one follows which. That also puts older threads right. Leave out the steps (`turn_items`) of versions that aren't shown, and refuse to change the version while a turn runs, whose answer would end up in the other one.
 - **Left:** the agent's own session still knows the old version. A new session with a summary would forget it, but lose the details of all that came before.
 - **Repeat:** ask two things, edit the first one, reload the thread; then go back to version 1.
-- **Scenario:** `turns/messages` and `bugs/09-repeated-edit` in `conformance/`
+- **Scenario:** `bugs/64-edit-in-the-middle`; also `turns/messages` and `bugs/09-repeated-edit` in `conformance/`
 - **Test:** "messages: an edit takes the place of all that followed, and each version keeps its own" in `app/store/messages_tests.blood`.
 - **Status:** 9391d39
 
@@ -580,7 +595,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** "What is wrong in this screenshot?" goes to the agent without the screenshot. Retry on an older answer that failed asks the newest question again.
 - **Fix:** keep the attachments and send them; look for the last question before that answer.
 - **Repeat:** send a picture with a text, then edit the text. Ask two things, then `message.retry` with the ID of the first answer.
-- **Scenario:** `turns/switch` in `conformance/`
+- **Scenario:** `bugs/65-files-and-retry`; also `turns/switch` in `conformance/`
 - **Test:** "basics: an edited or repeated question keeps its picture, and the old answers go" in `app/orchestrator/basics_tests.blood`.
 - **Status:** 9391d39
 
@@ -589,6 +604,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** the fork shows an agent at work for ever, and a summary for another provider leaves that answer out.
 - **Fix:** copy what was said so far as `aborted`, and leave out an answer without any text.
 - **Repeat:** "Fork here" on a message while the thread works.
+- **Scenario:** `bugs/66-fork-of-a-running-turn` in `conformance/`
 - **Test:** "threads: a fork takes along what was said of a reply that is still being written" in `app/store/threads_tests.blood`.
 - **Status:** 9391d39
 
@@ -606,6 +622,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** with APP-1 to APP-3, delete APP-1: the next one is APP-3 again. The same when a thread moves to another project, or two projects have the same code. A reference to the code then leads to one of the two (`internal/ui/state/thread_links.go:67`).
 - **Fix:** go on from the highest number that a thread has with this code.
 - **Repeat:** as above.
+- **Scenario:** `bugs/68-codes` in `conformance/`
 - **Test:** "threads: a code is given once" in `app/store/threads_tests.blood`.
 - **Status:** 9391d39
 
@@ -615,7 +632,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Fix:** delete the journal with its shutdown marker, and take no more entries for it; delete the rows with the thread. The newest event has to stay, since clients go by its number.
 - **Left:** attached files stay in `blobs/`, which Drive and forks use too.
 - **Repeat:** delete a thread and look for its ID in the data directory.
-- **Scenario:** `threads/family`, `threads/crud`, `worktrees/threads` and `events/notifications` in `conformance/`
+- **Scenario:** `bugs/69-deleted-thread`; also `threads/family`, `threads/crud`, `worktrees/threads` and `events/notifications` in `conformance/`
 - **Test:** "threads: a deleted one leaves nothing of it in the database, and another's stays" in `app/store/threads_tests.blood`; "journal: a deleted thread's is gone for good" in `app/store/journal_tests.blood`; "daemon: a deleted thread's journal is deleted too" in `app/server/repeat_tests.blood`.
 - **Status:** 9391d39
 
@@ -624,6 +641,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** others from the same moment are on neither page. That happens in imported sessions, whose times are in milliseconds.
 - **Fix:** go by the time and the row.
 - **Repeat:** five messages with the same `created_at`, then `message.list` with a limit of 2 and with `beforeId`.
+- **Scenario:** `bugs/70-same-moment` in `conformance/`
 - **Test:** "messages: pages lose none of several from the same moment" in `app/store/messages_tests.blood`.
 - **Status:** 9391d39
 
@@ -650,6 +668,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** if `host-id` can't be read for a moment (its rights, too many open files), it is replaced. The machine is then a stranger to the hosts it is paired with, and to what is stored under the old ID.
 - **Fix:** a new ID only for a file that is missing or holds no ID. Otherwise the daemon says why it doesn't start.
 - **Repeat:** `chmod 000 host-id`, then start the daemon.
+- **Scenario:** `bugs/73-unreadable-host-id` in `conformance/`
 - **Test:** "processes that start together agree on one host id" in `app/lifecycle/lifecycle_tests.blood`.
 - **Status:** d0c6296
 
@@ -658,6 +677,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** an update replaces the skill's whole folder without looking at it, also when Nova updates on its own. A skill whose folder the user has deleted is installed again. Installing a skill replaces any other with the same name, also one the user wrote.
 - **Fix:** a changed skill is replaced only when it is named, else reported ("not updated, because it was changed here"); a deleted one stays deleted; installing refuses to replace a skill that came from elsewhere, and says which folder to move away.
 - **Repeat:** as in the tests.
+- **Scenario:** `bugs/74-skill-updates` in `conformance/`
 - **Test:** "skills are installed, checked and updated" and "an update finds the skill where it was, and what the user did stays" in `app/skills/registry_tests.blood`.
 - **Status:** d0c6296
 
@@ -666,6 +686,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** a repository that is one skill, with a name such as "Whole Thing!", and a skill whose folder in the repository is a link, fail with "SKILL.md not found" at every update, or land in a second folder.
 - **Fix:** go by the `skillPath` in the lock file and keep the name.
 - **Repeat:** as in the test.
+- **Scenario:** `bugs/75-where-a-skill-was` in `conformance/`
 - **Test:** "an update finds the skill where it was, and what the user did stays" in `app/skills/registry_tests.blood`.
 - **Status:** d0c6296
 
@@ -674,6 +695,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** `novad stop test --data-dir DIR` or `nova stop dev` stops the daemon that the user works with, and the agents in it. `novad daemon stop` starts one.
 - **Fix:** refuse it: `stop: unexpected argument "dev"`.
 - **Repeat:** `novad status --data-dir DIR dev --json` answers without JSON.
+- **Scenario:** `bugs/76-stray-words` in `conformance/`
 - **Test:** "a word that is no flag is refused, not passed over with all that follows it" in `app/novad/cli/commands_tests.blood`.
 - **Status:** 35bdd27
 

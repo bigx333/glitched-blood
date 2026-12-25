@@ -83,6 +83,9 @@ func (r *Res) Len(path string) int {
 	return len(l)
 }
 
+// Text is the whole answer or error as JSON, for looking for something in it.
+func (r *Res) Text() string { return compact([]any{r.val, r.errv}) }
+
 // Err returns the error code, or "".
 func (r *Res) Err() string {
 	m, _ := r.errv.(map[string]any)

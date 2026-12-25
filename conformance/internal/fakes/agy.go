@@ -67,8 +67,15 @@ func (c *agyCLI) handle(m obj) {
 			"loadSession": true, "promptCapabilities": obj{"image": true, "embeddedContext": true}, "mcpCapabilities": obj{"http": true}}})
 	case "session/new":
 		c.session = "agy-session-1"
+		if _, err := os.Stat(root() + "/agy-forgets"); err == nil {
+			c.session = "agy-session-2"
+		}
 		reply(obj{"sessionId": c.session, "configOptions": c.options(), "availableCommands": list{obj{"name": "compact", "description": "Compact the session"}}})
 	case "session/load":
+		if _, err := os.Stat(root() + "/agy-forgets"); err == nil {
+			write(obj{"jsonrpc": "2.0", "id": id, "error": obj{"code": -32000, "message": "no such conversation"}})
+			return
+		}
 		c.session = str(dig(m, "params", "sessionId"))
 		c.update(obj{"sessionUpdate": "agent_message_chunk", "content": obj{"type": "text", "text": "old history"}})
 		reply(obj{"configOptions": c.options()})

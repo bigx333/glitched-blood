@@ -224,6 +224,21 @@ func (c *claudeCLI) oneTurn(m obj) {
 	case strings.Contains(prompt, "[ask]"):
 		a := c.ask("Bash", obj{"command": "rm -rf build", "description": "Delete the build directory"})
 		c.text(1, "Permission: "+str(a["behavior"])+".")
+	case strings.Contains(prompt, "[takeback]"):
+		// It asks, and then no longer waits for the answer.
+		input := obj{"command": "rm -rf build", "description": "Delete the build directory"}
+		write(obj{"type": "control_request", "request_id": "claude_withdrawn", "request": obj{"subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "toolu_withdrawn", "input": input}})
+		for !passed("asked") {
+			time.Sleep(10 * time.Millisecond)
+		}
+		write(obj{"type": "control_cancel_request", "request_id": "claude_withdrawn"})
+		for !passed("seen") {
+			time.Sleep(10 * time.Millisecond)
+		}
+		c.text(1, "Went on without an answer.")
+	case strings.Contains(prompt, "[errors]"):
+		write(obj{"type": "result", "subtype": "error_during_execution", "is_error": true, "session_id": c.session, "errors": list{"No conversation found", "Second reason"}, "total_cost_usd": 0, "usage": obj{"input_tokens": 0, "output_tokens": 0}})
+		return
 	case strings.Contains(prompt, "[clarify]"):
 		a := c.ask("AskUserQuestion", obj{"questions": list{obj{"question": "Which color?", "header": "Color", "multiSelect": false,
 			"options": list{obj{"label": "Red", "description": "Warm"}, obj{"label": "Blue", "description": "Cool"}}}}})
