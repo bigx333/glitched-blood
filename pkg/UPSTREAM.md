@@ -223,6 +223,11 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - New: `ui/tab_reveal.blood`, `ui/tab_reveal_tests.blood`. Tab stops at every declared control that a `View.scroll`, a list or a box with `View.scrolled` clips, and those bring it into view. Upstream stops only at what shows, and scrolls nothing. A focus that shows no more goes on from its place, where upstream starts over.
 - Hook: `own_key` and `next_reveal` in `ui/step.blood`, `Ephemera.reveals` in `ui/routing/ephemera.blood`; `scrolled_of`, `is_disabled_node` and `laid_scroll_range` are no longer private.
 
+### ui: radio groups
+
+- New: `ui/radio_group.blood` (`View.radio_group`), `ui/radio_group_tests.blood`. As in MyGo's `RadioGroup`, the controls in the box are one Tab stop, at the chosen one, and the arrows, Home and End press another and give it the focus.
+- Hook: `Mark.radio_group` in `ui/view.blood`, kept in `ui/slab/memo.blood`; `is_passed_by_tab` in `ui/routing/projection.blood`; `reach_of` in `ui/tab_reveal.blood`; `group_key` in `ui/step.blood`, for a key that nothing else has used.
+
 ### ui: how a surface leaves
 
 - New: `ui/slab/exit.blood` (`Style.exit`: scale, offset and a curve of its own for a node with `fade_exit` and all that's in it), `ui/exit_tests.blood`. Upstream only fades what leaves, in the entrance's time.
