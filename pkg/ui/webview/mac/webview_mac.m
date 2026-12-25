@@ -199,10 +199,18 @@ static bool same_origin(NSURL *a, NSURL *b) {
     done(self.untrusted ? WKPermissionDecisionDeny : WKPermissionDecisionPrompt);
 }
 
+// Tells of a dialog that nobody saw.
+- (void)unseen:(int64_t)what text:(NSString *)text {
+    // A page may ask in a loop, and a megabyte at a time.
+    if (text.length > 1000) text = [[text substringToIndex:[text rangeOfComposedCharacterSequenceAtIndex:1000].location] stringByAppendingString:@"…"];
+    [self push:WV_EV_DIALOG request:0 code:what strings:@[text ?: @""]];
+}
+
 // Shows `alert` on the page's window, or answers at once where nobody can see it.
-- (void)ask:(NSAlert *)alert then:(void (^)(BOOL))done {
+- (void)ask:(NSAlert *)alert for:(int64_t)what then:(void (^)(BOOL))done {
     NSWindow *win = self.web.window;
-    if (self.untrusted || !win.isVisible) { done(NO); return; }
+    if (self.untrusted) { done(NO); return; }
+    if (!win.isVisible) { [self unseen:what text:alert.messageText]; done(NO); return; }
     [alert beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) { done(r == NSAlertFirstButtonReturn); }];
 }
 
@@ -210,7 +218,7 @@ static bool same_origin(NSURL *a, NSURL *b) {
     (void)w; (void)f;
     NSAlert *a = [NSAlert new];
     a.messageText = m;
-    [self ask:a then:^(BOOL ok) { (void)ok; done(); }];
+    [self ask:a for:WV_ASKS_ALERT then:^(BOOL ok) { (void)ok; done(); }];
 }
 - (void)webView:(WKWebView *)w runJavaScriptConfirmPanelWithMessage:(NSString *)m initiatedByFrame:(WKFrameInfo *)f completionHandler:(void (^)(BOOL))done {
     (void)w; (void)f;
@@ -218,7 +226,7 @@ static bool same_origin(NSURL *a, NSURL *b) {
     a.messageText = m;
     [a addButtonWithTitle:@"OK"];
     [a addButtonWithTitle:@"Cancel"];
-    [self ask:a then:done];
+    [self ask:a for:WV_ASKS_CONFIRM then:done];
 }
 - (void)webView:(WKWebView *)w runJavaScriptTextInputPanelWithPrompt:(NSString *)m defaultText:(NSString *)t initiatedByFrame:(WKFrameInfo *)f completionHandler:(void (^)(NSString *))done {
     (void)w; (void)f;
@@ -229,12 +237,12 @@ static bool same_origin(NSURL *a, NSURL *b) {
     a.accessoryView = field;
     [a addButtonWithTitle:@"OK"];
     [a addButtonWithTitle:@"Cancel"];
-    [self ask:a then:^(BOOL ok) { done(ok ? field.stringValue : nil); }];
+    [self ask:a for:WV_ASKS_PROMPT then:^(BOOL ok) { done(ok ? field.stringValue : nil); }];
 }
 - (void)webView:(WKWebView *)w runOpenPanelWithParameters:(WKOpenPanelParameters *)p initiatedByFrame:(WKFrameInfo *)f completionHandler:(void (^)(NSArray<NSURL *> *))done {
     (void)f;
     NSWindow *win = w.window;
-    if (!win.isVisible) { done(nil); return; }
+    if (!win.isVisible) { if (!self.untrusted) [self unseen:WV_ASKS_FILES text:@""]; done(nil); return; }
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.allowsMultipleSelection = p.allowsMultipleSelection;
     panel.canChooseDirectories = p.allowsDirectories;

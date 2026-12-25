@@ -36,7 +36,11 @@ enum { WV_IS_OPEN = 1u, WV_IS_LOADING = 2u, WV_CAN_BACK = 4u, WV_CAN_FORWARD = 8
 enum {
     WV_EV_LOADING = 1, WV_EV_NAVIGATED, WV_EV_URL, WV_EV_TITLE, WV_EV_LOADED, WV_EV_FAILED, WV_EV_WINDOW,
     WV_EV_GONE, WV_EV_MESSAGE, WV_EV_EVALUATED, WV_EV_SNAPSHOT, WV_EV_REQUEST, WV_EV_CANCELLED, WV_EV_DOWNLOADED,
+    WV_EV_DIALOG, /* The code is a WV_ASKS. */
 };
+
+/* What a page asked for in a dialog. */
+enum { WV_ASKS_ALERT = 0, WV_ASKS_CONFIRM, WV_ASKS_PROMPT, WV_ASKS_FILES };
 
 /* u32 flags, f32 background[4] (sRGB), f64 zoom, then the strings url, html, user agent, store name,
  * schemes (one per line), downloads directory, u32 script count, and for each its u32 flags and source.
