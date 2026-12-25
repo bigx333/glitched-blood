@@ -1,6 +1,6 @@
 # nova.richtext
 
-Markdown, code highlighting, the block editor's model and Mermaid, and the views that draw them. Ported from `internal/ui/markdown`, `internal/ui/blockedit`, `internal/ui/mermaid`, and MyGo's Markdown parser and `ui/syntax`. Two packages:
+Markdown, code highlighting, the block editor's model and Mermaid, and the views that draw them. Ported from `internal/ui/markdown`, `internal/ui/blockedit`, `internal/ui/mermaid`, and MyGo's Markdown parser and `ui/syntax`. Three packages:
 
 - **`nova.richtext`** (this directory) is the model. It draws nothing, knows no colors and needs no native code.
 - **`nova.richtext.draw`** (`draw/`) draws it. Most code only needs this one: see [Drawing](#drawing).
@@ -11,7 +11,8 @@ Markdown, code highlighting, the block editor's model and Mermaid, and the views
 | `syntax/` | 37 languages, a line at a time |
 | `view/` | `Markdown`: the parts to draw, reveal, links, copying |
 | `draft/` | `Draft`: the composer's text, code blocks, undo, paste |
-| `diagram/` | Mermaid flowcharts and their cache |
+| `diagram/` | What a diagram is, and the cache of those rendered |
+| `render/` | `nova.richtext.render`: renders Mermaid with `nova.pele` and `nova.svg`, a package of its own |
 | `draw/` | The Markdown view, the block editor and diagrams, as a package of its own |
 
 All offsets are bytes of UTF-8 (the original counts runes in places). `NIL` means none.
@@ -39,7 +40,7 @@ if wait > 0 { cmds.after(std.time.nanos(wait), .Reader(id, .Tick)) }
 `Ask` is one of `Open` (a link), `Copy` (text, HTML and Markdown), `CopyText`, `Menu`, `ScrollTo`, `ScrollBy`, `Widget`, `Run`, `Expand`, `Check`. For a menu, `reader.menu()` has the items as data.
 
 - **Streaming:** append to `reader.text` and call `reader.text.update(…)`, as under [Showing Markdown](#showing-markdown).
-- **Images, diagrams and pills** live in a `Media`, one per window. `media.wanted(reader.text, mut wants)` says what to load; answer with `put_picture` and `put_diagram`. Render diagrams in a job, with `LabelMeasure {}`. `put_pill` sets how a link shown as a widget looks.
+- **Images, diagrams and pills** live in a `Media`, one per window. `media.wanted(reader.text, mut wants)` says what to load; answer with `put_picture` and `put_diagram`. Diagrams are below, under "Mermaid". `put_pill` sets how a link shown as a widget looks.
 - **Lay out ahead of drawing.** After an update, call `reader.lay_out(skin, media, width) { t, f => host_width(host, t, f) }` from the window's loop. Then drawing measures almost nothing, and `reader.page.height` is the row's height. Without it `draw` lays the text out on every frame, through `pkg/ui`'s cache of 1,024 widths: fine for a short page, not for a chat.
 
 In a virtual list:
@@ -165,16 +166,24 @@ A `Place` is a part's index and a byte of its text. `Selection.between(a, b)` or
 
 `markdown()` is what is sent and saved, `reset(markdown)` loads a draft without history, and `version()` changes with the text. Moving the caret between rows and showing a composition need the layout, so `draw/` does them.
 
-## Mermaid's model
+## Mermaid
 
-`draw/` does this for a `Code` part whose language `is_mermaid`:
+`nova.pele` lays a source out as the original's engine does, the theme goes in as CSS variables, and `nova.svg` draws it. Off the UI thread, for each `Want.Diagram { key, source }`:
 
-1. While `code.open`, show its source. Half a diagram never shows an error.
-2. Then make its key: `diagram_key(source, colors, day)`, the day being the local calendar day.
-3. When `cache.touch(key)` is false, run `render_diagram(source, colors, measure)` in a task, showing the source meanwhile, and `put` the result under that key.
-4. Draw `cache.get_view(key)`: its `scene` at `fit_diagram(width, height, DIAGRAM_MAX_WIDTH, DIAGRAM_MAX_HEIGHT)`, or `Unable to render diagram: ` and its `error` above the source.
+```
+let d = nova.richtext.render.render_diagram(source, media.colors(), Moment { now, zone: app.zone, scale })
+```
 
-`caption` and `title` name it. `DiagramColors` must be opaque: draw the theme's colors over the code block's background first. Only flowcharts render; every other type gives an error that names it (`GAPS.md`).
+It gives up after 2 s ("timed out"), and stops when its scope is cancelled. It needs `std.tasks.Tasks` and `nova.svg.Fonts`: the program's `main` provides `nova.svg.system.Lines, nova.svg.system.Fonts.System`. `now` (milliseconds since 1970) and the zone are for charts of dates, which mark today.
+
+1. While `code.open`, a block shows its source. Half a diagram never shows an error.
+2. `media.put_diagram(key, d)` keeps the render; the block shows its source until then. An error stands above the source, as one short line.
+3. `media.place(mut sh)` uploads what was drawn and frees what is gone. Call it from the window's loop before each frame, for each `Media`.
+4. In a lightbox, `media.draw_diagram(mut v, key, w, h, large: true)`. For its size in device pixels `media.want_large(key, w, h)` gives the SVG to draw again, once a size: do it in a job with `render.draw_svg(svg, colors, w, h)`, and give the result to `media.put_large(key, picture)`. Until it comes the last drawing shows stretched.
+
+A key has the source, the colors and the local calendar day (`diagram_key`). `DiagramColors` must be opaque: `diagram_colors` draws the theme's over the code block's background. `caption` and `title` name a diagram.
+
+`render_diagram` of `nova.richtext` itself is the first version, flowcharts by `pkg/mermaid`, until every caller has moved.
 
 ## Checking it
 
