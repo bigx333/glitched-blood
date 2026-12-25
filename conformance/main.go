@@ -294,8 +294,31 @@ func (o *options) awayFromMidnight(name string) time.Time {
 	return o.start
 }
 
+// awayFromBoot waits out the first minute after a start of the Mac. In its
+// first half macOS refuses a process under sandbox-exec one connection or two
+// to 127.0.0.1, whatever the program; without the sandbox it refuses none.
+func (o *options) awayFromBoot() {
+	const settled = time.Minute
+	if o.noSandbox || runtime.GOOS != "darwin" {
+		return
+	}
+	out, err := exec.Command("/usr/sbin/sysctl", "-n", "kern.boottime").Output()
+	var sec int64
+	if err != nil {
+		return
+	}
+	if _, err := fmt.Sscanf(string(out), "{ sec = %d,", &sec); err != nil {
+		return
+	}
+	if left := settled - time.Since(time.Unix(sec, 0)); left > 0 && left <= settled {
+		fmt.Printf("this Mac has just started: waiting %s\n", left.Round(time.Second))
+		time.Sleep(left)
+	}
+}
+
 // runAll runs the scenarios in parallel, slow ones first.
 func (o *options) runAll(list []scenarios.Scenario, b binaries, budget time.Duration) []outcome {
+	o.awayFromBoot()
 	order := append([]scenarios.Scenario(nil), list...)
 	sort.SliceStable(order, func(a, c int) bool { return order[a].Slow && !order[c].Slow })
 	out := make([]outcome, len(order))
