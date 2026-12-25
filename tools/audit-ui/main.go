@@ -66,8 +66,8 @@ var (
 	uni    = regexp.MustCompile(`\\u\{([0-9a-fA-F]+)\}`)
 	word   = regexp.MustCompile(`[a-z0-9]+`)
 	// Keys of elements, colors and drawings, which nobody reads
-	noise  = regexp.MustCompile(`^-?[a-z0-9%]+([-_:@][a-z0-9%.]*)+$|^#[0-9a-fA-F]{3,8}$|^#(%02x)+$|^<|^M-?[0-9.]+ |^-[a-z-]+$|^package main`)
-	icon   = regexp.MustCompile(`^[a-z0-9]+(\.[a-z0-9]+)+$|^[a-z]+$`)
+	noise = regexp.MustCompile(`^-?[a-z0-9%]+([-_:@][a-z0-9%.]*)+$|^#[0-9a-fA-F]{3,8}$|^#(%02x)+$|^<|^M-?[0-9.]+ |^-[a-z-]+$|^package main`)
+	icon  = regexp.MustCompile(`^[a-z0-9]+(\.[a-z0-9]+)+$|^[a-z]+$`)
 )
 
 // Where the UI's counterparts are. The gallery and the fixture hold labels that scripts click.

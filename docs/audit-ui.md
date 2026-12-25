@@ -12,12 +12,12 @@ Being written at that moment, and so only listed, not judged: the pages for thre
 |---|---|---|---|---|---|
 | 1 | Tooltips never showed, though 146 controls were given one | often | `theme/button.go` and others | `pkg/ui`, `app/theme`, `app/ui/window`; each area for the list below | done in 249c521, e705ba2, c9a0c54; the list in progress |
 | 2 | The mouse pointer never changes its shape: no hand over links and rows, no arrows over the sidebar's edge and the dividers. `Window.set_cursor` exists and nothing calls it. Native text fields have their I-beam | often | `s.Cursor(…)` in 75 places, and MyGo's links and text | `pkg/ui`, then each area | given to its owner |
-| 3 | Scroll bars: only the chat, plain text areas, diffs and the terminal draw one. The sidebar, the palette, Settings, pages, dialogs and menus have none | often, with a mouse | `theme/palette.go:723`, MyGo's `ui/scrollbar.go` | `pkg/ui` | in progress |
-| 4 | When a run failed the chat doesn't say so: no "Thread error" or "Captain failed", no reason, no Retry, Models & Providers or Delete | whenever a run fails | `thread/timeline.go:2317` | `app/ui/thread` | written, going in |
-| 5 | A window tab has no menu: Pin Tab, Unpin Tab, Duplicate Tab, Close Tab, Close Other Tabs, Reopen Closed Tab. So a tab can't be pinned. `AppState.toggle_pin_tab` and `close_other_tabs` exist and nothing calls them | yes | `shell/tabstrip.go:323` | `app/ui/shell` | given to its owner |
+| 3 | Scroll bars: only the chat, plain text areas, diffs and the terminal draw one. The sidebar, the palette, Settings, pages, dialogs and menus have none | often, with a mouse | `theme/palette.go:723`, MyGo's `ui/scrollbar.go` | `pkg/ui` | done in a953b2c and 6943d55; "always show" waits for `app/nova/desktop` |
+| 4 | When a run failed the chat doesn't say so: no "Thread error" or "Captain failed", no reason, no Retry, Models & Providers or Delete | whenever a run fails | `thread/timeline.go:2317` | `app/ui/thread` | done in 0a01caf |
+| 5 | A window tab has no menu: Pin Tab, Unpin Tab, Duplicate Tab, Close Tab, Close Other Tabs, Reopen Closed Tab. So a tab can't be pinned. `AppState.toggle_pin_tab` and `close_other_tabs` exist and nothing calls them | yes | `shell/tabstrip.go:323` | `app/ui/shell` | done in 41840d4 |
 | 6 | An artifact can't be opened: no preview of a screenshot, no way to a recording or a file. Its row has only Delete | in threads with artifacts | `artifacts/section.go:158`, `open.go` | `app/ui/artifacts` | asked `app/ui/panes` |
-| 7 | Window tabs that don't fit are cut off. The original's strip scrolls sideways | with many tabs | `shell/tabstrip.go:164` | `app/ui/shell` | given to its owner |
-| 8 | Window tabs can't be dragged into another order (`AppState.move_tab` is unused) | yes | `shell/tabstrip.go:303` | `app/ui/shell` | given to its owner |
+| 7 | Window tabs that don't fit are cut off. The original's strip scrolls sideways | with many tabs | `shell/tabstrip.go:164` | `app/ui/shell` | done in 41840d4 |
+| 8 | Window tabs can't be dragged into another order (`AppState.move_tab` is unused) | yes | `shell/tabstrip.go:303` | `app/ui/shell` | done in 41840d4 |
 | 9 | The keyboard's Back and Forward keys don't step through the threads | rarely | `shell/thread_swipe.go:279` | `pkg/ui` for the keys, then `app/ui/shell` | given to its owner |
 | 10 | Opening a file of another machine in the editor should copy its path and say "Remote path copied" | with remote machines | `gui.go:595` | `app/ui/panes` | open |
 | 11 | Without an editor, the message lacks its second line, "Choose one in Settings > General" | rarely | `gui.go:440` | `app/ui/panes` | open |
@@ -27,7 +27,7 @@ The original's scroll bar: a thumb 6 wide in the text color at 16%, radius 3, at
 
 ## Tooltips on things that aren't theme buttons
 
-A theme button, segment or pill with a `tooltip` shows it once the tooltips are in. These are other views, which need `v.tip(text)`. File and line are the original's. The shell and the chat have theirs since; the others' owners have the list.
+A theme button, segment or pill with a `tooltip` shows it once the tooltips are in. These are other views, which need `v.tip(text)`. File and line are the original's. The shell, the chat, the composer and Settings have theirs since; the others' owners have the list.
 
 | Area | Where | Text |
 |---|---|---|
