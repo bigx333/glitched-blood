@@ -898,10 +898,10 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 ### 171. Edits of a description or an automation are lost by opening another
 - **Where:** `internal/ui/pages/issues.go:741` and `:991` (`EditingDesc.Set(false)`); `loadAutomationDraft` at `automations.go:709`.
 - **What happens:** a click on another issue drops the description that is being written, and a click on another automation, New Automation or the editor's close button drops what was changed there. Nothing asks.
-- **Fix:** for an issue, keep the text and show the editor again when the issue comes back; Cancel is there to drop it. An automation's editor has no Cancel, so keeping its edits needs a way to drop them, or a question: the user decides.
+- **Fix:** for an issue, keep the text and show the editor again when the issue comes back; Cancel is there to drop it. An automation's editor has no Cancel, so it asks before edits are left (save, discard or cancel), and never without edits. After Save it goes on once the hub has them.
 - **Repeat:** press Edit in an issue, write, click another issue and come back.
-- **Test:** "a description that is being written waits while another issue is open" in `app/ui/pages/carry_tests.blood`.
-- **Status:** 7d5a0fc for issues; automations: the user decides
+- **Test:** "a description that is being written waits while another issue is open", "another automation opens at once, and with unsaved edits after a question" and the four tests after it in `app/ui/pages/carry_tests.blood`; the journey `an_edited_automation_asks_before_it_is_left`.
+- **Status:** 7d5a0fc for issues, cbde080 for automations
 
 ### 172. Refresh diff says nothing when it fails
 - **Where:** `internal/ui/pages/pulls.go:371`: `DiffError` shows only where there are no files.
