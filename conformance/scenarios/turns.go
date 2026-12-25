@@ -246,7 +246,11 @@ func init() {
 		settle(d, id)
 		messages(d, id, "after the notification")
 		c.CallAs("missing thread", "thread.notify", M{"threadId": "missing", "summary": "x"})
-		c.CallAs("unknown provider", "thread.create", M{"title": "Nobody", "providerId": "nobody", "initialPrompt": "Hi"})
+		// With a first prompt the run may have failed before thread.create answers.
+		x := c.CallAs("unknown provider", "thread.create", M{"title": "Nobody", "providerId": "nobody"}).Str("id")
+		c.CallAs("unknown provider", "message.send", M{"threadId": x, "text": "Hi"})
+		d.WaitThread(x, "error")
+		c.CallAs("unknown provider", "thread.get", M{"id": x})
 		n := c.CallAs("no provider", "thread.create", M{"title": "Default"})
 		say(d, n.Str("id"), "Which provider answers?")
 		messages(d, n.Str("id"), "default provider")

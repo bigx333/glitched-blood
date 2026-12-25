@@ -497,6 +497,7 @@ func init() {
 			}
 		})
 		d := w.Daemon("data")
+		d.WaitProbed() // it counts in highSeq
 		before := ""
 		for i := range 4 {
 			q := M{"threadId": "t1", "limit": 2}

@@ -184,6 +184,23 @@ func (d *Daemon) WaitCaptured(runID string) bool {
 	})
 }
 
+// WaitProbed waits until a daemon that starts for the first time has looked for
+// the agents, which it does beside everything else, and has said so with an
+// event. It returns the last event's number: the next one is one higher.
+func (d *Daemon) WaitProbed() (seq int64) {
+	d.Poll(8*time.Second, func() bool {
+		db, err := sql.Open("sqlite", "file:"+filepath.Join(d.DataDir, "nova.sqlite")+"?mode=ro&_pragma=busy_timeout(1000)")
+		if err != nil {
+			return false
+		}
+		defer db.Close()
+		var n int
+		err = db.QueryRow(`SELECT count(*), coalesce(max(seq), 0) FROM events WHERE instr(payload_json, '"table":"providers"') > 0`).Scan(&n, &seq)
+		return err == nil && n > 0
+	})
+	return seq
+}
+
 func (d *Daemon) pendingEffects() int {
 	path := filepath.Join(d.DataDir, "nova.sqlite")
 	if _, err := os.Stat(path); err != nil {

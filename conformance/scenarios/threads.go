@@ -139,10 +139,11 @@ func init() {
 	add("events/replay", func(w *World) {
 		d := w.Daemon("data")
 		c := d.Full()
+		first := d.WaitProbed() + 1
 		for i := range 3 {
 			d.Call("tag.create", M{"name": fmt.Sprintf("t%d", i)})
 		}
-		s := c.Stream("from the start", "subscribe.events", M{"tables": L{"tags"}, "afterSeq": 1})
+		s := c.Stream("after the first", "subscribe.events", M{"tables": L{"tags"}, "afterSeq": first})
 		has := func(n int) { s.Until(5*second, func(it []any) bool { return len(it) >= n }) }
 		has(2) // what was missed
 		s.Quiet(150 * ms).RecordWith(seqs)
