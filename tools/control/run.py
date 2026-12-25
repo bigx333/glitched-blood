@@ -1,5 +1,5 @@
 """A run: a machine of its own for one app and its daemon, in /tmp/<run>. Nothing outside is touched."""
-import json, os, re, shutil, signal, sqlite3, subprocess, sys, time
+import base64, json, os, re, shutil, signal, socket, sqlite3, struct, subprocess, sys, time
 import urllib.request
 import ui
 
@@ -254,6 +254,53 @@ class Run:
         self.git(d, "add", "-A")
         self.git(d, "commit", "-q", "-m", "Initial commit")
         return d
+
+    def call(self, method, **params):
+        """One call to the daemon as the app makes it, for what neither the app nor a tool offers."""
+        port = self.state["port"]
+        token = open(self.data + "/ipc-token").read().strip()
+        with socket.create_connection(("127.0.0.1", port), timeout=20) as c:
+            f = c.makefile("rb")
+            c.sendall(f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer {token}\r\n\r\n".encode())
+            if b" 101 " not in f.readline(): raise Error("the daemon refused the connection")
+            while f.readline().strip(): pass
+            d, k = json.dumps({"id": 1, "method": method, "params": params}).encode(), os.urandom(4)
+            size = bytes([128 | len(d)]) if len(d) < 126 else b"\xfe" + struct.pack(">H", len(d))
+            c.sendall(b"\x81" + size + k + bytes(b ^ k[i % 4] for i, b in enumerate(d)))
+            text = b""
+            while True:
+                a, n = f.read(2)
+                n = {126: lambda: struct.unpack(">H", f.read(2))[0], 127: lambda: struct.unpack(">Q", f.read(8))[0]}.get(n & 127, lambda: n & 127)()
+                part = f.read(n)
+                if a & 15 in (9, 10): continue
+                text += part
+                if not a & 128: continue
+                r, text = json.loads(text), b""
+                if r.get("id") != 1: continue
+                if r.get("err"): raise Error(f"{method}: {r['err']}")
+                return r.get("ok")
+
+    def publish(self, dir, name="octo/alpha"):
+        """Makes `dir` a clone of github.com/NAME, which is a folder of this run, with one pull request for the fake `gh`."""
+        bare = f"{self.dir}/remotes/{name}.git"
+        os.makedirs(bare)
+        self.git(bare, "init", "-q", "--bare", "-b", "main")
+        self.git(dir, "remote", "add", "origin", f"https://github.com/{name}.git")
+        self.git(dir, "push", "-q", "-u", "origin", "main")
+        self.git(dir, "checkout", "-q", "-b", "feature")
+        with open(dir + "/notes.txt", "a") as f: f.write("from the feature branch\n")
+        self.git(dir, "commit", "-q", "-am", "Add a line")
+        self.git(dir, "push", "-q", "-u", "origin", "feature")
+        head, diff = self.git(dir, "rev-parse", "HEAD"), self.git(dir, "diff", "main..feature") + "\n"
+        self.git(dir, "checkout", "-q", "main")
+        pull = {"number": 7, "title": "Add new line", "body": "Adds **one** line.", "state": "OPEN", "isDraft": False, "url": f"https://github.com/{name}/pull/7", "author": {"login": "octotester"}, "headRefName": "feature", "baseRefName": "main",
+                "headRefOid": head, "mergeable": "MERGEABLE", "reviewDecision": "REVIEW_REQUIRED", "labels": [{"name": "bug"}], "reviewRequests": [], "additions": 1, "deletions": 0, "changedFiles": 1, "statusCheckRollup": [{"name": "build", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://ci/1"}],
+                "reviews": [], "comments": [{"id": "IC_1", "author": {"login": "rev"}, "body": "First look", "createdAt": "2020-01-01T00:00:00Z"}], "checkList": [{"name": "build", "state": "SUCCESS", "bucket": "pass", "link": "https://ci/1"}], "createdAt": "2020-01-01T00:00:00Z", "updatedAt": "2020-01-02T00:00:00Z"}
+        with open(self.dir + "/gh.json", "w") as f: json.dump({"repo": name, "diff": diff, "pulls": [pull], "repos": [], "search": [], "apiRepos": []}, f)
+
+    def pulls(self):
+        """The pull requests as the fake `gh` has them now."""
+        return {p["number"]: p for p in json.load(open(self.dir + "/gh.json"))["pulls"]}
 
     def asked(self, what=None):
         """What the app asked of the Mac: links, notifications, panels, sounds."""

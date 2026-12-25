@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+uint64_t blood_ui_read_pixels(uint64_t host, uint8_t *dst, uint64_t cap);
 
 static NSString *run_dir, *socket_path;
 static NSFileHandle *asked;
@@ -185,6 +186,8 @@ static NSData *ask_window(NSData *q) {
     return a ?: [@"{\"ok\":false,\"error\":\"the window's thread did not answer for 20 s\"}" dataUsingEncoding:NSUTF8StringEncoding];
 }
 
+void nova_drive_answer(const uint8_t *p, size_t n);
+
 static NSData *handle(NSData *line) {
     static NSString *const OK = @"{\"ok\":true}";
     NSString *q = [[NSString alloc] initWithData:line encoding:NSUTF8StringEncoding] ?: @"";
@@ -313,6 +316,111 @@ uint32_t nova_drive_listen(const uint8_t *run_p, size_t run_n, const uint8_t *so
     }
 }
 
+// --- What wasn't drawn ---
+//
+// `stale` waits until the picture is at rest, has the window draw again, and compares. What a redraw changes had
+// not been drawn, although nothing moved any more. Places that never rest, or start to move, don't count.
+#define TILE 32u           // pixels
+#define REST 0.12          // seconds without a change
+#define LONGEST 0.6        // to wait for that
+
+enum { NONE, SETTLING, DRAWING, AFTER };
+static struct { uint8_t *pixels[4]; uint64_t cap; uint32_t wide, high, across, down, turns; int phase; double since, began; NSMutableData *moving; } check;
+
+static bool take(uint64_t host, uint32_t n) {
+    uint64_t size = blood_ui_read_pixels(host, NULL, 0); // width and height
+    uint32_t wide = (uint32_t)(size >> 32), high = (uint32_t)size;
+    uint64_t need = (uint64_t)wide * high * 4;
+    if (need == 0 || (n > 0 && (wide != check.wide || high != check.high))) return false;
+    if (need > check.cap) {
+        for (int i = 0; i < 4; i++) { free(check.pixels[i]); check.pixels[i] = malloc(need); }
+        check.cap = need;
+    }
+    check.wide = wide;
+    check.high = high;
+    check.across = (wide + TILE - 1) / TILE;
+    check.down = (high + TILE - 1) / TILE;
+    return check.pixels[n] != NULL && blood_ui_read_pixels(host, check.pixels[n], need) == need;
+}
+
+// Whether a tile of two pictures differs by more than a shade that rounding makes.
+static bool differs(int one, int two, uint32_t tx, uint32_t ty) {
+    const uint8_t *a = check.pixels[one], *b = check.pixels[two];
+    for (uint32_t y = ty * TILE; y < MIN((ty + 1) * TILE, check.high); y++) {
+        size_t from = ((size_t)y * check.wide + tx * TILE) * 4, n = (size_t)(MIN((tx + 1) * TILE, check.wide) - tx * TILE) * 4;
+        if (memcmp(a + from, b + from, n) == 0) continue;
+        for (size_t i = from; i < from + n; i++) if (abs((int)a[i] - (int)b[i]) > 12) return true;
+    }
+    return false;
+}
+
+// Marks the tiles in which two pictures differ, and tells whether there are any.
+static bool mark(int one, int two) {
+    uint8_t *m = check.moving.mutableBytes;
+    bool any = false;
+    for (uint32_t y = 0; y < check.down; y++) for (uint32_t x = 0; x < check.across; x++) if (differs(one, two, x, y)) { m[y * check.across + x] = 1; any = true; }
+    return any;
+}
+
+static NSData *undrawn(void) {
+    const uint8_t *m = check.moving.bytes;
+    NSMutableArray *places = [NSMutableArray array];
+    for (uint32_t y = 0; y < check.down; y++) for (uint32_t x = 0; x < check.across; x++) {
+        bool near = false;
+        for (uint32_t v = y ? y - 1 : 0; v <= MIN(y + 1, check.down - 1); v++) for (uint32_t u = x ? x - 1 : 0; u <= MIN(x + 1, check.across - 1); u++) near |= m[v * check.across + u];
+        if (!near && differs(1, 2, x, y)) [places addObject:@[@(x * TILE / 2), @(y * TILE / 2)]];
+    }
+    return [NSJSONSerialization dataWithJSONObject:@{ @"ok": @YES, @"tile": @(TILE / 2), @"places": places } options:0 error:nil];
+}
+
+static NSData *failed(void) { return [@"{\"ok\":false,\"error\":\"the picture could not be read\"}" dataUsingEncoding:NSUTF8StringEncoding]; }
+
+// One turn of it. True when the window has to draw again.
+static bool step_check(uint64_t host) {
+    double now = NSProcessInfo.processInfo.systemUptime;
+    NSData *a = nil;
+    switch (check.phase) {
+    case NONE:
+        check.began = check.since = now;
+        if (!take(host, 0)) { a = failed(); break; }
+        check.phase = SETTLING;
+        return false;
+    case SETTLING:
+        if (now - check.since < REST) return false;
+        if (!take(host, 1)) { a = failed(); break; }
+        check.moving = [NSMutableData dataWithLength:(size_t)check.across * check.down];
+        if (mark(0, 1) && now - check.began < LONGEST) {
+            uint8_t *swap = check.pixels[0];
+            check.pixels[0] = check.pixels[1];
+            check.pixels[1] = swap;
+            check.since = now;
+            return false;
+        }
+        check.phase = DRAWING;
+        check.turns = 0;
+        return true;
+    case DRAWING:
+        if (++check.turns < 4) return check.turns == 1; // twice, and time for the last frame to be finished
+        if (!take(host, 2)) { a = failed(); break; }
+        check.since = now;
+        check.phase = AFTER;
+        return false;
+    default:
+        if (now - check.since < REST) return false;
+        if (!take(host, 3)) { a = failed(); break; }
+        (void)mark(2, 3);
+        a = undrawn();
+    }
+    check.phase = NONE;
+    nova_drive_answer(a.bytes, a.length);
+    return false;
+}
+
+static bool is_stale(NSData *q) { return q.length == 5 && memcmp(q.bytes, "stale", 5) == 0; }
+
+static const char REDRAW[] = "redraw";
+static bool redraw;
+
 uint64_t nova_drive_turn(uint64_t host, uint32_t wait_ms) {
     @autoreleasepool {
         __atomic_store_n(&window_host, host, __ATOMIC_RELEASE);
@@ -326,16 +434,27 @@ uint64_t nova_drive_turn(uint64_t host, uint32_t wait_ms) {
         while (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true) == kCFRunLoopRunHandledSource) {}
         pthread_mutex_lock(&mu);
         bool any = pending != nil && reply_text == nil;
+        bool stale = any && is_stale(pending);
         pthread_mutex_unlock(&mu);
+        if (stale) {
+            redraw = step_check(host);
+            if (!redraw && wait_ms > 0) (void)CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.004, true);
+            return redraw ? sizeof(REDRAW) - 1 : 0;
+        }
         if (!any && wait_ms > 0) (void)CFRunLoopRunInMode(kCFRunLoopDefaultMode, wait_ms / 1000.0, true);
         pthread_mutex_lock(&mu);
-        uint64_t n = pending != nil && reply_text == nil ? pending.length : 0;
+        uint64_t n = pending != nil && reply_text == nil && !is_stale(pending) ? pending.length : 0; // that one in the next turn
         pthread_mutex_unlock(&mu);
         return n;
     }
 }
 
 void nova_drive_question(uint8_t *out, size_t cap) {
+    if (redraw) {
+        memcpy(out, REDRAW, MIN(cap, sizeof(REDRAW) - 1));
+        redraw = false;
+        return;
+    }
     pthread_mutex_lock(&mu);
     if (pending != nil) memcpy(out, pending.bytes, MIN(cap, pending.length));
     pthread_mutex_unlock(&mu);

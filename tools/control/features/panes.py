@@ -1,5 +1,5 @@
 """The panes beside a chat: diffs, files, the terminal and the browser."""
-import struct, zlib
+import struct, time, zlib
 from journeys_runner import journey
 
 
@@ -96,11 +96,25 @@ def tables_pictures_and_binaries(j):
     open_file("blob.bin")
     j.check("a binary isn't shown as text to save", not [n for n in w.settle().find("button:Save") if "disabled" not in n.flags], w.tree().text()[-300:])
     j.picture("binary")
-    open_file("long.txt")
+
+
+@journey("Panes")
+def the_editor_follows_the_caret(j):
+    """What a key does must be drawn by itself, not only once the pointer moves."""
+    in_project(j, "Hello", {"long.txt": b"".join(b"line %d\n" % i for i in range(5000))})
+    w = j.ui
+    pane(j, "Files")
+    w.press("~long.txt")
     j.shows("line 0")
-    w.click(1150, 400)
-    w.key("Cmd+Down")
-    j.shows("line 4999", called="⌘↓ goes to the end of a long file")
+    w.settle()
+    editor = [n for n in w.tree().nodes if n.label == "long.txt" and n.h > 200][-1]
+    w.undrawn()
+    w.click(editor.x + 80, editor.y + 200)
+    for key in ("", "Cmd+Down", "Cmd+Up", "PageDown", "Down"):
+        if key: w.key(key)
+        time.sleep(0.5)
+        left = w.undrawn()
+        j.check(f"{key or 'a click'} is drawn at once", not left, f"a redraw changes {left}")
 
 
 @journey("Panes", needs="the app doesn't pass on the daemon's terminal news yet")

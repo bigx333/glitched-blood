@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the journeys in features/ against the real app, each on a machine of its own.
 
-    journeys.py [--daemon ours|original] [--jobs 3] [--keep] [NAME...]     no name: all of them
+    journeys.py [--daemon ours|original] [--jobs 3] [--keep] [--compare] [NAME...]     no name: all of them
 
 A journey is a function with @journey. `j.check(what, ok, seen)` records a check and goes on; an error ends
 the journey. A failed one leaves a picture, the tree and the logs in its evidence folder. Exit code 1 when
@@ -122,11 +122,13 @@ class Journey:
 
     def restart(self):
         self.run.stop_gui()
+        before = self.ui
         self.run.start_gui()
         self.ui = self.run.ui
+        self.ui.compare, self.ui.late = before.compare, before.late
 
 
-def play(name, daemon, keep, stamp):
+def play(name, daemon, keep, stamp, compare):
     f, area, _, gui, needs = ALL[name]
     r = runs.Run(f"nj-{stamp}-{name[:14]}-{daemon[0]}")
     j, error, began = Journey(r), "", time.time()
@@ -136,6 +138,7 @@ def play(name, daemon, keep, stamp):
         if gui:
             r.start_gui()
             j.ui = r.ui
+            j.ui.compare = compare
         f(j)
     except Exception as e:
         error = "what the journey looks for isn't on the screen" if isinstance(e, StopIteration) else str(e) if isinstance(e, (ui.Failed, runs.Error)) else traceback.format_exc()
@@ -143,6 +146,7 @@ def play(name, daemon, keep, stamp):
         if where: error += f"  (at {os.path.basename(where[-1].filename)}:{where[-1].lineno}: {where[-1].line})"
         j.picture("the-end")
     finally:
+        for step, boxes in (j.ui.late if j.ui else []): j.results.append(("everything is drawn after " + step, False, f"a redraw changes {boxes} (x, y, width, height)"))
         try:
             pid = r.state.get("gui_pid")
             if gui and pid and not runs.alive(pid, r.data): error = (error + "\n" if error else "") + "the app is no longer running:\n" + r.tail("gui.log", 15)
@@ -153,7 +157,7 @@ def play(name, daemon, keep, stamp):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("names", nargs="*"); p.add_argument("--daemon", default="ours"); p.add_argument("--jobs", type=int, default=3); p.add_argument("--keep", action="store_true"); p.add_argument("--json")
+    p.add_argument("names", nargs="*"); p.add_argument("--daemon", default="ours"); p.add_argument("--jobs", type=int, default=3); p.add_argument("--keep", action="store_true"); p.add_argument("--json"); p.add_argument("--compare", action="store_true", help="after each step, look for what only a redraw shows")
     a = p.parse_args()
     for f in sorted(os.listdir(HERE + "/features")):
         if f.endswith(".py"): importlib.import_module("features." + f[:-3])
@@ -161,7 +165,7 @@ def main():
     for n in names:
         if n not in ALL: p.error(f"no journey {n!r}; there are: {' '.join(ALL)}")
     stamp = time.strftime("%H%M%S")
-    with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool: done = list(pool.map(lambda n: play(n, a.daemon, a.keep, stamp), names))
+    with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool: done = list(pool.map(lambda n: play(n, a.daemon, a.keep, stamp, a.compare), names))
     bad = 0
     for area in sorted({d["area"] for d in done}):
         print(f"\n{area}")

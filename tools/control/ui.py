@@ -173,6 +173,7 @@ class Tree:
 class Window:
     def __init__(self, path):
         self.path, self.sock, self.rest = path, None, b""
+        self.compare, self.late = False, []  # with `compare`, what each step left undrawn is in `late`
 
     def ask(self, line, limit=25):
         if self.sock is None:
@@ -248,7 +249,7 @@ class Window:
             self.move(x + (to_x - x) * i / steps, y + (to_y - y) * i / steps)
             time.sleep(0.016)
         self.event(5, 0, round(to_x * 16), round(to_y * 16))
-        return self.settle() if settle else None
+        return self.done("a drag") if settle else None
 
     def press(self, what, limit=5.0, settle=True, **how):
         self.one(what, limit)
@@ -262,7 +263,7 @@ class Window:
         over = t.cover(n)
         if over: raise Failed(f"{n.line()} is covered by {over.line()}")
         self.click(*n.middle, **how)
-        return self.settle() if settle else None
+        return self.done("a click on " + n.line()) if settle else None
 
     def type(self, text):
         for c in text:
@@ -274,7 +275,7 @@ class Window:
         self.key("CmdOrCtrl+A", settle=False)
         self.key("Backspace", settle=False)
         self.type(text)
-        return self.settle() if settle else None
+        return self.done("typing") if settle else None
 
     def key(self, chord, settle=True):
         *mods, name = chord.split("+") if chord != "+" else ["+"]
@@ -286,7 +287,7 @@ class Window:
         elif code: self.event(7, bits, code)
         elif bits & ~2: self.event(7, bits, ord(name.lower()))
         else: self.event(8, bits, 0, ord(name.upper() if bits else name))
-        return self.settle() if settle else None
+        return self.done(chord) if settle else None
 
     def scroll(self, what, dy, settle=True):
         """Positive `dy` shows what is further down."""
@@ -297,7 +298,7 @@ class Window:
             step = max(-120, min(120, left))
             self.event(6, 0, 0, round(-step * 16))
             left -= step
-        return self.settle() if settle else None
+        return self.done(f"the wheel over {n.line()}") if settle else None
 
     def scroll_to(self, what, inside, step=300, most=40):
         for _ in range(most):
@@ -319,6 +320,14 @@ class Window:
         light = [sum(b[start + r * row + c * step + k] for k in range(3)) for r in range(high) for c in range(wide)]
         ground = collections.Counter(v // 24 for v in light).most_common(1)[0][0]
         return sum(abs(v // 24 - ground) > 2 for v in light) / max(1, len(light))
+
+    def part(self, path, n):
+        """The pixels of `n`'s place in a picture, to compare."""
+        out = path + ".part.bmp"
+        subprocess.run(["/usr/bin/sips", "-s", "format", "bmp", "-c", str(round(n.h * 2)), str(round(n.w * 2)), "--cropOffset", str(round(n.y * 2)), str(round(n.x * 2)), path, "--out", out], check=True, capture_output=True)
+        with open(out, "rb") as f: b = f.read()
+        os.unlink(out)
+        return b
 
     def count_color(self, path, rgb, near=12):
         """How many pixels of the picture, at half its size, have about this color."""
@@ -342,6 +351,30 @@ class Window:
             if n.middle[1] <= t.size[1] - 8 and n.shows_at(*n.middle): return t, n
             if abs(n.y - was.y) < 1: break
         raise Failed(f"{n.line()} can't be scrolled into view")
+
+    def undrawn(self):
+        """What a redraw changes that no animation does: places that should have been drawn already, as boxes."""
+        a = self.ask("stale")
+        side, left = a["tile"], {(x, y) for x, y in a["places"]}
+        boxes = []
+        while left:
+            todo = [left.pop()]
+            part = list(todo)
+            while todo:
+                x, y = todo.pop()
+                for next in [(x + dx * side, y + dy * side) for dx in (-1, 0, 1) for dy in (-1, 0, 1)]:
+                    if next in left: left.remove(next); todo.append(next); part.append(next)
+            x, y = min(p[0] for p in part), min(p[1] for p in part)
+            boxes.append((x, y, max(p[0] for p in part) + side - x, max(p[1] for p in part) + side - y))
+        return sorted(boxes)
+
+    def done(self, step):
+        """The end of a step: waits, and compares if asked to."""
+        t = self.settle()
+        if self.compare:
+            boxes = self.undrawn()
+            if boxes: self.late.append((step, boxes))
+        return t
 
     def shot(self, path): self.ask(f"shot {path}")
     def pick(self, *paths): self.ask("pick " + "\x1f".join(paths))
