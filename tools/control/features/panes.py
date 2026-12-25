@@ -99,6 +99,50 @@ def edit_a_file(j):
     j.shows("README.md", called="the diffs list the file")
 
 
+@journey("Panes")
+def a_file_keeps_its_line_ends_and_what_was_typed(j):
+    _, t = in_project(j, "Hello", {"mixed.txt": b"one\r\ntwo\nthree\r\n"})
+    w = j.ui
+    def raw(): return open(f"{folder(t, j)}/mixed.txt", "rb").read()
+    pane(j, "Files")
+    w.press("~mixed.txt")
+    j.shows("three")
+    text = next(n for n in w.settle().nodes if n.role == "field" and n.label == "Code editor")
+    w.click(text.x + 200, text.y + 8)
+    w.key("Cmd+Right")
+    w.type("!")
+    w.key("Cmd+S")
+    j.until("a line typed at keeps its end, and so do the others", lambda: raw() == b"one!\r\ntwo\nthree\r\n")
+    w.type("mine")
+    w.settle()
+    with open(f"{folder(t, j)}/mixed.txt", "wb") as f: f.write(b"theirs\n")
+    w.key("Cmd+S")
+    j.shows("Save failed", called="a file changed on the disk isn't overwritten")
+    j.check("the disk keeps it", raw() == b"theirs\n")
+    w.press("button:Reload file")
+    j.shows("theirs", called="Reload shows it")
+    w.click(text.x + 200, text.y + 8)
+    w.key("Cmd+Z")
+    j.shows("mine", called="and undoing brings back what was typed")
+
+
+@journey("Panes", daemons=("ours",))
+def files_while_the_daemon_is_gone(j):
+    _, t = in_project(j, "Hello")
+    with open(folder(t, j) + "/new-here.txt", "w") as f: f.write("Read again.\n")
+    j.run.stop_daemon()
+    pane(j, "Files")
+    # As in the original: the folder on this Mac is only read by an app that has no client for a daemon.
+    j.shows("client not connected", called="the pane says that the daemon is gone")
+    j.run.start_daemon()
+    def listed():
+        w = j.ui.settle()
+        if any("new-here.txt" in n.label for n in w.nodes): return True
+        for n in w.find("button:Refresh")[:1]: j.ui.press(n)
+        return False
+    j.until("once it is back, Refresh lists the files", listed)
+
+
 def red_square(side=64):
     """A PNG, made by hand so that nothing has to be installed."""
     part = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
@@ -301,8 +345,11 @@ def panes_scroll_by_the_keys(j):
         w.key("Cmd+C")
         w.settle()
         time.sleep(0.2)
-        m = re.match(r"added (\d+)\n$", w.clipboard())
-        return int(m[1]) if m else -1
+        for _ in range(40):
+            m = re.match(r"added (\d+)\n$", w.clipboard())
+            if m: return int(m[1])
+            time.sleep(0.05)
+        return -1
     first = line()
     pane(j, "Diffs")  # the focus is on the tab, and the pointer over the diff
     w.move(1385, 420)
