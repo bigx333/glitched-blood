@@ -2,7 +2,7 @@
 
 What of the original's `internal/ui` (without `mobile`) and `cmd/nova/gui.go` has a counterpart here, what is missing or different, how much a user would notice, and which of its tests have no equivalent. Made on 25 December 2026 from the original at `3615bcc` and the port's files as they lay on disk at `6da4f5c`, other agents' uncommitted work included.
 
-Read a second time, function by function, on the same day at `acbad0f`: Settings, Drive, the pages for threads and issues, the panes, the terminal, the composer and Home. Their findings are rows 13 to 22. The browser with the agents' tools (`app/ui/browser`, `app/browse`, `app/browsermcp`, `app/webviews`, `app/annotate`) and the desktop around the window (`app/nova/desktop`) followed at `157ccec`: rows 23 to 30, then pull requests and automations at `c71badc`, where nothing is missing but what 14 and 15 say of all pages. Everything has been read now. The status column was last compared with `main` at `f87b597`: what is left are the buttons over code and diagrams (rows 1 and 2).
+Read a second time, function by function, on the same day at `acbad0f`: Settings, Drive, the pages for threads and issues, the panes, the terminal, the composer and Home. Their findings are rows 13 to 22. The browser with the agents' tools (`app/ui/browser`, `app/browse`, `app/browsermcp`, `app/webviews`, `app/annotate`) and the desktop around the window (`app/nova/desktop`) followed at `157ccec`: rows 23 to 30, then pull requests and automations at `c71badc`, where nothing is missing but what 14 and 15 say of all pages. Everything has been read now. Every row was done on `main` at `2781bd3`.
 
 ## Result
 
@@ -10,8 +10,8 @@ Read a second time, function by function, on the same day at `acbad0f`: Settings
 
 | | What | A user notices | Original | Whose | Status |
 |---|---|---|---|---|---|
-| 1 | Tooltips never showed, though 146 controls were given one | often | `theme/button.go` and others | `pkg/ui`, `app/theme`, `app/ui/window`; each area for the list below | done in 249c521, e705ba2, c9a0c54; of the list below only "Send to terminal (does not run)" is missing, in `app/richtext` |
-| 2 | The mouse pointer never changes its shape: no hand over links and rows, no arrows over the sidebar's edge and the dividers. `Window.set_cursor` exists and nothing calls it. Native text fields have their I-beam | often | `s.Cursor(…)` in 75 places, and MyGo's links and text | `pkg/ui`, then each area | the engine can since e0cdcaa; done but for the buttons over code and diagrams, in `app/richtext` |
+| 1 | Tooltips never showed, though 146 controls were given one | often | `theme/button.go` and others | `pkg/ui`, `app/theme`, `app/ui/window`; each area for the list below | done in 249c521, e705ba2, c9a0c54, and the list below, the last of it in 2781bd3 |
+| 2 | The mouse pointer never changes its shape: no hand over links and rows, no arrows over the sidebar's edge and the dividers. `Window.set_cursor` exists and nothing calls it. Native text fields have their I-beam | often | `s.Cursor(…)` in 75 places, and MyGo's links and text | `pkg/ui`, then each area | done: the engine in e0cdcaa, the places in the list below, the last of them in 2781bd3 |
 | 3 | Scroll bars: only the chat, plain text areas, diffs and the terminal draw one. The sidebar, the palette, Settings, pages, dialogs and menus have none | often, with a mouse | `theme/palette.go:723`, MyGo's `ui/scrollbar.go` | `pkg/ui` | done in a953b2c, 6943d55 and, for "always show", 4c4281d |
 | 4 | When a run failed the chat doesn't say so: no "Thread error" or "Captain failed", no reason, no Retry, Models & Providers or Delete | whenever a run fails | `thread/timeline.go:2317` | `app/ui/thread` | done in 0a01caf |
 | 5 | A window tab has no menu: Pin Tab, Unpin Tab, Duplicate Tab, Close Tab, Close Other Tabs, Reopen Closed Tab. So a tab can't be pinned. `AppState.toggle_pin_tab` and `close_other_tabs` exist and nothing calls them | yes | `shell/tabstrip.go:323` | `app/ui/shell` | done in 41840d4 |
@@ -101,7 +101,7 @@ A theme button, segment or pill with a `tooltip` shows it once the tooltips are 
 | Visuals | table_view.go:90; widget_view.go:577, 599; chrome.go:490; image_view.go:271, 333 | yes, in 1a8a747 |
 | Composer | composer.go:1891, 1957, 2179, 2212; composer_code_cards.go:221; effort_slider.go:500; home_style.go:71; takeovers.go:285, 546 | yes, in 75981a7 |
 | Text | markdown/view.go:1211. Selectable text has an I-beam and its links a hand, from MyGo | yes, everywhere: 1a8a747, 13b4401, 39e907d, 118792d, 5d5b401 |
-| Text | markdown/code.go:281, mermaid/block.go:251, 261, shell_code_actions.go:56: the buttons over code and diagrams (Copy, Expand, Send to terminal) | **no.** `header_button` in `app/richtext/draw/view.blood`; under the chat's I-beam they now get that |
+| Text | markdown/code.go:281, mermaid/block.go:251, 261, shell_code_actions.go:56: the buttons over code and diagrams (Copy, Expand, Send to terminal) | yes, in 2781bd3 |
 | Panes | overview.go:319, and the dividers of diffs and tables | yes |
 | Terminal | MyGo's `plugins/terminal/view.go`, `pointerShape`: I-beam, arrow or what the program asks for; a hand over a link while Command is held | yes, in 97131c4; shapes the engine lacks are in `GAPS.md` |
 | Browser | floating_browser.go:489 its bar (an open hand), 201 to 208 its edges and corners (arrows in four directions) | yes |
