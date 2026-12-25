@@ -32,6 +32,7 @@ var Fakes = []string{"claude", "codex", "agy", "gh", "tailscale", "ssh", "caffei
 // Config selects the binary under test.
 type Config struct {
 	Bin        string    // nova or novad binary
+	Original   bool      // the binary is the Go original
 	Natives    string    // directory of native libraries the Go binary needs under HOME, or ""
 	Sandbox    bool      // confine processes with sandbox-exec
 	KeepRoot   bool      // leave the temporary directory behind

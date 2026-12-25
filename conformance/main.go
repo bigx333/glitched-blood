@@ -318,7 +318,8 @@ func (o *options) runOne(s scenarios.Scenario, b binaries, budget time.Duration)
 	res.name = s.Name
 	clock := o.awayFromMidnight(s.Name)
 	start := time.Now()
-	w, err := harness.NewWorld(harness.Config{Bin: b.forScenario(s), Natives: b.natives, Sandbox: !o.noSandbox, KeepRoot: o.keep, StepBudget: budget, Zone: o.zone, Clock: clock, ClockLib: o.clockLib}, s.Name)
+	original, _ := b.original() // a mix of the two was refused before
+	w, err := harness.NewWorld(harness.Config{Bin: b.forScenario(s), Original: original, Natives: b.natives, Sandbox: !o.noSandbox, KeepRoot: o.keep, StepBudget: budget, Zone: o.zone, Clock: clock, ClockLib: o.clockLib}, s.Name)
 	if err != nil {
 		res.failed = err.Error()
 		return res

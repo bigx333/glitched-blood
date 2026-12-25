@@ -386,9 +386,11 @@ func (c *Conn) stream(label, method string, params any, noAck bool) *Stream {
 		s.end = harnessErr("no connection: " + err.Error())
 		return s
 	}
-	if strings.HasPrefix(method, "subscribe.") && method != "subscribe.events" {
-		// Only subscribe.events promises that later requests see the
-		// subscription, so give the others a moment to register.
+	if strings.HasPrefix(method, "subscribe.") && (method != "subscribe.events" || c.d.w.cfg.Original) {
+		// The port promises for subscribe.events that later requests see the
+		// subscription. The others need a moment to register, and in the
+		// original this one too: it answers every request in a goroutine, and
+		// leaves out what the store had counted when it got there.
 		defer time.Sleep(150 * time.Millisecond)
 	}
 	go func() {
