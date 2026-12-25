@@ -42,7 +42,7 @@ With `replaces_original: true` it also listens on this machine's Tailscale addre
 
 - **Check and pass on the same reading.** `HostRouting` decodes a call that may go to another host once and encodes that again; checks, routing and the other daemon all see the result. Never check one text and forward another.
 - **`Ctx.local(method)` has full rights.** Only code that names the method itself may use it, never with a name from a client, an agent or another daemon.
-- **An agent's token** can't give more permissions than its thread has. `hold_agent` checks that for other hosts, `thread_access.blood` here.
+- **What an agent may do** depends on its own thread, `ctx.agent_thread`, which `nova mcp` proves. It is "" when that isn't known. A thread id in the parameters is only a claim. `agent_ceiling(ctx)` is the most it may allow, `agent_path(ctx, path)` checks a folder it names, and `hold_agent` does the same for calls to other hosts.
 - **Locks have an order:** the host's (`nova.hosts`) before the sandbox's. `HostHooks.wake_sandbox` runs under the first, so it must not connect.
 - **A cancelled task can't write to the store.** What has to be recorded or cleaned up after a cancel is done outside the cancelled scope or by a job.
 
