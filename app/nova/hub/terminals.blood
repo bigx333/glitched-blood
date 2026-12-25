@@ -23,6 +23,8 @@ priv struct Term {
     session: str,
     /// Tells this viewer from others, for the daemon
     viewer: str,
+    /// The number of the last output there was before; the daemon sends all it kept of it again
+    until: i64,
     inputs: std.sync.Channel<nova.ui.backend.TerminalInput>,
     /// Holds one when the window is ready for news
     takes: std.sync.Channel<u8>,
@@ -65,7 +67,7 @@ priv fn fresh_release(move f: Fresh) {
 
 priv fn term_release(move t: std.sync.Shared<Term>) {
     std.sync.Shared.release_with<Term>(move t) { move t =>
-        let Term { id: _, client, session: _, viewer: _, inputs, takes, closed: _, over, written } = move t
+        let Term { id: _, client, session: _, viewer: _, inputs, takes, closed: _, over, written, until: _ } = move t
         client.release()
         std.sync.Channel.release(move inputs)
         std.sync.Channel.release(move takes)
@@ -84,22 +86,26 @@ priv fn open_terminal(c: Core, hub: u64, at: nova.ui.backend.TerminalPlace) -> n
 
 priv fn attach_or_create(c: Core, s: Session, at: nova.ui.backend.TerminalPlace) -> nova.ui.backend.TerminalOpened needs { std.sys.Random } fails { nova.ui.backend.CallError } {
     let known = trim(at.session)
-    if known != "" && !is_gone(s, known, at.host_id) && (try attach(c, s, known, at)) is .Ok(o) { return o.clone() }
+    if known != "" && last_said(s, known, at.host_id) is .Some(until) && (try attach(c, s, known, at, until)) is .Ok(o) { return o.clone() }
     let p = nova.protocol.TerminalCreateParams { host_id: at.host_id.clone(), thread_id: at.thread_id.clone(), cwd: at.root.clone(), cols: at.cols, rows: at.rows }
     let made = nova.client.terminal_create(s.client, p, CREATE_MS) catch { e => fail lost("create terminal session: $e") }
-    attach(c, s, made.id, at)?
+    attach(c, s, made.id, at, 0)?
 }
 
-/// Whether the shell has ended. Attaching to one succeeds and only ends at once, so ask before.
-priv fn is_gone(s: Session, id: str, host_id: str) -> bool {
+/// The number of a shell's last output, or `.None` once it has ended: attaching to one succeeds and only ends at
+/// once, so ask before.
+priv fn last_said(s: Session, id: str, host_id: str) -> Option<i64> {
     let p = nova.protocol.TerminalListParams { host_id: host_id.clone() }
     match try nova.client.terminal_list(s.client, p, WRITE_MS) {
-        .Ok(l) => !l.sessions.items.any({ t => t.id == id && t.running }),
-        .Err(_) => false,
+        .Ok(l) => {
+            for t in l.sessions.items { if t.id == id && t.running { return .Some(t.last_seq) } }
+            .None
+        },
+        .Err(_) => .Some(0),
     }
 }
 
-priv fn attach(c: Core, s: Session, session: str, at: nova.ui.backend.TerminalPlace) -> nova.ui.backend.TerminalOpened needs { std.sys.Random } fails { nova.ui.backend.CallError } {
+priv fn attach(c: Core, s: Session, session: str, at: nova.ui.backend.TerminalPlace, until: i64) -> nova.ui.backend.TerminalOpened needs { std.sys.Random } fails { nova.ui.backend.CallError } {
     await_last_keys(c, session)
     let viewer = std.enc.hex_str(std.sys.Random.bytes(16) ?? [])
     let conn = nova.rpc.TerminalConn.open(s.client, nova.rpc.TerminalOptions { terminal_id: session.clone(), client_id: viewer.clone(), ack_batch: ACK_BATCH }) catch { e => fail lost("attach terminal $session: $e") }
@@ -109,6 +115,7 @@ priv fn attach(c: Core, s: Session, session: str, at: nova.ui.backend.TerminalPl
         client: s.client.share(),
         session: session.clone(),
         viewer,
+        until,
         inputs: std.sync.Channel.unbounded<nova.ui.backend.TerminalInput>(),
         takes: std.sync.Channel.new<u8>(1),
         closed: std.sync.Atomic.new(false),
@@ -273,12 +280,14 @@ priv fn how_it_ended(code: Option<i64>, problem: str) -> (i64, str) {
 priv fn read_term(t: Term, conn: nova.rpc.TerminalConn, end: Ending) needs { Audience } {
     while (try t.takes.recv()) is .Ok(_) {
         end.owes.store(true, .Release)
+        let old = conn.last_seq() < t.until
         let bytes: Vec<u8> = match try conn.read(0) {
             .Ok(.Some(first)) => first.clone(),
             .Ok(.None) => break,
             .Err(e) => { note_problem(t, end, e); break },
         }
-        while bytes.len() < OUTPUT_MAX {
+        // Old and new don't go together.
+        while bytes.len() < OUTPUT_MAX && (!old || conn.last_seq() < t.until) {
             match try conn.read(GATHER_MS) {
                 .Ok(.Some(more)) => bytes.push_bytes(more),
                 // No more for now; or the end, which the next read tells again.
@@ -286,7 +295,7 @@ priv fn read_term(t: Term, conn: nova.rpc.TerminalConn, end: Ending) needs { Aud
             }
         }
         end.owes.store(false, .Release)
-        Audience.terminal(.Output { id: t.id, bytes })
+        Audience.terminal(.Output { id: t.id, bytes, old })
     }
     t.over.notify_all()
 }
