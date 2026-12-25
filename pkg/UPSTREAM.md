@@ -173,8 +173,7 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 
 ### ui: an open menu and the pointer
 
-- New: `ui/cover.blood` (`View.covers`; `feeling`, which bars, tips and shapes ask; `around`: what floats unclipped is not in the list it was opened in), tested in `ui/bars_tests.blood`. Upstream has only `Style.blocks_input`, which keeps presses back too.
-- Hook: `Mark.covers` in `ui/view.blood` and `ui/slab/memo.blood`.
+- New: `ui/cover.blood`, tested in `ui/bars_tests.blood`: `feeling`, which bars, tips and shapes ask what is over the rest, and `around`: what floats unclipped is not in the list it was opened in.
 
 ### ui: what opens lies over what is drawn later
 
