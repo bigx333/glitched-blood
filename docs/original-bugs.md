@@ -390,3 +390,17 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Fix:** not decided. Refusing would stop a captain that asks from guiding a crew that doesn't, which people use. Possible: refuse only threads outside the sender's own crew, or have such a message wait for the user's consent.
 - **Repeat:** From the agent of a `supervised` thread: `message.send` with the ID of a `full_access` thread and a text that asks for a command. It should run without a question; read from the code, not tried.
 - **Status:** open
+
+### 43. The page of pull requests doesn't load them, and Refresh asks for one project alone
+- **Where:** `renderPullListView` at `internal/ui/pages/pulls.go:456`, its Refresh at `:466`; `defaultRepoPath` at `:246`.
+- **What happens:** the page shows what an Overview pane, Refresh or New PR has loaded, and loads nothing itself. After a start or after adding a project it says "No pull requests", as if there were none. Refresh asks only for the first project that has a folder, so the others' pull requests never come from this page.
+- **Fix:** when the page shows, list each project that has no list yet (`fetched_at` of the poll that the Overview panes share), a few at a time. Say "Loading pull requests…" meanwhile, and why when `gh` can't. Refresh lists all projects, with one message at the end. `ReplaceRepoPulls` keeps those of a project whose list failed.
+- **Repeat:** add a project whose repository has open pull requests and open Pull requests: none, until Refresh. Add a second one and press Refresh: still only the first one's.
+- **Test:** "a project that was just added has its pull requests loaded, once", "Refresh asks about every project, and replaces only the pull requests of those that answered" and "a list that fails says why, but not for a project that isn't on GitHub" in `app/ui/pages/pulls_tests.blood`.
+- **Status:** 0f5265b
+
+### 44. New PR is always for the first project
+- **Where:** `renderNewPRModal` at `internal/ui/pages/pulls.go:1646`, which takes `defaultRepoPath` at `:1688`.
+- **What happens:** the dialog doesn't say or ask which project it is for. With several, the pull request is opened in the first one that has a folder.
+- **Fix:** choose the project in the dialog, with the first one chosen until then. That is a new control, so the user decides.
+- **Status:** open, also in the port (`create` in `app/ui/pages/pulls.blood`)
