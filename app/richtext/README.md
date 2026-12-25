@@ -46,7 +46,8 @@ if wait > 0 { cmds.after(std.time.nanos(wait), .Reader(id, .Tick)) }
 In a virtual list:
 
 - Set `View.top` and `View.bottom` to the part of the text that shows. `ListAt.top` is the *anchor* row's top: subtract the heights of rows `first..anchor` to get the first row's.
-- Set `View.list`, and scroll the list on `Ask.ScrollBy`: `pkg/ui` gives a wheel event only to the innermost handler.
+- A wheel the text has no use for goes on to the list around it. `View.list` is for a list that scrolls by `Ask.ScrollBy` instead.
+- Links' tips, the pointer's shapes and the bars of wide blocks are `pkg/ui`'s: the window shows tips from `Scene.tips` and gives the bars their look with `View.bar_style`.
 
 ### The editor
 
