@@ -136,9 +136,11 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 
 ### 15. Forgotten memory can't be shown or restored
 - **Where:** `cmd/nova/backend.go:1059` and `:1909`; the switch is at `internal/ui/pages/memory.go:159`.
-- **What happens:** the app asks for the list without `IncludeForgotten`, so "Show forgotten" has nothing to show, although the message after forgetting promises it.
-- **Fix:** ask with `IncludeForgotten: true`; the page already hides them until the switch is on.
-- **Status:** open
+- **What happens:** the app asks for the list without `IncludeForgotten`, so "Show forgotten" has nothing to show, although the message after forgetting promises it. A topic can be restored only until the list is read again, which forgetting it sets off.
+- **Fix:** ask with `IncludeForgotten: true` in both places. Nothing else has to change: only Drive's page reads the app's list, and its counts, search and first choice leave forgotten topics out until the switch is on (`countMemory`, `filterMemoryTopics`). Agents' prompts and `memory_list` ask the daemon themselves.
+- **Repeat:** in Drive, tab Memory, forget a topic, go to another one and turn "Show forgotten" on: the topic isn't there, nor after a restart.
+- **Test:** "forgotten memory is read too, at the start and after a change" in `app/nova/live/live_tests.blood`; "the hub's forgotten topics stay hidden until the switch is on, and can be restored" in `app/ui/drive/part_tests.blood`.
+- **Status:** 5574661
 
 ### 16. The last label can't be removed from an issue
 - **Where:** `LabelIDs` in `IssueUpdateParams`, `internal/protocol/methods.go:1485`; `linkedThreadIds` and `linkedPrUrls` beside it are the same.
@@ -189,6 +191,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** the file travels as text in JSON, which replaces every byte that isn't valid UTF-8. A picture arrives broken, and the message says "File uploaded".
 - **Fix:** refuse what isn't UTF-8, as the port does, or send the bytes as an attachment does.
 - **Repeat:** Upload a PNG on the Drive page and compare it with the file in `uploads/`. Read in the code, not tried.
+- **Test:** "a file that isn't text is neither uploaded nor saved over" in `app/ui/drive/files_tests.blood`.
 - **Status:** f67f974
 
 ### 23. Several calls of the pages say nothing when they fail
@@ -196,6 +199,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** the page shows the change and, for memory and automations, "Memory saved" or "Automation saved" at once. When the hub refuses or is gone, nothing corrects it until the next load.
 - **Fix:** take the change back and show the error in the callback.
 - **Repeat:** Stop the daemon with the Memory page open and press Save: "Memory saved".
+- **Test:** "what is typed in a topic waits while another is open, and a failed save keeps it" and "an MCP server is added, probed and deleted, and a failed delete brings it back" in `app/ui/drive/part_tests.blood`.
 - **Status:** f67f974; open for automations and viewed files
 
 ### 24. A branch that can't be checked out shows as checked out
@@ -246,3 +250,30 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Fix:** load it once for each navigation, as `sync_automations` in `app/ui/pages/automations.blood` does.
 - **Repeat:** Open `nova://automation/ID` with a real ID, press New Automation, type a name, and press Pause on any row.
 - **Status:** c71badc
+
+### 31. Drive drops text that wasn't saved
+- **Where:** `internal/ui/pages/drive.go:1063` (files), `internal/ui/pages/memory.go:78` (topics).
+- **What happens:** opening another file or topic replaces the only editor, and what was typed in the first is gone without a question.
+- **Fix:** keep a draft per file and topic, and show it again on the way back.
+- **Test:** "what is typed in a topic waits while another is open, and a failed save keeps it" in `app/ui/drive/part_tests.blood`; "a new version on the hub is read, except over what was typed" in `app/ui/drive/files_tests.blood`.
+- **Status:** f67f974
+
+### 32. Drive shows a file it couldn't read as empty, and saves that
+- **Where:** `fetchDriveFile` at `internal/ui/pages/drive.go:178`, the editor at `:1063`.
+- **What happens:** an error, a file that isn't text and one that came cut (`FileContent.Kind`, `.Truncated`) aren't told apart from a text. The editor shows what there is, often nothing, and "Save Version" stores it over the file. The old version is still in the history.
+- **Fix:** keep the error and the kind with the content, say what is wrong in place of the editor, and don't save.
+- **Test:** "a failed read can't be saved over, and is tried again" and "a file that isn't text is neither uploaded nor saved over" in `app/ui/drive/files_tests.blood`.
+- **Status:** f67f974
+
+### 33. A new memory topic can replace another one's file
+- **Where:** `internal/ui/pages/memory.go:170`; `MemoryStore.Save` in `internal/daemon/runtime/workspace/memory.go:162`.
+- **What happens:** the page names the file `topic-<n>.md` by the number of topics it lists, and the daemon writes to that path whoever's it is. Forgotten topics aren't listed (15), so after one is forgotten the next new topic can take the name of one that is there, whose text is lost.
+- **Fix:** the page picks a name no topic has, forgotten ones included. Better still, the daemon refuses or renames when the path belongs to another ID.
+- **Test:** "a new topic's file takes a name nobody has" in `app/ui/drive/part_tests.blood`.
+- **Status:** 13b4401
+
+### 34. A skill found on disk can't be turned off
+- **Where:** `ToggleSkill` at `internal/daemon/store/settings_misc.go:546`.
+- **What happens:** it updates a row that such a skill doesn't have, and answers `not_found`. The app shows the skill as changed until the next load (23); the port takes the switch back and says so, but can't turn the skill off either.
+- **Fix:** store the skill first when it has no row.
+- **Status:** open

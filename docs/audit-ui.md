@@ -23,8 +23,8 @@ Read a second time, function by function, on the same day at `acbad0f`: Settings
 | 11 | Without an editor, the message lacks its second line, "Choose one in Settings > General" | rarely | `gui.go:440` | `app/ui/panes` | done in 1d6e983 |
 | 12 | The button that enlarges a diagram isn't called "Expand mermaid diagram" | screen readers only | `mermaid/block.go:252` | `app/richtext` | written, in a patch of its owner's |
 | 13 | On Home, threads linked to the draft stay linked after another machine is picked, though they live on the first one and its agent can't reach them. The original drops those that can't be linked there | when linking, then changing the machine | `thread/home.go:364` | `app/ui/composer` | written |
-| 14 | A diagram can be enlarged only in the chat and the panes. In an issue's description and comments, in Drive's files, memory and skills, and in the prompts of Settings its header has no Expand button (`expand: false`) | with diagrams | `pages/pages.go:127` | `app/ui/pages`, `app/ui/drive`, `app/ui/settings` | open; Drive's, with an event for all of them (`EnlargeDiagram`), is written |
-| 15 | What is copied from Markdown outside the chat arrives as plain text: in issues, Drive, the prompts of Settings and the panes. The original puts the text, HTML and Markdown on the clipboard. `Desk.copy_rich` does it (6e90f84) and only the chat calls it | when pasting into a document | `markdown/view.go` | the same, and `app/ui/panes` | written for Drive, Settings and the panes, being written for pages |
+| 14 | A diagram can be enlarged only in the chat and the panes. In an issue's description and comments, in Drive's files, memory and skills, and in the prompts of Settings its header has no Expand button (`expand: false`) | with diagrams | `pages/pages.go:127` | `app/ui/pages`, `app/ui/drive`, `app/ui/settings` | Drive's: 13b4401, with an event for all of them (`EnlargeDiagram`, d6b6792); open for the others |
+| 15 | What is copied from Markdown outside the chat arrives as plain text: in issues, Drive, the prompts of Settings and the panes. The original puts the text, HTML and Markdown on the clipboard. `Desk.copy_rich` does it (6e90f84) and only the chat calls it | when pasting into a document | `markdown/view.go` | the same, and `app/ui/panes` | Drive's: 13b4401; written for Settings and the panes, being written for pages |
 | 16 | Diffs: Collapse reaches only the files looked at so far. One picked afterwards opens unfolded | with several files | `panes/diffs.go:875` | `app/ui/panes` | being written |
 | 17 | Diffs: a double click on the file list's divider doesn't put it back to 220, and the arrow keys don't move it | rarely | `panes/diffs.go:1052` | `app/ui/panes` | being written |
 | 18 | Issues, board: a dragged card has no copy under the pointer, only the card it left is dimmed | yes | `pages/issues.go`, MyGo's `Drag` | `app/ui/pages` | being written |
@@ -107,7 +107,7 @@ A theme button, segment or pill with a `tooltip` shows it once the tooltips are 
 | Browser | floating_browser.go:489 its bar (an open hand), 201 to 208 its edges and corners (arrows in four directions) | yes |
 | Pages | pages.go:314 the tabs, 394 the filters; threads.go:449 the filters, 778 a thread, 882 the check boxes; issues.go:737 an issue | yes |
 | Pages | pulls.go:1338; automations.go:366 | yes |
-| Drive | memory.go:213; explore.go:320 | written |
+| Drive | memory.go:213; explore.go:320 | 13b4401 |
 | Settings | settings.go:2167; settings_projects.go:346; settings_machines.go:835; settings_account_pool.go:289 | written |
 
 ## What agents reach through the browser
