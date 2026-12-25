@@ -1685,6 +1685,14 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Test:** `app/orchestrator/call_ids_tests.blood`; "turn items: one is never replaced by another thread's" in `app/store/turn_items_tests.blood`; "daemon: imported sessions keep their calls, though others have the same names" in `app/server/repeat_tests.blood`; `bugs/283-calls-named-alike-codex`, `-claude` and `-antigravity` in `conformance`.
 - **Status:** fixed in `app/orchestrator`, `app/store` and `app/server`
 
+### 296. Saving a file loses its Finder tags, its access list and the day it was made
+- **Where:** `FS.WriteFile` in `internal/daemon/runtime/workspace/fs.go:525`. A save writes a new file and renames it over the old one, and gives it the owner and the rights of that, but nothing else.
+- **What happens:** with each save in a file tab, Finder's tags and comments, the quarantine mark, attributes of other programs, an access list and the creation date are gone. Saving a skill over its `SKILL.md` does the same.
+- **Fix:** the new file gets them before it takes the old one's place, for a save, a revert, its undoing and a skill. On Linux these are the `user.*` attributes and the POSIX access list. What can't be copied is left out, and the file is saved all the same.
+- **Still lost:** when Revert deletes a new file and Undo makes it again, it has only its text and its rights.
+- **Test:** `app/workspace/attributes_tests.blood`. For Linux there is only a trial by hand, in a container.
+- **Status:** e0fa7bf
+
 ### 300. Option+click in a terminal goes too far over letters with marks
 - **Where:** `newPromptRow` and `promptArrows` in MyGo's `plugins/terminal/prompt.go`; `RowText` in its `internal/vt/terminal.go` gives every code point of a cell.
 - **What happens:** it sends an arrow key for each code point, but `/bin/sh` moves over a letter and its marks, or a joiner, in one step. A click left of such a letter lands a place too far left for each mark between. Plain zsh counts code points, unless it has `COMBINING_CHARS` set, as macOS's `/etc/zshrc` does.
