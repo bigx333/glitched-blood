@@ -963,7 +963,8 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** the daemon sends the first 1 MiB of a text. The tab shows that as the whole file and lets the user edit it, but every save is refused as a conflict, as the checksum is that of the part.
 - **Fix:** say that only the beginning shows, and don't let it be edited.
 - **Repeat:** open a log of 2 MB from Files, change a line and save.
-- **Status:** open; the port's fix is being made with others in `app/ui/panes/file.blood`
+- **Test:** "a file that came cut off says so and can't be changed" in `app/ui/panes/file_tests.blood`
+- **Status:** be3c1ce
 
 ### 258. Reconnect leaves the running shell behind
 - **Where:** the button `shell-restart` in `internal/ui/panes/shell.go:698`, which forgets the session for Reconnect as for Restart.
