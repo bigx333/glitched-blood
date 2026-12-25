@@ -8,7 +8,7 @@ Nothing stands in the way of these. The row goes with the fix.
 
 | Area | Gap | Why | Original file |
 |---|---|---|---|
-| `app/server`, `app/novad/cli` | No build listens on this Mac's Tailscale address or announces itself on the local network yet. Both are ported (`app/server/nearby.blood`) and off by default | `nova.release.main` does it. `tools/build-macos.sh --release-identity` has to build that program instead of `nova.nova.main`; `novad` has no such program yet | `internal/daemon/server/mdns.go` |
+| `tools/build-macos.sh` | With `--release-identity --novad` it still builds the `novad` of a development build, which doesn't listen on this Mac's Tailscale address, announce itself on the local network or use the original's places for skills. The app itself does | It has to build `nova.novad.release.main` there | `cmd/novad/main.go` |
 | `app/rpc` | What follows `invalid params: ` in an error is worded differently, and so is the refusal of a request to `/api/pool/relay` that is no WebSocket | `nova.protocol.json_syntax_error` and `json_type_error` have Go's words, but aren't used here yet; the other text is of Go's WebSocket library | `internal/daemon/server/handlers.go`, `handlers_pool_relay.go` |
 | `app/ui/visuals` | HTML pages in a chat are live, but only their shutting in was tried with real web views, not how they show in a chat | It needs a window; being tried in the VM | `internal/ui/visuals/pool.go` |
 
