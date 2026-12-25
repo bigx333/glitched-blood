@@ -18,7 +18,7 @@ Found since, by the tests written after it and by going on reading, and fixed: a
 - Read the same way after that: `internal/daemon/lifecycle`, `skills` and `cliupdate`, `internal/browsermcp`, `visual`, `annotate`, `poolcli`, `exteditor`, `browse` with `sysweb`, `cmd/novad`, the functions of `internal/protocol`, and `internal/webtarget`, whose `snapshot.js` is the original's byte for byte, as is `overlay.js` of `annotate`. That found bugs 72 to 76, in `lifecycle`, `skills` and `cmd/novad`; the others match.
 - Not read against each other: `internal/browse/conformance` (1,319 lines), tests for an engine of the browser pane, which here are `app/browse/conformance_*`; `palette.go` of `visual`, whose recorded calls are compared; the scripts in pages, as they are copies; and the types of `internal/protocol`, which the comparison and the recorded JSON cover.
 - Every use of `context.WithoutCancel` in the original was looked up here, since a cancelled task of ours can't send a request any more, except in a `defer`. That found two of the faults above.
-- The backend audit then read `secrets`, `runtime/pty` and the rest of `sandbox` line by line. The ports are faithful, security included: credential files stay `0600` with an atomic replace, the vault's name and thread-id checks and its redaction (text, stream and JSON) match, the terminal caps, the replay ring, the smallest-viewer size and the per-client input de-duplication match, and Boat keeps no static key and wipes the same ten token keys when its origin changes. The one original defect found is bug 100 (`kill(-1)`), which the port never had. Two differences that stay are a non-UTF-8 secret file refused instead of read (GAPS), with the side effect that such a thread's other secrets aren't redacted after a restart, and a shell's working directory falling back to `/` rather than the daemon's when `HOME` is unset. The sandbox HTTP helpers (16 MiB body cap, status→error mapping, URL redaction) live in the port's web and boat layer, out of this audit's scope.
+- The backend audit then read `secrets`, `runtime/pty` and the rest of `sandbox` line by line, and checked the sandbox HTTP helpers (`web.blood`) against local fake servers. The ports are faithful, security included: credential files stay `0600` with an atomic replace, the vault's name and thread-id checks and its redaction (text, stream and JSON) match, the terminal caps, the replay ring, the smallest-viewer size and the per-client input de-duplication match, Boat keeps no static key and wipes the same ten token keys when its origin changes, and the HTTP helpers match Go's 16 MiB body cap, 401/403→unauthorized and 404→not-found mapping, ten-redirect limit with credentials dropped on a cross-host hop, and error messages that carry no query or userinfo. The one original defect found is bug 100 (`kill(-1)`), which the port never had. Two port differences were fixed in 912c9bb: a non-UTF-8 secret file, still refused for writing (GAPS), no longer stops the thread's readable secrets from being redacted after a restart; and a shell with no cwd and no `HOME` now starts in the daemon's own working folder, not `/`.
 
 ## Open points
 
@@ -255,7 +255,7 @@ Not counted as missing, because nothing in the original uses it either: collecti
 
 | Go file | Here | Missing or different | Matters |
 |---|---|---|---|
-| `manager.go` | app/ptyhost: terminals, serve, shell, error | Read in full; the port guards `kill(-1)` (bug 100). Shell cwd falls back to `/` when `HOME` is unset, not the daemon's | low |
+| `manager.go` | app/ptyhost: terminals, serve, shell, error | Read in full; the port guards `kill(-1)` (bug 100). A shell with no cwd and no `HOME` starts in the daemon's folder (912c9bb) | – |
 | `ring.go` | app/ptyhost/ring | Read in full; faithful | – |
 
 ### `internal/daemon/runtime/workspace`
@@ -297,7 +297,7 @@ Not counted as missing, because nothing in the original uses it either: collecti
 |---|---|---|---|
 | `dotenv.go` | app/secrets/dotenv | – | – |
 | `redact.go` | app/secrets/redact | – | – |
-| `secrets.go` | app/secrets: vault, names, files | A secret file that isn't UTF-8 (in GAPS); as a side effect such a thread's other secrets stop being redacted after a restart | low |
+| `secrets.go` | app/secrets: vault, names, files | A secret file that isn't UTF-8 is still refused for writing (GAPS), but its readable siblings are redacted again after a restart (912c9bb) | – |
 
 ### `internal/daemon/server`
 
