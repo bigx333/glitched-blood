@@ -1893,6 +1893,15 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Test:** "333: what a sandbox's daemon makes has the usual rights, and only its secrets are for the owner alone" in `app/sandbox/bootstrap_tests.blood`; tried with the real engine
 - **Status:** 927b4e8
 
+### 334. A limit or a lost connection in the first turn after a restart costs the conversation
+- **Where:** `EventTurnCompleted` in `internal/daemon/orchestrator/engine.go:3826`: any turn that ends with an error before its first output goes to `tryResumeFallback` if its session was resumed, whatever the error says.
+- **What happens:** Nova takes a used-up plan, an overloaded API or a missing connection for a conversation that the agent no longer knows. It marks the conversation as gone, starts a new one with an excerpt of the old, and sends the message a second time. The agent goes on from the excerpt, and the real conversation is never used again.
+- **When:** the first message after a start of the daemon. In the port also the first one after an hour without work, as the agent's process is ended then (bug 224), which made it likely after a limit.
+- **Fix:** start anew only if the error says that the conversation is unknown. A process that ends without a word before its first output still gets a new one.
+- **Repeat:** let Claude's plan run out, start the daemon again and send a message: `claude` is started twice, the second time without `--resume`.
+- **Test:** "basics: a limit in the first turn after a resume doesn't cost the conversation" in `app/orchestrator/basics_tests.blood`, and "daemon: a thread that meets the next limit waits again" in `app/server/limit_tests.blood`, which found it
+- **Status:** fixed in the commit that adds this entry
+
 ## Found by the user
 
 ### 322. Home always scrolls a little, and has a scroll bar
