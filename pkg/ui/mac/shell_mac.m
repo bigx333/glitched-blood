@@ -2956,6 +2956,7 @@ static NSView *shell_hit_view(const MacShell *s, NSPoint win_pt) {
 #include "back_mac.inc"
 #include "edit_mac.inc"
 #include "room_mac.inc"
+#include "page_keys_mac.inc"
 
 static uint64_t blood_ui_poll_impl(
     uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap,

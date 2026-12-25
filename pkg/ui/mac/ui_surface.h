@@ -31,6 +31,12 @@ typedef void (*UiSurfacePlacer)(NSView *root, NSView *metal, NSView *above, cons
 + (void)setPlacer:(UiSurfacePlacer)fn;
 @end
 
+@interface UiSurfaceHost (Keys)
+// A key that `view` had the keyboard for and has no use for; nil for an Escape that came as a command. NO when it
+// has to go on up the responder chain.
++ (BOOL)keyLeft:(NSEvent *)e in:(NSView *)view;
+@end
+
 // What a hosted view (a direct child of the window's content view) may answer.
 @protocol UiHostedSurface <NSObject>
 @optional

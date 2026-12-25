@@ -83,6 +83,12 @@ static void push_event(uint32_t kind, uint64_t page, uint64_t request, int64_t c
     for (NSUInteger i = 0; i < self.over.length / sizeof(NSRect); i++) if (NSPointInRect(at, over[i])) return nil;
     return [super hitTest:p];
 }
+// What the page left comes up the responder chain: a key, or Escape as the command it stands for.
+- (void)keyDown:(NSEvent *)e { if (![NSClassFromString(@"UiSurfaceHost") keyLeft:e in:self]) [super keyDown:e]; }
+- (void)cancelOperation:(id)sender {
+    if (![NSClassFromString(@"UiSurfaceHost") keyLeft:nil in:self]) [self.nextResponder doCommandBySelector:@selector(cancelOperation:)];
+    (void)sender;
+}
 @end
 
 // Marks over a page's lower right corner.

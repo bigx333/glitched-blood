@@ -1434,6 +1434,37 @@ static bool page_in_overlay(uint64_t host, NSWindow *win, uint32_t page) {
     return ok;
 }
 
+// The page has the keyboard. Command J and Escape come back from it, as it has no use for them, and a letter and
+// Tab don't. One that the page takes, as its Command E here, doesn't either.
+static bool keys_left(uint64_t host, NSWindow *win, uint64_t page) {
+    static const char js[] = "addEventListener('keydown', e => { if (e.metaKey && e.key == 'e') e.preventDefault(); })";
+    (void)blood_ui_webview_op(page, WV_OP_EVAL, 0.0, (const uint8_t *)js, sizeof(js) - 1);
+    (void)blood_ui_webview_op(page, WV_OP_FOCUS, 0.0, NULL, 0);
+    drain(host);
+    static const struct { const char *c; uint16_t code; NSEventModifierFlags mods; int32_t want; } keys[] = {
+        { "e", kVK_ANSI_E, NSEventModifierFlagCommand, 0 }, { "j", kVK_ANSI_J, NSEventModifierFlagCommand, 'j' }, { "x", kVK_ANSI_X, 0, 0 },
+        { "\t", kVK_Tab, 0, 0 }, { "\x1b", kVK_Escape, 0, 27 }, { "[", kVK_ANSI_LeftBracket, NSEventModifierFlagCommand, '[' } };
+    bool ok = [win.firstResponder isKindOfClass:NSView.class] && win.firstResponder != metal_view_of(host);
+    printf("keys a page leaves: focused %d", ok);
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        NSString *c = @(keys[i].c);
+        for (int up = 0; up < 2; up++) [NSApp postEvent:[NSEvent keyEventWithType:up ? NSEventTypeKeyUp : NSEventTypeKeyDown location:NSZeroPoint modifierFlags:keys[i].mods timestamp:0
+            windowNumber:win.windowNumber context:nil characters:c charactersIgnoringModifiers:c isARepeat:NO keyCode:keys[i].code] atStart:NO];
+        int32_t got = 0;
+        uint32_t left = 0u;
+        for (double end = now_s() + (keys[i].want ? 3.0 : 0.6); now_s() < end && !(got && got == keys[i].want);) {
+            HostEvent evs[16];
+            const uint64_t n = blood_ui_poll(host, 10, evs, 16);
+            for (uint64_t k = 0; k < n; k++) if (evs[k].kind == 7u || evs[k].kind == 8u) { got = evs[k].kind == 7u ? evs[k].a : evs[k].b; left = evs[k].mods & UI_MOD_LEFT; }
+        }
+        const bool right = keys[i].want == 0 ? got == 0 : got != 0 && left != 0u && (keys[i].want == 27 || got == keys[i].want);
+        printf(", %zu: %d%s", i, got, right ? "" : " WRONG");
+        ok = ok && right;
+    }
+    printf("\n");
+    return ok;
+}
+
 // nova_smoke --pages N, built with ui/webview/mac/webview_mac.m: a real page over a part of the window, moved,
 // hidden and shown again, while the rest changes its colour N times. Each change must show. It doesn't take the
 // keyboard.
@@ -1507,6 +1538,7 @@ static bool pages(int n) {
         if (abs(got - want) > 40 || !marked) { wrong++; printf("%d: %d, not %d, mark %d, page %d\n", k, got, want, marked, k % 3 != 2); fflush(stdout); }
     }
     if (!page_in_overlay(host, win, (uint32_t)page)) wrong++;
+    if (!keys_left(host, win, page)) wrong++;
     const bool shown = (blood_ui_webview_state(page) & WV_IS_OPEN) != 0u;
     printf("pages: %d of %d wrong, the page gone %d times, %d frames, page open %d\n", wrong, n, gone, frames, shown);
     (void)blood_ui_webview_op(page, WV_OP_CLOSE, 0.0, NULL, 0);
