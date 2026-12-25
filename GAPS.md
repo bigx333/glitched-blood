@@ -72,10 +72,6 @@ Nothing stands in the way of these. The row goes with the fix.
 | `app/ui/settings` | The pointer isn't a crosshair over the square of the color picker | `pkg/ui` has no such shape | MyGo's `ui/colorpicker.go` |
 | `app/ui/settings` | A browser that loads the boat.dev return page again right after signing in gets no page, where the original says "Already connected" for half a second more | The page stops listening once it has answered | `internal/ui/pages/boat_oauth_local.go` |
 | `app/ui/shell` | Toasts fade in place as they leave, where the original also slides them 24 points to the right | As the exits of `app/theme` above | `internal/ui/shell/overlays.go` |
-| `app/ui/shell` | A click on Home starts the wind's ripple as the button goes down, not up | Only the box that took the press hears the release, and the page has to keep its presses | `internal/ui/shell/shell.go` |
-| `app/ui/shell` | A Captain's rename field closes, and saves, when it is scrolled far out of view | The list draws only the rows near the view, which keeps it fast with thousands of threads | `internal/ui/shell/sidebar.go` |
-| `app/ui/shell` | Items of the needs-you menu have no tooltip | An item of `nova.ui.menu` holds none; what it would say is in the thread's own | `internal/ui/shell/needs_you_queue.go` |
-| `app/ui/shell` | A screen reader doesn't follow the palette's choice as the arrow keys move it | The focus stays in the field, and `pkg/ui` has no active descendant | `internal/ui/shell/palette.go` |
 | `app/ui/shell`, `app/ui/tile` | A screen reader hears the sidebar's edge and the grips between panes as buttons | `pkg/ui` has no splitter's role | `internal/ui/shell/shell.go`, `internal/ui/tile/surface.go` |
 | `app/ui/state` | A shortcut on the Insert key does nothing | `ui.KeyIn` has no such key | `internal/ui/state/shortcuts.go` |
 | `app/ui/terminal` | In a terminal, Option+click doesn't move the shell's cursor to the place clicked | It takes the shell's marks around its prompt and a count of arrow keys; few shells send the marks | `plugins/terminal/view.go` of MyGo (`clickToMove`) |
