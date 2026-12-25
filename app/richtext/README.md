@@ -37,7 +37,7 @@ let wait = reader.tick_in()
 if wait > 0 { cmds.after(std.time.nanos(wait), .Reader(id, .Tick)) }
 ```
 
-`Ask` is one of `Open` (a link), `Copy` (text, HTML and Markdown), `CopyText`, `Menu`, `ScrollTo`, `ScrollBy`, `Widget`, `Run`, `Expand`, `Check`. For a menu, `reader.menu()` has the items as data.
+`Ask` is one of `Open` (a link), `Copy` (text, HTML and Markdown), `CopyText`, `Menu`, `ScrollTo`, `Widget`, `Run`, `Expand`, `Check`. For a menu, `reader.menu()` has the items as data.
 
 - **Streaming:** append to `reader.text` and call `reader.text.update(…)`, as under [Showing Markdown](#showing-markdown).
 - **Images, diagrams and pills** live in a `Media`, one per window. `media.wanted(reader.text, mut wants)` says what to load; answer with `put_picture` and `put_diagram`. Diagrams are below, under "Mermaid". `put_pill` sets how a link shown as a widget looks.
@@ -46,7 +46,7 @@ if wait > 0 { cmds.after(std.time.nanos(wait), .Reader(id, .Tick)) }
 In a virtual list:
 
 - Set `View.top` and `View.bottom` to the part of the text that shows. `ListAt.top` is the *anchor* row's top: subtract the heights of rows `first..anchor` to get the first row's.
-- A wheel the text has no use for goes on to the list around it. `View.list` is for a list that scrolls by `Ask.ScrollBy` instead.
+- A wheel the text has no use for goes on to the list around it.
 - Links' tips, the pointer's shapes and the bars of wide blocks are `pkg/ui`'s: the window shows tips from `Scene.tips` and gives the bars their look with `View.bar_style`.
 
 ### The editor
