@@ -108,6 +108,7 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 ### ui: telling the app the size a node was laid out at
 
 - New: `ui/tip.blood` (`View.tip`, `Scene.tips`), `ui/app/tip.blood` (`Runner.tips`), `ui/tip_tests.blood`.
+- `View.feels_pointer` and `Tips.felt`, in the same file: the node under the pointer that changes with it, and where on it the pointer is. `Mark.feels` in `ui/view.blood`, kept in `ui/slab/memo.blood`.
 - Hooks: `Mark.tip` in `ui/view.blood`, shifted with a kept memo in `ui/slab/memo.blood`; `Ephemera.tips` in `ui/routing/ephemera.blood`, noted at the start of `InputDriver.begin_input_with_meta` in `ui/step.blood`.
 - New: `ui/size.blood` (`View.on_size`, `Scene.settle_sizes`, `SizeDriver`), `ui/size_tests.blood`, `ui/app/size_tests.blood`.
 - Hook: `SizeDriver` between the step and the present in `ui/window/run.blood` and `ui/app/runner.blood`, each with a `Sizing` stage; `InputDriver.begin_size` in `ui/step.blood`, an input probe under a key of its own; `Mark.known` in `ui/view.blood` and `ui/slab/memo.blood`.

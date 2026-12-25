@@ -58,7 +58,6 @@ Nothing stands in the way of these. The row goes with the fix.
 | `app/nova` | `SIGTERM` and `SIGINT` quit without asking about runs in progress; the runs go on. The original asks | Whoever sends a signal may not be at the screen to answer | `cmd/nova/gui.go:548` (MyGo's `signal_unix.go`) |
 | `app/browse` | Pages show on macOS only; elsewhere a tab says it couldn't start | `ui.webview` has no engine on Linux and Windows | `internal/browse/sysweb/sysweb.go` |
 | `app/annotate` | A cropped screenshot is always written as 8-bit RGBA | `pkg/image` decodes to RGBA8 only | `internal/annotate/crop.go` |
-| `app/theme` | The dots around an empty state's icon don't lean toward the pointer | It needs the pointer's place and a pressure per icon in the state, for a detail few would miss | `internal/ui/theme/orbit.go` |
 | `app/ui/code` | A diff in two columns is one Tab stop, where the original has two text fields | The viewer draws its own rows | MyGo's `ui/editor/diffview.go` |
 | `app/ui/code` | Of a text over 32 kB, a screen reader gets the 128 to 192 lines around the caret, so reading on by itself stops at their end | The text is handed over with every frame; all of a large file would slow down typing | MyGo's `ui/editor` |
 | `app/theme/sound` | Sounds play on macOS only | The original's audio library also plays on Linux and Windows; `pkg/audio` has no output, so `sound_mac.c` is ours | `internal/ui/theme/sound.go` |
