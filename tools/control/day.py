@@ -491,7 +491,9 @@ class Day:
 
     def whole(self):
         self.projects = []
-        told(self.j, f'''if (/echo hello/ && -e "{self.run.dir}/shown") {{ s/"name":"Bash"/"name":"mcp__nova__show_visual"/; }}
+        # A model thinks before its first tool. Without that the hub can't tell what the tool started from what the CLI did.
+        told(self.j, f'''if (/"tool_use"/ && !$began++) {{ select(undef, undef, undef, 0.4); }}
+if (/echo hello/ && -e "{self.run.dir}/shown") {{ s/"name":"Bash"/"name":"mcp__nova__show_visual"/; }}
 if (/"content":"hello\\\\n"/) {{ my $f = -e "{self.run.dir}/shown" ? "{self.run.dir}/shown" : "{self.run.dir}/log"; open(F, $f); local $/; my $l = <F>; s/"content":"hello\\\\n"/"content":$l/; }}''')
         with open(self.run.dir + "/log", "w") as f: json.dump("".join(f"line {i:06d} of the log\n" for i in range(1, 5001)), f)
         for name in ("harbor", "orchard", "quarry"): self.project(name)
