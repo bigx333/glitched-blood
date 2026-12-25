@@ -343,6 +343,78 @@ def no_traps(a):
 
 
 @part
+def effort_slider(a):
+    """Held while the list of models comes again and its provider has gone. The levels stay all the same: the daemon has
+    them fixed for each provider, so that fewer of them come only from another hub (tested in models_tests.blood)."""
+    vm("put", AREA, machine.HERE + "/nvcall.py")
+    probe = "python3 nvcall.py provider.probe '" + json.dumps({"providerId": "codex"}) + "'"
+    a.project()
+    a.key("Cmd+N")
+    a.one("What should we build?", role="")
+    a.click("Model: ")
+    a.click(CODEX[0])
+    a.click(CODEX[1])
+    time.sleep(0.6)
+    n = a.one("Effort", "Slider")
+    left, right = (n.x + 12, n.mid[1]), (n.x + n.w - 12, n.mid[1])
+
+    def level():
+        n = next(iter(a.find("Effort", "Slider")), None) if a.tree() else None
+        return n.value.strip("'") if n else None
+
+    a.click(left)
+    a.equal("its first level is Codex's", level(), "Minimal")
+    held = subprocess.Popen([machine.ROOT + "/tools/vm.sh", "run", AREA, f"~/hand drag {left[0]} {left[1]} {right[0]} {right[1]} 6"])
+    time.sleep(3)
+    said = run("mv bin/codex gone; " + probe)
+    held.wait()
+    time.sleep(1)
+    a.check("the hub says that Codex has gone", '"available": false' in said, said[:200])
+    a.check("let go after that, the app goes on", a.alive() and a.has("What should we build?"))
+    a.shot("without-codex")
+    now = level()
+    a.say(f"the slider stands at {now}")
+    if now:
+        a.click(left)
+        a.equal("both ends can still be picked", level(), "Minimal")
+        a.click(right)
+        a.equal("the last one too", level(), "Max")
+    a.key("Escape")
+    run("mv gone bin/codex; " + probe)
+    a.thread("After all that")
+
+
+@part
+def menus(a):
+    """What lies beside an open menu: a click there only closes it, and what is under the pointer shows it."""
+    a.project()
+    side = lambda name: a.one(name, "Button", where=lambda n: n.x < 220, exact=True)
+    is_open = lambda: any(n.role == "AXMenu" and n.h > 60 and n.y > 30 for n in a.tree())
+    there = lambda: a.has("Echo: Hello project")
+    issues, threads = side("Issues"), side("Threads")
+    a.hover(600, 500)
+    a.shot("at-rest")
+    a.hover(*issues.mid)
+    a.shot("hover-without-menu")
+    for what, opens in (("the + menu", lambda: a.click("Open pane tab", role="", where=lambda n: n.x > 900)),
+                        ("a thread's menu", lambda: a.click("Hello project", "right", where=lambda n: n.x < 220)),
+                        ("a message's menu", lambda: a.click(a.one("Echo: Hello project", role=""), "right"))):
+        opens()
+        time.sleep(0.6)
+        if not a.check(f"{what} opens", is_open()): continue
+        m = next(n for n in a.nodes if n.role == "AXMenu" and n.h > 60 and n.y > 30)
+        a.say(f"{what} is at {m.x:g},{m.y:g}")
+        a.hover(*issues.mid)
+        a.shot("hover-beside-" + re.sub(r"\W+", "-", what))
+        a.click(threads)
+        time.sleep(0.4)
+        a.check(f"a click beside {what} closes it", not is_open())
+        a.check("and does nothing else", there())
+    a.click(threads)
+    a.until("the next click goes through", lambda: a.has("Search threads by title"))
+
+
+@part
 def worktrees(a):
     """New worktrees in a folder of the user's choice, and what is said when that is gone."""
     a.project()
