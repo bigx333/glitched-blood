@@ -13,8 +13,15 @@ pub struct Memory {
     pub body: nova.richtext.draw.Editor = nova.richtext.draw.Editor.plain("")
     /// The topic the fields are of
     priv loaded: str = ""
-    /// What the fields held when they were filled in
+    /// What the fields held when they were filled in, and the topic then
     priv base: Draft = Draft {}
+    priv origin: nova.protocol.MemoryTopic = nova.protocol.MemoryTopic {}
+    /// The fields aren't what they were filled in with, as of the last `sync`
+    priv changed: bool = false
+    /// What the hub has instead, by topic, as Save found out
+    priv theirs: Map<str, TheirTopic> = Map.new()
+    /// What to do once the user has answered about unsaved edits
+    priv next: Option<MemoryMsg> = .None
     /// What was typed in topics left without saving
     priv kept: Map<str, Kept> = Map.new()
     /// Topics made here that the hub hasn't got yet
@@ -26,10 +33,14 @@ pub struct Memory {
 
 /// The fields of a topic.
 @derive(Eq)
-priv struct Draft { title: str = "", description: str = "", body: str = "" }
+pub struct Draft { title: str = "", description: str = "", body: str = "" }
 
 /// A draft, and what it was made from.
-priv struct Kept { draft: Draft, base: Draft }
+priv struct Kept { draft: Draft, base: Draft, origin: nova.protocol.MemoryTopic }
+
+/// A topic that somebody else has changed since the edit of it began, or deleted.
+@derive(Eq)
+pub struct TheirTopic { pub now: Option<nova.protocol.MemoryTopic> }
 
 @derive(Eq)
 pub enum MemoryMsg {
@@ -45,6 +56,10 @@ pub enum MemoryMsg {
     Restore,
     OpenThread(str),
     Lane(nova.ui.pagekit.LaneMsg),
+    /// Not saved: the hub has something else than the edit began from.
+    Changed { id: str, theirs: TheirTopic },
+    /// The text of topic `of` was saved as one of its own.
+    Copied { of: str, reply: Result<nova.protocol.MemoryTopic, nova.ui.backend.CallError> },
     Did { id: str, what: Change, reply: Result<nova.protocol.MemoryTopic, nova.ui.backend.CallError> },
 }
 
@@ -53,8 +68,9 @@ pub enum Change { Save, Forget, Restore }
 
 @derive(Eq)
 pub enum MemoryJob {
-    /// `fresh` is a topic the hub hasn't got yet
-    Save { params: nova.protocol.MemorySaveParams, fresh: bool },
+    /// `fresh` is a topic the hub hasn't got yet. Any other is saved over `base`, or over what the user has agreed to.
+    Save { params: nova.protocol.MemorySaveParams, fresh: bool, base: Draft, over: Option<TheirTopic> },
+    Copy { of: str, params: nova.protocol.MemorySaveParams },
     Forget(str),
     Restore(str),
 }
@@ -91,15 +107,17 @@ fn on_memory(mut app: nova.ui.state.AppState, mut m: Memory, move msg: MemoryMsg
         .Scope(scope) => { m.scope = scope.clone(); m.lane.to_top() },
         .ShowForgotten => m.show_forgotten = !m.show_forgotten,
         .Search(text) => { m.search = move text; m.lane.to_top() },
-        .New => new_topic(mut app, mut m),
-        .Open(id) => m.selected = id.clone(),
+        .New => if m.may_leave(mut app, .New) { new_topic(mut app, mut m) },
+        .Open(id) => if id == m.selected || m.may_leave(mut app, .Open(id.clone())) { m.selected = id.clone() },
         .Title(text) => m.title = move text,
         .Description(text) => m.description = move text,
-        .Save => save_topic(app, mut m, mut cx),
+        .Save => { let id = m.selected.clone(); m.save(id, .None, mut cx) },
         .Forget => change_topic(mut app, mut m, .Forget, mut cx),
         .Restore => change_topic(mut app, mut m, .Restore, mut cx),
         .OpenThread(id) => app.open_thread(id),
         .Lane(x) => m.lane.on(x),
+        .Changed { id, theirs } => topic_differs(mut app, mut m, id, theirs),
+        .Copied { of, reply } => topic_copied(mut app, mut m, of, reply),
         .Did { id, what, reply } => topic_changed(mut app, mut m, id, what, reply),
     }
 }
@@ -115,17 +133,22 @@ fn scope_of(app: nova.ui.state.AppState, t: nova.protocol.MemoryTopic) -> str {
     match app.project(t.project_id) { .Some(p) => "${scope_label(t.scope)} (${p.name})", .None => scope_label(t.scope) }
 }
 
-/// A topic of its own, which the hub gets when it is saved. The hub takes the ID as it is, so it has to
-/// be one that no other window made.
-priv fn new_topic(mut app: nova.ui.state.AppState, mut m: Memory) {
+/// An ID for a new topic. The hub takes it as it is, so it has to be one that no other window made.
+priv fn new_id(app: nova.ui.state.AppState) -> str {
     let n = app.now.unix_nanos()
     while topic_at(app, "mem-$n") is .Some(_) { n += 1 }
+    "mem-$n"
+}
+
+/// A topic of its own, which the hub gets when it is saved.
+priv fn new_topic(mut app: nova.ui.state.AppState, mut m: Memory) {
+    let id = new_id(app)
     let scope: nova.protocol.MemoryScope = if m.scope == "" { .User } else { nova.protocol.MemoryScope.from_text(m.scope) }
     // Agents get a project's topics only in that project, so one without a project would reach nobody.
     let project_id = if scope == .User { "" } else { project_in_use(app) }
     if scope != .User && project_id == "" { let _ = app.toast(.Warning, "Add a project first", "A topic with this scope is for the agents of one project."); return }
     let topic = nova.protocol.MemoryTopic {
-        id: "mem-$n", scope, project_id, file: "topic-${app.memory_topics.len() + 1}.md", title: "Untitled Memory Topic", description: "Local agent preference or note"
+        id, scope, project_id, file: "topic-${app.memory_topics.len() + 1}.md", title: "Untitled Memory Topic", description: "Local agent preference or note"
         body: "## Key Context\n\n- Add persistent guidance here.\n", created_at: app.now, updated_at: app.now
     }
     m.fresh.push(topic.clone())
@@ -135,15 +158,114 @@ priv fn new_topic(mut app: nova.ui.state.AppState, mut m: Memory) {
     app.touch(.Data)
 }
 
-priv fn save_topic(app: nova.ui.state.AppState, mut m: Memory, mut cx: nova.ui.state.Cx<Msg, Job>) {
-    let .Some(i) = topic_at(app, m.selected) else { return }
-    let t = app.memory_topics[i].clone()
-    if !m.busy.insert(t.id.clone()) { return }
-    let fresh = m.fresh.find_index({ x => x.id == t.id }) is .Some(_)
-    cx.run(.Memory(.Save { fresh, params: nova.protocol.MemorySaveParams {
-        id: t.id, scope: t.scope, project_id: t.project_id, file: t.file, title: nova.ui.state.trimmed(m.title), description: nova.ui.state.trimmed(m.description)
-        body: m.body.draft.text(), source_thread_id: t.source_thread_id
-    } }))
+/// What a topic is called in the question about its unsaved edits, and the way back.
+fn topic_key(id: str) -> str { "drive:topic:$id" }
+
+priv fn topic_of(key: str) -> Option<str> { .Some((std.text.strip_prefix(key, "drive:topic:") ?? return .None).clone()) }
+
+/// Whether two are the same but for space around them, which the hub takes off.
+priv fn Draft.is_like(a: Draft, b: Draft) -> bool {
+    nova.ui.state.trimmed(a.title) == nova.ui.state.trimmed(b.title) && nova.ui.state.trimmed(a.description) == nova.ui.state.trimmed(b.description) && nova.ui.state.trimmed(a.body) == nova.ui.state.trimmed(b.body)
+}
+
+/// What was typed in a topic, which may be open or not.
+priv fn Memory.edits_of(m: Memory, id: str) -> Option<Kept> {
+    if m.loaded == id { return .Some(Kept { draft: m.draft(), base: m.base.clone(), origin: m.origin.clone() }) }
+    match m.kept.get_view_str(id) { .Some(k) => .Some(Kept { draft: k.draft.clone(), base: k.base.clone(), origin: k.origin.clone() }), .None => .None }
+}
+
+priv fn params_of(k: Kept) -> nova.protocol.MemorySaveParams {
+    let t = k.origin
+    nova.protocol.MemorySaveParams {
+        id: t.id.clone(), scope: t.scope.clone(), project_id: t.project_id.clone(), file: t.file.clone(), title: nova.ui.state.trimmed(k.draft.title), description: nova.ui.state.trimmed(k.draft.description)
+        body: k.draft.body.clone(), source_thread_id: t.source_thread_id.clone()
+    }
+}
+
+/// Saves what was typed in a topic, if the hub still has what the edit began from, or `over`.
+priv fn Memory.save(mut m: Memory, id: str, over: Option<TheirTopic>, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let .Some(k) = m.edits_of(id) else { return }
+    if !m.busy.insert(id.clone()) { return }
+    let fresh = m.fresh.find_index({ x => x.id == id }) is .Some(_)
+    cx.run(.Memory(.Save { params: params_of(k), fresh, base: k.base, over: over.clone() }))
+}
+
+/// Asks what to do with a text when somebody else has changed the topic since.
+priv fn topic_differs(mut app: nova.ui.state.AppState, mut m: Memory, id: str, theirs: TheirTopic) {
+    let _ = m.busy.remove(id)
+    let .Some(k) = m.edits_of(id) else { return }
+    m.theirs.insert(id.clone(), theirs.clone())
+    let name = or(k.origin.title, k.origin.file)
+    let title = if theirs.now is .None { "\"$name\" was deleted since you opened it" } else { "\"$name\" has changed since you opened it" }
+    let _ = app.save_failed(topic_key(id), "$title.")
+    let .Some(t) = theirs.now else { app.ask(nova.ui.state.Modal { title, body: "Save Anyway puts it back with your text.", confirm_label: "Save Anyway", confirm: .ReplaceTheirs(topic_key(id)) }); return }
+    // The hub notes only from which thread a topic last came, so the same as before can't be told from the user.
+    let who = if t.source_thread_id != "" && t.source_thread_id != k.origin.source_thread_id { "${thread_words(app, t.source_thread_id)} saved it" } else { "It was saved" }
+    app.ask(nova.ui.state.Modal {
+        title
+        body: "$who ${nova.ui.pagekit.when(app, t.updated_at)}. Replace puts your text in its place, and the other one is gone. Keep Both saves yours as a topic of its own."
+        confirm_label: "Replace", danger: true, confirm: .ReplaceTheirs(topic_key(id))
+        other_label: "Keep Both", other: .Some(.KeepBoth(topic_key(id)))
+    })
+}
+
+/// Saves what was typed as a topic of its own, whose name says so.
+priv fn Memory.save_beside(mut m: Memory, app: nova.ui.state.AppState, id: str, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let .Some(k) = m.edits_of(id) else { return }
+    if !m.busy.insert(id.clone()) { return }
+    let p = params_of(k)
+    cx.run(.Memory(.Copy { of: id.clone(), params: nova.protocol.MemorySaveParams { id: new_id(app), file: free_beside(p.file, [p.file.clone()]), title: "${or(p.title, k.origin.title)} (my version)", ..p } }))
+}
+
+priv fn topic_copied(mut app: nova.ui.state.AppState, mut m: Memory, of: str, reply: Result<nova.protocol.MemoryTopic, nova.ui.backend.CallError>) {
+    let _ = m.busy.remove(of)
+    let mine = match reply {
+        .Err(e) => { if !app.save_failed(topic_key(of), "$e") { let _ = app.toast(.Error, "Memory save failed", "$e") }; return },
+        .Ok(t) => t.clone(),
+    }
+    // The other one shows as the hub has it.
+    let theirs = m.theirs.remove(of)
+    if theirs is .Some(x) && x.now is .Some(t) { apply_topic(mut app, t) }
+    m.drop_edits(of)
+    if topic_at(app, mine.id) is .None { nova.ui.state.insert_at(mut app.memory_topics, topic_at(app, of) ?? 0, mine.clone()) }
+    app.touch(.Data)
+    if m.selected == of { m.selected = mine.id.clone() }
+    let _ = app.toast(.Success, "Both kept", "Your text is in \"${mine.title}\"")
+}
+
+/// Forgets what was typed in a topic; the fields are filled in anew.
+priv fn Memory.drop_edits(mut m: Memory, id: str) {
+    let _ = m.kept.remove(id)
+    if m.loaded == id { m.loaded = ""; m.changed = false }
+}
+
+/// The topics with unsaved edits. The open one stays so at `places`.
+fn Memory.unsaved(m: Memory, places: Vec<nova.ui.state.Route>) -> Vec<nova.ui.state.Unsaved> {
+    let out: Vec<nova.ui.state.Unsaved> = []
+    if m.changed { out.push(nova.ui.state.Unsaved { key: topic_key(m.loaded), name: or(nova.ui.state.trimmed(m.title), m.origin.file), places: places.clone() }) }
+    for id in m.kept.keys() { if id != m.loaded && m.kept.get_view_str(id) is .Some(k) { out.push(nova.ui.state.Unsaved { key: topic_key(id), name: or(nova.ui.state.trimmed(k.draft.title), k.origin.file) }) } }
+    out
+}
+
+const LEFT_TOPIC: str = "drive:topic"
+
+/// Whether the open topic can be left for what `next` asks for. If not, the user is asked first.
+priv fn Memory.may_leave(mut m: Memory, mut app: nova.ui.state.AppState, move next: MemoryMsg) -> bool {
+    if m.loaded == "" || app.leave([topic_key(m.loaded)], LEFT_TOPIC) { return true }
+    m.next = .Some(move next)
+    false
+}
+
+/// Hears the answers about a topic's edits, and goes on with what the user wanted.
+fn hear_memory(mut app: nova.ui.state.AppState, mut m: Memory, ev: nova.ui.state.Event, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    match ev {
+        .SaveUnsaved(k) => if topic_of(k) is .Some(id) { m.save(id, .None, mut cx) },
+        .DropUnsaved(k) => if topic_of(k) is .Some(id) { m.drop_edits(id) },
+        .ReplaceTheirs(k) => if topic_of(k) is .Some(id) { let over = m.theirs.get_cloned_str(id); m.save(id, over, mut cx) },
+        .KeepBoth(k) => if topic_of(k) is .Some(id) { m.save_beside(app, id, mut cx) },
+        .Left(what) => if what == LEFT_TOPIC { if std.mem.replace(mut m.next, .None) is .Some(next) { on_memory(mut app, mut m, next.clone(), mut cx) } },
+        _ => {},
+    }
 }
 
 priv fn change_topic(mut app: nova.ui.state.AppState, mut m: Memory, what: Change, mut cx: nova.ui.state.Cx<Msg, Job>) {
@@ -180,13 +302,14 @@ priv fn tell_change(mut app: nova.ui.state.AppState, what: Change, title: str) {
 priv fn topic_changed(mut app: nova.ui.state.AppState, mut m: Memory, id: str, what: Change, reply: Result<nova.protocol.MemoryTopic, nova.ui.backend.CallError>) {
     let _ = m.busy.remove(id)
     match reply {
-        .Err(e) => { let _ = app.toast(.Error, match what { .Save => "Memory save failed", .Forget => "Forget memory failed", .Restore => "Restore memory failed" }, "$e") },
+        .Err(e) => if what != .Save || !app.save_failed(topic_key(id), "$e") { let _ = app.toast(.Error, match what { .Save => "Memory save failed", .Forget => "Forget memory failed", .Restore => "Restore memory failed" }, "$e") },
         .Ok(t) => {
             if what == .Save {
+                let _ = m.theirs.remove(id)
                 m.fresh.retain({ x => x.id != id })
                 // What was typed since stays, now over the text that was saved.
-                if m.loaded == id { m.base = draft_of(t) }
-                if m.kept.get_cloned_str(id) is .Some(k) { if k.draft == draft_of(t) { let _ = m.kept.remove(id) } else { m.kept.insert(id.clone(), Kept { draft: k.draft, base: draft_of(t) }) } }
+                if m.loaded == id { m.base = draft_of(t); m.origin = t.clone() }
+                if m.kept.get_cloned_str(id) is .Some(k) { if k.draft.is_like(draft_of(t)) { let _ = m.kept.remove(id) } else { m.kept.insert(id.clone(), Kept { draft: k.draft, base: draft_of(t), origin: t.clone() }) } }
             }
             apply_topic(mut app, t)
             tell_change(mut app, what, t.title)
@@ -205,23 +328,26 @@ fn sync_memory(mut app: nova.ui.state.AppState, mut m: Memory) {
     let .Some(i) = topic_at(app, m.selected) else { return }
     let now = draft_of(app.memory_topics[i])
     if m.loaded == m.selected {
+        m.changed = !m.draft().is_like(m.base)
         // Changed by an agent, say. A draft stays as it is.
-        if now != m.base && m.draft() == m.base { m.fill(now); m.base = now }
+        if !m.changed { if now != m.base { m.fill(now); m.base = now }; m.origin = app.memory_topics[i].clone() }
         return
     }
     m.keep()
+    m.origin = app.memory_topics[i].clone()
     m.loaded = m.selected.clone()
     match m.kept.remove(m.selected) {
-        .Some(k) => { m.fill(k.draft); m.base = k.base },
+        .Some(k) => { m.fill(k.draft); m.base = k.base; m.origin = k.origin },
         .None => { m.fill(now); m.base = now },
     }
+    m.changed = !m.draft().is_like(m.base)
 }
 
 /// Puts what was typed aside, if anything was.
 priv fn Memory.keep(mut m: Memory) {
     if m.loaded == "" { return }
     let draft = m.draft()
-    if draft != m.base { m.kept.insert(m.loaded.clone(), Kept { draft, base: m.base.clone() }) }
+    if !draft.is_like(m.base) { m.kept.insert(m.loaded.clone(), Kept { draft, base: m.base.clone(), origin: m.origin.clone() }) }
 }
 
 priv fn Memory.fill(mut m: Memory, d: Draft) {
@@ -232,14 +358,38 @@ priv fn Memory.fill(mut m: Memory, d: Draft) {
 
 /// Saves a topic. The hub writes over a file of the same name, whoever's it is, so a new topic first takes
 /// a name that is free, also among the forgotten topics and those made since the window's list.
-priv fn save(p: nova.protocol.MemorySaveParams, fresh: bool) -> nova.protocol.MemoryTopic needs { nova.ui.backend.Backend } fails { nova.ui.backend.CallError } {
+priv fn save_new(p: nova.protocol.MemorySaveParams) -> nova.protocol.MemoryTopic needs { nova.ui.backend.Backend } fails { nova.ui.backend.CallError } {
     let params = p.clone()
-    if fresh {
-        let all: nova.protocol.MemoryListResult = nova.ui.backend.call(nova.protocol.METHOD_MEMORY_LIST, nova.protocol.MemoryListParams { include_forgotten: true }, call_limit())?
-        let taken = [std.text.lower(t.file) for t in all.topics.items if t.id != p.id]
-        params.file = free_name(p.file, taken)
-    }
+    let all: nova.protocol.MemoryListResult = nova.ui.backend.call(nova.protocol.METHOD_MEMORY_LIST, nova.protocol.MemoryListParams { include_forgotten: true }, call_limit())?
+    let taken = [std.text.lower(t.file) for t in all.topics.items if t.id != p.id]
+    params.file = free_name(p.file, taken)
     nova.ui.backend.call(nova.protocol.METHOD_MEMORY_SAVE, params, call_limit())?
+}
+
+priv fn topic_now(id: str) -> Option<nova.protocol.MemoryTopic> needs { nova.ui.backend.Backend } fails { nova.ui.backend.CallError } {
+    let reply: Result<nova.protocol.MemoryTopic, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_MEMORY_GET, nova.protocol.IDParams { id: id.clone() }, call_limit())
+    match reply {
+        .Ok(t) => .Some(t.clone()),
+        .Err(e) => if e is .Rpc { code, .. } && code == "not_found" { .None } else { fail e.clone() },
+    }
+}
+
+/// Saves an edit of `base`, unless the hub has something else by now. As with files, the window looks first and
+/// the hub checks again as it saves.
+priv fn save_edit(params: nova.protocol.MemorySaveParams, base: Draft, over: Option<TheirTopic>) -> MemoryMsg needs { nova.ui.backend.Backend } {
+    let id = params.id.clone()
+    let mine = Draft { title: params.title.clone(), description: params.description.clone(), body: params.body.clone() }
+    for _ in 0..TRIES {
+        let now = topic_now(id) catch { e => return .Did { id, what: .Save, reply: .Err(e) } }
+        let same = match now { .Some(t) => draft_of(t).is_like(base) || draft_of(t).is_like(mine), .None => false }
+        if over is .Some(o) && o.now == now { same = true }
+        if !same { return .Changed { id, theirs: TheirTopic { now } } }
+        let at: Option<nova.protocol.Time> = match now { .Some(t) => .Some(t.updated_at), .None => .None }
+        let reply: Result<nova.protocol.MemoryTopic, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_MEMORY_SAVE, nova.protocol.MemorySaveParams { base_updated_at: at, ..params.clone() }, call_limit())
+        if reply is .Err(e) && is_conflict(e) { continue }
+        return .Did { id, what: .Save, reply }
+    }
+    .Did { id, what: .Save, reply: .Err(.Lost { message: KEEPS_CHANGING }) }
 }
 
 /// `file`, or the next `topic-<n>.md` that isn't in `taken`.
@@ -252,7 +402,8 @@ fn free_name(file: str, taken: Vec<str>) -> str {
 
 pub fn MemoryJob.run(move j: MemoryJob) -> Msg needs { nova.ui.backend.Backend } {
     match move j {
-        .Save { params, fresh } => { let reply = try save(params, fresh); .Memory(.Did { id: params.id.clone(), what: .Save, reply }) },
+        .Save { params, fresh, base, over } => if fresh { let reply = try save_new(params); .Memory(.Did { id: params.id.clone(), what: .Save, reply }) } else { .Memory(save_edit(params, base, over)) },
+        .Copy { of, params } => { let reply = try save_new(params); .Memory(.Copied { of, reply }) },
         .Forget(id) => { let reply: Result<nova.protocol.MemoryTopic, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_MEMORY_FORGET, nova.protocol.IDParams { id: id.clone() }, call_limit()); .Memory(.Did { id, what: .Forget, reply }) },
         .Restore(id) => { let reply: Result<nova.protocol.MemoryTopic, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_MEMORY_RESTORE, nova.protocol.IDParams { id: id.clone() }, call_limit()); .Memory(.Did { id, what: .Restore, reply }) },
     }

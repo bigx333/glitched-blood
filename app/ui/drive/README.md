@@ -16,6 +16,7 @@ It is an area like the others (`app/ui/README.md`), nested in `pages`. Call `syn
 ## Rules
 
 - **An answer never replaces what was typed.** `Doc.take` and `sync_memory` keep a draft that differs from what the hub had. Reads and writes are numbered (`Doc.token`), so an older answer is dropped.
+- **What is chosen isn't what is open** while the user is asked: `Files.hold` puts the choice back to the open file and keeps the other in `Files.wanted` until `Event.Left`.
 - **A volume is loaded again when its version grows**, by a hint or by a write from here (`Files.follow_versions`).
 - The tree, the history and both lists are virtual. `lay_out` measures the history's cards, whose messages wrap.
 
@@ -23,7 +24,9 @@ It is an area like the others (`app/ui/README.md`), nested in `pages`. Call `syn
 
 The original loses data in these places:
 
-- Unsaved text survives going to another file or topic and back.
+- Leaving unsaved text asks first: save, discard or cancel (`app/ui/state/unsaved.blood`). In another tab, which doesn't leave it, it is kept.
+- Saving over what somebody else has saved since asks: replace it, or keep both. The hub checks the version as it writes (`baseSha256`, `baseUpdatedAt`).
+- An upload doesn't replace a file of the same name.
 - A file that failed to load, isn't text, or came cut can't be edited or saved. The original shows it as empty, and saving stores that.
 - Uploading a file that isn't UTF-8 fails with a message. The original stores a damaged copy.
 - Saving, forgetting and restoring a topic, turning a skill on or off, and deleting an MCP server report a failure and take back what they showed. The original ignores it.

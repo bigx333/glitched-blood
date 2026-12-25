@@ -35,7 +35,16 @@ pub struct Files {
     /// How high each version's card is, and what that was measured for
     heights: Vec<f32> = []
     priv measured: str = ""
+    /// A link or another tab led to what is chosen. The window asked about unsaved edits by itself then.
+    priv routed: bool = false
+    /// What the user chose, while they are asked about the open file's edits
+    priv wanted: Option<Choice> = .None
+    /// The version to restore, while they are asked
+    priv restoring: i64 = 0
 }
+
+/// What is chosen in the bars and the tree.
+priv struct Choice { scope: nova.protocol.DriveVolumeScope, volume: str, path: str, cursor: str }
 
 @derive(Copy, Eq, Show)
 pub enum Dialog { None, File, Volume }
@@ -48,8 +57,11 @@ pub struct Doc {
     pub loaded: bool = false
     /// Why it can't be edited, when it can't
     pub problem: Option<Problem> = .None
-    /// What the hub has
+    /// What the hub had when the edit began, and its digest
     priv saved: str = ""
+    priv sha256: str = ""
+    /// What the hub has instead, as Save found out
+    priv theirs: Option<Theirs> = .None
     pub editor: nova.ui.code.Editor = nova.ui.code.Editor.new("", "")
     /// The text isn't what the hub has
     pub changed: bool = false
@@ -59,6 +71,18 @@ pub struct Doc {
     priv stale: bool = false
     /// The number of the last read or write
     priv token: u64 = 0
+}
+
+/// A file that somebody else has changed since the edit of it began.
+@derive(Eq)
+pub struct Theirs {
+    /// It was deleted.
+    pub gone: bool = false
+    pub text: str = ""
+    pub sha256: str = ""
+    pub at: nova.protocol.Time = nova.protocol.Time {}
+    /// What the history says of that version
+    pub message: str = ""
 }
 
 @derive(Eq, Show)
@@ -129,6 +153,10 @@ pub enum FileMsg {
     Loaded { volume: str, tree: Result<nova.protocol.DriveTreeResult, nova.ui.backend.CallError>, versions: Result<nova.protocol.DriveVersionsResult, nova.ui.backend.CallError> },
     Read { volume: str, path: str, token: u64, reply: Result<nova.protocol.FileContent, nova.ui.backend.CallError> },
     Wrote { why: Write, volume: str, path: str, text: str, reply: Result<nova.protocol.DriveEntry, nova.ui.backend.CallError> },
+    /// Not saved: the hub has another text than the edit began from.
+    Changed { volume: str, path: str, theirs: Theirs },
+    /// The text was saved beside the other one, as `copy`.
+    Copied { volume: str, path: str, copy: str, text: str, reply: Result<nova.protocol.DriveEntry, nova.ui.backend.CallError> },
     NotUploaded(str),
     Deleted { volume: str, path: str, error: Option<nova.ui.backend.CallError> },
     Restored { volume: str, name: str, version: i64, reply: Result<nova.protocol.DriveVolume, nova.ui.backend.CallError> },
@@ -140,7 +168,12 @@ pub enum FileMsg {
 pub enum FileJob {
     Load(str),
     Read { volume: str, path: str, token: u64 },
-    Write { why: Write, volume: str, path: str, text: str },
+    /// Writes a new file.
+    Write { volume: str, path: str, text: str },
+    /// Writes over what the hub had, `base` with its digest, or over what the user has agreed to
+    Save { volume: str, path: str, text: str, base: str, sha256: str, over: Option<Theirs> },
+    /// Writes a file beside `path`.
+    Copy { volume: str, path: str, text: str },
     Upload(str),
     Delete { volume: str, path: str },
     Restore { volume: str, name: str, version: i64 },
@@ -149,6 +182,17 @@ pub enum FileJob {
 }
 
 priv fn key(volume: str, path: str) -> str { "$volume\n$path" }
+
+/// What a file is called in the question about its unsaved edits, and the way back.
+fn edits_key(volume: str, path: str) -> str { "drive:file:${key(volume, path)}" }
+
+priv fn file_of(edits: str) -> Option<(str, str)> {
+    let rest = (std.text.strip_prefix(edits, "drive:file:") ?? return .None).clone()
+    let at = rest.find("\n") catch { _ => return .None }
+    let volume: str = rest[..at].clone()
+    let path: str = rest[at + 1..].clone()
+    .Some((volume, path))
+}
 
 /// Files that show as Markdown or as a diagram.
 pub fn has_preview(path: str) -> bool { extension(path) == ".md" || is_mermaid_file(path) }
@@ -212,20 +256,23 @@ priv fn Doc.judge(mut d: Doc) {
 priv const CODE_LINE: f32 = 1.45
 
 /// Takes what the hub has. What was typed stays.
-priv fn Doc.take(mut d: Doc, text: str) {
-    let keep = d.loaded && d.changed
-    if !keep && (!d.loaded || d.editor.content() != text) {
+priv fn Doc.take(mut d: Doc, text: str, sha256: str) {
+    d.loading = false
+    d.stale = false
+    d.judge()
+    // An edit goes on from the text it began with, so that saving it asks about this one.
+    if d.loaded && d.changed { return }
+    if d.loaded { if d.saved != text { d.editor.take(text) } }
+    else {
         let next = nova.ui.code.Editor.new(name_of(d.path), text)
-        if d.loaded { next.follow(d.editor) }
         next.wrap = true
         next.line_height = CODE_LINE
         next.placeholder = "Empty file"
         d.editor = move next
     }
     d.saved = text.clone()
+    d.sha256 = sha256.clone()
     d.loaded = true
-    d.loading = false
-    d.stale = false
     d.problem = .None
     d.judged = std.u64.MAX
     d.judge()
@@ -235,6 +282,7 @@ priv fn Files.next_token(mut f: Files) -> u64 { f.asked += 1; f.asked }
 
 /// Goes to what a link named.
 fn Files.follow(mut f: Files, volume: str, path: str) {
+    f.routed = true
     if volume != "" { f.find = volume.clone(); f.volume = volume.clone(); if path == "" { f.path = "" } }
     if path != "" { f.select(clean_path(path)) }
 }
@@ -269,18 +317,17 @@ fn on_file(mut app: nova.ui.state.AppState, mut f: Files, mut menu: nova.ui.menu
             if path == "" || f.volume == "" || f.making { return }
             if f.has_file(path) { let _ = app.toast(.Error, "File not added", "$path is there already. Choose another name."); return }
             f.making = true
-            cx.run(.File(.Write { why: .New, volume: f.volume.clone(), path, text: f.new_body.draft.text() }))
+            cx.run(.File(.Write { volume: f.volume.clone(), path, text: f.new_body.draft.text() }))
         },
         .Upload => if f.volume != "" { cx.run(.File(.Upload(f.volume.clone()))) },
-        .Save => if f.doc.loaded && f.doc.problem is .None && !f.doc.saving {
-            f.doc.saving = true
-            // What is being read would come too late.
-            f.doc.loading = false
-            f.doc.token = f.next_token()
-            cx.run(.File(.Write { why: .Save, volume: f.doc.volume.clone(), path: f.doc.path.clone(), text: f.doc.editor.content() }))
+        .Save => { let (volume, path) = (f.doc.volume.clone(), f.doc.path.clone()); f.save(volume, path, .None, mut cx) },
+        .Delete => if f.volume != "" && f.path != "" && app.leave([edits_key(f.volume, f.path)], LEFT_TO_DELETE) { cx.run(.File(.Delete { volume: f.volume.clone(), path: f.path.clone() })) },
+        .Restore(version) => if volume_at(app, f.volume) is .Some(i) {
+            // What was typed in the volume's files goes with the versions they are of.
+            f.restoring = version
+            let edits = [u.key.clone() for u in f.unsaved([]) if u.key.starts_with(edits_key(f.volume, ""))]
+            if app.leave(edits, LEFT_TO_RESTORE) { cx.run(.File(.Restore { volume: f.volume.clone(), name: app.drive_volumes[i].name.clone(), version })) }
         },
-        .Delete => if f.volume != "" && f.path != "" { cx.run(.File(.Delete { volume: f.volume.clone(), path: f.path.clone() })) },
-        .Restore(version) => if volume_at(app, f.volume) is .Some(i) { cx.run(.File(.Restore { volume: f.volume.clone(), name: app.drive_volumes[i].name.clone(), version })) },
         .Retry => f.doc = Doc {},
         .Code { m, at } => match f.doc.editor.on(m, app.motion_ns) {
             .None => {},
@@ -304,6 +351,8 @@ fn on_file(mut app: nova.ui.state.AppState, mut f: Files, mut menu: nova.ui.menu
         .Loaded { volume, tree, versions } => f.loaded(mut app, volume, tree, versions),
         .Read { volume, path, token, reply } => f.edit_doc(volume, path) { mut d => if d.token == token { took(mut d, reply) } },
         .Wrote { why, volume, path, text, reply } => f.wrote(mut app, why, volume, path, text, reply, mut cx),
+        .Changed { volume, path, theirs } => f.changed(mut app, volume, path, theirs),
+        .Copied { volume, path, copy, text, reply } => f.copied(mut app, volume, path, copy, text, reply, mut cx),
         .NotUploaded(why) => { let _ = app.toast(.Error, "Upload failed", why) },
         .Deleted { volume, path, error } => f.deleted(mut app, volume, path, error, mut cx),
         .Restored { volume, name, version, reply } => f.restored(mut app, volume, name, version, reply, mut cx),
@@ -318,7 +367,7 @@ priv fn took(mut d: Doc, reply: Result<nova.protocol.FileContent, nova.ui.backen
     match reply {
         // Text that shows already stays, should reading it again fail, unless the file is gone or not for us.
         .Err(e) => { d.judge(); if !d.loaded || (e.is_permanent() && !d.changed) { d.problem = .Some(.Failed("$e")) } },
-        .Ok(c) => if c.kind == "binary" { d.problem = .Some(.Binary) } else if c.truncated { d.take(c.content); d.problem = .Some(.Cut) } else { d.take(c.content) },
+        .Ok(c) => if c.kind == "binary" { d.problem = .Some(.Binary) } else if c.truncated { d.take(c.content, ""); d.problem = .Some(.Cut) } else { d.take(c.content, c.sha256) },
     }
 }
 
@@ -348,8 +397,11 @@ priv fn Files.press(mut f: Files, key: TreeKey, at: str, rows: ui.Id, mut cx: no
         .To(path) => f.pick(path),
     }
     f.reveal_cursor()
-    cx.cmds.focus(rows.child(row_key(f.cursor)))
+    if !f.stays() { cx.cmds.focus(rows.child(row_key(f.cursor))) }
 }
+
+/// Whether the user is asked first, as the file that is open has edits; the focus stays at its row.
+priv fn Files.stays(f: Files) -> bool { f.doc.changed && f.path != f.doc.path }
 
 /// How long after a letter the next one adds to it.
 priv const TYPE_PAUSE_NS: u64 = 1_000_000_000
@@ -362,7 +414,7 @@ priv fn Files.type_ahead(mut f: Files, now_ns: u64, text: str, rows: ui.Id, mut 
     let .Some(path) = to else { return }
     f.pick(path)
     f.reveal_cursor()
-    cx.cmds.focus(rows.child(row_key(f.cursor)))
+    if !f.stays() { cx.cmds.focus(rows.child(row_key(f.cursor))) }
 }
 
 fn row_key(path: str) -> str { "row-$path" }
@@ -444,16 +496,27 @@ priv fn Files.loaded(mut f: Files, mut app: nova.ui.state.AppState, id: str, tre
 
 priv fn Files.wrote(mut f: Files, mut app: nova.ui.state.AppState, why: Write, volume: str, path: str, text: str, reply: Result<nova.protocol.DriveEntry, nova.ui.backend.CallError>, mut cx: nova.ui.state.Cx<Msg, Job>) {
     if why == .New { f.making = false }
-    if why == .Save { f.edit_doc(volume, path) { mut d => d.saving = false } }
+    // Edits that were dropped meanwhile have nothing to save.
+    let kept = why != .Save
+    if why == .Save { f.edit_doc(volume, path) { mut d => kept = d.saving; d.saving = false } }
     let entry = match reply {
-        .Err(e) => { let _ = app.toast(.Error, "Drive write failed", "$e"); return },
+        .Err(e) => {
+            if why == .New && is_conflict(e) { let _ = app.toast(.Error, "File not added", "$path is there already. Choose another name.") }
+            else if why != .Save || !app.save_failed(edits_key(volume, path), "$e") { let _ = app.toast(.Error, "Drive write failed", "$e") }
+            return
+        },
         .Ok(e) => if e.path == "" { nova.protocol.DriveEntry { volume_id: volume.clone(), path: path.clone(), size: text.len().to_i64() } } else { e.clone() },
     }
     f.edit(volume) { mut v => v.put(entry, path) }
     let token = f.next_token()
     // A new file opens with what was written.
     if why != .Save && !(f.doc.volume == volume && f.doc.path == path) && !f.docs.contains(key(volume, path)) { f.docs.insert(key(volume, path), Doc { volume: volume.clone(), path: path.clone() }) }
-    f.edit_doc(volume, path) { mut d => d.token = token; if why == .Save { d.loading = false; d.saved = text.clone(); d.judged = std.u64.MAX; d.judge() } else { d.take(text) } }
+    f.edit_doc(volume, path) { mut d =>
+        d.token = token
+        if !kept { d.loading = false; d.stale = true }
+        else if why == .Save { d.loading = false; d.saved = text.clone(); d.sha256 = entry.sha256.clone(); d.theirs = .None; d.judged = std.u64.MAX; d.judge() }
+        else { d.take(text, entry.sha256) }
+    }
     if why != .Save && f.volume == volume { f.select(path) }
     match why {
         .Save => { let _ = app.toast(.Success, "Drive saved", "Saved $path") },
@@ -461,6 +524,133 @@ priv fn Files.wrote(mut f: Files, mut app: nova.ui.state.AppState, why: Write, v
         .Upload => { let _ = app.toast(.Success, "File uploaded", path) },
     }
     f.load(volume, mut cx)
+}
+
+/// Saves what was typed in a file that was opened, if the hub still has what the edit began from, or `over`.
+priv fn Files.save(mut f: Files, volume: str, path: str, over: Option<Theirs>, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let token = f.next_token()
+    let job: Option<FileJob> = .None
+    f.edit_doc(volume, path) { mut d =>
+        if d.loaded && d.problem is .None && !d.saving {
+            d.saving = true
+            // What is being read would come too late.
+            d.loading = false
+            d.token = token
+            job = .Some(.Save { volume: volume.clone(), path: path.clone(), text: d.editor.content(), base: d.saved.clone(), sha256: d.sha256.clone(), over: over.clone() })
+        }
+    }
+    if job is .Some(j) { cx.run(.File(j.clone())) }
+}
+
+/// Asks what to do with a text when somebody else has saved another one since.
+priv fn Files.changed(mut f: Files, mut app: nova.ui.state.AppState, volume: str, path: str, theirs: Theirs) {
+    let kept = false
+    f.edit_doc(volume, path) { mut d => kept = d.saving; d.saving = false; d.theirs = .Some(theirs.clone()) }
+    if !kept { return }
+    let edits = edits_key(volume, path)
+    let title = if theirs.gone { "\"$path\" was deleted since you opened it" } else { "\"$path\" has changed since you opened it" }
+    let _ = app.save_failed(edits, "$title.")
+    if theirs.gone { app.ask(nova.ui.state.Modal { title, body: "Save Anyway puts it back with your text.", confirm_label: "Save Anyway", confirm: .ReplaceTheirs(edits) }); return }
+    app.ask(nova.ui.state.Modal {
+        title
+        body: "${saved_by(app, theirs)} Replace puts your text in its place, and the volume's history keeps the other one. Keep Both saves yours beside it as a file of its own."
+        confirm_label: "Replace", danger: true, confirm: .ReplaceTheirs(edits.clone())
+        other_label: "Keep Both", other: .Some(.KeepBoth(edits))
+    })
+}
+
+/// How a mount names the versions it makes of what an agent wrote.
+priv const FROM_THREAD: str = "Drive sync from thread "
+
+/// Who saved a version and when, as far as the hub knows.
+priv fn saved_by(app: nova.ui.state.AppState, x: Theirs) -> str {
+    let when = if x.at.is_zero() { "since" } else { nova.ui.pagekit.when(app, x.at) }
+    if (try std.text.strip_prefix(x.message, FROM_THREAD)) is .Ok(rest) {
+        let id = std.text.split(rest, " ")[0].clone()
+        return "${thread_words(app, id)} saved it $when."
+    }
+    "It was saved $when."
+}
+
+/// "An agent", with its thread if the window knows that.
+fn thread_words(app: nova.ui.state.AppState, id: str) -> str { match app.find_thread(id) { .Some(t) => "The agent of the thread \"${or(t.title, t.id)}\"", .None => "An agent" } }
+
+priv fn Files.copied(mut f: Files, mut app: nova.ui.state.AppState, volume: str, path: str, copy: str, text: str, reply: Result<nova.protocol.DriveEntry, nova.ui.backend.CallError>, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    f.edit_doc(volume, path) { mut d => d.saving = false }
+    let entry = match reply {
+        .Err(e) => { if !app.save_failed(edits_key(volume, path), "$e") { let _ = app.toast(.Error, "Drive write failed", "$e") }; return },
+        .Ok(e) => nova.protocol.DriveEntry { path: copy.clone(), ..e.clone() },
+    }
+    f.edit(volume) { mut v => v.put(entry, copy) }
+    f.drop_edits(volume, path)
+    let d = Doc { volume: volume.clone(), path: copy.clone() }
+    d.take(text, entry.sha256)
+    f.docs.insert(key(volume, copy), move d)
+    if f.volume == volume && f.path == path { f.select(copy) }
+    let _ = app.toast(.Success, "Both kept", "Your text is in $copy")
+    f.load(volume, mut cx)
+}
+
+/// Forgets what was typed in a file. It is read again when it is open.
+priv fn Files.drop_edits(mut f: Files, volume: str, path: str) {
+    if f.doc.volume == volume && f.doc.path == path { f.doc = Doc {} } else { let _ = f.docs.remove(key(volume, path)) }
+}
+
+/// The files with unsaved edits. The open one stays so at `places`.
+fn Files.unsaved(f: Files, places: Vec<nova.ui.state.Route>) -> Vec<nova.ui.state.Unsaved> {
+    let out: Vec<nova.ui.state.Unsaved> = []
+    if f.doc.changed { out.push(nova.ui.state.Unsaved { key: edits_key(f.doc.volume, f.doc.path), name: f.doc.path.clone(), places: places.clone() }) }
+    for k in f.docs.keys() { if f.docs.get_view_str(k) is .Some(d) && d.changed { out.push(nova.ui.state.Unsaved { key: edits_key(d.volume, d.path), name: d.path.clone() }) } }
+    out
+}
+
+/// What to go on with once the user has answered about unsaved edits
+const LEFT_FILE: str = "drive:file"
+const LEFT_TO_DELETE: str = "drive:delete"
+const LEFT_TO_RESTORE: str = "drive:restore"
+
+/// Hears the answers about a file's edits, and goes on with what the user wanted.
+fn hear_files(mut app: nova.ui.state.AppState, mut f: Files, mut menu: nova.ui.menu.Menu, ev: nova.ui.state.Event, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    match ev {
+        .SaveUnsaved(k) => if file_of(k) is .Some((volume, path)) { f.save(volume, path, .None, mut cx) },
+        .DropUnsaved(k) => if file_of(k) is .Some((volume, path)) { f.drop_edits(volume, path) },
+        .ReplaceTheirs(k) => if file_of(k) is .Some((volume, path)) {
+            let over: Option<Theirs> = .None
+            f.edit_doc(volume, path) { mut d => over = d.theirs.clone() }
+            f.save(volume, path, over, mut cx)
+        },
+        .KeepBoth(k) => if file_of(k) is .Some((volume, path)) {
+            let text: Option<str> = .None
+            f.edit_doc(volume, path) { mut d => if d.loaded && !d.saving { d.saving = true; text = .Some(d.editor.content()) } }
+            if text is .Some(x) { cx.run(.File(.Copy { volume, path, text: x.clone() })) }
+        },
+        .Left(what) => if what == LEFT_FILE {
+            let was = std.mem.replace(mut f.wanted, .None)
+            if was is .Some(w) {
+                f.scope = w.scope.clone()
+                f.volume = w.volume.clone()
+                if w.path == "" { f.path = "" } else { f.select(w.path) }
+                f.cursor = w.cursor.clone()
+            }
+        }
+        else if what == LEFT_TO_DELETE { on_file(mut app, mut f, mut menu, .Delete, mut cx) }
+        else if what == LEFT_TO_RESTORE { let version = f.restoring; on_file(mut app, mut f, mut menu, .Restore(version), mut cx) },
+        _ => {},
+    }
+}
+
+/// Stays at the open file if it has unsaved edits and the user chose something else, and asks. A volume that is
+/// gone takes its file along.
+priv fn Files.hold(mut f: Files, mut app: nova.ui.state.AppState) {
+    if std.mem.replace(mut f.routed, false) || f.doc.path == "" || (f.volume == f.doc.volume && f.path == f.doc.path) { return }
+    f.doc.judge()
+    let .Some(at) = volume_at(app, f.doc.volume) else { return }
+    if !f.doc.changed || app.leave([edits_key(f.doc.volume, f.doc.path)], LEFT_FILE) { return }
+    f.wanted = .Some(Choice { scope: f.scope.clone(), volume: f.volume.clone(), path: f.path.clone(), cursor: f.cursor.clone() })
+    f.scope = app.drive_volumes[at].scope.clone()
+    f.volume = f.doc.volume.clone()
+    let path = f.doc.path.clone()
+    f.select(path)
 }
 
 priv fn Files.deleted(mut f: Files, mut app: nova.ui.state.AppState, volume: str, path: str, error: Option<nova.ui.backend.CallError>, mut cx: nova.ui.state.Cx<Msg, Job>) {
@@ -538,6 +728,7 @@ priv fn Files.sync_mount(mut f: Files, app: nova.ui.state.AppState, mut cx: nova
 
 fn sync_files(mut app: nova.ui.state.AppState, mut f: Files, mut cx: nova.ui.state.Cx<Msg, Job>) {
     f.sync_mount(app, mut cx)
+    f.hold(mut app)
     if f.find != "" && volume_at(app, f.find) is .Some(i) { f.scope = app.drive_volumes[i].scope.clone(); f.volume = f.find.clone(); f.find = "" }
     let here = volumes_in(app, f.scope)
     if here.find_index({ i => app.drive_volumes[i].id == f.volume }) is .None {
@@ -604,8 +795,83 @@ fn Files.shows_preview(f: Files) -> bool { f.preview && f.path != "" && has_prev
 
 // Jobs.
 
-priv fn write(volume: str, path: str, text: str, message: str) -> Result<nova.protocol.DriveEntry, nova.ui.backend.CallError> needs { nova.ui.backend.Backend } {
-    try nova.ui.backend.call(nova.protocol.METHOD_DRIVE_WRITE, nova.protocol.DriveWriteParams { volume_id: volume.clone(), path: path.clone(), content: text.clone(), message: message.clone() }, nova.ui.backend.long_limit())
+fn is_conflict(e: nova.ui.backend.CallError) -> bool { e is .Rpc { code, .. } && code == "conflict" }
+
+/// Writes a file if the hub has the version with the digest `base`, or none for `""`. A hub that doesn't know
+/// versions writes in any case.
+priv fn write(volume: str, path: str, text: str, message: str, base: Option<str>) -> Result<nova.protocol.DriveEntry, nova.ui.backend.CallError> needs { nova.ui.backend.Backend } {
+    try nova.ui.backend.call(nova.protocol.METHOD_DRIVE_WRITE, nova.protocol.DriveWriteParams { volume_id: volume.clone(), path: path.clone(), content: text.clone(), message: message.clone(), base_sha256: base.clone() }, nova.ui.backend.long_limit())
+}
+
+priv fn entries_at(volume: str, prefix: str) -> Vec<nova.protocol.DriveEntry> needs { nova.ui.backend.Backend } fails { nova.ui.backend.CallError } {
+    let tree: nova.protocol.DriveTreeResult = nova.ui.backend.call(nova.protocol.METHOD_DRIVE_TREE, nova.protocol.DriveTreeParams { volume_id: volume.clone(), prefix: prefix.clone() }, call_limit())?
+    tree.entries.items.clone()
+}
+
+/// How often a write starts over when somebody else is faster.
+priv const TRIES: u64 = 4
+
+priv const KEEPS_CHANGING: str = "it keeps changing; try again"
+
+/// Writes a file beside those that are there: as `path`, or else `path` with a number.
+priv fn write_beside(volume: str, path: str, text: str, message: str) -> (str, Result<nova.protocol.DriveEntry, nova.ui.backend.CallError>) needs { nova.ui.backend.Backend } {
+    let to = path.clone()
+    for _ in 0..TRIES {
+        let there = match (try entries_at(volume, folder_of(path))) { .Ok(list) => list.clone(), .Err(e) => return (to, .Err(e.clone())) }
+        to = free_beside(path, [clean_path(e.path) for e in there])
+        let reply = write(volume, to, text, message, .Some(""))
+        if reply is .Err(e) && is_conflict(e) { continue }
+        return (to, move reply)
+    }
+    (to, .Err(.Lost { message: KEEPS_CHANGING }))
+}
+
+/// `path`, or if that is taken `name-2.md`, `name-3.md` and so on.
+fn free_beside(path: str, taken: Vec<str>) -> str {
+    let n = extension(path).len()
+    // `.env` is all name.
+    let at = if n == name_of(path).len() { path.len() } else { path.len() - n }
+    let (stem, end) = (path[..at].clone(), path[at..].clone())
+    let (to, next): (str, u64) = (path.clone(), 2)
+    while taken.contains(to) { to = "$stem-$next$end"; next += 1 }
+    to
+}
+
+/// Saves an edit of `base`, unless the hub has something else by now. The window looks first, for the hubs that
+/// don't check, and to have what the user is asked about; the hub checks again as it writes.
+priv fn save_file(volume: str, path: str, text: str, base: str, sha256: str, over: Option<Theirs>) -> Msg needs { nova.ui.backend.Backend } {
+    for _ in 0..TRIES {
+        let there = match (try entries_at(volume, path)) { .Ok(list) => list.clone(), .Err(e) => return not_saved(volume, path, text, e) }
+        let at = there.find_index({ e => clean_path(e.path) == path })
+        let now = Theirs { gone: true }
+        if at is .Some(i) { now = Theirs { sha256: there[i].sha256.clone(), at: there[i].updated_at } }
+        let same = !now.gone && sha256 != "" && now.sha256 == sha256
+        if !same && !now.gone {
+            let read: Result<nova.protocol.FileContent, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_DRIVE_READ, nova.protocol.DriveReadParams { volume_id: volume.clone(), path: path.clone() }, nova.ui.backend.long_limit())
+            let c = match read { .Ok(c) => c.clone(), .Err(e) => return not_saved(volume, path, text, e) }
+            now.text = c.content.clone()
+            same = c.kind != "binary" && !c.truncated && (c.content == base || c.content == text)
+        }
+        // The user has seen this one, and it is to go.
+        if over is .Some(o) && o.gone == now.gone && o.sha256 == now.sha256 && (o.sha256 != "" || o.text == now.text) { same = true }
+        if !same {
+            if !now.gone { now.message = message_at(volume, now.at) }
+            return .File(.Changed { volume: volume.clone(), path: path.clone(), theirs: now })
+        }
+        let reply = write(volume, path, text, "Updated $path", if now.sha256 == "" && !now.gone { .None } else { .Some(now.sha256.clone()) })
+        if reply is .Err(e) && is_conflict(e) { continue }
+        return .File(.Wrote { why: .Save, volume: volume.clone(), path: path.clone(), text: text.clone(), reply })
+    }
+    not_saved(volume, path, text, .Lost { message: KEEPS_CHANGING })
+}
+
+priv fn not_saved(volume: str, path: str, text: str, e: nova.ui.backend.CallError) -> Msg { .File(.Wrote { why: .Save, volume: volume.clone(), path: path.clone(), text: text.clone(), reply: .Err(e.clone()) }) }
+
+/// What the history says of the version made at `at`, if it can be told.
+priv fn message_at(volume: str, at: nova.protocol.Time) -> str needs { nova.ui.backend.Backend } {
+    let reply: Result<nova.protocol.DriveVersionsResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_DRIVE_VERSIONS, nova.protocol.IDParams { id: volume.clone() }, call_limit())
+    if reply is .Ok(r) { for x in r.versions.items { if x.created_at == at { return x.message.clone() } } }
+    ""
 }
 
 /// Asks for a file and stores it under `uploads`. A volume's files are sent as text, so others are refused.
@@ -616,8 +882,8 @@ priv fn upload(volume: str) -> Msg needs { nova.ui.backend.Backend, nova.ui.back
     let name = name_of(clean_path(picked[0]))
     if name == "" || name == "." { name = "uploaded.txt" }
     let text = std.text.from_utf8(bytes) catch { _ => return .File(.NotUploaded("$name isn't a text file. Drive uploads text only.")) }
-    let path = "uploads/$name"
-    let reply = write(volume, path, text, "Uploaded $name")
+    // Another of the same name stays.
+    let (path, reply) = write_beside(volume, "uploads/$name", text, "Uploaded $name")
     .File(.Wrote { why: .Upload, volume: volume.clone(), path, text, reply })
 }
 
@@ -632,9 +898,14 @@ pub fn FileJob.run(move j: FileJob) -> Msg needs { nova.ui.backend.Backend, nova
             let reply: Result<nova.protocol.FileContent, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_DRIVE_READ, nova.protocol.DriveReadParams { volume_id: volume.clone(), path: path.clone() }, nova.ui.backend.long_limit())
             .File(.Read { volume, path, token, reply })
         },
-        .Write { why, volume, path, text } => {
-            let reply = write(volume, path, text, if why == .New { "Added $path" } else { "Updated $path" })
-            .File(.Wrote { why, volume, path, text, reply })
+        .Write { volume, path, text } => {
+            let reply = write(volume, path, text, "Added $path", .Some(""))
+            .File(.Wrote { why: .New, volume, path, text, reply })
+        },
+        .Save { volume, path, text, base, sha256, over } => save_file(volume, path, text, base, sha256, over),
+        .Copy { volume, path, text } => {
+            let (copy, reply) = write_beside(volume, path, text, "Added a copy of $path")
+            .File(.Copied { volume, path, copy, text, reply })
         },
         .Upload(volume) => upload(volume),
         .Delete { volume, path } => {

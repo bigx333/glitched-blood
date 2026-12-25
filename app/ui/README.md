@@ -33,6 +33,23 @@ Views are plain functions in the area's other files: `draw(app, s, t, …, mut v
 
 Add a file per screen, with a `Msg`, `State` and `Job` of its own when it's large, and nest them: `Msg.Pulls(pulls.Msg)`.
 
+## Unsaved edits
+
+One question for the whole window, "Save changes to "a.md"?", in `state/unsaved.blood`. An area with a text that isn't saved as it is typed does this:
+
+```blood
+// at the end of `sync`, every time: what is unsaved, its name, and the routes at which it stays open
+app.note_unsaved("drive", [Unsaved { key: "drive:file:a.md", name: "a.md", places: [Route.of(.Drive)] }])
+// in `on`, for what leaves it inside the page
+.Open(id) => if app.leave([key], "drive:next") { s.open = id.clone() } else { s.next = id.clone() },
+// in `hear`
+.SaveUnsaved(key) => …,   // start the job; if it fails: `if !app.save_failed(key, why) { toast }`
+.DropUnsaved(key) => …,
+.Left(what) => if what == "drive:next" { s.open = s.next.clone() },
+```
+
+Going elsewhere, closing tabs and quitting ask by themselves, and go on once nothing the question is about is in the list any more. Without `places` only quitting and another hub ask.
+
 ## Add something
 
 The Threads page gets a filter, and a button that archives a thread. In `pages/area.blood`:

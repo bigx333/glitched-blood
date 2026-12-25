@@ -178,6 +178,8 @@ class Run:
         self.state["gui_pid"] = 0
         self.save()
 
+    def has_quit(self): return not alive(self.state.get("gui_pid"), self.data)
+
     def stop_daemon(self):
         stop(self.state.get("daemon_pid"), self.data)
         self.state["daemon_pid"] = 0

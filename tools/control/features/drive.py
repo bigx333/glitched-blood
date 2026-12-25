@@ -64,3 +64,101 @@ def volume_and_versions(j):
     w.press("button:Save Version")
     j.until("Save Version stores the text", lambda: any(v["size"] == len(LINES) for v in j.run.sql("SELECT size FROM drive_entries WHERE path LIKE '%long.txt'")))
     try_editor(j, editor)
+
+
+def drive_with(j, **files):
+    """A volume with these files, open in Drive."""
+    v = j.run.call("drive.volumeCreate", scope="user", name="Notes")["id"]
+    for name, text in files.items(): j.run.call("drive.write", volumeId=v, path=name + ".md", content=text)
+    j.ui.press("button:Drive")
+    j.ui.wait("Save Version")
+    return v
+
+
+def write_at_end(j, text):
+    editor = max((n for n in j.ui.settle().nodes if n.label == "Code editor" and n.h > 200), key=lambda n: n.w * n.h)
+    j.ui.click(editor.x + 80, editor.y + 20)
+    j.ui.key("Cmd+Down")
+    j.ui.type(text)
+    j.ui.wait("Modified")
+
+
+@journey("Drive")
+def unsaved_edits_are_asked_about(j):
+    w = j.ui
+    v = drive_with(j, a="one", b="two")
+    stored = lambda name: j.run.call("drive.read", volumeId=v, path=name + ".md")["content"]
+    w.press("a.md")
+    w.press("b.md")
+    j.check("without edits nothing asks", not w.has("text:~Save changes to"))
+    w.press("a.md")
+    write_at_end(j, " more")
+    w.press("b.md")
+    j.shows('Save changes to "a.md"?', called="another file asks first")
+    j.picture("the question")
+    w.press("button:Cancel")
+    j.check("Cancel stays at the file, with what was typed", w.has("Modified") and not w.has("text:~Save changes to") and stored("a") == "one")
+    w.press("b.md")
+    w.wait("Save changes to")
+    w.key("Enter")
+    j.until("Return saves it", lambda: stored("a") == "one more")
+    w.wait("Save changes to", gone=True)
+    write_at_end(j, " less")
+    w.press("button:Threads")
+    j.shows('Save changes to "b.md"?', called="another page asks, about the file that was chosen")
+    w.press("button:Discard")
+    w.wait("Save changes to", gone=True)
+    j.check("Discard goes there and saves nothing", not w.has("Save Version") and stored("b") == "two")
+    w.press("button:Drive")
+    w.press("b.md")
+    j.check("the edits are gone", not w.has("Modified"))
+    write_at_end(j, " last")
+    w.event(10)
+    j.shows('Save changes to "b.md"?', called="quitting asks")
+    w.press("button:Cancel")
+    j.check("Cancel doesn't quit", w.has("Modified"))
+    w.event(10)
+    w.wait("Save changes to")
+    try: w.press("button:Save", settle=False)
+    except OSError: pass
+    j.until("Save saves it", lambda: stored("b") == "two last")
+    j.until("and then the app quits", lambda: j.run.has_quit())
+    j.restart()
+    j.check("it opens again without a question", not j.ui.has("text:~Save changes to"))
+
+
+@journey("Drive")
+def somebody_else_changed_it_too(j):
+    w = j.ui
+    v = drive_with(j, a="one")
+    read = lambda name: j.run.call("drive.read", volumeId=v, path=name)["content"]
+    theirs = lambda text: j.run.call("drive.write", volumeId=v, path="a.md", content=text, message="Drive sync from thread thr_none turn 1")
+    write_at_end(j, " mine")
+    theirs("theirs")
+    w.press("button:Save Version")
+    j.shows('"a.md" has changed since you opened it', called="Save asks when somebody else has saved the file")
+    j.shows("An agent saved it", called="and says who")
+    j.picture("changed meanwhile")
+    j.check("nothing is replaced yet", read("a.md") == "theirs")
+    w.press("button:Keep Both")
+    j.until("Keep Both saves the text beside the other", lambda: "a-2.md" in [e["path"] for e in j.run.call("drive.tree", volumeId=v)["entries"]])
+    j.check("both are there", (read("a.md"), read("a-2.md")) == ("theirs", "one mine"), (read("a.md"), read("a-2.md")))
+    w.press("a.md")
+    write_at_end(j, " and mine")
+    theirs("theirs again")
+    w.press("button:Save Version")
+    w.wait("has changed since")
+    w.press("button:Replace")
+    j.until("Replace puts the text in its place", lambda: read("a.md") == "theirs and mine")
+    j.check("and the history keeps the other", "theirs again" in [j.run.call("drive.read", volumeId=v, path="a.md", version=n["version"])["content"] for n in j.run.call("drive.versions", id=v)["versions"] if n["version"] > 3])
+
+    t = j.run.call("memory.save", scope="user", file="rules.md", title="Rules", body="one")
+    w.press("button:~Memory (")
+    w.press("~Rules")
+    w.fill("field:Description", "Mine")
+    j.run.call("memory.save", id=t["id"], scope="user", file="rules.md", title="Rules", description="Theirs", body="two")
+    w.press("button:Save")
+    j.shows('"Rules" has changed since you opened it', called="so does a topic")
+    w.press("button:Keep Both")
+    about = lambda: sorted((x["title"], x.get("description")) for x in j.run.call("memory.list")["topics"])
+    j.until("both topics are kept", lambda: about() == [("Rules", "Theirs"), ("Rules (my version)", "Mine")])
