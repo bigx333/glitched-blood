@@ -1605,3 +1605,65 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Repeat:** take a picture and at once halt the page's `com.apple.WebKit.GPU` process for 4.5 seconds (`kill -STOP`, `kill -CONT`), or end it. Seen without either on a Mac with a load of 48.
 - **Test:** "a picture has the page though WebKit's graphics process ends while it is taken" in `pkg/ui/webview/webview_tests.blood`
 - **Status:** e811788
+
+### 210. Started with `--hub`, the app takes the hub used last for the one shown
+- **Where:** `ListHubs` in `cmd/nova/hub_manager.go:316`, which gives the active hub from `hubs.json`. `connectTargetLocked` (`:395`) names the right one at first.
+- **What happens:** `--hub NAME` with a saved hub shows it without making it the one for the next start. The next time the list of hubs is read, as after pairing, the app takes the other one for active: the top bar says "Local" over a remote hub, or the other way round, and files count as this Mac's.
+- **Fix:** list the hub that is shown as active, from the moment one was chosen.
+- **Repeat:** Save a hub, switch back to the local one, quit, and start with `--hub <its name>`.
+- **Test:** "and only that one is active" and "--hub local shows this Mac" in `app/nova/headless/drive.py`
+- **Status:** 01b1902. The port had it from the start, not only after the next read
+
+### 211. Pairing with a saved hub again takes its name away
+- **Where:** `buildHubProfileFromRedeem` and `buildHubProfileFromAuth` in `cmd/nova/hub_manager.go:1122`, `:1138`. They always fill in a name, so "keep the existing one" in `AddAndConnectHub` (`:622`) never happens.
+- **What happens:** a hub the user called "Work" is called by its host's name after pairing without typing a name.
+- **Fix:** keep the saved name unless the user gave one. From the list of Tailscale peers the peer's name is sent along, so there it is still taken.
+- **Test:** "pairing again without a name keeps the name" in `app/nova/headless/drive.py`
+- **Status:** 01b1902
+
+### 212. `--hub-pair` saves the same hub again each time
+- **Where:** `resolveInitialTargetLocked` in `cmd/nova/hub_manager.go:234`, which saves without looking for a hub at that address, as `AddAndConnectHub` does.
+- **What happens:** each start with `--hub URL --hub-pair CODE` adds another hub with the same address to the list.
+- **Fix:** look for it first, and keep its ID and name.
+- **Test:** "--hub-pair with a hub that is saved doesn't save it twice" in `app/nova/headless/drive.py`
+- **Status:** 01b1902
+
+### 213. Removing another hub can switch the app away from the one shown
+- **Where:** `RemoveHub` in `cmd/nova/hub_manager.go:767`: the hub used last counts as active too.
+- **What happens:** after a start with `--hub`, removing the hub that was used last switches to the local one and closes all tabs.
+- **Fix:** switch only if the hub that is shown goes.
+- **Test:** "removing the hub used last leaves the one shown alone" in `app/nova/headless/drive.py`
+- **Status:** 01b1902
+
+### 214. A hub that is away at the start is never tried again
+- **Where:** `connectTargetLocked` in `cmd/nova/hub_manager.go:505` closes the client when the first connection fails, and `OnDidBecomeActive` in `cmd/nova/gui.go:881` does nothing without one.
+- **What happens:** the app starts before the VPN is up, say at login. It stays "Offline" however long it runs. The way out is to switch to another hub and back, or to start it again. Once connected, a broken link is tried for ever.
+- **Fix:** try again when the user comes back to the window. A pairing code isn't sent twice.
+- **Test:** "coming back to the window finds it once it is there" in `app/nova/headless/drive.py`
+- **Status:** 01b1902
+
+### 215. What a busy hub didn't answer is never asked for again
+- **Where:** `Hydrate` in `cmd/nova/backend.go:876` and the reads after a change (`cdcRefresher`).
+- **What happens:** if the hub takes longer than the limit while the link stays up, the lists stay as they are until something in them changes: empty at the start. If neither projects nor threads came, nothing that did come is used, the preferences aren't asked for again either, and so no setting is saved in this session.
+- **Fix:** ask again after 1, 2, 4, 8 and 16 seconds, but not for what the hub refuses or doesn't know.
+- **Test:** "a busy hub is asked for everything again, though the link never broke" and "a list the hub didn't answer is read again, one it doesn't know isn't" in `app/nova/live/live_tests.blood`
+- **Status:** b8574d2
+
+### 216. A switch to a hub that doesn't answer leaves "Reconnecting" on
+- **Where:** `connectTargetLocked` in `cmd/nova/hub_manager.go:439`, `:509`, with the 20 seconds of `runHubOp` (`internal/ui/pages/settings_machines.go:185`).
+- **What happens:** when that time runs out, only the mark for the switch is taken back. The connection still says "Reconnecting", but nothing is connecting any more. Found by reading, not tried.
+- **Fix:** show it as disconnected, with the error, unless the app is closing.
+- **Status:** the port never had it: `connect` in `app/nova/hub/manager.blood` tells `.Failed`
+
+### 217. A change to a visual can be missed when another one is deleted
+- **Where:** `cdcRefresher` in `cmd/nova/backend.go:1709`, which keeps the last change for each thread's visuals.
+- **What happens:** one visual changes and another of the same thread is deleted within 40 ms. Only the deletion is left, and for that nothing is read (`:1845`), so the change doesn't show until the next one. Found by reading, not tried.
+- **Fix:** keep a change that needs a read when a deletion follows it.
+- **Status:** the port never had it: `apply_hint` in `app/ui/state/live.blood` orders the read at once
+
+### 218. The focus ring of a row as wide as its list has no sides
+- **Where:** `focusRing` in MyGo's `ui/paint.go:1138`. It draws the ring 1 point outside the row, and the list cuts off what is outside it.
+- **What happens:** in Drive's tree of files, the row with the focus shows a line above and one below it.
+- **Fix:** keep the ring within what the row is cut to, over the row's own ground.
+- **Test:** "a row as wide as its list keeps the sides of its ring" in `pkg/ui/focus_ring_tests.blood`
+- **Status:** 5c28c76
