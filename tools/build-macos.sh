@@ -199,7 +199,9 @@ printf 'APPL????' >"$app/Contents/PkgInfo"
 # --- The signature ---
 
 for f in "$res"/novad-linux-*; do [ ! -e "$f" ] || chmod 755 "$f"; done
-[ $release = 1 ] || sign --identifier "$id.program" "$nova"
+# The launcher becomes this program, so to the system it is the running app: with another identifier than the
+# bundle's, macOS refuses its notifications without asking anybody.
+[ $release = 1 ] || sign --identifier "$id" "$nova"
 sign "$app"
 # app/nova/driven has a socket through which tests use the window. It is a program of its own, and none of
 # it may be in what people run.
