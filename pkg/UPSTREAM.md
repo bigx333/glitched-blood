@@ -168,6 +168,11 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - In a virtual machine with macOS 14 a window can stay on an earlier frame for good, also one with a bare `CAMetalLayer` and none of this code: its window server logs "Defer Lock missing release" at that moment. Nothing here can free it; a new window is well again. A real Mac (macOS 27.3) doesn't do it: the same bare window was right after each of 340 changes, 120 of them with the drawable taken on the main thread and 120 on a queue as here.
 - Hook: both `nextDrawable` calls, `ui_metal_destroy` and the fields in `ui/mac/metal_mac.m`; `set_display_link_active`, `windowDidChangeOcclusionState:` and `detach_appkit` in `ui/mac/shell_mac.m`.
 
+### ui: an open menu and the pointer
+
+- New: `ui/cover.blood` (`View.covers`, and `feeling`, which bars, tips and shapes ask), tested in `ui/bars_tests.blood`. Upstream has only `Style.blocks_input`, which keeps presses back too.
+- Hook: `Mark.covers` in `ui/view.blood` and `ui/slab/memo.blood`.
+
 ### ui: scroll bars
 
 - New: `ui/bars.blood` (`View.bar_style`, `View.bars`, `View.scrolled`), `ui/bars_tests.blood`. Nothing changes for a window whose `draw` never calls `View.bar_style`.
