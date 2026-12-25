@@ -9,6 +9,7 @@
 | `live` | The window's area that reads a hub's data and follows its events. See `app/ui/README.md` |
 | `desktop` | The app around the window: start and end, links, menu bar, status item, saved settings, `Desk` |
 | `headless` | The window's state on a real hub without a window, for `drive.py` |
+| `release` | The same program for a build that takes the original's place. Only `tools/build-macos.sh --release-identity` builds it |
 
 ## Threads
 
