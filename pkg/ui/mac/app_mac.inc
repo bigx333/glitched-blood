@@ -330,7 +330,9 @@ static bool app_mouse_down(uint64_t handle, NSEvent *e) {
         const AppRegion *r = held.bytes;
         uint32_t kind = 0u;
         for (NSUInteger i = 0; i < held.length / sizeof(*r); i++) {
-            if (r[i].kind != APP_REGION_DROP && !r[i].overlay && NSPointInRect(pt, r[i].rect)) kind = r[i].kind;
+            // Only a control in an overlay counts, as a tab of a strip that is drawn in one.
+            const bool counts = r[i].kind == APP_REGION_HOLD || (r[i].kind == APP_REGION_DRAG && !r[i].overlay);
+            if (counts && NSPointInRect(pt, r[i].rect)) kind = r[i].kind;
         }
         if (kind != APP_REGION_DRAG) return false;
         win = s->window;
