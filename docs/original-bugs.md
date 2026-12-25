@@ -1541,9 +1541,9 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 ### 237. A topic made under Project reaches no agent
 - **Where:** the New Topic button in `internal/ui/pages/memory.go:161`, which sets the scope but no project. Prompts take a project's topics only by its ID.
 - **What happens:** a topic made while the filter is on Project or Project · User is saved and listed, and no agent ever gets it.
-- **Fix:** give it a project. The port takes the one of the thread that was last in view, else the first, and shows its name beside the scope. Without any project it says so and makes none. Choosing another one would be a new control, which the user decides (compare 170).
-- **Test:** "a topic made for a project belongs to the one of the last thread, and the page says which" in `app/ui/drive/part_tests.blood`
-- **Status:** d46c6a1
+- **Fix:** give it a project. The port takes the one of the thread that was last in view, else the first, and shows its name beside the scope. Without any project it says so and makes none. With more than one, a "Project" menu on the topic's page chooses another until the topic is saved, as the user decided; New Issue and New Pull Request get the same one (170, 44). If that project is deleted before, the first rule applies again.
+- **Test:** "a topic made for a project belongs to the one of the last thread, and the page says which" and "a new topic can go to another project until it is saved" in `app/ui/drive/part_tests.blood`; the journey `a_new_topic_is_for_the_project_the_user_chooses`
+- **Status:** d46c6a1; the menu: c45ad0b
 
 ### 238. A search in the skills directory is ignored while another one runs
 - **Where:** `searchSkillsRegistry` in `internal/ui/pages/explore.go:778`.
