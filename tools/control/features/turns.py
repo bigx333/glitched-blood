@@ -132,6 +132,33 @@ def approve_by_keyboard_after_restart(j):
     j.turn(t["id"])
 
 
+@journey("Approvals and questions", daemons=("ours",))
+def two_agents_that_count_their_questions_alike(j):
+    """Bug 223 of the original: agents number their questions from the start in each process, and the hub took the number for the question's ID."""
+    for i in (1, 2):
+        if i == 2: j.page("New thread")
+        t = j.thread(f"[ask] Codex {i}", provider="OpenAI", name="GPT-6 Codex")
+        if not j.shows("=button:Allow", called=f"question {i} shows"): return
+        j.ui.press("button:Allow")
+        j.turn(t["id"])
+    rows = j.run.sql("SELECT thread_id, status FROM runtime_requests")
+    j.equal("both are stored, each for its thread, and answered", (len(rows), len({r["thread_id"] for r in rows}), {r["status"] for r in rows}), (2, 2, {"resolved"}))
+    # Now at the same time, by two agents who ask for the first time.
+    j.page("New thread")
+    a = j.thread("[ask] One", name="Sonnet 5.6")
+    j.shows("=button:Allow")
+    j.page("New thread")
+    b = j.thread("[clarify] Two", name="Sonnet 5.6")
+    if not j.shows("=button:Blue", called="the second agent's question shows while the first one's waits"): return
+    j.ui.press("button:Blue")
+    if j.ui.has("button:Confirm"): j.ui.press("button:Confirm")
+    j.turn(b["id"])
+    j.ui.press("button:" + a["title"])
+    j.shows("=button:Allow", called="the first is still there")
+    j.ui.press("button:Allow")
+    j.turn(a["id"])
+
+
 @journey("Approvals and questions")
 def answer_a_question(j):
     t = j.thread("[clarify] Paint it")

@@ -9,6 +9,15 @@ tools/control/journeys.py --daemon original      # our app with the original's d
 tools/control/journeys.py steer_a_running_turn   # one of them
 ```
 
+Before a release, a long working day in one app and one daemon, about 25 minutes:
+
+```sh
+tools/control/day.py                             # six rounds of work, then ten laps through the same screens
+tools/control/day.py --rounds 1 --laps 3         # a short one, about five minutes
+```
+
+It measures memory, CPU at rest and what a key, a scroll and a change of thread cost after each round, and fails when the laps, which add nothing, leave the app or the daemon larger. Build with `--symbols` instead of `--dev` first, or the costs aren't those of a release. For a heap profile go to the VM: `sample`, `heap` and `vmmap` ask the user for a password on this Mac.
+
 By hand:
 
 ```sh
