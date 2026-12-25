@@ -799,7 +799,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Fix:** ask `daemon.lock`. When nobody holds it, no daemon runs, whatever `daemon.json` says: go through `EnsureRunning`, which starts one and keeps its distance between two starts. Not by the PID in the file, which another program may have by now. A daemon that is only slow holds the lock and stays.
 - **Repeat:** start a turn, `kill -9` the daemon, and wait.
 - **Test:** "another daemon is started for one that was killed and left its files" and the three after it in `app/lifecycle/manager_tests.blood`; the journey `the_daemon_is_killed_while_a_reply_streams` in `tools/control/features/crash.py`
-- **Status:** COMMIT
+- **Status:** e7f7427
 
 ### 120. Merging or closing a pull request can hit another repository's
 - **Where:** `repoPathForPull` at `internal/ui/pages/pulls.go:196`, whose last resort is `defaultRepoPath` (`:246`).
