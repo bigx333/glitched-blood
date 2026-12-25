@@ -78,8 +78,8 @@ class App:
         self.stop()
         run("find . -mindepth 1 -maxdepth 1 ! -name '*.app' ! -name fakes ! -name vmsetup.sh ! -name bundle.of -exec rm -rf {} +; sh vmsetup.sh")
 
-    def start(self):
-        run('HOME=$PWD/home TMPDIR=$PWD/home PATH=$PWD/bin:/usr/bin:/bin:/usr/sbin:/sbin SHELL=/bin/sh NOVA_DISABLE_KEYCHAIN=1 NOVA_SKIP_SHELL_PATH=1 NOVA_DISABLE_TAILSCALE_LISTEN=1 '
+    def start(self, env=""):
+        run(env + ' HOME=$PWD/home TMPDIR=$PWD/home PATH=$PWD/bin:/usr/bin:/bin:/usr/sbin:/sbin SHELL=/bin/sh NOVA_DISABLE_KEYCHAIN=1 NOVA_SKIP_SHELL_PATH=1 NOVA_DISABLE_TAILSCALE_LISTEN=1 '
             'GIT_CONFIG_NOSYSTEM=1 nohup "./Glitched Nova Blood.app/Contents/MacOS/Glitched Nova Blood" >> app.log 2>&1 < /dev/null &')
         for _ in range(40):
             p = run("ps -axo pid=,command= | awk '/t\\/control\\/.*MacOS\\/nova$/ { print $1; exit }'").strip()

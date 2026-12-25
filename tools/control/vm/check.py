@@ -541,6 +541,29 @@ def at_rest(a):
 
 
 @part
+def idle_agents(a):
+    """An agent's process that has nothing to do for an hour, here 8 s, is ended, and its thread goes on all the same."""
+    a.stop()
+    a.start(env="NOVA_AGENT_REST_MS=8000")
+    daemon = lambda: json.loads(run("cat home/.nova-blood/daemon.json") or "{}").get("pid", 0)
+    agents = lambda: run(f"pgrep -P {daemon()} | xargs -n1 ps -o pid=,args= -p | grep -w claude | grep -v 'grep\\|--version'").strip()
+    a.project()
+    a.check("its agent waits for more", agents(), "no process")
+    a.until("after its time it is ended", lambda: not agents(), limit=40)
+    a.check("the app and the daemon go on, and nothing is said of it", a.alive() and daemon() and not a.has("Reconnecting") and not a.has("Stopped"))
+    a.shot("ended")
+    a.send("And now?")
+    a.shows("Echo: And now?", limit=10, called="the next message is answered")
+    a.check("by an agent that goes on with the conversation", "--resume" in agents(), agents())
+    a.equal("in the same thread, with both turns", a.sql("SELECT count(*) FROM threads") + " " + a.sql("SELECT group_concat(status) FROM runs"), "1 completed,completed")
+    a.send("[server] Start one")
+    a.shows("It serves.", limit=10)
+    busy = agents()
+    time.sleep(20)
+    a.check("one whose program still runs is left alone", busy and agents() == busy, agents())
+
+
+@part
 def compact(a):
     a.project()
     notes = lambda t: a.sql(f"SELECT count(*) FROM messages m JOIN threads t ON t.id = m.thread_id WHERE t.title LIKE '{t}%' AND m.role = 'system'")
