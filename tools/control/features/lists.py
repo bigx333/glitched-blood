@@ -69,7 +69,7 @@ def scrolls(j, what, r, before, over):
     on = to_row(w, r, before)
     if not j.check(f"{what}: Tab comes to a row", on): return
     w.move(*QUIET)
-    goes(j, f"{what}, with the focus on a row", r, back_from_end=False)  # a_row_far_out_of_view_keeps_the_focus
+    goes(j, f"{what}, with the focus on a row", r)
 
 
 def to_row(w, r, before):
@@ -175,7 +175,7 @@ def drive_scrolls_by_the_keys(j):
     j.equal("Shift+Tab comes back to the chosen row", chosen(), 0)
 
 
-@journey("Lists", daemons=("ours",), needs="pkg/ui: the focus is lost when a list no longer draws the row that has it")
+@journey("Lists", daemons=("ours",))
 def a_row_far_out_of_view_keeps_the_focus(j):
     """In the original every row stays, so the keys and Tab go on from the row that has the focus, however far away it is."""
     for i in range(70): j.run.call("memory.save", scope="user", file=f"topic-{i}.md", title=f"Topic number {i}", body="Text.")
@@ -183,8 +183,8 @@ def a_row_far_out_of_view_keeps_the_focus(j):
     page(j, "Drive")
     w.press("button:~Memory")
     r = Rows(j, r"Topic number (\d+)", 240, 560)
+    to_row(w, r, "button:New Topic")  # adds an entry above the others
     top = r.key("Home")
-    to_row(w, r, "button:New Topic")
     w.key("Down")
     w.move(*QUIET)
     r.key("End")
