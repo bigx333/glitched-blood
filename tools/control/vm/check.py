@@ -806,6 +806,84 @@ def limit_after_rest(a):
 
 
 @part
+def cannot_resume(a):
+    """After a rest an agent doesn't know its conversation, or can't go on with it once, or not at all (original bug 334).
+    All of that is within one message, which the user sees once and which is answered."""
+    a.stop()
+    # Fails so often as the file `fail` says, before any output; `slow` lets it think about that first.
+    run("mkdir -p kept && ln -sf $PWD/fakes kept/claude && rm bin/claude && cat > bin/claude && chmod +x bin/claude && touch new-ids", stdin=f"""#!/bin/sh
+cd {DIR}/ && R=$PWD && cd - > /dev/null
+case "$*" in *--resume*)
+  echo resumed >> $R/tries
+  n=$(cat $R/fail 2>/dev/null || echo 0)
+  if [ "$n" -gt 0 ]; then
+    echo $((n - 1)) > $R/fail
+    [ ! -e $R/slow ] || sleep 6
+    echo "Failed to resume session" >&2
+    exit 1
+  fi ;;
+esac
+exec $R/kept/claude "$@"
+""")
+    a.start(env="NOVA_AGENT_REST_MS=6000")
+    daemon = lambda: json.loads(run("cat home/.nova-blood/daemon.json") or "{}").get("pid", 0)
+    agents = lambda: run(f"pgrep -P {daemon()} | xargs -n1 ps -o pid=,args= -p | grep -E -- '--print|app-server'").strip()
+    tries = lambda: len(run("cat tries 2>/dev/null").split())
+    a.project()
+
+    def rested(name, *who):
+        """A thread whose agent has been put to rest."""
+        a.thread(name, *who)
+        end = time.time() + 40
+        if not agents(): a.say(f"{name}: no process of its agent was seen")
+        while agents() and time.time() < end: time.sleep(0.5)
+        run("rm -f tries fail slow")
+        return a.sql(f"SELECT id FROM threads WHERE title = '{name}'")
+
+    def of(thread, what): return a.sql(f"SELECT {what} FROM runs WHERE thread_id = '{thread}' ORDER BY rowid").split("\n")
+
+    def answered(case, thread, text, same):
+        a.until(f"{case}: the message is answered", lambda: of(thread, "status") == ["completed", "completed"], limit=20)
+        time.sleep(0.6)
+        a.equal(f"{case}: the message is there once", a.sql(f"SELECT count(*) FROM messages WHERE thread_id = '{thread}' AND role = 'user' AND text = '{text}'"), "1")
+        a.equal(f"{case}: and shows once", sum(n.role == "AXStaticText" and n.value == text for n in a.tree()), 1)
+        a.check(f"{case}: no error shows", not any(w in n.name + n.value for n in a.nodes for w in ("Failed to resume", "No conversation found", "no rollout found", "failed to load thread")))
+        ids = of(thread, "provider_session_id")
+        a.check(f"{case}: it goes on with the {'old' if same else 'new'} conversation", (ids[0] == ids[-1]) == same, ids)
+
+    t = rested("Claude forgets")
+    run("echo yes > claude-forgets")
+    a.send("Who am I")
+    answered("Claude doesn't know it", t, "Who am I", same=False)
+    a.equal("Claude doesn't know it: it was asked for the old one once", tries(), 1)
+    run("rm claude-forgets")
+
+    for n, name, same in ((1, "Claude stumbles", True), (2, "Claude falls", False)):
+        t = rested(name)
+        run(f"echo {n} > fail")
+        a.send(f"Try {n}")
+        answered(f"Claude can't {n} times", t, f"Try {n}", same)
+        a.equal(f"Claude can't {n} times: it was asked for the old one twice", tries(), 2)
+
+    t = rested("Claude is stopped")
+    run("echo 2 > fail; touch slow")
+    a.send("Never mind")
+    time.sleep(2)
+    a.click("Stop", exact=True)
+    a.until("stopped while it can't: the run ends", lambda: of(t, "status")[-1] == "interrupted", limit=12)
+    time.sleep(8)
+    a.check("stopped while it can't: nothing more is started", tries() <= 1 and len(of(t, "id")) == 2, f"{tries()} tries, {of(t, 'status')}")
+    run("rm -f fail slow")
+
+    for name, why in (("Codex forgets", "no rollout found for thread id "), ("Codex falls", "failed to load thread history for thread ")):
+        t = rested(name, *CODEX)
+        run("cat > codex-cannot-resume", stdin=why)
+        a.send("Go on, " + name)
+        answered(name, t, "Go on, " + name, same=False)
+        run("rm codex-cannot-resume")
+
+
+@part
 def compact(a):
     a.project()
     notes = lambda t: a.sql(f"SELECT count(*) FROM messages m JOIN threads t ON t.id = m.thread_id WHERE t.title LIKE '{t}%' AND m.role = 'system'")
