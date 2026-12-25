@@ -1685,6 +1685,13 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Test:** `app/orchestrator/call_ids_tests.blood`; "turn items: one is never replaced by another thread's" in `app/store/turn_items_tests.blood`; "daemon: imported sessions keep their calls, though others have the same names" in `app/server/repeat_tests.blood`; `bugs/283-calls-named-alike-codex`, `-claude` and `-antigravity` in `conformance`.
 - **Status:** fixed in `app/orchestrator`, `app/store` and `app/server`
 
+### 284. Somebody named in a chat, such as `@octocat`, looks like a link that does nothing
+- **Where:** `internal/ui/thread/timeline.go:958` gives every GitHub login or team in a message the address `mention:@…`, which `OnLink` in the same file doesn't know.
+- **What happens:** the name is bold, has the pointer of a link and a stop for Tab, and a screen reader calls it a link. A click does nothing.
+- **Fix:** it is plain text, as the user decided. Issues, files and threads, which lead somewhere, stay links.
+- **Test:** "somebody named in a message is text, and what leads somewhere a link" in `app/ui/thread/timeline_tests.blood`
+- **Status:** fixed in `app/ui/thread`
+
 ### 296. Saving a file loses its Finder tags, its access list and the day it was made
 - **Where:** `FS.WriteFile` in `internal/daemon/runtime/workspace/fs.go:525`. A save writes a new file and renames it over the old one, and gives it the owner and the rights of that, but nothing else.
 - **What happens:** with each save in a file tab, Finder's tags and comments, the quarantine mark, attributes of other programs, an access list and the creation date are gone. Saving a skill over its `SKILL.md` does the same.
