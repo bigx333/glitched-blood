@@ -423,6 +423,19 @@ priv fn draft_subagent(given: nova.protocol.SubagentDraftParams, ref: str, paren
     nova.server.engine.Engine.draft_subagent(p, .None)?
 }
 
+/// Holds what an agent asks for a draft to its own permissions, `limit`. A draft without a mode gets its
+/// parent's, and any thread can be named as the parent.
+priv fn hold_draft(params: str, parent: nova.protocol.Thread, limit: nova.protocol.PermissionMode) -> str fails { nova.rpc.Error } {
+    let p = nova.rpc.decode_params<nova.protocol.SubagentDraftParams>(params)?
+    if !is_unset(p.permission_mode) { p.permission_mode = within_ceiling(limit, p.permission_mode)? } else if !((try within_ceiling(limit, parent.permission_mode)) is .Ok(_)) { p.permission_mode = limit.clone() }
+    nova.protocol.encode(p)
+}
+
+/// Refuses to start a draft that somebody gave more permissions than the agent has.
+priv fn hold_start(t: nova.protocol.Thread, limit: Option<nova.protocol.PermissionMode>) fails { nova.rpc.Error } {
+    if limit is .Some(most) && !is_unset(t.permission_mode) { let _ = within_ceiling(most, t.permission_mode)? }
+}
+
 /// The parameters of a call, read once and written again, with the subagent it is about.
 priv fn about_subagent(method: str, params: str, parent_id: str, ref: str) -> str fails { nova.rpc.Error } {
     let p = parent_id.clone()
@@ -447,10 +460,11 @@ priv const ADDRESS_TYPE: str = "struct { ParentThreadID string \"json:\\\"parent
 priv struct SubagentAddress { parent_thread_id: str = "", ref: str = "", thread_id: str = "" }
 
 /// A call about a subagent below one on another host, which that host answers. `None` if there is none.
-priv fn ask_nested(method: str, params: str, parent: nova.protocol.Thread, ref: str) -> Option<str> needs { SubagentTools } fails { nova.store.Error, nova.rpc.Error } {
+priv fn ask_nested(method: str, params: str, parent: nova.protocol.Thread, ref: str, limit: Option<nova.protocol.PermissionMode>) -> Option<str> needs { SubagentTools } fails { nova.store.Error, nova.rpc.Error } {
     let tree = subagent_tree(.{ parent_thread_id: parent.id.clone(), tree: true })?
     let .Some(t) = find_in_tree(tree.result.subagents.items, path_of(parent), ref) else { return .None }
     if !is_far(t) { return .None }
+    if method == "subagent.start" { hold_start(t, limit)? }
     let sent = about_subagent(method, params, t.parent_thread_id, t.id)?
     let owner = tree.owners.lookup_str(t.id) ?? ""
     if owner.is_empty() || (method != "subagent.start" && method != "subagent.message") { return .Some(relay(t.host_id, method, sent)?) }
@@ -459,8 +473,10 @@ priv fn ask_nested(method: str, params: str, parent: nova.protocol.Thread, ref: 
     match got ?? .Err(internal_error("not relayed")) { .Ok(json) => .Some(json.clone()), .Err(e) => fail e.clone() }
 }
 
-priv fn subagent_call(ctx: nova.rpc.Ctx, params: str) -> str needs { SubagentTools, Routing } fails { nova.store.Error, nova.hosts.Error, nova.rpc.Error } {
+priv fn subagent_call(ctx: nova.rpc.Ctx, given: str) -> str needs { SubagentTools, Routing } fails { nova.store.Error, nova.hosts.Error, nova.rpc.Error } {
     let m = ctx.method
+    let params = given.clone()
+    let limit: Option<nova.protocol.PermissionMode> = if ctx.scope is .Agent { .Some(agent_ceiling(ctx)) } else { .None }
     let to = nova.rpc.decode_params<SubagentAddress>(params, ADDRESS_TYPE)?
     let parent_id = to.parent_thread_id.clone()
     let ref = first_text([to.ref.clone(), to.thread_id.clone()])
@@ -468,16 +484,19 @@ priv fn subagent_call(ctx: nova.rpc.Ctx, params: str) -> str needs { SubagentToo
     if parent_id.is_empty() { fail bad_input("parentThreadId is required") }
     let host = host_of_thread(parent_id)
     if !host.is_empty() {
+        // An agent works on the host of its own thread, so this parent isn't its.
+        if limit is .Some(_) && (m == "subagent.draft" || m == "subagent.start") { fail forbidden("an agent can't add subagents to a thread on another host") }
         let sent = about_subagent(m, params, parent_id, ref)?
         return if m == "subagent.start" || m == "subagent.message" { relay_turn(host, parent_id, m, sent)? } else { relay(host, m, sent)? }
     }
     let parent = nova.server.engine.Engine.subagent_parent(parent_id, .None)?
+    if m == "subagent.draft" && limit is .Some(most) { params = hold_draft(params, parent, most)? }
     let target: Option<nova.protocol.Thread> = .None
     if !ref.is_empty() && m != "subagent.stop" {
         match try nova.server.engine.Engine.resolve_subagent(parent.id, ref, .None) {
             .Ok(t) => { target = .Some(t.clone()) },
             .Err(e) => {
-                if ask_nested(m, params, parent, ref)? is .Some(json) { return json.clone() }
+                if ask_nested(m, params, parent, ref, limit)? is .Some(json) { return json.clone() }
                 fail e.clone()
             },
         }
@@ -485,7 +504,10 @@ priv fn subagent_call(ctx: nova.rpc.Ctx, params: str) -> str needs { SubagentToo
     let far = if target is .Some(t) { is_far(t) } else { false }
     match m {
         "subagent.draft" => nova.protocol.encode(draft_subagent(nova.rpc.decode_params<nova.protocol.SubagentDraftParams>(params)?, ref, parent, target)?),
-        "subagent.start" => nova.protocol.encode(begin_subagent(.{ ref, ..nova.rpc.decode_params<nova.protocol.SubagentStartParams>(params)? })?),
+        "subagent.start" => {
+            if target is .Some(t) { hold_start(t, limit)? }
+            nova.protocol.encode(begin_subagent(.{ ref, ..nova.rpc.decode_params<nova.protocol.SubagentStartParams>(params)? })?)
+        },
         "subagent.message" => {
             let p = nova.protocol.SubagentMessageParams { ref, ..nova.rpc.decode_params<nova.protocol.SubagentMessageParams>(params)? }
             if !far { return nova.protocol.encode(nova.server.engine.Engine.message_subagent(p, .None)?) }

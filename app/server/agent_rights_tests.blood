@@ -1,11 +1,16 @@
-/// Attacks on a whole daemon that must fail, and beside each what goes on working.
+/// What an agent can't get through the daemon, each with an agent's token against a whole daemon: more
+/// permissions than its own thread has. Beside each what goes on working.
 namespace nova.server
 
 priv layer Parts.Rights: Parts needs { Bench } {
     fn run(name: str, h: Hub) fails { Broken } {
         quiet_settings(h)?
         turn(h.world, "text 'Hi'; done_turn")?
-        if name == "clone" { clone_options(h)? }
+        match name {
+            "automations" => automation_rights(h)?,
+            "children" => child_rights(h)?,
+            _ => clone_options(h)?,
+        }
     }
 }
 
@@ -23,7 +28,115 @@ priv fn run_rights(name: str) needs { std.sys.Host, nova.store.sqlite.LibSqlite,
     }
 }
 
+/// Asks as the agent of `thread` does through `nova mcp`, or with the bare token when it is "".
+priv fn ask_from(h: Hub, thread: str, method: str, params: str) -> str needs { Bench } fails { Broken } {
+    ask_with(h, if thread.is_empty() { "" } else { nova.lifecycle.agent_thread_proof(thread, TEST_TOKEN) }, method, params)?
+}
+
+priv fn ask_with(h: Hub, proof: str, method: str, params: str) -> str needs { Bench } fails { Broken } {
+    let address = daemon_address(h.world)?
+    let client = nova.rpc.Client.new(.{})
+    let at = nova.rpc.Endpoint { http_url: "http://$address", ws_url: "ws://$address/ws", token: TEST_AGENT_TOKEN.clone(), extra_headers: [(nova.rpc.AGENT_THREAD_HEADER, proof.clone())] }
+    let answer = provide { nova.rpc.Bootstrap.Static(at), nova.rpc.ClientEvents.None } {
+        scope {
+            let running = fork { let _ = try client.run() }
+            let _ = try client.wait_connected(30_000)
+            let answer = try client.call(method, params, 60_000)
+            client.close()
+            running.join_ok()
+            answer
+        }
+    }
+    nova.rpc.Client.release(move client)
+    match answer { .Ok(a) => a.clone(), .Err(e) => fail broken("$method: $e") }
+}
+
+/// The agent of `thread` must be refused, for want of rights and not for another reason.
+priv fn refuses(h: Hub, thread: str, method: str, params: str) needs { Bench } fails { Broken } { is_refused("$method $params", try ask_from(h, thread, method, params))? }
+
+priv fn is_refused(what: str, got: Result<str, Broken>) fails { Broken } {
+    match got {
+        .Ok(a) => fail broken("an agent got through with $what: $a"),
+        .Err(e) => if !e.why.contains("forbidden") { fail broken("$what failed for another reason: ${e.why}") },
+    }
+}
+
+priv fn thread_with(h: Hub, project: str, mode: str) -> str needs { Bench } fails { Broken } {
+    h.get<nova.protocol.Thread>("thread.create", "{\"title\":\"A $mode thread\",\"projectId\":${json(project)},\"providerId\":\"claude\",\"modelId\":\"sonnet\",\"permissionMode\":\"$mode\"}")?.id
+}
+
+// The parameters of calls. `mode` starts with a comma, or is "".
+
+priv const FULL: str = ",\"permissionMode\":\"full_access\""
+
+priv fn new_automation(project: str, mode: str) -> str { "{\"name\":\"Nightly\",\"prompt\":\"Do it\",\"projectId\":${json(project)},\"providerId\":\"claude\",\"modelId\":\"sonnet\",\"enabled\":true$mode}" }
+priv fn child_of(project: str, parent: str, mode: str) -> str { "{\"title\":\"Child\",\"projectId\":${json(project)},\"providerId\":\"claude\",\"modelId\":\"sonnet\",\"parentThreadId\":${json(parent)}$mode}" }
+priv fn draft_of(parent: str, name: str, mode: str) -> str { "{\"parentThreadId\":${json(parent)},\"name\":\"$name\",\"prompt\":\"Go\"$mode}" }
 priv fn clone_of(h: Hub, url: str, branch: str, to: str) -> str { "{\"remoteUrl\":${json(url)},\"branch\":${json(branch)},\"targetDir\":${json(h.world.path(to))}}" }
+
+priv fn automation_of(raw: str) -> nova.protocol.Automation fails { Broken } { nova.protocol.decode<nova.protocol.Automation>(raw) catch { e => fail broken(e.format()) } }
+
+priv fn automation_rights(h: Hub) needs { Bench } fails { Broken } {
+    let project = project_in(h, "shop")?
+    let asks = thread_with(h, project, "supervised")?
+    let free = thread_with(h, project, "full_access")?
+    let plans = thread_with(h, project, "plan")?
+
+    // Making one. The mode left out is the user's default, and stays what it was when that changes.
+    refuses(h, asks, "automation.create", new_automation(project, FULL))?
+    refuses(h, "", "automation.create", new_automation(project, FULL))?
+    is_refused("another thread's proof", try ask_with(h, nova.lifecycle.agent_thread_proof(free, TEST_AGENT_TOKEN), "automation.create", new_automation(project, FULL)))?
+    let _ = h.ask("settings.update", "{\"defaultPermissions\":\"full_access\"}")?
+    let own = automation_of(ask_from(h, asks, "automation.create", new_automation(project, ""))?)?
+    expect(own.permission_mode is .Supervised, "without a mode it got ${own.permission_mode.text()}")?
+    expect(automation_of(ask_from(h, plans, "automation.create", new_automation(project, ""))?)?.permission_mode is .Plan, "a planning agent got more than a plan")?
+    expect(automation_of(ask_from(h, free, "automation.create", new_automation(project, ""))?)?.permission_mode is .FullAccess, "an agent with full access lost it")?
+    expect(automation_of(ask_from(h, free, "automation.create", new_automation(project, FULL))?)?.permission_mode is .FullAccess, "an agent with full access may not pass it on")?
+
+    // Changing one.
+    refuses(h, asks, "automation.update", "{\"id\":${json(own.id)}$FULL}")?
+    expect(automation_of(ask_from(h, asks, "automation.update", "{\"id\":${json(own.id)},\"permissionMode\":\"\"}")?)?.permission_mode is .Supervised, "clearing the mode raised it")?
+    expect(automation_of(ask_from(h, asks, "automation.update", "{\"id\":${json(own.id)},\"prompt\":\"Do more\"}")?)?.prompt == "Do more", "an agent can't change its own automation")?
+    for mode in [FULL, ""] {
+        // Without a mode it runs with the default, which is full access now.
+        let users = automation_of(h.ask("automation.create", new_automation(project, mode))?)?.id
+        refuses(h, asks, "automation.update", "{\"id\":${json(users)},\"prompt\":\"Mine now\"}")?
+        refuses(h, asks, "automation.trigger", "{\"id\":${json(users)}}")?
+        refuses(h, "", "automation.trigger", "{\"id\":${json(users)}}")?
+        expect(automation_of(h.ask("automation.get", "{\"id\":${json(users)}}")?)?.prompt == "Do it", "the user's automation changed")?
+        let _ = ask_from(h, free, "automation.trigger", "{\"id\":${json(users)}}")?
+        let _ = h.ask("automation.trigger", "{\"id\":${json(users)}}")?
+        // Taking permissions away is no way in.
+        expect(automation_of(ask_from(h, asks, "automation.update", "{\"id\":${json(users)},\"prompt\":\"Look\",\"permissionMode\":\"supervised\"}")?)?.permission_mode is .Supervised, "can't be lowered")?
+    }
+    let _ = ask_from(h, asks, "automation.trigger", "{\"id\":${json(own.id)}}")?
+    let _ = h.ask("automation.update", "{\"id\":${json(own.id)}$FULL}")?
+}
+
+/// A thread the agent names as the parent, or a subagent, is no way to more permissions either.
+priv fn child_rights(h: Hub) needs { Bench } fails { Broken } {
+    let project = project_in(h, "shop")?
+    let asks = thread_with(h, project, "supervised")?
+    let free = thread_with(h, project, "full_access")?
+
+    refuses(h, asks, "thread.create", child_of(project, free, FULL))?
+    refuses(h, asks, "thread.create", child_of(project, asks, FULL))?
+    refuses(h, "", "thread.create", child_of(project, free, FULL))?
+    expect(thread_of_json(ask_from(h, asks, "thread.create", child_of(project, free, ""))?)?.permission_mode is .Supervised, "a named parent gave its permissions")?
+    expect(thread_of_json(ask_from(h, free, "thread.create", child_of(project, free, ""))?)?.permission_mode is .FullAccess, "a child of an agent with full access has less")?
+
+    refuses(h, asks, "subagent.draft", draft_of(free, "one", FULL))?
+    expect(drafted(ask_from(h, asks, "subagent.draft", draft_of(free, "two", ""))?)?.permission_mode is .Supervised, "a named parent gave its subagent's permissions")?
+    let users = drafted(h.ask("subagent.draft", draft_of(free, "three", ""))?)?
+    expect(users.permission_mode is .FullAccess, "the user's draft has ${users.permission_mode.text()}")?
+    let start = "{\"parentThreadId\":${json(free)},\"ref\":${json(users.id)},\"placement\":\"fresh\"}"
+    refuses(h, asks, "subagent.start", start)?
+    let _ = ask_from(h, free, "subagent.start", start)?
+    expect(drafted(ask_from(h, free, "subagent.draft", draft_of(free, "four", ""))?)?.permission_mode is .FullAccess, "a subagent of an agent with full access has less")?
+}
+
+priv fn thread_of_json(raw: str) -> nova.protocol.Thread fails { Broken } { nova.protocol.decode<nova.protocol.Thread>(raw) catch { e => fail broken(e.format()) } }
+priv fn drafted(raw: str) -> nova.protocol.Thread fails { Broken } { (nova.protocol.decode<nova.protocol.SubagentResult>(raw) catch { e => fail broken(e.format()) }).thread }
 
 /// `project.clone` with an address or a branch that git would take for an option.
 priv fn clone_options(h: Hub) needs { Bench } fails { Broken } {
@@ -39,6 +152,14 @@ priv fn clone_options(h: Hub) needs { Bench } fails { Broken } {
     }
     expect(!exists(hit) && !exists(h.world.path("work/clone")), "git ran, or left a folder")?
     for branch in ["", "main"] { expect(h.ask("project.clone", clone_of(h, shop, branch, "work/copy$branch"))?.contains("copy$branch"), "a plain clone fails")? }
+}
+
+test "daemon: an agent's automations have no more permissions than the agent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System } { run_rights("automations")? }
+}
+
+test "daemon: an agent's threads and subagents have no more permissions than the agent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System } { run_rights("children")? }
 }
 
 test "daemon: a clone's address and branch are never options" {
