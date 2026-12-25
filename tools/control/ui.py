@@ -320,6 +320,16 @@ class Window:
         ground = collections.Counter(v // 24 for v in light).most_common(1)[0][0]
         return sum(abs(v // 24 - ground) > 2 for v in light) / max(1, len(light))
 
+    def count_color(self, path, rgb, near=12):
+        """How many pixels of the picture, at half its size, have about this color."""
+        out = path + ".half.bmp"
+        subprocess.run(["/usr/bin/sips", "-s", "format", "bmp", "-Z", "1440", path, "--out", out], check=True, capture_output=True)
+        with open(out, "rb") as f: b = f.read()
+        os.unlink(out)
+        start, wide, high, bits = int.from_bytes(b[10:14], "little"), int.from_bytes(b[18:22], "little"), abs(int.from_bytes(b[22:26], "little", signed=True)), int.from_bytes(b[28:30], "little")
+        step, row = bits // 8, (wide * bits + 31) // 32 * 4
+        return sum(all(abs(b[start + r * row + c * step + 2 - k] - rgb[k]) <= near for k in range(3)) for r in range(high) for c in range(wide))
+
     def reveal(self, n, t):
         """Turns the wheel over `n`'s own scroll area until its middle shows."""
         for _ in range(60):

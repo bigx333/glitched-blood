@@ -3,7 +3,7 @@ import glob, json
 from journeys_runner import journey
 
 
-@journey("Drive", original="forgotten topics are never loaded, so they can't be shown or restored")
+@journey("Drive")
 def memory_topic(j):
     w = j.ui
     w.press("button:Drive")
@@ -21,10 +21,21 @@ def memory_topic(j):
     if files: j.check("with its text", "Run race tests before tagging." in open(files[0]).read(), open(files[0]).read())
     j.check("an agent finds it over MCP", "Deployment rules" in json.dumps(j.run.mcp("memory_list")))
     w.press("button:Forget")
+    j.shows("Undo / Restore", called="a topic just forgotten offers to come back")
+    forgotten = lambda: [t for t in json.loads(j.run.mcp("memory_list", {"includeForgotten": True})["result"]["content"][0]["text"])["result"]["topics"] if t.get("forgotten")]
+    j.until("the daemon has it as forgotten", forgotten)
+    j.check("agents no longer see it", "Deployment rules" not in json.dumps(j.run.mcp("memory_list")))
+    j.restart()
+    w = j.ui
+    w.press("button:Drive")
+    w.press("button:~Memory (")
+    j.check("after a restart it stays out of the list", not w.has("~Deployment rules"))
     w.press("button:Show forgotten") if w.has("button:Show forgotten") else w.press("button:Toggle selection")
-    j.shows("Forgotten")
+    j.shows("Deployment rules", called="Show forgotten lists it")
+    w.press("~Deployment rules")
     w.press("button:Undo / Restore")
-    j.shows("=button:Forget", called="a forgotten topic comes back")
+    j.shows("=button:Forget", called="and it can be restored")
+    j.until("for the daemon too", lambda: not forgotten())
 
 
 @journey("Drive")

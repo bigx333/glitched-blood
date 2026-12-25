@@ -1,12 +1,18 @@
 """The panes beside a chat: diffs, files, the terminal and the browser."""
+import struct, zlib
 from journeys_runner import journey
 
 
 def pane(j, name): j.ui.press(next(n for n in j.ui.tree().find("button:" + name) if n.y < 80))
 
 
-def in_project(j, text):
+def in_project(j, text, files={}):
     repo = j.run.seed_repo("verify-sample")
+    for name, data in files.items():
+        with open(f"{repo}/{name}", "wb") as f: f.write(data)
+    if files:
+        j.run.git(repo, "add", "-A")
+        j.run.git(repo, "commit", "-q", "-m", "More files")
     j.ui.press("button:Add a project")
     j.add_project(repo)
     j.shows("verify-sample")
@@ -63,7 +69,41 @@ def edit_a_file(j):
     j.shows("README.md", called="the diffs list the file")
 
 
-@journey("Panes", needs="terminal pane")
+def red_square(side=64):
+    """A PNG, made by hand so that nothing has to be installed."""
+    part = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = (b"\0" + b"\xe0\x20\x30" * side) * side
+    return b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress(rows)) + part(b"IEND", b"")
+
+
+@journey("Panes")
+def tables_pictures_and_binaries(j):
+    in_project(j, "Hello", {"people.csv": b"name,town\nAda,London\n\"Lovelace, A.\",Paris\n", "square.png": red_square(), "blob.bin": bytes(range(256)) * 8, "long.txt": b"".join(b"line %d\n" % i for i in range(5000))})
+    w = j.ui
+    def open_file(name):
+        pane(j, "Files")
+        w.press("~" + name)
+        w.settle()
+    open_file("people.csv")
+    if w.has("button:Table"): w.press("button:Table")
+    j.shows("Lovelace, A.", called="a table keeps a comma inside quotes")
+    j.picture("table")
+    open_file("square.png")
+    j.picture("picture")
+    path = f"{j.run.state['evidence']}/square.png"
+    w.shot(path)
+    j.check("a picture is drawn", w.count_color(path, (0xE0, 0x20, 0x30)) > 500, "no red pixels")
+    open_file("blob.bin")
+    j.check("a binary isn't shown as text to save", not [n for n in w.settle().find("button:Save") if "disabled" not in n.flags], w.tree().text()[-300:])
+    j.picture("binary")
+    open_file("long.txt")
+    j.shows("line 0")
+    w.click(1150, 400)
+    w.key("Cmd+Down")
+    j.shows("line 4999", called="⌘↓ goes to the end of a long file")
+
+
+@journey("Panes", needs="the app doesn't pass on the daemon's terminal news yet")
 def terminal(j):
     _, t = in_project(j, "Hello")
     j.ui.press("key=shell") if j.ui.has("key=shell") else j.ui.press(next(n for n in j.ui.tree().find("button:Shell")))

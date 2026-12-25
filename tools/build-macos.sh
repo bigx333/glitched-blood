@@ -12,10 +12,13 @@ Builds a signed app in build/. By default it is a development build, "Glitched N
 own for the system, with its data in ~/.nova-blood, that opens no nova:// links and refuses the data of
 an installed Nova.
 
-  --release-identity   Name, identifier, links and data folder of the original: for a build that replaces it
+  --release-identity   Name, identifier, links and data folder of the original: for a build that replaces it.
+                       It packs a program of its own, nova.release.main, that also takes over the
+                       original's files. Never start it on a Mac where the original is in use
   --committed          Build the last commit instead of the files as they are
   --novad              Only build the daemon without a window, build/darwin-arm64/novad
-  --program FILE       Pack this `nova` instead of building one
+  --program FILE       Pack this program instead of building one: nova.nova.main, or nova.release.main with
+                       --release-identity, as the compiler left it
   --linux-novad DIR    Take novad-linux-amd64 and novad-linux-arm64 from DIR, for sandboxes
   --out DIR            Put the result in DIR
   -h, --help
@@ -74,16 +77,16 @@ slim() {
 # Blood builds for macOS 15 unless told otherwise. Calls to newer systems are behind @available, which only
 # looks at the system when the build is for an older one.
 export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0}
-# compile ENTRY FILE: a release build.
-compile() {
+# build ENTRY FILE: an optimised build, with its symbols.
+build() {
   say "building $1"
   (cd "$source" && "$here/blood" build "$1" -o "$2") || die "$1 doesn't build"
-  slim "$2"
 }
 sign() { /usr/bin/codesign --force --sign "${NOVA_CODESIGN_IDENTITY:--}" "$@"; }
 
 if [ $only_novad = 1 ]; then
-  compile nova.novad.main "$stage/novad"
+  build nova.novad.main "$stage/novad"
+  slim "$stage/novad"
   sign --identifier "$id.novad" "$stage/novad"
   mv -f "$stage/novad" "$out/novad"
   say "done: $out/novad ($(du -h "$out/novad" | cut -f1 | tr -d ' '))"
@@ -97,14 +100,18 @@ bin=$app/Contents/MacOS
 res=$app/Contents/Resources
 mkdir -p "$bin" "$res"
 
-if [ $release = 1 ]; then nova="$bin/$name"; else nova=$bin/nova; fi
+if [ $release = 1 ]; then nova="$bin/$name" entry=nova.release.main other=nova.nova.main; else nova=$bin/nova entry=nova.nova.main other=nova.release.main; fi
 if [ -n "$program" ]; then
   [ -x "$program" ] || die "no program at $program"
   cp "$program" "$nova"
-  slim "$nova"
 else
-  compile nova.nova.main "$nova"
+  build "$entry" "$nova"
 fi
+# The names of its functions, which `slim` takes away, tell which of the two it is. The wrong one would touch
+# an installed Nova's files from a development build, or leave them behind after replacing it.
+has() { LC_ALL=C grep -aqF "$1" "$nova"; }
+if ! has "$entry" || { [ $release = 0 ] && has "$other"; }; then die "this bundle needs $entry, and ${program:-the program} isn't that, or was stripped"; fi
+slim "$nova"
 chmod 755 "$nova"
 minimum=$(/usr/bin/otool -l "$nova" | awk '/LC_BUILD_VERSION/ { on = 1 } on && $1 == "minos" { print $2; exit }')
 [ -n "$minimum" ] || die "can't tell which macOS $nova needs"

@@ -24,4 +24,4 @@ Preconditions: a run on Home without topics.
 ## Gotchas
 
 - A new topic is only a draft until it is saved.
-- `Show forgotten` shows nothing, as in the original: neither app asks the daemon for forgotten topics. `memory_topic` fails there until that is decided.
+- Forgotten topics stay out of the list, the counts and the search until `Show forgotten` is on. Its switch is named `Toggle selection`. The original never shows them, as it doesn't ask the daemon for them.
