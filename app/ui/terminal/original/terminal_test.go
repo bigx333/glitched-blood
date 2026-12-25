@@ -60,7 +60,13 @@ func (c *tconn) Write(p []byte) (int, error) {
 	c.mu.Unlock()
 	return len(p), nil
 }
-func (c *tconn) Close() error { c.mu.Lock(); c.eof = true; c.cond.Broadcast(); c.mu.Unlock(); return nil }
+func (c *tconn) Close() error {
+	c.mu.Lock()
+	c.eof = true
+	c.cond.Broadcast()
+	c.mu.Unlock()
+	return nil
+}
 func (c *tconn) Resize(cols, rows int) error {
 	c.mu.Lock()
 	c.sizes = append(c.sizes, [2]int{cols, rows})
@@ -194,7 +200,10 @@ func TestTerminalInput(t *testing.T) {
 	named := map[string]ui.Key{"Enter": ui.KeyEnter, "Escape": ui.KeyEscape, "Tab": ui.KeyTab, "Backspace": ui.KeyBackspace, "Space": ui.KeySpace,
 		"Up": ui.KeyUp, "Left": ui.KeyLeft, "Home": ui.KeyHome, "End": ui.KeyEnd, "PageUp": ui.KeyPageUp, "PageDown": ui.KeyPageDown, "Delete": ui.KeyDelete,
 		"F1": ui.KeyF1, "F5": ui.KeyF1 + 4, "a": ui.KeyA, "c": ui.KeyA + 2, "i": ui.KeyA + 8, "m": ui.KeyA + 12, "[": ui.KeyBracketLeft, "/": ui.KeySlash, "2": ui.Key0 + 2}
-	type mod struct { n string; v ui.Modifiers }
+	type mod struct {
+		n string
+		v ui.Modifiers
+	}
 	mods := []mod{{"", 0}, {"shift+", ui.Shift}, {"ctrl+", ui.Ctrl}, {"alt+", ui.Alt}, {"ctrl+shift+", ui.Ctrl | ui.Shift}, {"ctrl+alt+", ui.Ctrl | ui.Alt}}
 	modes = append(modes, struct{ name, set string }{"plain meta", ""})
 	var cases []keyCase

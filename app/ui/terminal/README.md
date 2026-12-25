@@ -28,6 +28,9 @@ Call it right inside the tab's own column (`v.col(tab.id, …)`): moving the foc
 - While the clipboard is read, what is typed waits behind the paste.
 - A command from a chat is typed, never run. It waits until the shell asks for bracketed pastes, or for 250 ms after its first output, or 1.5 s without any.
 
+- The bar says how a shell ended: `Exited (3)` in red, `Exited (0)` as in the original, `Exited (signal)` when the daemon has no code (-1), and `Disconnected` when the connection broke and the shell may still run.
+- A program may write to the clipboard (OSC 52), by the original's rules: up to 6 MiB, without the focus, but only while its terminal is in view; until then the last copy waits. It can never read it: it gets an empty answer.
+
 ## Ghostty's ways that surprise
 
 - Shift+Enter sends `\e[27;2;13~` although no program asked.
