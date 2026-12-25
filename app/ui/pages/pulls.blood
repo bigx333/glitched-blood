@@ -58,7 +58,7 @@ pub enum PullsMsg {
     Merged { id: str, number: i64, error: Option<nova.ui.backend.CallError> },
     Acted { id: str, action: PullAction, reply: Result<nova.protocol.PullRequest, nova.ui.backend.CallError> },
     Commented { id: str, params: nova.protocol.PRCommentParams, reply: Result<nova.protocol.PullComment, nova.ui.backend.CallError> },
-    Reviewed { id: str, number: i64, event: str, reply: Result<nova.protocol.PullReview, nova.ui.backend.CallError> },
+    Reviewed { id: str, number: i64, event: str, body: str, reply: Result<nova.protocol.PullReview, nova.ui.backend.CallError> },
     Launched { id: str, reply: Result<nova.protocol.Thread, nova.ui.backend.CallError> },
     Created { title: str, project_id: str, reply: Result<nova.protocol.PullRequest, nova.ui.backend.CallError>, list: Vec<nova.protocol.PullRequest> },
 }
@@ -106,8 +106,12 @@ pub struct PullsState {
     route: str = ""
     pub tab: PullTab = .Overview
     chat: bool = false
-    /// Whose details were asked for
+    /// Whose details were asked for, and when. Opened again later, a pull request is asked about again.
     asked: Set<str> = Set.new()
+    asked_at: Map<str, nova.protocol.Time> = Map.new()
+    /// What is written about the pull request `words_of`, and about the others
+    words_of: str = ""
+    words: Map<str, PullWords> = Map.new()
     comments: Map<str, Vec<nova.protocol.PullComment>> = Map.new()
     draft: str = ""
     /// What is on its way: a pull request that is merged or changed, by its ID, and "comment:", "review:" or
@@ -134,6 +138,10 @@ pub struct PullsState {
     seen: u64 = 0
     hub_epoch: u64 = 0
 }
+
+/// What is written about a pull request and not sent yet. In the original there is one for all of them
+/// (docs/original-bugs.md, 121).
+struct PullWords { draft: str = "", review: str = "", verdict: u64 = 0 }
 
 /// Asking the hub for each project's pull requests. The original did so only for Refresh, and only for the first
 /// project (docs/original-bugs.md, 43). When one was last listed is in `AppState.project_pulls`, which the
@@ -163,6 +171,8 @@ enum PullsRow { Space, Title { group: PullGroup, count: u64 }, Pull(u64) }
 enum PullGroup { Open, Draft, Merged, Closed }
 
 priv const PULL_LIMIT: std.time.Duration = std.time.seconds(15)
+/// How old what is known of a pull request may be when it is opened.
+priv const PULL_FRESH: i64 = 30_000_000_000
 /// The width under which a pull request takes two lines.
 priv const PULLS_NARROW: f32 = 1070.0
 
@@ -229,27 +239,31 @@ fn project_at(app: nova.ui.state.AppState, path: str) -> str {
     ""
 }
 
-/// Where a pull request's repository is checked out: in its project, else in any that has it.
-fn repo_of(app: nova.ui.state.AppState, x: nova.protocol.PullRequest) -> str {
-    let full = x.repo_full_name
+/// Where a pull request's repository is checked out: in its project, else in any that has it. `.None` when it
+/// isn't here: `gh` goes by the folder and the number, so any other folder would mean another pull request.
+fn repo_of(app: nova.ui.state.AppState, x: nova.protocol.PullRequest) -> Option<str> {
+    let full = std.text.lower(x.repo_full_name)
     if x.project_id != "" {
         for p in app.projects {
             if p.id != x.project_id { continue }
-            if full != "" { for r in p.repos { if r.repo_full_name == full && r.local_path != "" { return r.local_path.clone() } } }
-            if p.root_path != "" { return p.root_path.clone() }
+            if full != "" { for r in p.repos { if std.text.lower(r.repo_full_name) == full && r.local_path != "" { return .Some(r.local_path.clone()) } } }
+            if p.root_path != "" { return .Some(p.root_path.clone()) }
         }
     }
     if full != "" {
         for p in app.projects {
-            for r in p.repos { if r.repo_full_name == full && r.local_path != "" { return r.local_path.clone() } }
-            if p.repo_identity == full && p.root_path != "" { return p.root_path.clone() }
+            for r in p.repos { if std.text.lower(r.repo_full_name) == full && r.local_path != "" { return .Some(r.local_path.clone()) } }
+            if nova.ui.state.normalize_repo_ref(p.repo_identity) == full && p.root_path != "" { return .Some(p.root_path.clone()) }
         }
     }
-    first_repo(app)
+    // One that says neither where it is from nor whose it is can only be from the list of the first project.
+    if full == "" && x.project_id == "" { .Some(first_repo(app)) } else { .None }
 }
 
-priv fn get_params(app: nova.ui.state.AppState, x: nova.protocol.PullRequest, refresh: bool) -> nova.protocol.PRGetParams {
-    nova.protocol.PRGetParams { repo_path: repo_of(app, x), repo_full_name: x.repo_full_name.clone(), number: x.number, refresh }
+priv fn not_here(x: nova.protocol.PullRequest) -> str { "${if x.repo_full_name == "" { "Its repository" } else { x.repo_full_name }} isn't in any project here. Add it to work on #${x.number}." }
+
+priv fn get_params(repo_path: str, x: nova.protocol.PullRequest, refresh: bool) -> nova.protocol.PRGetParams {
+    nova.protocol.PRGetParams { repo_path: repo_path.clone(), repo_full_name: x.repo_full_name.clone(), number: x.number, refresh }
 }
 
 /// A newer answer about a pull request, with what it leaves out kept.
@@ -308,14 +322,17 @@ fn sync_pulls(mut app: nova.ui.state.AppState, mut s: State, mut cx: nova.ui.sta
     sync_lists(mut app, mut s.pulls.lists, mut cx)
     let route = app.active_route()
     if route.kind == .PullDetail && route.id != "" {
-        if s.pulls.route != route.id && find_pull(app, route.id) is .Some(_) { s.pulls.route = route.id.clone(); open_pull(mut s.pulls, route.id) }
+        if s.pulls.route != route.id && find_pull(app, route.id) is .Some(_) { s.pulls.route = route.id.clone(); open_pull(app, mut s.pulls, route.id) }
     } else { s.pulls.route = "" }
     if s.pulls.opened != "" && find_pull(app, s.pulls.opened) is .None { s.pulls.opened = "" }
     arrange_pulls(app, mut s)
     let wanted: Vec<nova.ui.artifacts.Wanted> = []
     if find_pull(app, s.pulls.opened) is .Some(i) {
         let x = app.pulls[i].clone()
-        if s.pulls.asked.insert(x.id.clone()) { cx.run(.Pulls(.Detail { id: x.id.clone(), params: get_params(app, x, false) })) }
+        if s.pulls.asked.insert(x.id.clone()) && repo_of(app, x) is .Some(path) {
+            s.pulls.asked_at.insert(x.id.clone(), app.now)
+            cx.run(.Pulls(.Detail { id: x.id.clone(), params: get_params(path, x, false) }))
+        }
         if s.pulls.tab == .Diff && !s.pulls.diffs.contains_str(x.id) { load_diff(app, mut s.pulls, x, false, mut cx) }
         if x.state is .Open | .Draft { nova.ui.prcontrols.load(mut app, x.linked_thread_id, x) }
         if artifacts_of(x) is .Some(query) { wanted.push(nova.ui.artifacts.Wanted { section: "pull-${x.id}", query }) }
@@ -366,18 +383,48 @@ fn guide_of(x: nova.protocol.PullRequest) -> str {
     out
 }
 
-fn open_pull(mut s: PullsState, id: str) {
+fn open_pull(app: nova.ui.state.AppState, mut s: PullsState, id: str) {
     s.opened = id.clone()
     s.tab = .Overview
     s.picked = 0
+    take_words(mut s, id)
+    let old = match s.asked_at.get_cloned_str(id) { .Some(at) => app.now.sub(at) > PULL_FRESH, .None => true }
+    if old { let _ = s.asked.remove(id) }
+}
+
+/// Puts away what is written about one pull request, and takes out what is about `id`.
+priv fn take_words(mut s: PullsState, id: str) {
+    if s.words_of == id { return }
+    if s.words_of != "" { s.words.insert(s.words_of.clone(), PullWords { draft: s.draft.clone(), review: s.review.clone(), verdict: s.verdict }) }
+    let w = s.words.take_or(id, PullWords {})
+    s.words_of = id.clone()
+    s.draft = w.draft.clone()
+    s.review = w.review.clone()
+    s.verdict = w.verdict
+}
+
+/// What went out needn't be written any more, unless it was changed since. The next words are a comment again.
+priv fn words_sent(mut s: PullsState, of: str, body: str, review: bool) {
+    let now = s.words_of.clone()
+    take_words(mut s, of)
+    if review {
+        if nova.ui.state.trimmed(s.review) == body { s.review = "" }
+        s.verdict = 0
+    } else if nova.ui.state.trimmed(s.draft) == body { s.draft = "" }
+    take_words(mut s, now)
 }
 
 priv fn load_diff(app: nova.ui.state.AppState, mut s: PullsState, x: nova.protocol.PullRequest, refresh: bool, mut cx: nova.ui.state.Cx<Msg, Job>) {
     let d = s.diffs.get_cloned_str(x.id) ?? PullDiff {}
     if d.loading { return }
+    let .Some(path) = repo_of(app, x) else {
+        s.diffs.insert(x.id.clone(), PullDiff { files: d.files.clone(), error: not_here(x) })
+        s.diff_rev += 1
+        return
+    }
     s.diffs.insert(x.id.clone(), PullDiff { files: d.files.clone(), loading: true })
     s.diff_rev += 1
-    cx.run(.Pulls(.Diff { id: x.id.clone(), params: get_params(app, x, refresh) }))
+    cx.run(.Pulls(.Diff { id: x.id.clone(), params: get_params(path, x, refresh) }))
 }
 
 fn files_of(s: PullsState) -> Vec<nova.protocol.PullDiffFile> { match s.diffs.get_view_str(s.opened) { .Some(d) => d.files.clone(), .None => [] } }
@@ -473,12 +520,15 @@ fn on_pulls(mut app: nova.ui.state.AppState, mut st: State, move msg: PullsMsg, 
     on_pull(mut app, mut st.pulls, move msg, mut cx)
 }
 
+/// What is asked about a pull request in the chat beside it.
+fn prompt_field(id: str) -> str { "pull-prompt:$id" }
+
 priv fn launch(app: nova.ui.state.AppState, mut st: State, mut cx: nova.ui.state.Cx<Msg, Job>) {
     let .Some(i) = find_pull(app, st.pulls.opened) else { return }
     let x = app.pulls[i]
     if !st.pulls.busy.insert("launch:${x.id}") { return }
     let title = "PR #${x.number}: ${x.title}"
-    let own = nova.ui.state.trimmed(st.texts.get("pull-prompt"))
+    let own = nova.ui.state.trimmed(st.texts.get(prompt_field(x.id)))
     let prompt = if own == "" { "Review $title" } else { own }
     cx.run(.Pulls(.Launch { id: x.id.clone(), params: nova.protocol.ThreadCreateParams { project_id: x.project_id.clone(), title, base_branch: x.base_branch.clone(), initial_prompt: prompt } }))
 }
@@ -489,8 +539,9 @@ priv fn launched(mut app: nova.ui.state.AppState, mut st: State, id: str, reply:
         .Ok(th) => {
             if th.id == "" { let _ = app.toast(.Error, "Failed to start thread", "daemon returned empty thread ID"); return }
             app.upsert_thread(th)
-            if find_pull(app, id) is .Some(i) { app.pulls[i].linked_thread_id = th.id.clone(); app.touch(.Data) }
-            st.texts.set("pull-prompt", "")
+            // The thread that made it stays its own: Autopilot goes by it (docs/original-bugs.md, 123).
+            if find_pull(app, id) is .Some(i) && app.pulls[i].linked_thread_id == "" { app.pulls[i].linked_thread_id = th.id.clone(); app.touch(.Data) }
+            st.texts.set(prompt_field(id), "")
             app.open_thread(th.id)
         },
     }
@@ -515,8 +566,8 @@ priv fn created(mut app: nova.ui.state.AppState, mut st: State, title: str, proj
         .Ok(x) => {
             if !list.is_empty() { app.replace_repo_pulls(project_id, list) }
             if x.id != "" {
-                app.add_created_pull(x)
-                open_pull(mut st.pulls, x.id)
+                app.add_created_pull(nova.protocol.PullRequest { project_id: if x.project_id == "" { project_id.clone() } else { x.project_id.clone() }, ..x.clone() })
+                open_pull(app, mut st.pulls, x.id)
             }
             app.touch(.Data)
             st.pulls.new_title = ""
@@ -530,6 +581,11 @@ priv fn created(mut app: nova.ui.state.AppState, mut st: State, title: str, proj
 priv fn on_pull(mut app: nova.ui.state.AppState, mut s: PullsState, move msg: PullsMsg, mut cx: nova.ui.state.Cx<Msg, Job>) {
     let id = s.opened.clone()
     let open = find_pull(app, id)
+    if msg is .Merge | .Act(_) | .Comment | .ReloadDiff | .SendReview && open is .Some(i) && repo_of(app, app.pulls[i]) is .None {
+        let _ = app.toast(.Error, "Repository not found", not_here(app.pulls[i]))
+        return
+    }
+    let repo_path = if open is .Some(i) { repo_of(app, app.pulls[i]) ?? "" } else { "" }
     match move msg {
         .Lane(m) => { s.lane.on(m); return },
         .Reveal(i) => { if s.lane.reveal(s.heights, i) is .Some(m) { s.lane.on(m) }; return },
@@ -540,7 +596,7 @@ priv fn on_pull(mut app: nova.ui.state.AppState, mut s: PullsState, move msg: Pu
             s.lists.came = false
             for p in app.projects { if p.root_path != "" && !s.lists.waiting.contains(p.id) && !s.lists.running.contains(p.id) { s.lists.waiting.push(p.id.clone()) } }
         },
-        .Open(x) => open_pull(mut s, x),
+        .Open(x) => open_pull(app, mut s, x),
         .Back => {
             s.opened = ""
             if app.active_route().kind == .PullDetail { app.navigate(nova.ui.state.Route.of(.Pulls)) }
@@ -549,17 +605,17 @@ priv fn on_pull(mut app: nova.ui.state.AppState, mut s: PullsState, move msg: Pu
         .ShowChat(on) => s.chat = on,
         .Merge => if open is .Some(i) && s.busy.insert(id.clone()) {
             let x = app.pulls[i]
-            cx.run(.Pulls(.Merge { id, params: nova.protocol.PRMergeParams { repo_path: repo_of(app, x), number: x.number, method: "squash" } }))
+            cx.run(.Pulls(.Merge { id, params: nova.protocol.PRMergeParams { repo_path, number: x.number, method: "squash" } }))
         },
         .Act(action) => if open is .Some(i) && s.busy.insert(id.clone()) {
             let x = app.pulls[i]
-            cx.run(.Pulls(.Act { id, action, params: nova.protocol.PRActionParams { repo_path: repo_of(app, x), number: x.number, action: action.word() } }))
+            cx.run(.Pulls(.Act { id, action, params: nova.protocol.PRActionParams { repo_path, number: x.number, action: action.word() } }))
         },
         .Draft(text) => s.draft = text.clone(),
         .Comment => {
             let body = nova.ui.state.trimmed(s.draft)
             if body == "" { return }
-            if open is .Some(i) && s.busy.insert("comment:$id") { cx.run(.Pulls(.Comment { id, params: nova.protocol.PRCommentParams { repo_path: repo_of(app, app.pulls[i]), number: app.pulls[i].number, body } })) }
+            if open is .Some(i) && s.busy.insert("comment:$id") { cx.run(.Pulls(.Comment { id, params: nova.protocol.PRCommentParams { repo_path, number: app.pulls[i].number, body } })) }
         },
         .GoThread(thread) => app.open_thread(thread),
         .ReloadDiff => if open is .Some(i) { load_diff(app, mut s, app.pulls[i].clone(), true, mut cx) },
@@ -587,8 +643,8 @@ priv fn on_pull(mut app: nova.ui.state.AppState, mut s: PullsState, move msg: Pu
             if s.verdict == 0 {
                 if body == "" || !s.busy.insert("comment:$id") { return }
                 let path = match picked_file(s) { .Some(k) => files_of(s)[k].diff_file.path.clone(), .None => "" }
-                cx.run(.Pulls(.Comment { id, params: nova.protocol.PRCommentParams { repo_path: repo_of(app, app.pulls[i]), number: app.pulls[i].number, body, path } }))
-            } else if s.busy.insert("review:$id") { cx.run(.Pulls(.Review { id, params: nova.protocol.PRReviewParams { repo_path: repo_of(app, app.pulls[i]), number: app.pulls[i].number, event, body } })) }
+                cx.run(.Pulls(.Comment { id, params: nova.protocol.PRCommentParams { repo_path, number: app.pulls[i].number, body, path } }))
+            } else if s.busy.insert("review:$id") { cx.run(.Pulls(.Review { id, params: nova.protocol.PRReviewParams { repo_path, number: app.pulls[i].number, event, body } })) }
         },
         .New => { s.new_open = true; cx.cmds.focus(dialog_field("title")) },
         .NewTitle(x) => s.new_title = x.clone(),
@@ -603,7 +659,7 @@ priv fn on_pull(mut app: nova.ui.state.AppState, mut s: PullsState, move msg: Pu
                 if !found.checks.is_empty() { app.pulls[i].checks = found.checks.clone() }
                 app.touch(.Data)
             }
-            if found.comments is .Some(list) { s.comments.insert(of.clone(), list.clone()) }
+            if found.comments is .Some(list) { s.comments.insert(of.clone(), list.clone()) } else { let _ = s.asked_at.remove(of) }
         },
         .MarkedViewed { params, error } => {
             let .Some(e) = error else { return }
@@ -614,7 +670,11 @@ priv fn on_pull(mut app: nova.ui.state.AppState, mut s: PullsState, move msg: Pu
             s.diff_rev += 1
             match reply {
                 .Ok(r) => s.diffs.insert(of.clone(), PullDiff { files: r.files.items.clone() }),
-                .Err(e) => { let was = s.diffs.get_cloned_str(of) ?? PullDiff {}; s.diffs.insert(of.clone(), PullDiff { files: was.files.clone(), error: "$e" }) },
+                .Err(e) => { let was = s.diffs.get_cloned_str(of) ?? PullDiff {}; 
+                    // Beside files that show there is no room to say it.
+                    if !was.files.is_empty() { let _ = app.toast(.Error, "Refreshing the diff failed", "$e") }
+                    s.diffs.insert(of.clone(), PullDiff { files: was.files.clone(), error: "$e" })
+                },
             }
         },
         .Merged { id: of, number, error } => {
@@ -651,15 +711,15 @@ priv fn on_pull(mut app: nova.ui.state.AppState, mut s: PullsState, move msg: Pu
             .Ok(c) => {
                 s.comments.push_entry(of.clone(), if c.id == "" { own_comment(app, params, s.changes) } else { c.clone() })
                 // On a file it came from the review below the diff.
-                if params.path == "" { s.draft = "" } else { s.review = "" }
+                words_sent(mut s, of, params.body, params.path != "")
                 let _ = app.toast(.Success, "Comment posted", if params.path == "" { "#${params.number}" } else { "${params.path} on #${params.number}" })
             },
         } },
-        .Reviewed { id: of, number, event, reply } => { let _ = s.busy.remove("review:$of"); match reply {
+        .Reviewed { id: of, number, event, body, reply } => { let _ = s.busy.remove("review:$of"); match reply {
             .Err(e) => { let _ = app.toast(.Error, "Review failed", "$e") },
             .Ok(r) => {
                 if r.id != "" { if find_pull(app, of) is .Some(i) { app.pulls[i].reviews.push(r.clone()); app.touch(.Data) } }
-                s.review = ""
+                words_sent(mut s, of, body, true)
                 let _ = app.toast(.Success, "Review submitted", "$event on #$number")
             },
         } },
@@ -706,7 +766,7 @@ fn run_pulls(move job: PullsJob) -> Msg needs { nova.ui.backend.Backend } {
         },
         .Review { id, params } => {
             let reply: Result<nova.protocol.PullReview, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_PR_REVIEW, params, PULL_LIMIT)
-            .Pulls(.Reviewed { id, number: params.number, event: params.event.clone(), reply })
+            .Pulls(.Reviewed { id, number: params.number, event: params.event.clone(), body: params.body.clone(), reply })
         },
         .Launch { id, params } => {
             let reply: Result<nova.protocol.Thread, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_THREAD_CREATE, params, PULL_LIMIT)
@@ -731,7 +791,7 @@ fn lay_out_pulls(app: nova.ui.state.AppState, mut s: State, measure: |[u8], ui.F
     arrange_pulls(app, mut s)
     if s.pulls.new_open { lay_out_field(app, mut s, "pull-new", DIALOG_ROOM, measure) }
     if s.pulls.opened == "" { return }
-    if s.pulls.chat { lay_out_field(app, mut s, "pull-prompt", CHAT_ROOM, measure) }
+    if s.pulls.chat { lay_out_field(app, mut s, prompt_field(s.pulls.opened), CHAT_ROOM, measure) }
     let w = reading_width(s)
     match s.pulls.tab {
         .Overview => {
