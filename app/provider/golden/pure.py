@@ -65,6 +65,7 @@ def segments():
     return {"isAutoCompactEnabled": True, "categories": [{"id": r.choice(ids), "name": r.choice(names), "tokens": r.choice([0, -5, 10, 700, 12345]), "kind": r.choice(["", "", "used", "free", "deferred"]), "isDeferred": r.random() < .1} for _ in range(r.randint(0, 8))], "messageBreakdown": num({"toolCallTokens": r.choice([0, 5, 9000]), "toolResultTokens": r.choice([-9, 7])})}
 def tokens(): return {k: v for k, v in {"input_tokens": num(0, 5), "output_tokens": num(0, 7), "cache_read_input_tokens": num(11), "cache_creation_input_tokens": num(13), "cache_creation": num({"ephemeral_1h_input_tokens": r.choice([0, 5]), "ephemeral_5m_input_tokens": r.choice([0, 5, 6])}), "service_tier": "x"}.items() if v is not None or r.random() < .1}
 # Sessions as Claude Code and Codex keep them, now and then with a wrong or missing part.
+# None has lines of a subagent: the port leaves those out, which the original takes for the session's.
 def some(d, p=.85):
     d = {k: v for k, v in d.items() if r.random() < p}
     if r.random() < .04 and d: d[r.choice(list(d))] = r.choice([None, 5, "x", [], {}, True])
@@ -80,7 +81,7 @@ def claude_line():
     usage = lambda: r.choice([None, some({"input_tokens": r.choice([0, 100]), "output_tokens": r.choice([0, 40]), "cache_read_input_tokens": 7, "cache_creation_input_tokens": r.choice([0, 3])}, .6)])
     kind = r.choice(["summary", "user", "user", "assistant", "assistant", "assistant", "system"])
     m = some({"role": kind, "content": content(user)}) if kind == "user" else some({"model": r.choice(["claude-opus-5-5", "claude-sonnet-5-5", ""]), "content": content(reply), "usage": usage()})
-    return some({"type": kind, "uuid": r.choice(["", "u%d" % r.randint(1, 99)]), "sessionId": r.choice(["s-1", "s-2", ""]), "cwd": r.choice(["/w/repo", ""]), "gitBranch": r.choice(["main", ""]), "timestamp": stamp(), "summary": r.choice(SAID), "isSidechain": r.random() < .5, "message": m}, .93)
+    return some({"type": kind, "uuid": r.choice(["", "u%d" % r.randint(1, 99)]), "sessionId": r.choice(["s-1", "s-2", ""]), "cwd": r.choice(["/w/repo", ""]), "gitBranch": r.choice(["main", ""]), "timestamp": stamp(), "summary": r.choice(SAID), "isSidechain": r.random() < 0, "message": m}, .93)
 def codex_line():
     parts = lambda: r.choice([r.choice(SAID), None, 5, *[[some({"type": "input_text", "text": r.choice(SAID)}) for _ in range(r.randint(0, 3))] for _ in range(5)]])
     kind = r.choice(["session_meta", "turn_context", "response_item", "response_item", "response_item", "response_item", "event_msg", "event_msg", "", "old"])

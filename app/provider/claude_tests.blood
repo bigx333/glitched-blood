@@ -197,3 +197,113 @@ priv fn forget_clock(c: Core, spawns: bool) {
         r.clocks.insert("claude", LimitClock { spawned_at: if spawns { .None } else { k.spawned_at } })
     }
 }
+
+/// Asks for a permission, takes the question back, and fails with a list of reasons.
+priv const TAKES_BACK: str = r#"while IFS= read -r line; do
+  case "$line" in
+  *'"type":"user"'*)
+    echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}'
+    echo '{"type":"control_cancel_request","request_id":"r1"}'
+    echo '{"type":"control_cancel_request","request_id":"unknown"}'
+    echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found","Try again"]}';;
+  esac
+done
+"#
+
+test "a question Claude Code takes back is over, and a failure says why" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("nova-claude")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.path().clone()
+        let env = install(home, "claude", TAKES_BACK)?
+        provide { Providers.Live(claude_options(home, env)) } {
+            scope {
+                let serving = fork { Providers.serve() ?? () }
+                defer std.tasks.Task.cancel(move serving)
+                let inbox = inbox_new()
+                defer inbox_drop(move inbox)
+                let s = Providers.start_session("claude", SessionRequest { grace_ms: 200 }, inbox.events.sink())?
+                Providers.send_turn(s, TurnInput { text: "x" })?
+                let (asked, done) = until_done(inbox)
+                assert asked == ["r1 pending", "r1 canceled"] && done.outcome == "error" && done.error == "No conversation found\nTry again"
+                Providers.release(s)
+            }
+        }
+    }
+}
+
+/// The states of the requests until the turn ends, and its end.
+priv fn until_done(inbox: Inbox) -> (Vec<str>, TurnCompleted) {
+    let asked: Vec<str> = []
+    loop {
+        match move inbox.events.recv_timeout(8_000_000_000) {
+            .Ok(e) => match e.event {
+                .RuntimeRequest(r) => asked.push("${r.id} ${r.status.text()}"),
+                .TurnCompleted(x) => return (asked, x.clone()),
+                _ => (),
+            },
+            .Err(_) => return (asked, TurnCompleted {}),
+        }
+    }
+}
+
+/// Codex with a subagent, an edit and a failed MCP call as its versions since 0.160 tell them, and a
+/// question that something else answered.
+priv const CODEX_NOW: str = r#"say() { echo "$1"; }
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+  *'"initialize"'*) say "{\"id\":$id,\"result\":{}}";;
+  *thread/start*) say "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"main\"}}}";;
+  *turn/start*)
+    say "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"T1\"}}}"
+    say '{"method":"turn/started","params":{"threadId":"child","turn":{"id":"C1"}}}'
+    say '{"method":"item/agentMessage/delta","params":{"threadId":"child","itemId":"m","delta":"from the subagent"}}'
+    say '{"method":"turn/completed","params":{"threadId":"child","turn":{"id":"C1","status":"completed"}}}'
+    say '{"method":"item/started","params":{"threadId":"main","item":{"id":"f","type":"fileChange","changes":[{"path":"a.go","kind":{"type":"update","move_path":null},"diff":""}],"status":"inProgress"}}}'
+    say '{"method":"item/completed","params":{"threadId":"main","item":{"id":"f","type":"fileChange","changes":[{"path":"a.go","kind":{"type":"add"},"diff":""}],"status":"completed"}}}'
+    say '{"method":"item/completed","params":{"threadId":"main","item":{"id":"x","type":"mcpToolCall","server":"linear","tool":"get","status":"failed","error":{"message":"no such issue"}}}}'
+    say '{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"child","itemId":"c","command":"ls"}}'
+    say '{"method":"serverRequest/resolved","params":{"threadId":"child","requestId":7}}'
+    say '{"method":"turn/completed","params":{"threadId":"main","turn":{"id":"T1","status":"completed"}}}';;
+  *'"method"'*) [ -n "$id" ] && say "{\"id\":$id,\"result\":{}}";;
+  esac
+done
+"#
+
+test "Codex: edits and failed calls are shown, and a subagent's turn isn't taken for the session's" {
+    provide { std.sys.Host, System, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("nova-codex")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.path().clone()
+        let env = install(home, "codex", CODEX_NOW)?
+        provide { Providers.Live(Options { env, adapters: [.Codex(CodexConfig { heartbeat_ms: 30, probe_timeout_ms: 5_000 })], cache_path: "$home/data/cache.json" }) } {
+            scope {
+                let serving = fork { Providers.serve() ?? () }
+                defer std.tasks.Task.cancel(move serving)
+                let inbox = inbox_new()
+                defer inbox_drop(move inbox)
+                let s = Providers.start_session("codex", SessionRequest { grace_ms: 200 }, inbox.events.sink())?
+                Providers.send_turn(s, TurnInput { text: "x", turn_id: "mine" })?
+                let seen: Vec<str> = []
+                loop {
+                    match move inbox.events.recv_timeout(8_000_000_000) {
+                        .Ok(e) => match e.event {
+                            .TurnStarted(x) => seen.push("turn ${x.turn_id}"),
+                            .TextDelta(x) => seen.push("text ${x.delta}"),
+                            .ToolCallUpdate(x) => seen.push("${x.tool_name} ${x.phase.text()} ${std.text.join(x.touched_paths, ",")}${x.error}"),
+                            .RuntimeRequest(r) => seen.push("${r.id} ${r.status.text()}"),
+                            .TurnCompleted(x) => { seen.push("end ${x.turn_id} ${x.outcome}"); break },
+                            _ => (),
+                        },
+                        .Err(_) => break,
+                    }
+                }
+                assert seen == [
+                    "turn T1", "fileChange running a.go", "fileChange done a.go", "mcp__linear__get failed no such issue", "codex_req_7 pending", "codex_req_7 canceled", "end T1 settled",
+                ]
+                Providers.release(s)
+            }
+        }
+    }
+}
