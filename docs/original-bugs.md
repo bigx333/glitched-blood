@@ -184,7 +184,8 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** issues are archived by moving them to the first state of the category Canceled. Without one, each is deleted for good, without a question, and the message still says "Archived issues". A deletion that fails says nothing.
 - **Fix:** refuse, and say that the workflow has no Canceled state; or ask as Delete does.
 - **Repeat:** Delete the state Canceled in Settings, select issues on the page and press Archive.
-- **Status:** open
+- **Test:** "without a Canceled state nothing is archived, and nothing deleted" in `app/ui/pages/issues_tests.blood`. The port refuses, says why, and keeps the selection.
+- **Status:** 5d5b401
 
 ### 22. Uploading a file that isn't text to Drive spoils it
 - **Where:** `internal/ui/pages/drive.go:594`: the bytes go into `writeDriveFile` as a `string`.
@@ -195,12 +196,12 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Status:** f67f974
 
 ### 23. Several calls of the pages say nothing when they fail
-- **Where:** `runRPC(…, nil)` in `internal/ui/pages`: restoring, forgetting and saving memory (`memory.go:326`, `:340`, `:364`), a skill's switch (`explore.go:505`), deleting an MCP server (`explore.go:1288`), saving, pausing and deleting an automation (`automations.go:807`, `:823`, `:604`), marking a pull request's file as viewed (`pulls.go:1335`, `:1397`).
+- **Where:** `runRPC(…, nil)` in `internal/ui/pages`: restoring, forgetting and saving memory (`memory.go:326`, `:340`, `:364`), a skill's switch (`explore.go:505`), deleting an MCP server (`explore.go:1288`), saving, pausing and deleting an automation (`automations.go:807`, `:823`, `:604`), marking a pull request's file as viewed (`pulls.go:1335`, `:1397`), moving an issue and changing its priority, labels or description (`issues.go:504`, `:1035`, `:1158`, `:1194`, `:1241`), and on the Threads page marking as read, settling, archiving, tagging, filing and deleting (`threads.go:105`).
 - **What happens:** the page shows the change and, for memory and automations, "Memory saved" or "Automation saved" at once. When the hub refuses or is gone, nothing corrects it until the next load.
 - **Fix:** take the change back and show the error in the callback.
 - **Repeat:** Stop the daemon with the Memory page open and press Save: "Memory saved".
-- **Test:** "what is typed in a topic waits while another is open, and a failed save keeps it" and "an MCP server is added, probed and deleted, and a failed delete brings it back" in `app/ui/drive/part_tests.blood`.
-- **Status:** f67f974; open for automations and viewed files
+- **Test:** "what is typed in a topic waits while another is open, and a failed save keeps it" and "an MCP server is added, probed and deleted, and a failed delete brings it back" in `app/ui/drive/part_tests.blood`; for the other pages, `app/ui/pages/undo_tests.blood`. Only what was refused goes back, and not if it has been changed again since.
+- **Status:** f67f974; 5d5b401 for threads, issues, automations and viewed files
 
 ### 24. A branch that can't be checked out shows as checked out
 - **Where:** `internal/ui/thread/composer.go:3746`, the branch menu under a thread's composer.
@@ -239,11 +240,12 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Status:** open
 
 ### 29. A second press sends a comment, a review or a thread twice
-- **Where:** `internal/ui/pages/pulls.go`: Comment (`:1124`, `:1496`), Submit Review (`:1526`), Open in Thread (`:1618`), Create PR (`:1701`), Squash & Merge; `automations.go`: Save Automation on a new one (`:764`), Run Now (`:834`).
+- **Where:** `internal/ui/pages/pulls.go`: Comment (`:1124`, `:1496`), Submit Review (`:1526`), Open in Thread (`:1618`), Create PR (`:1701`), Squash & Merge; `automations.go`: Save Automation on a new one (`:764`), Run Now (`:834`); `issues.go`: Comment, Add Relation and Create Issue.
 - **What happens:** nothing shows that a call is under way, and the button goes on working. The calls go through `gh` and may take up to 15 seconds. A second press posts the comment again, or starts a second agent.
 - **Fix:** disable the button until the call has answered.
 - **Repeat:** Press Open in Thread on a pull request twice, quickly: two threads run.
-- **Status:** open, but for merging, closing, drafting and reopening (c71badc)
+- **Test:** "what is on its way isn't sent again, and can be sent once it has come back" in `app/ui/pages/undo_tests.blood`; for merging, "merging, drafting and closing say what the hub should do, and one press counts once" in `app/ui/pages/pulls_tests.blood`.
+- **Status:** c71badc for merging, closing, drafting and reopening; 5d5b401 for the rest
 
 ### 30. An automation opened by a link can't be closed, and edits in it are lost
 - **Where:** the `ui.Watch` at `internal/ui/pages/automations.go:198`.
