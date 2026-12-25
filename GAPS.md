@@ -68,7 +68,6 @@ Nothing stands in the way of these. The row goes with the fix.
 | `app/ui/panes` | Without a daemon, the Files pane lists nothing, where the original reads the folder on this Mac | `Desk` can't list a folder; only a window without any hub needs it | `internal/ui/panes/files.go` (`scanLocalEntries`) |
 | `app/ui/panes` | A file tab on the address of a picture on the web shows the address and Open in Browser, not the picture | The window itself loads nothing from the web | `internal/ui/panes/files.go` (`renderBinaryOrMediaFile`) |
 | `app/ui/panes` | A screen reader hears how a table is sorted as a description of the title, not as the column's own state | `pkg/ui` has no sort state | `internal/ui/panes/files.go`, MyGo's `ui/table.go` |
-| `app/ui/settings` | The pointer isn't a crosshair over the square of the color picker | `pkg/ui` has no such shape | MyGo's `ui/colorpicker.go` |
 | `app/ui/settings` | A browser that loads the boat.dev return page again right after signing in gets no page, where the original says "Already connected" for half a second more | The page stops listening once it has answered | `internal/ui/pages/boat_oauth_local.go` |
 | `app/ui/shell` | Toasts fade in place as they leave, where the original also slides them 24 points to the right | As the exits of `app/theme` above | `internal/ui/shell/overlays.go` |
 | `app/ui/shell`, `app/ui/tile` | A screen reader hears the sidebar's edge and the grips between panes as buttons | `pkg/ui` has no splitter's role | `internal/ui/shell/shell.go`, `internal/ui/tile/surface.go` |
