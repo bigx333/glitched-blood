@@ -59,6 +59,45 @@ def the_diff_viewer(j):
 
 
 @journey("Panes", daemons=("ours",))
+def a_comment_on_a_line_of_a_diff(j):
+    """Typed at once, side by side and in one column, with the list of files open, in the pane as it opens and in a narrow one."""
+    old = "".join(f"line {i}\n" for i in range(1, 41))
+    repo, t = in_project(j, "Hello", {"list.txt": old.encode()})
+    w = j.ui
+    with open(folder(t, j) + "/list.txt", "w") as f: f.write(old.replace("line 5\n", "FIVE\n").replace("line 30\n", "THIRTY\n"))
+    pane(j, "Diffs")
+    w.press("button:Refresh diffs")
+    j.shows("FIVE", limit=12)
+    def field(): return next((n for n in w.settle().nodes if n.role == "field" and n.label == "Review comment"), None)
+    def comments(how, name):
+        """Points at line 5 and asks to comment on it, writes, and queues that with the button."""
+        w.settle()
+        n = next(n for n in w.tree().nodes if n.role == "field" and n.label == "New text")
+        w.move(60, 500)
+        w.move(n.x + 20, n.y + 32 + 3.5 * 19.5)
+        w.settle()
+        if how == "number": w.click(n.x + 20, n.y + 32 + 3.5 * 19.5)
+        else: w.press("button:Line 5")
+        w.settle()
+        w.type("why " + name)
+        f = field()
+        j.check(f"{name}: the letters are in the field at once", f and f.value == "why " + name, f and f.value)
+        j.check(f"{name}: there is room to write", f and f.w >= 120, f and f.w)
+        j.picture("comment-" + name.replace(" ", "-"))
+        w.press("button:Queue")
+        j.check(f"{name}: its button takes it", not field())
+    comments("button", "side by side")
+    w.press("button:Unified")
+    comments("number", "in one column")
+    w.press("button:Split")
+    edge = w.one("group:Resize tile panes")
+    right = next(n for n in w.tree().nodes if n.role == "field" and n.label == "New text")
+    w.drag(*edge.middle, right.x + right.w - 300, edge.middle[1])
+    comments("button", "in a narrow pane")
+    j.shows("3 queued inline comments")
+
+
+@journey("Panes", daemons=("ours",))
 def a_change_is_reverted_in_its_file(j):
     old = "".join(f"line {i}\r\n" for i in range(1, 41)).encode()
     repo, t = in_project(j, "Hello", {"list.txt": old, "run.sh": b"#!/bin/sh\n"})
