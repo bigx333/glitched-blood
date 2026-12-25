@@ -23,5 +23,7 @@ new=$(printf '%s\n' "$message" | git commit-tree "$tree" -p "$old")
 git update-ref -m "commit: ${message%%$'\n'*}" refs/heads/main "$new" "$old"
 git apply "$patch"
 while read -r f; do git reset -q -- "$f"; done < "$work/files"
-git log --oneline -1
+# What the commit holds: check that nothing is missing. A patch can lose a part without an error, as when two
+# names differ only in capitals, which are one file on a Mac.
+git show --stat --format='%h %s' "$new" | cat
 echo "the live files as they were: $work/before"
