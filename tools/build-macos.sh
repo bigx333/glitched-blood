@@ -16,7 +16,8 @@ an installed Nova.
                        It packs a program of its own, nova.release.main, that also takes over the
                        original's files. Never start it on a Mac where the original is in use
   --committed          Build the last commit instead of the files as they are
-  --novad              Only build the daemon without a window, build/darwin-arm64/novad
+  --novad              Only build the daemon without a window, build/darwin-arm64/novad. With
+                       --release-identity it is nova.novad.release.main, in build/release/novad
   --program FILE       Pack this program instead of building one: nova.nova.main, or nova.release.main with
                        --release-identity
   --linux-novad DIR    Take novad-linux-amd64 and novad-linux-arm64 from DIR, for sandboxes
@@ -85,7 +86,8 @@ build() {
 sign() { /usr/bin/codesign --force --sign "${NOVA_CODESIGN_IDENTITY:--}" "$@"; }
 
 if [ $only_novad = 1 ]; then
-  build nova.novad.main "$stage/novad"
+  if [ $release = 1 ]; then entry=nova.novad.release.main; else entry=nova.novad.main; fi
+  build "$entry" "$stage/novad"
   slim "$stage/novad"
   sign --identifier "$id.novad" "$stage/novad"
   mv -f "$stage/novad" "$out/novad"
