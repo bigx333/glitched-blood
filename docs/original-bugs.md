@@ -1675,3 +1675,10 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Fix:** keep the ring within what the row is cut to, over the row's own ground.
 - **Test:** "a row as wide as its list keeps the sides of its ring" in `pkg/ui/focus_ring_tests.blood`
 - **Status:** 5c28c76
+
+### 219. Pressing ⌘Q twice asks twice
+- **Where:** `ConfirmQuitIfActiveRuns` in `internal/ui/shell/desktop.go:659`, which starts a new question each time.
+- **What happens:** while agents run, a second ⌘Q, the menu bar's Quit or the red button puts another question behind the one that is open. After Cancel it comes up again. Found by reading; in the port a test shows it.
+- **Fix:** ask nothing while the question is open.
+- **Test:** "quitting twice asks once, and again only after an answer" in `app/nova/desktop/desktop_tests.blood`
+- **Status:** a7aaec9
