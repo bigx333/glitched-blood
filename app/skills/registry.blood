@@ -164,10 +164,13 @@ pub struct InstallOptions {
     /// Instead of the scope's.
     pub target_root: str = ""
     pub lock_path: str = ""
+    /// For a skill that is installed already: its name here, and where its `SKILL.md` was in the repository.
+    pub name: str = ""
+    pub was_at: str = ""
 }
 
 /// Clones the repository, copies the skill's folder in place of an older one, and notes it in the
-/// lock file.
+/// lock file. Another skill with the same name isn't touched, but an error.
 pub fn Registry.install(r: Registry, o: InstallOptions) -> nova.protocol.SkillInstallResult
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Error } {
     let source = parse_source(o.source, o.skill_id)?
@@ -186,9 +189,11 @@ pub fn Registry.install(r: Registry, o: InstallOptions) -> nova.protocol.SkillIn
     let _ = run_git(r, "", ["clone", "--depth=1", "--", repo_url(r, source), clone.clone()]) catch { e => fail wrap("skills: clone ${source.owner}/${source.repo}", e) }
     let commit = (run_git(r, clone, ["rev-parse", "HEAD"]) catch { e => fail wrap("skills: read HEAD commit", e) }).trim()
 
-    let found = locate_skill(clone, source)?
+    let known: Option<FoundSkill> = .None
+    if !o.was_at.is_empty() { known = skill_at(clone_root(clone)?, nova.workspace.dir_of(std.path.normalize(o.was_at)))? }
+    let found = if known is .Some(f) { f.clone() } else { locate_skill(clone, source)? }
     let parsed = nova.workspace.parse_skill_file("${found.dir}/SKILL.md", scope, o.project_id) catch { e => fail wrap("skills: parse SKILL.md", from_workspace(e)) }
-    let name = source.skill.clone()
+    let name = first_of(o.name, source.skill)
     if name.is_empty() {
         let folder = nova.workspace.base_name(found.dir)
         name = if !found.is_top && is_safe_name(folder) { folder } else if is_safe_name(parsed.name) { parsed.name.clone() } else { nova.workspace.slug_of(parsed.name) }
@@ -199,6 +204,7 @@ pub fn Registry.install(r: Registry, o: InstallOptions) -> nova.protocol.SkillIn
     nova.lifecycle.make_dirs(target.root, 0o755) catch { nova.lifecycle.Error { message, .. } => fail other("skills: create target root: $message") }
     let dest = nova.workspace.join(target.root, name)
     check_within(target.root, dest)?
+    check_replaces(target.lock, dest, name, source)?
     replace_skill(found.dir, target.root, name)?
     let entry = nova.protocol.SkillLockEntry {
         source: "${source.owner}/${source.repo}",
@@ -215,18 +221,39 @@ pub fn Registry.install(r: Registry, o: InstallOptions) -> nova.protocol.SkillIn
     nova.protocol.SkillInstallResult { skill, lock_entry: entry, path: dest }
 }
 
+priv fn first_of(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+/// Fails if the folder `dest` has a skill that didn't come from `source`.
+priv fn check_replaces(lock_path: str, dest: str, name: str, source: Source) needs { std.sys.Fs } fails { Error } {
+    if (try std.sys.Fs.stat(dest)) is .Err(_) { return }
+    let entry = (read_lock_file(lock_path)?.skills ?? Map.new()).get_cloned_str(name)
+    let from: str = if entry is .Some(e) { e.source.trim() } else { "" }
+    if std.text.lower(from) == std.text.lower("${source.owner}/${source.repo}") { return }
+    let whose: str = if from.is_empty() { "one that Nova didn't install" } else { "one from $from" }
+    fail Error { kind: .InvalidSource, message: "skills: ${quoted(name)} is there already, $whose: move $dest away first" }
+}
+
 // Updates
 
-/// Compares each installed skill's commit with its repository's. A repository that can't be asked
-/// has no `latest_commit`.
-pub fn Registry.check_updates(r: Registry, lock_path: str) -> Vec<nova.protocol.SkillUpdateInfo> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
-    let skills = read_lock_file(lock_path)?.skills ?? Map.new()
+/// Whether the folder of an installed skill isn't as it was installed. What Finder and a skill's own
+/// programs leave there doesn't count.
+priv fn was_changed(dir: str, entry: nova.protocol.SkillLockEntry) -> bool needs { std.sys.Fs } {
+    let was = entry.computed_hash.trim()
+    if was.is_empty() || (hash_dir(dir) ?? "") == was { return false }
+    (hash_dir(dir, true) ?? "") != was
+}
+
+/// Compares the commit of each skill in `at` with its repository's. A repository that can't be asked
+/// has no `latest_commit`. A skill whose folder is gone was removed by the user, and is left out.
+pub fn Registry.check_updates(r: Registry, at: Target) -> Vec<nova.protocol.SkillUpdateInfo> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+    let skills = read_lock_file(at.lock)?.skills ?? Map.new()
     let names = skills.keys()
     names.sort()
     let heads: Map<str, str> = Map.new()
     let out: Vec<nova.protocol.SkillUpdateInfo> = []
     for name in names {
         let entry = skills.get_cloned_str(name) ?? continue
+        if (try std.sys.Fs.stat(nova.workspace.join(at.root, name))) is .Err(e) && e.kind is .NotFound { continue }
         let info = nova.protocol.SkillUpdateInfo { name: name.clone(), source: entry.source.clone(), skill_id: skill_of_entry(name, entry), installed_commit: entry.commit.trim() }
         if (try parse_source(entry.source, "")) is .Ok(source) {
             let repo: str = "${source.owner}/${source.repo}"
@@ -242,20 +269,29 @@ pub fn Registry.check_updates(r: Registry, lock_path: str) -> Vec<nova.protocol.
     out
 }
 
-/// Installs the skills that have changed upstream again, only those in `names` when there are any.
-pub fn Registry.update(r: Registry, lock_path: str, target_root: str, names: Vec<str>) -> nova.protocol.SkillUpdateResult
+/// Installs the skills that have changed upstream again, only those in `names` when there are any. One that
+/// the user has changed here is only replaced when it is named.
+pub fn Registry.update(r: Registry, at: Target, names: Vec<str>) -> nova.protocol.SkillUpdateResult
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Error } {
     let wanted: Set<str> = Set.new()
     for n in names { if !n.trim().is_empty() { wanted.insert(n.trim()) } }
     let only = !wanted.is_empty()
     let out = nova.protocol.SkillUpdateResult {}
-    for u in r.check_updates(lock_path)? {
+    let skills = read_lock_file(at.lock)?.skills ?? Map.new()
+    for u in r.check_updates(at)? {
         if only && !wanted.remove(u.name) { continue }
         if !u.update_available {
             out.up_to_date.push(u.name.clone())
             continue
         }
-        match try r.install(InstallOptions { source: u.source.clone(), skill_id: u.skill_id.clone(), target_root: target_root.clone(), lock_path: lock_path.clone() }) {
+        let entry = skills.get_cloned_str(u.name) ?? continue
+        if !only && was_changed(nova.workspace.join(at.root, u.name), entry) {
+            out.errors.push("${u.name}: not updated, because it was changed here")
+            continue
+        }
+        match try r.install(InstallOptions {
+            source: u.source.clone(), skill_id: u.skill_id.clone(), target_root: at.root.clone(), lock_path: at.lock.clone(), name: u.name.clone(), was_at: entry.skill_path.trim(),
+        }) {
             .Ok(_) => out.updated.push(u.name.clone()),
             .Err(e) => {
                 if e.kind is .Cancelled { fail e.clone() }
