@@ -214,12 +214,18 @@ static bool same_origin(NSURL *a, NSURL *b) {
     [self push:WV_EV_DIALOG request:0 code:what strings:@[text ?: @""]];
 }
 
+// Gives `win` the keyboard back once a sheet of a page's has gone. Without it the page takes the next click
+// for the one that activates its window, and does nothing with it.
+static void after_sheet(NSWindow *win) {
+    dispatch_async(dispatch_get_main_queue(), ^{ if (NSApp.isActive && win.isVisible && !win.attachedSheet && !win.isKeyWindow) [win makeKeyWindow]; });
+}
+
 // Shows `alert` on the page's window, or answers at once where nobody can see it.
 - (void)ask:(NSAlert *)alert for:(int64_t)what then:(void (^)(BOOL))done {
     NSWindow *win = self.web.window;
     if (self.untrusted) { done(NO); return; }
     if (!win.isVisible) { [self unseen:what text:alert.messageText]; done(NO); return; }
-    [alert beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) { done(r == NSAlertFirstButtonReturn); }];
+    [alert beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) { after_sheet(win); done(r == NSAlertFirstButtonReturn); }];
 }
 
 - (void)webView:(WKWebView *)w runJavaScriptAlertPanelWithMessage:(NSString *)m initiatedByFrame:(WKFrameInfo *)f completionHandler:(void (^)(void))done {
@@ -255,7 +261,7 @@ static bool same_origin(NSURL *a, NSURL *b) {
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.allowsMultipleSelection = p.allowsMultipleSelection;
     panel.canChooseDirectories = p.allowsDirectories;
-    [panel beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) { done(r == NSModalResponseOK ? panel.URLs : nil); }];
+    [panel beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) { after_sheet(win); done(r == NSModalResponseOK ? panel.URLs : nil); }];
 }
 
 // ---- Downloads ----------------------------------------------------------------------------
