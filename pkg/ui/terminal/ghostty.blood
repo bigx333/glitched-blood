@@ -1,0 +1,563 @@
+/// The ways of Ghostty, and of MyGo's terminal built on it, for a pane that sets
+/// `PaneState.ghostty`: cell size, keys, find, and a scrollback that moves by pixels. The pane's
+/// host owns the find bar, the menu and the scroll bar's drag. Without the switch a pane is as
+/// upstream made it.
+namespace ui.terminal
+
+/// How long a blinking cursor shows, and then hides.
+pub const GHOSTTY_BLINK_NS: u64 = 600_000_000
+/// How often a selection dragged past an edge scrolls a row.
+pub const GHOSTTY_EDGE_NS: u64 = 40_000_000
+pub const GHOSTTY_PAD_X: f32 = 6.0
+pub const GHOSTTY_PAD_Y: f32 = 4.0
+/// The strip at the right edge that takes the pointer for the scroll bar
+pub const GHOSTTY_BAR_STRIP: f32 = 12.0
+priv const GHOSTTY_THUMB_W: f32 = 6.0
+priv const GHOSTTY_THUMB_MIN: f32 = 24.0
+/// Between the thumb and the view's edge, and between it and the ends of its track
+priv const GHOSTTY_BAR_GAP: f32 = 3.0
+priv const GHOSTTY_BAR_END: f32 = 2.0
+/// What the app's theme gives its scroll bars
+priv const GHOSTTY_BAR_ALPHA: f32 = 0.16
+
+/// Makes a pane behave and look as Ghostty's. Call it once, before the first frame.
+pub fn PaneState.like_ghostty(mut state: PaneState) {
+    state.ghostty = true
+    state.focused = false
+    state.color_emoji_icons = true
+    state.dirty = true
+}
+
+/// The cell of a font: `advance` is the widest printable ASCII character's, `line` its ascent,
+/// descent and line gap together. Both round up to whole pixels of the display.
+pub fn CellMetrics.ghostty(advance: f32, ascent: f32, descent: f32, leading: f32, scale: f32) -> CellMetrics {
+    let w = std.f32.max(std.f32.ceil(advance * scale - 0.05), 1.0) / scale
+    let h = std.f32.max(std.f32.ceil((ascent + descent + leading) * scale - 0.05), 1.0) / scale
+    CellMetrics { cell_w: w, cell_h: h, ascent, descent, pad_x: GHOSTTY_PAD_X, pad_y: GHOSTTY_PAD_Y, scale_factor: scale, advance }
+}
+
+/// Whether the pane scrolls its own history: no program takes the wheel.
+pub fn PaneState.wheel_scrolls_back(state: PaneState, shift: bool) -> bool {
+    let m = state.term.modes()
+    let tracked = !(m.mouse_tracking is .None) && !shift
+    !tracked && !(m.screen is .Alternate && m.alt_scroll)
+}
+
+/// Moves the history by `d` points, down for more than 0. Whole rows move the viewport; the rest
+/// stays as `pull`. Returns false at an end, where a glide stops.
+pub fn PaneState.scroll_points(mut state: PaneState, d: f32) -> bool {
+    let ch = state.metrics.cell_h
+    if !(ch > 0.0) || !std.f32.is_finite(d) || state.term.is_alt_screen() { state.settle_scroll(); return false }
+    let back = state.pull - d
+    let rows = std.f32.floor(back / ch).to_i64()
+    let rest = back - rows.to_f32() * ch
+    if rest > ch - 0.01 { rows += 1; rest = 0.0 } else if rest < 0.01 { rest = 0.0 }
+    let before = state.term.viewport_offset().to_i64()
+    if rows != 0 { state.term.scroll(vt.ScrollTarget.Delta(rows)) }
+    let now = state.term.viewport_offset()
+    let ended = now.to_i64() - before != rows
+    // Above the oldest row there is nothing to pull down.
+    let top = now >= state.term.scrollback_len() && rest > 0.0
+    let pull: f32 = if ended || top { 0.0 } else { rest }
+    if rows != 0 || pull != state.pull {
+        state.pull = pull
+        state.compress_pending = true
+        se_request_snapshot(mut state)
+    }
+    !ended && !(top && d <= 0.0)
+}
+
+/// Ends the history's motion at the row it shows, as a press or a key does.
+pub fn PaneState.settle_scroll(mut state: PaneState) {
+    if state.pull == 0.0 { return }
+    state.pull = 0.0
+    se_request_snapshot(mut state)
+}
+
+/// Where the keys take the history.
+@derive(Copy, Eq, Show)
+pub enum HistoryMove { PageUp, PageDown, Top, Bottom }
+
+/// Scrolls the history. Returns false on a full-screen program's screen, which has none.
+pub fn PaneState.move_history(mut state: PaneState, to: HistoryMove) -> bool {
+    if state.term.is_alt_screen() { return false }
+    let page = std.num.max(state.term.rows(), 2).to_i64() - 1
+    let all = state.term.scrollback_len().to_i64()
+    state.pull = 0.0
+    match to {
+        .PageUp => state.term.scroll(vt.ScrollTarget.Delta(page)),
+        .PageDown => state.term.scroll(vt.ScrollTarget.Delta(-page)),
+        .Top => state.term.scroll(vt.ScrollTarget.Delta(all)),
+        .Bottom => state.term.scroll(vt.ScrollTarget.Bottom),
+    }
+    state.compress_pending = true
+    se_request_snapshot(mut state)
+    true
+}
+
+/// The scroll bar's thumb in a pane `h` points high: its top and its height; `.None` without history.
+pub fn PaneState.bar_thumb(state: PaneState, h: f32) -> Option<(f32, f32)> {
+    let s = state.snap.scroll
+    if s.scrollback_len == 0 || state.term.is_alt_screen() || !(h > 0.0) { return .None }
+    let total = (s.scrollback_len + s.viewport_rows).to_f32()
+    let track = std.f32.max(h - 2.0 * GHOSTTY_BAR_END, 1.0)
+    let len = std.f32.min(std.f32.max(track * s.viewport_rows.to_f32() / total, GHOSTTY_THUMB_MIN), track)
+    let above = s.scrollback_len.to_f32() - s.viewport_offset.to_f32() + state.above_rows().to_f32() - state.pull / state.metrics.cell_h
+    .Some((std.f32.max(above, 0.0) / s.scrollback_len.to_f32() * (track - len) + GHOSTTY_BAR_END, len))
+}
+
+/// Scrolls so that the thumb's top is at `y`.
+pub fn PaneState.drag_bar(mut state: PaneState, y: f32, h: f32) {
+    let .Some((_, len)) = state.bar_thumb(h) else { return }
+    let all = state.term.scrollback_len()
+    let room = h - 2.0 * GHOSTTY_BAR_END - len
+    let part = if room > 0.0 { std.f32.min(std.f32.max((y - GHOSTTY_BAR_END) / room, 0.0), 1.0) } else { 0.0 }
+    let offset = all.to_i64() - std.f32.round(part * all.to_f32()).to_i64()
+    state.pull = 0.0
+    state.term.scroll(vt.ScrollTarget.Delta(offset - state.term.viewport_offset().to_i64()))
+    state.compress_pending = true
+    se_request_snapshot(mut state)
+}
+
+/// The rows the snapshot holds above the viewport: one while the content is pulled down.
+pub fn PaneState.above_rows(state: PaneState) -> u64 {
+    if state.ghostty && state.pull > 0.0 && !state.term.is_alt_screen() && state.term.viewport_offset() < state.term.scrollback_len() { 1 } else { 0 }
+}
+
+/// Clears the history and the screen above the cursor's line, which moves to the top: the shell's
+/// prompt stays. Returns false on a full-screen program's screen, which it would break.
+pub fn PaneState.clear_screen(mut state: PaneState, now_ns: u64, mut actions: Vec<PaneAction>) -> bool {
+    if state.term.is_alt_screen() { return false }
+    state.drop_selection()
+    state.pull = 0.0
+    state.term.scroll(vt.ScrollTarget.Bottom)
+    let c = state.term.cursor()
+    let seq = "\x1b[3J"
+    if c.row > 0 { seq.push("\x1b[H\x1b[${c.row}M\x1b[1;${c.col + 1}H") }
+    state.feed(seq, now_ns, mut actions)
+    true
+}
+
+/// Whether anything is selected.
+pub fn PaneState.has_selection(state: PaneState) -> bool { state.selection is .Some(_) }
+
+/// The selected text, or `""`.
+pub fn PaneState.selected_text(state: PaneState) -> str { se_current_selected_text(state) }
+
+pub fn PaneState.drop_selection(mut state: PaneState) {
+    if state.selection is .None && state.term.selection() is .None { return }
+    state.selection = .None
+    state.sel_line_range = .None
+    state.held_sel_row_ids = .None
+    state.held_anchor_row_id = .None
+    state.published_selection_text = .None
+    state.published_selection_html = .None
+    state.selection_from_hold = false
+    state.drag = DragState.None
+    state.term.clear_selection()
+    state.dirty = true
+}
+
+/// Selects the history and the screen, up to the last row with text.
+pub fn PaneState.select_everything(mut state: PaneState) {
+    let sb = if state.term.is_alt_screen() { 0u64 } else { state.term.scrollback_len() }
+    let row = state.term.rows()
+    let offset = state.term.viewport_offset()
+    state.term.scroll(vt.ScrollTarget.Bottom)
+    while row > 0 && state.term.row_text(row - 1).trim() == "" { row -= 1 }
+    if offset > 0 { state.term.scroll(vt.ScrollTarget.Delta(offset.to_i64())) }
+    let rows = sb + row
+    if rows == 0 { return }
+    let sel = vt.Selection { anchor: vt.AbsPoint.new(0, 0), focus: vt.AbsPoint.new(rows - 1, std.num.max(state.term.cols(), 1) - 1), kind: .Char }
+    state.drag = DragState.None
+    state.selection = .Some(sel)
+    state.selection_from_hold = false
+    state.held_sel_row_ids = .None
+    state.held_anchor_row_id = .None
+    state.term.set_selection(sel)
+    se_request_snapshot(mut state)
+}
+
+/// Where a search stands: the selected match, 1 the newest, of how many.
+@derive(Copy, Eq, Show)
+pub struct FindCount { pub selected: u64 = 0, pub total: u64 = 0 }
+
+/// Searches the history and the screen, and selects the newest match. `""` ends the search.
+pub fn PaneState.search(mut state: PaneState, text: str) {
+    if text == "" { state.end_search(); return }
+    if state.overlay is .Find(fb) && fb.query == text { return }
+    state.settle_scroll()
+    state.set_find_query(text)
+    // Matches come oldest first, so the newest is the one before the first.
+    if state.overlay is .Find(fb) && fb.matches.len() > 1 { state.find_next(-1) }
+}
+
+/// Selects the next match toward older output, or with `newer` the other way, around the ends.
+pub fn PaneState.search_step(mut state: PaneState, newer: bool) {
+    state.settle_scroll()
+    state.find_next(if newer { 1 } else { -1 })
+}
+
+pub fn PaneState.end_search(mut state: PaneState) { if state.overlay is .Find(_) { state.cancel_overlay() } }
+
+pub fn PaneState.search_count(state: PaneState) -> FindCount {
+    match state.overlay {
+        .Find(fb) => if fb.matches.is_empty() { FindCount {} } else { FindCount { selected: fb.matches.len() - std.num.min(fb.active, fb.matches.len() - 1), total: fb.matches.len() } },
+        _ => FindCount {},
+    }
+}
+
+/// Pastes text at once, bracketed when the program asks for that, and shows the end of the history.
+pub fn PaneState.paste_text(mut state: PaneState, text: str, mut actions: Vec<PaneAction>) {
+    let bracketed = state.term.modes().bracketed_paste
+    let out = std.bytes.Bytes.new()
+    if text != "" { vt.encode_paste_into(text, bracketed, mut out) }
+    // As VS Code's terminal does, for programs that then read a picture themselves.
+    else if bracketed { out.push_str("\x1b[200~\x1b[201~") }
+    if out.is_empty() { return }
+    se_show_end(mut state)
+    actions.push(PaneAction.SendBytes(move out))
+}
+
+/// Goes back to the end of the history.
+priv fn se_show_end(mut state: PaneState) {
+    let away = state.term.viewport_offset() > 0 || state.pull != 0.0
+    state.pull = 0.0
+    if !away { return }
+    state.term.scroll(vt.ScrollTarget.Bottom)
+    state.compress_pending = true
+    se_request_snapshot(mut state)
+}
+
+/// A path as one argument of a POSIX shell or fish: a backslash before each character they would read
+/// otherwise. One with control characters, such as a newline, which would end the command, is quoted
+/// as `$'…'`, where they are escapes.
+pub fn quote_path(path: str) -> str {
+    let out: str = ""
+    for c in path.chars() { if c < 0x20 || (c >= 0x7f && c < 0xa0) { return quote_controls(path) } }
+    for c in path.chars() {
+        if c < 0x80 && "\\ ()[]{}<>\"'`!#$$&;|*?".contains(std.text.from_scalar(c)) { out.push("\\") }
+        out.push_scalar(c)
+    }
+    out
+}
+
+priv const HEX: str = "0123456789abcdef"
+
+priv fn quote_controls(path: str) -> str {
+    let out: str = "$$'"
+    for c in path.chars() {
+        let s = std.text.from_scalar(c)
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) {
+            for i in 0..s.len() {
+                let b = s.byte(i).to_u64()
+                out.push("\\x")
+                out.push(HEX[b / 16..b / 16 + 1])
+                out.push(HEX[b % 16..b % 16 + 1])
+            }
+            continue
+        }
+        if c == '\\' || c == '\'' { out.push("\\") }
+        out.push(s)
+    }
+    out.push("'")
+    out
+}
+
+/// What a key sends, in the encoding the program asked for. `vt` encodes most of it; where Ghostty
+/// differs, this does.
+priv fn ghostty_encode(state: PaneState, ev: vt.KeyEvent, kitty: vt.KittyFlags) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let modes = state.term.modes()
+    if modes.win32_input { vt.encode_key_into(ev, vt.KeyEncodeConfig { modes, kitty, option_as_alt: state.option_as_alt }, mut out) }
+    else if kitty.is_empty() { ghostty_legacy(ev, modes, !(state.option_as_alt is .None), mut out) }
+    else { ghostty_kitty(ev, modes, kitty, state.option_as_alt, mut out) }
+    out
+}
+
+priv fn mod_param(m: vt.KeyMods) -> u64 { 1 + (if m.shift { 1u64 } else { 0u64 }) + (if m.alt { 2u64 } else { 0u64 }) + (if m.ctrl { 4u64 } else { 0u64 }) + (if m.super_key { 8u64 } else { 0u64 }) }
+
+/// The encoding of old. Enter, Tab and Escape with Shift or Control are told apart as xterm's
+/// `modifyOtherKeys` does, whether the program asked or not.
+priv fn ghostty_legacy(ev: vt.KeyEvent, modes: vt.Modes, meta: bool, mut out: std.bytes.Bytes) {
+    if ev.action is .Release || ev.mods.super_key { return }
+    let m = ev.mods
+    let others = !(modes.modify_other_keys is .Off)
+    if ev.key is .Char(cp) {
+        if !m.ctrl {
+            let c = if ev.text.len() == 1 { ev.text.byte(0) } else { 0u8 }
+            if others && m.shift && !m.alt && (c >= '@' || c == ' ') { out.push_str("\x1b[27;2;$c~"); return }
+            if m.alt && meta { out.push_byte(0x1b) }
+            out.push_str(ev.text)
+            return
+        }
+        if m.shift { return }
+        // These three are other keys' codes: Tab, Enter and Escape.
+        let other = cp == 'i' || cp == 'm' || cp == '['
+        if m.alt && other { if meta { out.push_byte(0x1b); let _ = out.push_scalar(cp) }; return }
+        let plain = modes
+        plain.modify_other_keys = .Off
+        vt.encode_key_into(vt.KeyEvent { key: ev.key, mods: m }, vt.KeyEncodeConfig { modes: plain, option_as_alt: .Both }, mut out)
+        return
+    }
+    let code: u64 = match ev.key { .Enter => 13, .Tab => 9, .Escape => 27, .Backspace => 127, _ => 0 }
+    let apart = if code == 127 { others && (m.shift || m.alt) } else { m.shift || m.ctrl || (others && m.alt) }
+    if code != 0 && apart && !(code == 9 && m.shift && !m.ctrl && !m.alt && !others) {
+        out.push_str("\x1b[27;${mod_param(m)};$code~")
+        return
+    }
+    if ev.key is .Backspace && m.ctrl {
+        if m.alt { out.push_byte(0x1b) }
+        out.push_byte(8)
+        return
+    }
+    let plain = modes
+    plain.modify_other_keys = .Off
+    vt.encode_key_into(ev, vt.KeyEncodeConfig { modes: plain, option_as_alt: .Both }, mut out)
+}
+
+/// Kitty's keyboard protocol. The shifted key goes along only with text; a press of a key whose code
+/// ends in a letter says that it is one when the program wants to know of releases.
+priv fn ghostty_kitty(ev: vt.KeyEvent, modes: vt.Modes, kitty: vt.KittyFlags, meta: vt.OptionAsAlt, mut out: std.bytes.Bytes) {
+    if ev.key == .Char(' ') && (ev.mods.shift || ev.mods.alt) && !ev.mods.ctrl && !(ev.action is .Release) {
+        out.push_str(if kitty.report_text() { "\x1b[32;${mod_param(ev.mods)};32u" } else { "\x1b[32;${mod_param(ev.mods)}u" })
+        return
+    }
+    let shifted: Option<u32> = if ev.text == "" || ev.action is .Release { .Some(0) } else { ev.shifted_key }
+    let sent = std.bytes.Bytes.new()
+    vt.encode_key_into(vt.KeyEvent { shifted_key: shifted, ..ev.clone() }, vt.KeyEncodeConfig { modes, kitty, option_as_alt: meta }, mut sent)
+    let n = sent.len()
+    if kitty.event_types() && ev.action is .Press && !(ev.key is .Char(_)) && n > 2 {
+        let last = sent.view_of()[n - 1]
+        if last >= 'A' && last <= 'Z' {
+            out.push_str("\x1b[1;${mod_param(ev.mods)}:1")
+            out.push_byte(last)
+            return
+        }
+    }
+    out.push_bytes(sent.view_of())
+}
+
+/// The key that types a character on a US keyboard, and whether with Shift.
+priv fn key_typing(cp: u32) -> Option<(u32, bool)> {
+    if cp >= 'A' && cp <= 'Z' { return .Some((cp + 32, true)) }
+    if cp >= 'a' && cp <= 'z' || cp >= '0' && cp <= '9' || cp == ' ' { return .Some((cp, false)) }
+    let plain = "1234567890-=,./;'[]\\`"
+    let above = "!@#$$%^&*()_+<>?:\"{}|~"
+    for i in 0..plain.len() {
+        if plain.byte(i).to_u32() == cp { return .Some((cp, false)) }
+        if above.byte(i).to_u32() == cp { return .Some((plain.byte(i).to_u32(), true)) }
+    }
+    .None
+}
+
+/// Sends typed text: as the key that types it for a program that wants keys, else as it is.
+priv fn ghostty_text(mut state: PaneState, text: str, repeat: bool, mut actions: Vec<PaneAction>) {
+    let kitty = state.term.kitty_flags()
+    let (cp, step) = se_decode_scalar(text, 0, text.len())
+    let others = !(state.term.modes().modify_other_keys is .Off) && kitty.is_empty()
+    if step == text.len() && (kitty.report_all() || others) && key_typing(cp) is .Some((key, shift)) {
+        let ev = vt.KeyEvent {
+            key: .Char(key), mods: vt.KeyMods { shift, ..vt.KeyMods.none() }, action: if repeat { .Repeat } else { .Press }, text: text.clone()
+            shifted_key: if shift { .Some(cp) } else { .None }
+        }
+        se_encode_and_send_key(mut state, ev, kitty, mut actions)
+        return
+    }
+    se_show_end(mut state)
+    state.drop_selection()
+    actions.push(PaneAction.SendBytes(se_bytes_from_str(text)))
+}
+
+/// Half of the way from `a` to `b`, as text drawn half opaque over a background.
+priv fn srgb_half(a: Srgb, b: Srgb) -> Srgb {
+    Srgb { r: ((a.r.to_u32() + b.r.to_u32() + 1) / 2).to_u8(), g: ((a.g.to_u32() + b.g.to_u32() + 1) / 2).to_u8(), b: ((a.b.to_u32() + b.b.to_u32() + 1) / 2).to_u8() }
+}
+
+/// The middle of an underline in a row, over its height: under the baseline by a tenth of the font's size.
+priv fn ghostty_underline_ratio(state: PaneState) -> f32 {
+    let m = state.metrics
+    let scale = rn_safe_scale(m.scale_factor)
+    let base = ghostty_baseline(state)
+    let drop = std.f32.max(std.f32.round(state.font_size_pt * scale / 10.0), 1.0) / scale
+    (base + drop + rn_stroke_px(m.cell_h) / 2.0) / m.cell_h
+}
+
+/// The baseline in a row, from its top, on a whole pixel.
+priv fn ghostty_baseline(state: PaneState) -> f32 {
+    let m = state.metrics
+    let scale = rn_safe_scale(m.scale_factor)
+    std.f32.round(((m.cell_h - m.ascent - m.descent) / 2.0 + m.ascent) * scale) / scale
+}
+
+/// The thumb of the scroll bar over the right edge, in the text's color, wider while it is dragged.
+priv fn rn_ghostty_bar<Msg>(mut v: ui.View<Msg>, state: PaneState) {
+    if !state.show_bar { return }
+    let .Some((top, len)) = state.bar_thumb(state.view_h_pt) else { return }
+    let w = if state.bar_held { GHOSTTY_THUMB_W + 2.0 } else { GHOSTTY_THUMB_W }
+    v.col("term_scrollbar", ui.Box.fill()) { mut v =>
+        v.decorative()
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(-GHOSTTY_BAR_GAP, top, w, len)
+            fill: srgb_to_ui(state.snap_theme.fg, GHOSTTY_BAR_ALPHA)
+            radius: w / 2.0
+            pin_x: ui.Pin.End
+            pin_y: ui.Pin.Start
+        })
+    }
+}
+
+/// How far text moves from where `pkg/ui` puts it to the baseline of its row.
+priv fn ghostty_text_shift(state: PaneState) -> f32 {
+    let m = state.metrics
+    ghostty_baseline(state) - (m.cell_h + m.ascent - m.descent) / 2.0
+}
+
+/// The room a cell has beside its character.
+priv fn ghostty_gap(state: PaneState) -> f32 { if state.ghostty && state.metrics.advance > 0.0 { state.metrics.cell_w - state.metrics.advance } else { 0.0 } }
+
+/// Dots or dashes under text, from `x0` to `x1`.
+priv fn ghostty_dashes<Msg>(mut v: ui.View<Msg>, state: PaneState, x0: f32, x1: f32, dashed: bool, ink: Srgb) {
+    let t = rn_stroke_px(state.metrics.cell_h)
+    let y = ghostty_underline_ratio(state) * state.metrics.cell_h - t / 2.0
+    let (step, dash) = if dashed { (state.metrics.cell_w / 2.0, state.metrics.cell_w / 4.0) } else { (2.0 * t, t) }
+    let x = x0
+    while x < x1 {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, std.f32.min(dash, x1 - x), t), fill: srgb_to_ui(ink, 1.0) })
+        x += step
+    }
+}
+
+/// The cells a drag selects, `None` for none: one counts when the pointer is over more of it than of
+/// the next. `a` and `b` are the cells of the press and of the pointer, `ax` and `bx` where in them
+/// each was, as a part of a cell's width.
+priv fn ghostty_drag(a: vt.AbsPoint, ax: f32, b: vt.AbsPoint, bx: f32, cols: u64) -> Option<(vt.AbsPoint, vt.AbsPoint)> {
+    let past: f32 = 0.6
+    if a == b { return if (ax < past) != (bx < past) { .Some((a, b)) } else { .None } }
+    let forward = a.abs_row < b.abs_row || (a.abs_row == b.abs_row && a.col < b.col)
+    let (from, to) = (a, b)
+    if forward {
+        if ax >= past && a.col + 1 < cols { from = vt.AbsPoint.new(a.abs_row, a.col + 1) }
+        if bx < past && b.col > 0 { to = vt.AbsPoint.new(b.abs_row, b.col - 1) }
+        if from.abs_row == to.abs_row && from.col > to.col { return .None }
+    } else {
+        if ax < past && a.col > 0 { from = vt.AbsPoint.new(a.abs_row, a.col - 1) }
+        if bx >= past && b.col + 1 < cols { to = vt.AbsPoint.new(b.abs_row, b.col + 1) }
+        if from.abs_row == to.abs_row && from.col < to.col { return .None }
+    }
+    .Some((from, to))
+}
+
+/// Where in its cell a point is, as a part of the cell's width.
+priv fn ghostty_part(m: CellMetrics, x: f32) -> f32 {
+    let at = std.f32.max(x - m.pad_x, 0.0) / m.cell_w
+    at - std.f32.floor(at)
+}
+
+/// Whether Ghostty draws a character itself: lines, blocks, sextants and Powerline's separators.
+/// Dashed lines and Braille are the font's.
+priv fn ghostty_draws(cp: u32) -> bool {
+    if cp >= 0x2500 && cp <= 0x257f { return !(cp >= 0x2504 && cp <= 0x250b) && !(cp >= 0x254c && cp <= 0x254f) }
+    (cp >= 0x2580 && cp <= 0x259f) || (cp >= 0x1fb00 && cp <= 0x1fb3b) || (cp >= 0xe0b0 && cp <= 0xe0b7)
+}
+
+/// What draws one of those characters in a cell, on whole pixels.
+priv fn ghostty_art(cp: u32, cw: f32, ch: f32, scale: f32) -> ArtList {
+    let (w, h) = (std.f32.round(cw * scale), std.f32.round(ch * scale))
+    if cp >= 0xe0b0 && cp <= 0xe0b7 { return cell_art_prims(cp, cw, ch) }
+    let light = std.f32.max(std.f32.round(scale), 1.0)
+    let mx = std.f32.floor((w - light) / 2.0) + light / 2.0
+    let my = std.f32.floor((h - light) / 2.0) + light / 2.0
+    let out = ArtList.empty()
+    if cp >= 0x256d && cp <= 0x2570 {
+        let r = std.f32.min(w, h) / 2.0
+        let right = cp == 0x256d || cp == 0x2570
+        let down = cp == 0x256d || cp == 0x256e
+        let (ye, yr) = if down { (h, my + r) } else { (0.0f32, my - r) }
+        let (xe, xr) = if right { (w, mx + r) } else { (0.0f32, mx - r) }
+        let t = light / scale
+        let half = light / 2.0
+        px(mut out, scale, mx - half, std.f32.min(ye, yr), mx + half, std.f32.max(ye, yr))
+        out.push(.Quad { x0: mx / scale, y0: yr / scale, cx: mx / scale, cy: my / scale, x1: xr / scale, y1: my / scale, thickness: t })
+        px(mut out, scale, std.f32.min(xe, xr), my - half, std.f32.max(xe, xr), my + half)
+        return out
+    }
+    if cp >= 0x2571 && cp <= 0x2573 { return cell_art_prims(cp, cw, ch) }
+    if cp >= 0x2580 && cp <= 0x259f { ghostty_block(cp, w, h, scale, mut out) }
+    else if cp >= 0x1fb00 { ghostty_sextant(cp, w, h, scale, mut out) }
+    else {
+        let bits = ca_box_arms_table[(cp - 0x2500).to_u64()].to_u32()
+        ghostty_arms(bits & 3, (bits >> 2) & 3, (bits >> 4) & 3, (bits >> 6) & 3, w, h, mx, my, light, scale, mut out)
+    }
+    out
+}
+
+/// Fills from (`ax`, `ay`) to (`bx`, `by`), in pixels.
+priv fn px(mut out: ArtList, scale: f32, ax: f32, ay: f32, bx: f32, by: f32, alpha: f32 = 1.0) {
+    if bx > ax && by > ay { out.push(.Rect { x: ax / scale, y: ay / scale, w: (bx - ax) / scale, h: (by - ay) / scale, alpha }) }
+}
+
+priv fn ghostty_block(cp: u32, w: f32, h: f32, s: f32, mut out: ArtList) {
+    let n = (cp - 0x2580).to_f32()
+    let (hw, hh) = (std.f32.round(w * 0.5), std.f32.round(h * 0.5))
+    if cp == 0x2580 { px(mut out, s, 0.0, 0.0, w, hh) }
+    else if cp <= 0x2588 { px(mut out, s, 0.0, std.f32.round(h * (1.0 - n / 8.0)), w, h) }
+    else if cp <= 0x258f { px(mut out, s, 0.0, 0.0, std.f32.round(w * (16.0 - n) / 8.0), h) }
+    else if cp == 0x2590 { px(mut out, s, hw, 0.0, w, h) }
+    else if cp <= 0x2593 { px(mut out, s, 0.0, 0.0, w, h, (n - 16.0) / 4.0) }
+    else if cp == 0x2594 { px(mut out, s, 0.0, 0.0, w, std.f32.round(h / 8.0)) }
+    else if cp == 0x2595 { px(mut out, s, std.f32.round(w * 7.0 / 8.0), 0.0, w, h) }
+    else {
+        let mask = ca_quad_masks[(cp - 0x2596).to_u64()]
+        if mask & 1 != 0 { px(mut out, s, 0.0, 0.0, hw, hh) }
+        if mask & 2 != 0 { px(mut out, s, hw, 0.0, w, hh) }
+        if mask & 4 != 0 { px(mut out, s, 0.0, hh, hw, h) }
+        if mask & 8 != 0 { px(mut out, s, hw, hh, w, h) }
+    }
+}
+
+/// Two by three blocks. The patterns with a character of their own elsewhere are left out.
+priv fn ghostty_sextant(cp: u32, w: f32, h: f32, s: f32, mut out: ArtList) {
+    let i = cp - 0x1fb00
+    let mask = i + i / 20 + 1
+    let xs: [f32; 3] = [0.0, std.f32.round(w * 0.5), w]
+    let ys: [f32; 4] = [0.0, std.f32.round(h / 3.0), std.f32.round(h * 2.0 / 3.0), h]
+    for k in 0..6u64 { if mask & (1u32 << k.to_u32()) != 0 { px(mut out, s, xs[k % 2], ys[k / 2], xs[k % 2 + 1], ys[k / 2 + 1]) } }
+}
+
+/// The arms of a line drawing character: 1 light, 2 heavy, 3 double. A double arm is two light lines, a
+/// light line apart, which turn into the arm across them as a corner does, or go through.
+priv fn ghostty_arms(up: u32, right: u32, down: u32, left: u32, w: f32, h: f32, mx: f32, my: f32, light: f32, s: f32, mut out: ArtList) {
+    let half = light / 2.0
+    let two_v = up == 3 || down == 3
+    let two_h = left == 3 || right == 3
+    let hw = std.f32.max(arm_width(left, light), arm_width(right, light)) / 2.0
+    let vw = std.f32.max(arm_width(up, light), arm_width(down, light)) / 2.0
+    if up == 1 || up == 2 { let t = arm_width(up, light) / 2.0; px(mut out, s, mx - t, 0.0, mx + t, if two_h && down == 0 { my - half } else { my + hw }) }
+    if down == 1 || down == 2 { let t = arm_width(down, light) / 2.0; px(mut out, s, mx - t, if two_h && up == 0 { my + half } else { my - hw }, mx + t, h) }
+    if left == 1 || left == 2 { let t = arm_width(left, light) / 2.0; px(mut out, s, 0.0, my - t, if two_v && right == 0 { mx - half } else { mx + vw }, my + t) }
+    if right == 1 || right == 2 { let t = arm_width(right, light) / 2.0; px(mut out, s, if two_v && left == 0 { mx + half } else { mx - vw }, my - t, w, my + t) }
+    for side in [-1.0f32, 1.0] {
+        let first = side < 0.0
+        if two_v {
+            let x = mx + side * light - half
+            let across = if first { left } else { right }
+            if up == 3 && down == 3 && across != 3 { px(mut out, s, x, 0.0, x + light, h) }
+            else {
+                if up == 3 { px(mut out, s, x, 0.0, x + light, if across == 3 { my - half } else if !two_h { my + half } else { my + light + half }) }
+                if down == 3 { px(mut out, s, x, if across == 3 { my + half } else if !two_h { my - half } else { my - light - half }, x + light, h) }
+            }
+        }
+        if two_h {
+            let y = my + side * light - half
+            let across = if first { up } else { down }
+            if left == 3 && right == 3 && across != 3 { px(mut out, s, 0.0, y, w, y + light) }
+            else {
+                if left == 3 { px(mut out, s, 0.0, y, if across == 3 { mx - half } else if !two_v { mx + half } else { mx + light + half }, y + light) }
+                if right == 3 { px(mut out, s, if across == 3 { mx + half } else if !two_v { mx - half } else { mx - light - half }, y, w, y + light) }
+            }
+        }
+    }
+}
+
+priv fn arm_width(arm: u32, light: f32) -> f32 { if arm == 2 { 2.0 * light } else if arm == 3 { 3.0 * light } else { light } }
