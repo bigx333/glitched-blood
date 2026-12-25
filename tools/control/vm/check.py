@@ -223,6 +223,8 @@ def questions(a):
         a.type("Seen in the VM")
         a.shows("Seen in the VM", called="its comment takes the keys")
         a.key("Escape")
+        time.sleep(0.5)
+        if not a.check("Escape puts the comment away, and the app goes on", a.alive() and not a.has("Review comment")): raise Missing("the window")
     a.click("Context 1")
     time.sleep(0.5)
     a.shot("meter")
@@ -241,6 +243,34 @@ def questions(a):
     a.click("Save", exact=True)
     a.until("Save quits", lambda: not a.alive())
     a.equal("and makes the issue", a.sql("SELECT title FROM issues"), "Half an issue")
+
+
+@part
+def worktrees(a):
+    """New worktrees in a folder of the user's choice, and what is said when that is gone."""
+    a.project()
+    a.click("Settings (")
+    a.click("Machines & sandboxes", exact=True)
+    a.click("Worktree folder", role="TextField")
+    a.key("Cmd+A")
+    a.type(DIR + "/trees")
+    a.click("Save folders", exact=True)
+    a.until("the folder is set up", lambda: run("ls trees/.nova-worktrees").strip() != "")
+    a.click("Back to Workspace")
+    a.thread("In my folder")
+    a.until("a new thread works there", lambda: run("ls trees/alpha/In-my-folder/notes.txt").strip() != "")
+    a.check("the thread before stays where it was", "first line" in a.file("notes.txt"))
+    a.send("[tool] Edit")
+    a.shows("tool actions", limit=10)
+    a.check("the agent's edit is there, and not in the project", "edited by" in run("cat trees/alpha/In-my-folder/notes.txt") and "edited by" not in run("cat work/alpha/notes.txt"))
+    run("mv trees unplugged")
+    a.thread("Nowhere to go", answer=False)
+    a.shows("isn't there as Nova left it", limit=10, called="a folder that is gone is said")
+    a.shot("gone")
+    a.equal("and not made anew", run("ls -d trees 2>/dev/null").strip(), "")
+    run("mv unplugged trees")
+    a.thread("Back again")
+    a.until("when it is back, so is the work", lambda: run("ls trees/alpha/Back-again/notes.txt").strip() != "")
 
 
 # Shells
@@ -732,6 +762,7 @@ def main():
                 PARTS[name](a)
             except Missing as e:
                 where = [f for f in traceback.extract_tb(e.__traceback__) if f.filename.endswith("check.py")][-1]
+                if not a.alive(): a.say("THE APP HAS ENDED: " + (run("grep -A12 -m1 'trap\\|panic' app.log") or run("tail -5 app.log")).strip()[:1500])
                 a.check(f"line {where.lineno}, {where.line}", False, e)
             if a.bad: bad[name] = a.bad
             print(f"   {a.good} ok, {len(a.bad)} wrong, {time.time() - t:.0f} s", flush=True)
