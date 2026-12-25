@@ -66,6 +66,10 @@ class Node:
 
     def holds(self, x, y): return self.x <= x < self.x + self.w and self.y <= y < self.y + self.h
 
+    def shows_at(self, x, y):
+        """Whether a click there would meet it: rows scrolled out of their list keep a place outside of it."""
+        return self.holds(x, y) and all(u.holds(x, y) for u in self.above() if u.role in ("scroll", "list"))
+
     def above(self):
         n = self.tree.by_id.get(self.parent)
         while n:
@@ -161,7 +165,7 @@ class Tree:
         x, y = node.middle
         top = None
         for n in self.nodes:
-            if n.role in CONTROLS | {"dialog"} and n.holds(x, y): top = n
+            if n.role in CONTROLS | {"dialog"} and n.shows_at(x, y): top = n
         if top is None or top.id == node.id or node in top.above(): return None
         return None if top in node.above() else top
 
@@ -237,13 +241,22 @@ class Window:
             self.event(4, mods | button << 16, round(x * 16), round(y * 16))
             self.event(5, mods | button << 16, round(x * 16), round(y * 16))
 
+    def drag(self, x, y, to_x, to_y, steps=16, settle=True):
+        self.move(x, y)
+        self.event(4, 0, round(x * 16), round(y * 16))
+        for i in range(1, steps + 1):
+            self.move(x + (to_x - x) * i / steps, y + (to_y - y) * i / steps)
+            time.sleep(0.016)
+        self.event(5, 0, round(to_x * 16), round(to_y * 16))
+        return self.settle() if settle else None
+
     def press(self, what, limit=5.0, settle=True, **how):
         self.one(what, limit)
         t = self.settle(limit=2.0)  # it may still be sliding in
         found = t.find(what)
         if not found: raise Failed(f"{what!r} went away before it could be pressed")
         n = found[0]
-        if n.middle[1] > t.size[1] - 8: t, n = self.reveal(n, t)
+        if n.middle[1] > t.size[1] - 8 or not n.shows_at(*n.middle): t, n = self.reveal(n, t)
         if "disabled" in n.flags: raise Failed(f"{n.line()} is disabled")
         if n.w < 1 or n.h < 1: raise Failed(f"{n.line()} has no size on the screen")
         over = t.cover(n)
@@ -268,7 +281,9 @@ class Window:
         bits = 0
         for m in mods: bits |= MODS[m.lower()]
         code = KEYS.get(name.lower())
-        if code: self.event(7, bits, code)
+        # The menu bar has the first look at a key with Cmd, and what it takes never reaches the window.
+        if bits & 1 and not code and self.ask(f"menu {bits} {name.lower()}")["took"]: pass
+        elif code: self.event(7, bits, code)
         elif bits & ~2: self.event(7, bits, ord(name.lower()))
         else: self.event(8, bits, 0, ord(name.upper() if bits else name))
         return self.settle() if settle else None
@@ -306,18 +321,17 @@ class Window:
         return sum(abs(v // 24 - ground) > 2 for v in light) / max(1, len(light))
 
     def reveal(self, n, t):
-        """Turns the wheel over `n`'s own scroll area until its middle is in the window."""
+        """Turns the wheel over `n`'s own scroll area until its middle shows."""
         for _ in range(60):
             over = next((u for u in n.above() if u.role in ("scroll", "list") and u.h > 40), None)
-            x = over.middle[0] if over else n.middle[0]
-            y = over.y + min(over.h, t.size[1] - over.y) / 2 if over else t.size[1] / 2
-            self.move(x, y)
-            self.event(6, 0, 0, round(-160 * 16))
+            top, end = (max(over.y, 0), min(over.y + over.h, t.size[1])) if over else (0, t.size[1])
+            self.move(over.middle[0] if over else n.middle[0], (top + end) / 2)
+            self.event(6, 0, 0, round((-160 if n.middle[1] > (top + end) / 2 else 160) * 16))
             was, t = n, self.settle(limit=1.0)
             n = next(iter(t.find(n)), n)
-            if n.middle[1] <= t.size[1] - 8: return t, n
+            if n.middle[1] <= t.size[1] - 8 and n.shows_at(*n.middle): return t, n
             if abs(n.y - was.y) < 1: break
-        raise Failed(f"{n.line()} can't be scrolled into the window")
+        raise Failed(f"{n.line()} can't be scrolled into view")
 
     def shot(self, path): self.ask(f"shot {path}")
     def pick(self, *paths): self.ask("pick " + "\x1f".join(paths))

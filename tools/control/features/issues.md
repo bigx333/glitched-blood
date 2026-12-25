@@ -23,4 +23,5 @@ Preconditions: a run on Home.
 
 ## Gotchas
 
-- These pages were still being written when the journeys were made. Until they are there the journeys fail and say `unfinished`; their labels may need a correction then.
+- A new issue opens its panel. Close it before reading the list, as the panel names the issue too.
+- Pull requests and Automations were still being written when their journeys were made. Until they are there the journeys fail and say `unfinished`.

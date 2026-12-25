@@ -4,7 +4,8 @@
 // in the run's folder. The app's own code runs unchanged up to the system's functions.
 //
 // A question is a line; so is its answer. `ev KIND MODS A B` goes into the window's queue as if the system
-// had sent it. `pick PATH\x1fPATH` and `reply BUTTON` say what the next file panel and alert answer.
+// had sent it. `menu MODS CHAR` is a shortcut of the menu bar, which gets every key with Cmd before the window
+// does; it answers whether an item took it. `pick PATH\x1fPATH` and `reply BUTTON` say what the next file panel and alert answer.
 
 #import <AppKit/AppKit.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -192,6 +193,25 @@ static NSData *handle(NSData *line) {
         bool sent = sscanf(q.UTF8String, "ev %lld %lld %lld %lld", &kind, &mods, &a, &b) == 4
             && blood_ui_post_event(__atomic_load_n(&window_host, __ATOMIC_ACQUIRE), (uint64_t)kind, (uint64_t)mods, a, b) == 1;
         return [sent ? OK : @"{\"ok\":false,\"error\":\"the window took no event\"}" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    if ([q hasPrefix:@"menu "]) {
+        unsigned mods = 0;
+        int at = 0;
+        __block BOOL took = NO;
+        if (sscanf(q.UTF8String, "menu %u %n", &mods, &at) == 1 && (NSUInteger)at < strlen(q.UTF8String)) {
+            NSString *c = @(q.UTF8String + at);
+            NSEventModifierFlags f = (mods & 1 ? NSEventModifierFlagCommand : 0) | (mods & 2 ? NSEventModifierFlagShift : 0) | (mods & 4 ? NSEventModifierFlagOption : 0) | (mods & 8 ? NSEventModifierFlagControl : 0);
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                NSString *typed = mods & 2 ? c.uppercaseString : c;
+                NSEvent *e = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:f timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:0 context:nil characters:typed charactersIgnoringModifiers:typed isARepeat:NO keyCode:0];
+                for (NSMenuItem *top in NSApp.mainMenu.itemArray) {
+                    // The window keeps what the Edit menu has for its own fields (`menu_bar_perform_key`).
+                    if (top.submenu == nil || [top.submenu.title isEqualToString:@"Edit"]) continue;
+                    if ([top.submenu performKeyEquivalent:e]) { took = YES; break; }
+                }
+            });
+        }
+        return [NSJSONSerialization dataWithJSONObject:@{ @"ok": @YES, @"took": @(took) } options:0 error:nil];
     }
     if ([q hasPrefix:@"pick "]) {
         NSString *rest = [q substringFromIndex:5];
