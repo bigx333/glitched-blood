@@ -1,4 +1,5 @@
 """Issues, pull requests and automations."""
+import json
 import os
 from journeys_runner import journey
 
@@ -232,6 +233,101 @@ def guide_chat_and_reviews(j):
     w.press("button:Open in Thread")
     j.until("Open in Thread starts one about the pull request", lambda: j.run.sql("SELECT * FROM threads WHERE title LIKE '%#7%' OR title LIKE '%Add new line%'"))
     j.check("and shows it", w.has("button:Chat"))
+
+
+def with_owner(j):
+    """The pull request's page, with a thread on its branch, which the daemon links to it with the next list."""
+    repo = with_pulls(j)
+    side = repo + "-feature"
+    j.run.git(repo, "worktree", "add", "-q", side, "feature")
+    project = j.run.sql("SELECT id FROM projects")[0]["id"]
+    j.run.call("thread.create", projectId=project, title="Owner", worktreeMode="existing_worktree", worktreePath=side)
+    j.ui.press("button:Refresh")
+    j.ui.settle()
+    j.ui.press("button:Add new line")
+    return j.run.sql("SELECT id FROM threads WHERE title = 'Owner'")[0]["id"]
+
+
+def change_gh(j, change):
+    """Changes what the fake `gh` knows, in one step, as it may be reading."""
+    path = j.run.dir + "/gh.json"
+    state = json.load(open(path))
+    change(state)
+    with open(path + ".new", "w") as f: json.dump(state, f)
+    os.replace(path + ".new", path)
+
+
+@journey("Pull requests")
+def autopilot_of_the_linked_thread(j):
+    w = j.ui
+    owner = with_owner(j)
+    pull = j.run.pulls()[7]
+    seen = {"state": "OPEN", "url": pull["url"], "headRefOid": pull["headRefOid"], "headRefName": "feature", "baseRefName": "main", "baseRefOid": j.run.git(j.run.dir + "/work/alpha", "rev-parse", "main"), "mergeable": "MERGEABLE", "reviewDecision": "",
+            "headRepository": {"nameWithOwner": "octo/alpha"}, "isCrossRepository": False, "author": {"login": "octotester"}, "latestOpinionatedReviews": {"nodes": []}, "reviewThreads": {"nodes": []}, "commits": {"nodes": []}}
+    change_gh(j, lambda s: s.update(graphql={"data": {"repository": {"pullRequest": seen}}}))  # nothing to fix
+    now = lambda: j.run.call("pr.autopilot.get", threadId=owner) or {}
+    if not j.until("the page has Autopilot", lambda: w.has("button:Autopilot")): return
+    recheck = lambda: w.one("Recheck pull request")  # a group while it is disabled
+    j.check("a recheck needs Autopilot", "disabled" in recheck().flags, recheck().line())
+    w.press("button:Autopilot")
+    j.until("Autopilot is stored for the thread", lambda: now().get("enabled") and now().get("prNumber") == 7)
+    j.until("the daemon looks at the pull request", lambda: now().get("headSha") == pull["headRefOid"], limit=15)
+    j.until("a recheck is possible now", lambda: "disabled" not in recheck().flags)
+    asked = lambda: sum("start" in x and "graphql" in x["start"]["argv"] for x in j.run.heard("gh"))
+    n = asked()
+    w.press("button:Recheck pull request")
+    j.until("Recheck asks gh again", lambda: asked() > n, limit=15)
+    w.press("button:Autopilot")
+    j.until("Autopilot is off again", lambda: not now().get("enabled"))
+    w.press("button:Auto-Review")
+    j.until("Auto-Review is stored by itself", lambda: now().get("autoReviewEnabled") and not now().get("enabled"))
+    j.check("no agent got to work", not any(x.get("prompt") for x in j.run.heard("claude")) and not j.run.sql("SELECT * FROM messages WHERE thread_id = ?", owner))
+    w.press("button:Chat with Nova")
+    w.press("button:Open Linked Thread")
+    j.until("Open Linked Thread shows the thread", lambda: w.has("button:Chat") and w.has("~Owner"))
+
+
+@journey("Pull requests")
+def ask_about_a_pull_request(j):
+    w = j.ui
+    with_pulls(j)
+    w.press("button:Add new line")
+    w.press("button:Chat with Nova")
+    w.press("~Ask Nova to review diffs, explain changes, or fix failing checks...")
+    w.type("Is this line safe?")
+    w.settle()
+    w.press("button:Open in Thread")
+    j.until("the question is the thread's first message", lambda: "Is this line safe?" in str(j.run.sql("SELECT * FROM messages ORDER BY rowid LIMIT 1")))
+    j.shows("Is this line safe?", called="and the thread shows it")
+
+
+@journey("Pull requests")
+def refused_words_stay(j):
+    w = j.ui
+    with_pulls(j)
+    w.press("button:Add new line")
+    w.press("button:Diff (1)")
+    j.shows("from the feature branch")
+    w.press("button:~Overview")
+    j.shows("First look")
+    kept = []
+    change_gh(j, lambda s: kept.extend(s["pulls"]) or s.update(pulls=[]))
+    field = "field:Add a comment on #7..."
+    w.fill(field, "Keep these words")
+    w.press("button:Comment")
+    j.shows("Comment failed")
+    j.shows("Could not resolve to a PullRequest", called="with what gh said")
+    j.equal("the comment stays in its field", w.one(field).value, "Keep these words")
+    w.press("button:Diff (1)")
+    w.press("button:Request Changes")
+    field = "field:Leave a review comment on notes.txt..."
+    w.fill(field, "And these")
+    w.press("button:Submit Review")
+    j.shows("Review failed")
+    j.equal("the review stays too", w.one(field).value, "And these")
+    change_gh(j, lambda s: s.update(pulls=kept))
+    w.press("button:Submit Review")
+    j.until("and goes out once gh works", lambda: j.run.pulls()[7]["reviewDecision"] == "CHANGES_REQUESTED")
 
 
 @journey("Pull requests")
