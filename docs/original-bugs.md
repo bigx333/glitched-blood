@@ -793,6 +793,14 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Test:** "New Tab says that it went to the New thread tab" in `app/ui/state/navigation_tests.blood`
 - **Status:** never in the port's window, which draws the tabs anew after every message; its state says so too since 4f6e6b8
 
+### 138. After a crash of the local daemon the app never starts another one
+- **Where:** `DaemonManager.Bootstrap`, `internal/daemon/lifecycle/manager.go:421`; `HubManager` uses it for every new connection (`cmd/nova/hub_manager.go`).
+- **What happens:** it starts a daemon only when `daemon.json` is missing. One that ends in order removes the file, one that was killed or crashed leaves it. So the app dials the dead address again and again, says "Reconnecting to local Nova daemon...", and nothing can be sent until it is started again. Found in the port; the original has the same condition, but wasn't run for it.
+- **Fix:** ask `daemon.lock`. When nobody holds it, no daemon runs, whatever `daemon.json` says: go through `EnsureRunning`, which starts one and keeps its distance between two starts. Not by the PID in the file, which another program may have by now. A daemon that is only slow holds the lock and stays.
+- **Repeat:** start a turn, `kill -9` the daemon, and wait.
+- **Test:** "another daemon is started for one that was killed and left its files" and the three after it in `app/lifecycle/manager_tests.blood`; the journey `the_daemon_is_killed_while_a_reply_streams` in `tools/control/features/crash.py`
+- **Status:** COMMIT
+
 ### 120. Merging or closing a pull request can hit another repository's
 - **Where:** `repoPathForPull` at `internal/ui/pages/pulls.go:196`, whose last resort is `defaultRepoPath` (`:246`).
 - **What happens:** a pull request whose project was removed, or has no folder, stays in the list until it is loaded again. Its actions then go to the first project's folder with the same number, and `gh` goes by the folder. Squash & Merge, Close, Comment and Submit Review act on that repository's pull request, and the page says that the other one was merged. The details and the diff are the wrong one's too.

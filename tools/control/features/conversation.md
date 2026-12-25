@@ -12,6 +12,7 @@ A user writes to an agent from Home or in a thread, watches it work, steers or s
 - `turn-versions` edits a message, which takes the place of what followed, and goes through its versions, though not while a turn runs; Retry on an answer that failed asks its own question.
 - `turn-long` loads earlier messages, all of a tool's output, and a chart of a year.
 - `turn-away` loses the connection while a reply streams, and has every message once when it is back; a Cancel that doesn't get through says so. `Line` in `long_chats.py` is the line that is cut.
+- `turn-crash` kills the daemon while a reply streams: the app starts another by itself, marks the reply `Stopped`, and goes on.
 - `turn-fail` shows why a turn failed, and goes on after a crash of the CLI.
 - `ask-permission` allows or denies a command; `ask-question` answers with a choice or one's own words.
 - `draft` keeps unsent text when the user leaves the thread, and sends attached files along.

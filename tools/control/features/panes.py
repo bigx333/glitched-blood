@@ -1,5 +1,5 @@
 """The panes beside a chat: diffs, files, the terminal and the browser."""
-import os, re, struct, time, zlib
+import fcntl, os, re, struct, time, zlib
 from journeys_runner import journey
 from ui import Failed
 
@@ -130,11 +130,18 @@ def a_file_keeps_its_line_ends_and_what_was_typed(j):
 def files_while_the_daemon_is_gone(j):
     _, t = in_project(j, "Hello")
     with open(folder(t, j) + "/new-here.txt", "w") as f: f.write("Read again.\n")
-    j.run.stop_daemon()
-    pane(j, "Files")
-    # As in the original: the folder on this Mac is only read by an app that has no client for a daemon.
-    j.shows("client not connected", called="the pane says that the daemon is gone")
-    j.run.start_daemon()
+    # The app starts another at once, so the journey takes the daemon's lock, and with it its place.
+    with open(j.run.data + "/daemon.lock", "r+") as lock:
+        for _ in range(8):
+            j.run.stop_daemon()
+            try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB); break
+            except BlockingIOError: j.run.state["daemon_pid"] = j.run.status().get("pid") or 0
+        else: raise Failed("the daemon's lock is never free")
+        pane(j, "Files")
+        # As in the original: the folder on this Mac is only read by an app that has no client for a daemon.
+        j.shows("client not connected", called="the pane says that the daemon is gone")
+    s = j.until("the app starts another one", lambda: (x := j.run.status()).get("ready") and x, limit=20)
+    if s: j.run.state["daemon_pid"] = s["pid"]; j.run.save()
     def listed():
         w = j.ui.settle()
         if any("new-here.txt" in n.label for n in w.nodes): return True
