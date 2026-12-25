@@ -30,6 +30,8 @@ priv struct Term {
     closed: std.sync.Atomic<bool>,
     /// Set once either thread is done, so that the other ends too
     over: std.sync.WaitFlag,
+    /// All that was typed is sent, or can't be.
+    written: std.sync.WaitFlag,
 }
 
 /// A terminal to run. Only the thread that reads has the stream.
@@ -63,11 +65,12 @@ priv fn fresh_release(move f: Fresh) {
 
 priv fn term_release(move t: std.sync.Shared<Term>) {
     std.sync.Shared.release_with<Term>(move t) { move t =>
-        let Term { id: _, client, session: _, viewer: _, inputs, takes, closed: _, over } = move t
+        let Term { id: _, client, session: _, viewer: _, inputs, takes, closed: _, over, written } = move t
         client.release()
         std.sync.Channel.release(move inputs)
         std.sync.Channel.release(move takes)
         over.close()
+        written.close()
     }
 }
 
@@ -97,6 +100,7 @@ priv fn is_gone(s: Session, id: str, host_id: str) -> bool {
 }
 
 priv fn attach(c: Core, s: Session, session: str, at: nova.ui.backend.TerminalPlace) -> nova.ui.backend.TerminalOpened needs { std.sys.Random } fails { nova.ui.backend.CallError } {
+    await_last_keys(c, session)
     let viewer = std.enc.hex_str(std.sys.Random.bytes(16) ?? [])
     let conn = nova.rpc.TerminalConn.open(s.client, nova.rpc.TerminalOptions { terminal_id: session.clone(), client_id: viewer.clone(), ack_batch: ACK_BATCH }) catch { e => fail lost("attach terminal $session: $e") }
     let id = c.terms.last_id.fetch_add(1, .Relaxed) + 1
@@ -109,6 +113,7 @@ priv fn attach(c: Core, s: Session, session: str, at: nova.ui.backend.TerminalPl
         takes: std.sync.Channel.new<u8>(1),
         closed: std.sync.Atomic.new(false),
         over: std.sync.WaitFlag.new(),
+        written: std.sync.WaitFlag.new(),
     })
     // The size goes separately. Given on attaching, the daemon would count it for a viewer of a name of its
     // own, and ignore every later size, which comes under ours. The original's shells stay at 120 by 32.
@@ -171,7 +176,16 @@ priv fn close_term(c: Core, id: u64) {
         }
         term_release(move t)
     }
-    forget(c, id)
+}
+
+/// Waits until the connections the window let go of have sent what was typed for `session`. Whoever comes
+/// back to a shell types after that, not in the middle of it.
+priv fn await_last_keys(c: Core, session: str) {
+    let before = c.terms.all.with { mut all => [t.share() for t in all if t.with({ x => x.closed.load(.Acquire) && x.session == session })] }
+    for t in move before {
+        t.with { x => { let _ = x.written.wait_timeout(LAST_INPUT_NS) } }
+        term_release(move t)
+    }
 }
 
 /// Lets go of all, as the app quits.
@@ -208,12 +222,10 @@ priv struct Ending {
     problem: std.sync.Mutex<str>,
     /// The window waits for news, but the reader has none.
     owes: std.sync.Atomic<bool>,
-    /// All that was typed is sent, or can't be.
-    written: std.sync.WaitFlag,
 }
 
 priv fn run_term(term: std.sync.Shared<Term>, move conn: nova.rpc.TerminalConn) needs { Audience, std.tasks.Tasks } {
-    let end = Ending { problem: std.sync.Mutex.new<str>(""), owes: std.sync.Atomic.new(false), written: std.sync.WaitFlag.new() }
+    let end = Ending { problem: std.sync.Mutex.new<str>(""), owes: std.sync.Atomic.new(false) }
     scope {
         let all = std.tasks.scope_token()
         let writer = fork {
@@ -222,14 +234,13 @@ priv fn run_term(term: std.sync.Shared<Term>, move conn: nova.rpc.TerminalConn) 
         }
         read_shared(term, conn, end)
         // Closing ends the reader at once, while the last keys may still be on their way.
-        if term.with({ t => t.closed.load(.Acquire) }) { let _ = end.written.wait_timeout(LAST_INPUT_NS) }
+        term.with { t => if t.closed.load(.Acquire) { let _ = t.written.wait_timeout(LAST_INPUT_NS) } }
         all.cancel()
         writer.join_ok()
     }
     let exit_code = conn.exit_code()
     nova.rpc.TerminalConn.close(move conn)
-    let Ending { problem, owes, written } = move end
-    written.close()
+    let Ending { problem, owes } = move end
     let (code, error) = how_it_ended(exit_code, std.sync.Mutex.into_inner(move problem))
     let is_owed = owes.load(.Acquire)
     term.with { t => tell_end(t, code, error, is_owed) }
@@ -303,7 +314,7 @@ priv fn write_term(t: Term, end: Ending) {
         }
         if sent is .Err(e) { note_problem(t, end, e); break }
     }
-    end.written.notify_all()
+    t.written.notify_all()
     t.over.notify_all()
 }
 

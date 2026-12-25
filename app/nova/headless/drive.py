@@ -329,6 +329,20 @@ def shells():
     check("the same shell is there again", lambda: b.r["ok"] and b.session == s.session and b.id != s.id)
     b.tell("type ID echo_$MARK-$MARK|")
     check("with what was typed before closing", lambda: b.until("kept-kept") and "lost" not in b.text)
+    # Leaving and coming back in the middle of a word, faster than anyone could
+    b.tell("type ID cat>keys.txt|")
+    time.sleep(0.5)
+    typed = "".join(chr(97 + i % 26) for i in range(1200))
+    for i in range(0, 1200, 60):
+        for c in typed[i:i + 60]: b.tell("type ID " + c)
+        b.tell("type ID |")
+        b.tell("hangup ID")
+        b = Shell(w, 0, threads[0], b.session)
+    b.tell("type ID end|\x04")
+    check("what was typed before leaving comes before what is typed after coming back", lambda: open(TOP + "/p1/keys.txt").read() == "".join(typed[i:i + 60] + "\n" for i in range(0, 1200, 60)) + "end\n", 5)
+    try:
+        while True: b.take(0.5)
+    except TimeoutError: b.tell("took ID")
     n = Shell(w, 0, threads[0], "term_gone", TOP + "/p2")
     check("a shell that is gone gives way to a new one", lambda: n.r["ok"] and n.session not in ("", "term_gone") or print(n.r))
     n.tell("type ID exit_7|")
@@ -341,7 +355,6 @@ def shells():
     check("its end comes with the code", lambda: ended() and w.answer("ended", 5)["host"] == {"id": n.id, "title": "", "status": "7", "host": ""})
     r = w.ask(f"shell 5 {threads[0]}")
     check("a shell of another hub isn't opened here", lambda: not r["ok"] and r["error"] == "backend unavailable")
-    b.tell("took ID")
     stop(first)
     check("a broken link ends a shell, and says why", lambda: any(w.answer("ended", 15)["error"] for _ in [0]))
     check("quits at once with a shell open", lambda: w.quit() < 3)
