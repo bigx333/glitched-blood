@@ -762,6 +762,14 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Test:** "a tab goes to where it is dropped, to the right as well" in `app/ui/state/navigation_tests.blood`
 - **Status:** 4f6e6b8
 
+### 303. ⌘9 goes to the ninth tab, not to the last
+- **Where:** `SelectTabIndex` in `internal/ui/state/routes.go:341`. Its comment says that index 8 selects the last tab "like macOS Cmd+9"; the code only limits an index past the end.
+- **What happens:** with ten or more tabs ⌘9 stops at the ninth.
+- **Fix:** have the shortcut (`internal/ui/shell/shortcuts.go:187`) ask for the last tab. Next Tab uses the same function, so the change doesn't belong there.
+- **Repeat:** open ten tabs, press ⌘9.
+- **Test:** "⌘9 goes to the last tab, however many there are" in `app/ui/shell/shell_tests.blood`
+- **Status:** 4dc9833
+
 ### 132. Opening a thread takes its "Needs you" away when PR Autopilot raised it
 - **Where:** `syncThreadAttention` in `internal/ui/state/state.go:2422`. Each list of messages runs it, and it knows only requests. PR Autopilot flags a thread without one (`internal/daemon/store/pr_autopilot.go:108`).
 - **What happens:** as soon as the thread's messages load, it leaves "Needs you" in the sidebar and the queue, though nothing was done about it. It comes back with the next list of threads.
