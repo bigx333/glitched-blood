@@ -6,6 +6,10 @@
 #   cd "$(tools/scratch.sh theme app/theme app/gallery)" && blood check app/theme
 # Edit in the shared checkout, never here: each run overwrites this copy.
 set -eu
+# `cd ""` stays where it is, which is how a patch once landed in the shared checkout. So a failure prints a
+# path that isn't there.
+head=
+trap 'code=$?; [ -z "$head" ] || rm -rf "$head"; [ $code -eq 0 ] || echo /nonexistent/scratch.sh-failed' EXIT
 [ $# -ge 2 ] || { sed -n '2,8p' "$0" >&2; exit 2; }
 area=$1; shift
 case "$area" in *[!A-Za-z0-9_-]*|"") echo "bad area: $area" >&2; exit 2 ;; esac
@@ -14,7 +18,6 @@ base=/tmp/nova-port/$area
 ws=$base/ws
 mkdir -p "$ws"
 head=$(mktemp -d "$base/head.XXXXXX")
-trap 'rm -rf "$head"' EXIT
 git -C "$root" archive --format=tar HEAD | tar -xf - -C "$head"
 for p in "$@"; do
   case "$p" in /*|*..*|"") echo "use a path relative to the repo: $p" >&2; exit 2 ;; esac
