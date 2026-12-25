@@ -17,6 +17,11 @@ pub struct ClientConfig {
     /// How long connecting may take, TLS and the handshake included.
     pub dial_timeout_ms: u64 = 10_000,
     pub read_limit: u64 = CLIENT_READ_LIMIT,
+    /// After this long without a sign of life the daemon is pinged. A computer that went to sleep or
+    /// lost its network closes nothing, and a stream would wait for it for ever.
+    pub quiet_ms: u64 = 15_000,
+    /// How long it may then stay silent before the connection counts as lost.
+    pub silent_ms: u64 = 60_000,
 }
 
 @derive(std.Eq, std.Show, Copy)
@@ -676,6 +681,10 @@ priv fn pump(k: ClientCore, mut poller: std.sys.Poller, move conn: http.WsConn) 
     let ping_until: u64 = 0
     let closing_until: u64 = 0
     let blocked = false
+    let paused = false
+    // When something last got through, and until when the ping that followed may stay unanswered.
+    let heard = now_ms()
+    let silent_until: u64 = 0
     let buf = std.bytes.Bytes.new()
     let events: Vec<std.sys.PollEvent> = []
     let news = early
@@ -693,6 +702,12 @@ priv fn pump(k: ClientCore, mut poller: std.sys.Poller, move conn: http.WsConn) 
             let _ = try ws.send_ping("", random_mask())
             if ping_until == 0 { ping_until = now_ms() + k.config.ping_timeout_ms }
         }
+        // Who doesn't read can't hear the answer.
+        if paused { heard = now_ms() }
+        if silent_until == 0 && closing_until == 0 && now_ms() >= heard + k.config.quiet_ms {
+            let _ = try ws.send_ping("", random_mask())
+            silent_until = now_ms() + k.config.silent_ms
+        }
         if (closed || std.tasks.scope_cancelled()) && closing_until == 0 {
             let _ = try ws.close(http.WsClose.Status { code: http.WS_CLOSE_NORMAL, reason: "client closing" }, random_mask())
             closing_until = now_ms() + 1_000
@@ -702,7 +717,10 @@ priv fn pump(k: ClientCore, mut poller: std.sys.Poller, move conn: http.WsConn) 
             let (next, flow) = line.write(ws.tx_view())
             line = next
             match flow {
-                .Moved(n) => ws.consume_tx(n),
+                .Moved(n) => {
+                    ws.consume_tx(n)
+                    if silent_until > 0 { silent_until = now_ms() + k.config.silent_ms }
+                },
                 .Blocked => blocked = true,
                 .Ended => why = "connection closed",
                 .Failed(e) => why = "$e",
@@ -721,7 +739,7 @@ priv fn pump(k: ClientCore, mut poller: std.sys.Poller, move conn: http.WsConn) 
         }
 
         // Wait.
-        let paused = k.link.with { mut l =>
+        paused = k.link.with { mut l =>
             l.paused = too_many_unread(l, l.paused)
             l.paused
         }
@@ -737,13 +755,17 @@ priv fn pump(k: ClientCore, mut poller: std.sys.Poller, move conn: http.WsConn) 
             watching = want
         }
         let now = now_ms()
-        let until = if ping_until > 0 && (closing_until == 0 || ping_until < closing_until) { ping_until } else { closing_until }
+        let until = if silent_until > 0 { silent_until } else if paused || closing_until > 0 { 0 } else { heard + k.config.quiet_ms }
+        for end in [ping_until, closing_until] { if end > 0 && (until == 0 || end < until) { until = end } }
         let timeout: Option<u64> = if !paused && !line.needs_recv() { .Some(0) } else if until == 0 { .None } else { .Some(if until > now { (until - now) * 1_000_000 } else { 0 }) }
         if (try std.sys.Poll.wait(mut poller, mut events, timeout)) is .Err(e) { why = "$e"; break }
         for e in events { if e.token == SOCKET_TOKEN && e.writable { blocked = false } }
         if ping_until > 0 && now_ms() >= ping_until { why = "ping timed out"; break }
         if closing_until > 0 && now_ms() >= closing_until { why = "client closed"; break }
-        if paused { continue }
+        if paused {
+            silent_until = 0
+            continue
+        }
 
         // Receive.
         let budget: u64 = 1_048_576
@@ -754,6 +776,8 @@ priv fn pump(k: ClientCore, mut poller: std.sys.Poller, move conn: http.WsConn) 
             match flow {
                 .Moved(n) => {
                     budget = std.u64.saturating_sub(budget, std.num.max<u64>(n, 1))
+                    heard = now_ms()
+                    silent_until = 0
                     if (try ws.receive(buf, mut news)) is .Err(e) {
                         why = "$e"
                         break
@@ -770,6 +794,8 @@ priv fn pump(k: ClientCore, mut poller: std.sys.Poller, move conn: http.WsConn) 
                 },
             }
         }
+        // Only now: after the computer's sleep the answer may have been there all the time.
+        if why.len() == 0 && silent_until > 0 && now_ms() >= silent_until { why = "no sign of life from the daemon" }
         if ping_until > 0 {
             for e in news { if e is .Pong(_) { ping_until = 0 } }
         }
