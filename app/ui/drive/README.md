@@ -30,4 +30,7 @@ The original loses data in these places:
 - A topic changed by an agent shows its new text unless there is a draft. The original keeps the old text, and saving stores that.
 - A new topic is saved under a file name that no topic has, forgotten ones included. The original counts the topics it lists and writes over the file of one with the same name.
 - The history has the newest version first. The original's daemon sends the oldest first, and its page shows them so.
+- A skill that the user has changed isn't updated until they press Replace on its page, which says that their changes go. The original replaces it.
+- An update that failed stays in the list. The original takes it off.
+- Why a skill couldn't be installed stays below the search field until the next try, since it may name a folder to move away.
 - A link to a volume of another scope switches to that scope. The original opens the first volume of the scope that shows.
