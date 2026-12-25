@@ -1332,9 +1332,16 @@ Seen in the port, which had copied 221 and 222, and read in the original's code;
 ### 224. Every thread keeps its agent's process
 - **Where:** a session ends only in `StopThread` with `Teardown`, that is when its thread is archived or deleted, and with the daemon (`internal/daemon/orchestrator/engine.go`).
 - **What happens:** each thread one has written in has a Claude Code, Codex or Antigravity process that waits, for days if the daemon runs that long. In the long day of `tools/control/day.py`, 44 agents were waiting after three rounds, none of which had anything to do. How much memory a real CLI holds wasn't measured; the fakes hold next to none.
-- **Fix:** the user decides: end a session that has rested for some time. The next message resumes it, as after a restart of the daemon, but takes the CLI's start longer.
-- **Repeat:** write in ten threads and look at the processes below the daemon.
-- **Status:** open, for the user to decide; the port does the same
+- **Fix:** end the process of an agent that had nothing to do for an hour, as at archiving, and resume the session with the next message. The user decided so. In the port `app/orchestrator/rest.blood` and `app/provider/rest.blood`.
+  - It stays while there's a run, a question, a queued message, a compaction, or a subagent or crew thread at work; while Claude reports a background task or has set itself a time (`ScheduleWakeup`, `CronCreate`); and while anything the agent started still runs. A session that can't be resumed stays too. It's looked at again every ten minutes.
+  - "Always allow" of Claude is Nova's own list, and goes along with the mode an approved plan led to, unless the thread's mode has changed. What only the CLI knows (Codex's and Antigravity's "for this session", a folder added in Claude) would be lost, so such a process stays.
+  - The silent compaction before the cache expires ended the process too, with all that ran in it. It now holds to the same rules, and leaves out a thread whose process has to stay.
+  - Not found: a program of macOS itself that has left both the agent and its process group, as the system hides its environment.
+- **Repeat:** write in ten threads and look at the processes below the daemon. `NOVA_AGENT_REST_MS` shortens the hour.
+- **Scenario:** `bugs/224-idle-*`
+- **Test:** "resting: …" in `app/orchestrator/rest_tests.blood`, `app/provider/rest_tests.blood`
+- **Counted:** three rounds of `tools/control/day.py` leave 48 processes waiting, 32 of them agents. With `--rest 150` instead of an hour 22 agents are left at the end of the day, as the earlier ones have rested, and none after the rest. An agent that uses its first tool within 0.2 s of starting stays, since its own helpers can't be told from what the tool started; only a fake is that quick.
+- **Status:** 4ebfb83
 
 ### 225. Home's ribbon moves behind other windows
 - **Where:** `Wave` in `internal/ui/theme/wave.go:135` asks for 30 frames a second whenever it is there. The light around the composer (`workingGlow` in `glitched.go:130`) asks `WindowActive` first.
