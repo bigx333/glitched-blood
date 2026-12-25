@@ -1,6 +1,7 @@
 #!/bin/bash
 # A Mac of our own for everything that shows a window: a macOS 14 VM without a window on this Mac.
 #   tools/vm.sh start              start it, unless it runs
+#   tools/vm.sh key                put a new key into the running VM, when the one in ~/Library/Caches/nova-port-vm is gone
 #   tools/vm.sh take AREA          wait for its one desktop and take it; free it as soon as you're done
 #   tools/vm.sh free AREA
 #   tools/vm.sh put AREA FILE...   copy files or folders into ~/t/AREA in the VM
@@ -15,29 +16,43 @@
 # bundle with: run AREA "open './Glitched Nova Blood.app'"
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd -P) vm=nova-ui-test v=/tmp/nova-port/vm
+k=$(eval echo "~$(id -un)")/Library/Caches/nova-port-vm # The way in. /tmp is emptied by a restart.
 die() { echo "vm: $*" >&2; exit 1; }
 tart=/opt/homebrew/bin/tart
 in_vm() {
   local ip; ip=$("$tart" ip "$vm" 2>/dev/null) || die "it isn't running; tools/vm.sh start"
-  /usr/bin/ssh -F /dev/null -o HostKeyAlias=$vm -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$v/known_hosts -o LogLevel=ERROR \
-    -o IdentityAgent=none -o IdentitiesOnly=yes -o ConnectTimeout=8 -i $v/key "admin@$ip" "$@"
+  [ -f $k/key ] || die "its key is gone; tools/vm.sh key"
+  /usr/bin/ssh -F /dev/null -o HostKeyAlias=$vm -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$k/known_hosts -o LogLevel=ERROR \
+    -o IdentityAgent=none -o IdentitiesOnly=yes -o ConnectTimeout=8 -i $k/key "admin@$ip" "$@"
 }
 running() { "$tart" list --source local --format json | /usr/bin/python3 -I -c "import json,sys; sys.exit(not any(m['Name']=='$vm' and m['State']=='running' for m in json.load(sys.stdin)))"; }
 holds() { [ "$(cat $v/lock/area 2>/dev/null)" = "$1" ] || die "take the desktop first: tools/vm.sh take $1"; touch $v/lock/area; }
 cmd=${1:-}; [ -n "$cmd" ] || { sed -n '2,17p' "$0" >&2; exit 2; }; shift
-if [ "$cmd" != start ]; then
+if [ "$cmd" != start ] && [ "$cmd" != key ]; then
   area=${1:-}; [[ $area =~ ^[A-Za-z0-9_-]+$ ]] || die "which area?"; shift
 fi
 case "$cmd" in
   start)
+    [ -f $k/key ] || waits=no # Without the key nobody can see whether its desktop is up.
     if ! running; then
       mkdir -p $v
       # In a session of its own, so that it doesn't end with the shell of whoever started it.
       echo "== $(date '+%F %T') started" >> $v/run.log
       /usr/bin/python3 -I -c 'import os,sys; os.fork() and os._exit(0); os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' "$tart" run "$vm" --no-graphics --no-audio --no-clipboard --net-host >> $v/run.log 2>&1 < /dev/null
     fi
+    [ -z "${waits:-}" ] || { for _ in $(seq 60); do "$tart" ip "$vm" > /dev/null 2>&1 && break; sleep 1; done; echo "vm: its key is gone; tools/vm.sh key"; exit 0; }
     for _ in $(seq 40); do (in_vm 'pgrep -qx Dock') 2>/dev/null && { echo "vm: ready"; exit 0; }; sleep 1.5; done
     die "it didn't come up in a minute: $(tail -3 $v/run.log 2>/dev/null)" ;;
+  key)
+    # The image's own published login; the VM can only be reached from this Mac.
+    ip=$("$tart" ip "$vm" 2>/dev/null) || die "it isn't running; tools/vm.sh start"
+    mkdir -p $k; chmod 700 $k; rm -f $k/key.new $k/key.new.pub
+    /usr/bin/ssh-keygen -q -t ed25519 -N '' -C nova-port-vm -f $k/key.new
+    printf '#!/bin/sh\necho admin\n' > $k/ask; chmod 700 $k/ask; trap 'rm -f $k/ask $k/key.new $k/key.new.pub' EXIT
+    SSH_ASKPASS=$k/ask SSH_ASKPASS_REQUIRE=force /usr/bin/ssh -F /dev/null -o HostKeyAlias=$vm -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$k/known_hosts \
+      -o LogLevel=ERROR -o IdentityAgent=none -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 -o ConnectTimeout=8 "admin@$ip" \
+      'umask 077; mkdir -p ~/.ssh; touch ~/.ssh/authorized_keys; { grep -v " nova-port-vm$" ~/.ssh/authorized_keys; cat; } > ~/.ssh/new; mv ~/.ssh/new ~/.ssh/authorized_keys' < $k/key.new.pub
+    mv $k/key.new $k/key; mv $k/key.new.pub $k/key.pub; in_vm true && echo "vm: a new key" ;;
   take)
     # First come, first served: only the oldest ticket of a living process may take the desktop.
     # NOVA_VM_FIRST=1 goes before all others: only for what the coordinator has named.
