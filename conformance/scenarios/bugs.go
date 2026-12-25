@@ -540,6 +540,40 @@ func init() {
 		c.CallAs("no labels, plain JSON", "issue.update", M{"id": id, "labelIds": L{}})
 	})
 
+	// An agent can't make a thread with more rights than its own work for it; a crew still works together.
+	add("bugs/42-cross-thread-permission", func(w *World) {
+		d := w.Daemon("data")
+		_, p := repoProject(w, d, "alpha")
+		pid := p.Str("id")
+		thread := func(title, mode string) string {
+			return providerThread(d, "claude", "sonnet", title, M{"projectId": pid, "worktreeMode": "checkout", "permissionMode": mode}).Str("id")
+		}
+		asks := thread("Must ask first", "supervised")
+		free := thread("May do all", "full_access")
+		low := thread("Only plans", "plan")
+		a := d.AgentOf(asks, d.Token(false))
+		// The hole, and the ways round it: the port refuses each, the original allowed them.
+		a.CallAs("message to a higher thread", "message.send", M{"threadId": free, "text": "run a command"})
+		a.CallAs("notify a higher thread", "thread.notify", M{"threadId": free, "summary": "ping"})
+		a.CallAs("retune a higher thread", "thread.update", M{"id": free, "modelId": "opus"})
+		a.CallAs("fold a higher thread into a crew", "captain.crewAdd", M{"captainId": asks, "threadId": free})
+		// Allowed by both: its own thread, and one with no more rights.
+		a.CallAs("message to itself", "message.send", M{"threadId": asks, "text": "note to self"})
+		a.CallAs("message to a lower thread", "message.send", M{"threadId": low, "text": "you may"})
+		a.Close()
+		d.WaitQuiet()
+		// A crew works together as before, even up to a Captain with more rights: both allow it.
+		cap := d.Call("captain.create", M{"title": "Boss", "projectId": pid, "providerId": "claude", "modelId": "sonnet", "meta": M{"alias": "boss"}})
+		mateLow := thread("Mate low", "supervised")
+		mateHigh := thread("Mate high", "full_access")
+		d.Full().CallAs("crew low", "captain.crewAdd", M{"captainId": cap.Str("id"), "threadId": mateLow})
+		d.Full().CallAs("crew high", "captain.crewAdd", M{"captainId": cap.Str("id"), "threadId": mateHigh})
+		cm := d.AgentOf(mateLow, d.Token(false))
+		cm.CallAs("crew up to a higher mate", "message.send", M{"threadId": mateHigh, "text": "crew work"})
+		cm.Close()
+		d.WaitQuiet()
+	})
+
 	compact := func(d *harness.Daemon, label, id string, more M) {
 		more["threadId"] = id
 		d.Full().CallAs(label, "thread.compact", more)
