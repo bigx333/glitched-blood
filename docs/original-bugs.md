@@ -378,13 +378,15 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Test:** "the history has the newest version first, in whatever order the hub sends them" in `app/ui/drive/files_tests.blood`.
 - **Status:** ecf67cf
 
-### 41. A call of the browser's tools that names no thread reaches every tab
+### 41. The browser's tools take the caller's word for its thread
 - **Where:** `internal/ui/panes/agent_browser.go:398`, `:423` and `:541`; `internal/browsermcp/bridge.go:296`.
-- **What happens:** the daemon always starts `nova browser-mcp` with the agent's thread. Whoever starts it by hand without one, as an agent with a shell can, sees the titles and addresses of all threads' tabs, and can read and use those that no thread leases. Found by reading, not tried.
-- **Fix:** refuse calls without a thread. That leaves one way: the app takes the caller's word for which thread it is, so an agent with a shell can name another. Closing it needs a secret per thread, made by the daemon and known to the app.
+- **What happens:** the daemon always starts `nova browser-mcp` with the agent's thread. Whoever starts it by hand can leave the thread out, and sees the titles and addresses of all threads' tabs and can use those that no thread leases; or name another thread, and use its tabs. Found by reading, not tried.
+- **Fix:** refuse calls without a thread, and have the caller prove the one it names, as in bug 1: `nova browser-mcp` sends `agent_thread_proof`, made with the daemon's full token, and the app checks it with the token in its data folder.
+  What is left is the same as there: an agent that may run commands freely can read the token, or start `nova browser-mcp` with another thread's ID.
+  Our app beside the original's daemon, whose helpers send no proof: a name counts as it does in the original, or its agents would have no browser. The app tells the two apart by `agent_thread_proof` in the `capabilities` of `daemon.json`. A wrong proof never counts, and without a readable `daemon.json` a proof is needed.
 - **Repeat:** run `nova browser-mcp -dir <data folder>` and call `browser_tabs` with `{"action":"list"}`.
-- **Test:** "calls stay in their thread's tabs" in `app/browse/tabs_tests.blood`
-- **Status:** 80e556f for calls without a thread; naming another thread is open, also in the port
+- **Test:** "calls stay in their thread's tabs" in `app/browse/tabs_tests.blood`; "the app believes a caller's thread only with the daemon's proof" in `app/browsermcp/browsermcp_tests.blood`
+- **Status:** 80e556f for calls without a thread, e2a7da3 for the proof
 
 ### 42. An agent can have a thread with more permissions work for it
 - **Where:** `message.send` in `internal/daemon/server/handlers_threads.go`, which `internal/protocol/methods.go` lets agents call; the MCP tools `crew_message`, `message_agent` and `subagent_message` use it or its like.
