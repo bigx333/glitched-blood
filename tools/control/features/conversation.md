@@ -9,6 +9,7 @@ A user writes to an agent from Home or in a thread, watches it work, steers or s
 - `turn-steer` sends a message into a running turn.
 - `turn-stop` stops a turn, keeps what was said, and marks it `Stopped`.
 - `turn-queue` keeps a message that wasn't taken, to send or cancel.
+- `turn-versions` edits a message, which takes the place of what followed, and goes through its versions, though not while a turn runs; Retry on an answer that failed asks its own question.
 - `turn-fail` shows why a turn failed, and goes on after a crash of the CLI.
 - `ask-permission` allows or denies a command; `ask-question` answers with a choice or one's own words.
 - `draft` keeps unsent text when the user leaves the thread, and sends attached files along.
@@ -26,6 +27,7 @@ Preconditions: a fresh run on Home. The fake Claude answers; choose it with `but
 - **First turn.** `ui press "field:~Ask anything"`, `ui type "Say hello"`, `ui press button:Start`, `ui wait --text "Echo: Say hello"`. `sql "SELECT role, text FROM messages"` has both messages, `sql "SELECT status FROM runs"` says `completed`.
 - **Stop.** Send `[hang] Wait`, wait for `Working on it`, `ui press button:Stop`. The run is `interrupted` and the message says `Stopped`.
 - **Steer.** Send `[until-steer] Start`, then another message. Both are stored once, and the second is answered.
+- **Versions.** Hover the message, `ui press button:Edit`, `ui fill field:Message "…"`, `ui press "button:Save & Branch"`, then `ui press "button:Previous version"`. The hub refuses the last while a turn runs, and a notice says so.
 - **Permission.** Send `[ask] x`. `ui press button:Allow`, or `button:Deny`. `sql "SELECT status, resolution_json FROM runtime_requests"` has the decision.
 - **Question.** Send `[clarify] x`. `ui press button:Blue`, `ui press button:Confirm`.
 - **File.** `ui pick PATH` first, then `ui press "button:Attach files"`.
