@@ -247,6 +247,56 @@ def questions(a):
 
 
 @part
+def comments(a):
+    """A comment on a line of a diff goes away in every way there is. With some of them the app once ended."""
+    a.project()
+    a.put("long.txt", a.file("long.txt").replace("line 5\n", "FIVE\n"))
+    a.tab("Diffs")
+    a.click("Refresh diffs")
+    time.sleep(1)
+
+    def write(text):
+        n = a.new_text()
+        a.hover(n.x + 60, n.y + 300)
+        for dx in (8, 20, 32, -12, -30):
+            a.hover(n.x + dx, n.y + 90)
+            plus = next((b for b in a.tree() if b.role == "AXButton" and re.fullmatch(r"Line \d+", b.name)), None)
+            if plus: break
+        else: raise Missing("no + over a line")
+        a.click(plus)
+        a.one("Review comment", role="")
+        a.type(text)
+
+    def gone(how, text):
+        time.sleep(0.5)
+        if not a.check(f"{how}, and the app goes on", a.alive() and not a.has(text) and not a.find("Review comment", "")): raise Missing(how)
+
+    for layout in ("Split", "Unified"):
+        a.click(layout, role="", exact=True)
+        time.sleep(0.5)
+        write("by Escape")
+        a.key("Escape")
+        gone(f"{layout}: Escape puts it away", "by Escape")
+        write("by Cancel")
+        a.click("Cancel", exact=True, where=lambda n: n.x > 800)
+        gone(f"{layout}: Cancel puts it away", "by Cancel")
+        for text in ("one waits", "two waits"):
+            write(text)
+            a.click("Queue", exact=True)
+            a.shows(text, called=f"{layout}: Queue keeps {text!r}")
+        a.click("Remove queued comment")
+        time.sleep(0.5)
+        a.check(f"{layout}: one that waits is removed alone, and the app goes on", a.alive() and a.has("waits") and a.has("1 queued inline comment"))
+        a.shot(f"queued-{layout}")
+        a.click("Clear", exact=True, where=lambda n: n.x > 800)
+        gone(f"{layout}: Clear takes all", "waits")
+    write("by Return")
+    a.key("Return")
+    time.sleep(1)
+    a.check("Return sends it, it stays under its line, and the app goes on", a.alive() and a.has("by Return") and not a.find("Review comment", ""))
+
+
+@part
 def worktrees(a):
     """New worktrees in a folder of the user's choice, and what is said when that is gone."""
     a.project()
