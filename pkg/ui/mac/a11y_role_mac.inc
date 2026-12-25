@@ -4,7 +4,7 @@
 #define UI_A11Y_AS_LEVEL(bits) (((bits) >> 13) & 7u)
 
 enum { AS_NONE, AS_SPLITTER, AS_LINK, AS_HEADING, AS_TAB, AS_TAB_LIST, AS_IMAGE, AS_MENU, AS_MENU_ITEM, AS_CHECK_BOX, AS_RADIO, AS_SLIDER,
-       AS_PROGRESS, AS_LIST, AS_LIST_ITEM, AS_SEPARATOR, AS_POP_UP_BUTTON, AS_GROUP };
+       AS_PROGRESS, AS_LIST, AS_LIST_ITEM, AS_SEPARATOR, AS_POP_UP_BUTTON, AS_GROUP, AS_TEXT, AS_TABLE, AS_ROW, AS_CELL, AS_COLUMN_HEADER };
 
 static NSAccessibilityRole as_role(uint32_t bits) {
     switch (UI_A11Y_AS(bits)) {
@@ -22,11 +22,16 @@ static NSAccessibilityRole as_role(uint32_t bits) {
     case AS_LIST:          return NSAccessibilityListRole;
     case AS_POP_UP_BUTTON: return NSAccessibilityPopUpButtonRole;
     case AS_LIST_ITEM: case AS_GROUP: return NSAccessibilityGroupRole;
+    case AS_TEXT:          return NSAccessibilityStaticTextRole;
+    case AS_TABLE:         return NSAccessibilityTableRole;
+    case AS_ROW:           return NSAccessibilityRowRole;
+    case AS_CELL: case AS_COLUMN_HEADER: return NSAccessibilityCellRole;
     default: return nil;
     }
 }
 
 static NSAccessibilitySubrole as_subrole(uint32_t bits) {
+    if (UI_A11Y_AS(bits) == AS_ROW) return NSAccessibilityTableRowSubrole;
     return UI_A11Y_AS(bits) == AS_TAB ? NSAccessibilityTabButtonSubrole : nil;
 }
 
@@ -35,6 +40,7 @@ static NSString *as_description(uint32_t bits) {
     switch (UI_A11Y_AS(bits)) {
     case AS_TAB:       return @"tab";
     case AS_LIST_ITEM: return @"list item";
+    case AS_COLUMN_HEADER: return @"column header";
     default:           return NSAccessibilityRoleDescription(as_role(bits), as_subrole(bits));
     }
 }

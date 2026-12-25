@@ -731,6 +731,28 @@ static bool check_own_text(void) {
         right++;
     }
     CHECK(right == 3, "no splitter");
+    // A table of two rows and two columns, the second sorted downwards, and words that are painted.
+#define AS_NODE(ID, PARENT, AS, LEVEL) { .id = ID, .parent = PARENT, .w = 100, .h = 20, .label_len = 7, .role = UI_A11Y_ROLE_GROUP, .reserved = (AS##u << 8) | (LEVEL##u << 13) }
+    UiA11yNode t[] = { AS_NODE(20, 0, 19, 0), AS_NODE(21, 20, 20, 0), AS_NODE(22, 21, 22, 0), AS_NODE(23, 21, 22, 2),
+                       AS_NODE(24, 20, 20, 0), AS_NODE(25, 24, 21, 0), AS_NODE(26, 24, 21, 0), AS_NODE(27, 0, 18, 0) };
+    CHECK(blood_ui_a11y_update(host, t, 8, NULL, 0, (const uint8_t *)text, sizeof(text) - 1, 0, 0) == 1u, "update");
+    id table = nil, words = nil;
+    for (id c in metal_view_of(host).accessibilityChildren) {
+        if ([[c accessibilityRole] isEqualToString:NSAccessibilityTableRole]) table = c;
+        if ([[c accessibilityRole] isEqualToString:NSAccessibilityStaticTextRole]) words = c;
+    }
+    CHECK(table && [table accessibilityRowCount] == 2 && [table accessibilityColumnCount] == 2 && [[table accessibilityRows] count] == 2, "table");
+    NSAccessibilityElement *first = (id)[table accessibilityRows][0], *second = (id)[table accessibilityRows][1];
+    id cell = [second accessibilityChildren][1], head = [first accessibilityChildren][1];
+    CHECK([[second accessibilityRole] isEqualToString:NSAccessibilityRowRole] && [second accessibilityIndex] == 1, "row");
+    CHECK(NSEqualRanges([cell accessibilityRowIndexRange], NSMakeRange(1, 1)) && NSEqualRanges([cell accessibilityColumnIndexRange], NSMakeRange(1, 1)), "cell's place");
+    CHECK([[cell accessibilityColumnHeaderUIElements] isEqual:@[ head ]] && [head accessibilitySortDirection] == NSAccessibilitySortDirectionDescending, "header");
+    // What AppKit leaves out by itself is told in the older way.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CHECK([[cell accessibilityAttributeNames] containsObject:@"AXRowIndexRange"] && [[head accessibilityAttributeValue:@"AXSortDirection"] isEqualToString:@"AXDescendingSortDirection"], "older names");
+#pragma clang diagnostic pop
+    CHECK([[words accessibilityValue] isEqualToString:@"Message"] && [words accessibilityLabel] == nil, "words");
     // Empty, it's still found, with the caret at its start.
     n.value_len = n.pos_in_set = n.set_size = 0;
     n.reserved = 1;
@@ -738,6 +760,20 @@ static bool check_own_text(void) {
     CHECK([[el accessibilityRole] isEqualToString:NSAccessibilityTextFieldRole] && [el accessibilitySelectedTextRange].location == 0, "empty");
     blood_ui_close(host);
     printf("own_text=ok ");
+    return true;
+}
+
+// nova_smoke --table SECONDS: a window with that table, for another program to ask about.
+static bool show_table(int secs) {
+    uint64_t host = blood_ui_open(300, 200, (const uint8_t *)"nova-table", 10, UI_WINDOW_STANDARD);
+    CHECK(host != 0u, "open");
+    static const char text[] = "Message";
+    UiA11yNode t[] = { AS_NODE(20, 0, 19, 0), AS_NODE(21, 20, 20, 0), AS_NODE(22, 21, 22, 0), AS_NODE(23, 21, 22, 2),
+                       AS_NODE(24, 20, 20, 0), AS_NODE(25, 24, 21, 0), AS_NODE(26, 24, 21, 0), AS_NODE(27, 0, 18, 0) };
+    CHECK(blood_ui_a11y_update(host, t, 8, NULL, 0, (const uint8_t *)text, sizeof(text) - 1, 0, 0) == 1u, "update");
+    HostEvent evs[32];
+    for (int i = 0; i < secs * 20; i++) (void)blood_ui_poll(host, 50, evs, 32);
+    blood_ui_close(host);
     return true;
 }
 
@@ -1147,11 +1183,16 @@ int main(int argc, char **argv) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         if (argc == 2 && strcmp(argv[1], "--secure-exit") == 0) return secure_exit();
+        if (argc == 2 && strcmp(argv[1], "--roles") == 0) return check_own_text() ? 0 : 1;
         if (argc == 2 && strcmp(argv[1], "--typed") == 0) return check_typed() && check_page_keys() ? 0 : 1;
         if (argc >= 2 && strcmp(argv[1], "--resize") == 0) return resize_real(argc > 2 ? atoi(argv[2]) : 0) ? 0 : 1;
 #ifdef UI_NOVA_PAGES
         if (argc >= 2 && strcmp(argv[1], "--pages") == 0) return pages(argc > 2 ? atoi(argv[2]) : 40) ? 0 : 1;
 #endif
+        if (argc >= 2 && strcmp(argv[1], "--table") == 0) {
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+            return show_table(argc > 2 ? atoi(argv[2]) : 20) ? 0 : 1;
+        }
         if (argc >= 2 && strcmp(argv[1], "--watch") == 0) {
             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
             return watch(argc > 2 ? atoi(argv[2]) : 20) ? 0 : 1;

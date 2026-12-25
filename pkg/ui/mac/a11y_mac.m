@@ -126,6 +126,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 #include "a11y_text_mac.inc"
+#include "a11y_table_mac.inc"
 
 - (NSAccessibilityRole)accessibilityRole {
     if (self.roleRaw == UI_A11Y_ROLE_TEXT_FIELD && (self.textBits & UI_A11Y_MULTILINE) != 0u) return NSAccessibilityTextAreaRole;
@@ -156,6 +157,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 - (NSString *)accessibilityLabel {
     if (self.labelText.length == 0) return nil;
     if (self.roleRaw == UI_A11Y_ROLE_BUTTON) return nil;
+    if (UI_A11Y_AS(self.asBits) == AS_TEXT && self.valueText.length == 0) return nil; // It's the value.
     if (as_role(self.asBits)) return self.labelText;
     // A switch speaks its label through accessibilityTitle and its state through the @0/@1 value.
     if (self.roleRaw == UI_A11Y_ROLE_SWITCH) return nil;
@@ -178,6 +180,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 - (id)accessibilityValue {
     id own = nil;
     if (as_value(self.asBits, self.flagsRaw, &own)) return own;
+    if (UI_A11Y_AS(self.asBits) == AS_TEXT && self.valueText.length == 0) return self.labelText;
     // A check box value is always an explicit NSNumber: 0 = off, 1 = on, 2 = mixed.
     if (self.roleRaw == UI_A11Y_ROLE_SWITCH) {
         if ((self.flagsRaw & UI_A11Y_FLAG_CHECKED) != 0u) return @1;
@@ -248,10 +251,15 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 - (NSInteger)accessibilityIndex {
+    if (UI_A11Y_AS(self.asBits) == AS_ROW) {
+        NSUInteger at = [[self within:AS_TABLE].tableRows indexOfObjectIdenticalTo:self];
+        return at == NSNotFound ? 0 : (NSInteger)at;
+    }
     return self.posInSet > 0u ? (NSInteger)(self.posInSet - 1u) : 0;
 }
 
 - (NSInteger)accessibilityRowCount {
+    if (UI_A11Y_AS(self.asBits) == AS_TABLE) return (NSInteger)self.tableRows.count;
     if (self.roleRaw == UI_A11Y_ROLE_LIST && self.childList.count > 0) {
         for (UiA11yElement *child in self.childList) {
             if (child.setSize > 0u) return (NSInteger)child.setSize;
