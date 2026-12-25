@@ -6,6 +6,7 @@
 //   scroll X Y DY              positive shows what is further down
 //                              click, drag and scroll hold no keys, or those of a last word such as holding=Cmd+Shift
 //   key CHORD                  Cmd+Shift+P, Escape, Ctrl+Left
+//   burst TEXT CHORD TEXT      the three without a pause, as while a frame takes long
 //   type TEXT [fast]           fast: all of it at once, faster than any hand
 //   tree PID                   what VoiceOver finds in the app
 //   press PID LABEL            does what VoiceOver does to activate the element
@@ -13,7 +14,26 @@
 #import <AppKit/AppKit.h>
 #include <sys/sysctl.h>
 
+static double g_hold = 0.02; // How long a key of a chord is held.
+
 static void nap(double s) { [NSThread sleepForTimeInterval:s]; }
+
+// What the system hasn't taken in yet is lost when the program that posted it ends, so `main` waits for it.
+// Its count is always one ahead of ours, measured in the VM.
+static uint32_t g_posted, g_before;
+static uint32_t taken(void) { return CGEventSourceCounterForEventType(kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType); }
+static void post(CGEventRef e) {
+    if (g_posted++ == 0) g_before = taken();
+    CGEventPost(kCGHIDEventTap, e);
+}
+static void wait_taken(void) {
+    if (!g_posted) return;
+    NSDate *from = NSDate.date;
+    while (taken() - g_before <= g_posted && -from.timeIntervalSinceNow < 5) nap(0.005);
+    uint32_t n = taken() - g_before;
+    if (n <= g_posted) fprintf(stderr, "hand: the system took %u of %u events in 5 s\n", n, g_posted);
+    nap(0.02);
+}
 
 static CGEventFlags g_held; // The keys a click, a drag or the wheel is meant to have.
 
@@ -21,7 +41,7 @@ static void mouse(CGEventType t, CGPoint p, CGMouseButton b, int64_t clicks) {
     CGEventRef e = CGEventCreateMouseEvent(NULL, t, p, b);
     CGEventSetFlags(e, g_held); // Else it has the modifiers of the last chord, and Ctrl makes it a right click.
     CGEventSetIntegerValueField(e, kCGMouseEventClickState, clicks);
-    CGEventPost(kCGHIDEventTap, e);
+    post(e);
     CFRelease(e);
     nap(0.02);
 }
@@ -64,9 +84,9 @@ static int key(NSString *chord) {
     for (int down = 1; down >= 0; down--) {
         CGEventRef e = CGEventCreateKeyboardEvent(NULL, c, down);
         CGEventSetFlags(e, flags);
-        CGEventPost(kCGHIDEventTap, e);
+        post(e);
         CFRelease(e);
-        nap(0.02);
+        if (g_hold > 0) nap(g_hold);
     }
     return 0;
 }
@@ -82,12 +102,11 @@ static void type(NSString *text, bool fast) {
             CGEventRef e = CGEventCreateKeyboardEvent(NULL, 0, down);
             CGEventSetFlags(e, 0); // Else it has the modifiers of the last chord.
             CGEventKeyboardSetUnicodeString(e, n, u);
-            CGEventPost(kCGHIDEventTap, e);
+            post(e);
             CFRelease(e);
         }
         if (!fast) nap(0.01);
     }];
-    if (fast) nap(1); // What the system hasn't taken yet goes with the program that posted it.
 }
 
 static id attribute(AXUIElementRef e, CFStringRef name) {
@@ -254,16 +273,28 @@ int main(int argc, char **argv) {
                 int step = MAX(-40, MIN(40, left));
                 CGEventRef e = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 1, -step);
                 CGEventSetFlags(e, g_held);
-                CGEventPost(kCGHIDEventTap, e);
+                post(e);
                 CFRelease(e);
                 nap(0.01);
                 left -= step;
             }
-        } else if ([cmd isEqualToString:@"key"] && a.count) return key(a[0]);
+        } else if ([cmd isEqualToString:@"key"] && a.count) {
+            int code = key(a[0]);
+            wait_taken();
+            return code;
+        }
         else if ([cmd isEqualToString:@"type"] && a.count) type(a[0], a.count > 1 && [a[1] isEqualToString:@"fast"]);
-        else if ([cmd isEqualToString:@"press"] && a.count > 1) return press(a[0].intValue, a[1]);
+        else if ([cmd isEqualToString:@"burst"] && a.count > 2) {
+            g_hold = 0;
+            type(a[0], true);
+            int code = key(a[1]);
+            type(a[2], true);
+            wait_taken();
+            return code;
+        } else if ([cmd isEqualToString:@"press"] && a.count > 1) return press(a[0].intValue, a[1]);
         else if ([cmd isEqualToString:@"window"] && a.count > 1) return window(a[0].intValue, a[1]);
         else { fprintf(stderr, "hand: what?\n"); return 2; }
+        wait_taken();
         return 0;
     }
 }
