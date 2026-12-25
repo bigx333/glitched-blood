@@ -226,6 +226,8 @@ def guide_chat_and_reviews(j):
     if sent: j.equal("as one on that file", sent[0]["path"], "notes.txt")
     w.press("button:Overview")
     j.shows("About this line", called="and the overview has it")
+    about = [n for n in w.tree().nodes if n.label == "About this line"]
+    j.check("with the name of its file", any(n.role == "text" and n.label == "notes.txt" and about and 0 < about[0].y - n.y < 60 for n in w.tree().nodes))
     w.press("button:Diff (1)")
     w.press("button:Toggle selection")
     j.check("a file can be marked as viewed", "checked" in w.one("button:Toggle selection").flags, w.one("button:Toggle selection").line())

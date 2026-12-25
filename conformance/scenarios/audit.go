@@ -697,4 +697,32 @@ func init() {
 		c.CallAs("in the end", "pr.comments", M{"repoPath": dir, "number": 7})
 		w.Record("gh calls", "arguments sent to gh", w.FakeCalls("gh"))
 	})
+
+	for _, bin := range []string{"nova", "novad"} {
+		addFor(bin, "bugs/278-"+bin+"-arguments", func(w *World) {
+			d := w.Daemon("data")
+			run := func(label string, args ...string) { w.CLI(bin+" "+args[0], opts{Label: label}, args...) }
+			for _, c := range []string{"daemon", "stop", "pair", "mcp", "browser-mcp"} {
+				run("help of "+c, c, "--help")
+			}
+			run("half a second", "pair", "--data-dir", d.DataDir, "--ttl", "500ms")
+			// NOVA_DATA_DIR stands for the user's own, and nothing is there.
+			w.Setenv("NOVA_DATA_DIR", w.Path("own"))
+			run("an empty folder", "stop", "--data-dir", "")
+			run("an empty folder", "status", "--data-dir=")
+			run("an empty folder", "pool", "status", "--data-dir", "")
+		})
+	}
+
+	addFor("nova", "bugs/281-hubs", func(w *World) {
+		d, data := w.Daemon("remote"), w.Path("client")
+		run := func(label string, args ...string) {
+			w.CLI("nova hub "+args[0], opts{Label: label, Env: map[string]string{"TOK": d.Token(false)}}, append(append([]string{"hub"}, args...), "--data-dir", data)...)
+		}
+		run("active", "add", d.URL, "--token-env", "TOK", "--name", "My", "--use")
+		run("again", "add", d.URL, "--token-env", "TOK", "--json")
+		run("a name in two words", "remove", "My", "server")
+		run("a word too many", "use", "local", "extra")
+		run("afterwards", "list")
+	})
 }

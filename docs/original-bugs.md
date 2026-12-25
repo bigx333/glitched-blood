@@ -747,6 +747,49 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Test:** "a tab goes to where it is dropped, to the right as well" in `app/ui/state/navigation_tests.blood`
 - **Status:** 4f6e6b8
 
+### 277. A mistyped command opens the app
+- **Where:** `dispatchCLI` in `cmd/nova/cli.go:54`, which hands every word it doesn't know to the app, and `parseGUILaunchArgs` in `cmd/nova/gui.go:64`, which skips it.
+- **What happens:** `nova stauts` in a terminal or a script says nothing, opens a window and doesn't come back. `novad` refuses the same word.
+- **Fix:** an unknown first word is an error with exit code 1. Links, and what macOS itself passes to an app, still open it.
+- **Test:** "a mistyped command or flag doesn't open the app" in `app/nova/desktop/launch_tests.blood`.
+- **Status:** fixed
+
+### 278. A mistyped `--data-dir`, or an empty one, means the user's own data
+- **Where:** `parseGUILaunchArgs` in `cmd/nova/gui.go:64` ignores flags it doesn't know and values that are missing. `resolveCLIPaths` in `cmd/nova/cli.go:111` and `cmd/novad/main.go:126` takes an empty folder for none given.
+- **What happens:** `nova --datadir /tmp/try` opens the app on the real data. `novad stop --data-dir "$DIR"` with `DIR` unset stops the user's own daemon and the work in it.
+- **Fix:** both are errors, in the app and in every command, `pool` included. Without the flag, all is as before.
+- **Repeat:** with `NOVA_DATA_DIR` set to a folder of a test: `novad status --data-dir ""` reports on that one.
+- **Test:** the one of 277; "asking for help is no mistake, an empty data directory is" in `app/novad/cli/commands_tests.blood`; `bugs/278-nova-arguments` and `bugs/278-novad-arguments` in `conformance`.
+- **Status:** fixed
+
+### 279. Asking a command for help is an error
+- **Where:** the commands in `cmd/nova/cli.go` and `cmd/novad/main.go` pass on what `flag` returns for `--help`.
+- **What happens:** `nova status --help` prints its flags to stderr, then "nova: flag: help requested", and ends with 1. `nova status --help | less` is empty.
+- **Fix:** the flags go to stdout and the exit code is 0, as for `nova help`.
+- **Test:** as for 278.
+- **Status:** fixed
+
+### 280. Adding the active hub again says it isn't active
+- **Where:** `cmd/nova/cli.go:909`, which reports whether `--use` was given.
+- **What happens:** `nova hub add` for the hub in use, say with a new token, prints `"active": false`, though it still is.
+- **Fix:** report what is stored.
+- **Test:** `bugs/281-hubs` in `conformance`.
+- **Status:** fixed
+
+### 281. `nova hub remove My server` removes the hub "My"
+- **Where:** `hub use` and `hub remove` in `cmd/nova/cli.go:643`, which take the first word and ignore the others.
+- **What happens:** a name with a space that isn't quoted removes, or switches to, another hub, if one has the first word as its name.
+- **Fix:** a word too many is an error that says to quote the name, and nothing changes.
+- **Test:** "a hub command with a word too many changes nothing" in `app/nova/hub_commands_tests.blood`; `bugs/281-hubs` in `conformance`.
+- **Status:** fixed
+
+### 282. A pairing code for less than a second is valid for ten minutes
+- **Where:** `cmd/nova/cli.go:452` and `cmd/novad/main.go:496`, which cut the time to whole seconds. The daemon takes 0 for "not given".
+- **What happens:** `novad pair --ttl 500ms` says the code expires in a second, and it can be used for ten minutes.
+- **Fix:** anything shorter is one second.
+- **Test:** "half a second" in `bugs/278-novad-arguments` in `conformance`.
+- **Status:** fixed
+
 ### 303. ⌘9 goes to the ninth tab, not to the last
 - **Where:** `SelectTabIndex` in `internal/ui/state/routes.go:341`. Its comment says that index 8 selects the last tab "like macOS Cmd+9"; the code only limits an index past the end.
 - **What happens:** with ten or more tabs ⌘9 stops at the ninth.
