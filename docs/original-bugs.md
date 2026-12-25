@@ -1109,6 +1109,14 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Test:** "the filter finds files in folders that nobody has opened" in `app/ui/panes/carry_tests.blood`
 - **Status:** b97d6c1
 
+### 268. Quitting drops what is half written on the pages
+- **Where:** `NewTitle` (`internal/ui/pages/issues.go:48`), `CommentDraft` (`:37`) and their like for pull requests and in the panes are kept in memory only; `OnBeforeQuit` at `cmd/nova/gui.go:548` doesn't look at them. The same kind as 36.
+- **What happens:** the dialogs for a new issue and pull request keep their text while they are closed, but quitting drops it without a word. So it does with a comment on an issue, an edited description, a comment, a review or a question about a pull request, a review queued in Diffs, a commit message there, and an answer to a task.
+- **Fix:** ask before quitting. Save makes the issue or pull request if it has a title, posts the issue's comment and saves the description. What goes to GitHub or to an agent isn't sent half written: there is only Discard and Cancel.
+- **Repeat:** press New Issue, type a title, press Escape and quit.
+- **Test:** the three that begin with "quitting asks about" in `app/ui/pages/carry_tests.blood`, "a review and an answer that weren't sent are asked about, and can't be saved" in `app/ui/panes/carry_tests.blood`, "what can't be saved is only given up or gone on with, and Save asks again about it" in `app/ui/state/unsaved_tests.blood`; the journey `typed_text_is_asked_about`
+- **Status:** efa5b48
+
 ### 140. A chat whose messages can't be loaded looks like a new one
 - **Where:** `maybeLoadHistory` in `internal/ui/thread/timeline.go:294`: `HistoryError` is kept and never shown.
 - **What happens:** after three failures the thread says "Start the conversation" with no reason and no way to ask again, until the connection breaks and comes back or the thread is opened anew.
