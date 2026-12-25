@@ -87,6 +87,28 @@ func scheduling(w *World, d *harness.Daemon) {
 	d.Peek("automation.delete", id)
 }
 
+// predicted waits for the side job that predicts the next message after a turn
+// of Codex or Antigravity. It runs when the thread is idle again, and the next
+// call would end it.
+func predicted(d *harness.Daemon, provider, thread string) {
+	if provider != "claude" {
+		d.Poll(8*second, func() bool {
+			return d.Peek("thread.promptSuggestion", M{"id": thread}).Get("suggestion") != nil
+		})
+	}
+}
+
+// soon gives something that only one of the two programs may do a second and a
+// half to happen. Where it doesn't, that is no fault of the wait.
+func soon(happened func() bool) {
+	for range 60 {
+		if happened() {
+			return
+		}
+		sleep(25)
+	}
+}
+
 // openGate lets a turn with the prompt tag [gate:name] finish.
 func openGate(w *World, name string) { w.MustWrite("gates/"+name, "") }
 

@@ -62,7 +62,7 @@ func init() {
 		dir, p := repoProject(w, d, "alpha")
 		w.MustWrite("private/secret.txt", "made up\n")
 		id := providerThread(d, "claude", "sonnet", "Buttons", M{"projectId": p.Str("id"), "worktreeMode": "checkout"}).Str("id")
-		say(d, id, "Offer me something")
+		d.WaitCaptured(say(d, id, "Offer me something").Str("run.id")) // before the folder changes below
 		m := messages(d, id, "one answer")
 		button := func(label, folder string) string {
 			return d.Agent().CallAs(label, "reply_action.create", M{"threadId": id, "messageId": m.Str("messages.1.id"), "actions": L{M{"label": label, "prompt": "Work there", "target": "thread", "cwd": folder}}}).Str("actions.0.id")
@@ -302,6 +302,7 @@ func init() {
 			c.CallAs(p.id+" no longer waits", "request.list", M{"threadId": id})
 			c.CallAs(p.id+" no longer waits", "thread.get", M{"id": id})
 			openGate(w, "seen")
+			d.WaitThread(id, "idle") // the original still said "waiting"
 			settle(d, id)
 			messages(d, id, p.id+" went on")
 			c.CallAs(p.id+" in the end", "thread.get", M{"id": id})
@@ -628,8 +629,16 @@ func init() {
 			}
 			ask := func(label, id string) string {
 				d.Full().CallAs(label+" asks", "message.send", M{"threadId": id, "text": "[ask] " + label})
-				d.WaitThread(id, "waiting")
-				return d.Full().CallAs(label+" asks", "request.list", M{"threadId": id, "status": "pending"}).Str("requests.0.id")
+				w.WaitFake(fakeOf[p.id], "[ask] "+label)
+				// The original never shows some of these, so this can't wait for good.
+				for range 60 {
+					if d.Peek("thread.get", M{"id": id}).Get("status") == "waiting" {
+						break
+					}
+					sleep(50)
+				}
+				card, _ := d.Full().CallAs(label+" asks", "request.list", M{"threadId": id, "status": "pending"}).Get("requests.0.id").(string)
+				return card
 			}
 			// Where no card came, the turn would wait for good.
 			answer := func(label, id, card, decision string) {
@@ -637,8 +646,8 @@ func init() {
 					card = "no card"
 				}
 				r := d.Full().CallAs(label+" is answered", "request.resolve", M{"id": card, "resolution": M{"decision": decision}})
-				if r.Err() != "" {
-					d.Call("thread.stop", M{"threadId": id})
+				if r.Err() != "" { // not a step of its own: the port has nothing to stop
+					d.Peek("thread.stop", M{"threadId": id})
 				}
 				d.WaitThread(id, "idle")
 				messages(d, id, label+" in the end")
@@ -670,7 +679,11 @@ func init() {
 			}
 			for _, title := range []string{"first", "second"} {
 				m := messages(d, ids[title], title+" in the end")
-				d.Full().CallAs(title+" in the end", "thread.readToolOutput", M{"threadId": ids[title], "itemId": m.Str("turnItems.0.id")})
+				item, _ := m.Get("turnItems.0.id").(string)
+				if item == "" {
+					item = "no item" // the original lost the second one's
+				}
+				d.Full().CallAs(title+" in the end", "thread.readToolOutput", M{"threadId": ids[title], "itemId": item})
 			}
 		})
 	}

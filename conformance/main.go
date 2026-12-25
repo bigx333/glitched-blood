@@ -386,8 +386,9 @@ func record(args []string) error {
 		if r.took > 8*time.Second {
 			fmt.Printf("%s: took %s\n", r.name, r.took.Round(100*time.Millisecond))
 		}
-		for _, st := range r.got.Blocked() {
-			fmt.Printf("%s: %s\n", r.name, st)
+		// Such a step would count as blocked for the original too, for ever.
+		if st := r.got.Blocked(); len(st) > 0 {
+			return fmt.Errorf("%s: nothing recorded, because %s", r.name, strings.Join(st, "; "))
 		}
 		if merged[r.name] == nil {
 			merged[r.name] = r.got

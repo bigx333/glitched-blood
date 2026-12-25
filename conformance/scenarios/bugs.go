@@ -283,15 +283,20 @@ func init() {
 		c := d.Full()
 		id := providerThread(d, "claude", "sonnet", "Asked", nil).Str("id")
 		q := d.Agent().CallAs("agent", "request.create", M{"threadId": id, "kind": "clarify", "title": "Pick", "questions": L{M{"id": "q", "prompt": "Which?", "options": L{M{"id": "a", "label": "A"}, M{"id": "b", "label": "B"}}}}})
+		// An answer wakes the thread a moment later. The port does so once only.
+		woken := func(turns int) {
+			soon(func() bool { return d.Peek("message.list", M{"threadId": id}).Len("messages") >= 2*turns })
+			settle(d, id)
+		}
 		answer := M{"id": q.Str("id"), "resolution": M{"decision": "submit", "answers": M{"q": L{"b"}}}}
 		c.CallAs("first", "request.resolve", answer)
-		settle(d, id)
+		woken(1)
 		messages(d, id, "answered once")
 		c.CallAs("the same again", "request.resolve", answer)
-		settle(d, id)
+		woken(2)
 		messages(d, id, "after the second answer")
 		c.CallAs("another answer", "request.resolve", M{"id": q.Str("id"), "resolution": M{"decision": "submit", "answers": M{"q": L{"a"}}}})
-		settle(d, id)
+		woken(3)
 		c.CallAs("at the end", "request.get", M{"id": q.Str("id")})
 		messages(d, id, "after the third answer")
 	})
@@ -553,8 +558,13 @@ func init() {
 		low := thread("Only plans", "plan")
 		a := d.AgentOf(asks, d.Token(false))
 		// The hole, and the ways round it: the port refuses each, the original allowed them.
+		// Each turn is over before the next call. Else the original may take the
+		// thread into a crew while it works, and reports its turns one by one or
+		// together, as it happens.
 		a.CallAs("message to a higher thread", "message.send", M{"threadId": free, "text": "run a command"})
+		settle(d, free)
 		a.CallAs("notify a higher thread", "thread.notify", M{"threadId": free, "summary": "ping"})
+		settle(d, free)
 		a.CallAs("retune a higher thread", "thread.update", M{"id": free, "modelId": "opus"})
 		a.CallAs("fold a higher thread into a crew", "captain.crewAdd", M{"captainId": asks, "threadId": free})
 		// Allowed by both: its own thread, and one with no more rights.
@@ -571,7 +581,8 @@ func init() {
 		cm := d.AgentOf(mateLow, d.Token(false))
 		cm.CallAs("crew up to a higher mate", "message.send", M{"threadId": mateHigh, "text": "crew work"})
 		cm.Close()
-		d.WaitQuiet()
+		// The Captain hears of it a moment later, and answers with a turn of its own.
+		reported(d, cap.Str("id"), 1)
 	})
 
 	compact := func(d *harness.Daemon, label, id string, more M) {
@@ -587,9 +598,11 @@ func init() {
 			id := providerThread(d, p.id, p.model, "Compact", nil).Str("id")
 			compact(d, "nothing said yet", id, M{})
 			say(d, id, "Remember these names")
+			predicted(d, p.id, id)
 			compact(d, "plain", id, M{})
 			compact(d, "with instructions", id, M{"instructions": " Keep the names "})
 			say(d, id, "Go on")
+			predicted(d, p.id, id)
 			d.Full().CallAs("after another turn", "thread.get", M{"id": id})
 			w.Record("driver", p.id+" protocol", w.FakeSessions(fakeOf[p.id]))
 		})

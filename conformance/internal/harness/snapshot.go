@@ -168,6 +168,22 @@ func (d *Daemon) WaitEffects() {
 	}
 }
 
+// WaitCaptured waits until the snapshot after a run is stored. The daemon asks
+// for it a moment after it says that the thread is idle again, so WaitEffects
+// alone may look too early.
+func (d *Daemon) WaitCaptured(runID string) bool {
+	return d.Poll(8*time.Second, func() bool {
+		db, err := sql.Open("sqlite", "file:"+filepath.Join(d.DataDir, "nova.sqlite")+"?mode=ro&_pragma=busy_timeout(1000)")
+		if err != nil {
+			return false
+		}
+		defer db.Close()
+		var n int
+		err = db.QueryRow(`SELECT count(*) FROM effect_outbox WHERE kind='checkpoint.capture' AND status NOT IN ('pending','claimed') AND instr(payload_json, ?) > 0`, runID).Scan(&n)
+		return err == nil && n > 0
+	})
+}
+
 func (d *Daemon) pendingEffects() int {
 	path := filepath.Join(d.DataDir, "nova.sqlite")
 	if _, err := os.Stat(path); err != nil {

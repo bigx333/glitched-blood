@@ -55,6 +55,7 @@ func init() {
 			t := providerThread(d, p.id, p.model, "Asks", M{"permissionMode": "supervised"})
 			id := t.Str("id")
 			s := c.Stream("thread", "subscribe.thread", M{"threadId": id})
+			asked := 0
 			ask := func(label, prompt string, resolution M) {
 				c.CallAs(label, "message.send", M{"threadId": id, "text": prompt})
 				if !d.WaitThread(id, "waiting") {
@@ -66,6 +67,11 @@ func init() {
 				d.Agent().CallAs("agent", "request.resolve", M{"id": rid, "resolution": resolution})
 				c.CallAs(label, "request.resolve", M{"id": rid, "resolution": resolution})
 				settle(d, id)
+				if p.id != "claude" {
+					// A side job predicts the next message, which the next turn would end.
+					asked++
+					s.UntilDelta("prompt_suggestion", 2*asked-1)
+				}
 			}
 			ask("allow", "[ask] once", M{"decision": "allow"})
 			ask("deny", "[ask] twice", M{"decision": "deny", "note": "Too risky"})
@@ -100,6 +106,9 @@ func init() {
 			messages(d, id, "crashed")
 			c.CallAs("after crash", "thread.get", M{"id": id})
 			say(d, id, "Back to normal")
+			if p.id != "claude" {
+				s.UntilDelta("prompt_suggestion", 1)
+			}
 			messages(d, id, "recovered")
 			c.CallAs("teardown", "thread.stop", M{"threadId": id, "teardown": true})
 			c.CallAs("not found", "thread.stop", M{"threadId": "missing"})
@@ -196,8 +205,8 @@ func init() {
 		messages(d, id, "after retry")
 		e := d.Call("message.edit", M{"threadId": id, "messageId": user, "text": "Edited question"})
 		settle(d, id)
+		d.WaitCaptured(e.Str("run.id"))
 		m := messages(d, id, "after edit")
-		_ = e
 		for i := range m.Len("messages") {
 			if m.Int(fmt.Sprintf("messages.%d.versionCount", i)) > 1 {
 				mid := m.Str(fmt.Sprintf("messages.%d.id", i))
@@ -210,8 +219,9 @@ func init() {
 		for _, m := range []string{"message.retry", "message.edit", "message.switchVersion"} {
 			c.CallAs("missing message", m, M{"threadId": id, "messageId": "missing", "text": "x"})
 		}
-		d.Agent().CallAs("agent", "message.send", M{"threadId": id, "text": "From an agent"})
+		last := d.Agent().CallAs("agent", "message.send", M{"threadId": id, "text": "From an agent"})
 		settle(d, id)
+		d.WaitCaptured(last.Str("run.id"))
 		d.Agent().CallAs("agent", "message.edit", M{"threadId": id, "messageId": user, "text": "x"})
 		messages(d, id, "after the agent wrote")
 	})
