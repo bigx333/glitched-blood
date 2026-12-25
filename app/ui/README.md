@@ -9,7 +9,7 @@ The desktop window. One package per area, joined by `window`:
 | `shell`, `tile`, `composer`, `thread`, `visuals`, `panes`, `pages`, `settings` | The areas |
 | `app/nova/live` | One more area without views: reads the hub's data, follows its events |
 | `window` | `Root`: every area's state, message and job in one; where each view goes; the loop and its worker threads |
-| `fixture`, `demo` | The original gallery's data, and the window over it without a hub |
+| `fixture`, `demo` | The original gallery's data, and the window over it without a hub, also to measure its speed |
 | `usage`, `wind` | Drawing used by areas, without state of its own |
 
 ## An area
@@ -67,6 +67,7 @@ Nothing changes in `window`. `thread/area.blood` is a complete small example wit
 - **Callbacks.** Where the original kept a function in its state (`OnConfirm`, `OnAction`, `RetryFn`), put an `Event` there: `app.ask(Modal { …, confirm: .DeleteThreads(ids) })`. When the user says yes, every area hears it. `app.tell(event)` tells the other areas something directly.
 - **Shared calls** (send, launch, rename, preferences) are `nova.ui.state.Job`s, ordered with `app.order(…)`.
 - **Hub switches.** A reply from the hub before is dropped. `cx.run_any_hub` delivers it anyway; use it only for what isn't about the hub.
+- **Jobs that never wait.** `cx.run_quick` has one thread do them in the order they came, as for what is typed in a terminal. A job that waits for anything holds up all the others there.
 - **The Mac.** Add a function to `Desk` rather than calling an API from a view or `on`.
 - **Pictures.** In `sync`, `app.want_picture(source, side)` for each one in view; in a view, `app.picture(key)`. `app/gallery/picture_scenes.blood` shows one whole in a box, one that fills it, and the states without one. Look again when `app.rev([.Pictures])` changes. Never keep an `ImageId`: for `Media.put_picture` of rich text, do it in `lay_out`, each time `.Pictures` changed. A picture from somewhere else is decoded in your own job with `nova.ui.pictures.decode`, and kept with `app.put_picture(key, …)`.
 - **Files.** `Backend` downloads visuals, attachments and artifacts, and uploads attachments. `Desk` opens, reveals, reads and picks files, keeps a private copy for another app, and says what was pasted.
@@ -82,7 +83,9 @@ Nothing changes in `window`. `thread/area.blood` is a complete small example wit
 
 - Long lists must be virtual (`v.list`), the sidebar and the chat are. Laying out all of a 2,000-message chat took 168 ms a frame.
 - `v.col_rev(key, app.rev([.Threads]), box)` keeps a subtree until what it reads changes, also inside an area (since 8d253c9). It pays for large parts that rarely change: memos around whole areas saved only about 0.1 ms per keystroke.
-- `nova.ui.demo --latency` times the whole window with 500 threads and 2,000 messages, off screen. Build it with `--release`. On 25 December 2026, with a load of 56 to 60 from other work on 850 nodes, our own work took (the middle one and the 95th of 100, in ms, from two runs): typing 2.2 and 7 to 11, scrolling the chat 1.5 and 7 to 10, scrolling the sidebar 1.5 and 5 to 17, a reply streaming in 1.8 and 5 to 8. About half is handling the message, the rest drawing. Nothing happening costs nothing. How long a real window takes to show it isn't in these.
+- `nova.ui.demo --latency` times the whole window with 500 threads and 2,000 messages, off screen. Build it with `--release`. On 25 December 2026, with a load of 56 to 60 from other work on 850 nodes, our own work took (the middle one and the 95th of 100, in ms, from two runs): typing 2.2 and 7 to 11, scrolling the chat 1.5 and 7 to 10, scrolling the sidebar 1.5 and 5 to 17, a reply streaming in 1.8 and 5 to 8. About half is handling the message, the rest drawing. Nothing happening costs nothing.
+- `nova.ui.demo --speed [ROUNDS]` measures a real window with the same data: what the display showed, and when. It takes the user's screen, so the rules in `PORTING.md` hold. On 25 December 2026, six rounds on a 120 Hz display with a load of 38 to 46 (best, middle, worst): scrolling the chat 119, 115 and 97 frames a second, the sidebar 119, 114 and 85; from typing to the display 28, 29 and 33 ms, from a piece of a reply 28, 29 and 31 ms. The slowest twentieth of each round took over 37 to 56 ms for typing and 41 to 74 ms for a reply. The graphics card needs 2 to 6 ms a frame.
+- A window in front isn't still while its composer has the focus: the light along the edge moves 30 times a second (7% of a core), as in the original. An agent at work moves the light and the shimmering text at the display's full rate (26% of a core at 120 Hz), as there too. Without either, the window only looks at the clock now and then, which `app/ui/window` tests off screen; it wasn't measured.
 
 What each area reads, for a memo or for `sync`:
 
