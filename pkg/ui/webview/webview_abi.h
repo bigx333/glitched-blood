@@ -29,6 +29,7 @@ enum {
     WV_OP_LOAD_URL = 1, WV_OP_LOAD_HTML, WV_OP_RELOAD, WV_OP_RELOAD_FRESH, WV_OP_STOP, WV_OP_BACK,
     WV_OP_FORWARD, WV_OP_EVAL, WV_OP_SNAPSHOT, WV_OP_ZOOM, WV_OP_CLOSE, WV_OP_FOCUS, WV_OP_USER_AGENT,
     WV_OP_EDGES, /* The text is four numbers, for left, top, right and bottom. */
+    WV_OP_CORNER, /* The text is sRGB red, green, blue and alpha, a size, and the marks' x and y. */
 };
 
 /* Bits of `blood_ui_webview_state`. */

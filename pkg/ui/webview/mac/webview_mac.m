@@ -80,6 +80,25 @@ static void push_event(uint32_t kind, uint64_t page, uint64_t request, int64_t c
 }
 @end
 
+// Marks over a page's lower right corner, which only the page can show: it lies above the overlay layer.
+@interface NovaCorner : NSView
+@property(nonatomic) NSData *marks; // Their left and upper sides, from the corner.
+@property(nonatomic) CGFloat size;
+@property(nonatomic) NSColor *color;
+@end
+@implementation NovaCorner
+- (BOOL)isFlipped { return YES; }
+- (NSView *)hitTest:(NSPoint)p { (void)p; return nil; }
+- (void)drawRect:(NSRect)dirty {
+    (void)dirty;
+    const double *at = self.marks.bytes;
+    [self.color setFill];
+    for (NSUInteger i = 0; i + 1u < self.marks.length / sizeof(double); i += 2u) {
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(NSWidth(self.bounds) - at[i], NSHeight(self.bounds) - at[i + 1u], self.size, self.size)] fill];
+    }
+}
+@end
+
 @interface NovaPane : NSView
 @end
 @implementation NovaPane
@@ -92,6 +111,7 @@ static void push_event(uint32_t kind, uint64_t page, uint64_t request, int64_t c
 @property(nonatomic) WKWebView *web;
 @property(nonatomic) NovaClip *clip;
 @property(nonatomic) NovaPane *pane;
+@property(nonatomic) NovaCorner *corner;
 @property(nonatomic) NSMutableSet<NSNumber *> *evals, *snapshots;
 @property(nonatomic) NSString *downloads;
 @property(nonatomic) NSMapTable<WKDownload *, NSString *> *saving;
@@ -406,6 +426,34 @@ static NSData *request_body(NSURLRequest *r) {
 
 @end
 
+// Reads `text` as WV_OP_CORNER says.
+static bool mark_corner(NovaPage *p, NSString *text) {
+    NSMutableData *all = [NSMutableData data];
+    NSScanner *in = [NSScanner scannerWithString:text];
+    in.locale = nil;
+    for (double x; [in scanDouble:&x];) {
+        if (!isfinite(x) || x < 0.0 || all.length > 64u * sizeof x) return false;
+        [all appendBytes:&x length:sizeof x];
+    }
+    NSUInteger n = all.length / sizeof(double);
+    if (!in.isAtEnd || n < 5u || n % 2u == 0u) return false;
+    const double *v = all.bytes;
+    [p.corner removeFromSuperview];
+    p.corner = nil;
+    if (n == 5u) return true;
+    double reach = 0.0;
+    for (NSUInteger i = 5u; i < n; i++) reach = MAX(reach, v[i]);
+    NSRect b = p.clip.bounds;
+    NovaCorner *c = [[NovaCorner alloc] initWithFrame:NSMakeRect(NSMaxX(b) - reach, NSMaxY(b) - reach, reach, reach)];
+    c.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
+    c.color = [NSColor colorWithSRGBRed:v[0] green:v[1] blue:v[2] alpha:v[3]];
+    c.size = v[4];
+    c.marks = [NSData dataWithBytes:v + 5 length:(n - 5u) * sizeof(double)];
+    p.corner = c;
+    [p.clip addSubview:c positioned:NSWindowAbove relativeTo:nil];
+    return true;
+}
+
 // ---- Placing --------------------------------------------------------------------------------
 
 // Rounds `layer` to `r`: the largest radius, on the corners that have one.
@@ -440,6 +488,12 @@ static void place_pages(NSView *root, NSView *metal, NSView *above, const UiSurf
         }
         NSSize size = NSMakeSize(frame.size.width / scale, frame.size.height / scale);
         if (!NSEqualRects(p.clip.frame, clip)) p.clip.frame = clip;
+        if (p.corner) {
+            // From nothing, as before a page is first shown, a view can't keep its distance by itself.
+            NSSize c = p.corner.frame.size;
+            NSPoint at = NSMakePoint(NSWidth(clip) - c.width, NSHeight(clip) - c.height);
+            if (!NSEqualPoints(p.corner.frame.origin, at)) [p.corner setFrameOrigin:at];
+        }
         if (!NSEqualRects(p.pane.frame, frame)) p.pane.frame = frame;
         if (!NSEqualSizes(p.pane.bounds.size, size)) p.pane.boundsSize = size;
         if (!NSEqualRects(p.web.frame, NSMakeRect(0, 0, size.width, size.height))) p.web.frame = NSMakeRect(0, 0, size.width, size.height);
@@ -669,6 +723,7 @@ uint64_t blood_ui_webview_op(uint64_t view, uint32_t op, double arg, const uint8
             p.clip.edges = NSEdgeInsetsMake(e[1], e[0], e[3], e[2]);
             return 1u;
         }
+        case WV_OP_CORNER: return mark_corner(p, s) ? 1u : 0u;
         case WV_OP_USER_AGENT: p.web.customUserAgent = s.length ? s : nil; return 1u;
         case WV_OP_CLOSE:
             [p close];

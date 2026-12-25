@@ -1185,6 +1185,26 @@ static bool apply_view_cursor_update(uint64_t handle) {
     return false;
 }
 
+// Shows the window's own pointer where a hosted view lies over it and leaves the place to it, as a web page
+// does with its edges. macOS asks the view on top for the shape there, and what a page answers to an
+// earlier move can come after ours, so this looks again twice. `turn` ends the looks of an earlier call.
+static void keep_cursor(uint64_t handle) {
+    static uint64_t turn = 0uLL;
+    uint64_t mine = ++turn;
+    (void)apply_view_cursor_update(handle);
+    for (int i = 0; i < 3; i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 60) * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (turn != mine) return;
+            bool here = false;
+            {
+                BORROW_SHELL(s, handle);
+                here = s && !s->pointer_on_sibling && s->window.isKeyWindow;
+            }
+            if (here) (void)apply_view_cursor_update(handle);
+        });
+    }
+}
+
 @interface UiOverlayMetalView : NSView
 @property (nonatomic, assign) uint64_t shellHandle;
 @end
@@ -3042,7 +3062,11 @@ static uint64_t blood_ui_poll_impl(
                             if (!hit_checked && overlay_active) hit_v = shell_hit_view(dst, e.locationInWindow);
                             bool over_overlay = overlay_active && hit_v == dst->overlay_metal_view;
                             if (dst->metal_view && !sibling_drag) {
+                                uint32_t shape = atomic_load_explicit(&dst->cursor_kind, memory_order_acquire);
+                                // Off the page: not with its shape. The next frame may have one of its own.
+                                if (dst->pointer_on_sibling && shape == UI_CURSOR_DEFAULT) [NSCursor.arrowCursor set];
                                 dst->pointer_on_sibling = false;
+                                if (has_sibling && shape != UI_CURSOR_DEFAULT) keep_cursor(dst_handle);
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
                                 inbox_push(dst, (HostEvent){ .kind = 3u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                             }
@@ -4045,7 +4069,7 @@ static void apply_cursor_invalidation(uint64_t host) {
     NSWindow *win = nil;
     NSView *mv = nil;
     NSView *ov = nil;
-    bool wake = false;
+    bool wake = false, hosts = false;
     {
         BORROW_SHELL(s, host);
         if (!s) return;
@@ -4059,10 +4083,12 @@ static void apply_cursor_invalidation(uint64_t host) {
         mv = s->metal_view;
         if (s->overlay_metal_view && !s->overlay_metal_view.isHidden) ov = s->overlay_metal_view;
         wake = !s->headless && win != nil;
+        hosts = !s->pointer_on_sibling && kind != UI_CURSOR_DEFAULT && shell_has_sibling_above_metal(s);
     }
     if (win) {
         if (mv) [win invalidateCursorRectsForView:mv];
         if (ov) [win invalidateCursorRectsForView:ov];
+        if (hosts) keep_cursor(host);
     }
     if (wake) post_wakeup_event();
 }
