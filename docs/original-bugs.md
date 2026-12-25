@@ -142,21 +142,24 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Status:** 82ee984
 
 ### 17. A shell that ended always says "Exited (0)"
-- **Where:** `internal/ui/panes/shell.go:498`; `TerminalConn.ExitCode` in `internal/client/terminal_conn.go:147` knows the code.
-- **What happens:** the chip shows 0 whatever the shell returned.
-- **Fix:** take the code from the connection when it ends.
-- **Status:** open
+- **Where:** `OnExit` in `attachShell`, `internal/ui/panes/shell.go:488` (`exitCode.Set(code)` at `:498`), and the chip at `:660`. The number comes from `ended` in MyGo's `plugins/terminal/terminal.go`, which only asks a program it started itself.
+- **What happens:** a terminal on a `Conn` has no program of its own, so MyGo calls `OnExit(0)` whatever the shell returned, and also when the connection broke.
+- **Fix:** in `OnExit`, ask the connection instead: `conn` in `attachShell` is a `*client.TerminalConn`, whose `ExitCode() (int, bool)` (`internal/client/terminal_conn.go:147`) knows the code. `false` means that no exit was reported: the link broke, and the shell may still run. `-1` means that a signal ended the shell, or that the daemon couldn't read its code (`internal/daemon/runtime/pty/manager.go:989`). The port says "Exited (3)" and "Exited (signal)" in red, and keeps amber for "Exited (0)" and "Disconnected".
+- **Test:** "the bar says how a shell ended" in `app/ui/terminal/terminal_tests.blood`; with a real shell, `app/ui/terminal/live/run.py`.
+- **Status:** 97131c4
 
 ### 18. A flood of output hangs a shell
-- **Where:** `defaultTerminalAckBatch` at `internal/client/terminal_conn.go:23`; the limit at `internal/daemon/server/server.go:60`.
-- **What happens:** the daemon stops at 64 KiB without an acknowledgement, and the client acknowledges only every fourth chunk. A chunk can have over 16 KiB, so both wait for each other for good. Seen by hand: it stalls at 114 KB.
-- **Fix:** acknowledge every chunk, or by bytes.
+- **Where:** `defaultTerminalAckBatch` at `internal/client/terminal_conn.go:23`, used in `Read` at `:192`; the daemon's limits, `PTYWindowMaxChunks` and `PTYWindowMaxBytes`, at `internal/daemon/server/server.go:59`.
+- **What happens:** the daemon stops once 8 chunks or 64 KiB are on their way without an acknowledgement, and the client acknowledges only every fourth chunk. In a flood a chunk can have over 16 KiB, so the daemon stops before the fourth, and both wait for each other for good. Seen by hand: it stalls at 114 KB.
+- **Fix:** acknowledge every chunk (`defaultTerminalAckBatch = 1`), or as soon as half of the window's bytes have come.
+- **Test:** "a flood comes through whole" in `app/nova/headless/drive.py`; through the pane, up to 2,000,000 lines, in `app/ui/terminal/live/run.py`.
 - **Status:** 80dad74
 
 ### 19. A shell keeps the size 120 by 32
-- **Where:** `cmd/nova/gui.go:293`, `:308` and `:316`; `internal/daemon/server/handlers_workspace.go:890`.
-- **What happens:** the client names that size when it attaches, under a viewer name the daemon makes up. The daemon then ignores the sizes sent later under the client's own name.
-- **Fix:** attach without a size and send it separately, or use one viewer name for both.
+- **Where:** the client names that size at `cmd/nova/gui.go:293`, `:308` and `:316`; the daemon makes up a viewer name for the attached stream at `internal/daemon/server/handlers_workspace.go:890`; `applyResize` at `internal/daemon/runtime/pty/manager.go:848`.
+- **What happens:** a shell takes the smallest size of its viewers. The stream is one viewer, "ws-…", with 120 by 32. The sizes sent later come under the client's own name, which is no viewer, so `applyResize` sets nothing and works the size out again from the viewers: 120 by 32.
+- **Fix:** attach without a size and send it on its own right after, as the port does: with no sized viewer, `applyResize` takes what it is told. Two windows on one shell then get the size sent last. To keep the smallest of both, `terminal.attach` has to carry the client's name, and the daemon use that as the viewer's.
+- **Test:** "a new size arrives, before what is typed after it" in `app/nova/headless/drive.py`; "the shell has the size of the pane" and "and follows it" in `app/ui/terminal/live/run.py`.
 - **Status:** 80dad74
 
 ### 20. The pull request and issue panes show a stranger's
