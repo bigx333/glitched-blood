@@ -2,26 +2,44 @@
 
 What of the original's `internal/ui` (without `mobile`) and `cmd/nova/gui.go` has a counterpart here, what is missing or different, how much a user would notice, and which of its tests have no equivalent. Made on 25 December 2026 from the original at `3615bcc` and the port's files as they lay on disk at `6da4f5c`, other agents' uncommitted work included.
 
-Being written at that moment, and so only listed, not judged: the pages for threads, issues, pull requests and automations, Drive, the panes for diffs, files and code, the terminal, the browser, and the rest of Settings.
+Read a second time, function by function, on the same day at `acbad0f`: Settings, Drive, the pages for threads and issues, the panes, the terminal, the composer and Home. Their findings are rows 13 to 22. Not read yet: pull requests and automations, which aren't on `main`, and the browser, whose texts and tests were only compared by the tool.
 
 ## Result
 
-176 Go files, 90,500 lines. Outside the areas being written every file has a counterpart. What is missing:
+176 Go files, 90,500 lines. Every file but `pulls.go` and `automations.go` has a counterpart. What is or was missing:
 
 | | What | A user notices | Original | Whose | Status |
 |---|---|---|---|---|---|
 | 1 | Tooltips never showed, though 146 controls were given one | often | `theme/button.go` and others | `pkg/ui`, `app/theme`, `app/ui/window`; each area for the list below | done in 249c521, e705ba2, c9a0c54; the list in progress |
-| 2 | The mouse pointer never changes its shape: no hand over links and rows, no arrows over the sidebar's edge and the dividers. `Window.set_cursor` exists and nothing calls it. Native text fields have their I-beam | often | `s.Cursor(…)` in 75 places, and MyGo's links and text | `pkg/ui`, then each area | the engine can since e0cdcaa; places in progress, see the list below |
-| 3 | Scroll bars: only the chat, plain text areas, diffs and the terminal draw one. The sidebar, the palette, Settings, pages, dialogs and menus have none | often, with a mouse | `theme/palette.go:723`, MyGo's `ui/scrollbar.go` | `pkg/ui` | done in a953b2c and 6943d55; "always show" waits for `app/nova/desktop` |
+| 2 | The mouse pointer never changes its shape: no hand over links and rows, no arrows over the sidebar's edge and the dividers. `Window.set_cursor` exists and nothing calls it. Native text fields have their I-beam | often | `s.Cursor(…)` in 75 places, and MyGo's links and text | `pkg/ui`, then each area | the engine can since e0cdcaa; most places have one, the list below says which don't |
+| 3 | Scroll bars: only the chat, plain text areas, diffs and the terminal draw one. The sidebar, the palette, Settings, pages, dialogs and menus have none | often, with a mouse | `theme/palette.go:723`, MyGo's `ui/scrollbar.go` | `pkg/ui` | done in a953b2c, 6943d55 and, for "always show", 4c4281d |
 | 4 | When a run failed the chat doesn't say so: no "Thread error" or "Captain failed", no reason, no Retry, Models & Providers or Delete | whenever a run fails | `thread/timeline.go:2317` | `app/ui/thread` | done in 0a01caf |
 | 5 | A window tab has no menu: Pin Tab, Unpin Tab, Duplicate Tab, Close Tab, Close Other Tabs, Reopen Closed Tab. So a tab can't be pinned. `AppState.toggle_pin_tab` and `close_other_tabs` exist and nothing calls them | yes | `shell/tabstrip.go:323` | `app/ui/shell` | done in 41840d4 |
-| 6 | An artifact can't be opened: no preview of a screenshot, no way to a recording or a file. Its row has only Delete | in threads with artifacts | `artifacts/section.go:158`, `open.go` | `app/ui/artifacts` | asked `app/ui/panes` |
+| 6 | An artifact can't be opened: no preview of a screenshot, no way to a recording or a file. Its row has only Delete | in threads with artifacts | `artifacts/section.go:158`, `open.go` | `app/ui/artifacts` | done in 1d6e983: a screenshot shows below its row, the rest opens on the Mac |
 | 7 | Window tabs that don't fit are cut off. The original's strip scrolls sideways | with many tabs | `shell/tabstrip.go:164` | `app/ui/shell` | done in 41840d4 |
 | 8 | Window tabs can't be dragged into another order (`AppState.move_tab` is unused) | yes | `shell/tabstrip.go:303` | `app/ui/shell` | done in 41840d4 |
-| 9 | The keyboard's Back and Forward keys don't step through the threads | rarely | `shell/thread_swipe.go:279` | `pkg/ui` for the keys, then `app/ui/shell` | the keys reach the app since e0cdcaa; the shell's part open |
-| 10 | Opening a file of another machine in the editor should copy its path and say "Remote path copied" | with remote machines | `gui.go:595` | `app/ui/panes` | open |
-| 11 | Without an editor, the message lacks its second line, "Choose one in Settings > General" | rarely | `gui.go:440` | `app/ui/panes` | open |
+| 9 | The keyboard's Back and Forward keys don't step through the threads | rarely | `shell/thread_swipe.go:279` | `pkg/ui` for the keys, then `app/ui/shell` | the keys reach the app since e0cdcaa; the shell's part is written, not committed yet |
+| 10 | Opening a file of another machine in the editor should copy its path and say "Remote path copied" | with remote machines | `gui.go:595` | `app/ui/panes` | done in 1d6e983 |
+| 11 | Without an editor, the message lacks its second line, "Choose one in Settings > General" | rarely | `gui.go:440` | `app/ui/panes` | done in 1d6e983 |
 | 12 | The button that enlarges a diagram isn't called "Expand mermaid diagram" | screen readers only | `mermaid/block.go:252` | `app/richtext` | open |
+| 13 | On Home, threads linked to the draft stay linked after another machine is picked, though they live on the first one and its agent can't reach them. The original drops those that can't be linked there | when linking, then changing the machine | `thread/home.go:364` | `app/ui/composer` | open |
+| 14 | A diagram can be enlarged only in the chat and the panes. In an issue's description and comments, in Drive's files, memory and skills, and in the prompts of Settings its header has no Expand button (`expand: false`) | with diagrams | `pages/pages.go:127` | `app/ui/pages`, `app/ui/drive`, `app/ui/settings` | open; Drive's is being written |
+| 15 | What is copied from Markdown outside the chat arrives as plain text: in issues, Drive, the prompts of Settings and the panes. The original puts the text, HTML and Markdown on the clipboard. `Desk.copy_rich` does it (6e90f84) and only the chat calls it | when pasting into a document | `markdown/view.go` | the same, and `app/ui/panes` | open |
+| 16 | Diffs: Collapse reaches only the files looked at so far. One picked afterwards opens unfolded | with several files | `panes/diffs.go:875` | `app/ui/panes` | open |
+| 17 | Diffs: a double click on the file list's divider doesn't put it back to 220, and the arrow keys don't move it | rarely | `panes/diffs.go:1052` | `app/ui/panes` | open |
+| 18 | Issues, board: a dragged card has no copy under the pointer, only the card it left is dimmed | yes | `pages/issues.go`, MyGo's `Drag` | `app/ui/pages` | open |
+| 19 | Issues, board: a card that Tab reaches out of view isn't scrolled to. The list does it | with the keyboard | MyGo's focus | `app/ui/pages` | open |
+| 20 | A message to a sleeping machine that failed comes back into the composer, but a browser annotation in it shows as the name of its JSON file, with the screenshot beside it, not as a card | rarely | `thread/boat.go:101` | `app/ui/composer` | open |
+| 21 | Usage & cost asks the hub again every five minutes also while the window isn't the active one. The original waits (`AppState.focused` says it, and the sidebar's usage uses it) | no; it costs calls | `pages/settings.go:3079` | `app/ui/settings` | open |
+| 22 | Dropping a folder on the composer says "cannot open" and its path, not that a folder can't be attached | rarely | `thread/composer.go:2318` | `app/ui/composer`, `app/nova/desktop` | open |
+
+Different on purpose, or better than the original, and so no gaps:
+
+- Settings forgets a typed API key or sign-in code as it is sent, also when the hub then refuses it.
+- What failed on the hub is taken back and said: forgetting, restoring and saving memory, a skill's switch and scope, deleting an MCP server. The original leaves it as if it had worked.
+- Drive refuses to upload a file that isn't text. The original spoils it (22 in `docs/original-bugs.md`).
+- A side thread's pane has the whole chat with its composer, not a plain list with a field.
+- The pull request and issue panes say that nothing is linked. The original shows the first of all (20 there).
 
 The original's scroll bar: a thumb 6 wide in the text color at 16%, radius 3, at least 24 long, 2 clear of the track's ends, in a track 12 wide that takes the pointer. It shows while the pointer is over the container or drags the thumb, and for 0.7 s after a scroll, then fades in 0.25 s (at once with reduced motion). While dragged it is 2 wider toward the content. A press beside the thumb goes one page, 90% of the view. It always shows when macOS is set to always show scroll bars, and over the code in the Files pane (`KeepScrollbars`).
 
@@ -60,39 +78,41 @@ A theme button, segment or pill with a `tooltip` shows it once the tooltips are 
 
 ## Mouse pointers
 
-`v.cursor(shape)` gives a node and what is in it a shape, since e0cdcaa. Fields and scroll bars have theirs by themselves. The original sets one at these places (`Cursor(` in `internal/ui`), a hand unless it says otherwise. None had one here when this list was made, on 25 December 2026 at `97cf4fa`; each owner has their lines.
+`v.cursor(shape)` gives a node and what is in it a shape, since e0cdcaa. Fields and scroll bars have theirs by themselves. The original sets one at these places (`Cursor(` in `internal/ui`), a hand unless it says otherwise. "Yes" is how the files lay on disk on 25 December 2026 after `acbad0f`; much of it wasn't committed yet.
 
 | Area | Where, in the original | Has one |
 |---|---|---|
-| Theme | button.go:109, 232; list.go:23; segmented.go:52; surfaces.go:72; action_pill.go:72 | not yet |
-| Shell | shell.go:193 the sidebar's edge (left-right arrows), 587; sidebar.go:517, 889, 1222, 1324, 1786, 2012, 2469, 2584, 2636, 2769, 2824, 2861, 2951; sidebar_usage.go:183; tabstrip.go:247, 493; needs_you_queue.go:149 | not yet |
-| Tile | surface.go:252 and 267, the dividers (up-down and left-right arrows) | not yet |
-| Chat | timeline.go:521, 1737, 2673, 2787, 2963, 3191, 3419; chat_toc.go:372, 489, 544, 564; shell_code_actions.go:56 | not yet |
-| Visuals | table_view.go:90; widget_view.go:577, 599; chrome.go:490; image_view.go:271, 333 | not yet |
-| Composer | composer.go:1891, 1957, 2179, 2212; composer_code_cards.go:221; effort_slider.go:500; home_style.go:71; takeovers.go:285, 546 | not yet |
-| Text | markdown/code.go:281, view.go:1211; mermaid/block.go:251, 261. Selectable text has an I-beam and its links a hand, from MyGo | not yet; `Reader.cursor()` says it, and nobody calls it |
-| Panes | overview.go:319 | not yet |
-| Terminal | MyGo's `plugins/terminal/view.go`, `pointerShape`: I-beam, arrow or what the program asks for | not yet |
-| Browser | floating_browser.go:489 its bar (an open hand), 201 to 208 its edges and corners (arrows in four directions) | not yet |
-| Pages | pages.go:314, 394; threads.go:449, 778, 882; issues.go:737; pulls.go:1338; automations.go:366 | not yet |
-| Drive | memory.go:213; explore.go:320 | not yet |
-| Settings | settings.go:2167; settings_projects.go:346; settings_machines.go:835; settings_account_pool.go:289 | not yet |
+| Theme | button.go:109, 232; list.go:23; segmented.go:52; surfaces.go:72; action_pill.go:72 | yes; a clickable card sets its own |
+| Shell | shell.go:193 the sidebar's edge (left-right arrows), 587; sidebar.go:517, 889, 1222, 1324, 1786, 2012, 2469, 2584, 2636, 2769, 2824, 2861, 2951; sidebar_usage.go:183; tabstrip.go:247, 493; needs_you_queue.go:149 | yes |
+| Tile | surface.go:252 and 267, the dividers (up-down and left-right arrows) | yes |
+| Chat | timeline.go:521, 1737, 2673, 2787, 2963, 3191, 3419; chat_toc.go:372, 489, 544, 564 | yes |
+| Visuals | table_view.go:90; widget_view.go:577, 599; chrome.go:490; image_view.go:271, 333 | yes |
+| Composer | composer.go:1891, 1957, 2179, 2212; composer_code_cards.go:221; effort_slider.go:500; home_style.go:71; takeovers.go:285, 546 | yes |
+| Text | markdown/view.go:1211. Selectable text has an I-beam and its links a hand, from MyGo | **only in the chat.** `v.cursor(r.cursor())` is missing where issues, Drive, Settings and the panes draw a `Reader` |
+| Text | markdown/code.go:281, mermaid/block.go:251, 261, shell_code_actions.go:56: the buttons over code and diagrams (Copy, Expand, Send to terminal) | **no.** `header_button` in `app/richtext/draw/view.blood`; under the chat's I-beam they now get that |
+| Panes | overview.go:319, and the dividers of diffs and tables | yes |
+| Terminal | MyGo's `plugins/terminal/view.go`, `pointerShape`: I-beam, arrow or what the program asks for | yes |
+| Browser | floating_browser.go:489 its bar (an open hand), 201 to 208 its edges and corners (arrows in four directions) | yes |
+| Pages | pages.go:314 the tabs, 394 the filters; threads.go:449 the filters, 778 a thread, 882 the check boxes; issues.go:737 an issue | **no.** `app/ui/pagekit` (bar, row, detail) and the rows in `app/ui/pages`; a card on the board too |
+| Pages | pulls.go:1338; automations.go:366 | not on `main` yet |
+| Drive | memory.go:213; explore.go:320 | yes |
+| Settings | settings.go:2167; settings_projects.go:346; settings_machines.go:835; settings_account_pool.go:289 | yes |
 
 ## What no picture shows
 
-- **Shortcuts:** the list, the default keys, rebinding and what is refused match. The clarify card's letters and digits, ⌘↵ for a permission, ⌘. to stop, Tab and Escape on a suggestion, the arrow keys on a pane's divider and in the image gallery are there. The Back and Forward keys are missing (9).
+- **Shortcuts:** the list, the default keys, rebinding and what is refused match. The clarify card's letters and digits, ⌘↵ for a permission, ⌘. to stop, Tab and Escape on a suggestion, the arrow keys on a pane's divider and in the image gallery are there. The Back and Forward keys: see 9.
 - **Focus:** the palette, renaming, the boat.dev sign-in and a question's dialog take the focus as they open, and a composer when its thread asks. `pkg/ui` keeps Tab inside a dialog. The order of Tab follows the order of the views in both. It was read, not walked through in the running app.
-- **Hover and pressed:** rows, tabs and buttons have both, from `app/theme`. Missing: pointer shapes (2).
-- **Empty and failed states:** all texts are there outside the areas being written, but for the chat's banner (4).
-- **Menus:** threads, Captains, projects, text selections, links and pane tabs have theirs. The window's tabs don't (5).
+- **Hover and pressed:** rows, tabs and buttons have both, from `app/theme`. Pointer shapes: see the list above.
+- **Empty and failed states:** all texts are there, but for pull requests and automations.
+- **Menus:** threads, Captains, projects, text selections, links and pane tabs have theirs. So do the window's tabs since 41840d4.
 - **Animations:** dialogs, popovers, toasts, the working glow, shimmer, the snooze and settle effects and the backgrounds move, and hold still with reduced motion. `GAPS.md` has what differs.
 - **Saved between starts:** the window's place, the sidebar's width and state, its mode, grouping and order, theme and background are saved and read back by `app/nova/desktop` and the hub's preferences, as in the original. Open tabs and drafts aren't saved by either.
 - **Quitting** asks when agents run, with the original's three answers. The dialog lacks the title "Active Agent Runs", which macOS doesn't show in an alert.
 
 ## How far to trust it
 
-- Of the texts the tool lists as missing, every one outside the areas being written was looked at. The numbered rows were each checked in the port's code. Some first findings were wrong: a text put together from parts, and two things the original itself never uses or shows on a desktop.
-- Functions without a namesake, some 1,000, were skimmed by name; `AppState.RemoveThread`, the error banner, the tab strip, dividers and scrolling were read on both sides. A fault in logic whose texts are all in place would only show in the tests or in use.
+- Of the texts the tool lists as missing, every one but those of pull requests, automations and the browser was looked at. The numbered rows were each checked in the port's code. Some first findings were wrong: a text put together from parts, and two things the original itself never uses or shows on a desktop.
+- Functions without a namesake, some 1,000, were skimmed by name; `AppState.RemoveThread`, the error banner, the tab strip, dividers and scrolling were read on both sides. A fault in logic whose texts are all in place would only show in the tests or in use. The areas of the second reading were read whole on both sides, without their styling: conditions, calls, messages, menus, keys and what is saved.
 - Colors, sizes and places are the business of the gallery and its pictures, not of this audit.
 
 ## How to repeat it
@@ -117,7 +137,7 @@ go build -o /tmp/audit-ui ./tools/audit-ui/main.go
 
 | Go file | Here | Missing or different |
 |---|---|---|
-| `gui.go` | app/nova/desktop, app/nova/live, app/ui/window | 10, 11 |
+| `gui.go` | app/nova/desktop, app/nova/live, app/ui/window | – |
 
 ### `internal/ui/shell`
 
@@ -137,7 +157,7 @@ go build -o /tmp/audit-ui ./tools/audit-ui/main.go
 | `sidebar.go` | shell/sidebar, side_list, rows, groups, activity, side_menus | Tooltips |
 | `sidebar_reorder.go` | shell/side_list, state/thread_order | – |
 | `sidebar_usage.go` | shell/side_usage | – |
-| `tabstrip.go` | shell/tabs | 5, 7, 8 |
+| `tabstrip.go` | shell/tabs | – |
 | `thread_swipe*.go` | shell/groups | 9 |
 
 ### `internal/ui/state`
@@ -171,24 +191,24 @@ go build -o /tmp/audit-ui ./tools/audit-ui/main.go
 
 | Go file | Here | Missing or different |
 |---|---|---|
-| `timeline.go` | thread/entries, messages, cards, header, calls, view | 4 |
+| `timeline.go` | thread/entries, messages, cards, header, calls, view | – |
 | `chat_toc.go` | thread/toc | – |
 | `reply_actions.go`, `thread_links.go` | thread/messages, composer/view | Tooltips |
 | `shell_code_actions.go` | app/richtext/draw/view, thread/area | – |
 | `visual_entries.go` | thread/cards, visuals/area | – |
-| `composer.go` | composer/composer, frame, footer, attachments, commands, send | Tooltips. The field for a file's path isn't ported: it shows only where there is no file picker |
+| `composer.go` | composer/composer, frame, footer, attachments, commands, send | 22. Not ported: the field for a file's path, which shows only where there is no file picker, and the panel for environment variables, which nothing in the original opens |
 | `composer_annotations.go` | composer/annotation | – |
 | `composer_code_*.go` | composer/languages, app/richtext/draw/editor | – |
 | `composer_editor.go`, `composer_markdown.go` | app/richtext/draft, draw/editor | – |
 | `composer_images.go` | composer/attachments, state/pictures | – |
-| `context_meter.go`, `ratelimits.go` | composer/context_meter, parts | Tooltips |
+| `context_meter.go`, `ratelimits.go` | composer/context_meter, parts | – |
 | `effort_slider.go`, `haptic_*.go` | composer/slider, window/loop | – |
 | `access_fx.go` | composer/access | In `GAPS.md`: the shake |
-| `home.go`, `home_style.go`, `launch_pickers.go` | composer/home, launch_bar, pickers | Tooltips |
-| `home_suggestions.go` | composer/suggestions | Tooltips |
-| `model_picker.go` | composer/model_picker | Tooltips |
-| `takeovers.go` | composer/requests, request_cards | Tooltips |
-| `boat.go` | composer/parts, state/sandboxes | Tooltips |
+| `home.go`, `home_style.go`, `launch_pickers.go` | composer/home, launch_bar, launch, setup | 13 |
+| `home_suggestions.go` | composer/suggestions | – |
+| `model_picker.go` | composer/model_picker, models | – |
+| `takeovers.go` | composer/requests, request_cards | – |
+| `boat.go` | composer/footer, state/sandboxes | 20 |
 | `nova_tokens.go` | app/theme | – |
 
 ### `internal/ui/theme`, `wind`, `usage`
@@ -218,7 +238,7 @@ go build -o /tmp/audit-ui ./tools/audit-ui/main.go
 | `chart_view.go`, `table_view.go`, `widget_view.go`, `widget_state.go` | visuals/chart, widget_view, state | – |
 | `chrome.go`, `image_view.go` | visuals/view, images | – |
 | `pool.go`, `preview_host.go`, `protocol.go`, `runtime.go`, `theme_bridge.go` | visuals/pages, app/webvisual | – |
-| `artifacts/*.go` | artifacts/section | 6 |
+| `artifacts/*.go` | artifacts/section | – |
 | `tile/surface.go` | tile/view, strip | – |
 | `prcontrols/autopilot.go` | ui/prcontrols | – |
 | `boatauth/challenge.go` | settings/boat | – |
@@ -227,29 +247,41 @@ go build -o /tmp/audit-ui ./tools/audit-ui/main.go
 
 | Go file | Here | Missing or different |
 |---|---|---|
-| `automations.go`, `issues.go`, `pulls.go`, `threads.go` | ui/pages, ui/pagekit | In progress |
-| `drive.go`, `explore.go`, `memory.go` | ui/drive | In progress |
-| `pages.go`, `nova_tokens.go` | ui/pagekit | In progress |
-| `settings.go`, `settings_*.go`, `boat_*.go` | ui/settings | In progress. |
-| `overview.go` | panes/overview | Tooltips |
-| `diffs.go`, `diff_lines.go`, `files.go`, `attachment.go` | panes/diffs, files, ui/code | In progress |
-| `aux_panes.go`, `preview.go` | – | Not begun: setup, subagent and side thread, pull request, issue and Captain issues panes, and the service preview |
-| `shell.go` | ui/terminal | In progress |
-| `agent_browser.go`, `browser_annotate.go`, `floating_browser.go` | ui/browser, app/browse, app/annotate | In progress |
-| `manager.go` | panes/area | In progress |
+| `threads.go` | pages/threads | – |
+| `issues.go` | pages/issues, issues_view, issue_detail, issue_new | 14, 15, 18, 19 |
+| `pulls.go`, `automations.go` | – | Not on `main` yet |
+| `pages.go`, `nova_tokens.go` | ui/pagekit, pages/texts | 14, 15 |
+| `drive.go` | drive/files, files_view, tree | 14, 15 |
+| `memory.go` | drive/memory, memory_view | 14, 15 |
+| `explore.go` | drive/skills, mcp and their views | 14, 15 |
+| `settings.go` | settings/general, appearance, colors, simple, notifications, shortcuts, models, import, instructions, issue_states, usage, chart | 14, 15 in the prompts' previews; 21 |
+| `settings_projects.go` | settings/projects | – |
+| `settings_account_pool.go` | settings/pool | – |
+| `settings_machines_card.go`, `settings_machines.go` | settings/machines, sandboxes | – |
+| `settings_boat.go`, `boat_signin.go`, `boat_oauth_local.go` | settings/boat, loopback | – |
+| `settings_rift.go`, `settings_limits.go`, `settings_style.go` | settings/rift, usage, rows | – |
+| `overview.go` | panes/overview, overview_view | – |
+| `diffs.go`, `diff_lines.go` | panes/diffs, diffs_view, ui/code | 16, 17 |
+| `files.go`, `attachment.go` | panes/files, file, sheet, media | In `GAPS.md`: pictures from the web |
+| `aux_panes.go` | panes/setup, nested, linked, say | 15 |
+| `preview.go` | panes/preview, app/webvisual | – |
+| `shell.go` | ui/terminal | – |
+| `manager.go` | panes/area, view | – |
+| `agent_browser.go`, `browser_annotate.go`, `floating_browser.go` | ui/browser, app/browse, app/annotate | Not read; no text is missing that a user sees |
 
 ## Tests
 
 | Go package | Tests there | Here | Without an equivalent, and why |
 |---|---|---|---|
 | `state` | 151 | 121 | None that matter. A test here often covers several of Go's. Two are about signals and goroutines, which don't exist here |
-| `shell` | 113 | 46 | The tab strip's menu and drag, Back and Forward: not ported (5, 7–9). The Captain dialog's cloud cases, the needs-you ring's order and the tray's menu are ported without a test |
-| `thread` | 264 | 76 with `composer` | The error banner (`TestChatViewActionableErrorBannerRetryModelsAndDelete`): not ported at that moment (4). Ported without a test: the limit banner's cases, retrying downloads of sent images in the chat (tested in `state`), and the timeline's order of runs and notices |
+| `shell` | 113 | 62 | The Captain dialog's cloud cases, the needs-you ring's order and the tray's menu are ported without a test |
+| `thread` | 264 | 49, and 65 in `composer` | Ported without a test: retrying downloads of sent images in the chat (tested in `state`), and the timeline's order of runs and notices |
 | `theme` | 42 | 29 | None. Shaders compile when the gallery is built |
 | `markdown`, `blockedit`, `mermaid` | 157 | 102 in `app/richtext` | Few by name; parsing is compared with MyGo's by its test data. Links, footnotes and tasks are tested there as part of larger tests |
 | `visuals` | 23 | 20 | None. The pool of web views is tested in `app/webvisual` |
 | `tile` | 11 | 13 | None |
 | `usage`, `wind`, `artifacts`, `prcontrols` | 28 | with their packages | None that matter |
-| `panes`, `pages` | 272 | in progress | Not judged. `panes` has 183 tests, most of them for the browser and the overview's pull requests, and is worth going through when they are done |
+| `pages` | 89 | 25 in `pages`, 30 in `drive`, 81 in `settings` | Those of pull requests and automations wait for them. By name the rest have a counterpart or are part of a larger test. |
+| `panes` | 183 | 44 in `panes`, 24 in `terminal`, 21 in `browser`, more in `app/browse` and `app/annotate` | Not compared one by one for the browser. The rest have a counterpart or are part of a larger test |
 
-Nine of the original's test files check "reactive hygiene": that drawing sets no signal, and that an idle window asks for no frames. Drawing can't change the state here. That an idle area asks for no frames is tested for the shell and the browser only, not for the whole window.
+Nine of the original's test files check "reactive hygiene": that drawing sets no signal, and that an idle window asks for no frames. Drawing can't change the state here. That an idle area asks for no frames is tested for the whole window, page by page, in `app/ui/window`.
