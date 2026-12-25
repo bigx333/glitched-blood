@@ -1694,11 +1694,11 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 
 ### 296. Saving a file loses its Finder tags, its access list and the day it was made
 - **Where:** `FS.WriteFile` in `internal/daemon/runtime/workspace/fs.go:525`. A save writes a new file and renames it over the old one, and gives it the owner and the rights of that, but nothing else.
-- **What happens:** with each save in a file tab, Finder's tags and comments, the quarantine mark, attributes of other programs, an access list and the creation date are gone. Saving a skill over its `SKILL.md` does the same.
-- **Fix:** the new file gets them before it takes the old one's place, for a save, a revert, its undoing and a skill. On Linux these are the `user.*` attributes and the POSIX access list. What can't be copied is left out, and the file is saved all the same.
-- **Still lost:** when Revert deletes a new file and Undo makes it again, it has only its text and its rights.
-- **Test:** `app/workspace/attributes_tests.blood`. For Linux there is only a trial by hand, in a container.
-- **Status:** e0fa7bf
+- **What happens:** with each save in a file tab, Finder's tags and comments, the quarantine mark, attributes of other programs, an access list, the creation date and Finder's "hidden" are gone. And the new file takes the access list that its folder hands down: a private `.env` (0600) in a folder with "everyone allow read,file_inherit" is readable for everyone after a save. Saving a skill over its `SKILL.md` does the same.
+- **Fix:** the new file gets them before it takes the old one's place, for a save, a revert, its undoing and a skill. On Linux these are the `user.*` attributes and the POSIX access list. The folder's list is taken off before there is any text in the new file; only a file that wasn't there before gets it. What can't be copied is left out, and the file is saved all the same.
+- **Still lost:** when Revert deletes a new file and Undo makes it again, it has only its text and its rights. If it was for its owner alone, it doesn't get the folder's list.
+- **Test:** `app/workspace/attributes_tests.blood`. For Linux there is only a trial by hand, in a container, of copying; taking the folder's list off is compiled there, but not tried.
+- **Status:** e0fa7bf and 3316d19
 
 ### 300. Option+click in a terminal goes too far over letters with marks
 - **Where:** `newPromptRow` and `promptArrows` in MyGo's `plugins/terminal/prompt.go`; `RowText` in its `internal/vt/terminal.go` gives every code point of a cell.
