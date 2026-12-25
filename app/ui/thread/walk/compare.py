@@ -10,9 +10,9 @@ def read(p):
         if k: out[k].append(l)
     return out
 def item(l):
-    m=re.match(r'^(?:\d+ )?(\w+) "(.*?)"(?: = "(.*?)")?((?: \w+)*) \[(.*)\]$',re.sub(r'^(\d+) (?=\d+ ")','',l)) or re.match(r'^(?:\d+ )?(\w+) "(.*?)"',l)
-    if not m: return ("?",l)
-    return (R.get(m[1],m[1]),m[2])
+    """The role and the name in a line: `12 pop-up button "Region" = …`, or `12 28 "Region" …` in the original's."""
+    m=re.match(r'^(?:\d+ (?=\d+ "|[a-z]))?([\w -]+?) "(.*?)"',l)
+    return (R.get(m[1],m[1]),m[2]) if m else ("?",l)
 a,b=read(sys.argv[1]),read(sys.argv[2])
 for k in ["tab","shift+tab"]:
     x=[item(l)[1] for l in a.get(k,[])];y=[item(l)[1] for l in b.get(k,[])]
