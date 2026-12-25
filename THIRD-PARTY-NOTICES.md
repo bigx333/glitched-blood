@@ -15,7 +15,10 @@ What Glitched Nova (Blood) contains or was ported from. The full license texts a
 | [doublestar](https://github.com/bmatcuk/doublestar) 4 | Behaviour: `app/workspace/glob.blood` | MIT: [doublestar.txt](licenses/doublestar.txt) | 2014 Bob Matcuk |
 | [go-yaml](https://github.com/yaml/go-yaml) 3 | Behaviour: `app/workspace/frontmatter.blood`, `yaml_*.blood` | MIT and Apache 2.0: [yaml.txt](licenses/yaml.txt) | 2006-2011 Kirill Simonov; 2011-2019 Canonical Ltd |
 | [Go](https://go.dev) standard library | Behaviour, tables and error texts, such as URLs, JSON and media types: `app/protocol`, `app/workspace` | BSD 3-Clause: [Go.txt](licenses/Go.txt) | 2009 The Go Authors |
+| [musl](https://musl.libc.org) 1.2.5 | The C library in `novad` for Linux | MIT and others: [musl.txt](licenses/musl.txt) | 2005-2020 Rich Felker and others |
+| [Zig](https://ziglang.org) 0.16 | Parts of the C library and compiler helpers in `novad` for Linux | MIT: [Zig.txt](licenses/Zig.txt) | Zig contributors |
+| [SQLite](https://sqlite.org) 3.53.4 | `app/store/sqlite/vendor`, in `novad` for Linux | Public domain | |
 
-Not included, but used on the machine: [SQLite](https://sqlite.org), in the public domain, as macOS has it; and Apple's system fonts and SF Symbols, which the app draws through the system.
+Not included, but used on the machine: SQLite, as macOS has it; and Apple's system fonts and SF Symbols, which the app draws through the system.
 
 The marks of Claude, OpenAI, Gemini and Grok in `app/theme/icons` belong to their owners. They only show which provider an agent runs on.
