@@ -2,11 +2,11 @@
 
 What of the original's `internal/ui` (without `mobile`) and `cmd/nova/gui.go` has a counterpart here, what is missing or different, how much a user would notice, and which of its tests have no equivalent. Made on 25 December 2026 from the original at `3615bcc` and the port's files as they lay on disk at `6da4f5c`, other agents' uncommitted work included.
 
-Read a second time, function by function, on the same day at `acbad0f`: Settings, Drive, the pages for threads and issues, the panes, the terminal, the composer and Home. Their findings are rows 13 to 22. The browser with the agents' tools (`app/ui/browser`, `app/browse`, `app/browsermcp`, `app/webviews`, `app/annotate`) and the desktop around the window (`app/nova/desktop`) followed at `157ccec`: rows 23 to 30. Not read yet: pull requests and automations, which aren't on `main`.
+Read a second time, function by function, on the same day at `acbad0f`: Settings, Drive, the pages for threads and issues, the panes, the terminal, the composer and Home. Their findings are rows 13 to 22. The browser with the agents' tools (`app/ui/browser`, `app/browse`, `app/browsermcp`, `app/webviews`, `app/annotate`) and the desktop around the window (`app/nova/desktop`) followed at `157ccec`: rows 23 to 30, then pull requests and automations at `c71badc`, where nothing is missing but what 14 and 15 say of all pages. Everything has been read now. The status column says what was committed at `c71badc`; "written" is in the shared checkout, not on `main`.
 
 ## Result
 
-176 Go files, 90,500 lines. Every file but `pulls.go` and `automations.go` has a counterpart. What is or was missing:
+176 Go files, 90,500 lines. Every file has a counterpart. What is or was missing:
 
 | | What | A user notices | Original | Whose | Status |
 |---|---|---|---|---|---|
@@ -21,17 +21,17 @@ Read a second time, function by function, on the same day at `acbad0f`: Settings
 | 9 | The keyboard's Back and Forward keys don't step through the threads | rarely | `shell/thread_swipe.go:279` | `pkg/ui` for the keys, then `app/ui/shell` | done in e0cdcaa and 157ccec |
 | 10 | Opening a file of another machine in the editor should copy its path and say "Remote path copied" | with remote machines | `gui.go:595` | `app/ui/panes` | done in 1d6e983 |
 | 11 | Without an editor, the message lacks its second line, "Choose one in Settings > General" | rarely | `gui.go:440` | `app/ui/panes` | done in 1d6e983 |
-| 12 | The button that enlarges a diagram isn't called "Expand mermaid diagram" | screen readers only | `mermaid/block.go:252` | `app/richtext` | open |
-| 13 | On Home, threads linked to the draft stay linked after another machine is picked, though they live on the first one and its agent can't reach them. The original drops those that can't be linked there | when linking, then changing the machine | `thread/home.go:364` | `app/ui/composer` | open |
-| 14 | A diagram can be enlarged only in the chat and the panes. In an issue's description and comments, in Drive's files, memory and skills, and in the prompts of Settings its header has no Expand button (`expand: false`) | with diagrams | `pages/pages.go:127` | `app/ui/pages`, `app/ui/drive`, `app/ui/settings` | open; Drive's is being written |
-| 15 | What is copied from Markdown outside the chat arrives as plain text: in issues, Drive, the prompts of Settings and the panes. The original puts the text, HTML and Markdown on the clipboard. `Desk.copy_rich` does it (6e90f84) and only the chat calls it | when pasting into a document | `markdown/view.go` | the same, and `app/ui/panes` | open |
-| 16 | Diffs: Collapse reaches only the files looked at so far. One picked afterwards opens unfolded | with several files | `panes/diffs.go:875` | `app/ui/panes` | open |
-| 17 | Diffs: a double click on the file list's divider doesn't put it back to 220, and the arrow keys don't move it | rarely | `panes/diffs.go:1052` | `app/ui/panes` | open |
-| 18 | Issues, board: a dragged card has no copy under the pointer, only the card it left is dimmed | yes | `pages/issues.go`, MyGo's `Drag` | `app/ui/pages` | open |
-| 19 | Issues, board: a card that Tab reaches out of view isn't scrolled to. The list does it | with the keyboard | MyGo's focus | `app/ui/pages` | open |
+| 12 | The button that enlarges a diagram isn't called "Expand mermaid diagram" | screen readers only | `mermaid/block.go:252` | `app/richtext` | written |
+| 13 | On Home, threads linked to the draft stay linked after another machine is picked, though they live on the first one and its agent can't reach them. The original drops those that can't be linked there | when linking, then changing the machine | `thread/home.go:364` | `app/ui/composer` | written |
+| 14 | A diagram can be enlarged only in the chat and the panes. In an issue's description and comments, in Drive's files, memory and skills, and in the prompts of Settings its header has no Expand button (`expand: false`) | with diagrams | `pages/pages.go:127` | `app/ui/pages`, `app/ui/drive`, `app/ui/settings` | open; Drive's, with an event for all of them (`EnlargeDiagram`), is written |
+| 15 | What is copied from Markdown outside the chat arrives as plain text: in issues, Drive, the prompts of Settings and the panes. The original puts the text, HTML and Markdown on the clipboard. `Desk.copy_rich` does it (6e90f84) and only the chat calls it | when pasting into a document | `markdown/view.go` | the same, and `app/ui/panes` | written for Drive and Settings, being written for pages; open for the panes |
+| 16 | Diffs: Collapse reaches only the files looked at so far. One picked afterwards opens unfolded | with several files | `panes/diffs.go:875` | `app/ui/panes` | being written |
+| 17 | Diffs: a double click on the file list's divider doesn't put it back to 220, and the arrow keys don't move it | rarely | `panes/diffs.go:1052` | `app/ui/panes` | being written |
+| 18 | Issues, board: a dragged card has no copy under the pointer, only the card it left is dimmed | yes | `pages/issues.go`, MyGo's `Drag` | `app/ui/pages` | being written |
+| 19 | Issues, board: a card that Tab reaches out of view isn't scrolled to. The list does it | with the keyboard | MyGo's focus | `app/ui/pages` | being written |
 | 20 | A message to a sleeping machine that failed comes back into the composer, but a browser annotation in it shows as the name of its JSON file, with the screenshot beside it, not as a card | rarely | `thread/boat.go:101` | `app/ui/composer` | open |
-| 21 | Usage & cost asks the hub again every five minutes also while the window isn't the active one. The original waits (`AppState.focused` says it, and the sidebar's usage uses it) | no; it costs calls | `pages/settings.go:3079` | `app/ui/settings` | open |
-| 22 | Dropping a folder on the composer says "cannot open" and its path, not that a folder can't be attached | rarely | `thread/composer.go:2318` | `app/ui/composer`, `app/nova/desktop` | open |
+| 21 | Usage & cost asks the hub again every five minutes also while the window isn't the active one. The original waits (`AppState.focused` says it, and the sidebar's usage uses it) | no; it costs calls | `pages/settings.go:3079` | `app/ui/settings` | written |
+| 22 | Dropping a folder on the composer says "cannot open" and its path, not that a folder can't be attached | rarely | `thread/composer.go:2318` | `app/ui/composer`, `app/nova/desktop` | written |
 | 23 | A web page can open a file of this Mac: `window.open("file:///…")` makes a tab that shows it, and the thread's agent can read it there with `browser_snapshot`, though its tools open only http and https. A link to a file doesn't work, WebKit stops it. The original has the same bug (25 in `docs/original-bugs.md`) | no, and that is the trouble | `panes/preview.go:508` | `app/browse` | open |
 | 24 | After a click, typing or choosing, an agent is told of every tab opened meanwhile, with its address, also those of other threads. The original too (26 there) | no | `panes/agent_browser.go:920` | `app/browse` | open |
 | 25 | A page that wants the camera or microphone may ask the user. In the original a web page is refused without a question, as nothing there sets a permission handler | on such pages | MyGo's `permissions.go:38` | `pkg/ui/webview` | open |
@@ -48,6 +48,8 @@ Different on purpose, or better than the original, and so no gaps:
 - Drive refuses to upload a file that isn't text. The original spoils it (22 in `docs/original-bugs.md`).
 - A side thread's pane has the whole chat with its composer, not a plain list with a field.
 - The pull request and issue panes say that nothing is linked. The original shows the first of all (20 there).
+- An automation opened by a link can be closed, and what is edited there stays. The original opens it again with every change of data (30 there).
+- While a pull request is merged, closed or drafted, its buttons wait.
 - Closing the window while agents run asks first, and the window stays when the answer is Cancel. The original asks when the window is gone (27 there).
 - A float's page keeps 6 clear of its left, right and bottom edges, where the float is resized, as a page takes every press on it.
 
@@ -88,25 +90,25 @@ A theme button, segment or pill with a `tooltip` shows it once the tooltips are 
 
 ## Mouse pointers
 
-`v.cursor(shape)` gives a node and what is in it a shape, since e0cdcaa. Fields and scroll bars have theirs by themselves. The original sets one at these places (`Cursor(` in `internal/ui`), a hand unless it says otherwise. "Yes" is how the files lay on disk on 25 December 2026 after `acbad0f`; much of it wasn't committed yet.
+`v.cursor(shape)` gives a node and what is in it a shape, since e0cdcaa. Fields and scroll bars have theirs by themselves. The original sets one at these places (`Cursor(` in `internal/ui`), a hand unless it says otherwise. "Yes" is on `main` at `c71badc`; "written" is in the shared checkout only.
 
 | Area | Where, in the original | Has one |
 |---|---|---|
 | Theme | button.go:109, 232; list.go:23; segmented.go:52; surfaces.go:72; action_pill.go:72 | yes; a clickable card sets its own |
 | Shell | shell.go:193 the sidebar's edge (left-right arrows), 587; sidebar.go:517, 889, 1222, 1324, 1786, 2012, 2469, 2584, 2636, 2769, 2824, 2861, 2951; sidebar_usage.go:183; tabstrip.go:247, 493; needs_you_queue.go:149 | yes |
 | Tile | surface.go:252 and 267, the dividers (up-down and left-right arrows) | yes |
-| Chat | timeline.go:521, 1737, 2673, 2787, 2963, 3191, 3419; chat_toc.go:372, 489, 544, 564 | yes |
-| Visuals | table_view.go:90; widget_view.go:577, 599; chrome.go:490; image_view.go:271, 333 | yes |
-| Composer | composer.go:1891, 1957, 2179, 2212; composer_code_cards.go:221; effort_slider.go:500; home_style.go:71; takeovers.go:285, 546 | yes |
-| Text | markdown/view.go:1211. Selectable text has an I-beam and its links a hand, from MyGo | **only in the chat.** `v.cursor(r.cursor())` is missing where issues, Drive, Settings and the panes draw a `Reader` |
+| Chat | timeline.go:521, 1737, 2673, 2787, 2963, 3191, 3419; chat_toc.go:372, 489, 544, 564 | written |
+| Visuals | table_view.go:90; widget_view.go:577, 599; chrome.go:490; image_view.go:271, 333 | written |
+| Composer | composer.go:1891, 1957, 2179, 2212; composer_code_cards.go:221; effort_slider.go:500; home_style.go:71; takeovers.go:285, 546 | written |
+| Text | markdown/view.go:1211. Selectable text has an I-beam and its links a hand, from MyGo | **no.** `Reader.cursor` exists, and `v.cursor(r.cursor())` is written where the chat, Drive, Settings and the panes draw a `Reader`; the pages' is being written |
 | Text | markdown/code.go:281, mermaid/block.go:251, 261, shell_code_actions.go:56: the buttons over code and diagrams (Copy, Expand, Send to terminal) | **no.** `header_button` in `app/richtext/draw/view.blood`; under the chat's I-beam they now get that |
 | Panes | overview.go:319, and the dividers of diffs and tables | yes |
 | Terminal | MyGo's `plugins/terminal/view.go`, `pointerShape`: I-beam, arrow or what the program asks for | yes |
 | Browser | floating_browser.go:489 its bar (an open hand), 201 to 208 its edges and corners (arrows in four directions) | yes |
-| Pages | pages.go:314 the tabs, 394 the filters; threads.go:449 the filters, 778 a thread, 882 the check boxes; issues.go:737 an issue | **no.** `app/ui/pagekit` (bar, row, detail) and the rows in `app/ui/pages`; a card on the board too |
-| Pages | pulls.go:1338; automations.go:366 | not on `main` yet |
-| Drive | memory.go:213; explore.go:320 | yes |
-| Settings | settings.go:2167; settings_projects.go:346; settings_machines.go:835; settings_account_pool.go:289 | yes |
+| Pages | pages.go:314 the tabs, 394 the filters; threads.go:449 the filters, 778 a thread, 882 the check boxes; issues.go:737 an issue | yes |
+| Pages | pulls.go:1338; automations.go:366 | yes |
+| Drive | memory.go:213; explore.go:320 | written |
+| Settings | settings.go:2167; settings_projects.go:346; settings_machines.go:835; settings_account_pool.go:289 | written |
 
 ## What agents reach through the browser
 
@@ -125,7 +127,7 @@ Read on both sides; the same in both unless a row above says otherwise.
 - **Shortcuts:** the list, the default keys, rebinding and what is refused match. The clarify card's letters and digits, ⌘↵ for a permission, ⌘. to stop, Tab and Escape on a suggestion, the arrow keys on a pane's divider and in the image gallery are there. The Back and Forward keys: see 9.
 - **Focus:** the palette, renaming, the boat.dev sign-in and a question's dialog take the focus as they open, and a composer when its thread asks. `pkg/ui` keeps Tab inside a dialog. The order of Tab follows the order of the views in both. It was read, not walked through in the running app.
 - **Hover and pressed:** rows, tabs and buttons have both, from `app/theme`. Pointer shapes: see the list above.
-- **Empty and failed states:** all texts are there, but for pull requests and automations.
+- **Empty and failed states:** all texts are there.
 - **Menus:** threads, Captains, projects, text selections, links and pane tabs have theirs. So do the window's tabs since 41840d4.
 - **Animations:** dialogs, popovers, toasts, the working glow, shimmer, the snooze and settle effects and the backgrounds move, and hold still with reduced motion. `GAPS.md` has what differs.
 - **Saved between starts:** the window's place, the sidebar's width and state, its mode, grouping and order, theme and background are saved and read back by `app/nova/desktop` and the hub's preferences, as in the original. Open tabs and drafts aren't saved by either. A window that filled the screen: see `GAPS.md`.
@@ -134,7 +136,7 @@ Read on both sides; the same in both unless a row above says otherwise.
 
 ## How far to trust it
 
-- Of the texts the tool lists as missing, every one but those of pull requests and automations was looked at. The numbered rows were each checked in the port's code. Some first findings were wrong: a text put together from parts, and two things the original itself never uses or shows on a desktop.
+- Of the texts the tool lists as missing, every one was looked at. The numbered rows were each checked in the port's code. Some first findings were wrong: a text put together from parts, and two things the original itself never uses or shows on a desktop.
 - Functions without a namesake, some 1,000, were skimmed by name; `AppState.RemoveThread`, the error banner, the tab strip, dividers and scrolling were read on both sides. A fault in logic whose texts are all in place would only show in the tests or in use. What a page can open (23) and where a prompt has the keyboard (26) were tried with small programs without a window; 24, 25 and 27 to 30 were only read. The areas of the second reading were read whole on both sides, without their styling: conditions, calls, messages, menus, keys and what is saved.
 - Colors, sizes and places are the business of the gallery and its pictures, not of this audit.
 
@@ -272,7 +274,7 @@ go build -o /tmp/audit-ui ./tools/audit-ui/main.go
 |---|---|---|
 | `threads.go` | pages/threads | – |
 | `issues.go` | pages/issues, issues_view, issue_detail, issue_new | 14, 15, 18, 19 |
-| `pulls.go`, `automations.go` | – | Not on `main` yet |
+| `pulls.go`, `automations.go` | pages/pulls, pulls_view, pull_detail, automations, automations_view | 14, 15 |
 | `pages.go`, `nova_tokens.go` | ui/pagekit, pages/texts | 14, 15 |
 | `drive.go` | drive/files, files_view, tree | 14, 15 |
 | `memory.go` | drive/memory, memory_view | 14, 15 |
@@ -304,7 +306,7 @@ go build -o /tmp/audit-ui ./tools/audit-ui/main.go
 | `visuals` | 23 | 20 | None. The pool of web views is tested in `app/webvisual` |
 | `tile` | 11 | 13 | None |
 | `usage`, `wind`, `artifacts`, `prcontrols` | 28 | with their packages | None that matter |
-| `pages` | 89 | 25 in `pages`, 30 in `drive`, 81 in `settings` | Those of pull requests and automations wait for them. By name the rest have a counterpart or are part of a larger test. |
+| `pages` | 89 | 47 in `pages`, 30 in `drive`, 81 in `settings` | By name they have a counterpart or are part of a larger test |
 | `panes` | 183 | 44 in `panes`, 24 in `terminal`, 21 in `browser`, more in `app/browse` and `app/annotate` | Not compared one by one for the browser. The rest have a counterpart or are part of a larger test |
 
 Nine of the original's test files check "reactive hygiene": that drawing sets no signal, and that an idle window asks for no frames. Drawing can't change the state here. That an idle area asks for no frames is tested for the whole window, page by page, in `app/ui/window`.
