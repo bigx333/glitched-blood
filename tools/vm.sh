@@ -25,6 +25,8 @@ in_vm() {
   /usr/bin/ssh -F /dev/null -o HostKeyAlias=$vm -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$k/known_hosts -o LogLevel=ERROR \
     -o IdentityAgent=none -o IdentitiesOnly=yes -o ConnectTimeout=8 -o ControlMaster=auto -o ControlPath=$k/ssh -o ControlPersist=120 -i $k/key "admin@$ip" "$@"
 }
+# Our container of the Linux tests, if one runs. Never both at once: the user is at this Mac. No engine, no container.
+container() { /usr/bin/perl -e 'alarm 5; exec @ARGV' docker ps --filter name=^nova-port- --format '{{.Names}}' 2>/dev/null | head -1 || true; }
 running() { "$tart" list --source local --format json | /usr/bin/python3 -I -c "import json,sys; sys.exit(not any(m['Name']=='$vm' and m['State']=='running' for m in json.load(sys.stdin)))"; }
 holds() { [ "$(cat $v/lock/area 2>/dev/null)" = "$1" ] || die "take the desktop first: tools/vm.sh take $1"; touch $v/lock/area; }
 cmd=${1:-}; [ -n "$cmd" ] || { sed -n '2,17p' "$0" >&2; exit 2; }; shift
@@ -35,6 +37,9 @@ case "$cmd" in
   start)
     [ -f $k/key ] || waits=no # Without the key nobody can see whether its desktop is up.
     if ! running; then
+      # Its pieces take a few minutes. It isn't ours to stop: its owner does that.
+      for i in $(seq 120); do c=$(container); [ -n "$c" ] || break; [ "$i" != 1 ] || echo "vm: waiting for the container $c" >&2; sleep 5; done
+      [ -z "$c" ] || die "the container $c still runs after ten minutes; ask its owner"
       mkdir -p $v
       # In a session of its own, so that it doesn't end with the shell of whoever started it.
       echo "== $(date '+%F %T') started" >> $v/run.log
