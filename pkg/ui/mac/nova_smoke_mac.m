@@ -774,6 +774,48 @@ static bool check_typed(void) {
     return true;
 }
 
+// Rows that a scroll area has out of view: VoiceOver can ask for one, and the pointer doesn't find it under
+// what it is hidden by.
+static bool check_reveal(void) {
+    uint64_t host = open_hidden(200, 200);
+    CHECK(host != 0u, "open");
+    static const char text[] = "HeadRow";
+    UiA11yNode n[3] = { { .id = 20, .w = 100, .h = 40, .label_len = 4, .role = UI_A11Y_ROLE_BUTTON },
+                        { .id = 21, .y = 40, .w = 100, .h = 100, .role = UI_A11Y_ROLE_SCROLL_VIEW },
+                        { .id = 22, .parent = 21, .y = -40, .w = 100, .h = 40, .label_at = 4, .label_len = 3, .role = UI_A11Y_ROLE_LIST_ITEM } };
+    CHECK(blood_ui_a11y_update(host, n, 3, NULL, 0, (const uint8_t *)text, sizeof(text) - 1, 0, 0) == 1u, "update");
+    id head = nil, area = nil;
+    for (id c in metal_view_of(host).accessibilityChildren) {
+        if ([[c accessibilityRole] isEqualToString:NSAccessibilityButtonRole]) head = c;
+        if ([[c accessibilityRole] isEqualToString:NSAccessibilityScrollAreaRole]) area = c;
+    }
+    CHECK(head && [[area accessibilityChildren] count] == 1, "elements");
+    id row = [area accessibilityChildren][0];
+    NSRect at = [row accessibilityFrame];
+    CHECK(NSEqualRects(at, [head accessibilityFrame]), "the row lies under the head");
+    NSPoint p = NSMakePoint(NSMidX(at), NSMidY(at));
+    CHECK([area accessibilityHitTest:p] == nil && [head accessibilityHitTest:p] == head, "hit");
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CHECK([[row accessibilityActionNames] containsObject:@"AXScrollToVisible"] && [[row accessibilityActionNames] containsObject:NSAccessibilityPressAction], "actions");
+    drain(host);
+    [row accessibilityPerformAction:@"AXScrollToVisible"];
+    [row accessibilityPerformAction:NSAccessibilityPressAction];
+#pragma clang diagnostic pop
+    HostEvent evs[8];
+    uint64_t got = blood_ui_poll(host, 20, evs, 8);
+    int step = 0;
+    for (uint64_t i = 0; i < got; i++) {
+        if (evs[i].kind != UI_EV_A11Y_ACTION || evs[i].a != 22) continue;
+        if (step == 0 && evs[i].mods == UI_A11Y_ACT_REVEAL) step = 1;
+        else if (step == 1 && evs[i].mods == UI_A11Y_ACT_PRESS) step = 2;
+    }
+    CHECK(step == 2, "asked: %d", step);
+    blood_ui_close(host);
+    printf("reveal=ok ");
+    return true;
+}
+
 // A text field of the app's own, as VoiceOver asks for it: byte places become UTF-16 ones.
 static bool check_own_text(void) {
     uint64_t host = open_hidden(200, 100);
@@ -1283,7 +1325,7 @@ int main(int argc, char **argv) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         if (argc == 2 && strcmp(argv[1], "--secure-exit") == 0) return secure_exit();
-        if (argc == 2 && strcmp(argv[1], "--roles") == 0) return check_own_text() ? 0 : 1;
+        if (argc == 2 && strcmp(argv[1], "--roles") == 0) return check_own_text() && check_reveal() ? 0 : 1;
         if (argc == 2 && strcmp(argv[1], "--typed") == 0) return check_typed() && check_page_keys() ? 0 : 1;
         if (argc >= 2 && strcmp(argv[1], "--sheet") == 0) return sheet_real() ? 0 : 1;
         if (argc >= 2 && strcmp(argv[1], "--fullscreen") == 0) return fullscreen_real() ? 0 : 1;
@@ -1310,6 +1352,7 @@ int main(int argc, char **argv) {
         ok = check_app(argv[0]) && ok;
         ok = check_secure() && ok;
         ok = check_own_text() && ok;
+        ok = check_reveal() && ok;
         ok = check_typed() && ok;
         ok = check_page_keys() && ok;
         ok = check_cover() && ok;

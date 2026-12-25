@@ -314,7 +314,32 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     return YES;
 }
 
+// VoiceOver asks for what its cursor goes to and is out of view. AppKit has only the older form of this action,
+// and with it the others have to be named here too.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-implementations"
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static NSString *const kScrollToVisible = @"AXScrollToVisible";
+
+- (NSArray *)accessibilityActionNames {
+    NSMutableArray *names = [NSMutableArray arrayWithObjects:NSAccessibilityPressAction, kScrollToVisible, nil];
+    if (as_steps(self.asBits)) [names addObjectsFromArray:@[ NSAccessibilityIncrementAction, NSAccessibilityDecrementAction ]];
+    return names;
+}
+
+- (NSString *)accessibilityActionDescription:(NSString *)action { return NSAccessibilityActionDescription(action); }
+
+- (void)accessibilityPerformAction:(NSString *)action {
+    if ([action isEqualToString:kScrollToVisible]) [self.store emitAction:UI_A11Y_ACT_REVEAL nodeId:self.nodeId];
+    else if ([action isEqualToString:NSAccessibilityPressAction]) [self accessibilityPerformPress];
+    else if ([action isEqualToString:NSAccessibilityIncrementAction]) [self accessibilityPerformIncrement];
+    else if ([action isEqualToString:NSAccessibilityDecrementAction]) [self accessibilityPerformDecrement];
+}
+#pragma clang diagnostic pop
+
 - (id)accessibilityHitTest:(NSPoint)point {
+    // What is scrolled out of view lies under other things.
+    if ((self.roleRaw == UI_A11Y_ROLE_SCROLL_VIEW || self.roleRaw == UI_A11Y_ROLE_LIST) && !NSPointInRect(point, [self accessibilityFrame])) return nil;
     NSArray<UiA11yElement *> *kids = self.childList;
     for (NSInteger i = (NSInteger)kids.count - 1; i >= 0; i--) {
         UiA11yElement *child = kids[(NSUInteger)i];
