@@ -136,7 +136,7 @@ def approve_by_keyboard_after_restart(j):
 def answer_a_question(j):
     t = j.thread("[clarify] Paint it")
     j.shows("Which color?")
-    j.check("Confirm waits for a choice", not j.ui.has("button:Confirm"))
+    j.check("Confirm waits for a choice", "disabled" in j.ui.one("button:Confirm").flags)
     j.ui.press("button:Blue")
     j.ui.press("button:Confirm")
     j.shows("Blue", called="the choice reaches the agent")

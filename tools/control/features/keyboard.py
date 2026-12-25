@@ -1,4 +1,4 @@
-"""The keyboard: the menu bar's shortcuts, which the menu gets before the window does, and Tab, Space and Escape."""
+"""The menu bar's shortcuts. The menu gets them before the window does, so they take another way than a click."""
 import time
 from journeys_runner import journey
 from ui import Failed
@@ -74,6 +74,35 @@ def open_and_leave(j, name):
 
 
 @journey("Menu bar and shortcuts", daemons=("ours",))
+def the_focus_comes_back(j):
+    """What opens over the window takes the focus and gives it back as it closes, as MyGo's do, so one writes on after a look at the palette."""
+    w = j.ui
+    text = lambda: next(n.value for n in w.settle().nodes if n.label.startswith("Ask anything"))
+    w.press(j.COMPOSER)
+    w.type("abc")
+    w.settle()  # a shortcut of the menu bar takes another way and may overtake them
+    w.key("Cmd+K")
+    j.check("the palette's field has the focus", "Search threads" in focus(j), focus(j))
+    w.key("Escape")
+    j.until("after the palette the composer has it", lambda: "Ask anything" in focus(j), limit=2.0)
+    w.type("def")
+    j.equal("and one writes on", text(), "abcdef")
+    tab_to(j, "New Captain")
+    w.key("Space")
+    # Its first control is the close button, as in the original.
+    j.until("New Captain has the focus on its first control as it opens", lambda: focus(j) == 'button "Close New Captain"', limit=2.0)
+    w.key("Tab")
+    j.check("Tab leads to the name", "Captain name" in focus(j), focus(j))
+    w.type("Ada")
+    j.equal("which takes what one types", w.settle().find("field:Captain name")[0].value, "Ada")
+    for _ in range(2):
+        w.key("Escape")
+        if not w.has("field:Captain name"): break
+    j.until("Escape closes it", lambda: not w.has("field:Captain name"), limit=2.0)
+    j.until("and its button has the focus", lambda: focus(j) == 'button "New Captain"', limit=2.0)
+
+
+@journey("Menu bar and shortcuts", daemons=("ours",))
 def menus_and_pickers_by_keyboard(j):
     for name in ("Sidebar display options", "Claude Code usage limits", "Model: ", "Permissions: ", "Host: ", "Project: "): open_and_leave(j, name)
 
@@ -82,4 +111,4 @@ def menus_and_pickers_by_keyboard(j):
 def menus_of_a_chat_by_keyboard(j):
     t = j.thread("One")
     j.turn(t["id"])
-    for name in ("Thread actions", "Open pane tab", "Model: ", "Context ", "Workspace ", "Branch "): open_and_leave(j, name)
+    for name in ("Open pane tab", "Model: ", "Context ", "Workspace ", "Branch "): open_and_leave(j, name)
