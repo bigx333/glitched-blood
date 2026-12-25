@@ -659,6 +659,22 @@ func init() {
 		})
 	}
 
+	// Agents may name their calls alike in every process, and the fakes do.
+	for _, p := range providers {
+		add("bugs/283-calls-named-alike-"+p.id, func(w *World) {
+			d := w.Daemon("data")
+			ids := map[string]string{}
+			for _, title := range []string{"first", "second"} {
+				ids[title] = providerThread(d, p.id, p.model, title, nil).Str("id")
+				say(d, ids[title], "[tool] "+title)
+			}
+			for _, title := range []string{"first", "second"} {
+				m := messages(d, ids[title], title+" in the end")
+				d.Full().CallAs(title+" in the end", "thread.readToolOutput", M{"threadId": ids[title], "itemId": m.Str("turnItems.0.id")})
+			}
+		})
+	}
+
 	add("bugs/122-comment-on-a-file", func(w *World) {
 		d := w.Daemon("data")
 		dir, p := repoProject(w, d, "alpha")

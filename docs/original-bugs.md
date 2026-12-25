@@ -1566,6 +1566,14 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Test:** "anchors name headings as GitHub does" in `app/richtext/view/markdown_tests.blood`.
 - **Status:** 1307edd
 
+### 283. A tool call in one thread takes the place of another thread's
+- **Where:** `internal/daemon/orchestrator/engine.go` stores a call under the agent's own name for it (`ID: tc.ItemID`), and `UpsertTurnItem` in `internal/daemon/store/threads.go:2241` updates the row with that ID, whichever thread it belongs to.
+- **What happens:** names are only unique within one process of an agent. If a second thread's agent uses a name again, its call overwrites the first thread's: that chat then shows the other's command and output, and the second shows none. The same for the same thread after a restart, whose new calls appear in the old place, and for imported sessions.
+- **Fix:** the hub gives every call an ID of its own, and keeps the agent's name in `toolCallId`. The live output, the row and the journal go by the hub's. A name that is used again in a later turn is another call. A row of another thread is never changed; trying to is an error in the daemon's log. Calls stored before keep their IDs. An imported call gets a new ID if its name is taken.
+- **Repeat:** in the test bench, let the fake agent run a command in two threads.
+- **Test:** `app/orchestrator/call_ids_tests.blood`; "turn items: one is never replaced by another thread's" in `app/store/turn_items_tests.blood`; "daemon: imported sessions keep their calls, though others have the same names" in `app/server/repeat_tests.blood`; `bugs/283-calls-named-alike-codex`, `-claude` and `-antigravity` in `conformance`.
+- **Status:** fixed in `app/orchestrator`, `app/store` and `app/server`
+
 ### 300. Option+click in a terminal goes too far over letters with marks
 - **Where:** `newPromptRow` and `promptArrows` in MyGo's `plugins/terminal/prompt.go`; `RowText` in its `internal/vt/terminal.go` gives every code point of a cell.
 - **What happens:** it sends an arrow key for each code point, but `/bin/sh` moves over a letter and its marks, or a joiner, in one step. A click left of such a letter lands a place too far left for each mark between. Plain zsh counts code points, unless it has `COMBINING_CHARS` set, as macOS's `/etc/zshrc` does.

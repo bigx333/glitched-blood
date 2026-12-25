@@ -47,6 +47,7 @@ The port fixes bugs of the original, which `docs/original-bugs.md` numbers. The 
 - `step` is a step's key, `database` or `files`. `at` leads to the value, in the database from the table on. Without `at` the entry is the whole answer.
 - `original` and `port` are both sides in full. One that is left out has no such key. For a list of another length, give the whole list.
 - `wording` with a reason takes the place of `bug` where the port only says the same in other words.
+- A tool call has an ID of the hub's own in the port, with the agent's name for it beside it (bug 283). The harness writes that name for the ID, so this needs no entries. That rows, events and journals agree on the ID is tested in `app/orchestrator/call_ids_tests.blood`.
 - There are no wildcards. `<loose>` and `<unstable>` are refused unless the original's side has them in the same place.
 
 The original is compared with the goldens alone, anything else with the goldens and all entries. `check` tells them apart by itself and says which it did. An entry whose bug, step or original value no longer exists stops every `check`. Where the port gives the original's answer although an entry expects another, the entry fails and says so.

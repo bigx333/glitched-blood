@@ -43,6 +43,7 @@ func (w *World) Finish() *Transcript {
 		}
 	}
 	t := &Transcript{Scenario: w.Name, Databases: map[string][]any{}, Files: map[string]string{}}
+	w.nameCalls()
 	for _, s := range w.steps {
 		w.norm.learn(s.Result, s.Key)
 	}
@@ -443,4 +444,45 @@ func Execute(path string, list []Statement) error {
 		}
 	}
 	return nil
+}
+
+// nameCalls has a tool call go by the agent's name for it, as in the original. The port gives it an ID
+// of its own and keeps that name beside it (original bug 283).
+func (w *World) nameCalls() {
+	name := func(id, call any) {
+		i, _ := id.(string)
+		c, _ := call.(string)
+		if strings.HasPrefix(i, "ti_") && c != "" && w.norm.replace[i] == "" {
+			w.norm.replace[i] = c
+			w.norm.dirty = true
+		}
+	}
+	var walk func(v any)
+	walk = func(v any) {
+		switch t := v.(type) {
+		case map[string]any:
+			name(t["id"], t["toolCallId"])
+			name(t["itemId"], t["toolCallId"])
+			for _, e := range t {
+				walk(e)
+			}
+		case []any:
+			for _, e := range t {
+				walk(e)
+			}
+		case string:
+			if j := parseJSONText(t); j != nil {
+				walk(j)
+			}
+		}
+	}
+	for _, s := range w.steps {
+		walk(s.Result)
+	}
+	for _, d := range w.daemons {
+		tables, _ := readDatabase(filepath.Join(d.DataDir, "nova.sqlite"))
+		for _, r := range tables["turn_items"] {
+			name(r["id"], r["tool_call_id"])
+		}
+	}
 }
