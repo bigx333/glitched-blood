@@ -6,6 +6,7 @@ import ui
 ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
 BIN = os.environ.get("NOVA_CONTROL_BIN") or os.path.join(ROOT, "build/control")
 FAKES = ["claude", "codex", "agy", "gh", "tailscale", "ssh", "caffeinate", "mcp-fake"]
+RESTLESS = "nova: the window's loop doesn't rest:"  # app/ui/window/restless.blood
 # Would open something on the user's screen. They only write down what they were asked.
 RECORDED = ["open", "osascript", "code", "cursor", "zed", "subl", "say", "afplay"]
 REAL_HOME = os.path.expanduser("~" + os.environ.get("SUDO_USER", os.environ.get("USER", "")))
@@ -121,6 +122,11 @@ class Run:
 
     def tail(self, log, n=30):
         try: return "\n".join(open(f"{self.dir}/{log}", errors="replace").read().splitlines()[-n:])
+        except FileNotFoundError: return ""
+
+    def restless(self):
+        """What the app said of a loop that turns for nothing (app/ui/window/restless.blood), which takes a whole core."""
+        try: return "\n".join(l for l in open(f"{self.dir}/gui.log", errors="replace").read().splitlines() if RESTLESS in l)
         except FileNotFoundError: return ""
 
     def start_daemon(self, limit=20):

@@ -89,6 +89,10 @@ class App:
 
     def stop(self): run("for s in TERM KILL; do for p in $(pgrep -f 't/control/Glitched'); do kill -$s $p; done; sleep 1; done; [ -f site.pid ] && kill $(cat site.pid); true")
 
+    def restless(self):
+        """What the app said of a loop that turns for nothing (app/ui/window/restless.blood), which takes a whole core."""
+        return run("grep \"the window's loop doesn't rest\" app.log").strip()
+
     def alive(self, pid=None): return run(f"kill -0 {pid or self.pid} 2>/dev/null && echo yes").strip() == "yes"
 
     # The window

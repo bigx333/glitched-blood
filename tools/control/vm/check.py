@@ -887,6 +887,8 @@ def main():
                 where = [f for f in traceback.extract_tb(e.__traceback__) if f.filename.endswith("check.py")][-1]
                 if not a.alive(): a.say("THE APP HAS ENDED: " + (run("grep -A12 -m1 'trap\\|panic' app.log") or run("tail -5 app.log")).strip()[:1500])
                 a.check(f"line {where.lineno}, {where.line}", False, e)
+            restless = a.restless()
+            if restless: a.check("the window's loop rests", False, restless)
             if a.bad: bad[name] = a.bad
             print(f"   {a.good} ok, {len(a.bad)} wrong, {time.time() - t:.0f} s", flush=True)
         App(pictures).stop()

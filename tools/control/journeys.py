@@ -159,6 +159,8 @@ def play(name, daemon, keep, stamp, compare):
         try:
             pid = r.state.get("gui_pid")
             if gui and pid and not runs.alive(pid, r.data): error = (error + "\n" if error else "") + "the app is no longer running:\n" + r.tail("gui.log", 15)
+            restless = r.restless() if gui and r.state else ""
+            if restless: j.results.append(("the window's loop rests", False, restless))
             if r.state: r.cleanup(keep)
         except Exception as e: error += f"\ncleanup: {e}"
     return {"name": name, "area": area, "daemon": daemon, "needs": needs, "checks": j.results, "error": error, "seconds": round(time.time() - began, 1), "evidence": r.state.get("evidence", "")}

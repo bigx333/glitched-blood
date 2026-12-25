@@ -65,7 +65,7 @@ def stop_a_turn(j):
     j.turn(t["id"], "interrupted")              # what the database says
 ```
 
-`j.check(what, ok, seen)` records and goes on. `j.until(what, ask)` waits for the database. `j.drawn(...)` looks at the picture itself: the tree can be right while the text isn't drawn. Failures leave a picture, the tree and the logs in `/tmp/nova-evidence`.
+`j.check(what, ok, seen)` records and goes on. `j.until(what, ask)` waits for the database. `j.drawn(...)` looks at the picture itself: the tree can be right while the text isn't drawn. Failures leave a picture, the tree and the logs in `/tmp/nova-evidence`. A journey also fails when the app says in its log that the window's loop doesn't rest (`app/ui/window/restless.blood`): something is due that nobody hears of, and the app takes a whole core.
 
 ## What this can't show
 
