@@ -269,7 +269,7 @@ def comments(a):
 
     def gone(how, text):
         time.sleep(0.5)
-        if not a.check(f"{how}, and the app goes on", a.alive() and not a.has(text) and not a.find("Review comment", "")): raise Missing(how)
+        if not a.check(f"{how}, and the app goes on", a.alive() and not a.has(text) and not a.find("Review comment", "TextField", exact=True)): raise Missing(how)
 
     for layout in ("Split", "Unified"):
         a.click(layout, role="", exact=True)
@@ -293,7 +293,7 @@ def comments(a):
     write("by Return")
     a.key("Return")
     time.sleep(1)
-    a.check("Return sends it, it stays under its line, and the app goes on", a.alive() and a.has("by Return") and not a.find("Review comment", ""))
+    a.check("Return sends it, it stays under its line, and the app goes on", a.alive() and a.has("by Return") and not a.find("Review comment", "TextField", exact=True))
 
 
 @part
