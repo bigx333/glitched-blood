@@ -940,14 +940,63 @@ static bool check_own_text(void) {
     return true;
 }
 
-// nova_smoke --table SECONDS: a window with that table, for another program to ask about.
+// A tree: an open folder with a file in it, a closed folder and a file. The level is in `pad`, whether it opens in
+// the role's level.
+#define TREE_NODE(ID, PARENT, AS, LEVEL, OPENS, FLAGS) { .id = ID, .parent = PARENT, .w = 100, .h = 20, .label_len = 7, .role = UI_A11Y_ROLE_GROUP, .flags = FLAGS, .reserved = (AS##u << 8) | (OPENS##u << 13), .pad = LEVEL }
+#define TREE_NODES TREE_NODE(30, 0, 23, 0, 0, 0), TREE_NODE(31, 30, 24, 1, 1, UI_A11Y_FLAG_EXPANDED), TREE_NODE(32, 30, 24, 2, 0, UI_A11Y_FLAG_SELECTED), \
+                   TREE_NODE(33, 30, 24, 1, 1, 0), TREE_NODE(34, 30, 24, 1, 0, 0)
+
+// Whether opening or closing `row` sends the focus to node `id` and then the arrow `key`; with a `key` of 0, nothing.
+static bool sends(uint64_t host, id row, BOOL open, int32_t id, int32_t key) {
+    drain(host);
+    [row setAccessibilityDisclosed:open];
+    HostEvent evs[8];
+    uint64_t n = blood_ui_poll(host, 20, evs, 8);
+    int step = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        if (evs[i].kind == UI_EV_A11Y_ACTION) step = step == 0 && evs[i].mods == UI_A11Y_ACT_FOCUS && evs[i].a == id ? 1 : 9;
+        else if (evs[i].kind == 7u) step = step == 1 && evs[i].a == key ? 2 : 9;
+    }
+    return step == (key ? 2 : 0);
+}
+
+static bool check_tree(void) {
+    uint64_t host = open_hidden(200, 200);
+    CHECK(host != 0u, "open");
+    static const char text[] = "Message";
+    UiA11yNode t[] = { TREE_NODES };
+    CHECK(blood_ui_a11y_update(host, t, 5, NULL, 0, (const uint8_t *)text, sizeof(text) - 1, 0, 0) == 1u, "update");
+    id tree = nil;
+    for (id c in metal_view_of(host).accessibilityChildren) if ([[c accessibilityRole] isEqualToString:NSAccessibilityOutlineRole]) tree = c;
+    NSArray *rows = [tree accessibilityRows];
+    CHECK(rows.count == 4, "rows: %lu", (unsigned long)rows.count);
+    id folder = rows[0], inner = rows[1], closed = rows[2], file = rows[3];
+    for (id r in rows) CHECK([[r accessibilityRole] isEqualToString:NSAccessibilityRowRole] && [[r accessibilitySubrole] isEqualToString:NSAccessibilityOutlineRowSubrole], "role");
+    CHECK([folder accessibilityDisclosureLevel] == 0 && [inner accessibilityDisclosureLevel] == 1 && [file accessibilityDisclosureLevel] == 0, "levels");
+    CHECK([folder isAccessibilityDisclosed] && ![inner isAccessibilityDisclosed] && ![closed isAccessibilityDisclosed], "open");
+    CHECK([inner accessibilityDisclosedByRow] == folder && [closed accessibilityDisclosedByRow] == nil, "in what");
+    CHECK([[folder accessibilityDisclosedRows] isEqual:@[ inner ]] && [[closed accessibilityDisclosedRows] count] == 0, "what is in it");
+    CHECK([[tree accessibilitySelectedRows] isEqual:@[ inner ]] && [closed accessibilityIndex] == 2, "chosen");
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CHECK([folder accessibilityIsAttributeSettable:@"AXDisclosing"] && [closed accessibilityIsAttributeSettable:@"AXDisclosing"] && ![file accessibilityIsAttributeSettable:@"AXDisclosing"], "who opens");
+    CHECK([[closed accessibilityAttributeNames] containsObject:@"AXDisclosureLevel"] && [[inner accessibilityAttributeValue:@"AXDisclosureLevel"] isEqual:@1], "older names");
+#pragma clang diagnostic pop
+    CHECK(sends(host, closed, YES, 33, 0xF703) && sends(host, folder, NO, 31, 0xF702), "the arrows");
+    CHECK(sends(host, folder, YES, 31, 0) && sends(host, closed, NO, 33, 0) && sends(host, file, YES, 34, 0), "nothing to do");
+    blood_ui_close(host);
+    printf("tree=ok ");
+    return true;
+}
+
+// nova_smoke --table SECONDS: a window with that table and that tree, for another program to ask about.
 static bool show_table(int secs) {
     uint64_t host = blood_ui_open(300, 200, (const uint8_t *)"nova-table", 10, UI_WINDOW_STANDARD);
     CHECK(host != 0u, "open");
     static const char text[] = "Message";
     UiA11yNode t[] = { AS_NODE(20, 0, 19, 0), AS_NODE(21, 20, 20, 0), AS_NODE(22, 21, 22, 0), AS_NODE(23, 21, 22, 2),
-                       AS_NODE(24, 20, 20, 0), AS_NODE(25, 24, 21, 0), AS_NODE(26, 24, 21, 0), AS_NODE(27, 0, 18, 0) };
-    CHECK(blood_ui_a11y_update(host, t, 8, NULL, 0, (const uint8_t *)text, sizeof(text) - 1, 0, 0) == 1u, "update");
+                       AS_NODE(24, 20, 20, 0), AS_NODE(25, 24, 21, 0), AS_NODE(26, 24, 21, 0), AS_NODE(27, 0, 18, 0), TREE_NODES };
+    CHECK(blood_ui_a11y_update(host, t, 13, NULL, 0, (const uint8_t *)text, sizeof(text) - 1, 0, 0) == 1u, "update");
     HostEvent evs[32];
     for (int i = 0; i < secs * 20; i++) (void)blood_ui_poll(host, 50, evs, 32);
     blood_ui_close(host);
@@ -1393,7 +1442,7 @@ int main(int argc, char **argv) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         if (argc == 2 && strcmp(argv[1], "--secure-exit") == 0) return secure_exit();
-        if (argc == 2 && strcmp(argv[1], "--roles") == 0) return check_own_text() && check_reveal() ? 0 : 1;
+        if (argc == 2 && strcmp(argv[1], "--roles") == 0) return check_own_text() && check_tree() && check_reveal() ? 0 : 1;
         if (argc == 2 && strcmp(argv[1], "--typed") == 0) return check_typed() && check_page_keys() ? 0 : 1;
         if (argc >= 2 && strcmp(argv[1], "--sheet") == 0) return sheet_real() ? 0 : 1;
         if (argc >= 2 && strcmp(argv[1], "--fullscreen") == 0) return fullscreen_real() ? 0 : 1;
@@ -1421,6 +1470,7 @@ int main(int argc, char **argv) {
         ok = check_app(argv[0]) && ok;
         ok = check_secure() && ok;
         ok = check_own_text() && ok;
+        ok = check_tree() && ok;
         ok = check_reveal() && ok;
         ok = check_typed() && ok;
         ok = check_page_keys() && ok;

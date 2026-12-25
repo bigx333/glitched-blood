@@ -125,6 +125,12 @@ static bool as_cell(uint32_t bits) { return UI_A11Y_AS(bits) == AS_CELL || UI_A1
     }
 }
 
+// AppKit goes by the setter alone: a file in a tree doesn't open.
+- (BOOL)accessibilityIsAttributeSettable:(NSAccessibilityAttributeName)name {
+    if ([name isEqualToString:@"AXDisclosing"]) return self.opens;
+    return [super accessibilityIsAttributeSettable:name];
+}
+
 - (id)accessibilityAttributeValue:(NSAccessibilityAttributeName)name {
     if (UI_A11Y_AS(self.asBits) == AS_TREE_ITEM) {
         if ([name isEqualToString:@"AXDisclosing"]) return @(self.isAccessibilityDisclosed);
