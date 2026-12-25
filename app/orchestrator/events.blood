@@ -74,11 +74,13 @@ priv fn redacted(ev: nova.provider.AgentEvent, secrets: Map<str, str>) -> nova.p
         .TextDelta(d) => .TextDelta(nova.provider.TextDelta { delta: nova.secrets.redact(d.delta, secrets), ..d.clone() }),
         .ReasoningDelta(d) => .ReasoningDelta(nova.provider.TextDelta { delta: nova.secrets.redact(d.delta, secrets), ..d.clone() }),
         .ToolCallUpdate(t) => .ToolCallUpdate(nova.provider.ToolCallUpdate {
-            title: nova.secrets.redact(t.title, secrets), input_summary: nova.secrets.redact(t.input_summary, secrets), input_json: nova.secrets.redact(t.input_json, secrets),
-            output_preview: nova.secrets.redact(t.output_preview, secrets), error: nova.secrets.redact(t.error, secrets), ..t.clone()
+            title: nova.secrets.redact_cut(t.title, secrets), input_summary: nova.secrets.redact_cut(t.input_summary, secrets), input_json: nova.secrets.redact_json(t.input_json, secrets),
+            output_preview: nova.secrets.redact_cut(t.output_preview, secrets), error: nova.secrets.redact_cut(t.error, secrets), ..t.clone()
         }),
         .CommandOutputChunk(o) => .CommandOutputChunk(nova.provider.CommandOutputChunk { chunk: nova.secrets.redact(o.chunk, secrets), ..o.clone() }),
-        .Error(e) => .Error(nova.provider.ErrorEvent { message: nova.secrets.redact(e.message, secrets), ..e.clone() }),
+        // The driver keeps the request as it was made: what the user allows is what runs.
+        .RuntimeRequest(q) => .RuntimeRequest(redacted_request(q, secrets)),
+        .Error(e) => .Error(nova.provider.ErrorEvent { message: nova.secrets.redact(e.message, secrets), stderr: nova.secrets.redact(e.stderr, secrets), ..e.clone() }),
         .TurnCompleted(t) => .TurnCompleted(nova.provider.TurnCompleted { error: nova.secrets.redact(t.error, secrets), ..t.clone() }),
         .PromptSuggestion(p) => .PromptSuggestion(nova.provider.PromptSuggestion { text: nova.secrets.redact(p.text, secrets), ..p.clone() }),
         same => same.clone(),
@@ -86,21 +88,48 @@ priv fn redacted(ev: nova.provider.AgentEvent, secrets: Map<str, str>) -> nova.p
     out
 }
 
+/// A question or a permission without the secrets in its texts, its command and its choices.
+priv fn redacted_request(q: nova.protocol.RuntimeRequest, secrets: Map<str, str>) -> nova.protocol.RuntimeRequest {
+    if secrets.is_empty() { return q.clone() }
+    nova.protocol.decode<nova.protocol.RuntimeRequest>(nova.secrets.redact_json(nova.protocol.encode(q), secrets)) ?? nova.protocol.RuntimeRequest {
+        title: "", description: "", command: "", target_path: "", questions: [], ..q.clone()
+    }
+}
+
+priv fn journal_event(place: Place, ev: nova.provider.AgentEvent, at: nova.protocol.Time) needs { Deps } {
+    let _ = try nova.store.RunJournal.append(place.thread_id, nova.store.JournalEntry {
+        kind: nova.store.JOURNAL_EVENT, run_id: place.run_id.clone(), payload: .Some(nova.protocol.RawJson.parse(ev.json()) ?? nova.protocol.RawJson.none()), timestamp: at,
+    })
+}
+
+/// Journals a piece of text as it was shown. The provider's own pieces, put together, have the secrets.
+priv fn journal_piece(place: Place, ev: nova.provider.AgentEvent, shown: str, at: nova.protocol.Time) needs { Deps } {
+    let event: nova.provider.Event = match ev.event {
+        .TextDelta(d) => .TextDelta(nova.provider.TextDelta { delta: shown.clone(), ..d.clone() }),
+        .ReasoningDelta(d) => .ReasoningDelta(nova.provider.TextDelta { delta: shown.clone(), ..d.clone() }),
+        same => same.clone(),
+    }
+    journal_event(place, nova.provider.AgentEvent { raw: nova.protocol.RawJson.none(), event, ..ev.clone() }, at)
+}
+
 priv fn handle_report(c: Core, sid: u64, given: nova.provider.AgentEvent) needs { Deps } {
     let .Some(place) = place_of(c, sid) else { return }
     let at = if given.timestamp.is_zero() { nova.store.now() } else { given.timestamp }
     let secrets = nova.secrets.Vault.redact_values(place.thread_id)
     let ev = redacted(given, secrets)
-    if !(ev.event is .CommandOutputChunk(_) | .Heartbeat(_)) {
-        let _ = try nova.store.RunJournal.append(place.thread_id, nova.store.JournalEntry {
-            kind: nova.store.JOURNAL_EVENT, run_id: place.run_id.clone(), payload: .Some(nova.protocol.RawJson.parse(ev.json()) ?? nova.protocol.RawJson.none()), timestamp: at,
-        })
-    }
+    let hides_pieces = !secrets.is_empty() && ev.event is .TextDelta(_) | .ReasoningDelta(_)
+    if !hides_pieces && !(ev.event is .CommandOutputChunk(_) | .Heartbeat(_)) { journal_event(place, ev, at) }
     match ev.event {
         .SessionStarted(x) => session_started(c, sid, place, x.provider_session_id, at),
         .TurnStarted(x) => turn_started(c, sid, place, x.turn_id, at),
-        .TextDelta(d) => add_text(c, sid, d, false, secrets, at),
-        .ReasoningDelta(d) => add_text(c, sid, d, true, secrets, at),
+        .TextDelta(d) => {
+            let shown = add_text(c, sid, d, false, secrets, at)
+            if hides_pieces { journal_piece(place, ev, shown, at) }
+        },
+        .ReasoningDelta(d) => {
+            let shown = add_text(c, sid, d, true, secrets, at)
+            if hides_pieces { journal_piece(place, ev, shown, at) }
+        },
         .ToolCallUpdate(t) => update_item(c, sid, t, secrets, at),
         .CommandOutputChunk(o) => add_command_output(c, sid, place, o, secrets, at),
         .RuntimeRequest(r) => take_request(c, sid, place, r, at),
@@ -166,8 +195,8 @@ priv fn show_redacted(mut held: str, more: str, secrets: Map<str, str>, done: bo
     shown
 }
 
-/// More of the answer, or of the reasoning.
-priv fn add_text(c: Core, sid: u64, d: nova.provider.TextDelta, reasoning: bool, secrets: Map<str, str>, at: nova.protocol.Time) needs { Deps } {
+/// More of the answer, or of the reasoning. Gives what could be shown of it.
+priv fn add_text(c: Core, sid: u64, d: nova.provider.TextDelta, reasoning: bool, secrets: Map<str, str>, at: nova.protocol.Time) -> str needs { Deps } {
     open_follow_up(c, sid)
     note_provider_message(c, sid, d.message_id, secrets)
     if !d.delta.is_empty() { split_below_card(c, sid, secrets) }
@@ -188,19 +217,20 @@ priv fn add_text(c: Core, sid: u64, d: nova.provider.TextDelta, reasoning: bool,
         let s = if flush { st.sessions[i].clone() } else { without_text(st.sessions[i]) }
         .Some((s, flush))
     }
-    let .Some((s, flush)) = now else { return }
+    let .Some((s, flush)) = now else { return shown }
     if flush && !s.message_id.is_empty() {
         save_output(s, s.message_id, "streaming", nova.secrets.redact(s.text, secrets), nova.secrets.redact(s.reasoning, secrets), .None)
     }
-    if shown.is_empty() && !d.done { return }
+    if shown.is_empty() && !d.done { return shown }
     let delta = nova.protocol.DeltaEvent { kind: .TextDelta, thread_id: s.thread_id.clone(), run_id: s.run_id.clone(), timestamp: at }
     if reasoning {
         delta.kind = .ReasoningDelta
-        delta.reasoning = .Some(nova.protocol.ReasoningDelta { message_id: s.message_id.clone(), index: d.index, delta: shown, done: d.done })
+        delta.reasoning = .Some(nova.protocol.ReasoningDelta { message_id: s.message_id.clone(), index: d.index, delta: shown.clone(), done: d.done })
     } else {
-        delta.text = .Some(nova.protocol.TextDelta { message_id: s.message_id.clone(), index: d.index, delta: shown, done: d.done })
+        delta.text = .Some(nova.protocol.TextDelta { message_id: s.message_id.clone(), index: d.index, delta: shown.clone(), done: d.done })
     }
     send_delta(delta)
+    shown
 }
 
 /// Enough of the session to name where output goes.
@@ -216,6 +246,7 @@ priv fn update_item(c: Core, sid: u64, t: nova.provider.ToolCallUpdate, secrets:
     note_provider_message(c, sid, t.message_id, secrets)
     let known = c.state.with { mut st => match session_index(st, sid) { .Some(i) => item_index(st.sessions[i], t.item_id).is_some(), .None => true } }
     if !known { split_below_card(c, sid, secrets) }
+    if t.phase is .Done | .Failed { end_held_output(c, sid, t.item_id, secrets, at) }
     let changed = c.state.with { mut st =>
         let .Some(i) = session_index(st, sid) else { return Option<nova.protocol.TurnItem>.None }
         confirm_resume(mut st.sessions[i])
@@ -285,8 +316,29 @@ priv fn last_bytes(s: str, max: u64) -> str {
     tail.to_owned()
 }
 
-/// Output of a running command goes to the journal and to whoever watches, never to the database.
-priv fn add_command_output(c: Core, sid: u64, place: Place, o: nova.provider.CommandOutputChunk, secrets: Map<str, str>, at: nova.protocol.Time) needs { Deps } {
+/// Output of a running command. Its end may be the start of a secret, and then waits for the next piece.
+priv fn add_command_output(c: Core, sid: u64, place: Place, given: nova.provider.CommandOutputChunk, secrets: Map<str, str>, at: nova.protocol.Time) needs { Deps } {
+    let o = given.clone()
+    c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return }
+        let held = st.sessions[i].output_held.remove(o.item_id) ?? ""
+        o.offset = std.num.max<i64>(o.offset - held.len().to_i64(), 0)
+        o.chunk = show_redacted(mut held, o.chunk, secrets, o.finished)
+        if !held.is_empty() { st.sessions[i].output_held.insert(o.item_id.clone(), held) }
+    }
+    if !o.chunk.is_empty() || o.finished || given.chunk.is_empty() { put_command_output(c, sid, place, o, secrets, at) }
+}
+
+/// Shows what was held back of a command's output, which is over.
+priv fn end_held_output(c: Core, sid: u64, item_id: str, secrets: Map<str, str>, at: nova.protocol.Time) needs { Deps } {
+    let held = c.state.with { mut st => match session_index(st, sid) { .Some(i) => st.sessions[i].output_held.remove(item_id) ?? "", .None => "" } }
+    if held.is_empty() { return }
+    let .Some(place) = place_of(c, sid) else { return }
+    put_command_output(c, sid, place, nova.provider.CommandOutputChunk { item_id: item_id.clone(), tool_call_id: item_id.clone(), stream: "combined", chunk: held }, secrets, at)
+}
+
+/// Output goes to the journal and to whoever watches, never to the database.
+priv fn put_command_output(c: Core, sid: u64, place: Place, o: nova.provider.CommandOutputChunk, secrets: Map<str, str>, at: nova.protocol.Time) needs { Deps } {
     let span = nova.store.JournalSpan {}
     if !o.chunk.is_empty() { span = (try nova.store.append_tool_output(place.thread_id, place.run_id, o.item_id, o.stream, o.chunk)).ok() ?? span }
     c.state.with { mut st =>
