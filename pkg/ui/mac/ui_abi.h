@@ -84,6 +84,9 @@ void       ui_mac_a11y_sync_cursor_rects(UiMacA11y *a);
 void      *ui_mac_a11y_root_children(UiMacA11y *a);
 void      *ui_mac_a11y_focused_element(UiMacA11y *a);
 void      *ui_mac_a11y_hit_test(UiMacA11y *a, float screen_x, float screen_y);
+#ifdef __OBJC__
+NSString  *ui_mac_a11y_own_text(id element, NSRange *selected); // a11y_text_mac.inc; nil if it has none of its own
+#endif
 uint64_t   ui_mac_a11y_node_count(UiMacA11y *a);
 void       ui_mac_a11y_detach(UiMacA11y *a);
 void       ui_mac_a11y_destroy(UiMacA11y *a);

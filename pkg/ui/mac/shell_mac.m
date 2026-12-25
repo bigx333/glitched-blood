@@ -1215,6 +1215,7 @@ static inline const UiOverlayRect *shell_overlay_rects_locked(const MacShell *s)
 
 #include "surface_order_mac.inc"
 #include "secure_mac.inc"
+#include "ime_text_mac.inc"
 #include "resize_mac.inc"
 
 static bool shell_overlay_has_hits(MacShell *s) {
@@ -1644,11 +1645,13 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
     return [super accessibilityHitTest:point];
 }
 
+// (The methods below ask ime_text_mac.inc first.)
 // --- NSTextInputClient (CJK / dead-key IME; queries read committed s->ime_cursor snapshot) ---
 - (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
-    (void)replacementRange;
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return;
+    HostEvent range;
+    bool ranged = ime_range_event(s, replacementRange, &range);
     NSString *str = plain_string_from_ime(string);
     uint8_t utf8[UI_IME_BUF_CAP];
     size_t raw_len = nsstring_to_utf8(str, utf8, UI_IME_BUF_CAP - 1u);
@@ -1672,7 +1675,7 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
     if (raw_len > 0u) {
         uint32_t queued = ui_ime_commit_queue_push(&s->ime_commits, utf8, raw_len);
         if (queued > 0u) {
-            uint32_t want = need_clear ? 2u : 1u;
+            uint32_t want = (need_clear ? 2u : 1u) + (ranged ? 1u : 0u);
             while (inbox_free_locked(s) < want) {
                 if (!ui_inbox_evict_one(s->inbox, INBOX_CAP, s->inbox_head, &s->inbox_tail)) break;
             }
@@ -1685,6 +1688,8 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
                     need_clear = false;
                     pushed = true;
                 }
+                // Both in one go, so that nothing comes between them.
+                if (ranged && inbox_free_locked(s) >= 2u) pushed = inbox_push_locked(s, range) || pushed;
                 if (inbox_push_locked(s, (HostEvent){
                     .kind = UI_EV_COMMIT,
                     .mods = (composed ? UI_COMMIT_COMPOSED : 0u) | (repeat ? UI_MOD_REPEAT : 0u),
@@ -1723,9 +1728,10 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
 }
 
 - (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
-    (void)replacementRange;
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return;
+    HostEvent range;
+    bool ranged = ime_range_event(s, replacementRange, &range);
     NSString *str = plain_string_from_ime(string);
     uint8_t utf8[UI_IME_BUF_CAP];
     uint32_t copy_len = (uint32_t)nsstring_to_utf8(str, utf8, UI_IME_BUF_CAP - 1u);
@@ -1752,6 +1758,7 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
     if (inbox_tail_is_preedit_clear_locked(s)) {
         s->inbox_tail = (s->inbox_tail + INBOX_CAP - 1u) % INBOX_CAP;
     }
+    if (ranged && copy_len > 0u && inbox_free_locked(s) >= 2u) (void)inbox_push_locked(s, range);
     bool pushed = inbox_push_locked(s, (HostEvent){
         .kind = UI_EV_PREEDIT,
         .mods = copy_len,
@@ -1796,6 +1803,11 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
     snapshot_ime_preedit(s, &snap);
     if (!snap.cursor.active && snap.len == 0u) return NSMakeRange(NSNotFound, 0);
     NSUInteger anchor = snap.cursor.active ? (NSUInteger)snap.cursor.sel_start : 0u;
+    NSRange own, composed;
+    if (ime_document(s, &snap, &own, &composed)) {
+        if (snap.len == 0u) return own;
+        anchor = composed.location;
+    }
     if (snap.len > 0u) {
         NSUInteger s16 = utf8_byte_offset_to_utf16(snap.bytes, snap.len, snap.sel_start);
         NSUInteger e16 = utf8_byte_offset_to_utf16(snap.bytes, snap.len, snap.sel_end);
@@ -1811,6 +1823,8 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
     ImePreeditSnap snap;
     snapshot_ime_preedit(s, &snap);
     if (snap.len == 0u) return NSMakeRange(NSNotFound, 0);
+    NSRange own, composed;
+    if (ime_document(s, &snap, &own, &composed)) return composed;
     NSUInteger anchor = snap.cursor.active ? (NSUInteger)snap.cursor.sel_start : 0u;
     return NSMakeRange(anchor, utf8_byte_offset_to_utf16(snap.bytes, snap.len, snap.len));
 }
@@ -1830,6 +1844,16 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
     if (!s || range.location == NSNotFound || shell_is_secret(s)) return nil;
     ImePreeditSnap snap;
     snapshot_ime_preedit(s, &snap);
+    NSRange own, composed;
+    NSString *text = ime_document(s, &snap, &own, &composed);
+    if (text) {
+        if (range.location > text.length) return nil;
+        // Whole letters: what the input method asks for may begin or end inside one.
+        NSRange some = NSMakeRange(range.location, MIN(range.length, text.length - range.location));
+        if (some.length > 0u) some = [text rangeOfComposedCharacterSequencesForRange:some];
+        if (actualRange) *actualRange = some;
+        return [[NSAttributedString alloc] initWithString:[text substringWithRange:some]];
+    }
     if (snap.len == 0u) return nil;
     NSUInteger anchor = snap.cursor.active ? (NSUInteger)snap.cursor.sel_start : 0u;
     NSRange inter = NSIntersectionRange(range, NSMakeRange(anchor, utf8_byte_offset_to_utf16(snap.bytes, snap.len, snap.len)));

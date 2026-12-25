@@ -206,6 +206,8 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 ### ui: text the app edits itself, for screen readers
 
 - New: `ui/text_input.blood` (`View.text_input`), `ui/text_input_tests.blood`, `ui/mac/a11y_text_mac.inc`.
+- New: `ui/mac/ime_text_mac.inc`, `ui/input_text_tests.blood`. With `replaces`, input methods read the field's text too, from what the host has for screen readers, and name a range of it to replace: `UI_EV_SELECT_TEXT` comes as `Input.SelectText` and `InputKind.SelectText` right before the text (`insertText:`, `setMarkedText:`, `selectedRange`, `markedRange` and `attributedSubstringForProposedRange:` in `ui/mac/shell_mac.m`). Upstream tells them only what is being composed. Its own fields stay so.
+- `InputEvent.tabbed` and `by_keys` say of `Focus` how it came: set in `try_sync_input_focus` in `ui/step.blood`.
 - Hook: `Mark.input` in `ui/view.blood` and `ui/slab/memo.blood`; `Sem.text` and the role in `ui/a11y.blood`, which travels in `A11yNode.reserved` with the selection in `pos_in_set` and `set_size`; the element's role, selection and notification in `ui/mac/a11y_mac.m`.
 
 ### ui: the weight of a font file (macOS)

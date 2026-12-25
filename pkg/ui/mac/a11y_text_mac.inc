@@ -2,6 +2,7 @@
 // ui/text_input.blood). Included by a11y_mac.m in UiA11yElement's implementation.
 #define UI_A11Y_OWN_TEXT  1u // In UiA11yNode.reserved: pos_in_set and set_size are the selection, in bytes.
 #define UI_A11Y_MULTILINE 2u
+#define UI_A11Y_REPLACES  4u // Input methods read and replace it (ime_text_mac.inc).
 
 // The place in UTF-16 of the byte `at` of the value.
 - (NSUInteger)textPlace:(uint32_t)at {

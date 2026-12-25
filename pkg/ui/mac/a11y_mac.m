@@ -991,3 +991,11 @@ void ui_mac_a11y_destroy(UiMacA11y *a) {
     free(a->cursor_rects);
     free(a);
 }
+
+NSString *ui_mac_a11y_own_text(id element, NSRange *selected) {
+    if (![element isKindOfClass:[UiA11yElement class]]) return nil;
+    UiA11yElement *el = element;
+    if ((el.textBits & UI_A11Y_REPLACES) == 0u || (el.flagsRaw & (UI_A11Y_FLAG_SECURE | UI_A11Y_FLAG_READ_ONLY)) != 0u) return nil;
+    *selected = [el ownSelection];
+    return el.valueText ?: @"";
+}

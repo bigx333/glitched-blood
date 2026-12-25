@@ -897,7 +897,27 @@ static bool check_own_text(void) {
     CHECK(r.location == 2 && r.length == 3 && [[el accessibilitySelectedText] isEqualToString:@" \U0001F600"], "selection %lu, %lu", r.location, r.length);
     CHECK([[el accessibilityStringForRange:NSMakeRange(6, 99)] isEqualToString:@"you"], "string for range");
     CHECK([el accessibilityLineForIndex:7] == 1 && NSEqualRanges([el accessibilityRangeForLine:1], NSMakeRange(6, 3)), "lines");
-    // A node that says what it is: a heading's value is its level, a tab's whether it's chosen.
+    // To an input method, once the app takes what it replaces: it reads all of it, and names a range before its text.
+    NSView<NSTextInputClient> *view = (NSView<NSTextInputClient> *)metal_view_of(host);
+    CHECK(view.selectedRange.location == NSNotFound && [view attributedSubstringForProposedRange:NSMakeRange(0, 9) actualRange:NULL] == nil, "told without being asked to");
+    n.reserved = 7;
+    CHECK(blood_ui_a11y_update(host, &n, 1, NULL, 0, (const uint8_t *)text, sizeof(text) - 1, 7, 1) == 1u, "update");
+    UiImeCursor caret = { .w = 1, .h = 16, .sel_start = 3, .sel_end = 8, .active = 1 };
+    CHECK(blood_ui_set_ime_cursor(host, &caret, 1) == 1u, "caret");
+    NSRange got;
+    CHECK(NSEqualRanges(view.selectedRange, NSMakeRange(2, 3)) && [[view attributedSubstringForProposedRange:NSMakeRange(4, 99) actualRange:&got].string isEqualToString:@"\U0001F600\nyou"] && got.location == 3, "read");
+    drain(host);
+    [view insertText:@"e" replacementRange:NSMakeRange(1, 1)];
+    [view insertText:@"x" replacementRange:NSMakeRange(2, 3)];
+    [view insertText:@"y" replacementRange:NSMakeRange(7, 9)];
+    HostEvent said[8];
+    uint64_t heard = blood_ui_poll(host, 20, said, 8);
+    CHECK(heard >= 4 && said[0].kind == UI_EV_SELECT_TEXT && said[0].a == 1 && said[0].b == 3 && said[1].kind == UI_EV_COMMIT && said[2].kind == UI_EV_COMMIT && said[3].kind == UI_EV_COMMIT, "a range before its text: %llu", heard);
+    [view setMarkedText:@"yo" selectedRange:NSMakeRange(2, 0) replacementRange:NSMakeRange(6, 3)];
+    heard = blood_ui_poll(host, 20, said, 8);
+    CHECK(heard >= 2 && said[0].kind == UI_EV_SELECT_TEXT && said[0].a == 9 && said[0].b == 12 && said[1].kind == UI_EV_PREEDIT, "a range before what is composed: %llu", heard);
+    [view unmarkText];
+    // A node that says what it is: a heading\'s value is its level, a tab's whether it's chosen.
     UiA11yNode as[2] = { { .id = 8, .w = 100, .h = 20, .label_len = 7, .role = UI_A11Y_ROLE_LABEL, .reserved = (3u << 8) | (2u << 13) },
                          { .id = 9, .w = 100, .h = 20, .label_len = 7, .role = UI_A11Y_ROLE_BUTTON, .flags = UI_A11Y_FLAG_SELECTED, .reserved = 4u << 8 } };
     CHECK(blood_ui_a11y_update(host, as, 2, NULL, 0, (const uint8_t *)text, sizeof(text) - 1, 0, 0) == 1u, "update");

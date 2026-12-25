@@ -67,6 +67,9 @@
 // macOS applicationShouldHandleReopen:hasVisibleWindows:; mods bit 0 and a are 1 when visible
 // windows exist, 0 otherwise. Matches ui.EV_REOPEN in pkg/ui/host/abi.blood.
 #define UI_EV_REOPEN      19u
+// The input method means bytes a to b of the focused element's own text (View.text_input), which the text that comes
+// right after replaces (Glitched Nova addition, see pkg/UPSTREAM.md).
+#define UI_EV_SELECT_TEXT 20u
 // UI_EV_COMMIT mods bit: set when active marked/preedit text preceded the commit.
 // UI_MOD_REPEAT (16u, disjoint from UI_COMMIT_COMPOSED) is set instead when an uncomposed
 // commit came from OS key auto-repeat; the two flags are never combined.
