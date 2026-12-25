@@ -27,8 +27,8 @@ in_vm() {
 }
 # Our container of the Linux tests, if one runs. Never both at once: the user is at this Mac. No engine, no container.
 container() { /usr/bin/perl -e 'alarm 5; exec @ARGV' docker ps --filter name=^nova-port- --format '{{.Names}}' 2>/dev/null | head -1 || true; }
-# Whether somebody builds: a release build of the app takes 18 GB, and the VM 8.
-builds() { local p; p=$(readlink /tmp/nova-port/slots/build 2>/dev/null) && kill -0 "$p" 2>/dev/null; }
+# Whether somebody builds: a release build of the app takes 18 GB, and the VM 8. tools/control/vm/alone.sh keeps them away.
+builds() { local p; p=$(readlink /tmp/nova-port/slots/build 2>/dev/null) && [ "$p" != "${NOVA_BUILD_TURN:-}" ] && kill -0 "$p" 2>/dev/null; }
 running() { "$tart" list --source local --format json | /usr/bin/python3 -I -c "import json,sys; sys.exit(not any(m['Name']=='$vm' and m['State']=='running' for m in json.load(sys.stdin)))"; }
 holds() { [ "$(cat $v/lock/area 2>/dev/null)" = "$1" ] || die "take the desktop first: tools/vm.sh take $1"; touch $v/lock/area; }
 cmd=${1:-}; [ -n "$cmd" ] || { sed -n '2,17p' "$0" >&2; exit 2; }; shift
