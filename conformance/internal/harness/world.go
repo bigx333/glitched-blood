@@ -5,7 +5,10 @@ package harness
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -759,6 +762,17 @@ func (d *Daemon) Full() *Conn { return d.conn("full", d.full) }
 
 // Agent returns the shared connection with the agent token.
 func (d *Daemon) Agent() *Conn { return d.conn("agent", d.agent) }
+
+// AgentOf connects with the agents' token and the proof, made with key, that
+// the agent works in a thread. `nova mcp` sends the same. The original doesn't
+// know the header.
+func (d *Daemon) AgentOf(thread, key string) *Conn {
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write([]byte("nova agent thread:" + thread))
+	h := http.Header{"Authorization": {"Bearer " + d.agent}, "X-Nova-Agent-Thread": {thread + ":" + hex.EncodeToString(mac.Sum(nil))}}
+	c, _ := d.DialWith("/ws", h, nil)
+	return c
+}
 
 // Call is Full().Call.
 func (d *Daemon) Call(method string, params any) *Res { return d.Full().Call(method, params) }

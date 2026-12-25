@@ -55,6 +55,21 @@ func init() {
 		m.ToolAs("from the supervised thread", "automation_trigger", M{"id": own.Str("id")})
 		_ = m.Close()
 		d.WaitQuiet()
+		// Agents that prove which thread they work in, as `nova mcp` does.
+		free := providerThread(d, "claude", "sonnet", "May do all", M{"projectId": p.Str("id"), "worktreeMode": "checkout", "permissionMode": "full_access"}).Str("id")
+		for _, who := range []struct{ name, thread, key string }{
+			{"of the supervised thread", t.Str("id"), d.Token(false)}, {"of the full_access thread", free, d.Token(false)}, {"with a forged proof", free, d.Token(true)},
+		} {
+			a := d.AgentOf(who.thread, who.key)
+			r := a.CallAs(who.name, "automation.create", job("Agent "+who.name, full))
+			a.CallAs(who.name+", its own mode", "automation.create", job("Mild agent "+who.name, M{"permissionMode": "supervised"}))
+			if r.Err() == "" {
+				ran("the run of the agent "+who.name, a.CallAs(who.name, "automation.trigger", M{"id": r.Str("id")}))
+			}
+			// A thread that it only names gives it nothing.
+			a.CallAs(who.name, "thread.create", M{"title": "Child " + who.name, "parentThreadId": free, "permissionMode": "full_access", "projectId": p.Str("id"), "worktreeMode": "checkout", "providerId": "claude", "modelId": "sonnet"})
+			a.Close()
+		}
 		c.CallAs("at the end", "automation.list", M{})
 	})
 
@@ -129,8 +144,12 @@ func init() {
 		d := w.Daemon("data")
 		dir, p := repoProject(w, d, "alpha")
 		w.MustWrite("private/keys/id_test", "needle: a made-up secret\n")
+		w.MustWrite("work/alpha/id_test", "needle at home\n")
 		_ = os.Symlink(w.Path("private"), dir+"/way-out")
-		providerThread(d, "claude", "sonnet", "Must ask first", M{"projectId": p.Str("id"), "worktreeMode": "checkout", "permissionMode": "supervised"})
+		t := providerThread(d, "claude", "sonnet", "Must ask first", M{"projectId": p.Str("id"), "worktreeMode": "checkout", "permissionMode": "supervised"})
+		other, q := repoProject(w, d, "beta")
+		w.MustWrite("work/beta/id_test", "needle in another project\n")
+		providerThread(d, "claude", "sonnet", "Elsewhere", M{"projectId": q.Str("id"), "worktreeMode": "checkout"})
 		for _, who := range []struct {
 			name string
 			c    *harness.Conn
@@ -148,6 +167,19 @@ func init() {
 				}
 				who.c.CallAs(label, "fs.read", M{"rootPath": root.path, "relPath": file}).Loose("ok.sha256")
 			}
+		}
+		for _, who := range []struct{ name, key string }{{"an agent of the thread", d.Token(false)}, {"a forged proof", d.Token(true)}} {
+			a := d.AgentOf(t.Str("id"), who.key)
+			for _, root := range []struct{ name, path string }{{"its project", dir}, {"below it", dir + "/src/.."}, {"another project", other}, {"elsewhere", w.Path("private")}, {"through a link", dir + "/way-out"}, {"the daemon's folder", d.DataDir}} {
+				label := who.name + ", " + root.name
+				a.CallAs(label, "search.files", M{"rootPath": root.path, "query": "id_test"})
+				a.CallAs(label, "search.content", M{"rootPath": root.path, "query": "needle"})
+				if root.name == "its project" || root.name == "another project" {
+					a.CallAs(label, "git.status", M{"worktreePath": root.path})
+					a.CallAs(label, "git.diff", M{"worktreePath": root.path})
+				}
+			}
+			a.Close()
 		}
 	})
 
@@ -306,6 +338,92 @@ func init() {
 		c.Command("again", "cmd-1", "message.edit", edit)
 		settle(d, id)
 		messages(d, id, "after the repeat")
+	})
+
+	// The other calls that make a thread, each sent twice.
+	add("bugs/09-repeated-threads", func(w *World) {
+		d := w.Daemon("data")
+		c := d.Full()
+		_, p := repoProject(w, d, "alpha")
+		twice := func(id, method string, params M) *harness.Res {
+			r := c.Command("first", id, method, params)
+			d.WaitQuiet()
+			c.Command("again", id, method, params)
+			d.WaitQuiet()
+			return r
+		}
+		t := twice("cmd-create", "thread.create", M{"title": "Made once", "projectId": p.Str("id"), "worktreeMode": "worktree", "providerId": "claude", "modelId": "sonnet", "initialPrompt": "Begin"})
+		id := t.Str("id")
+		m := messages(d, id, "of the first")
+		twice("cmd-side", "thread.createSide", M{"parentThreadId": id, "title": "Aside", "initialPrompt": "What about this?"})
+		twice("cmd-fork", "thread.fork", M{"threadId": id, "title": "Forked", "fromMessageId": m.Str("messages.1.id")})
+		twice("cmd-captain", "captain.create", M{"title": "Captain", "projectId": p.Str("id"), "worktreeMode": "checkout", "providerId": "claude", "modelId": "sonnet", "meta": M{}})
+		c.Command("an ID used for another call", "cmd-create", "thread.fork", M{"threadId": id})
+		c.CallAs("in the end", "thread.list", M{"includeSubagents": true})
+		c.CallAs("in the end", "worktree.list", nil)
+	})
+
+	// And those that act on a thread's turns.
+	addSlow("bugs/09-repeated-turns", func(w *World) {
+		d := w.Daemon("data")
+		c := d.Full()
+		_, p := repoProject(w, d, "alpha")
+		t := providerThread(d, "claude", "sonnet", "Turns", M{"projectId": p.Str("id"), "worktreeMode": "worktree"})
+		id := t.Str("id")
+		notes := func(label string) {
+			w.Record("files", label, strings.Count(readFile(t.Str("worktreePath")+"/notes.txt"), "edited"))
+		}
+		hold := func(gate string) {
+			c.CallAs("[gate:"+gate+"]", "message.send", M{"threadId": id, "text": "[gate:" + gate + "] hold"})
+			w.WaitFake("claude", "[gate:"+gate+"]")
+			sleep(200)
+		}
+		hold("a")
+		c.Command("first", "cmd-stop", "thread.stop", M{"threadId": id})
+		settle(d, id)
+		hold("b")
+		c.Command("again, while another turn runs", "cmd-stop", "thread.stop", M{"threadId": id})
+		sleep(500)
+		openGate(w, "b")
+		settle(d, id)
+		messages(d, id, "the second turn")
+
+		hold("c")
+		q1 := c.CallAs("one", "message.send", M{"threadId": id, "text": "Queued one", "delivery": "queue"})
+		q2 := c.CallAs("two", "message.send", M{"threadId": id, "text": "Queued two", "delivery": "queue"})
+		for _, label := range []string{"first", "again"} {
+			c.Command(label, "cmd-cancel", "message.queueCancel", M{"threadId": id, "itemId": q1.Str("queued.id")})
+		}
+		c.Command("first", "cmd-now", "message.queueSendNow", M{"threadId": id, "itemId": q2.Str("queued.id")})
+		sleep(300)
+		c.Command("again", "cmd-now", "message.queueSendNow", M{"threadId": id, "itemId": q2.Str("queued.id")})
+		openGate(w, "c")
+		settle(d, id)
+		messages(d, id, "after the queue")
+
+		say(d, id, "[tool] one")
+		say(d, id, "[tool] two")
+		d.WaitEffects()
+		cp := c.CallAs("before going back", "git.checkpoints", M{"id": id})
+		back := M{"threadId": id, "checkpointId": cp.Str(fmt.Sprintf("checkpoints.%d.id", cp.Len("checkpoints")-2))} // with one line in the file
+		notes("lines in notes.txt before")
+		c.Command("first", "cmd-back", "thread.rollback", back)
+		settle(d, id)
+		d.WaitEffects()
+		notes("lines in notes.txt after going back")
+		say(d, id, "[tool] written since")
+		d.WaitEffects()
+		notes("lines in notes.txt after another turn")
+		c.Command("again", "cmd-back", "thread.rollback", back)
+		settle(d, id)
+		d.WaitEffects()
+		notes("lines in notes.txt after the repeat")
+		messages(d, id, "what was written since")
+		c.Command("first", "cmd-compact", "thread.compact", M{"threadId": id})
+		settle(d, id)
+		c.Command("again", "cmd-compact", "thread.compact", M{"threadId": id})
+		settle(d, id)
+		messages(d, id, "after compacting")
 	})
 
 	add("bugs/10-move-new-branch", func(w *World) {
