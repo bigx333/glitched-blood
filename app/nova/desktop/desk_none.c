@@ -27,3 +27,4 @@ void nova_desk_open_permission(uint32_t which) { (void)which; }
 void nova_desk_hear_quits(void) {}
 uint32_t nova_desk_session_ends(void) { return 0; }
 void nova_desk_show(void) {}
+uint32_t nova_desk_macos_version(void) { return 0; }

@@ -43,6 +43,14 @@ uint32_t nova_desk_look(void) {
     }
 }
 
+// The version of macOS: the major one in the upper half, the minor one in the lower.
+uint32_t nova_desk_macos_version(void) {
+    @autoreleasepool {
+        NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
+        return (uint32_t)v.majorVersion << 16 | ((uint32_t)v.minorVersion & 0xffff);
+    }
+}
+
 void nova_desk_copy(const uint8_t *p, uint64_t n) {
     @autoreleasepool {
         NSString *s = text(p, n);
