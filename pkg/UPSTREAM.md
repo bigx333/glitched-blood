@@ -212,6 +212,12 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - New: `ui/mac/edit_mac.inc`. A click on an item of the Edit menu reaches fields the engine draws as the item's keys, and ⌥⇧⌘V pastes in them. Upstream's menu does nothing there. `app_role_item` in `ui/mac/app_mac.inc` has MyGo's items.
 - Hook: `edit_mods` where the poll loop in `ui/mac/shell_mac.m` reads a key's modifiers.
 
+### ui: keys that nobody takes scroll
+
+- New: `ui/scroll_keys.blood`, `ui/scroll_keys_tests.blood`. The arrows scroll by 40 points, Page Up, Page Down, Space and Shift-Space by a page less 40, Home, End and on macOS Command-Up and Command-Down to the ends. The innermost box around the focus that can still move that way does, or the one under the pointer if nothing around the focus scrolls. A `View.scroll` moves by itself; a list with `total`, and a box with `View.scrolled`, hears a precise `Wheel`. A key that is bound, that a handler takes or that a field moves its caret with scrolls nothing, nor does Space where `View.text_input` says that text is typed. As in MyGo's `ui/scrollkeys.go`, but for places a box snaps to.
+- Hook, `ui/step.blood`: in the `.Key` branch, after `own_key`, `start_key_scroll`.
+- No longer private: `Reveals.push` and `part_way` in `ui/tab_reveal.blood`, `backdrop_covers_node` in `ui/routing/authority.blood`.
+
 ### ui: Tab goes to what is scrolled out of view
 
 - New: `ui/tab_reveal.blood`, `ui/tab_reveal_tests.blood`. Tab stops at every declared control that a `View.scroll`, a list or a box with `View.scrolled` clips, and those bring it into view. Upstream stops only at what shows, and scrolls nothing. A focus that shows no more goes on from its place, where upstream starts over.
