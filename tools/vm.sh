@@ -11,7 +11,8 @@
 #   tools/vm.sh get AREA NAME OUT  copy a file back
 #   tools/vm.sh quit AREA          stop what runs from ~/t/AREA
 # 4 cores, 8 GB, 1440x900 at 2x, no internet, no sound, no shared clipboard. The user is `admin`, with sudo.
-# `app` loads tools/vm/macos14.m, as our builds need macOS 15 for one call.
+# A program must be built for macOS 14 or older: MACOSX_DEPLOYMENT_TARGET=13.0, which tools/build-macos.sh sets. Open a
+# bundle with: run AREA "open './Glitched Nova Blood.app'"
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd -P) vm=nova-ui-test v=/tmp/nova-port/vm
 die() { echo "vm: $*" >&2; exit 1; }
@@ -23,7 +24,7 @@ in_vm() {
 }
 running() { "$tart" list --source local --format json | /usr/bin/python3 -I -c "import json,sys; sys.exit(not any(m['Name']=='$vm' and m['State']=='running' for m in json.load(sys.stdin)))"; }
 holds() { [ "$(cat $v/lock/area 2>/dev/null)" = "$1" ] || die "take the desktop first: tools/vm.sh take $1"; touch $v/lock/area; }
-cmd=${1:-}; [ -n "$cmd" ] || { sed -n '2,16p' "$0" >&2; exit 2; }; shift
+cmd=${1:-}; [ -n "$cmd" ] || { sed -n '2,17p' "$0" >&2; exit 2; }; shift
 if [ "$cmd" != start ]; then
   area=${1:-}; [[ $area =~ ^[A-Za-z0-9_-]+$ ]] || die "which area?"; shift
 fi
@@ -50,12 +51,10 @@ case "$cmd" in
 }" ;;
   app)
     holds "$area"; p=$1; shift
-    if ! in_vm 'test -f ~/macos14.dylib'; then
-      /usr/bin/clang -dynamiclib -Wno-deprecated-declarations -mmacosx-version-min=14.0 -framework Metal -framework Foundation -o $v/macos14.dylib "$root/tools/vm/macos14.m"
-      in_vm 'cat > ~/macos14.dylib' < $v/macos14.dylib
-    fi
+    needs=$(in_vm "cd ~/t/$area && otool -l ./$(printf %q "$p") 2>/dev/null | awk '\$1 == \"minos\" { print int(\$2); exit }'")
+    [ "${needs:-0}" -lt 15 ] || die "$p is built for macOS $needs; build it with MACOSX_DEPLOYMENT_TARGET=13.0"
     args=; for a in "$@"; do args+=" $(printf %q "$a")"; done
-    in_vm "cd ~/t/$area && mkdir -p home && trap '' HUP && export HOME=\$PWD/home NOVA_DISABLE_KEYCHAIN=1 && { DYLD_INSERT_LIBRARIES=/Users/admin/macos14.dylib ./$(printf %q "$p")$args > $(printf %q "$(basename "$p")").log 2>&1 < /dev/null & echo \$!; }" ;;
+    in_vm "cd ~/t/$area && mkdir -p home && trap '' HUP && export HOME=\$PWD/home NOVA_DISABLE_KEYCHAIN=1 && { ./$(printf %q "$p")$args > $(printf %q "$(basename "$p")").log 2>&1 < /dev/null & echo \$!; }" ;;
   shot) holds "$area"; in_vm "/usr/sbin/screencapture -x /tmp/shot.png && cat /tmp/shot.png" > "$1"; echo "$1" ;;
   hand)
     holds "$area"
@@ -68,5 +67,5 @@ case "$cmd" in
     in_vm "~/hand$args" ;;
   get) in_vm "cat ~/t/$area/$(printf %q "$1")" > "$2" ;;
   quit) in_vm "for p in \$(ps -axo pid=,comm= | grep \"/t/$area/\\|^ *[0-9]* \\./\" | awk '{print \$1}'); do kill \$p 2>/dev/null; done; true" ;;
-  *) sed -n '2,16p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,17p' "$0" >&2; exit 2 ;;
 esac
