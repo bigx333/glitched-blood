@@ -1597,3 +1597,11 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Repeat:** in a shell, `printf '\e]8;;file://%s%s/README.md\e\\link\e]8;;\e\\\n' $(hostname) "$PWD"`, and Command+click on "link".
 - **Test:** "a file's address opens the file, whatever machine it names and however it is written" in `app/ui/terminal/terminal_tests.blood`
 - **Status:** 8499bce
+
+### 304. On a busy Mac an agent's screenshot can be an empty picture
+- **Where:** `CapturePage` in MyGo's `internal/darwin/window.go:2823`, used by `internal/browse/sysweb/sysweb.go:54` and `internal/ui/visuals/preview_host.go:308`, which only check for a file without bytes.
+- **What happens:** WebKit's graphics process draws the picture. WebKit ends that process when it answers too slowly, and the picture then comes out fully clear, at its right size and without an error. `browser_screenshot` and `html_preview` hand it to the agent as the page. A page out of the window may get WebKit's unnamed error instead.
+- **Fix:** take the picture again when that process has changed meanwhile, WebKit gives an error or nothing at all was drawn, for up to 8 seconds; then say why there is none.
+- **Repeat:** take a picture and at once halt the page's `com.apple.WebKit.GPU` process for 4.5 seconds (`kill -STOP`, `kill -CONT`), or end it. Seen without either on a Mac with a load of 48.
+- **Test:** "a picture has the page though WebKit's graphics process ends while it is taken" in `pkg/ui/webview/webview_tests.blood`
+- **Status:** e811788
