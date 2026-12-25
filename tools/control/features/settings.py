@@ -1,5 +1,5 @@
 """Settings, and what of them survives a restart."""
-import json, os, signal, time
+import json, os, signal, subprocess, time
 
 from journeys_runner import journey
 
@@ -338,3 +338,35 @@ def a_prefix_and_an_author_of_ones_own(j):
     j.equal("a commit is theirs where git knows nobody", author("one"), "Ada Lovelace <ada@example.com>")
     with open(config, "w") as f: f.write(text)
     j.equal("and git's own where it does", author("two"), "Nova Tester <tester@example.com>")
+
+
+@journey("Settings", daemons=("ours",))
+def signed_commits(j):
+    w = j.ui
+    repo, config = j.run.seed_repo("alpha"), j.run.home + "/.gitconfig"
+    plain = open(config).read()
+    j.run.call("project.create", name="alpha", rootPath=repo)
+    w.press("button:Settings (⌘,)")
+    w.press("button:Git & pull requests")
+    w.press("switch:Sign commits (GPG / SSH)")
+    j.until("the switch is saved", lambda: j.run.call("settings.get").get("gitSign"))
+    j.picture("sign commits")
+    def commit(text):
+        with open(repo + "/notes.txt", "a") as f: f.write(text + "\n")
+        try: return j.run.call("git.commit", worktreePath=repo, message=text)["sha"]
+        except Exception as e: return str(e)
+    head = lambda: j.run.git(repo, "rev-parse", "HEAD")
+    was = head()
+    said = commit("without GnuPG")
+    j.check("without a program or a key it fails, and says so", "Nothing was committed" in said and head() == was, said)
+    for name, words in (("open", ""), ("locked", "a secret")): subprocess.run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", words, "-C", "test", "-f", f"{j.run.home}/{name}"], check=True)
+    with open(config, "w") as f: f.write(plain + f"[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = {j.run.home}/locked\n")
+    said = commit("locked")
+    j.check("a passphrase it can't ask for is said", "has a passphrase" in said and head() == was, said)
+    with open(config, "w") as f: f.write(plain + f"[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = {j.run.home}/open\n")
+    said = commit("signed")
+    j.check("with a key it is signed", said == head() and "BEGIN SSH SIGNATURE" in j.run.git(repo, "cat-file", "commit", "HEAD"), said)
+    w.press("switch:Sign commits (GPG / SSH)")
+    j.until("off again", lambda: not j.run.call("settings.get").get("gitSign"))
+    commit("plain")
+    j.check("commits are as before", "SIGNATURE" not in j.run.git(repo, "cat-file", "commit", "HEAD") and j.run.git(repo, "log", "-n1", "--format=%s") == "plain")
