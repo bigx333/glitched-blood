@@ -21,6 +21,7 @@ A diff is `Diff.of_file(path, old, new, patch)` or `Diff.of_patch(p)`, with `on`
 | `diff`, `diff_input`, `diff_select`, `diff_view` | The diff viewer |
 | `editor`, `editor_input`, `editor_view` | The editor: its state and edits, its keys and pointer, drawing it |
 | `carets`, `edits`, `lines`, `brackets` | Many carets, many edits at once, whole lines, and brackets with their other halves |
+| `find`, `bars` | Finding and replacing, and the bars for it and for going to a line |
 | `rules` | Comments, quotes, words, indents and imports by language |
 | `headers`, `transform` | Guides and pinned headers; the editor's menu, case and lines |
 | `look` | Colors and painting |
