@@ -84,3 +84,13 @@ def antigravity_refuses_to_compact(j):
     j.shows("Antigravity can't compact a conversation on request")
     j.equal("nothing is noted", notes(j, t), [])
     j.equal("and nothing ran", runs(j, t), ["completed"])
+
+
+@journey("Compact", daemons=("ours",))
+def meter_has_the_agent_compact(j):
+    t = j.thread("Remember this")
+    j.turn(t["id"])
+    j.ui.press(next(n for n in j.ui.settle().nodes if n.role == "button" and n.label.startswith("Context ") and n.label != NOTE))
+    j.ui.press("button:Compact")
+    j.until("the note is stored once the agent has done it", lambda: notes(j, t) == [NOTE])
+    j.until("the usage is the agent's own", lambda: used(j, t) == 300)
