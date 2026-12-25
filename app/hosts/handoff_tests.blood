@@ -25,7 +25,7 @@ priv fn read_for(p: nova.protocol.FSReadParams) -> nova.protocol.FileContent nee
 /// The peer's threads and files, below `dir`. It works in `$dir/peer`, on the repository there.
 priv layer PeerThreads(dir: str): nova.rpc.Methods needs { nova.rpc.Methods, Notes, nova.git.Git, std.sys.Fs } {
     fn register(mut r: nova.rpc.Registry) {
-        for m in ["thread.get", "thread.create", "thread.update", "thread.archive", "thread.stop", "message.send", "message.list", "project.list", "project.get", "git.status", "git.diff", "fs.read", "fs.write", "fs.delete"] { r.unary(m) }
+        for m in ["thread.get", "thread.create", "thread.update", "thread.archive", "thread.stop", "message.send", "message.list", "project.list", "project.get", "git.status", "git.branches", "git.diff", "fs.read", "fs.write", "fs.delete"] { r.unary(m) }
         nova.rpc.Methods.register(mut r)
     }
     fn call(ctx: nova.rpc.Ctx, params: str) -> str fails { nova.rpc.Error } {
@@ -58,7 +58,15 @@ priv layer PeerThreads(dir: str): nova.rpc.Methods needs { nova.rpc.Methods, Not
                 if ctx.method == "project.get" { nova.protocol.encode(project) } else { nova.protocol.encode(nova.protocol.ProjectListResult { projects: .{ items: [project] } }) }
             },
             "git.status" => nova.protocol.encode(nova.git.Git.status(peer) catch { e => fail bad("$e") }),
-            "git.diff" => nova.protocol.encode(nova.git.Git.diff_uncommitted(peer, "") catch { e => fail bad("$e") }),
+            "git.branches" => nova.protocol.encode(nova.git.Git.branches(peer) catch { e => fail bad("$e") }),
+            "git.diff" => {
+                let p = params_of<nova.protocol.GitDiffParams>(params)?
+                if p.scope is .PRPreview {
+                    let _ = nova.git.Git.resolve_rev(peer, "${p.from_sha}^{tree}") catch { e => fail bad("$e") }
+                    return "{}"
+                }
+                nova.protocol.encode(nova.git.Git.diff_uncommitted(peer, "") catch { e => fail bad("$e") })
+            },
             "fs.read" => nova.protocol.encode(read_for(params_of<nova.protocol.FSReadParams>(params)?)?),
             "fs.write" => {
                 let p = params_of<nova.protocol.FSWriteParams>(params)?
@@ -222,4 +230,47 @@ priv fn move_back(addr: str) needs { Around } fails { Error } {
     // It arrives in the project for the same repository.
     expect(r.source_host_id == PEER_ID && r.target_thread.project_id == t.project_id && r.target_worktree_path == "$dir/mine" && r.patch_applied && r.warnings.is_empty(), "moved: $r")
     expect(tree_of("$dir/mine") == DIRTY_TREE, "files: ${tree_of("$dir/mine")}")
+}
+
+test "a new worktree starts at the source's commit, or the move is refused before anything is done" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, NotesInMemory } {
+        let dir = std.test.TempDir.with_prefix("move")?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert told(dir.path(), .MoveBranch) == ""
+    }
+}
+
+/// The branch `own` is only in `mine`, first on a commit that every clone has.
+priv fn move_branch(addr: str) needs { Around } fails { Error } {
+    let (dir, t) = two_clones()?
+    let mine = "$dir/mine"
+    let _ = Hosts.add(direct(addr))?
+    let other = nova.store.create_project(.{ name: "Second clone", root_path: "$dir/peer" }) catch { e => fail store_error(e) }
+    git(mine, ["checkout", "-q", "-b", "own"])?
+    nova.store.update_thread_worktree(t.id, .{ worktree_path: mine.clone(), worktree_mode: "checkout", branch: "own" }) catch { e => fail store_error(e) }
+    let head = nova.git.Git.resolve_rev(mine, "HEAD") catch { e => fail Error.Other("$e") }
+    let here = nova.protocol.ThreadMoveHostParams { thread_id: t.id.clone(), target_host_id: "local", target_project_id: other.id.clone(), worktree_mode: "worktree", archive_source: true }
+    let there = nova.protocol.ThreadMoveHostParams { target_host_id: PEER_ID.clone(), target_project_id: "p9", archive_source: false, ..here.clone() }
+
+    let r = move_thread(there)?
+    expect(r.warnings.is_empty() && Notes.list().filter({ l => l.starts_with("thread.create") && l.contains("\"baseBranch\":\"$head\"") }).len() == 1, "the peer starts at the commit: $r ${Notes.list()}")
+    expect(Notes.list().any({ l => l.starts_with("told ") && l.contains("- **Branch:** `own`") }), "and hears of the branch")
+    let made = move_thread(nova.protocol.ThreadMoveHostParams { archive_source: false, ..here.clone() })?
+    expect(made.target_worktree_path != "$dir/peer" && text_at("${made.target_worktree_path}/old.txt") == "old\n" && made.warnings.is_empty(), "a worktree of the other clone: $made")
+
+    // With a commit nobody else has, the work would stay behind.
+    put("$mine/new.txt", "new\n")?
+    git(mine, ["add", "."])?
+    git(mine, ["commit", "-q", "-m", "second"])?
+    let threads = (nova.store.list_threads(.{}) catch { e => fail store_error(e) }).threads.items.len()
+    for p in [here.clone(), there.clone()] {
+        let no = try move_thread(p)
+        expect(no is .Err(e) && e is .Refused(why) && why.contains("has neither branch own nor its last commit") && e.to_rpc().code == nova.rpc.CODE_CONFLICT, "refused: ${text_of(no)}")
+        expect(text_of(try check_move(p)) == text_of(no), "and known before")
+    }
+    expect((nova.store.list_threads(.{}) catch { e => fail store_error(e) }).threads.items.len() == threads && !is_archived(t.id) && Notes.list().filter({ l => l.starts_with("thread.create") }).len() == 1, "nothing was done")
+    // A branch the target has, but without the last commit, does with a warning.
+    git("$dir/peer", ["branch", "own"])?
+    let old = move_thread(here)?
+    expect(old.warnings.len() == 1 && old.warnings[0].contains("of branch own isn't on target host local"), "told what is missing: ${old.warnings}")
 }

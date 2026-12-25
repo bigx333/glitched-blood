@@ -50,6 +50,28 @@ pub fn move_thread(p: nova.protocol.ThreadMoveHostParams) -> nova.protocol.Threa
     r?
 }
 
+/// Fails if [[move_thread]] would refuse `p`, for whoever has to stop a turn on this daemon first.
+pub fn check_move(p: nova.protocol.ThreadMoveHostParams) needs { Moving } fails { Error } {
+    let Source { thread, host_id: _, client } = find_source(p.thread_id.trim())?
+    let r = try check_from(thread, client, p)
+    drop_client(move client)
+    r?
+}
+
+priv fn check_from(t: nova.protocol.Thread, source: Option<nova.rpc.Client>, p: nova.protocol.ThreadMoveHostParams) needs { Moving } fails { Error } {
+    let (id, target) = target_of(p)?
+    let r = try route_of(t, source, id, target, p, .None)
+    drop_client(move target)
+    let _ = r?
+}
+
+/// The host to move to: its id and its client, `None` for this one.
+priv fn target_of(p: nova.protocol.ThreadMoveHostParams) -> (str, Option<nova.rpc.Client>) needs { Moving } fails { Error } {
+    let to = p.target_host_id.trim()
+    let target = Hosts.peer(to) catch { e => fail doing("handoff: connect target host $to", e) }
+    (if target is .None { LOCAL_HOST.clone() } else { to }, move target)
+}
+
 priv fn find_source(id: str) -> Source needs { Hosts, nova.store.Db } fails { Error } {
     match try nova.store.get_thread(id) {
         .Ok(t) => {
@@ -83,12 +105,12 @@ priv fn move_from(t: nova.protocol.Thread, host_id: str, source: Option<nova.rpc
     if t.status is .Working || t.status is .Waiting {
         if !p.force_stop { fail .Other("handoff: source thread ${t.id} is currently ${t.status.text()} (set forceStop=true to stop before moving)") }
         if source is .Some(c) {
+            check_from(t, source, p)?
             let _ = nova.client.thread_stop(c, nova.protocol.ThreadStopParams { thread_id: t.id.clone() }) catch { e => fail peer_error("handoff: stop active source thread", e) }
         }
     }
-    let to = p.target_host_id.trim()
-    let target = Hosts.peer(to) catch { e => fail doing("handoff: connect target host $to", e) }
-    let r = try move_between(t, host_id, source, if target is .None { LOCAL_HOST.clone() } else { to }, target, p)
+    let (to, target) = target_of(p)?
+    let r = try move_between(t, host_id, source, to, target, p)
     drop_client(move target)
     r?
 }
@@ -96,6 +118,8 @@ priv fn move_from(t: nova.protocol.Thread, host_id: str, source: Option<nova.rpc
 /// What the new thread is made of, beyond the old one.
 priv struct Plan {
     params: nova.protocol.ThreadCreateParams,
+    /// The one the old thread is on.
+    branch: str,
     dirty: Option<Dirty>,
     messages: Vec<nova.protocol.Message>,
     from: nova.protocol.Thread,
@@ -104,49 +128,106 @@ priv struct Plan {
     asked: bool,
 }
 
-priv struct Arrived { thread: nova.protocol.Thread, worktree: str, patched: bool }
+/// Where the new thread goes: what is known of the old one's repository, and the project, the mode and
+/// the revision a new worktree starts at.
+priv struct Route {
+    branch: str = "",
+    project: str = "",
+    mode: str = "",
+    base: str = "",
+    warnings: Vec<str> = [],
+}
 
-priv fn move_between(
-    t: nova.protocol.Thread, host_id: str, source: Option<nova.rpc.Client>, target_id: str, target: Option<nova.rpc.Client>, p: nova.protocol.ThreadMoveHostParams,
-) -> nova.protocol.ThreadMoveHostResult needs { Moving } fails { Error } {
-    let messages = messages_of(source, t.id)?
-    let warnings: Vec<str> = []
+priv fn route_of(t: nova.protocol.Thread, source: Option<nova.rpc.Client>, target_id: str, target: Option<nova.rpc.Client>, p: nova.protocol.ThreadMoveHostParams, dirty: Option<Dirty>) -> Route
+    needs { Moving } fails { Error } {
+    let r = Route { branch: t.branch.trim() }
     let identity = if t.project_id.len() == 0 { "" } else {
         match source {
             .Some(c) => match try nova.client.project_get(c, t.project_id) { .Ok(x) => x.repo_identity.trim(), .Err(_) => "" },
             .None => match try nova.store.get_project(t.project_id) { .Ok(x) => x.repo_identity.trim(), .Err(_) => "" },
         }
     }
-    let branch = t.branch.trim()
+    let head = ""
+    if dirty is .Some(d) {
+        identity = first_of([d.repo_identity.clone(), identity.clone()])
+        r.branch = first_of([d.branch.clone(), r.branch.clone()])
+        r.warnings = d.warnings.clone()
+        head = d.head_sha.clone()
+    } else if t.worktree_path.trim().len() > 0 && source is .None && (try nova.git.Git.checkout_identity(t.worktree_path)) is .Ok(at) {
+        identity = first_of([identity.clone(), at.repo_identity.clone()])
+        r.branch = first_of([r.branch.clone(), at.branch.clone()])
+        head = at.head_sha.clone()
+    }
+    r.project = p.target_project_id.trim()
+    if r.project.len() == 0 && identity.len() > 0 { r.project = project_like(target, identity) }
+    r.mode = p.worktree_mode.trim()
+    if r.mode.len() == 0 {
+        r.mode = if p.target_path.trim().len() > 0 { "existing_worktree" } else if r.project.len() > 0 { "checkout" } else { "scratch" }
+        if r.mode == "scratch" && identity.len() > 0 {
+            r.warnings.push("no project matching repoIdentity $identity on target host $target_id; created scratch workspace")
+        }
+    }
+    r.base = r.branch.clone()
+    if r.mode == "worktree" && r.project.len() > 0 && p.target_path.trim().len() == 0 && r.branch.len() > 0 {
+        if head.len() == 0 && source is .Some(c) && t.worktree_path.trim().len() > 0 {
+            if (try nova.client.git_status(c, nova.protocol.GitStatusParams { worktree_path: t.worktree_path.clone() })) is .Ok(s) { head = s.head_sha.clone() }
+        }
+        find_base(mut r, target, target_id, head)?
+    }
+    r
+}
+
+/// What a new worktree at the target can start at. The branch may be only at the source, as that of a
+/// thread with a worktree of its own mostly is. Then its last commit will do, if the target has that.
+/// Else the work on the branch would stay behind, so the move is refused.
+priv fn find_base(mut r: Route, target: Option<nova.rpc.Client>, target_id: str, head: str) needs { Moving } fails { Error } {
+    let has_branch = true
+    let has_head = false
+    match target {
+        .None => {
+            let root = (nova.store.get_project(r.project) ?? return).root_path
+            has_branch = (try nova.git.Git.resolve_rev(root, "refs/heads/${r.branch}")) is .Ok(_)
+            has_head = head.len() > 0 && (try nova.git.Git.resolve_rev(root, "$head^{commit}")) is .Ok(_)
+        },
+        .Some(c) => {
+            let root = (nova.client.project_get(c, r.project) ?? return).root_path
+            let there = nova.client.git_branches(c, nova.protocol.GitStatusParams { worktree_path: root.clone() }) ?? return
+            has_branch = there.branches.items.contains(r.branch)
+            // No call asks for a commit alone. This one fails without it.
+            let look = nova.protocol.GitDiffParams { worktree_path: root, scope: .PRPreview, from_sha: head.clone(), to_sha: head.clone() }
+            has_head = head.len() > 0 && (try nova.client.git_diff(c, look)) is .Ok(_)
+        },
+    }
+    let short: str = head[0..std.num.min<u64>(head.len(), 9)].clone()
+    if has_branch {
+        if head.len() > 0 && !has_head { r.warnings.push("commit $short of branch ${r.branch} isn't on target host $target_id; the worktree starts at the branch as it is there") }
+        return
+    }
+    if !has_head {
+        fail .Refused("handoff: target host $target_id has neither branch ${r.branch} nor its last commit $short; push the branch and fetch it there, or move without a new worktree")
+    }
+    r.base = head.clone()
+}
+
+priv struct Arrived { thread: nova.protocol.Thread, worktree: str, patched: bool }
+
+priv fn move_between(
+    t: nova.protocol.Thread, host_id: str, source: Option<nova.rpc.Client>, target_id: str, target: Option<nova.rpc.Client>, p: nova.protocol.ThreadMoveHostParams,
+) -> nova.protocol.ThreadMoveHostResult needs { Moving } fails { Error } {
+    let messages = messages_of(source, t.id)?
     let dirty: Option<Dirty> = .None
-    if t.worktree_path.trim().len() > 0 {
-        if p.include_dirty_patch {
-            let d = match source { .Some(c) => dirty_at_peer(c, t.worktree_path), .None => dirty_here(t.worktree_path) }
-            identity = first_of([d.repo_identity.clone(), identity.clone()])
-            branch = first_of([d.branch.clone(), branch.clone()])
-            warnings = d.warnings.clone()
-            dirty = .Some(d)
-        } else if source is .None && (try nova.git.Git.checkout_identity(t.worktree_path)) is .Ok(at) {
-            identity = first_of([identity.clone(), at.repo_identity.clone()])
-            branch = first_of([branch.clone(), at.branch.clone()])
-        }
+    if t.worktree_path.trim().len() > 0 && p.include_dirty_patch {
+        dirty = .Some(match source { .Some(c) => dirty_at_peer(c, t.worktree_path), .None => dirty_here(t.worktree_path) })
     }
-    let project = p.target_project_id.trim()
-    if project.len() == 0 && identity.len() > 0 { project = project_like(target, identity) }
-    let mode = p.worktree_mode.trim()
-    if mode.len() == 0 {
-        mode = if p.target_path.trim().len() > 0 { "existing_worktree" } else if project.len() > 0 { "checkout" } else { "scratch" }
-        if mode == "scratch" && identity.len() > 0 {
-            warnings.push("no project matching repoIdentity $identity on target host $target_id; created scratch workspace")
-        }
-    }
+    let r = route_of(t, source, target_id, target, p, dirty)?
+    let warnings = r.warnings.clone()
     let plan = Plan {
         params: nova.protocol.ThreadCreateParams {
-            kind: t.kind.clone(), project_id: project, title: t.title.clone(), provider_id: first_of([p.provider_id.clone(), t.provider_id.clone()]),
-            model_id: first_of([p.model_id.clone(), t.model_id.clone()]), effort: t.effort.clone(), permission_mode: t.permission_mode.clone(), worktree_mode: mode,
-            worktree_path: p.target_path.trim(), base_branch: branch,
+            kind: t.kind.clone(), project_id: r.project.clone(), title: t.title.clone(), provider_id: first_of([p.provider_id.clone(), t.provider_id.clone()]),
+            model_id: first_of([p.model_id.clone(), t.model_id.clone()]), effort: t.effort.clone(), permission_mode: t.permission_mode.clone(), worktree_mode: r.mode.clone(),
+            worktree_path: p.target_path.trim(), base_branch: r.base.clone(),
         },
-        dirty, messages, from: t.clone(), from_host: host_id.clone(), asked: p.include_dirty_patch,
+        branch: r.branch.clone(), dirty, messages, from: t.clone(), from_host: host_id.clone(), asked: p.include_dirty_patch,
     }
     let made = match target { .Some(c) => arrive_at_peer(c, target_id, plan, mut warnings)?, .None => arrive_here(plan, mut warnings)? }
     if p.archive_source {
@@ -184,7 +265,7 @@ priv fn project_like(target: Option<nova.rpc.Client>, identity: str) -> str need
 
 priv fn arrive_here(plan: Plan, mut warnings: Vec<str>) -> Arrived needs { Moving } fails { Error } {
     let params = nova.protocol.ThreadCreateParams { host_id: LOCAL_HOST.clone(), ..plan.params.clone() }
-    if params.worktree_path.len() == 0 { params = with_worktree(params, mut warnings) }
+    if params.worktree_path.len() == 0 { params = with_worktree(params)? }
     let made = nova.store.create_thread(params) catch { e => fail doing("handoff: create local target thread", store_error(e)) }
     if !plan.from.todos.is_empty() {
         match try nova.store.update_thread_todos(made.id, plan.from.todos) {
@@ -207,7 +288,7 @@ priv fn arrive_here(plan: Plan, mut warnings: Vec<str>) -> Arrived needs { Movin
 }
 
 /// `p` with the directory the thread works in: a new worktree, the project's checkout, or a scratch one.
-priv fn with_worktree(p: nova.protocol.ThreadCreateParams, mut warnings: Vec<str>) -> nova.protocol.ThreadCreateParams needs { Moving } {
+priv fn with_worktree(p: nova.protocol.ThreadCreateParams) -> nova.protocol.ThreadCreateParams needs { Moving } fails { Error } {
     let out = p.clone()
     if p.project_id.len() == 0 {
         if (try nova.git.Worktrees.ensure_scratch("")) is .Ok(dir) { out.worktree_path = dir.clone() }
@@ -222,9 +303,9 @@ priv fn with_worktree(p: nova.protocol.ThreadCreateParams, mut warnings: Vec<str
                 out.base_branch = w.branch.clone()
                 return out
             },
-            .Err(e) => warnings.push("failed to create local worktree ($e); falling back to project checkout"),
+            // The project's own checkout isn't the place for work that was to be kept apart from it.
+            .Err(e) => fail .Refused("handoff: create local worktree: $e"),
         }
-        out.worktree_mode = "checkout"
     }
     out.worktree_path = project.root_path.clone()
     out
@@ -435,7 +516,7 @@ priv fn apply_file(c: nova.rpc.Client, dir: str, f: nova.protocol.DiffFile, d: D
 priv fn story_of(plan: Plan, patched: bool, warnings: Vec<str>) -> str {
     let t = plan.from
     let out = "## Thread Handoff Context\n- **Source Host:** `${first_of([plan.from_host.clone(), LOCAL_HOST.clone()])}`\n- **Source Thread:** `${t.id}` (${t.title})\n"
-    if plan.params.base_branch.len() > 0 { out.push("- **Branch:** `${plan.params.base_branch}`\n") }
+    if plan.branch.len() > 0 { out.push("- **Branch:** `${plan.branch}`\n") }
     out.push("- **Dirty Patch:** ")
     out.push(if !plan.asked { "not requested" } else if patched { "applied cleanly" }
         else if !warnings.is_empty() { "partial or skipped with warnings (${std.text.join(warnings, "; ")})" } else { "working tree was clean" })
