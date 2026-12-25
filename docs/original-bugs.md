@@ -1356,7 +1356,7 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Repeat:** a thread with some turns; note the usage, press Compact, send "hi" and compare the usage after that turn.
 - **Scenario:** `bugs/110-compact-*`, against stand-ins for the CLIs. No real CLI was asked: Claude Code's lines are from a recording of 2.1.285 in another client's tests, Codex's from its published schema.
 - **Test:** "compacting: …" in `app/orchestrator/compact_tests.blood`, "… compacts on request, and says so or why not" in `app/provider/compact_tests.blood`; for the window "compacting is shown as asked for, not as done, and says what the hub says against it (110)" in `app/ui/composer/faults_tests.blood`
-- **Status:** 65cadd0 and, for the window, ff8e270
+- **Status:** 65cadd0 and, for the window, ff8e270; its toast goes when the compaction is over (bb7d476), and a compaction brings no "Turn completed" and no sound, as it is no turn (b59c21e, f6ad553)
 
 ### 160. A message the hub doesn't take is gone
 - **Where:** `sendThreadMessage` in `internal/ui/thread/timeline.go:3540`: only `if boat { st.SaveUnsentMessage(…) }` keeps the text.
