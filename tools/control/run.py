@@ -144,6 +144,7 @@ class Run:
             if not alive(pid, self.data): raise Error("the app ended before it opened:\n" + self.tail("gui.log"))
             if time.time() > end: raise Error(f"the app opened no socket in {limit} s:\n" + self.tail("gui.log"))
             time.sleep(0.05)
+        self.ui.tree()  # answers once the window is open
         self.unseen()
         self.ui.event(13)  # as if it were the window the user types in
         if ready:

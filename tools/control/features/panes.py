@@ -27,7 +27,7 @@ def diffs_of_a_project(j):
     j.shows("edited by claude", called="and the new line shown")
 
 
-@journey("Panes")
+@journey("Panes", needs="the file viewer")
 def files_of_a_project(j):
     _, t = in_project(j, "Hello")
     pane(j, "Files")
@@ -50,5 +50,6 @@ def terminal(j):
 def overview_todos(j):
     t = j.thread("Hello")
     j.turn(t["id"])
-    j.run.mcp("todos_set", {"todos": [{"content": "Write the test", "status": "in_progress"}, {"content": "Run it", "status": "pending"}]}, thread=t["id"])
+    a = j.run.mcp("todos_set", {"todos": [{"title": "Write the test", "status": "in_progress"}, {"title": "Run it", "status": "pending"}]}, thread=t["id"])
+    j.check("the tool takes them", "error" not in a, a)
     j.shows("Write the test", called="the agent's todos show up by themselves")

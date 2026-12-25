@@ -35,7 +35,7 @@ def tools_and_their_details(j):
     stored = j.run.sql("SELECT * FROM turn_items WHERE thread_id = ?", t["id"])
     j.check("the three actions are stored", len(stored) >= 3, stored)
     j.ui.press("button:~Open diff for")
-    j.shows("edited by claude", called="View diff shows the change")
+    j.check("View diff opens the diffs", [n for n in j.ui.tree().find("button:Diffs") if "selected" in n.flags])
 
 
 @journey("Conversation")

@@ -21,7 +21,7 @@ def memory_topic(j):
     if files: j.check("with its text", "Run race tests before tagging." in open(files[0]).read(), open(files[0]).read())
     j.check("an agent finds it over MCP", "Deployment rules" in json.dumps(j.run.mcp("memory_list")))
     w.press("button:Forget")
-    w.press("~Show forgotten")
+    w.press("button:Show forgotten") if w.has("button:Show forgotten") else w.press("button:Toggle selection")
     j.shows("Forgotten")
     w.press("button:Undo / Restore")
     j.shows("=button:Forget", called="a forgotten topic comes back")
@@ -36,7 +36,7 @@ def volume_and_versions(j):
     name = next((n for n in w.settle().nodes if n.role == "field" and n.x > 300), None)
     if not j.check("the dialog has a field for the name", name): return
     w.fill(name, "notes")
-    w.press("button:Create Volume")
+    w.press("button:Create")
     j.until("the volume is stored", lambda: [v for v in j.run.sql("SELECT * FROM drive_volumes") if "notes" in str(v)])
     w.press("button:New File")
     j.picture("new file")

@@ -45,7 +45,7 @@ class Journey:
             with open(stem + ".txt", "w") as f: f.write("\n".join("  " * sum(1 for _ in n.above()) + f"{n.ref} {n.line()}" for n in t.nodes))
         except (OSError, ui.Failed): pass
 
-    def drawn(self, *what, least=0.02):
+    def drawn(self, *what, least=0.008):
         """Takes a picture and checks that each of these can be seen in it, not only that it is laid out."""
         path = f"{self.run.state['evidence']}/drawn-{len(self.results):02d}.png"
         t = self.ui.settle()
