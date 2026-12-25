@@ -18,7 +18,7 @@ an installed Nova.
   --committed          Build the last commit instead of the files as they are
   --novad              Only build the daemon without a window, build/darwin-arm64/novad
   --program FILE       Pack this program instead of building one: nova.nova.main, or nova.release.main with
-                       --release-identity, as the compiler left it
+                       --release-identity
   --linux-novad DIR    Take novad-linux-amd64 and novad-linux-arm64 from DIR, for sandboxes
   --out DIR            Put the result in DIR
   -h, --help
@@ -100,17 +100,17 @@ bin=$app/Contents/MacOS
 res=$app/Contents/Resources
 mkdir -p "$bin" "$res"
 
-if [ $release = 1 ]; then nova="$bin/$name" entry=nova.release.main other=nova.nova.main; else nova=$bin/nova entry=nova.nova.main other=nova.release.main; fi
+if [ $release = 1 ]; then nova="$bin/$name" entry=nova.release.main; else nova=$bin/nova entry=nova.nova.main; fi
 if [ -n "$program" ]; then
   [ -x "$program" ] || die "no program at $program"
+  # The wrong one would touch an installed Nova's files from a development build, or leave them behind after
+  # replacing it. Only nova.release.main holds these words.
+  if LC_ALL=C grep -aqE 'nova-identity:release|nova\.release\.main' "$program"; then is=1; else is=0; fi
+  [ $is = $release ] || die "this bundle needs $entry, and $program isn't that"
   cp "$program" "$nova"
 else
   build "$entry" "$nova"
 fi
-# The names of its functions, which `slim` takes away, tell which of the two it is. The wrong one would touch
-# an installed Nova's files from a development build, or leave them behind after replacing it.
-has() { LC_ALL=C grep -aqF "$1" "$nova"; }
-if ! has "$entry" || { [ $release = 0 ] && has "$other"; }; then die "this bundle needs $entry, and ${program:-the program} isn't that, or was stripped"; fi
 slim "$nova"
 chmod 755 "$nova"
 minimum=$(/usr/bin/otool -l "$nova" | awk '/LC_BUILD_VERSION/ { on = 1 } on && $1 == "minos" { print $2; exit }')
