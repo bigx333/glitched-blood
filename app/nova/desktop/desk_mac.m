@@ -244,7 +244,8 @@ uint32_t nova_desk_ask(const uint8_t *title_p, uint64_t title_n, const uint8_t *
             }
             // A button has only one key, and the last one's is Return.
             id keys = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
-                if (e.window != alert.window || e.keyCode != 53) return e;
+                bool period = (e.modifierFlags & NSEventModifierFlagCommand) && [e.charactersIgnoringModifiers isEqualToString:@"."];
+                if (e.window != alert.window || (e.keyCode != 53 && !period)) return e;
                 [alert.buttons.lastObject performClick:nil];
                 return nil;
             }];
