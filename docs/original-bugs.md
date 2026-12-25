@@ -1702,6 +1702,13 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Test:** `app/workspace/attributes_tests.blood`. For Linux there is only a trial by hand, in a container, of copying; taking the folder's list off is neither compiled nor tried there yet.
 - **Status:** e0fa7bf and 3316d19
 
+### 297. In a narrow Diffs pane a comment on a line can't be finished, and its field never takes the keys by itself
+- **Where:** `renderAnnotation` in `internal/ui/panes/diffs.go:1465`, and `placeAnnotations` in MyGo's `ui/editor/diffmount.go`, which gives a comment the width of its side's column.
+- **What happens:** side by side with the list of files open, a column is little more than 100 points wide. The field has at least 120, so Queue, Send and Cancel are cut off. `startComment` doesn't focus the field: one has to click it first. (From the code.) In the port the field had no least width, so there was none left to see, and the focus went to a place that doesn't exist.
+- **Fix:** where its column is narrow, a comment goes on over the other side, which is empty there, and has its buttons under the field. The list of files leaves the changes at least 200 points, and in a very narrow pane goes away while a comment is written. The button on a line, a press on its number and the button over the file bring the field into view and give it the keys.
+- **Test:** "a comment has room to write in at every width..." in `app/ui/panes/diffs_tests.blood`; the scene `pane-diff-comment`; the journey `a_comment_on_a_line_of_a_diff`
+- **Status:** dd4d2b8
+
 ### 300. Option+click in a terminal goes too far over letters with marks
 - **Where:** `newPromptRow` and `promptArrows` in MyGo's `plugins/terminal/prompt.go`; `RowText` in its `internal/vt/terminal.go` gives every code point of a cell.
 - **What happens:** it sends an arrow key for each code point, but `/bin/sh` moves over a letter and its marks, or a joiner, in one step. A click left of such a letter lands a place too far left for each mark between. Plain zsh counts code points, unless it has `COMBINING_CHARS` set, as macOS's `/etc/zshrc` does.
