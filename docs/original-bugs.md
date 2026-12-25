@@ -1323,6 +1323,14 @@ Seen in the port, which had copied 221 and 222, and read in the original's code;
 - **Test:** "Home draws nothing behind another app, and its ribbon goes on from where it stood" in `app/ui/composer/home_tests.blood`
 - **Status:** c71eeb6
 
+### 226. What commands print is kept for as long as the app is connected
+- **Where:** `CommandOutputs` in `internal/ui/state/state.go:3374`. Every piece that any command in any thread prints is added there, and only another hub empties it (`hubs.go:178`).
+- **What happens:** the app's memory grows with all that the agents' commands print, also in threads that nobody opens.
+- **Fix:** once there are more than 200, the oldest go. What a thread at work printed stays, and what is open in a chat. For the others the hub's preview shows, and "Load full output" brings all of it back.
+- **Repeat:** have agents run builds all day and watch the app's memory. Read in the original's code; the port did the same.
+- **Test:** "what commands printed is let go in time, but not what is open or comes from a thread at work" in `app/ui/thread/timeline_tests.blood`
+- **Status:** 0f7d304
+
 ## Found by reading the composer line by line
 
 Read in the original's code. The tests showed 160 to 166, 168 and 169 in the port, which had copied them; none was tried in the original's running app.
