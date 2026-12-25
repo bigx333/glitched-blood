@@ -64,6 +64,8 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     return s;
 }
 
+#include "a11y_role_mac.inc"
+
 @interface UiA11yElement : NSAccessibilityElement
 @property (nonatomic, weak)   UiA11yStore *store;
 @property (nonatomic, assign) uint64_t     nodeId;
@@ -77,6 +79,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @property (nonatomic, assign) uint32_t     posInSet;
 @property (nonatomic, assign) uint32_t     setSize;
 @property (nonatomic, assign) uint32_t     textBits, selFrom, selTo; // a11y_text_mac.inc
+@property (nonatomic, assign) uint32_t     asBits; // a11y_role_mac.inc
 @property (nonatomic, copy)   NSString    *labelText;
 @property (nonatomic, copy)   NSString    *valueText;
 @property (nonatomic, assign) NSUInteger   orderIndex;
@@ -126,10 +129,11 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 
 - (NSAccessibilityRole)accessibilityRole {
     if (self.roleRaw == UI_A11Y_ROLE_TEXT_FIELD && (self.textBits & UI_A11Y_MULTILINE) != 0u) return NSAccessibilityTextAreaRole;
-    return ns_role_for(self.roleRaw);
+    return as_role(self.asBits) ?: ns_role_for(self.roleRaw);
 }
 
 - (NSAccessibilitySubrole)accessibilitySubrole {
+    if (as_role(self.asBits)) return as_subrole(self.asBits);
     if (self.roleRaw == UI_A11Y_ROLE_LIST_ITEM) return NSAccessibilityTableRowSubrole;
     if (self.roleRaw == UI_A11Y_ROLE_DIALOG) return NSAccessibilityDialogSubrole;
     if (self.roleRaw == UI_A11Y_ROLE_TEXT_FIELD && (self.flagsRaw & UI_A11Y_FLAG_SECURE) != 0u) return NSAccessibilitySecureTextFieldSubrole;
@@ -137,6 +141,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 - (NSString *)accessibilityRoleDescription {
+    if (as_role(self.asBits)) return as_description(self.asBits);
     if (self.roleRaw == UI_A11Y_ROLE_HEADING) return @"heading";
     if (self.roleRaw == UI_A11Y_ROLE_DIALOG) return @"dialog";
     if (self.setSize > 0u && self.posInSet > 0u) {
@@ -151,6 +156,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 - (NSString *)accessibilityLabel {
     if (self.labelText.length == 0) return nil;
     if (self.roleRaw == UI_A11Y_ROLE_BUTTON) return nil;
+    if (as_role(self.asBits)) return self.labelText;
     // A switch speaks its label through accessibilityTitle and its state through the @0/@1 value.
     if (self.roleRaw == UI_A11Y_ROLE_SWITCH) return nil;
     if ((self.roleRaw == UI_A11Y_ROLE_LABEL || self.roleRaw == UI_A11Y_ROLE_HEADING) &&
@@ -170,6 +176,8 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 - (id)accessibilityValue {
+    id own = nil;
+    if (as_value(self.asBits, self.flagsRaw, &own)) return own;
     // A check box value is always an explicit NSNumber: 0 = off, 1 = on, 2 = mixed.
     if (self.roleRaw == UI_A11Y_ROLE_SWITCH) {
         if ((self.flagsRaw & UI_A11Y_FLAG_CHECKED) != 0u) return @1;
@@ -695,6 +703,7 @@ bool ui_mac_a11y_update(
                 el.selTo = n->set_size;
             }
             el.textBits = text_bits;
+            el.asBits = n->role == UI_A11Y_ROLE_TEXT_FIELD ? 0u : n->reserved;
             el.posInSet = text_bits ? 0u : n->pos_in_set;
             el.setSize = text_bits ? 0u : n->set_size;
             el.labelText = next_label;

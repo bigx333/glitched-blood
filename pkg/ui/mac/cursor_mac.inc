@@ -4,6 +4,7 @@
 #define UI_CURSOR_RESIZE_NESW 6u
 #define UI_CURSOR_GRAB        7u
 #define UI_CURSOR_GRABBING    8u
+#define UI_CURSOR_CROSSHAIR   9u
 
 // The one of a window's corner: from macOS 15 on a public one, before it AppKit's own.
 static NSCursor *diagonal_cursor(bool nwse) {

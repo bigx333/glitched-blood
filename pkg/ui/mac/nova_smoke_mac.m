@@ -608,6 +608,16 @@ static bool check_own_text(void) {
     CHECK(r.location == 2 && r.length == 3 && [[el accessibilitySelectedText] isEqualToString:@" \U0001F600"], "selection %lu, %lu", r.location, r.length);
     CHECK([[el accessibilityStringForRange:NSMakeRange(6, 99)] isEqualToString:@"you"], "string for range");
     CHECK([el accessibilityLineForIndex:7] == 1 && NSEqualRanges([el accessibilityRangeForLine:1], NSMakeRange(6, 3)), "lines");
+    // A node that says what it is: a heading's value is its level, a tab's whether it's chosen.
+    UiA11yNode as[2] = { { .id = 8, .w = 100, .h = 20, .label_len = 7, .role = UI_A11Y_ROLE_LABEL, .reserved = (3u << 8) | (2u << 13) },
+                         { .id = 9, .w = 100, .h = 20, .label_len = 7, .role = UI_A11Y_ROLE_BUTTON, .flags = UI_A11Y_FLAG_SELECTED, .reserved = 4u << 8 } };
+    CHECK(blood_ui_a11y_update(host, as, 2, NULL, 0, (const uint8_t *)text, sizeof(text) - 1, 0, 0) == 1u, "update");
+    int right = 0;
+    for (id c in metal_view_of(host).accessibilityChildren) {
+        if ([[c accessibilityRole] isEqualToString:@"AXHeading"]) right += [[c accessibilityValue] isEqual:@2] && [[c accessibilityLabel] isEqualToString:@"Message"];
+        if ([[c accessibilitySubrole] isEqualToString:NSAccessibilityTabButtonSubrole]) right += [[c accessibilityValue] isEqual:@1] && [[c accessibilityTitle] isEqualToString:@"Message"];
+    }
+    CHECK(right == 2, "roles: %d", right);
     // Empty, it's still found, with the caret at its start.
     n.value_len = n.pos_in_set = n.set_size = 0;
     n.reserved = 1;
@@ -862,7 +872,7 @@ static bool watch(int secs) {
                 if (evs[i].kind == 1u) { ticks++; draw = true; }
                 if (evs[i].kind == 2u) { sizes++; draw = true; }
                 if (evs[i].kind == 7u) { printf("key %x mods %x\n", (unsigned)evs[i].a, evs[i].mods); }
-                if (evs[i].kind == 4u) { shape = (shape + 1u) % 9u; (void)blood_ui_set_cursor(host, shape); printf("shape %u\n", shape); }
+                if (evs[i].kind == 4u) { shape = (shape + 1u) % 10u; (void)blood_ui_set_cursor(host, shape); printf("shape %u\n", shape); }
             }
             if (!draw) continue;
             worst = fmax(worst, present_red(host));

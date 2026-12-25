@@ -1,0 +1,50 @@
+// The roles of View.role for VoiceOver (Glitched Nova addition, see pkg/UPSTREAM.md and
+// ui/access_role.blood). Included by a11y_mac.m before UiA11yElement.
+#define UI_A11Y_AS(bits)       (((bits) >> 8) & 31u) // In UiA11yNode.reserved, but for text fields.
+#define UI_A11Y_AS_LEVEL(bits) (((bits) >> 13) & 7u)
+
+enum { AS_NONE, AS_SPLITTER, AS_LINK, AS_HEADING, AS_TAB, AS_TAB_LIST, AS_IMAGE, AS_MENU, AS_MENU_ITEM, AS_CHECK_BOX, AS_RADIO, AS_SLIDER,
+       AS_PROGRESS, AS_LIST, AS_LIST_ITEM, AS_SEPARATOR, AS_POP_UP_BUTTON, AS_GROUP };
+
+static NSAccessibilityRole as_role(uint32_t bits) {
+    switch (UI_A11Y_AS(bits)) {
+    case AS_SPLITTER: case AS_SEPARATOR: return NSAccessibilitySplitterRole;
+    case AS_LINK:          return NSAccessibilityLinkRole;
+    case AS_HEADING:       return @"AXHeading"; // As WebKit's: its value is its level.
+    case AS_TAB: case AS_RADIO: return NSAccessibilityRadioButtonRole;
+    case AS_TAB_LIST:      return NSAccessibilityTabGroupRole;
+    case AS_IMAGE:         return NSAccessibilityImageRole;
+    case AS_MENU:          return NSAccessibilityMenuRole;
+    case AS_MENU_ITEM:     return NSAccessibilityMenuItemRole;
+    case AS_CHECK_BOX:     return NSAccessibilityCheckBoxRole;
+    case AS_SLIDER:        return NSAccessibilitySliderRole;
+    case AS_PROGRESS:      return NSAccessibilityProgressIndicatorRole;
+    case AS_LIST:          return NSAccessibilityListRole;
+    case AS_POP_UP_BUTTON: return NSAccessibilityPopUpButtonRole;
+    case AS_LIST_ITEM: case AS_GROUP: return NSAccessibilityGroupRole;
+    default: return nil;
+    }
+}
+
+static NSAccessibilitySubrole as_subrole(uint32_t bits) {
+    return UI_A11Y_AS(bits) == AS_TAB ? NSAccessibilityTabButtonSubrole : nil;
+}
+
+// What VoiceOver says for those whose role alone doesn't say it.
+static NSString *as_description(uint32_t bits) {
+    switch (UI_A11Y_AS(bits)) {
+    case AS_TAB:       return @"tab";
+    case AS_LIST_ITEM: return @"list item";
+    default:           return NSAccessibilityRoleDescription(as_role(bits), as_subrole(bits));
+    }
+}
+
+// The value of those that have one of their own kind; NO leaves it to the text.
+static BOOL as_value(uint32_t bits, uint32_t flags, id *value) {
+    switch (UI_A11Y_AS(bits)) {
+    case AS_HEADING:   *value = @(UI_A11Y_AS_LEVEL(bits)); return YES;
+    case AS_CHECK_BOX: *value = (flags & UI_A11Y_FLAG_CHECKED) ? @1 : @0; return YES;
+    case AS_TAB: case AS_RADIO: *value = (flags & (UI_A11Y_FLAG_SELECTED | UI_A11Y_FLAG_CHECKED)) ? @1 : @0; return YES;
+    default: return NO;
+    }
+}

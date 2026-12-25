@@ -211,6 +211,22 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - New: `ui/mac/edit_mac.inc`. A click on an item of the Edit menu reaches fields the engine draws as the item's keys, and ⌥⇧⌘V pastes in them. Upstream's menu does nothing there. `app_role_item` in `ui/mac/app_mac.inc` has MyGo's items.
 - Hook: `edit_mods` where the poll loop in `ui/mac/shell_mac.m` reads a key's modifiers.
 
+### ui: how a surface leaves
+
+- New: `ui/slab/exit.blood` (`Style.exit`: scale, offset and a curve of its own for a node with `fade_exit` and all that's in it), `ui/exit_tests.blood`. Upstream only fades what leaves, in the entrance's time.
+- Hook: `Style.exit`, `exit_root`, `exit_up` and `Shown.leaving` in `ui/slab/slab.blood`; `exit_place` and `scale_style` where `ui/routing/projection.blood` works out a row's style; `leave_with`, `keep_leaving`, `move_leaving` in `keep_ghosts` of `ui/slab/motion.blood`; `View.style` in `ui/view.blood`. `size_of<Style>` is 656 now.
+
+### ui: what a node is to a screen reader
+
+- New: `ui/access_role.blood` (`View.role`), `ui/mac/a11y_role_mac.inc`, `ui/access_role_tests.blood`. The role travels in `A11yNode.reserved`; Linux keeps the role of what the node is made of.
+- Hook: `Mark.reads` in `ui/view.blood` and `ui/slab/memo.blood`; `build` and `speak` in `ui/a11y.blood`; `asBits` in `ui/mac/a11y_mac.m`.
+
+### ui: smaller additions
+
+- `ui/selection_color.blood` (`View.selection_color`): the colour of selected text in fields, fixed in upstream's `ui/slab/field.blood`. `Decl.selection` in `ui/slab/slab.blood`.
+- `PointerCursor.Crosshair` (macOS).
+- `cmds.focus` for a box with `on_click` also waits for an overlay to go, as for a button: `takes_focus` and `focus_shows` in `ui/routing/projection.blood`, used in `ui/step.blood`. Tests: `ui/waiting_focus_tests.blood`.
+
 ### ui.app: other packages may depend on it
 
 - Hook: `ffi: Ffi {}` in `ui/app/package.blood`, without which its tests are refused as soon as a package depends on it (a dependent then needs `allow_ffi: true`), and `main` in `ui/app/guide_tests.blood` needs `ui.WindowHost` instead of providing it.

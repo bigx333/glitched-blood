@@ -1148,6 +1148,7 @@ static NSCursor *ns_cursor_for(uint32_t kind) {
         case UI_CURSOR_RESIZE_NESW: return diagonal_cursor(false);
         case UI_CURSOR_GRAB:      return [NSCursor openHandCursor];
         case UI_CURSOR_GRABBING:  return [NSCursor closedHandCursor];
+        case UI_CURSOR_CROSSHAIR: return [NSCursor crosshairCursor];
         default:                  return [NSCursor arrowCursor];
     }
 }
@@ -4051,7 +4052,7 @@ static void apply_cursor_invalidation(uint64_t host) {
 }
 
 uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
-    if (kind > UI_CURSOR_GRABBING) return 0u;
+    if (kind > UI_CURSOR_CROSSHAIR) return 0u;
     bool has_win = false;
     {
         BORROW_SHELL(s, host);
