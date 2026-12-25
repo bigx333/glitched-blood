@@ -5,7 +5,10 @@ priv const THUMB: f32 = 56.0
 priv const CARD_W: f32 = 420.0
 priv const CARD_THUMB: f32 = 40.0
 /// Larger than this no annotation is.
-priv const MAX_CARD: i64 = 262_144
+priv const MAX_CARD: i64 = nova.annotate.card.MAX_PAYLOAD_BYTES.to_i64()
+/// How often an annotation is loaded, the second time after this long, then each after twice as long.
+priv const CARD_TRIES: u64 = 5
+priv const CARD_RETRY_S: i64 = 30
 
 pub fn is_annotation(a: nova.protocol.Attachment) -> bool { a.mime_type == nova.protocol.ANNOTATION_MIME || a.filename.ends_with(nova.protocol.ANNOTATION_FILE_SUFFIX) }
 
@@ -19,6 +22,36 @@ pub fn is_picture(a: nova.protocol.Attachment) -> bool {
 
 /// What is known of an annotation's file.
 pub enum CardFile { Loading, Ready(nova.annotate.card.Card), Failed }
+
+pub struct CardLoad {
+    pub file: CardFile = .Loading
+    priv loading: bool = false
+    priv tries: u64 = 0
+    /// When it may load again; `.None` for never
+    priv again: Option<nova.protocol.Time> = .None
+}
+
+/// What a load brought.
+@derive(Eq)
+pub enum CardReply {
+    Here(nova.annotate.card.Card),
+    /// Not now: the hub couldn't be reached
+    Lost,
+    /// Never: it is gone, or no annotation
+    Broken,
+}
+
+/// Takes what a load brought.
+fn CardLoad.take(mut k: CardLoad, reply: CardReply, now: nova.protocol.Time) {
+    k.loading = false
+    if reply is .Here(card) { k.file = .Ready(card.clone()); return }
+    k.file = .Failed
+    k.tries += 1
+    k.again = if reply == .Broken || k.tries >= CARD_TRIES { .None } else { .Some(now.add_nanos((CARD_RETRY_S << (k.tries - 1).to_i64()) * 1_000_000_000)) }
+}
+
+/// Whether to load it now. One that failed stays so in view while it is tried again.
+fn CardLoad.is_due(k: CardLoad, now: nova.protocol.Time) -> bool { !k.loading && (if k.again is .Some(at) { at <= now } else { k.tries == 0 && k.file is .Loading }) }
 
 priv fn picture_source(app: nova.ui.state.AppState, a: nova.protocol.Attachment) -> nova.ui.state.PictureSource { .Attachment { id: a.id.clone(), path: if app.is_remote_hub() { "" } else { a.local_path.clone() } } }
 
@@ -36,7 +69,7 @@ priv fn sorted_attachments(app: nova.ui.state.AppState, c: Chat, m: nova.protoco
     let shown: Set<str> = Set.new()
     for i in 0..m.attachments.len() {
         let a = m.attachments[i]
-        if is_annotation(a) && c.annotations.get_view_str(a.id) is .Some(.Ready(card)) {
+        if is_annotation(a) && c.annotations.get_view_str(a.id) is .Some(k) && k.file is .Ready(card) {
             out.cards.push(i)
             let _ = shown.insert(card.image.clone())
         }
@@ -45,7 +78,8 @@ priv fn sorted_attachments(app: nova.ui.state.AppState, c: Chat, m: nova.protoco
         let a = m.attachments[i]
         if out.cards.contains(i) || (shown.contains(a.filename) && a.filename.starts_with("browser-annotation-") && a.filename.ends_with(".png")) { continue }
         // Nothing shows while an annotation loads, so that no chip flashes first.
-        if is_annotation(a) && !(c.annotations.get_view_str(a.id) is .Some(.Failed)) { continue }
+        let failed = if c.annotations.get_view_str(a.id) is .Some(k) { k.file is .Failed } else { false }
+        if is_annotation(a) && !failed { continue }
         if thumb_of(app, a) is .Some(_) { out.thumbs.push(i) } else { out.files.push(i) }
     }
     out
@@ -56,9 +90,12 @@ priv fn want_attachments(mut c: Chat, mut app: nova.ui.state.AppState, m: nova.p
     for a in m.attachments {
         if a.id == "" { continue }
         if is_annotation(a) {
-            if c.annotations.contains_str(a.id) { continue }
-            if a.size > MAX_CARD { c.annotations.insert(a.id.clone(), .Failed); continue }
-            c.annotations.insert(a.id.clone(), .Loading)
+            let i = c.annotations.ensure(a.id.clone(), CardLoad {})
+            let due = false
+            c.annotations.with_value_mut(i) { mut k =>
+                if a.size > MAX_CARD { k.file = .Failed } else if k.is_due(app.now) { k.loading = true; due = true }
+            }
+            if !due { continue }
             cx.run(.Annotation { thread_id: c.thread_id.clone(), id: a.id.clone(), path: if app.is_remote_hub() { "" } else { a.local_path.clone() } })
         } else if is_picture(a) { let _ = app.want_picture(picture_source(app, a), nova.ui.state.THUMBNAIL) }
     }
@@ -144,12 +181,13 @@ priv fn draw_thumb(app: nova.ui.state.AppState, pen: Pen, m: nova.protocol.Messa
 }
 
 /// Reads an annotation: its file when the hub is this Mac, else the hub's copy.
-priv fn load_annotation(id: str, path: str) -> Option<nova.annotate.card.Card> needs { nova.ui.backend.Backend, nova.ui.backend.Desk } {
-    // A file that can't be read, or read as a card, shows as a plain file.
+priv fn load_annotation(id: str, path: str) -> CardReply needs { nova.ui.backend.Backend, nova.ui.backend.Desk } {
     let local: Vec<u8> = if path == "" { [] } else { (try nova.ui.backend.Desk.read_file(path, MAX_CARD.to_u64())).ok() ?? [] }
     let bytes = if !local.is_empty() { local } else {
-        let .Some(file) = (try nova.ui.backend.Backend.download_attachment(id)).ok() else { return .None }
-        file.bytes
+        match (try nova.ui.backend.Backend.download_attachment(id)) {
+            .Ok(file) => file.bytes.clone(),
+            .Err(e) => return if e.is_permanent() { .Broken } else { .Lost },
+        }
     }
-    (try nova.annotate.card.read_card(std.text.from_utf8_lossy(bytes))).ok()
+    match (try nova.annotate.card.read_card(std.text.from_utf8_lossy(bytes))) { .Ok(card) => .Here(card), .Err(_) => .Broken }
 }
