@@ -66,6 +66,14 @@ def main():
                     k=(m,re.sub(r'#[0-9a-f]+|: index.*','',why[0])[:260]); ends[k]=ends.get(k,0)+1
                     if ends[k]==1: print('ENDED',m,json.dumps({k:v for k,v in c.items() if k!='projectId'})[:300],'|',k[1],flush=True)
                     r.start_daemon()
+        # Kept now, and used only later.
+        if not sys.argv[1:]:
+            r.call('project.setupUpdate',projectId=p,hooks=[{'name':'h','command':'echo hi','timeoutSeconds':2**63-1}])
+            for c in I: r.call('thread.update',id=t,compactAt=max(c,0)); r.call('message.send',threadId=t,text='on')
+            try: print('setup:',r.call('project.setupRun',projectId=p).get('lastStatus'))
+            except Exception as e: print('setup:',e)
+            time.sleep(3)
+            if not runs.alive(r.state['daemon_pid'],r.data): print('ENDED by what was kept',[l for l in r.tail('daemon.log',400).split('\n') if 'blood trap' in l][-1:]); r.start_daemon()
         print(n,'calls,',len(ends),'ways to end it')
         print({k:v for k,v in said.items() if v!='ok'})
     finally: r.cleanup()
