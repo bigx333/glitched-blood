@@ -80,9 +80,9 @@ Nothing changes in `window`. `thread/area.blood` is a complete small example wit
 
 ## Speed
 
-- Long lists must be virtual (`v.list`). Laying out all of a 2,000-message chat took 168 ms a frame; the last 30 messages, about 6 ms on a machine under heavy load.
+- Long lists must be virtual (`v.list`), the sidebar and the chat are. Laying out all of a 2,000-message chat took 168 ms a frame.
 - `v.col_rev(key, app.rev([.Threads]), box)` keeps a subtree until what it reads changes, also inside an area (since 8d253c9). It pays for large parts that rarely change: memos around whole areas saved only about 0.1 ms per keystroke.
-- `nova.ui.demo --latency` types into the composer with 500 threads and 2,000 messages. Build it without `--dev`.
+- `nova.ui.demo --latency` times the whole window with 500 threads and 2,000 messages, off screen. Build it with `--release`. On 25 December 2026, with a load of 56 to 60 from other work on 850 nodes, our own work took (the middle one and the 95th of 100, in ms, from two runs): typing 2.2 and 7 to 11, scrolling the chat 1.5 and 7 to 10, scrolling the sidebar 1.5 and 5 to 17, a reply streaming in 1.8 and 5 to 8. About half is handling the message, the rest drawing. Nothing happening costs nothing. How long a real window takes to show it isn't in these.
 
 What each area reads, for a memo or for `sync`:
 
