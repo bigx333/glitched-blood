@@ -50,6 +50,8 @@ app.note_unsaved("drive", [Unsaved { key: "drive:file:a.md", name: "a.md", place
 
 Going elsewhere, closing tabs and quitting ask by themselves, and go on once nothing the question is about is in the list any more. Without `places` only quitting and another hub ask.
 
+A text that can't be saved as it stands, such as a comment that is half written, has `can_save: false`: the question then has only Discard and Cancel. If it is about several and some can be saved, Save saves those, and the question comes again for the others.
+
 ## Add something
 
 The Threads page gets a filter, and a button that archives a thread. In `pages/area.blood`:

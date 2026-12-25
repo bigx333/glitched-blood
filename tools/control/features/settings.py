@@ -235,3 +235,28 @@ def typed_text_is_asked_about(j):
     j.until("and then quits", lambda: j.run.has_quit())
     j.restart()
     j.check("it opens again without a question", not j.ui.has("text:~Save changes to"))
+
+    # A new issue whose dialog was closed.
+    w = j.ui
+    issues = lambda: [r["title"] for r in j.run.sql("SELECT title FROM issues")]
+    j.page("Issues")
+    w.press("button:New Issue")
+    w.fill("field:Assignee (optional)", "Ada")
+    w.key("Escape")
+    w.event(10)
+    j.shows('Discard "New issue"?', called="quitting asks about a new issue as well")
+    j.check("without a title it can't be saved", not w.has("button:Save") and w.has("button:Discard"))
+    j.picture("only discard")
+    w.press("button:Cancel")
+    w.press("button:New Issue")
+    w.fill("field:Issue title...", "Half an issue")
+    w.key("Escape")
+    w.event(10)
+    w.wait('Save changes to "Half an issue"?')
+    try: w.key("Enter", settle=False)
+    except OSError: pass
+    j.until("with one, Save makes it", lambda: issues() == ["Half an issue"])
+    j.until("and then quits", lambda: j.run.has_quit())
+    j.restart()
+    j.page("Issues")
+    j.shows("Half an issue", called="it is there the next time")

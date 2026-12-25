@@ -102,6 +102,8 @@ pub struct IssuesState {
     /// The description as it was when the editor opened, and the issues whose edited one waits while another is open
     edit_from: str = ""
     unsaved: Set<str> = Set.new()
+    /// The descriptions on their way to the hub
+    sent: Map<str, str> = Map.new()
     comments: Map<str, Vec<nova.protocol.IssueComment>> = Map.new()
     /// Whose comments were asked for
     asked_comments: Set<str> = Set.new()
@@ -132,7 +134,7 @@ pub struct IssuesState {
     /// What the user was asked about deleting
     asked: Vec<str> = []
     undo: nova.ui.state.Undo<nova.protocol.Issue> = nova.ui.state.Undo {}
-    /// "comment", "relation" or "create" while one is on its way: a second press does nothing
+    /// "comment:" with an issue, "relation" or "create" while one is on its way: a second press does nothing
     busy: Set<str> = Set.new()
     changes: u64 = 0
     seen: u64 = 0
@@ -410,15 +412,7 @@ fn on_issues(mut app: nova.ui.state.AppState, mut s: State, move msg: IssuesMsg,
             let _ = s.issues.unsaved.remove(s.issues.opened)
             s.issues.editing = false
         },
-        .SaveDescription => {
-            let id = s.issues.opened.clone()
-            let text = s.texts.get(description_field(id))
-            let _ = s.issues.unsaved.remove(id)
-            if find_issue(app, id) is .Some(i) { s.issues.undo.keep("description:$id", app.issues[i]) }
-            edit_issue(mut app, id) { mut x => x.description = text.clone() }
-            s.issues.editing = false
-            cx.run(.Issues(.Update(nova.protocol.IssueUpdateParams { id, description: .Some(text.clone()) })))
-        },
+        .SaveDescription => { let id = s.issues.opened.clone(); save_description(mut app, mut s, id, mut cx) },
         .RelationKind(k) => s.issues.relation_kind = k.clone(),
         .RelationTarget(id) => s.issues.relation_target = id.clone(),
         .AddRelation => {
@@ -428,13 +422,7 @@ fn on_issues(mut app: nova.ui.state.AppState, mut s: State, move msg: IssuesMsg,
             cx.run(.Issues(.AddRelation(nova.protocol.IssueRelationAddParams { issue_id: id, target_issue_id: target, kind: s.issues.relation_kind.clone() })))
         },
         .RemoveRelation { issue, id } => cx.run(.Issues(.RemoveRelation { issue: issue.clone(), id: id.clone() })),
-        .PostComment => {
-            let body = nova.ui.state.trimmed(s.texts.get(comment_field(s.issues.opened)))
-            if body == "" { return }
-            if !s.issues.busy.insert("comment") { return }
-            let author = if app.preferences.user_name == "" { "local" } else { app.preferences.user_name.clone() }
-            cx.run(.Issues(.Comment(nova.protocol.IssueAddCommentParams { issue_id: s.issues.opened.clone(), author, body })))
-        },
+        .PostComment => { let id = s.issues.opened.clone(); post_comment(app, mut s, id, mut cx) },
         .GoThread(id) => app.open_thread(id),
         .Board(m) => {
             if m is .Drop(id) {
@@ -457,15 +445,7 @@ fn on_issues(mut app: nova.ui.state.AppState, mut s: State, move msg: IssuesMsg,
         .NewState(id) => s.issues.new_state = id.clone(),
         .NewPriority(p) => s.issues.new_priority = p,
         .CancelNew => s.issues.new_open = false,
-        .Create => {
-            let title = nova.ui.state.trimmed(s.issues.new_title)
-            if title == "" || !s.issues.busy.insert("create") { return }
-            cx.run(.Issues(.Create(nova.protocol.IssueCreateParams {
-                project_id: if app.projects.is_empty() { "" } else { app.projects[0].id.clone() }
-                title, description: s.texts.get("issue-new"), state_id: s.issues.new_state.clone(), priority: nova.protocol.IssuePriority.from_number(s.issues.new_priority)
-                assignee: nova.ui.state.trimmed(s.issues.new_assignee)
-            })))
-        },
+        .Create => create_issue(app, mut s, mut cx),
         .Comments { id, reply } => if reply is .Ok(r) { s.issues.comments.insert(id.clone(), r.comments.items.clone()) },
         .Moved { id, to, error } => {
             let was = s.issues.undo.take("state:$id", error is .Some(_))
@@ -477,8 +457,14 @@ fn on_issues(mut app: nova.ui.state.AppState, mut s: State, move msg: IssuesMsg,
             // Each update is of one thing.
             let what = if params.priority is .Some(_) { "priority" } else if params.description is .Some(_) { "description" } else { "labels" }
             let was = s.issues.undo.take("$what:${params.id}", error is .Some(_))
+            if what == "description" { let _ = s.issues.sent.remove(params.id) }
             let .Some(e) = error else { return }
-            refused(mut app, "Update failed", e)
+            if what == "description" && !(s.issues.opened == params.id && s.issues.editing) {
+                // The text is still in its field: the editor opens again with it.
+                let _ = s.issues.unsaved.insert(params.id.clone())
+                if s.issues.opened == params.id { s.issues.editing = true }
+            }
+            if what != "description" || !app.save_failed(description_key(params.id), "$e") { refused(mut app, "Update failed", e) }
             if was is .Some(old) && find_issue(app, params.id) is .Some(i) {
                 match what {
                     "priority" => if params.priority == .Some(app.issues[i].priority) { app.issues[i].priority = old.priority },
@@ -503,11 +489,11 @@ fn on_issues(mut app: nova.ui.state.AppState, mut s: State, move msg: IssuesMsg,
         },
         .RelationAdded { target, kind, issue, reply } => { let _ = s.issues.busy.remove("relation"); relation_added(mut app, mut s.issues, target, kind, issue, reply) },
         .Commented { id, body, reply } => {
-            let _ = s.issues.busy.remove("comment")
+            let _ = s.issues.busy.remove("comment:$id")
             match reply {
-                .Err(e) => { let _ = app.toast(.Error, "Comment failed", "$e") },
+                .Err(e) => if !app.save_failed(issue_comment_key(id), "$e") { let _ = app.toast(.Error, "Comment failed", "$e") },
                 .Ok(c) => {
-                    if c.id == "" { let _ = app.toast(.Error, "Comment failed", "daemon returned empty comment ID"); return }
+                    if c.id == "" { if !app.save_failed(issue_comment_key(id), "daemon returned empty comment ID") { let _ = app.toast(.Error, "Comment failed", "daemon returned empty comment ID") }; return }
                     // The hub's own list may have come first.
                     let list = s.issues.comments.take_or(id, [])
                     if list.find_index({ x => x.id == c.id }) is .None { list.push(c.clone()) }
@@ -519,23 +505,54 @@ fn on_issues(mut app: nova.ui.state.AppState, mut s: State, move msg: IssuesMsg,
         .Created(reply) => {
             let _ = s.issues.busy.remove("create")
             match reply {
-                .Err(e) => { let _ = app.toast(.Error, "Create issue failed", "$e") },
+                .Err(e) => if !app.save_failed(new_issue_key(), "$e") { let _ = app.toast(.Error, "Create issue failed", "$e") },
                 .Ok(x) => {
-                    if x.id == "" { let _ = app.toast(.Error, "Create issue failed", "daemon returned empty issue ID"); return }
+                    if x.id == "" { if !app.save_failed(new_issue_key(), "daemon returned empty issue ID") { let _ = app.toast(.Error, "Create issue failed", "daemon returned empty issue ID") }; return }
                     // The hub's own list may have come first.
                     if find_issue(app, x.id) is .Some(i) { app.issues[i] = x.clone() } else { nova.ui.state.insert_at(mut app.issues, 0, x.clone()) }
                     app.touch(.Data)
                     go_to_issue(mut app, mut s, x.id)
-                    s.issues.new_title = ""
-                    s.issues.new_assignee = ""
-                    s.texts.set("issue-new", "")
-                    s.issues.new_open = false
+                    clear_new_issue(mut s)
                     let _ = app.toast(.Success, "Issue created", "${if x.code != "" { x.code } else { x.id }} · ${x.title}")
                 },
             }
         },
     }
     s.issues.changes += 1
+}
+
+fn save_description(mut app: nova.ui.state.AppState, mut s: State, id: str, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let text = s.texts.get(description_field(id))
+    let _ = s.issues.unsaved.remove(id)
+    if find_issue(app, id) is .Some(i) { s.issues.undo.keep("description:$id", app.issues[i]) }
+    edit_issue(mut app, id) { mut x => x.description = text.clone() }
+    if s.issues.opened == id { s.issues.editing = false }
+    s.issues.sent.insert(id.clone(), text.clone())
+    cx.run(.Issues(.Update(nova.protocol.IssueUpdateParams { id: id.clone(), description: .Some(text.clone()) })))
+}
+
+fn post_comment(app: nova.ui.state.AppState, mut s: State, id: str, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let body = nova.ui.state.trimmed(s.texts.get(comment_field(id)))
+    if body == "" || !s.issues.busy.insert("comment:$id") { return }
+    let author = if app.preferences.user_name == "" { "local" } else { app.preferences.user_name.clone() }
+    cx.run(.Issues(.Comment(nova.protocol.IssueAddCommentParams { issue_id: id.clone(), author, body })))
+}
+
+fn create_issue(app: nova.ui.state.AppState, mut s: State, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    let title = nova.ui.state.trimmed(s.issues.new_title)
+    if title == "" || !s.issues.busy.insert("create") { return }
+    cx.run(.Issues(.Create(nova.protocol.IssueCreateParams {
+        project_id: if app.projects.is_empty() { "" } else { app.projects[0].id.clone() }
+        title, description: s.texts.get("issue-new"), state_id: s.issues.new_state.clone(), priority: nova.protocol.IssuePriority.from_number(s.issues.new_priority)
+        assignee: nova.ui.state.trimmed(s.issues.new_assignee)
+    })))
+}
+
+fn clear_new_issue(mut s: State) {
+    s.issues.new_title = ""
+    s.issues.new_assignee = ""
+    s.texts.set("issue-new", "")
+    s.issues.new_open = false
 }
 
 priv fn set_priority(mut app: nova.ui.state.AppState, mut s: IssuesState, id: str, n: i64, mut cx: nova.ui.state.Cx<Msg, Job>) {
