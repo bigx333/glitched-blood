@@ -113,3 +113,125 @@ def an_import_that_takes_long(j):
     j.equal("with all its messages", j.run.sql("SELECT count(*) AS n FROM messages")[0]["n"], n * lines)
     w.press("button:Scan Disk")
     j.shows("Imported", limit=60)
+
+
+def answers(j, leave, title, still, nothing, stored, again):
+    """Leaves edits with `leave` and answers Cancel, Discard and Save. `still` holds while they are there, `nothing`
+    is what the daemon has before Save, `stored` holds after it, and `again` types them anew."""
+    w = j.ui
+    leave()
+    j.shows(title, called=f"{title} is asked")
+    j.picture(title)
+    w.press("button:Cancel")
+    w.wait("Save changes to", gone=True)
+    j.check("Cancel stays, with what was typed", still() and nothing())
+    leave()
+    w.wait("Save changes to")
+    w.press("button:Discard")
+    w.wait("Save changes to", gone=True)
+    j.check("Discard goes on and stores nothing", not still() and nothing())
+    again()
+    leave()
+    w.wait("Save changes to")
+    w.key("Enter")  # Save has the focus
+    j.until("Save stores it", stored)
+    w.wait("Save changes to", gone=True)
+    j.check("and goes on", not still())
+
+
+@journey("Settings", daemons=("ours",))
+def typed_text_is_asked_about(j):
+    w = j.ui
+    def value(field):
+        found = w.tree().find("field:" + field)
+        return found[0].value if found else ""
+
+    # A server that is being added, and another page.
+    servers = lambda: [x["name"] for x in j.run.call("mcp.list")["servers"]]
+    def half_a_server():
+        j.page("Drive")
+        w.press("button:~MCP Servers")
+        w.fill("field:MCP Server name", "local-docs")
+        w.fill("field:MCP Command", "npx")
+    half_a_server()
+    answers(j, lambda: j.page("Threads"), 'Save changes to "local-docs"?', lambda: value("MCP Command") == "npx", lambda: servers() == [], lambda: servers() == ["local-docs"], half_a_server)
+    j.page("Drive")
+    w.press("button:~MCP Servers")
+    w.press("button:Delete")
+    j.shows('Delete MCP server "local-docs"?', called="deleting it asks as well")
+    j.picture("delete a server")
+    w.press("button:Cancel")
+    j.check("Cancel keeps it", servers() == ["local-docs"])
+    w.press("button:Delete")
+    w.wait("Delete MCP server")
+    w.key("Enter")
+    w.wait("Delete MCP server", gone=True)
+    j.check("so does Return, as Cancel has the focus", servers() == ["local-docs"])
+    w.press("button:Delete")
+    w.wait("Delete MCP server")
+    w.press("button:Delete")  # only the dialog can be reached now
+    j.until("Delete deletes it", lambda: servers() == [])
+
+    # A new file's dialog, closed with Escape.
+    volume = j.run.call("drive.volumeCreate", scope="user", name="Notes")["id"]
+    files = lambda: [e["path"] for e in j.run.call("drive.tree", volumeId=volume)["entries"]]
+    w.press("button:~Files")
+    def half_a_file():
+        w.press("button:New File")
+        w.fill("field:path/to/file.md", "plan.md")
+    half_a_file()
+    answers(j, lambda: w.key("Escape"), 'Save changes to "plan.md"?', lambda: value("path/to/file.md") == "plan.md", lambda: files() == [], lambda: files() == ["plan.md"], half_a_file)
+
+    # A project's variable, and another page of Settings.
+    project = j.run.call("project.create", name="alpha", rootPath=j.run.seed_repo("alpha"))["id"]
+    keys = lambda: [x["key"] for x in j.run.call("project.envList", scope="project", scopeId=project)["vars"]]
+    w.press("button:Settings (⌘,)")
+    def half_a_variable():
+        w.press("button:Projects & setup")
+        if not w.has("field:Environment variable key"): w.press("button:alpha")
+        w.fill("field:Environment variable key", "API_URL")
+        w.fill("field:Environment variable value", "https://example.com")
+    half_a_variable()
+    answers(j, lambda: w.press("button:Appearance"), 'Save changes to "API_URL"?', lambda: value("Environment variable key") == "API_URL", lambda: keys() == [], lambda: keys() == ["API_URL"], half_a_variable)
+
+    # Boat's dialog, closed with Escape.
+    def org():
+        try: return json.load(open(j.run.data + "/sandbox-secrets.json"))["boat"].get("org", "")
+        except (FileNotFoundError, KeyError): return ""
+    def half_an_organization():
+        w.press("button:Machines & sandboxes")
+        w.press("button:Sign in to boat.dev")
+        w.press("button:Advanced")
+        w.fill("field:boat.dev organization", "acme-team")
+    half_an_organization()
+    answers(j, lambda: w.key("Escape"), 'Save changes to "boat.dev settings"?', lambda: value("boat.dev organization") == "acme-team", lambda: org() == "", lambda: org() == "acme-team", half_an_organization)
+
+    # Quitting.
+    name = lambda: j.run.call("settings.get").get("userName", "")
+    w.press("button:Profile")
+    before = name()
+    w.fill("field:Display / Git Name", "Ada")
+    w.event(10)
+    j.shows('Save changes to "Profile"?', called="quitting asks")
+    j.picture("quitting")
+    w.press("button:Cancel")
+    j.check("Cancel doesn't quit", value("Display / Git Name") == "Ada" and name() == before and not j.run.has_quit())
+    w.event(10)
+    w.wait("Save changes to")
+    try: w.press("button:Discard", settle=False)
+    except OSError: pass
+    j.until("Discard quits", lambda: j.run.has_quit())
+    j.equal("and stores nothing", name(), before)
+    j.restart()
+    w = j.ui
+    w.press("button:Settings (⌘,)")
+    w.press("button:Profile")
+    w.fill("field:Display / Git Name", "Ada")
+    w.event(10)
+    w.wait("Save changes to")
+    try: w.key("Enter", settle=False)
+    except OSError: pass
+    j.until("Save stores it", lambda: name() == "Ada")
+    j.until("and then quits", lambda: j.run.has_quit())
+    j.restart()
+    j.check("it opens again without a question", not j.ui.has("text:~Save changes to"))
