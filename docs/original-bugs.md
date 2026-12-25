@@ -1834,3 +1834,12 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Repeat:** in Settings, Prompts, write a paragraph that wraps, select a few words across the wrap, and press Left.
 - **Test:** "Left and Right leave a selection at its start and its end, also across a wrap" in `app/richtext/draw/draw_tests.blood`.
 - **Status:** the port never did it
+
+## Found by the user
+
+### 322. Home always scrolls a little, and has a scroll bar
+- **Where:** `s.MinHeight` of `nova-home-center` in `internal/ui/thread/home.go:176`: the window's height less 86.
+- **What happens:** what is around Home takes 90 points (the tabs 40, the page's header 40, the panel's lines and its margin 10). So Home is always 4 points higher than its place, at any size of the window. With a mouse, macOS shows its scroll bar all the time. Seen in the port; read in the original.
+- **Fix:** give the column the height of its place. To leave everything where it is, add the 4 points to its padding at the top.
+- **Test:** "Home fits its place exactly, so that it has nothing to scroll and no bar" in `app/ui/window/window_tests.blood`
+- **Status:** fixed in the commit that adds this entry
