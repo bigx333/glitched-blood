@@ -73,7 +73,7 @@ app/pele/port/port.sh draft pie    # /tmp/nova-port/pele-b/draft/pie
 4. **Compare**: `port.sh build pie`, then `port.sh compare pie`. The cases are every example of the type in
    pele-go's corpus, under 7 sets of options and 2 measurers, at 3 widths, plus 40 damaged variants of each.
    Errors are compared too: message, line, column and snippet. All of them must match. If the corpus has few
-   examples (the split below says how many), write more, as a JSON list of sources in
+   examples (see `internal/oracle/testdata/corpus`), write more, as a JSON list of sources in
    `port/extra/pie.json`, and delete `cases/pie.jsonl` to export again. Cover each
    statement and each config key the renderer reads.
 5. **Commit** the directory, the line in `types.blood`, and `parity/testdata/pie.jsonl` from `port.sh golden pie`,
@@ -144,25 +144,44 @@ functions, and the variables that several of them change to a state struct.
 In the original's names: `text.Layout` is `layout_label`, `common.LineEnd` `src_line_end`, and otherwise `CamelCase`
 is `snake_case`. The tool knows these.
 
-Shared directories are open to all three of us for additions. A change to what a helper does needs a run of
-`compare` for the types already in, and a message to the others. Commit it by itself, at once.
+A change to what a helper does needs a run of `compare` for every type.
 
-## Who ports what
+## How it compares
 
-33 types, of which `flowchart` and `sequence` are the examples. The other 31 are 48,600 lines of Go, split into three
-parts of about 16,000. Types that share code are together, and the common ones come first. In brackets: lines of
-Go, and examples in the corpus.
+All 33 types are ported. The last full comparison was one build of commit 842c06c against pele-go v0.2.0: every example
+of its corpus and those in `port/extra`, under 7 sets of options and 2 measurers, at 3 widths, plus 40 damaged variants of
+each. All 133,152 drawings and errors are the same, byte for byte:
 
-**A**, done: `pie` (513, 2), `git` (1360, 35), `mindmap` (544, 13), `kanban` (537, 3), `swimlane` (94, 13), `info` (151, 2),
-`packet` (519, 4), `radar` (771, 3), `treemap` (913, 8), `treeview` (1231, 13), `architecture` (1835, 6), `cynefin` (762, 3),
-`eventmodeling` (1237, 12), `railroad` (1824, 14), `wardley` (1711, 19), `venn` (1493, 8). 15,500 lines.
+| Type | Drawings | Type | Drawings | Type | Drawings |
+|---|---:|---|---:|---|---:|
+| `agentflow` | 19,608 | `info` | 2,736 | `sankey` | 2,223 |
+| `architecture` | 1,368 | `ishikawa` | 969 | `sequence` | 2,166 |
+| `block` | 9,348 | `journey` | 969 | `state` | 8,721 |
+| `c4` | 2,964 | `kanban` | 1,254 | `swimlane` | 1,197 |
+| `class` | 7,638 | `mindmap` | 1,881 | `timeline` | 2,052 |
+| `cynefin` | 1,083 | `packet` | 1,539 | `treemap` | 2,052 |
+| `er` | 8,778 | `pie` | 1,311 | `treeview` | 2,052 |
+| `eventmodeling` | 1,254 | `quadrant` | 1,653 | `usecase` | 13,224 |
+| `flowchart` | 6,555 | `radar` | 1,368 | `venn` | 1,482 |
+| `gantt` | 6,954 | `railroad` | 3,021 | `wardley` | 3,363 |
+| `git` | 3,762 | `requirement` | 6,156 | `xychart` | 2,451 |
 
-**B**: `class` (3006, 38), `state` (2901, 22), `er` (2338, 25), `requirement` (1722, 9), `usecase` (4017, 24), `block`
-(2408, 30). 16,400 lines. All but `block` use the compound layout, as `flowchart` does. Done.
+pele-go's own fixtures, on the same build:
 
-**C**, done: `gantt` (3251, 11) with `jsdate` (1024) and `Options.now` and a time zone, `journey` (702, 1), `timeline` (716, 14),
-`quadrant` (1192, 3), `xychart` (1554, 8), `sankey` (1272, 8), `c4` (2862, 6), `ishikawa` (654, 1), `agentflow` (4506, 12), which
-is a variant of `flowchart` (see `FlowVariant`). 16,700 lines without `jsdate`.
+| Fixture | Cases | Differ |
+|---|---:|---:|
+| Fuzz corpus, agent flow conformance and class members, drawn as above | 6,042 | 0 |
+| Layouts | 15,360 | 0 |
+| Labels, tokens, outlines, styles, edges and shapes | 19,548 | 0 |
+| Math and number formatting | 40,534 | 0 |
+| Dates in several time zones | 41,324 | 0 |
+| Web addresses with all kinds of hosts | 129,819 | 1 |
+| Other addresses, YAML, JSON errors and font widths, with a sample of the math | 18,049 | 0 |
+
+The one address has a private-use character; see Limits. 668 sources that nest as deep as 50,000 characters allow
+(`port/deep.py`) were also rendered and drawn on a worker, in release and development builds. None ran out of stack, and
+in release all but two gave pele-go's result. Those two, a union of 2,000 Venn sets and a use case's JSON of 6,000 levels, end at the
+app's limit of 2 seconds; pele-go needs 9 for each.
 
 ## Tests
 
