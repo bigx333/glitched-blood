@@ -32,11 +32,16 @@ func init() {
 			}
 			return m
 		}
-		ran := func(label string, run *harness.Res) {
-			if run.Err() == "" {
-				d.WaitQuiet()
-				c.CallAs(label, "thread.get", M{"id": run.Str("threadId")})
+		// Every step runs whether or not the one before was refused.
+		ran := func(label string, _ *harness.Res) {
+			d.WaitQuiet()
+			c.CallAs(label, "thread.list", M{"kind": "automation"})
+		}
+		made := func(r *harness.Res) string {
+			if r.Err() != "" {
+				return "refused"
 			}
+			return r.Str("id")
 		}
 		full := M{"permissionMode": "full_access"}
 		own := c.CallAs("by the user", "automation.create", job("The user's", full))
@@ -44,9 +49,7 @@ func init() {
 		a := agent.CallAs("by an agent", "automation.create", job("An agent's", full))
 		agent.CallAs("by an agent, no mode", "automation.create", job("No mode", nil))
 		agent.CallAs("raised by an agent", "automation.update", M{"id": mild.Str("id"), "permissionMode": "full_access"})
-		if a.Err() == "" {
-			ran("the agent's own run", agent.CallAs("its own", "automation.trigger", M{"id": a.Str("id")}))
-		}
+		ran("the agent's own run", agent.CallAs("its own", "automation.trigger", M{"id": made(a)}))
 		ran("the run of the user's", agent.CallAs("the user's, by an agent", "automation.trigger", M{"id": own.Str("id")}))
 		m := d.MCP(t.Str("id"), p.Str("id"), map[string]string{"NOVA_MCP_EXPOSE_ALL": "1"})
 		m.ToolAs("from the supervised thread", "automation_create", M{"name": "Tool", "prompt": "x", "permission_mode": "full_access", "provider_id": "claude", "model_id": "sonnet"})
@@ -63,9 +66,9 @@ func init() {
 			a := d.AgentOf(who.thread, who.key)
 			r := a.CallAs(who.name, "automation.create", job("Agent "+who.name, full))
 			a.CallAs(who.name+", its own mode", "automation.create", job("Mild agent "+who.name, M{"permissionMode": "supervised"}))
-			if r.Err() == "" {
-				ran("the run of the agent "+who.name, a.CallAs(who.name, "automation.trigger", M{"id": r.Str("id")}))
-			}
+			ran("the run of the agent "+who.name, a.CallAs(who.name, "automation.trigger", M{"id": made(r)}))
+			a.CallAs("the user's, "+who.name, "automation.trigger", M{"id": own.Str("id")})
+			d.WaitQuiet()
 			// A thread that it only names gives it nothing.
 			a.CallAs(who.name, "thread.create", M{"title": "Child " + who.name, "parentThreadId": free, "permissionMode": "full_access", "projectId": p.Str("id"), "worktreeMode": "checkout", "providerId": "claude", "modelId": "sonnet"})
 			a.Close()
