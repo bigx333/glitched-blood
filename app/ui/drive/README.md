@@ -37,3 +37,4 @@ The original loses data in these places:
 - An update that failed stays in the list. The original takes it off.
 - Why a skill couldn't be installed stays below the search field until the next try, since it may name a folder to move away.
 - A link to a volume of another scope switches to that scope. The original opens the first volume of the scope that shows.
+- A new topic under Project has a project, the last thread's, and a menu to choose another until it is saved. The original gives it none, so no agent gets it.

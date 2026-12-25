@@ -162,3 +162,25 @@ def somebody_else_changed_it_too(j):
     w.press("button:Keep Both")
     about = lambda: sorted((x["title"], x.get("description")) for x in j.run.call("memory.list")["topics"])
     j.until("both topics are kept", lambda: about() == [("Rules", "Theirs"), ("Rules (my version)", "Mine")])
+
+
+@journey("Drive")
+def a_new_topic_is_for_the_project_the_user_chooses(j):
+    ids = {n: j.run.call("project.create", name=n, rootPath=j.run.seed_repo(n))["id"] for n in ("alpha", "beta")}
+    w = j.ui
+    w.press("button:Drive")
+    w.press("button:~Memory (")
+    w.press("button:Project")
+    w.press("button:New Topic")
+    now = next((n.label for n in w.settle().nodes if n.label.startswith("Project: ")), "")
+    if not j.check("a new topic says for which project it is", now in ("Project: alpha", "Project: beta"), now): return
+    other = "beta" if now.endswith("alpha") else "alpha"
+    w.press("button:" + now)
+    j.picture("choosing a project")
+    w.press("button:" + other)
+    j.shows(f"=button:Project: {other}", called="another one can be chosen")
+    w.fill("field:Title", "Release rules")
+    w.press("button:Save")
+    j.until("it is saved for that project", lambda: [t for t in j.run.call("memory.list")["topics"] if t["title"] == "Release rules" and t.get("projectId") == ids[other]])
+    j.shows(f"Project ({other})", called="then the page says whose it is")
+    j.check("and it stays there", not w.has("button:~Project: "))
