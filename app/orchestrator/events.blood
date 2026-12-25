@@ -15,6 +15,8 @@ priv struct Reports {
     waiting: Vec<nova.provider.AgentEvent> = []
     /// A worker is on it.
     busy: bool = false
+    /// The output paused, so what isn't stored yet has to be.
+    paused: bool = false
     /// When it ended without anyone having claimed it.
     ended_at: u64 = 0
 }
@@ -46,16 +48,18 @@ priv fn place_of(c: Core, sid: u64) -> Option<Place> {
 /// Handles what the session has reported so far.
 priv fn handle_reports(c: Core, sid: u64) needs { Deps } {
     loop {
-        let batch = c.state.with { mut st =>
+        let (batch, paused) = c.state.with { mut st =>
             for r in mut st.reports {
                 if r.id == sid {
-                    if r.waiting.is_empty() { r.busy = false }
-                    return std.mem.replace<Vec<nova.provider.AgentEvent>>(mut r.waiting, [])
+                    let paused = r.paused
+                    r.paused = false
+                    if r.waiting.is_empty() && !paused { r.busy = false }
+                    return (std.mem.replace<Vec<nova.provider.AgentEvent>>(mut r.waiting, []), paused)
                 }
             }
-            Vec.new<nova.provider.AgentEvent>()
+            (Vec.new<nova.provider.AgentEvent>(), false)
         }
-        if batch.is_empty() { return }
+        if batch.is_empty() && !paused { return }
         for ev in batch {
             if ev.event is .Ended {
                 session_ended(c, sid)
@@ -63,7 +67,47 @@ priv fn handle_reports(c: Core, sid: u64) needs { Deps } {
             }
             handle_report(c, sid, ev)
         }
+        if paused { save_pause(c, sid) }
     }
+}
+
+/// Has the session's worker store what paused, so that it's never written over what comes next.
+priv fn output_paused(c: Core, sid: u64) {
+    let wake = c.state.with { mut st =>
+        for r in mut st.reports {
+            if r.id != sid { continue }
+            r.paused = true
+            let idle = !r.busy
+            r.busy = true
+            return idle
+        }
+        false
+    }
+    if wake { push_job(c, .Reports(sid)) }
+}
+
+/// Stores output after which nothing came for a while. The next piece may take minutes, and if the
+/// daemon dies first, what the user has already seen would be gone.
+priv fn save_pause(c: Core, sid: u64) needs { Deps } {
+    let clock = std.sys.Clock.now()
+    let at = nova.store.now()
+    let (paused, waits) = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return (Option<ActiveSession>.None, false) }
+        st.sessions[i].pause_timer = 0
+        if !st.sessions[i].unsaved || st.sessions[i].message_id.is_empty() { return (Option<ActiveSession>.None, false) }
+        let due = st.sessions[i].last_piece + FLUSH_NS.to_u64()
+        if due > clock {
+            st.sessions[i].pause_timer = set_timer(mut st, due, .OutputPaused(sid))
+            return (Option<ActiveSession>.None, true)
+        }
+        st.sessions[i].unsaved = false
+        st.sessions[i].last_flush = at
+        (.Some(st.sessions[i].clone()), false)
+    }
+    if waits { ring(c) }
+    let .Some(s) = paused else { return }
+    let secrets = nova.secrets.Vault.redact_values(s.thread_id)
+    if (try nova.store.save_streamed_text(s.message_id, nova.secrets.redact(s.text, secrets), nova.secrets.redact(s.reasoning, secrets))) is .Err(e) { log("reply of ${s.thread_id} isn't stored: ${e.text()}") }
 }
 
 priv fn redacted(ev: nova.provider.AgentEvent, secrets: Map<str, str>) -> nova.provider.AgentEvent {
@@ -204,6 +248,8 @@ priv fn add_text(c: Core, sid: u64, d: nova.provider.TextDelta, reasoning: bool,
     note_provider_message(c, sid, d.message_id, secrets)
     if !d.delta.is_empty() { split_below_card(c, sid, secrets) }
     let shown: str = ""
+    let clock = std.sys.Clock.now()
+    let armed = false
     let now = c.state.with { mut st =>
         let .Some(i) = session_index(st, sid) else { return Option<(ActiveSession, bool)>.None }
         confirm_resume(mut st.sessions[i])
@@ -215,11 +261,19 @@ priv fn add_text(c: Core, sid: u64, d: nova.provider.TextDelta, reasoning: bool,
             st.sessions[i].text.push(shown)
         }
         let flush = d.done || at.sub(st.sessions[i].last_flush) >= FLUSH_NS
-        if flush { st.sessions[i].last_flush = at }
+        st.sessions[i].unsaved = !flush
+        if flush { st.sessions[i].last_flush = at } else {
+            st.sessions[i].last_piece = clock
+            if st.sessions[i].pause_timer == 0 {
+                st.sessions[i].pause_timer = set_timer(mut st, clock + FLUSH_NS.to_u64(), .OutputPaused(sid))
+                armed = true
+            }
+        }
         // The text is only copied when it's stored.
         let s = if flush { st.sessions[i].clone() } else { without_text(st.sessions[i]) }
         .Some((s, flush))
     }
+    if armed { ring(c) }
     let .Some((s, flush)) = now else { return shown }
     if flush && !s.message_id.is_empty() {
         save_output(s, s.message_id, "streaming", nova.secrets.redact(s.text, secrets), nova.secrets.redact(s.reasoning, secrets), .None)

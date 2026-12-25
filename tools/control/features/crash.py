@@ -27,6 +27,8 @@ def the_daemon_is_killed_while_a_reply_streams(j):
     j.check("the app is the same", runs.alive(app, j.run.data) and j.run.state["gui_pid"] == app)
 
     j.turn(t["id"], "aborted")
+    # Nothing came after it, so nothing but the pause itself had it stored (original bug 139).
+    j.equal("what was on the screen is still there", j.run.sql("SELECT text FROM messages WHERE thread_id = ? AND role = 'assistant'", t["id"])[0]["text"].strip(), "Working on it")
     j.shows("Stopped", limit=15, called="the chat says that the reply was stopped")
     j.shows("Reconnecting", gone=True, limit=15, called="and no longer that it is reconnecting")
     row = j.run.sql("SELECT status, active_run_id FROM threads WHERE id = ?", t["id"])[0]

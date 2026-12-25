@@ -809,6 +809,14 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Test:** "another daemon is started for one that was killed and left its files" and the three after it in `app/lifecycle/manager_tests.blood`; the journey `the_daemon_is_killed_while_a_reply_streams` in `tools/control/features/crash.py`
 - **Status:** e7f7427
 
+### 139. The last piece of a reply is lost if the daemon dies in a pause
+- **Where:** `shouldFlush` in `internal/daemon/orchestrator/engine.go:3417`. Streamed text is stored when another piece comes at least 120 ms after the last write. What came just before a pause waits in memory for the next piece or the end.
+- **What happens:** an agent writes a sentence and then thinks, or runs a long command. If the daemon crashes or is killed meanwhile, that sentence was on the screen and is gone afterwards. If the whole reply came within 120 ms, all of it is.
+- **Fix:** it is also stored once 120 ms have passed without another piece. One timer for each run that streams, none at rest; text that flows is written as often as before.
+- **Repeat:** kill the daemon while a reply pauses.
+- **Test:** `app/orchestrator/pause_tests.blood`; the journey `the_daemon_is_killed_while_a_reply_streams` in `tools/control`.
+- **Status:** fixed in `app/orchestrator`
+
 ### 120. Merging or closing a pull request can hit another repository's
 - **Where:** `repoPathForPull` at `internal/ui/pages/pulls.go:196`, whose last resort is `defaultRepoPath` (`:246`).
 - **What happens:** a pull request whose project was removed, or has no folder, stays in the list until it is loaded again. Its actions then go to the first project's folder with the same number, and `gh` goes by the folder. Squash & Merge, Close, Comment and Submit Review act on that repository's pull request, and the page says that the other one was merged. The details and the diff are the wrong one's too.
