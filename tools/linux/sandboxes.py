@@ -73,7 +73,10 @@ def create(name='nova-port-box', **k):
                     if x not in seen: seen.append(x); print(f'   … {x}', flush=True)
         except (OSError, EOFError): pass
     threading.Thread(target=listen, daemon=True).start()
-    a = timed('create', lambda: call('sandbox.create', providerId='docker', name=name, size='small', **k)); watch.k.close()
+    make = lambda: timed('create', lambda: call('sandbox.create', providerId='docker', name=name, size='small', **k)); a = make()
+    # The VM may start between two containers. Then this waits for the next turn.
+    while isinstance(a, str) and 'engine.py: the VM' in a and until(lambda: not engine.vm_runs() and not engine.others_run(), int(os.environ.get('WAIT', 10)) * 60, 3): a = make()
+    watch.k.close()
     if isinstance(a, str): raise RuntimeError(a)
     state.update(id=a['sandbox']['id'], h=a['host']['id']); say('sandbox', pick(a['sandbox'], 'name', 'state', 'image', 'size', 'platform')); say('host', host(state['h']))
     i = inside(state['id'], 'mkdir -p /fakelog /gates; . /etc/os-release; echo $PRETTY_NAME; id -un; ls -la $HOME/.local/bin | tail -n +4 | awk "{print \\$1, \\$9}"; pgrep -af novad | cut -c1-160; for x in claude codex agy node git rg; do printf "%s " $x; command -v $x || echo -; done')
@@ -95,16 +98,17 @@ def turn():
 
 def files():
     h, root = state['h'], '/workspace/trial'
+    say('rights', inside(state['id'], 'stat -c "%a %n" $HOME/.glitched-nova $HOME/.glitched-nova/scratch $HOME/.glitched-nova/scratch/* $HOME/.glitched-nova/remote-token $HOME/.glitched-nova/novad.log $HOME/.glitched-nova/ipc-token').split('\n'))
     say('mkdir', call('fs.mkdir', hostId=h, rootPath='/workspace', relPath='trial'))
-    say('write', pick(call('fs.write', hostId=h, rootPath=root, relPath='a.txt', content='needle in a box\n'), 'size', 'sha256')); say('there', inside(state['id'], f'cat {root}/a.txt; stat -c "%a %U" {root}/a.txt').split('\n'))
+    say('write', pick(call('fs.write', hostId=h, rootPath=root, relPath='a.txt', content='needle in a box\n'), 'size', 'sha256')); say('there', inside(state['id'], f'cat {root}/a.txt; stat -c "%a %U %n" {root} {root}/a.txt').split('\n'))
     say('read', pick(call('fs.read', hostId=h, rootPath=root, relPath='a.txt'), 'content', 'mimeType')); say('search', [m['path'] for m in (call('search.content', hostId=h, rootPath=root, query='needle') or {}).get('matches', [])])
     say('on the Mac nothing', not os.path.exists(root)); say('outside its folder', call('fs.read', hostId=h, rootPath=root, relPath='../../etc/passwd'))
 
 def shell():
     h = state['h']; s = call('terminal.create', hostId=h, cwd='/workspace', shell='/bin/bash', cols=90, rows=30); i = s.get('id') or s['session']['id']; say('shell', pick(s.get('session') or s, 'shell', 'cwd', 'running'))
     w = lambda x: call('terminal.write', hostId=h, terminalId=i, dataBase64=b64(x))
-    w('stty size > /tmp/size; ulimit -Sn > /tmp/lim; (python3 -m http.server 3123 --bind 127.0.0.1 >/dev/null 2>&1 &) ; sleep 555\n'); time.sleep(2)
-    say('its size and limit', inside(state['id'], 'cat /tmp/size /tmp/lim').split('\n')); say('in front', [x.get('foreground') for x in call('terminal.list', hostId=h)['sessions']])
+    w('stty size > /tmp/size; ulimit -Sn > /tmp/lim; umask > /tmp/mask; (python3 -m http.server 3123 --bind 127.0.0.1 >/dev/null 2>&1 &) ; sleep 555\n'); time.sleep(2)
+    say('its size, limit and mask', inside(state['id'], 'cat /tmp/size /tmp/lim /tmp/mask').split('\n')); say('in front', [x.get('foreground') for x in call('terminal.list', hostId=h)['sessions']])
     say('ports', call('ports.list', hostId=h)); say('by thread', call('ports.list', threadId=state['t']) if state.get('t') else ''); say('probe', call('ports.probe', hostId=h, port=3123))
     d.c.k.settimeout(12)
     try: say('close', call('terminal.close', hostId=h, id=i))
@@ -129,7 +133,7 @@ def killed():
 def engine_off():
     global gate
     gate.l.close(); os.unlink(R + '/engine.sock'); time.sleep(1); say('host', host(state['h'])); say('asked', pick(call('sandbox.testCredentials', providerId='docker'), 'valid', 'error')); say('list', call('sandbox.list', providerId='docker', refresh=True))
-    say('create', call('sandbox.create', providerId='docker', name='nova-port-off')); say('stop', call('sandbox.stop', hostId=state['h'])); say('host', host(state['h'])); gate = door(); say('back', pick(call('sandbox.testCredentials', providerId='docker'), 'valid'))
+    say('create', call('sandbox.create', providerId='docker', name='nova-port-off')); say('stop', call('sandbox.stop', hostId=state['h'])); say('host after it failed', host(state['h'])); say('threads', [t['title'] for t in call('thread.list')['threads']]); gate = door(); say('back', pick(call('sandbox.testCredentials', providerId='docker'), 'valid'))
     say('host once it is back', until(lambda: (lambda o: o if o.get('status') == 'online' else None)(host(state['h'])), 25) or host(state['h'])); say('a call', call('fs.list', hostId=state['h'], rootPath='/workspace', depth=1)); say('host', host(state['h']))
     say('start', pick(call('sandbox.start', hostId=state['h']), 'state')); say('host', host(state['h']))
 

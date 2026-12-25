@@ -26,7 +26,9 @@ case $what in
       grep "^masked" /work/said | sed "s/^masked //; s/:.*//" | sort -u | while read -r s; do echo "kept the Mac recording of $s"; cp "/r/conformance/golden/$s.json" "golden/$s.json"; done
       cp -r golden/. /golden/' x "$@" ;;
   check)
-    # Where an entry of deliberate.json was written for another order of the same events, the Mac's recording serves.
+    # In events/notifications the original leaves more or fewer rows, depending on whether it deletes a Captain or
+    # keeps the state after its failed run first. deliberate.json is written for the fewer, so where the recording
+    # here has the others, the Mac's serves.
     box 'mkdir -p /work/home; cp -r /r /work/r; cp -r /golden /work/golden; cd /work/r/conformance; bin=$(ls /b/novad-*)
       ./ncf check -bin "$bin" -golden /work/golden -scenario "no such scenario" 2>&1 | sed -n "s/^\([a-z0-9-]*\/[a-z0-9-]*\): .*the golden holds.*/\1/p" | sort -u | while read -r s; do
         echo "takes the Mac recording of $s"; cp "golden/$s.json" "/work/golden/$s.json"; done
