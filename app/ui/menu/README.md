@@ -45,7 +45,8 @@ A choice closes the menu and comes back from `Menu.on` as your own message.
 
 - What opens it has the key `button`, in a `v.stack` of its own. The message you give that control is not sent.
 - Keys are unique in the area. One `Popover` and one `Menu` are enough for all of an area's; a popover inside another needs its own.
-- A press outside closes it and does what it was for. Escape closes it and gives the focus back.
+- A press outside closes it and does what it was for, as in the original: what lies under it lights up too. For a list that a value is picked from, the original's `ui.Select`, give `Place { holds_press: true }`: there the first press outside only closes it.
+- Escape closes it and gives the focus back.
 - It closes when the window is resized, where the original's follows its button.
 - `pkg/ui` has no accessible roles for menus: items are read as buttons, with their mark and shortcut.
 - On its way to an open submenu the pointer may cross other items. In the original one that rests there for 0.3 s takes the highlight; here it does when the pointer moves again.
