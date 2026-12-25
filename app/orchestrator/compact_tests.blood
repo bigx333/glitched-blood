@@ -1,0 +1,255 @@
+/// Compactions the user asks for (bug 110 of the original), against the mock provider.
+namespace nova.orchestrator
+
+priv fn left(used: i64) -> Option<nova.protocol.ContextUsage> { .Some(nova.protocol.ContextUsage { used_tokens: used, limit_tokens: 200_000 }) }
+
+/// An ordinary turn, and then a compaction that does `then`.
+priv fn compacting_turns(then: nova.provider.MockTurn) -> Vec<nova.provider.MockTurn> { [nova.provider.MockTurn { text: ["Hello"], context: left(90_000) }, then.clone()] }
+
+priv fn compact_rig(name: str) -> Option<Rig> {
+    // It goes on when the test answers this, so that nothing depends on how fast the machine is.
+    let waits: Vec<nova.provider.MockRequest> = [nova.provider.MockRequest { id: "go", title: "Go on?" }]
+    let slow = nova.provider.MockTurn { text: ["unseen"], requests: waits.clone(), context: left(12_000) }
+    let rig = match name {
+        "compacted" => Rig { turns: compacting_turns(slow) },
+        "not compacted" => Rig { turns: compacting_turns(nova.provider.MockTurn { requests: waits, text: ["unseen"], compacts: false, outcome: "error", error: "Not enough messages to compact." }) },
+        "compaction refused" => Rig { adapters: [
+            nova.provider.MockConfig { driver_id: "antigravity", compacting: .No },
+            nova.provider.MockConfig { driver_id: "codex", compacting: .Plain },
+            nova.provider.MockConfig { turns: [nova.provider.MockTurn { text: ["Hello"], wait_until_stopped: true }] },
+        ] },
+        "compaction stopped" | "compaction interrupted" | "compaction in a shutdown" => Rig { turns: compacting_turns(nova.provider.MockTurn { wait_until_stopped: true, compacts: false }) },
+        // Each session plays its turns from the first.
+        "compaction called off" | "compaction resumed" => Rig { turns: [nova.provider.MockTurn { text: ["Hello"], context: left(12_000) }] },
+        "compaction without the conversation" => Rig { adapters: [nova.provider.MockConfig { forgets: true }] },
+        _ => return .None,
+    }
+    .Some(rig)
+}
+
+priv fn compact_case(c: Core, name: str) -> bool needs { Deps, Stage } fails { nova.store.Error } {
+    match name {
+        "compacted" => case_compacted(c)?,
+        "not compacted" => case_not_compacted(c)?,
+        "compaction refused" => case_compaction_refused(c)?,
+        "compaction stopped" => case_compaction_stopped(c)?,
+        "compaction interrupted" => case_compaction_interrupted(c)?,
+        "compaction in a shutdown" => { let _ = begin_compaction(c, "", "")? },
+        "compaction called off" => case_compaction_called_off(c)?,
+        "compaction resumed" => case_compaction_resumed(c)?,
+        "compaction without the conversation" => case_compaction_forgotten(c)?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn compact(c: Core, id: str, words: str, command_id: str) needs { Deps } fails { nova.store.Error } {
+    compact_thread(c, command_id, nova.protocol.ThreadCompactParams { thread_id: id.clone(), instructions: words.clone() })?
+}
+
+/// A thread that has had one turn.
+priv fn talked(c: Core) -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
+    let t = mock_thread("Compact")?
+    let _ = full_turn(c, say(t.id, "Start", ""))?
+    nova.store.get_thread(t.id)?
+}
+
+/// Asks for a compaction, and waits until the provider has it. Gives the thread as it is then.
+priv fn begin_compaction(c: Core, words: str, command_id: str) -> nova.protocol.Thread needs { Deps } fails { nova.store.Error } {
+    let t = talked(c)?
+    compact(c, t.id, words, command_id)?
+    until("the provider has the compaction", { => compactions_sent().len() == 1 })?
+    nova.store.get_thread(t.id)?
+}
+
+/// Answers what a compaction waits on.
+priv fn go_on(c: Core, id: str) needs { Deps } fails { nova.store.Error } {
+    let .Some(s) = live_session(c, id) else { fail other("no live session") }
+    let yes = nova.protocol.decode<std.json.Value>("{\"decision\":\"allow\"}") ?? std.json.Value.Null
+    until("the compaction waits", { => (try nova.provider.Providers.respond(s.session, "go", yes)) is .Ok(_) })?
+}
+
+priv fn compactions_sent() -> Vec<nova.provider.TurnInput> needs { nova.provider.Providers } {
+    let out: Vec<nova.provider.TurnInput> = []
+    for log in nova.provider.Providers.mock_sessions() { for t in log.turns { if t.compact { out.push(t.clone()) } } }
+    out
+}
+
+priv fn tokens_used(id: str) -> i64 needs { Deps } {
+    let t = (try nova.store.get_thread(id)).ok()
+    if t is .Some(x) && x.context_usage is .Some(u) { u.used_tokens } else { 0 }
+}
+
+priv fn compaction_over(c: Core, id: str) -> nova.protocol.Run needs { Deps } fails { nova.store.Error } {
+    let all = runs(id)
+    until("the compaction is over", { => is_over(c, all[1]) })?
+    nova.store.get_run(all[1].id)?
+}
+
+priv fn case_compacted(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let t = begin_compaction(c, " Keep the names ", "cmd-c")?
+    // Nothing is claimed before the provider says it.
+    assert t.active_run_id == runs(t.id)[1].id && tokens_used(t.id) == 90_000
+    assert texts(t.id) == ["Start", "Hello"]
+    compact(c, t.id, "Keep the names", "cmd-c")?
+    // It takes no steer, whoever sends it.
+    let _ = send_message(c, "", say(t.id, "And then?", "steer"))?
+    assert queued_text(t.id, "And then?") && steers_sent().is_empty()
+    go_on(c, t.id)?
+
+    let run = compaction_over(c, t.id)?
+    assert run.status == .Completed && Stage.ends(run.id).is_empty()
+    until("the queue goes on", { => runs(t.id).len() == 3 && is_over(c, runs(t.id)[2]) })?
+    assert texts(t.id) == ["Start", "Hello", "Context compacted: Keep the names", "And then?", "mock reply: And then?"]
+    let note = messages(t.id)[2].clone()
+    assert note.role == .System && note.status == "complete" && note.parts.len() == 1 && note.parts[0].r#type == "compact"
+    let sent = compactions_sent()
+    assert sent.len() == 1 && sent[0].text == "Keep the names" && sent[0].run_id == run.id
+    assert tokens_used(t.id) == 12_000
+    let now = nova.store.get_thread(t.id)?
+    assert now.context_usage is .Some(u) && u.last_compacted_at.is_some() && u.limit_tokens == 200_000
+    // The thread isn't compacted silently right after.
+    assert c.state.with { mut st => st.upkeep.compact.silent.lookup(t.id) == .Some(run.id.clone()) && st.compactions.is_empty() }
+}
+
+priv fn case_not_compacted(c: Core) needs { Deps } fails { nova.store.Error } {
+    let t = begin_compaction(c, "", "")?
+    let _ = send_message(c, "", say(t.id, "Go on", ""))?
+    assert queued_text(t.id, "Go on")
+    go_on(c, t.id)?
+    let run = compaction_over(c, t.id)?
+    assert run.status == .Failed && run.error == "Not enough messages to compact."
+    // What was said meanwhile doesn't wait for another turn.
+    until("the queue goes on", { => runs(t.id).len() == 3 && is_over(c, runs(t.id)[2]) })?
+    assert texts(t.id) == ["Start", "Hello", "⚠ Not enough messages to compact.", "Go on", "mock reply: Go on"]
+    assert tokens_used(t.id) == 90_000
+}
+
+priv fn compact_error(c: Core, id: str, words: str) -> str needs { Deps } {
+    match (try compact(c, id, words, "")) { .Ok(_) => "", .Err(e) => e.text() }
+}
+
+priv fn case_compaction_refused(c: Core) needs { Deps } fails { nova.store.Error } {
+    for (driver_id, words, want) in [
+        ("antigravity", "", "Antigravity can't compact a conversation on request"),
+        ("codex", "Keep the names", "Codex takes no instructions for compacting. Use /compact alone"),
+        ("codex", "", NOTHING_TO_COMPACT),
+    ] {
+        let t = nova.store.create_thread(nova.protocol.ThreadCreateParams { title: "No", provider_id: driver_id.clone(), model_id: "m" })?
+        let was = nova.protocol.encode(nova.store.get_thread(t.id)?)
+        assert compact_error(c, t.id, words) == want
+        assert runs(t.id).is_empty() && messages(t.id).is_empty() && nova.protocol.encode(nova.store.get_thread(t.id)?) == was
+    }
+    assert compact_error(c, "missing", "").starts_with("store: not found")
+    assert compact_error(c, " ", "") == "store: invalid input: threadId is required"
+    let s = begin_said(c, "Hello")?
+    assert compact_error(c, s.id, "") == "The agent is still working. Compact the conversation once it's done"
+    assert runs(s.id).len() == 1 && compactions_sent().is_empty()
+}
+
+priv fn case_compaction_stopped(c: Core) needs { Deps } fails { nova.store.Error } {
+    let t = begin_compaction(c, "", "")?
+    assert t.status == .Working
+    let _ = send_message(c, "", say(t.id, "Later", ""))?
+    stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: t.id.clone() })?
+    assert compaction_over(c, t.id)?.status == .Interrupted
+    pause(100)
+    // As after any stop, the queue waits for the user.
+    assert texts(t.id) == ["Start", "Hello"] && tokens_used(t.id) == 90_000 && queued_text(t.id, "Later") && runs(t.id).len() == 2
+    assert nova.store.get_thread(t.id)?.status == .Idle
+}
+
+priv fn case_compaction_interrupted(c: Core) needs { Deps } fails { nova.store.Error } {
+    let t = begin_compaction(c, "", "")?
+    let _ = send_message(c, "", say(t.id, "Never mind", "interrupt"))?
+    assert compaction_over(c, t.id)?.status == .Interrupted
+    until("the message is answered", { => runs(t.id).len() == 3 && is_over(c, runs(t.id)[2]) })?
+    assert texts(t.id) == ["Start", "Hello", "Never mind", "mock reply: Never mind"]
+}
+
+/// Stopped while its session still starts, and found by a daemon that knows nothing of it.
+priv fn case_compaction_called_off(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let t = talked(c)?
+    let _ = nova.store.update_thread(nova.protocol.ThreadUpdateParams { id: t.id.clone(), model_id: .Some("mock-other") })?
+    Stage.shut("start")
+    compact(c, t.id, "", "")?
+    until("the session starts", { => Stage.is_reached("start") })?
+    stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: t.id.clone() })?
+    Stage.open("start")
+    assert compaction_over(c, t.id)?.status == .Interrupted
+    assert compactions_sent().is_empty() && texts(t.id) == ["Start", "Hello"] && nova.store.get_thread(t.id)?.status == .Idle
+
+    let old = new_run(t.id, "run-before-the-restart", Execution { provider_id: "mock", model_id: "mock-other" }, nova.store.now())
+    let _ = commit(c, nova.store.CommitRequest { thread_id: t.id.clone(), statements: [run_insert(old)] }, [])?
+    let _ = nova.store.abort_active_runs("daemon restarted before run completed")?
+    let starts = Stage.requests().len()
+    start_provider_turn(c, TurnStart { thread_id: t.id.clone(), run_id: old.id.clone(), provider_id: "mock", model_id: "mock-other", compact: true })?
+    assert Stage.requests().len() == starts && compactions_sent().is_empty() && nova.store.get_run(old.id)?.status == .Aborted
+}
+
+priv fn end_live_session(c: Core, id: str) needs { Deps } fails { nova.store.Error } {
+    if live_session(c, id) is .Some(s) { nova.provider.Providers.cancel(s.session) }
+    until("the session is over", { => live_session(c, id) is .None })?
+}
+
+/// The process is gone: the compaction takes the conversation up again, or fails, but never compacts
+/// an empty one.
+priv fn case_compaction_resumed(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let t = talked(c)?
+    let name = runs(t.id)[0].provider_session_id.clone()
+    end_live_session(c, t.id)?
+    compact(c, t.id, "", "")?
+    assert compaction_over(c, t.id)?.status == .Completed
+    let asked = Stage.requests()
+    assert asked.len() == 2 && asked[1].provider_session_id == name && tokens_used(t.id) == 12_000
+
+    end_live_session(c, t.id)?
+    Stage.lose(name)
+    compact(c, t.id, "", "")?
+    let last = runs(t.id)[2].clone()
+    // The run fails before the chat says why.
+    until("it fails", { => is_over(c, last) && texts(t.id).len() == 4 })?
+    assert nova.store.get_run(last.id)?.status == .Failed && Stage.requests().len() == 3
+    assert texts(t.id) == ["Start", "Hello", "Context compacted", "⚠ stale provider session: not found"]
+}
+
+priv fn case_compaction_forgotten(c: Core) needs { Deps } fails { nova.store.Error } {
+    let t = talked(c)?
+    end_live_session(c, t.id)?
+    compact(c, t.id, "", "")?
+    let run = compaction_over(c, t.id)?
+    assert run.status == .Failed && run.error == NOTHING_TO_COMPACT && compactions_sent().is_empty()
+}
+
+test "compacting: the note and the usage are the provider's, and messages wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("compacted")? }
+}
+
+test "compacting: a failure is shown, changes nothing and doesn't hold up messages" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("not compacted")? }
+}
+
+test "compacting: what can't be done is refused and changes nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("compaction refused")? }
+}
+
+test "compacting: it can be stopped, or interrupted by a message" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } {
+        run_case("compaction stopped")?
+        run_case("compaction interrupted")?
+    }
+}
+
+test "compacting: one that was called off, or that a restart cut off, never begins" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } {
+        run_case("compaction called off")?
+        run_case("compaction in a shutdown")?
+    }
+}
+
+test "compacting: a session that is gone is resumed, never replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } {
+        run_case("compaction resumed")?
+        run_case("compaction without the conversation")?
+    }
+}

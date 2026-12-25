@@ -46,6 +46,7 @@ func claude() {
 type claudeCLI struct {
 	session, model string
 	started        bool
+	compacted      bool
 	turn           int
 
 	mu      sync.Mutex
@@ -74,6 +75,13 @@ func (c *claudeCLI) handle(m obj) {
 				"seven_day": obj{"utilization": 40, "resets_at": "2099-01-05T00:00:00Z"},
 			}})
 		case "get_context_usage":
+			if c.compacted {
+				reply(obj{"isAutoCompactEnabled": true, "autoCompactThreshold": 160000, "totalTokens": 300, "categories": list{
+					obj{"id": "messages", "name": "Messages", "tokens": 300, "kind": "used"},
+					obj{"id": "free", "name": "Free space", "tokens": 199700, "kind": "free"},
+				}, "apiUsage": obj{"input_tokens": 300}})
+				return
+			}
 			reply(obj{"isAutoCompactEnabled": true, "autoCompactThreshold": 160000, "totalTokens": 1500, "categories": list{
 				obj{"id": "system_prompt", "name": "System prompt", "tokens": 900, "kind": "used"},
 				obj{"id": "messages", "name": "Messages", "tokens": 600, "kind": "used"},
@@ -173,6 +181,37 @@ func (c *claudeCLI) result(subtype string, isErr bool, text string) {
 		"usage": obj{"input_tokens": 1200, "output_tokens": 80, "cache_read_input_tokens": 200, "cache_creation_input_tokens": 100}})
 }
 
+// compact does what Claude Code 2.1.285 was seen to do with /compact in a
+// stream: it says how it went, and then draws a line in the conversation.
+func (c *claudeCLI) compact(prompt string) {
+	status := func(more obj) {
+		more["type"], more["subtype"], more["session_id"] = "system", "status", c.session
+		write(more)
+	}
+	over := func() {
+		write(obj{"type": "result", "subtype": "success", "is_error": false, "num_turns": 0, "session_id": c.session, "result": "", "total_cost_usd": 0.0125,
+			"usage": obj{"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}})
+	}
+	status(obj{"status": "compacting"})
+	if strings.Contains(prompt, "[hang]") {
+		<-c.stop
+		status(obj{"status": nil, "compact_result": "failed", "compact_error": "API Error: Request was aborted."})
+		c.result("interrupted", false, "")
+		return
+	}
+	if strings.Contains(prompt, "[error]") {
+		status(obj{"status": nil, "compact_result": "failed", "compact_error": "Not enough messages to compact."})
+		over()
+		return
+	}
+	status(obj{"status": nil, "compact_result": "success"})
+	write(obj{"type": "system", "subtype": "compact_boundary", "session_id": c.session, "compact_metadata": obj{"trigger": "manual", "pre_tokens": 1500, "post_tokens": 300}})
+	write(obj{"type": "user", "session_id": c.session, "isSynthetic": true, "message": obj{"role": "user", "content": "This session is being continued from a previous conversation."}})
+	write(obj{"type": "user", "session_id": c.session, "isReplay": true, "message": obj{"role": "user", "content": "<local-command-stdout>Compacted </local-command-stdout>"}})
+	c.compacted = true
+	over()
+}
+
 func (c *claudeCLI) oneTurn(m obj) {
 	drain(c.stop)
 	wake()
@@ -187,6 +226,11 @@ func (c *claudeCLI) oneTurn(m obj) {
 		write(obj{"type": "command_lifecycle", "command_uuid": uid, "state": "started"})
 	}
 	c.turn++
+	if strings.HasPrefix(prompt, "/compact") {
+		c.compact(prompt)
+		return
+	}
+	c.compacted = false
 	c.emit(obj{"type": "message_start", "message": obj{"id": fmt.Sprintf("msg_claude_%d", c.turn), "usage": obj{"input_tokens": 1200, "output_tokens": 1}}})
 	if strings.Contains(prompt, "[usage]") {
 		write(obj{"type": "rate_limit_event", "session_id": c.session, "rate_limit_info": obj{"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.5, "resetsAt": 4070926800}})

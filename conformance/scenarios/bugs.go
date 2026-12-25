@@ -540,6 +540,50 @@ func init() {
 		c.CallAs("no labels, plain JSON", "issue.update", M{"id": id, "labelIds": L{}})
 	})
 
+	compact := func(d *harness.Daemon, label, id string, more M) {
+		more["threadId"] = id
+		d.Full().CallAs(label, "thread.compact", more)
+		settle(d, id)
+		messages(d, id, label)
+		d.Full().CallAs(label, "thread.get", M{"id": id})
+	}
+	for _, p := range providers {
+		add("bugs/110-compact-"+p.id, func(w *World) {
+			d := w.Daemon("data")
+			id := providerThread(d, p.id, p.model, "Compact", nil).Str("id")
+			compact(d, "nothing said yet", id, M{})
+			say(d, id, "Remember these names")
+			compact(d, "plain", id, M{})
+			compact(d, "with instructions", id, M{"instructions": " Keep the names "})
+			say(d, id, "Go on")
+			d.Full().CallAs("after another turn", "thread.get", M{"id": id})
+			w.Record("driver", p.id+" protocol", w.FakeSessions(fakeOf[p.id]))
+		})
+	}
+
+	add("bugs/110-compact-fails", func(w *World) {
+		d := w.Daemon("data")
+		id := providerThread(d, "claude", "sonnet", "Compact", nil).Str("id")
+		say(d, id, "Remember this")
+		compact(d, "it fails", id, M{"instructions": "[error]"})
+	})
+
+	add("bugs/110-compact-stopped", func(w *World) {
+		d := w.Daemon("data")
+		c := d.Full()
+		id := providerThread(d, "claude", "sonnet", "Compact", nil).Str("id")
+		say(d, id, "Remember this")
+		c.CallAs("a long one", "thread.compact", M{"threadId": id, "instructions": "[hang]"})
+		sleep(300)
+		c.CallAs("said meanwhile", "message.send", M{"threadId": id, "text": "And then?"})
+		sleep(300)
+		c.CallAs("a second one", "thread.compact", M{"threadId": id})
+		d.Call("thread.stop", M{"threadId": id})
+		settle(d, id)
+		messages(d, id, "stopped")
+		c.CallAs("stopped", "thread.get", M{"id": id})
+	})
+
 	add("bugs/34-skill-on-disk", func(w *World) {
 		d := w.Daemon("data")
 		c := d.Full()

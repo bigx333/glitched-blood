@@ -16,6 +16,7 @@ priv fn start_provider_turn(c: Core, p: TurnStart) needs { Deps } fails { nova.s
     let thread = nova.store.get_thread(p.thread_id)?
     if thread.subagent.is_some() && thread.active_run_id != p.run_id { return }
     if p.notification && cancel_stopped_autopilot_run(c, thread, p.run_id) { return }
+    if p.compact && !is_compaction_wanted(c, thread.id, p.run_id) { return call_off_compaction(c, thread.id, p.run_id) }
     if !nova.provider.Providers.drivers().contains(p.provider_id) {
         fail_run(c, thread, p.run_id, "", "provider ${nova.protocol.go_quoted(p.provider_id)} not registered: unknown provider: ${trimmed(p.provider_id)}")
         return
@@ -26,6 +27,15 @@ priv fn start_provider_turn(c: Core, p: TurnStart) needs { Deps } fails { nova.s
     // A stop can also arrive while the provider starts up.
     if p.notification && cancel_stopped_autopilot_run(c, thread, p.run_id) { return }
 
+    if p.compact {
+        // An agent that can't load the old conversation may have opened a new one.
+        if !has_conversation(c, ref.id) {
+            fail_run(c, thread, p.run_id, "", NOTHING_TO_COMPACT)
+            return
+        }
+        dispatch_turn(c, thread, cwd, ref, ResumeRetry { payload: p.clone(), assistant_message_id: "", turn_id: new_uuid()? }, false)
+        return
+    }
     let at = nova.store.now()
     let msg = nova.protocol.Message {
         id: new_uuid()?, thread_id: thread.id.clone(), run_id: p.run_id.clone(), role: .Assistant, status: "streaming", model_id: p.model_id.clone(),
@@ -71,6 +81,7 @@ priv fn dispatch_turn(c: Core, thread: nova.protocol.Thread, cwd: str, ref: Sess
     unhold(c, slot)
     if claim == .Refused {
         abort_message(turn.assistant_message_id)
+        if p.compact { call_off_compaction(c, thread.id, p.run_id) }
         return
     }
     if claim == .Gone {
@@ -86,7 +97,7 @@ priv fn dispatch_turn(c: Core, thread: nova.protocol.Thread, cwd: str, ref: Sess
     let _ = try nova.store.update_run_status(p.run_id, .Running, nova.store.RunUpdate { provider_session_id: if isolated { "" } else { session_name } })
 
     // Links come from this message only, not from an agent's notification or older messages.
-    let text = if p.notification { p.text.clone() } else { with_linked_threads(thread.id, p.text) }
+    let text = if p.notification || p.compact { p.text.clone() } else { with_linked_threads(thread.id, p.text) }
     if claim is .Taken { handoff } && handoff {
         let summary = handoff_preamble(c, thread, p, turn.assistant_message_id)
         if !summary.is_empty() { text = if is_blank(text) { summary } else { "$summary\n\n---\n\nCurrent user message:\n$text" } }
@@ -98,13 +109,14 @@ priv fn dispatch_turn(c: Core, thread: nova.protocol.Thread, cwd: str, ref: Sess
     }
     let sent = try nova.provider.Providers.send_turn(ref.session, nova.provider.TurnInput {
         run_id: p.run_id.clone(), turn_id: turn.turn_id.clone(), message_id: turn.assistant_message_id.clone(), text, attachments, model: p.model_id.clone(),
-        effort: effort_of(p), speed: speed_of(p),
+        effort: effort_of(p), speed: speed_of(p), compact: p.compact,
     })
     if sent is .Err(e) { turn_not_sent(c, thread, cwd, ref, turn, retried, e.message) }
 }
 
 priv fn claim_turn(c: Core, thread: nova.protocol.Thread, ref: SessionRef, turn: ResumeRetry, retried: bool) -> Claim needs { Deps } {
     let p = turn.payload.clone()
+    if p.compact && !is_compaction_wanted(c, thread.id, p.run_id) { return .Refused }
     if thread.subagent.is_some() {
         let fresh = (try nova.store.get_thread(thread.id)).ok()
         if !(fresh is .Some(t) && !t.archived && t.active_run_id == p.run_id) { return .Refused }
@@ -134,6 +146,7 @@ priv fn begin_turn(mut s: ActiveSession, turn: ResumeRetry, retried: bool, epoch
     s.run_stop_epoch = epoch
     if !turn.payload.cwd_override.is_empty() { s.isolated = true }
     s.turn_ordinal = turn.payload.run_ordinal
+    s.compaction = if turn.payload.compact { .Some(turn.payload.text.clone()) } else { .None }
     clear_output(mut s, at)
     s.context = .None
     s.cache_expires = nova.protocol.Time {}
@@ -143,7 +156,8 @@ priv fn begin_turn(mut s: ActiveSession, turn: ResumeRetry, retried: bool, epoch
     s.base_usage = .None
     s.inferred_run_id = ""
     s.inferred_steers = []
-    let unproven = !s.resumed_from.is_empty() && !s.resume_confirmed && !retried
+    // A new session would have nothing to compact.
+    let unproven = !s.resumed_from.is_empty() && !s.resume_confirmed && !retried && !turn.payload.compact
     s.resume_retry = if unproven { .Some(turn.clone()) } else { .None }
     s.resume_retried = !unproven && retried
     let handoff = s.handoff_needed && s.resumed_from.is_empty()
@@ -177,7 +191,7 @@ priv fn turn_not_sent(c: Core, thread: nova.protocol.Thread, cwd: str, ref: Sess
         let .Some(i) = session_index(st, ref.id) else { return Option<str>.None }
         let resumed = st.sessions[i].resumed_from.clone()
         // Whoever handled the session's end may have taken the run already.
-        if retried || resumed.is_empty() || st.sessions[i].resume_confirmed || st.closed || st.sessions[i].run_id != turn.payload.run_id { return Option<str>.None }
+        if retried || turn.payload.compact || resumed.is_empty() || st.sessions[i].resume_confirmed || st.closed || st.sessions[i].run_id != turn.payload.run_id { return Option<str>.None }
         let key = stale_key(thread.id, st.sessions[i].provider_id, resumed)
         let _ = st.stale.insert(key)
         drop_turn(mut st.sessions[i])
@@ -403,6 +417,7 @@ priv fn ensure_session(c: Core, thread: nova.protocol.Thread, p: TurnStart, cwd:
 
     let caps = (try nova.provider.Providers.capabilities(p.provider_id)).ok() ?? nova.protocol.ProviderCapabilities {}
     let resume = if isolated || !caps.resume_session { "" } else { first_of([resumable_session(c, thread.id, p.provider_id), prior]) }
+    if p.compact && resume.is_empty() { fail refused("precondition_failed", NOTHING_TO_COMPACT) }
     let env = session_env(thread)
     for (name, value) in pool.env { env.insert(name.clone(), value.clone()) }
     let req = nova.provider.SessionRequest {
@@ -412,7 +427,7 @@ priv fn ensure_session(c: Core, thread: nova.protocol.Thread, p: TurnStart, cwd:
         prompt_suggestions: c.state.with({ mut st => st.upkeep.suggestions }) && may_suggest(thread), is_captain: thread.kind == .Captain,
     }
     let begun = try start_session(c, p.provider_id, req)
-    if begun is .Err(_) && !resume.is_empty() && !std.tasks.scope_cancelled() {
+    if begun is .Err(_) && !resume.is_empty() && !p.compact && !std.tasks.scope_cancelled() {
         // The session to resume may have expired.
         c.state.with { mut st => { let _ = st.stale.insert(stale_key(thread.id, p.provider_id, resume)) } }
         resume = ""
@@ -621,6 +636,11 @@ priv fn fail_run(c: Core, given: nova.protocol.Thread, run_id: str, assistant_me
     })
     if shown is .Some(m) { hint(nova.protocol.TABLE_MESSAGES, m.op, m.id, scopes) }
     hint(nova.protocol.TABLE_THREADS, .Update, thread.id, scopes)
+    if forget_compaction(c, thread.id, run_id) {
+        compaction_ended(c, thread.id, run_id, .Failed)
+        if !is_closed(c) { push_job(c, .Drain(DrainPlan { thread_id: thread.id.clone(), project_id: thread.project_id.clone(), after_run_id: run_id.clone() })) }
+        return
+    }
     run_ended(c, thread.id, run_id, .Failed, error)
 }
 

@@ -51,7 +51,7 @@ func codexUsage(used float64) obj {
 
 func (c *codexCLI) handle(m obj) {
 	method := str(m["method"])
-	logLine("codex", obj{"in": m, "prompt": method == "turn/start"})
+	logLine("codex", obj{"in": m, "prompt": method == "turn/start" || method == "thread/compact/start"})
 	id := m["id"]
 	reply := func(v any) { write(obj{"jsonrpc": "2.0", "id": id, "result": v}) }
 	switch method {
@@ -94,6 +94,24 @@ func (c *codexCLI) handle(m obj) {
 		c.mu.Unlock()
 		reply(obj{"turn": obj{"id": turn, "status": "inProgress"}})
 		go c.run(turn, c.turn, promptText(dig(m, "params", "input")))
+	case "thread/compact/start":
+		// The answer is empty; the work is a turn with one item.
+		c.mu.Lock()
+		c.turn++
+		c.active = fmt.Sprintf("codex-turn-%d", c.turn)
+		turn := c.active
+		c.mu.Unlock()
+		reply(obj{})
+		go func() {
+			item := obj{"threadId": c.thread, "turnId": turn, "item": obj{"type": "contextCompaction", "id": "compact-" + turn}}
+			codexNote("turn/started", obj{"threadId": c.thread, "turn": obj{"id": turn}})
+			codexNote("item/started", item)
+			think()
+			codexNote("thread/tokenUsage/updated", obj{"threadId": c.thread, "turnId": turn, "tokenUsage": obj{
+				"total": obj{"inputTokens": 1300, "outputTokens": 200, "totalTokens": 1500}, "last": obj{"inputTokens": 200, "outputTokens": 100, "totalTokens": 300}, "modelContextWindow": 400000}})
+			codexNote("item/completed", item)
+			c.finish(turn, "completed", "")
+		}()
 	case "turn/steer":
 		reply(obj{"turnId": c.active})
 		time.Sleep(150 * time.Millisecond) // the daemon files the steer first

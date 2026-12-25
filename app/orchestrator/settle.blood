@@ -25,6 +25,8 @@ priv struct RunEnd {
     /// Of the thread when the run began.
     stop_epoch: u64
     managed: bool
+    /// The run was a compaction the user asked for.
+    is_compaction: bool
     event: nova.protocol.DeltaEvent
 }
 
@@ -166,7 +168,8 @@ priv fn record_end(c: Core, sid: u64, x: Ending, end: TurnEnd, drain: bool, at: 
     let scopes = scopes_of(thread.project_id, s.thread_id, s.run_id)
     events.push(hint_event(nova.protocol.TABLE_THREADS, .Update, s.thread_id, scopes, at))
     let effects: Vec<nova.store.EffectInput> = []
-    if c.config.checkpoints && !s.cwd.is_empty() && !s.isolated {
+    // A compaction changes no files, and an empty diff of its own would hide the last turn's.
+    if c.config.checkpoints && !s.cwd.is_empty() && !s.isolated && s.compaction is .None {
         // Later, because hashing a large work tree must not hold up the end of the turn.
         let shot = nova.protocol.encode(CheckpointCapture { thread_id: s.thread_id.clone(), run_id: s.run_id.clone(), turn_index: s.turn_ordinal, worktree_path: s.cwd.clone() })
         effects.push(nova.store.EffectInput { replay_safe: true, max_attempts: 3, ..effect_now(s.thread_id, EFFECT_CHECKPOINT, shot, at) })
@@ -177,8 +180,9 @@ priv fn record_end(c: Core, sid: u64, x: Ending, end: TurnEnd, drain: bool, at: 
 
     let run = RunEnd {
         thread, run_id: s.run_id.clone(), provider_id: s.provider_id.clone(), model_id: s.model_id.clone(), cwd: s.cwd.clone(), status: states.run.clone(),
-        error: end.error.clone(), needs_attention, stop_epoch: s.run_stop_epoch, managed: s.managed_subagent, event: run_end,
+        error: end.error.clone(), needs_attention, stop_epoch: s.run_stop_epoch, managed: s.managed_subagent, is_compaction: s.compaction.is_some(), event: run_end,
     }
+    let _ = forget_compaction(c, s.thread_id, s.run_id)
     if x.follow_up == 0 { after_run(c, run, drain, 0) } else { hold_run(c, sid, x.follow_up, run) }
 }
 
@@ -349,12 +353,25 @@ priv fn run_ended(c: Core, thread_id: str, run_id: str, status: nova.protocol.Ru
     nova.server.engine.Hooks.run_ended(thread_id, run_id, status, error)
 }
 
+/// The same for a compaction. It answers nobody, so nobody is told of an answer, but the thread is free
+/// for what waited for that.
+priv fn compaction_ended(c: Core, thread_id: str, run_id: str, status: nova.protocol.RunStatus) needs { Deps } {
+    subagent_run_ended(c, thread_id, run_id, status)
+    autopilot_run_ended(c, thread_id, run_id, status)
+}
+
 /// The hooks, the compaction plan and, with `drain`, the next queued message. `ticket` is released once
 /// that message was taken. See [[disarm_steer]].
 priv fn after_run(c: Core, run: RunEnd, drain: bool, ticket: u64) needs { Deps } {
-    run_ended(c, run.thread.id, run.run_id, run.status, run.error)
+    if run.is_compaction {
+        // Not again before the cache expires.
+        if run.status == .Completed { mark_compacted(c, run.thread.id, run.run_id) }
+        compaction_ended(c, run.thread.id, run.run_id, run.status)
+    } else { run_ended(c, run.thread.id, run.run_id, run.status, run.error) }
     thread_changed(c, run.thread.id)
-    if drain && run.status == .Completed && !is_closed(c) {
+    // A conversation that couldn't be compacted is as good as before, and what was said meanwhile waits.
+    let goes_on = run.status == .Completed || (run.is_compaction && run.status == .Failed)
+    if drain && goes_on && !is_closed(c) {
         push_job(c, .Drain(DrainPlan {
             thread_id: run.thread.id.clone(), project_id: run.thread.project_id.clone(), after_run_id: run.run_id.clone(), stop_epoch: run.stop_epoch,
             managed: run.managed, ticket, run: .Some(run.clone()),
@@ -418,7 +435,7 @@ priv fn run_drain(c: Core, p: DrainPlan) needs { Deps } {
     if next is .Some(m) { hint(nova.protocol.TABLE_QUEUED_MESSAGES, .Delete, m.id, scopes_of(p.project_id, p.thread_id, "")) }
     release_ticket(c, p.ticket)
     if p.run is .Some(run) {
-        if next is .None && !run.needs_attention { suggest_after_run(c, run) }
+        if next is .None && !run.needs_attention && !run.is_compaction { suggest_after_run(c, run) }
         Seams.after_run_finish()
     }
     if next is .Some(m) && !p.managed { send_queued(c, m, false) }

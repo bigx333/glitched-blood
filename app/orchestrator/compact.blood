@@ -1,0 +1,146 @@
+/// Compacting a conversation because the user asks for it. The original only pretended to: it stored
+/// "Context compacted" and divided the usage by three (bug 110 in `docs/original-bugs.md`). Here it's a
+/// run without a message: the provider compacts its own conversation, and the note is stored when it
+/// says it has. The silent compaction of idle threads is in `idle_compact.blood`.
+namespace nova.orchestrator
+
+/// A compaction from its command to the end of its run. It's bound to this daemon: after a restart
+/// nothing of it is left to run.
+priv struct AskedCompaction {
+    run_id: str
+    /// Of the thread when it was asked for. A stop before the provider has it calls it off.
+    stop_epoch: u64
+}
+
+priv fn compact_thread(c: Core, command_id: str, p: nova.protocol.ThreadCompactParams) needs { Deps } fails { nova.store.Error } {
+    if is_blank(p.thread_id) { fail .InvalidInput("threadId is required") }
+    let slot = hold(c, p.thread_id)
+    defer unhold(c, slot)
+    c.threads[slot].with { mut _held => compact_held(c, command_id, p)? }
+}
+
+priv fn refused(code: str, message: str) -> nova.store.Error { .Coded { code: code.clone(), message: message.clone() } }
+
+/// Starts the run, and returns before the provider is done. What can be known to be impossible is
+/// refused here, and changes nothing.
+priv fn compact_held(c: Core, command_id: str, p: nova.protocol.ThreadCompactParams) needs { Deps } fails { nova.store.Error } {
+    if was_done(command_id, "thread.compact")? { return }
+    let stored = nova.store.get_thread(p.thread_id)?
+    // Every run of a subagent ends in a report to its parent, and this one would have nothing to say.
+    if stored.subagent.is_some() { fail refused("unsupported", "A subagent's conversation can't be compacted on request") }
+    let words = trimmed(p.instructions)
+    let agent = agent_name(stored.provider_id)
+    match nova.provider.Providers.compacting(stored.provider_id) {
+        .No => fail refused("unsupported", "$agent can't compact a conversation on request"),
+        .Plain => if !words.is_empty() { fail refused("unsupported", "$agent takes no instructions for compacting. Use /compact alone") },
+        .WithInstructions => (),
+    }
+    if thread_busy(c, stored) { fail refused("conflict", "The agent is still working. Compact the conversation once it's done") }
+    before_input(c, stored.id)
+    if resumable_session(c, stored.id, stored.provider_id).is_empty() { fail refused("precondition_failed", NOTHING_TO_COMPACT) }
+
+    let (how, thread) = resolve_execution(stored, nova.protocol.MessageSendParams { thread_id: stored.id.clone() })
+    let at = nova.store.now()
+    let run = new_run(thread.id, new_uuid()?, how, at)
+    let start = TurnStart {
+        thread_id: thread.id.clone(), run_id: run.id.clone(), text: words, provider_id: how.provider_id.clone(), model_id: how.model_id.clone(), effort: how.effort.text(),
+        speed: how.speed.text(), permission_mode: how.permission.text(), run_ordinal: run.ordinal, compact: true,
+    }
+    // Before the commit, because the effect may run before that returns.
+    c.state.with { mut st =>
+        let epoch = st.stop_epochs.lookup(thread.id) ?? 0
+        st.compactions.insert(thread.id.clone(), AskedCompaction { run_id: run.id.clone(), stop_epoch: epoch })
+    }
+    let done = try commit(c, nova.store.CommitRequest {
+        command_id: command_id.clone(), command_type: "thread.compact", thread_id: thread.id.clone(),
+        statements: [
+            run_insert(run),
+            sql"UPDATE threads SET status = ${"working"}, active_run_id = ${run.id}, needs_attention = 0, updated_at = ${at.unix_nanos()} WHERE id = ${thread.id}",
+        ],
+        effects: [effect_now(thread.id, EFFECT_START, nova.protocol.encode(start), at)],
+    }, [hint_event(nova.protocol.TABLE_THREADS, .Update, thread.id, scopes_of(thread.project_id, thread.id, run.id), at), run_start_event(run, at)])
+    if done is .Err(_) { let _ = forget_compaction(c, thread.id, run.id) }
+    let _ = done?
+}
+
+priv const NOTHING_TO_COMPACT: str = "There's nothing to compact: the agent has no conversation in this thread that it could go on with"
+
+priv fn agent_name(provider_id: str) -> str {
+    match provider_id { "claude" => "Claude Code", "codex" => "Codex", "antigravity" => "Antigravity", "" => "This thread's agent", _ => provider_id.clone() }
+}
+
+/// Whether the run is still the thread's, and nobody has stopped it since it was asked for.
+priv fn is_compaction_wanted(c: Core, thread_id: str, run_id: str) -> bool needs { Deps } {
+    let asked = c.state.with { mut st =>
+        let epoch = st.stop_epochs.lookup(thread_id) ?? 0
+        st.compactions.lookup(thread_id) is .Some(a) && a.run_id == run_id && a.stop_epoch == epoch
+    }
+    let now = (try nova.store.get_thread(thread_id)).ok()
+    asked && now is .Some(t) && t.active_run_id == run_id
+}
+
+/// Whether the thread's turn is a compaction, which takes no messages.
+priv fn is_compacting(c: Core, thread_id: str) -> bool { c.state.with { mut st => st.compactions.contains(thread_id) } }
+
+/// The run is over. Returns whether it was a compaction.
+priv fn forget_compaction(c: Core, thread_id: str, run_id: str) -> bool {
+    c.state.with { mut st =>
+        if !(st.compactions.lookup(thread_id) is .Some(a) && a.run_id == run_id) { return false }
+        let _ = st.compactions.remove(thread_id)
+        true
+    }
+}
+
+/// Ends the run of a compaction that was called off before the provider had it. After a restart its
+/// run has been ended already.
+priv fn call_off_compaction(c: Core, thread_id: str, run_id: str) needs { Deps } {
+    let _ = forget_compaction(c, thread_id, run_id)
+    let run = (try nova.store.get_run(run_id)).ok()
+    if !(run is .Some(r) && r.status is .Starting | .Running) { return }
+    let at = nova.store.now()
+    let _ = try nova.store.update_run_status(run_id, .Interrupted, nova.store.RunUpdate { completed_at: .Some(at) })
+    let _ = try nova.store.update_thread_runtime_state_if_run(thread_id, run_id, .Idle, "", false)
+    send_delta(nova.protocol.DeltaEvent {
+        kind: .RunEnd, thread_id: thread_id.clone(), run_id: run_id.clone(), timestamp: at,
+        run_end: .Some(nova.protocol.RunEndDelta { run_id: run_id.clone(), status: .Interrupted }),
+    })
+    if (try nova.store.get_thread(thread_id)) is .Ok(t) { hint_thread(t) }
+}
+
+/// Whether the session goes on with a conversation, rather than beginning one.
+priv fn has_conversation(c: Core, sid: u64) -> bool {
+    c.state.with { mut st => match session_index(st, sid) { .Some(i) => !(st.sessions[i].handoff_needed && st.sessions[i].resumed_from.is_empty()), .None => false } }
+}
+
+/// The provider has compacted the conversation: the note goes into the chat. How full the context is
+/// now comes from the provider, in a report of its own.
+priv fn conversation_compacted(c: Core, sid: u64, place: Place, at: nova.protocol.Time) needs { Deps } {
+    let asked = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<str>.None }
+        let .Some(words) = st.sessions[i].compaction.clone() else { return .None }
+        confirm_resume(mut st.sessions[i])
+        st.sessions[i].compacted_at = .Some(at)
+        .Some(words)
+    }
+    let .Some(words) = asked else { return }
+    let found = (try nova.store.get_thread(place.thread_id)).ok()
+    let .Some(thread) = found else { return }
+    let id = (try new_uuid()).ok() ?? return
+    let ns = at.unix_nanos()
+    let note = if words.is_empty() { "Context compacted" } else { "Context compacted: $words" }
+    let parts: Vec<nova.protocol.ContentPart> = [nova.protocol.ContentPart { r#type: "compact", text: note.clone() }]
+    let statements: Vec<sql.Query> = [sql"INSERT INTO messages (
+					id, thread_id, run_id, role, status, text, reasoning, parts_json, attachments_json,
+					parent_id, edit_of_message_id, version_group_id, version_index, is_active,
+					branch_id, model_id, usage_json, created_at, updated_at
+				) VALUES ($id, ${thread.id}, '', 'system', 'complete', $note, '', ${nova.protocol.encode(parts)}, NULL, '', '', $id, 1, 1, '', '', NULL, $ns, $ns)"]
+    if thread.context_usage is .Some(u) {
+        let usage = nova.protocol.ContextUsage { last_compacted_at: .Some(at), ..u.clone() }
+        statements.push(sql"UPDATE threads SET context_usage_json = ${nova.protocol.encode(usage)}, updated_at = $ns WHERE id = ${thread.id}")
+    }
+    let scopes = scopes_of(thread.project_id, thread.id, "")
+    let done = try commit(c, nova.store.CommitRequest { thread_id: thread.id.clone(), statements }, [
+        hint_event(nova.protocol.TABLE_MESSAGES, .Insert, id, scopes, at), hint_event(nova.protocol.TABLE_THREADS, .Update, thread.id, scopes, at),
+    ])
+    if done is .Err(e) { log("store the compaction of thread ${thread.id}: ${e.text()}") }
+}

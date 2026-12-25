@@ -60,6 +60,10 @@ They go to the sink given to `start_session`, one channel per session or one for
 | `aborted` | the session was cancelled |
 | `error` | the CLI reported a failure, or its process ended badly; the latter comes with an `Error` event `process_exited` that has the end of stderr |
 
+### Compacting
+
+`TurnInput.compact` has the CLI compact its conversation instead of answering. `Compacted` comes when the CLI says it has done so, and only for such a turn. One that ends without it has the outcome `error`, also when the CLI calls it a success. Ask `compacting` first: Claude Code takes instructions for it, Codex doesn't, and ACP agents can't confirm a compaction, so they refuse.
+
 ### Steering
 
 `steer` puts the message in the ledger, then sends it. `Steered` confirms that the CLI took it into the conversation. `SteerDropped` says the CLI threw it away: it has left the ledger and must be sent again. `TurnCompleted.queued_steer_ids` are steers the CLI still holds and answers next, in a turn of its own. What's left when the process dies comes from `drain_steers`.

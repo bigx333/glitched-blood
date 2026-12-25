@@ -62,6 +62,8 @@ Handling reports doesn't take the thread lock. It changes `ActiveSession` under 
 
 **Splits** (`split.blood`). A confirmed steer ends the reply before it, and what follows goes into a new message, so that the timeline reads in order.
 
+**Compactions** (`compact.blood`). `thread.compact` starts a run with a `TurnStart` whose `compact` is set. It has no user's message and no reply; "Context compacted" is stored when the provider reports `Compacted`. `State.compactions` names it while it runs: messages queue instead of steering, and a stop, or a restart, before the provider has it calls it off. It never moves to a new session. Hooks, captains and parents aren't told of its end.
+
 ## Events
 
 `commit` writes rows, events and effects together and publishes the stored events with their sequence numbers. `hint` stores and publishes one alone, `send_delta` publishes without storing. All go through `Realtime`.
