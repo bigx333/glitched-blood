@@ -192,6 +192,7 @@ void nova_drive_answer(const uint8_t *p, size_t n);
 // bar until the app has read it (`app_pick_waits` in pkg/ui/mac/app_mac.inc). Events posted here pass that by, so
 // they wait here: a shortcut for the letters before it, and the letters after it for the app to show what it did.
 static uint64_t turns, held_until;
+static uint64_t read_by; // The turn in which the app has surely read the last event: what is asked after it waits for that.
 static void wait_for_turn(uint64_t turn) {
     for (int i = 0; i < 2000 && __atomic_load_n(&turns, __ATOMIC_ACQUIRE) < turn; i++) usleep(500);
 }
@@ -204,6 +205,7 @@ static NSData *handle(NSData *line) {
         wait_for_turn(held_until);
         bool sent = sscanf(q.UTF8String, "ev %lld %lld %lld %lld", &kind, &mods, &a, &b) == 4
             && blood_ui_post_event(__atomic_load_n(&window_host, __ATOMIC_ACQUIRE), (uint64_t)kind, (uint64_t)mods, a, b) == 1;
+        if (sent) read_by = __atomic_load_n(&turns, __ATOMIC_ACQUIRE) + 3;
         return [sent ? OK : @"{\"ok\":false,\"error\":\"the window took no event\"}" dataUsingEncoding:NSUTF8StringEncoding];
     }
     if ([q hasPrefix:@"menu "]) {
@@ -246,6 +248,7 @@ static NSData *handle(NSData *line) {
         NSString *s = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
         return [NSJSONSerialization dataWithJSONObject:@{ @"ok": @YES, @"text": s ?: @"" } options:0 error:nil];
     }
+    wait_for_turn(read_by);
     return ask_window(line);
 }
 

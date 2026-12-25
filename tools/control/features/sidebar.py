@@ -3,7 +3,7 @@ from journeys_runner import journey
 
 
 def row(j, title, limit=5): return next(n for n in j.ui.tree().find("button:" + title) if n.x < 100)
-def page(j, name): j.ui.press(next(n for n in j.ui.tree().find("button:" + name) if n.x < 20))
+def page(j, name): j.page(name)
 
 
 def two(j):

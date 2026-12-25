@@ -120,6 +120,15 @@ class Journey:
         rows = self.until("the project is stored", lambda: self.run.sql("SELECT * FROM projects WHERE root_path = ?", repo))
         return rows and rows[0]
 
+    def page(self, name, limit=5.0):
+        """Goes to a page by its row in the sidebar, which isn't there while a dialog still closes."""
+        end = time.time() + limit
+        while True:
+            row = next((n for n in self.ui.tree().find("button:" + name) if n.x < 20), None)
+            if row: return self.ui.press(row)
+            if time.time() > end: raise ui.Failed(f"the sidebar has no {name!r}")
+            time.sleep(0.05)
+
     def restart(self):
         self.run.stop_gui()
         before = self.ui

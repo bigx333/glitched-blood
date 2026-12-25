@@ -117,7 +117,7 @@ def last_label_off(j):
     j.check("and stays off after a restart", not on() and name not in j.ui.settle().text().split("\n"))
 
 
-def page(j, name): j.ui.press(next(n for n in j.ui.tree().find("button:" + name) if n.x < 20))
+def page(j, name): j.page(name)
 
 
 def with_pulls(j):
