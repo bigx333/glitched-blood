@@ -81,7 +81,7 @@ Nothing changes in `window`. `thread/area.blood` is a complete small example wit
 ## Speed
 
 - Long lists must be virtual (`v.list`). Laying out all of a 2,000-message chat took 168 ms a frame; the last 30 messages, about 6 ms on a machine under heavy load.
-- `v.col_rev(key, app.rev([.Threads]), box)` keeps a subtree until what it reads changes. Memos inside an area run uncached, because areas draw in a scope: only a memo around the whole scope, in `window/draw.blood`, works. Measured, that saves about 0.1 ms per keystroke and nothing per frame, so there are none yet.
+- `v.col_rev(key, app.rev([.Threads]), box)` keeps a subtree until what it reads changes, also inside an area (since 8d253c9). It pays for large parts that rarely change: memos around whole areas saved only about 0.1 ms per keystroke.
 - `nova.ui.demo --latency` types into the composer with 500 threads and 2,000 messages. Build it without `--dev`.
 
 What each area reads, for a memo or for `sync`:
@@ -99,6 +99,10 @@ What each area reads, for a memo or for `sync`:
 
 `Theme` is in all of them. `Wind` is only for the backdrop.
 
+## Tooltips
+
+`v.tip(text)` gives any view a hint; the theme's buttons, segments and pills do it with their `tooltip`. The window shows it: after 0.6 s under the pointer, at once when Tab brings the focus, and not again after a press until the pointer has left (`window/tips.blood`). A tip isn't read out, so a view without words of its own needs `v.name` too.
+
 ## Build, test and look
 
 ```sh
@@ -109,7 +113,7 @@ export BLOOD_DB=/tmp/nova-port/<area>/store
 <repo>/tools/blood build nova.ui.demo.main --dev -o /tmp/nova-port/<area>/demo
 cd <repo>
 /tmp/nova-port/<area>/gallery --dump --only issues /tmp/nova-port/<area>/out     # then nova.parity, see app/parity/README.md
-/tmp/nova-port/<area>/demo th-chat                                              # a real window; --light, or no thread for Home
+/tmp/nova-port/<area>/demo th-chat                                              # a real window, so only in the VM (tools/vm.sh); --light, or no thread for Home
 ```
 
 All 39 app scenes of the original are in `app/gallery/app_scenes.blood`, with its data, clock and input. A scene that can't find a label it clicks fails the run and names it; scenes 7, 11, 28 and 42 do until those controls exist.
