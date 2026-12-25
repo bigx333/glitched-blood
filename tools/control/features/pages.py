@@ -219,10 +219,14 @@ def guide_chat_and_reviews(j):
     w.press("button:Comment")
     field = "field:Leave a review comment on notes.txt..."
     j.equal("the field is empty again", w.one(field).value, "")
-    n = len(j.run.pulls()[7]["comments"])
     w.fill(field, "About this line")
     w.press("button:Submit Review")
-    j.until("a comment on the file reaches gh", lambda: any("About this line" in c["body"] for c in j.run.pulls()[7]["comments"][n:]))
+    # As a comment on that file, not on the pull request as in the original (docs/original-bugs.md, 122).
+    sent = j.until("a comment on the file reaches gh", lambda: [c for c in j.run.pulls()[7].get("fileComments", []) if "About this line" in c["body"]])
+    if sent: j.equal("as one on that file", sent[0]["path"], "notes.txt")
+    w.press("button:Overview")
+    j.shows("About this line", called="and the overview has it")
+    w.press("button:Diff (1)")
     w.press("button:Toggle selection")
     j.check("a file can be marked as viewed", "checked" in w.one("button:Toggle selection").flags, w.one("button:Toggle selection").line())
     w.press("button:Chat with Nova")
