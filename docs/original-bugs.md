@@ -1902,6 +1902,14 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Test:** "basics: a limit in the first turn after a resume doesn't cost the conversation" in `app/orchestrator/basics_tests.blood`, and "daemon: a thread that meets the next limit waits again" in `app/server/limit_tests.blood`, which found it
 - **Status:** fixed in the commit that adds this entry
 
+### 335. A long card pushes its own buttons out of the window
+- **Where:** `renderPermissionTakeover`, `renderClarifyTakeover` and `renderEnvRequestTakeover` in `internal/ui/thread/takeovers.go:789`, `:378` and `:898`: none has a highest height or scrolls.
+- **What happens:** a card is as high as its text. With a long command or a long question, or many options or variables, Allow and Deny are below the window's edge, and one can answer only with the keyboard, or not at all. The composer goes with them. Seen in the port; read in the original.
+- **Fix:** what stands under the chat is never higher than its pane. The card's text gives way first and scrolls, down to four lines and a half; then the attachments (one row), the queue (one message) and the draft (two lines), which scroll too; then the line with the workspace and the branch goes, the queue shrinks to its title, and the card's text to two lines. The card's title and buttons never give way, and where all fits nothing changes.
+- **Repeat:** in a window of 900 x 600, let an agent ask to run a command of 4,000 characters.
+- **Test:** "a long card scrolls, and its title and buttons stay in view whatever stands under it" and the four after it in `app/ui/window/window_tests.blood`
+- **Status:** fixed in the commit that adds this entry
+
 ## Found by the user
 
 ### 322. Home always scrolls a little, and has a scroll bar
