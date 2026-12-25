@@ -225,6 +225,7 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 
 - `ui/selection_color.blood` (`View.selection_color`): the colour of selected text in fields, fixed in upstream's `ui/slab/field.blood`. `Decl.selection` in `ui/slab/slab.blood`.
 - `PointerCursor.Crosshair` (macOS).
+- `InputKind.Mods` has the pointer's place in `x` and `y`: `make_mods_ev` in `ui/step.blood`. Tests: `ui/held_keys_tests.blood`.
 - `View.skip_tab`: Tab passes a node that still takes the pointer, `cmds.focus` and its keys, for a list that is one Tab stop. `Mark.skip_tab` in `ui/view.blood` and `ui/slab/memo.blood`, `is_passed_by_tab` in `ui/routing/projection.blood`, used in `ui/routing/routes.blood`. Tests: `ui/skip_tab_tests.blood`.
 - `Style.whole_pixels`: a node and what's in it shown from a whole pixel on, in `ui/routing/projection.blood`. Tests in `ui/scale_tests.blood`.
 - `cmds.focus` for a box with `on_click` also waits for an overlay to go, as for a button: `takes_focus` and `focus_shows` in `ui/routing/projection.blood`, used in `ui/step.blood`. Tests: `ui/waiting_focus_tests.blood`.
