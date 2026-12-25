@@ -608,6 +608,20 @@ static bool resize_real(int ms) {
         for (int i = 0; i < 4; i++) (void)resize_turn(host);
         CHECK(NSEqualRects(win.frame, want) && !win.inLiveResize, "%s: after letting go: %s", drags[d].name, NSStringFromRect(win.frame).UTF8String);
     }
+    // A quick drag whose events all wait at once, with the release followed by a move or by a press.
+    for (int next = 0; next < 2; next++) {
+        NSRect f = NSMakeRect(NSMinX(vis) + 200, NSMinY(vis) + 200, 400, 300);
+        [win setFrame:f display:YES];
+        for (int i = 0; i < 6; i++) (void)resize_turn(host);
+        NSPoint at = NSMakePoint(NSMaxX(f) - 1, NSMidY(f)), to = NSMakePoint(at.x + 90, at.y);
+        post_screen(win, NSEventTypeLeftMouseDown, at, 0);
+        for (int step = 1; step <= 3; step++) post_screen(win, NSEventTypeLeftMouseDragged, NSMakePoint(at.x + 30 * step, at.y), 0);
+        post_screen(win, NSEventTypeLeftMouseUp, to, 0);
+        post_screen(win, next == 0 ? NSEventTypeMouseMoved : NSEventTypeLeftMouseDown, NSMakePoint(to.x - 40, to.y), 0);
+        if (next == 1) post_screen(win, NSEventTypeLeftMouseUp, NSMakePoint(to.x - 40, to.y), 0);
+        for (int i = 0; i < 6; i++) (void)resize_turn(host);
+        CHECK(win.frame.size.width == 490.0, "a quick drag, then a %s: %s", next == 0 ? "move" : "press", NSStringFromRect(win.frame).UTF8String);
+    }
     blood_ui_close(host);
     printf("resize=ok\n");
     return true;

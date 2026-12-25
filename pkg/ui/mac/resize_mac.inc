@@ -113,6 +113,16 @@ static void resize_end(NSWindow *win) {
     for (NSView *v in win.contentView.subviews) [win invalidateCursorRectsForView:v];
 }
 
+static void resize_apply(void);
+
+// Ends the resize where the pointer was last. At once, as the next event is only read after this one: a
+// move or a press that is waiting already finds the window as it was left.
+static void resize_let_go(void) {
+    g_resize.edges |= 1u << 31;
+    g_resize.moved = true;
+    resize_apply();
+}
+
 // Whether `e` belongs to the resize being followed, which then keeps it.
 static bool resize_event(uint64_t handle, NSEvent *e) {
     if (g_resize.handle == 0uLL || g_resize.handle != handle) return false;
@@ -121,11 +131,11 @@ static bool resize_event(uint64_t handle, NSEvent *e) {
         g_resize.now = resize_point(e);
         g_resize.even = (e.modifierFlags & NSEventModifierFlagOption) != 0;
         g_resize.moved = true;
-        if (t == NSEventTypeLeftMouseUp) g_resize.edges |= 1u << 31; // The last one.
+        if (t == NSEventTypeLeftMouseUp) resize_let_go();
         return true;
     }
     // The button was let go where no one told us.
-    if (t == NSEventTypeMouseMoved || t == NSEventTypeLeftMouseDown) g_resize.handle = 0uLL;
+    if (t == NSEventTypeMouseMoved || t == NSEventTypeLeftMouseDown) resize_let_go();
     return false;
 }
 
