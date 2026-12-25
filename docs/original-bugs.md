@@ -891,3 +891,48 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Repeat:** open a diff, cut the network, press Refresh diff.
 - **Test:** "a diff that can't be refreshed says so, and stays" in `app/ui/pages/carry_tests.blood`.
 - **Status:** 4fefe12
+
+### 140. A chat whose messages can't be loaded looks like a new one
+- **Where:** `maybeLoadHistory` in `internal/ui/thread/timeline.go:294`: `HistoryError` is kept and never shown.
+- **What happens:** after three failures the thread says "Start the conversation" with no reason and no way to ask again, until the connection breaks and comes back or the thread is opened anew.
+- **Fix:** say that the messages weren't loaded and why, with a button that tries again.
+- **Repeat:** open a thread while `message.list` fails, for instance one on a host that doesn't answer in time.
+- **Test:** "messages that can't be loaded say so, and can be asked for again" in `app/ui/thread/timeline_tests.blood`
+- **Status:** 56a8db9
+
+### 141. Messages from before the last 200 can't be reached
+- **Where:** the only "Load earlier messages" is in `renderTOCPanel`, `internal/ui/thread/chat_toc.go:532`. Its rail needs three messages of the user among those loaded, and a pane 600 points wide.
+- **What happens:** a chat ends at its 200th message from the end as if it began there. An agent that works long on two questions fills 200 messages, and then there is no rail; the same in a narrow pane.
+- **Fix:** the button also stands above the first message that is here.
+- **Repeat:** a thread with 250 messages, two of them the user's. Scroll up.
+- **Test:** "earlier messages can be loaded where the messages begin, without the contents at the side" in `app/ui/thread/timeline_tests.blood`
+- **Status:** 56a8db9
+
+### 142. A link to an older message does nothing, and jumps there later
+- **Where:** the effect on `PendingMessageJumpFor` in `internal/ui/thread/timeline.go:462`: it waits until the message is among the rows.
+- **What happens:** a search result or a link names a message from before the last 200, or one that an edit has replaced. The thread opens at its end and nothing is said. The wish stays: once the user loads earlier messages, the chat jumps there while they read something else.
+- **Fix:** load pages until the message is there. If it isn't in the thread, say so and forget it.
+- **Test:** "a link to a message that isn't loaded yet loads as far back as it, or says that it is gone" in `app/ui/thread/timeline_tests.blood`
+- **Status:** 56a8db9
+
+### 143. "Load full output" brings the first 64 KB, and takes the end away
+- **Where:** `loadFullToolOutput` in `internal/ui/thread/timeline.go:3099` asks once, without a limit, and passes over `nextOffset` and `eof`. The daemon answers with 64 KB (`defaultToolOutputReadLimit` in `internal/daemon/store/journal.go`).
+- **What happens:** of a long build the start replaces what was on screen, the end with the error, and the button is gone as if that were all. If the call fails, the button goes too and nothing is said.
+- **Fix:** ask until `eof`. The port shows 32 KB of the start and 96 KB of the end of a very long output, and says how much is left out. After a failure the button stays, and a notice says why.
+- **Repeat:** have an agent run `seq 1 50000`, open the output, press "Load full output".
+- **Test:** "the full output of a tool is all of it, and of a very long one the start and the end" and "the full output of a tool that can't be loaded says so, and can be asked for again" in `app/ui/thread/timeline_tests.blood`
+- **Status:** 56a8db9
+
+### 144. A visual that couldn't be loaded once stays so
+- **Where:** `LookupContent` in `internal/ui/visuals/runtime.go` and `fetchAndDecode` in `image_view.go` keep the error like a result. `serveViewHTML` in `protocol.go` answers a page with an error text that its transparent page hardly shows.
+- **What happens:** the hub is away for a moment while a widget, an image or a page comes into view. Widgets and images show the error until 24 or 32 others have pushed it out or the app is started again; the page is an empty space.
+- **Fix:** ask again when it comes into view again or its source is opened. A page says why, with the button that activates it.
+- **Test:** "a visual's file that couldn't be loaded is asked for again as it comes into view" in `app/ui/visuals/visuals_tests.blood`, "a page whose source can't be loaded says so, and is asked for again" in `app/webvisual/views_tests.blood`. Images were right in the port already (`want_picture`).
+- **Status:** 0259b48 and, for widgets in the chat, 56a8db9
+
+### 145. Loading earlier messages fails without a word
+- **Where:** `loadOlderThreadHistory` in `internal/ui/thread/chat_toc.go:623`.
+- **What happens:** "Loading earlier messages…" turns back into the button, and that is all.
+- **Fix:** a notice with the reason.
+- **Test:** "earlier messages that don't come say why, and can be asked for again" in `app/ui/thread/timeline_tests.blood`
+- **Status:** 56a8db9
