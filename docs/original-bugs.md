@@ -1851,6 +1851,37 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Test:** "Left and Right leave a selection at its start and its end, also across a wrap" in `app/richtext/draw/draw_tests.blood`.
 - **Status:** the port never did it
 
+## Found on Linux and with real Docker sandboxes
+
+### 330. The Ports pane is always empty in a sandbox, and on servers without `lsof`
+- **Where:** `PortScanner` in `internal/daemon/runtime/workspace/ports.go:22`, which asks `lsof` and takes its absence for "no ports"; `dockerBaseToolchainPrepScript` in `internal/daemon/sandbox/docker.go:77` installs none.
+- **What happens:** a dev server that an agent starts in a sandbox never shows, though `ports.probe` reaches it.
+- **Fix:** without `lsof`, read `/proc/net/tcp`, `/proc/net/tcp6` and the sockets, folder and parent of each process below `/proc`.
+- **Repeat:** in a Docker sandbox run `python3 -m http.server 3123` and call `ports.list` with its `hostId`: `{"ports":null}`.
+- **Test:** "without lsof Linux's own tables tell the ports" and "330: a server is found where lsof isn't installed" (Linux only) in `app/workspace/ports_tests.blood`
+- **Status:** 54d9641
+
+### 331. A sandbox whose stop failed looks offline though it runs
+- **Where:** the case `MethodSandboxStop` in `internal/daemon/server/handlers_multihost.go:860`: it ends the connection first, then asks Docker, and returns when that fails.
+- **What happens:** with the engine unreachable, say, the container runs on, but its host is "offline" until something calls it. If the daemon starts again meanwhile, its threads are missing from the list, so none can be opened to wake it. Both seen with the port; the first with the original too.
+- **Fix:** when the stop fails, connect again if it was connected before.
+- **Repeat:** make the engine unreachable, stop the sandbox, look at `host.get`, start the daemon again and call `thread.list`.
+- **Status:** open, also in the port (`stop_sandbox` in `app/server/sandboxes_rpc.blood`)
+
+### 332. Finished programs pile up in a Docker sandbox
+- **Where:** `Create` in `internal/daemon/sandbox/docker.go:311`: the container's first process is `sleep infinity`, which never collects children that lost their parent.
+- **What happens:** each background program whose shell has ended stays as a defunct entry until the sandbox stops. It costs only an entry in the table of processes.
+- **Fix:** `"Init": true` in `HostConfig`, with which Docker puts an init in front.
+- **Repeat:** in a sandbox's shell run `sleep 555`, close the shell, then `ps -eo pid,ppid,stat,args`.
+- **Status:** open, also in the port
+
+### 333. What is made in a sandbox is readable by root alone
+- **Where:** the start command in `internal/daemon/sandbox/bootstrap.go:261`: `umask 077`, meant for the token's file, holds for the `novad` started after it and all its programs.
+- **What happens:** folders get the mode 700 and files 600 where 755 and 644 were asked for, as every program started there inherits the mask. A server in the sandbox that runs as another user can't read the project.
+- **Fix:** set the mask in a subshell with the writing of the token.
+- **Repeat:** `fs.mkdir` in a sandbox, then `fs.list`: `drwx------`, where the same daemon elsewhere makes `drwxr-xr-x`.
+- **Status:** open, also in the port
+
 ## Found by the user
 
 ### 322. Home always scrolls a little, and has a scroll bar
