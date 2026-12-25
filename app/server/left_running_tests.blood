@@ -1,0 +1,100 @@
+/// Cloud machines must not go on running, and costing, once nobody waits for the call that made them.
+/// boat.dev is a stand-in on loopback whose machines never finish starting. Ports what
+/// `context.WithoutCancel` is for in `boat.go` and `handlers_multihost.go`.
+namespace nova.server
+
+priv struct CloudState { log: Vec<str> = [], closed: bool = false }
+priv fn cloud_new() -> std.sync.Mutex<CloudState> { std.sync.Mutex.new<CloudState>(CloudState {}) }
+
+/// boat.dev in the place of Docker.
+priv layer Yard.Cloud: Yard {
+    let state: std.sync.Mutex<CloudState> = cloud_new()
+    fn answer(line: str, body: str) -> (u64, str) {
+        let parts = line.split(" ")
+        let call = "${parts[0]} ${parts[1].split("?")[0]}"
+        state.with { mut s => s.log.push(call.clone()) }
+        match call {
+            "GET /sandboxes/source" => (200, r#"{"sandbox":{"id":"source","state":"archived"}}"#),
+            "POST /sandboxes/source/fork" => (202, r#"{"id":"copy","sandbox":{"id":"copy","state":"provisioning","visibility":"private"}}"#),
+            "GET /sandboxes/copy" => (200, r#"{"sandbox":{"id":"copy","state":"provisioning","visibility":"private"}}"#),
+            "GET /saved-snapshots" => (200, r#"{"snapshots":[]}"#),
+            "POST /sandboxes" => (201, r#"{"sandbox":{"id":"ID","state":"provisioning"}}"#.replace("ID", if body.contains("nova-base-builder") { "builder" } else { "machine" })),
+            "GET /sandboxes/builder" => (200, r#"{"sandbox":{"id":"builder","state":"provisioning"}}"#),
+            "GET /sandboxes/machine" => (200, r#"{"sandbox":{"id":"machine","state":"provisioning"}}"#),
+            _ => (200, "{}"),
+        }
+    }
+    fn log() -> Vec<str> { state.with { mut s => s.log.clone() } }
+    fn containers() -> Vec<Container> { [] }
+    fn break_down(_n: u64) {}
+    fn wanted(_n: u64) -> Option<str> { .None }
+    fn began(_n: u64) {}
+    fn ended(_n: u64) {}
+    fn close() { state.with { mut s => s.closed = true } }
+    fn is_closed() -> bool { state.with { mut s => s.closed } }
+}
+
+/// Makes the call, gives it up once boat.dev has seen `seen`, and expects that `machine` is deleted.
+priv fn give_up(h: Hub, method: str, params: str, seen: str, machine: str) needs { Outside, Yard, std.sys.Clock, std.tasks.Tasks } fails { Broken } {
+    let waited = scope {
+        let call = fork { let _ = try h.client.call(method, params, 0) }
+        let waited = try await("no $seen") { => .Ok(count(seen) > 0) }
+        std.tasks.Task.cancel(move call)
+        waited
+    }
+    waited?
+    await("$machine still runs after $method was given up") { => .Ok(count("DELETE /sandboxes/$machine") > 0) }?
+}
+
+priv layer Parts.InCloud: Parts needs { Bench, Yard, std.tasks.Tasks } {
+    fn run(name: str, h: Hub) fails { Broken } {
+        match name {
+            // `fork_sandbox` deletes the copy in the cancelled call itself, where no request goes out any more.
+            // `drop_sandbox` beside it leaves that to a job. The original goes on with `context.WithoutCancel`.
+            "cloud: a copy" => known_bug("the copy of a cloud machine runs on after its call was given up",
+                try give_up(h, "sandbox.fork", r#"{"providerId":"boat","sandboxId":"source","name":"Copy"}"#, "GET /sandboxes/copy", "copy"))?,
+            "cloud: a new machine" => give_up(h, "sandbox.create", r#"{"providerId":"boat","name":"Machine","snapshotId":"mine","ephemeral":true}"#, "GET /sandboxes/machine", "machine")?,
+            _ => give_up(h, "sandbox.create", r#"{"providerId":"boat","name":"Machine","ephemeral":true}"#, "GET /sandboxes/builder", "builder")?,
+        }
+    }
+}
+
+/// Runs the part `name` with boat.dev on loopback.
+priv fn run_cloud(name: str) needs { std.sys.Host, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System, std.tasks.Tasks } fails { Broken, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("nova-daemon")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let w = new_world(tmp)?
+    let fd = http.listen(0)?
+    let port = std.sys.Net.local_port(fd) ?? 0
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let raw = std.os.into_raw(move fd)
+    defer { let _ = try std.sys.Net.close(std.os.from_raw(raw)) }
+    let _ = try std.sys.Fs.create_dir_mode(w.path("data"), 0o700)
+    put_file(w.path("data/sandbox-secrets.json"), "{\"boat\":{\"base_url\":\"http://127.0.0.1:$port\",\"access_token\":\"stand-in-token\",\"token_expires_at\":\"2199-01-01T00:00:00Z\"}}", 0o600)?
+    put_file(w.path("novad-linux"), "FAKE-NOVAD", 0o755)?
+    let hub = World { extra: [("NOVA_LINUX_NOVAD_BIN", w.path("novad-linux"))], ..w.clone() }
+    let done = provide { http.DnsLookup, Outside.Live, Yard.Cloud, Parts.InCloud } {
+        scope {
+            let cloud = fork { serve_docker(raw) }
+            let done = try with_daemon(hub, name)
+            if done is .Err(_) { std.sys.Stdio.eprintln("boat.dev saw ${std.text.join(Yard.log(), ", ")}") }
+            Yard.close()
+            cloud.join_ok()
+            done
+        }
+    }
+    if done is .Err(e) { std.sys.Stdio.eprintln("$name: ${e.why}") }
+    done?
+}
+
+test "daemon: a new cloud machine is deleted when nobody waits for it any more" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System } { run_cloud("cloud: a new machine")? }
+}
+
+test "daemon: the copy of a cloud machine is deleted when nobody waits for it any more" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System } { run_cloud("cloud: a copy")? }
+}
+
+test "daemon: the machine a base snapshot is built on is deleted when nobody waits for it any more" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System } { run_cloud("cloud: a builder")? }
+}

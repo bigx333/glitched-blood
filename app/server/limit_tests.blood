@@ -1,0 +1,276 @@
+/// Going on by itself after a usage limit, with the real engine and driver, a fake Claude Code and a
+/// clock that the test moves. Ports `TestServer_AutoResume*`, and asks more.
+namespace nova.server
+
+/// What the original sends, to the letter.
+priv const GO_ON: str = "Continue where you left off. (Resumed automatically after the usage limit reset.)"
+priv const HOUR_S: i64 = 3_600
+priv const DAY_S: i64 = 86_400
+
+/// Answers "limit" as an account whose limit is used up until the time in `reset`, and "broken" with
+/// another failure. `again` holds the time until which it is used up once more when it is told to go on.
+priv const LIMITED_TURN: str = r#"
+case $line in
+  *'"text":"limit'*|*'"content":"limit'*) refuse five_hour $(cat "$FAKES/reset"); fail_turn "You've hit your session limit" ;;
+  *'"text":"quiet limit'*|*'"content":"quiet limit'*) refuse five_hour $(cat "$FAKES/reset"); fail_turn "The request failed." ;;
+  *'"text":"weekly'*|*'"content":"weekly'*) refuse seven_day $(cat "$FAKES/weekly"); fail_turn "You've hit your weekly limit" ;;
+  *'"text":"broken'*|*'"content":"broken'*) fail_turn "tool crashed: exit status 2" ;;
+  *'"text":"wait'*|*'"content":"wait'*) text "Wait"; sleep 0.3; text "ing"; hold ;;
+  *"Continue where you left off."*)
+    if [ -f "$FAKES/again" ]; then refuse five_hour $(cat "$FAKES/again"); rm "$FAKES/again"; fail_turn "You've hit your session limit"
+    else text "Going on"; done_turn; fi ;;
+  *) text "Done"; done_turn ;;
+esac
+"#
+
+// --- Helpers for every file of these tests ---
+
+/// What the fake Claude Code does with the next messages.
+priv fn turn(w: World, script: str) needs { std.sys.Fs } fails { Broken } { put(w, "turn.sh", script)? }
+
+priv fn put(w: World, name: str, text: str) needs { std.sys.Fs } fails { Broken } {
+    put_file("${w.dir}/$name", "$text\n", 0o600) catch { e => fail broken("write $name: $e") }
+}
+
+/// The texts the user, or the daemon for them, sent to a thread.
+priv fn sent_to(h: Hub, thread: str) -> Vec<str> needs { Outside } fails { Broken } {
+    let l = h.get<nova.protocol.MessageListResult>("message.list", "{\"threadId\":${json(thread)},\"limit\":100}")?
+    [m.text.clone() for m in l.messages.items if m.role is .User]
+}
+
+priv fn thread_named(h: Hub, title: str) -> str needs { Outside } fails { Broken } {
+    h.get<nova.protocol.Thread>("thread.create", "{\"title\":${json(title)},\"providerId\":\"claude\",\"modelId\":\"sonnet\"}")?.id
+}
+
+priv fn send(h: Hub, thread: str, text: str) needs { Outside } fails { Broken } { let _ = h.ask("message.send", "{\"threadId\":${json(thread)},\"text\":${json(text)}}")? }
+
+priv fn thread_now(h: Hub, thread: str) -> nova.protocol.Thread needs { Outside } fails { Broken } { h.get<nova.protocol.Thread>("thread.get", "{\"id\":${json(thread)}}")? }
+
+priv fn is_at_rest(h: Hub, thread: str) -> bool needs { Outside } fails { Broken } {
+    let t = thread_now(h, thread)?
+    t.active_run_id.is_empty() && !(t.status is .Working)
+}
+
+/// Waits until nothing runs in the thread, and gives it.
+priv fn at_rest(h: Hub, thread: str) -> nova.protocol.Thread needs { Outside, std.sys.Clock } fails { Broken } {
+    await("$thread rests") { => try is_at_rest(h, thread) }?
+    thread_now(h, thread)?
+}
+
+/// Nothing in the background that these tests don't look at.
+priv fn quiet_settings(h: Hub) needs { Outside } fails { Broken } {
+    let _ = h.ask("settings.update", "{\"checkCliUpdates\":false,\"promptSuggestions\":false,\"compactBeforeExpire\":false,\"autoUpdateSkills\":false,\"keepAwake\":false}")?
+}
+
+priv fn expect(ok: bool, what: str) fails { Broken } { if !ok { fail broken(what) } }
+
+// --- The cases ---
+
+/// Sends `text` to a new thread and waits until its turn is over.
+priv fn stopped_thread(h: Hub, title: str, text: str) -> str needs { Outside, std.sys.Clock } fails { Broken } {
+    let t = thread_named(h, title)?
+    send(h, t, text)?
+    let after = at_rest(h, t)?
+    expect(after.status is .Error, "$title: ${after.status.text()} instead of an error")?
+    t
+}
+
+priv fn expect_sent(h: Hub, thread: str, when: str, want: [str]) needs { Outside } fails { Broken } {
+    let got = sent_to(h, thread)?
+    if got != want.to_vec() { fail broken("$when, ${thread_now(h, thread)?.title}: got ${nova.protocol.encode(got)}, want ${nova.protocol.encode(want.to_vec())}") }
+}
+
+/// How often the CLI was told to go on.
+priv fn times_told(w: World) -> u64 needs { std.sys.Fs } {
+    let raw = std.text.from_utf8_lossy(std.sys.Fs.read("${w.dir}/claude.in") ?? [])
+    raw.split(GO_ON).len() - 1
+}
+
+priv fn limit_part(name: str, h: Hub) -> bool needs { Bench } fails { Broken } {
+    if !name.starts_with("limit: ") { return false }
+    quiet_settings(h)?
+    match name {
+        "limit: goes on once" => part_goes_on(h)?,
+        "limit: again and longer" => part_again(h)?,
+        "limit: a longer one meanwhile" => part_longer(h)?,
+        "limit: switched off, or too far" => part_off(h)?,
+        "limit: before a restart" => part_before_restart(h)?,
+        "limit: after a restart" => part_after_restart(h)?,
+        _ => return false,
+    }
+    true
+}
+
+/// Which threads go on, when, and that they do once.
+priv fn part_goes_on(h: Hub) needs { Bench } fails { Broken } {
+    let w = h.world
+    turn(w, LIMITED_TURN)?
+    let reset = daemon_seconds() + 2 * HOUR_S
+    put(w, "reset", "$reset")?
+    let waits = stopped_thread(h, "Waits", "limit one")?
+    let quiet = stopped_thread(h, "Doesn't say limit", "quiet limit")?
+    let taken = stopped_thread(h, "Taken over", "limit two")?
+    let archived = stopped_thread(h, "Archived", "limit three")?
+    let deleted = stopped_thread(h, "Deleted", "limit four")?
+    let edited = stopped_thread(h, "Sent again", "limit five")?
+    std.sys.Clock.sleep(std.time.millis(50))
+    let crashed = stopped_thread(h, "Failed otherwise", "broken")?
+    let halted = thread_named(h, "Stopped by the user")?
+    send(h, halted, "wait here")?
+    await("the turn that waits") { => try has_text(h, halted, "Waiting") }?
+    let _ = h.ask("thread.stop", "{\"threadId\":${json(halted)}}")?
+    let _ = at_rest(h, halted)?
+
+    send(h, taken, "I'll take it from here")?
+    let _ = at_rest(h, taken)?
+    let _ = h.ask("thread.archive", "{\"id\":${json(archived)},\"value\":true}")?
+    let _ = h.ask("thread.delete", "{\"id\":${json(deleted)}}")?
+    // The plan is made a few seconds after the failure, when the CLI's report is surely there.
+    go_to(daemon_seconds() + 10)?
+    expect(times_told(w) == 0, "told to go on at once")?
+    // The user tries again after the plan was made.
+    send(h, edited, "Now?")?
+    let _ = at_rest(h, edited)?
+
+    go_to(reset - 60)?
+    expect(times_told(w) == 0, "told to go on before the limit was over")?
+    // Clocks differ: a minute and a half more.
+    go_to(reset + 45)?
+    expect(times_told(w) == 0, "told to go on as the limit was barely over")?
+    go_to(reset + 95)?
+    await("two threads go on") { => .Ok(times_told(w) == 2) }?
+    expect(at_rest(h, waits)?.status is .Idle, "the thread that went on isn't well")?
+    let _ = at_rest(h, quiet)?
+    expect_sent(h, waits, "after the reset", ["limit one", GO_ON.clone()])?
+    expect_sent(h, quiet, "after the reset", ["quiet limit", GO_ON.clone()])?
+
+    // Once, however long it takes.
+    go_to(reset + 6 * HOUR_S)?
+    go_to(reset + 3 * DAY_S)?
+    expect(times_told(w) == 2, "told to go on ${times_told(w)} times")?
+    expect_sent(h, waits, "days later", ["limit one", GO_ON.clone()])?
+    expect_sent(h, taken, "days later", ["limit two", "I'll take it from here"])?
+    expect_sent(h, archived, "days later", ["limit three"])?
+    expect_sent(h, edited, "days later", ["limit five", "Now?"])?
+    expect_sent(h, crashed, "days later", ["broken"])?
+    expect_sent(h, halted, "days later", ["wait here"])?
+}
+
+priv fn has_text(h: Hub, thread: str, text: str) -> bool needs { Outside } fails { Broken } {
+    let l = h.get<nova.protocol.MessageListResult>("message.list", "{\"threadId\":${json(thread)},\"limit\":100}")?
+    l.messages.items.any({ m => !(m.role is .User) && m.text.contains(text) })
+}
+
+/// The account is used up again as soon as it goes on: the thread waits for that limit too.
+priv fn part_again(h: Hub) needs { Bench } fails { Broken } {
+    let w = h.world
+    turn(w, LIMITED_TURN)?
+    let first = daemon_seconds() + HOUR_S
+    let second = first + 5 * HOUR_S
+    put(w, "reset", "$first")?
+    put(w, "again", "$second")?
+    let t = stopped_thread(h, "Twice", "limit")?
+    go_to(daemon_seconds() + 10)?
+    go_to(first + 95)?
+    await("the thread goes on") { => .Ok(times_told(w) == 1) }?
+    expect(at_rest(h, t)?.status is .Error, "the second limit went unnoticed")?
+    go_to(daemon_seconds() + 10)?
+    go_to(second + 45)?
+    expect_sent(h, t, "before the second reset", ["limit", GO_ON.clone()])?
+    go_to(second + 95)?
+    await("the thread goes on again") { => .Ok(times_told(w) == 2) }?
+    expect(at_rest(h, t)?.status is .Idle, "the thread isn't well after the second limit")?
+    go_to(second + 2 * DAY_S)?
+    expect_sent(h, t, "in the end", ["limit", GO_ON.clone(), GO_ON.clone()])?
+}
+
+/// While a thread waits for one limit, another that lasts longer is reached: that one counts.
+priv fn part_longer(h: Hub) needs { Bench } fails { Broken } {
+    let w = h.world
+    turn(w, LIMITED_TURN)?
+    let reset = daemon_seconds() + HOUR_S
+    let weekly = reset + 2 * DAY_S
+    put(w, "reset", "$reset")?
+    put(w, "weekly", "$weekly")?
+    let a = stopped_thread(h, "Five hours", "limit")?
+    go_to(daemon_seconds() + 10)?
+    let b = stopped_thread(h, "Week", "weekly")?
+    go_to(daemon_seconds() + 10)?
+    go_to(reset + 95)?
+    go_to(reset + 5 * HOUR_S)?
+    expect(times_told(w) == 0, "went on although the week's limit still holds")?
+    go_to(weekly + 95)?
+    await("both go on") { => .Ok(times_told(w) == 2) }?
+    let _ = at_rest(h, a)?
+    let _ = at_rest(h, b)?
+    expect_sent(h, a, "after the week", ["limit", GO_ON.clone()])?
+    expect_sent(h, b, "after the week", ["weekly", GO_ON.clone()])?
+}
+
+/// The setting counts when the time comes, not when the plan is made. A limit of more than eight days
+/// isn't waited for.
+priv fn part_off(h: Hub) needs { Bench } fails { Broken } {
+    let w = h.world
+    turn(w, LIMITED_TURN)?
+    let reset = daemon_seconds() + HOUR_S
+    put(w, "reset", "$reset")?
+    let off = stopped_thread(h, "Switched off", "limit")?
+    go_to(daemon_seconds() + 10)?
+    let _ = h.ask("settings.update", "{\"autoResumeAfterLimit\":false}")?
+    go_to(reset + 95)?
+    let _ = h.ask("settings.update", "{\"autoResumeAfterLimit\":true}")?
+    go_to(reset + HOUR_S)?
+    expect_sent(h, off, "after the switch was off", ["limit"])?
+
+    let far = daemon_seconds() + 9 * DAY_S
+    put(w, "weekly", "$far")?
+    let long = stopped_thread(h, "Nine days", "weekly")?
+    go_to(daemon_seconds() + 10)?
+    go_to(far + 95)?
+    go_to(far + DAY_S)?
+    expect_sent(h, long, "after nine days", ["weekly"])?
+    expect(times_told(w) == 0, "told to go on")?
+}
+
+/// As in the original, what is planned doesn't outlive the daemon: the setting says so.
+priv fn part_before_restart(h: Hub) needs { Bench } fails { Broken } {
+    let w = h.world
+    turn(w, LIMITED_TURN)?
+    let reset = daemon_seconds() + HOUR_S
+    put(w, "reset", "$reset")?
+    put(w, "thread", stopped_thread(h, "Restarted", "limit")?)?
+    go_to(daemon_seconds() + 10)?
+}
+
+priv fn part_after_restart(h: Hub) needs { Bench } fails { Broken } {
+    let w = h.world
+    let read: Option<str> = try std.sys.Fs.read_text("${w.dir}/thread")
+    let t = trimmed(read ?? "")
+    go_to(daemon_seconds() + 2 * HOUR_S)?
+    go_to(daemon_seconds() + DAY_S)?
+    expect_sent(h, t, "after a restart", ["limit"])?
+    expect(thread_now(h, t)?.status is .Error, "the restart hid the failure")?
+    // The user can go on by hand.
+    send(h, t, "Go on")?
+    expect(at_rest(h, t)?.status is .Idle, "the thread doesn't go on by hand")?
+}
+
+test "daemon: a thread goes on once, after its usage limit, unless something changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System } { run_parts(["limit: goes on once"])? }
+}
+
+test "daemon: a thread that meets the next limit waits again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System } { run_parts(["limit: again and longer"])? }
+}
+
+test "daemon: of two limits the longer one is waited for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System } { run_parts(["limit: a longer one meanwhile"])? }
+}
+
+test "daemon: with the setting off, or nine days to go, a thread stays stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System } { run_parts(["limit: switched off, or too far"])? }
+}
+
+test "daemon: a restart forgets which threads wait for a limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System } { run_parts(["limit: before a restart", "limit: after a restart"])? }
+}

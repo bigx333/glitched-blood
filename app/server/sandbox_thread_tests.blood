@@ -1,0 +1,524 @@
+/// Threads in sandboxes, from their creation to their deletion. Docker is a stand-in on a socket, and
+/// what runs in its containers is a second daemon in this process, on a folder and a port of its own.
+/// Ports the `TestEphemeralSandbox_*`, `TestCaptainSandboxLinkedLifecycle` and `TestDockerAutoSleep_*` tests.
+namespace nova.server
+
+// --- Docker ---
+
+priv struct Container {
+    id: str,
+    name: str,
+    labels: Map<str, str> = Map.new(),
+    port: u16,
+    running: bool = false,
+    /// The daemon in it. A stopped container has none, until Nova starts one with a command.
+    token: str = "",
+    alive: bool = false,
+    deleted: bool = false,
+    /// Docker fails to start it.
+    broken: bool = false,
+}
+
+/// The containers, and the daemons in them. A container's place in the list is its number.
+priv shareable service Yard {
+    fn answer(line: str, body: str) -> (u64, str)
+    fn log() -> Vec<str>
+    fn containers() -> Vec<Container>
+    /// The daemon in container `n` ends as if its machine lost its power, and Docker can't start it again.
+    fn break_down(n: u64)
+    /// The token for the next daemon in container `n`, once there should be one.
+    fn wanted(n: u64) -> Option<str>
+    fn began(n: u64)
+    fn ended(n: u64)
+    fn close()
+    fn is_closed() -> bool
+}
+
+priv const MAX_CONTAINERS: u64 = 3
+
+priv struct YardState { all: Vec<Container> = [], log: Vec<str> = [], ports: Vec<u16>, closed: bool = false }
+
+priv fn yard_new(ports: Vec<u16>) -> std.sync.Mutex<YardState> { std.sync.Mutex.new<YardState>(YardState { ports: ports.clone() }) }
+
+@derive(nova.protocol.Wire)
+priv struct WantedContainer { @nova.protocol.Wire(name: "Labels") labels: Map<str, str> = Map.new() }
+
+@derive(nova.protocol.Wire)
+priv struct WantedExec { @nova.protocol.Wire(name: "Env") env: Vec<str> = [] }
+
+priv layer Yard.Live(ports: Vec<u16>): Yard needs { std.sys.Clock } {
+    let state: std.sync.Mutex<YardState> = yard_new(ports)
+    fn answer(line: str, body: str) -> (u64, str) {
+        let reply = state.with { mut s => docker_answer(mut s, line, body) }
+        // `docker stop` returns when the container is down.
+        if line.ends_with("/stop") || line.starts_with("DELETE ") {
+            for _ in 0..1000u64 {
+                if state.with({ mut s => !s.all.any({ c => c.alive && !c.running }) }) { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+        }
+        reply
+    }
+    fn log() -> Vec<str> { state.with { mut s => s.log.clone() } }
+    fn containers() -> Vec<Container> { state.with { mut s => s.all.clone() } }
+    fn break_down(n: u64) { state.with { mut s => s.all[n].running = false; s.all[n].broken = true } }
+    fn wanted(n: u64) -> Option<str> { state.with { mut s => if n < s.all.len() && s.all[n].running && !s.all[n].token.is_empty() && !s.closed { .Some(s.all[n].token.clone()) } else { .None } } }
+    fn began(n: u64) { state.with { mut s => s.all[n].alive = true } }
+    fn ended(n: u64) { state.with { mut s => s.all[n].alive = false; if !s.all[n].running { s.all[n].token = "" } } }
+    fn close() { state.with { mut s => s.closed = true } }
+    fn is_closed() -> bool { state.with { mut s => s.closed } }
+}
+
+priv fn docker_answer(mut s: YardState, line: str, body: str) -> (u64, str) {
+    let parts = line.split(" ")
+    let verb = parts[0]
+    let path = parts[1].split("?")[0]
+    let query = if parts[1].contains("?") { parts[1].split("?")[1] } else { "" }
+    let steps = path.split("/")
+    if path == "/_ping" { return (200, "OK") }
+    if path.ends_with("/version") { return (200, r#"{"Version":"27.4.0","ApiVersion":"1.47"}"#) }
+    if path.contains("/images/") { return (200, r#"{"Architecture":"arm64"}"#) }
+    if path.ends_with("/containers/create") {
+        let n = s.all.len()
+        if n == MAX_CONTAINERS { return (500, r#"{"message":"no more containers in this test"}"#) }
+        let name = query.replace("name=", "")
+        s.all.push(Container { id: "box$n", name, labels: (nova.protocol.decode<WantedContainer>(body) ?? WantedContainer {}).labels, port: s.ports[n] })
+        s.log.push("create $n")
+        return (201, "{\"Id\":\"box$n\"}")
+    }
+    if path.ends_with("/containers/json") { return (200, "[${std.text.join([listed(c) for c in s.all if !c.deleted], ",")}]") }
+    if path.contains("/exec/") { return (200, if path.ends_with("/json") { r#"{"Running":false,"ExitCode":0}"# } else { "" }) }
+    let .Some(n) = s.all.find_index({ c => !c.deleted && steps.contains(c.id) }) else { return (404, r#"{"message":"No such container"}"#) }
+    if verb == "DELETE" {
+        s.log.push("delete $n")
+        s.all[n].running = false
+        s.all[n].deleted = true
+        return (204, "")
+    }
+    match steps[steps.len() - 1] {
+        "json" => (200, inspected(s.all[n])),
+        "start" => {
+            if s.all[n].broken { return (500, r#"{"message":"the machine is gone"}"#) }
+            if !s.all[n].running { s.log.push("start $n") }
+            s.all[n].running = true
+            (204, "")
+        },
+        "stop" => {
+            if s.all[n].running { s.log.push("stop $n") }
+            s.all[n].running = false
+            (204, "")
+        },
+        "exec" => {
+            if !s.all[n].running { return (409, r#"{"message":"container is not running"}"#) }
+            // Every command works. The one with the token is the one that starts the daemon.
+            for v in (nova.protocol.decode<WantedExec>(body) ?? WantedExec {}).env { if v.starts_with("NOVA_REMOTE_TOKEN=") { s.all[n].token = v.replace("NOVA_REMOTE_TOKEN=", "") } }
+            (201, "{\"Id\":\"exec$n\"}")
+        },
+        "archive" => (200, ""),
+        _ => (404, r#"{"message":"page not found"}"#),
+    }
+}
+
+priv fn state_word(c: Container) -> str { if c.running { "running" } else { "exited" } }
+
+priv fn inspected(c: Container) -> str {
+    "{\"Id\":\"${c.id}\",\"Name\":\"/${c.name}\",\"Created\":\"2026-05-31T12:00:00Z\",\"Platform\":\"arm64\",\"State\":{\"Status\":\"${state_word(c)}\"},\"Config\":{\"Image\":\"ubuntu:24.04\",\"WorkingDir\":\"/workspace\",\"Labels\":${nova.protocol.encode(c.labels)}},\"NetworkSettings\":{\"Ports\":{\"27480/tcp\":[{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"${c.port}\"}]}}}"
+}
+
+priv fn listed(c: Container) -> str {
+    "{\"Id\":\"${c.id}\",\"Names\":[\"/${c.name}\"],\"Image\":\"ubuntu:24.04\",\"Created\":1780000000,\"State\":\"${state_word(c)}\",\"Labels\":${nova.protocol.encode(c.labels)},\"Ports\":[{\"IP\":\"127.0.0.1\",\"PrivatePort\":27480,\"PublicPort\":${c.port},\"Type\":\"tcp\"}]}"
+}
+
+/// Answers Docker's requests on a socket until the yard is closed.
+priv fn serve_docker(raw: i32) needs { Yard, std.sys.Clock, std.sys.Net, std.tasks.Tasks } { std.tasks.for_n_unordered(6, 6, { _ => serve_docker_calls(raw) }) }
+
+priv fn serve_docker_calls(raw: i32) needs { Yard, std.sys.Clock, std.sys.Net } {
+    let listener = std.os.from_raw(raw)
+    while !Yard.is_closed() {
+        match move (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(conn) => {
+                let _ = try serve_docker_call(conn)
+                let _ = try std.sys.Net.close(move conn)
+            },
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    let _ = std.os.into_raw(move listener)
+}
+
+priv fn serve_docker_call(conn: std.os.Fd) needs { Yard, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(conn, false)?
+    let rx = std.bytes.Bytes.new()
+    let head_end: u64 = 0
+    while head_end == 0 {
+        if std.sys.Net.recv_upto(conn, mut rx, 65_536)? == 0 { return }
+        head_end = std.text.from_utf8_lossy(rx).find("\r\n\r\n") ?? 0
+    }
+    let head = std.text.from_utf8_lossy(rx.view_of()[..head_end]).split("\r\n")
+    let size: u64 = 0
+    for l in head { if std.text.ascii_lower_str(l).starts_with("content-length:") { size = std.num.parse_u64(l.split(":")[1].trim()) ?? 0 } }
+    while rx.len() < head_end + 4 + size { if std.sys.Net.recv_upto(conn, mut rx, 1_048_576)? == 0 { return } }
+    let (status, body) = Yard.answer(head[0], std.text.from_utf8_lossy(rx.view_of()[head_end + 4..]))
+    let length = if status == 204 { "" } else { "Content-Length: ${body.len()}\r\n" }
+    std.sys.Net.send(conn, "HTTP/1.1 $status X\r\nConnection: close\r\n$length\r\n$body")?
+}
+
+// --- The machines ---
+
+priv layer YardSignals(n: u64): std.sys.Signals needs { std.sys.Signals, std.sys.Clock, Yard } {
+    fn wait(_w: std.sys.SignalWatcher, _timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        if Yard.wanted(n) is .None { return .Some(.Term) }
+        std.sys.Clock.sleep(std.time.millis(10))
+        .None
+    }
+    ..
+}
+
+/// Container `n`: runs a daemon on its folder whenever Nova starts one in it.
+priv fn run_machine(w: World, n: u64) needs { Metal, Outside, Yard } {
+    while !Yard.is_closed() {
+        let .Some(token) = Yard.wanted(n) else {
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue
+        }
+        Yard.began(n)
+        let c = DaemonConfig {
+            data_dir: w.path("data"), env: w.env(), hostname: "box$n", listen: "127.0.0.1:${Yard.containers()[n].port}",
+            tokens: .Some(nova.lifecycle.TokenPair { full: token, agent: "agent-token-of-box$n" }),
+        }
+        let ran = provide { HeardStdio, YardSignals(n), ShiftedClock } { try run_daemon(c) }
+        if ran is .Err(e) { std.sys.Stdio.eprintln("the daemon in box$n: ${match e { .Owned(m) => m, .Failed(m) => m }}") }
+        Yard.ended(n)
+    }
+}
+
+priv layer Parts.WithYard: Parts needs { Bench, Yard } { fn run(name: str, h: Hub) fails { Broken } { yard_part(name, h)? } }
+
+/// Runs one part of a case on a new folder.
+priv fn run_yard(name: str) needs { std.sys.Host, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System, std.tasks.Tasks } fails { Broken, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("nova-daemon")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let w = new_world(tmp)?
+    provide { http.DnsLookup, Outside.Live } {
+        try { with_yard(w, name)? } catch {
+            Broken { why } => {
+                std.sys.Stdio.eprintln("$name: $why")
+                for (from, text) in Outside.heard() { if from == "the daemon's stderr" { std.sys.Stdio.eprintln("  $text") } }
+                fail broken(why)
+            },
+            e => fail e,
+        }
+    }
+}
+
+/// Runs the part `name` with a Docker whose containers are daemons.
+priv fn with_yard(w: World, name: str) needs { Metal, Outside, http.HostLookup, std.sys.Unix } fails { Broken, std.sys.IoError } {
+    // A socket's path has to be short.
+    let dir = "/tmp/nova-yard-${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let fd = std.sys.Unix.listen("$dir/d.sock", 16)?
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let raw = std.os.into_raw(move fd)
+    defer { let _ = try std.sys.Net.close(std.os.from_raw(raw)) }
+    let ports: Vec<u16> = []
+    let machines: Vec<World> = []
+    for n in 0..MAX_CONTAINERS {
+        let probe = http.listen(0)?
+        ports.push(std.sys.Net.local_port(probe) ?? 0)
+        let _ = try std.sys.Net.close(move probe)
+        std.sys.Fs.create_dir_mode(w.path("box$n"), 0o700)?
+        machines.push(furnish(w.path("box$n"))?)
+        put(machines[n], "turn.sh", "text \"Hello from box$n\"; done_turn")?
+    }
+    put_file(w.path("novad-linux"), "FAKE-NOVAD", 0o755)?
+    let hub = World { extra: [("DOCKER_HOST", "unix://$dir/d.sock"), ("NOVA_LINUX_NOVAD_BIN", w.path("novad-linux"))], ..w.clone() }
+    let done = provide { Yard.Live(ports), Parts.WithYard } {
+        scope {
+            let docker = fork { serve_docker(raw) }
+            let running = fork { run_machines(machines) }
+            let done = try with_daemon(hub, name)
+            Yard.close()
+            running.join_ok()
+            docker.join_ok()
+            done
+        }
+    }
+    done?
+}
+
+priv fn run_machines(all: Vec<World>) needs { Metal, Outside, Yard } {
+    scope {
+        let a = fork { run_machine(all[0], 0) }
+        let b = fork { run_machine(all[1], 1) }
+        let c = fork { run_machine(all[2], 2) }
+        a.join_ok()
+        b.join_ok()
+        c.join_ok()
+    }
+}
+
+// --- The cases ---
+
+priv struct Box { host: str, sandbox: str }
+
+priv fn new_box(h: Hub, name: str, ephemeral: bool) -> Box needs { Outside } fails { Broken } {
+    let made = h.get<nova.protocol.SandboxCreateResult>("sandbox.create", "{\"providerId\":\"docker\",\"name\":\"$name\",\"image\":\"ubuntu:24.04\",\"ephemeral\":$ephemeral}")?
+    let host = made.host ?? nova.protocol.Host {}
+    expect(host.status is .Online, "$name isn't online but ${host.status.text()}: ${host.last_error}")?
+    Box { host: host.id, sandbox: made.sandbox.id }
+}
+
+priv fn thread_on(h: Hub, b: Box, title: str) -> str needs { Outside } fails { Broken } {
+    let t = h.get<nova.protocol.Thread>("thread.create", "{\"title\":${json(title)},\"hostId\":${json(b.host)},\"providerId\":\"claude\",\"modelId\":\"sonnet\",\"worktreeMode\":\"scratch\"}")?
+    expect(t.host_id == b.host, "$title is on ${t.host_id}")?
+    t.id
+}
+
+priv fn listed_ids(h: Hub) -> Vec<str> needs { Outside } fails { Broken } { [t.id.clone() for t in h.get<nova.protocol.ThreadListResult>("thread.list", "{\"includeArchived\":true}")?.threads.items] }
+
+priv fn host_now(h: Hub, b: Box) -> Option<nova.protocol.Host> needs { Outside } { (try h.get<nova.protocol.Host>("host.get", "{\"id\":${json(b.host)}}")).ok() }
+
+priv fn count(entry: str) -> u64 needs { Yard } { Yard.log().filter({ l => l == entry }).len() }
+
+/// Waits up to ten seconds until Docker was asked `entry` so often.
+priv fn await_count(entry: str, times: u64) needs { Yard, std.sys.Clock } fails { Broken } {
+    await("$times times $entry in ${std.text.join(Yard.log(), ", ")}") { => .Ok(count(entry) == times) }?
+}
+
+priv fn says(h: Hub, t: str, text: str) needs { Outside, std.sys.Clock } fails { Broken } {
+    send(h, t, "Say hello")?
+    expect(at_rest(h, t)?.status is .Idle, "the turn in the sandbox failed")?
+    expect(has_text(h, t, text)?, "no answer from the sandbox")?
+}
+
+priv fn archive(h: Hub, t: str, value: bool) needs { Outside } fails { Broken } { let _ = h.ask("thread.archive", "{\"id\":${json(t)},\"value\":$value}")? }
+priv fn delete(h: Hub, t: str) needs { Outside } fails { Broken } { let _ = h.ask("thread.delete", "{\"id\":${json(t)}}")? }
+
+/// Whether the sandbox, its host and its container are gone.
+priv fn expect_gone(h: Hub, b: Box, n: u64) needs { Outside, Yard, std.sys.Clock } fails { Broken } {
+    await_count("delete $n", 1)?
+    await("the host is gone") { => .Ok(host_now(h, b) is .None) }?
+    let left = h.get<nova.protocol.SandboxListResult>("sandbox.list", "{}")?.sandboxes.items
+    expect(!left.any({ s => s.id == b.sandbox }), "the sandbox is still listed")?
+}
+
+priv fn yard_part(name: str, h: Hub) needs { Bench, Yard } fails { Broken } {
+    quiet_settings(h)?
+    match name {
+        "box: from first to last" => part_box_life(h)?,
+        "box: temporary" => part_box_temporary(h)?,
+        "box: archived threads" => part_box_archived(h)?,
+        "box: a Captain's" => part_box_captain(h)?,
+        "box: a machine that is gone" => part_box_gone(h)?,
+        "box: moving in" => part_box_move(h)?,
+        "box: unused" => part_box_unused(h)?,
+        _ => fail broken("no part $name"),
+    }
+}
+
+/// A sandbox of the user's: threads come and go, it sleeps and wakes, and stays.
+priv fn part_box_life(h: Hub) needs { Bench, Yard } fails { Broken } {
+    let b = new_box(h, "mine", false)?
+    let t = thread_on(h, b, "In a box")?
+    says(h, t, "Hello from box0")?
+    expect(listed_ids(h)?.contains(t), "the thread isn't in the list")?
+
+    let _ = h.ask("sandbox.stop", "{\"sandboxId\":${json(b.sandbox)}}")?
+    let asleep = host_now(h, b) ?? .{}
+    expect(count("stop 0") == 1 && asleep.status is .Stopped, "asleep it is ${asleep.status.text()}")?
+    // Looking at it doesn't wake it.
+    expect(listed_ids(h)?.contains(t), "the thread is gone while its machine sleeps")?
+    let _ = h.ask("host.list", "{}")?
+    std.sys.Clock.sleep(std.time.millis(1_500))
+    expect(count("start 0") == 1, "looking woke it")?
+    // A message does, once, and finds the same thread.
+    says(h, t, "Hello from box0")?
+    expect(count("start 0") == 2, "started ${count("start 0")} times")?
+    expect(sent_to(h, t)? == ["Say hello", "Say hello"], "the thread lost its past")?
+
+    archive(h, t, true)?
+    std.sys.Clock.sleep(std.time.millis(500))
+    expect(count("stop 0") == 1, "archiving stopped the user's own sandbox")?
+    delete(h, t)?
+    std.sys.Clock.sleep(std.time.millis(1_000))
+    expect(count("delete 0") == 0 && host_now(h, b) is .Some(_), "deleting a thread took the user's own sandbox along")?
+    expect(!listed_ids(h)?.contains(t), "the deleted thread is still listed")?
+    let _ = h.ask("sandbox.delete", "{\"sandboxId\":${json(b.sandbox)}}")?
+    expect_gone(h, b, 0)?
+}
+
+/// A sandbox made for its threads: sleeps once all are archived, and goes with the last one.
+priv fn part_box_temporary(h: Hub) needs { Bench, Yard } fails { Broken } {
+    let b = new_box(h, "temp", true)?
+    let first = thread_on(h, b, "First")?
+    let second = thread_on(h, b, "Second")?
+    archive(h, first, true)?
+    expect(count("stop 0") == 0, "stopped although a thread is left")?
+    archive(h, second, true)?
+    await_count("stop 0", 1)?
+    let kept = [t.id.clone() for t in ((host_now(h, b) ?? .{}).sandbox ?? .{}).cached_threads]
+    expect(kept.contains(first) && kept.contains(second), "asleep it doesn't know its threads: ${nova.protocol.encode(kept)}")?
+    archive(h, second, false)?
+    expect(count("start 0") == 2 && (host_now(h, b) ?? .{}).status is .Online, "getting a thread back didn't wake it")?
+    says(h, second, "Hello from box0")?
+    delete(h, first)?
+    std.sys.Clock.sleep(std.time.millis(1_000))
+    expect(count("delete 0") == 0, "deleted although a thread is left")?
+    delete(h, second)?
+    expect_gone(h, b, 0)?
+}
+
+/// Asks the daemon in container `n`, as an agent in it would.
+priv fn inside(n: u64, method: str, params: str) -> str needs { Bench, Yard } fails { Broken } {
+    let c = Yard.containers()[n]
+    ask_as("127.0.0.1:${c.port}", c.token, method, params)?
+}
+
+/// The last thread that isn't archived is deleted in the sandbox itself: the archived one stays, and so does its machine.
+priv fn part_box_archived(h: Hub) needs { Bench, Yard } fails { Broken } {
+    let b = new_box(h, "temp", true)?
+    let kept = thread_on(h, b, "To keep")?
+    let gone = thread_on(h, b, "To delete")?
+    archive(h, kept, true)?
+    let said = inside(0, "thread.delete", "{\"id\":${json(gone)}}")?
+    await("the thread deleted in the sandbox is gone here: $said") { => try is_unlisted(h, gone) }?
+    std.sys.Clock.sleep(std.time.millis(1_500))
+    expect(count("delete 0") == 0, "the archived thread was deleted with its machine")?
+    expect(thread_now(h, kept)?.archived, "the archived thread is lost")?
+}
+
+priv fn is_unlisted(h: Hub, t: str) -> bool needs { Outside } fails { Broken } { !listed_ids(h)?.contains(t) }
+
+/// A project in container `n`.
+priv fn project_on(h: Hub, b: Box, n: u64) -> str needs { Bench } fails { Broken } {
+    let dir = h.world.path("box$n/work/atlas")
+    sh(h.world, "mkdir -p '$dir'; cd '$dir'; git init -q; echo '# Atlas' > README.md; git add -A; git commit -qm 'First commit'")?
+    h.get<nova.protocol.Project>("project.create", "{\"name\":\"atlas\",\"hostId\":${json(b.host)},\"rootPath\":${json(dir)}}")?.id
+}
+
+priv fn captain_on(h: Hub, b: Box, project: str, title: str) -> str needs { Outside } fails { Broken } {
+    h.get<nova.protocol.Thread>("captain.create", "{\"title\":\"$title\",\"hostId\":${json(b.host)},\"projectId\":${json(project)},\"providerId\":\"claude\",\"modelId\":\"sonnet\"}")?.id
+}
+
+priv fn refusal(h: Hub, method: str, params: str) -> str needs { Outside } { match try h.ask(method, params) { .Ok(_) => "", .Err(e) => e.why.clone() } }
+
+/// A sandbox with a Captain can't be deleted, awake or asleep. Deleting its last Captain deletes the crew and then the sandbox.
+priv fn part_box_captain(h: Hub) needs { Bench, Yard } fails { Broken } {
+    let b = new_box(h, "atlas", false)?
+    let project = project_on(h, b, 0)?
+    let one = captain_on(h, b, project, "Atlas")?
+    let _ = at_rest(h, one)?
+    let crew = h.get<nova.protocol.Thread>("thread.create", "{\"title\":\"Crew\",\"captainId\":${json(one)},\"providerId\":\"claude\",\"modelId\":\"sonnet\",\"worktreeMode\":\"scratch\"}")?.id
+    let side = h.get<nova.protocol.Thread>("thread.create", "{\"title\":\"Side\",\"hostId\":${json(b.host)},\"parentThreadId\":${json(one)},\"providerId\":\"claude\",\"modelId\":\"sonnet\",\"worktreeMode\":\"scratch\"}")?.id
+    let by_id = "{\"sandboxId\":${json(b.sandbox)}}"
+    expect(refusal(h, "sandbox.delete", by_id).contains("active Captain \"Atlas\""), "awake it can be deleted under its Captain")?
+    expect(refusal(h, "host.remove", "{\"id\":${json(b.host)},\"deleteSandbox\":true}").contains("Atlas"), "its host can be removed")?
+    let _ = h.ask("sandbox.stop", by_id)?
+    expect(refusal(h, "sandbox.delete", by_id).contains("Atlas"), "asleep it can be deleted under its Captain")?
+    expect(count("start 0") == 1, "the refusal woke it")?
+    let _ = h.ask("sandbox.start", by_id)?
+    let two = captain_on(h, b, project, "Orion")?
+    let _ = at_rest(h, two)?
+    expect(refusal(h, "sandbox.delete", by_id).contains("2 active Captains"), "it doesn't count its Captains")?
+    delete(h, two)?
+    std.sys.Clock.sleep(std.time.millis(500))
+    expect(count("delete 0") == 0, "deleted although a Captain is left")?
+    delete(h, one)?
+    expect_gone(h, b, 0)?
+    let ids = listed_ids(h)?
+    expect(!ids.contains(one) && !ids.contains(crew) && !ids.contains(side), "the Captain or its crew is still listed")?
+}
+
+/// The machine broke down. Its Captain, or the thread it was made for, can still be deleted, and it goes too.
+priv fn part_box_gone(h: Hub) needs { Bench, Yard } fails { Broken } {
+    let temp = new_box(h, "temp", true)?
+    let t = thread_on(h, temp, "Lost")?
+    let own = new_box(h, "atlas", false)?
+    let captain = captain_on(h, own, project_on(h, own, 1)?, "Atlas")?
+    let _ = at_rest(h, captain)?
+    Yard.break_down(0)
+    Yard.break_down(1)
+    await("both machines are down") { => .Ok(!Yard.containers().any({ c => c.alive })) }?
+    delete(h, t)?
+    expect_gone(h, temp, 0)?
+    delete(h, captain)?
+    expect_gone(h, own, 1)?
+    let ids = listed_ids(h)?
+    expect(!ids.contains(t) && !ids.contains(captain), "a deleted thread is still listed")?
+}
+
+/// A thread moves from here into a sandbox: with its past, without its secrets.
+priv fn part_box_move(h: Hub) needs { Bench, Yard } fails { Broken } {
+    let w = h.world
+    turn(w, "text 'Hello from here'; done_turn")?
+    let project = project_in(h, "shop")?
+    let t = thread_in(h, project, "Moves")?
+    give(h, t, "thread", "", [("API_KEY", API_KEY.clone())])?
+    says(h, t, "Hello from here")?
+    let b = new_box(h, "mine", false)?
+    let dir = w.path("box0/work/shop")
+    sh(w, "git clone -q '${w.path("work/shop")}' '$dir'")?
+    let far = h.get<nova.protocol.Project>("project.create", "{\"name\":\"shop\",\"hostId\":${json(b.host)},\"rootPath\":${json(dir)}}")?.id
+    let moved = h.get<nova.protocol.ThreadMoveHostResult>("thread.moveHost", "{\"threadId\":${json(t)},\"targetHostId\":${json(b.host)},\"targetProjectId\":${json(far)},\"archiveSource\":true}")?
+    let there = moved.target_thread.id
+    expect(moved.target_thread.host_id == b.host, "it moved to ${moved.target_thread.host_id}")?
+    says(h, there, "Hello from box0")?
+    let told = std.text.from_utf8_lossy(std.sys.Fs.read(w.path("box0/claude.in")) ?? [])
+    expect(told.contains("Hello from here"), "the agent there isn't told what was said here")?
+    expect(thread_now(h, t)?.archived, "the thread here isn't archived")?
+
+    let found: Vec<str> = []
+    let files: Vec<str> = []
+    files_below(w.path("box0"), "", mut files)
+    for rel in files { found_in(rel, std.text.from_utf8_lossy(std.sys.Fs.read(w.path("box0/$rel")) ?? []), [("API_KEY", needles(Hidden { name: "API_KEY", value: API_KEY.clone() }))], mut found) }
+    expect(files.len() > 5 && found.is_empty(), "the secret moved along: ${std.text.join(found, "; ")}")?
+}
+
+/// Docker's containers sleep when nobody used them for a while, unless something runs there.
+priv fn part_box_unused(h: Hub) needs { Bench, Yard } fails { Broken } {
+    put(World { dir: h.world.path("box1") }, "turn.sh", "text 'Wor'; sleep 0.3; text 'king'; hold")?
+    let idle = new_box(h, "idle", false)?
+    let t = thread_on(h, idle, "Done here")?
+    says(h, t, "Hello from box0")?
+    let busy = new_box(h, "busy", false)?
+    let works = thread_on(h, busy, "Goes on")?
+    send(h, works, "Take your time")?
+    await("the long turn") { => try has_text(h, works, "Working") }?
+    // Fifteen minutes unless set. It looks every half minute, of real time.
+    Outside.jump(16 * 60 * 1_000_000_000)
+    for _ in 0..80u64 { if count("stop 0") == 1 { break } else { std.sys.Clock.sleep(std.time.millis(500)) } }
+    expect(count("stop 0") == 1, "the unused one is still awake")?
+    std.sys.Clock.sleep(std.time.millis(1_500))
+    expect(count("stop 1") == 0, "one that works was put to sleep")?
+    expect(listed_ids(h)?.contains(t) && (host_now(h, idle) ?? .{}).status is .Stopped, "the sleeping one's thread is lost")?
+    let _ = h.ask("thread.stop", "{\"threadId\":${json(works)}}")?
+}
+
+test "daemon: threads in a sandbox come, sleep, wake and go" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System } { run_yard("box: from first to last")? }
+}
+
+test "daemon: a temporary sandbox sleeps when all is archived and goes with its last thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System } { run_yard("box: temporary")? }
+}
+
+test "daemon: a temporary sandbox stays while it has archived threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System } { run_yard("box: archived threads")? }
+}
+
+test "daemon: a sandbox goes with its last Captain and the crew, not before" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System } { run_yard("box: a Captain's")? }
+}
+
+test "daemon: threads on a machine that broke down can be deleted, and the machine with them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System } { run_yard("box: a machine that is gone")? }
+}
+
+test "daemon: a thread that moves into a sandbox takes its past along and no secrets" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System } { run_yard("box: moving in")? }
+}
+
+test "daemon: an unused container sleeps, one that works doesn't" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.store.sqlite.LibSqlite, nova.ptyhost.System, nova.workspace.System } { run_yard("box: unused")? }
+}
