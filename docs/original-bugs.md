@@ -68,40 +68,49 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 ## Threads
 
 ### 7. Answering a question twice starts two turns
-- **Where:** `MethodRequestResolve` at `internal/daemon/server/handlers_threads.go:2414`.
+- **Where:** `RespondRequest` at `internal/daemon/orchestrator/engine.go:1626` never looks at `existing.Status`, and reads it before it takes the thread's lock; `MethodRequestResolve` at `internal/daemon/server/handlers_threads.go:2422` wakes the thread after it. `DismissRequest` at `internal/daemon/orchestrator/engine.go:1848` has the same gap.
 - **What happens:** the answer to a clarify card wakes the thread after `RespondRequest`, also when the request had been answered before. Two answers (a double click, two devices) can send the answer twice.
-- **Fix:** let `RespondRequest` tell whether this call was the one that answered, and wake the thread only then.
+- **Fix:** in `RespondRequest`, read the request again under the lock. If it isn't pending any more, return it as it is, with a flag that this call didn't answer it, and let `MethodRequestResolve` return then without waking the thread. Do the same in `DismissRequest`, or dismissing an answered request marks it dismissed and tells the session "deny".
 - **Repeat:** `request.create` with kind `clarify`, then `request.resolve` twice with the same answer: the thread gets the answer twice and runs two turns. A third call with another answer changes the stored one and starts a third turn.
 - **Scenario:** `bugs/07-answered-twice` in `conformance/`
-- **Status:** open
+- **Test:** "repeats: the first answer to a question counts, also when two come at once" in `app/orchestrator/repeats_tests.blood`; "daemon: a question answered twice at once starts one turn" in `app/server/repeat_tests.blood`.
+- **Status:** 23b9062
 
 ### 8. Repeating `message.send` returns the wrong message
-- **Where:** `message.send` with a command ID that was used before.
+- **Where:** `sendMessageWithExistingUserLocked` at `internal/daemon/orchestrator/engine.go:950`: with a receipt for the command ID it returns the last of the thread's messages.
 - **What happens:** it returns the assistant's message instead of the user's.
+- **Fix:** find what the command stored. A receipt has the thread, the kind of command and the time, and the thread's lock lets one command in at a time, so the message is the user's last one with `created_at` up to the receipt's `accepted_at`. For `message.queue`, commit the receipt with the entry's own time and look for the entry with that time; if it's gone, look for the first later message with the same text. Return the message's run too. Check the receipt before `preemptIdleCompaction` and the two calls after it: a repeat isn't new input. An ID that was used for a call of another kind is refused. See `answer_again` in `app/orchestrator/repeats.blood`.
 - **Repeat:** Send the same frame twice: `{"id":1,"method":"message.send","commandId":"c1","params":{…}}`. The second answer holds the thread's last message: the assistant's, after a restart even one of a later turn, and for a queued message the turn that runs instead of the queued entry. Nothing runs twice.
 - **Scenario:** `bugs/08-repeated-send` in `conformance/`
-- **Status:** open
+- **Test:** "repeats: a message sent again gets the first answer and starts nothing" and "repeats: so do one that was queued and one that was steered" in `app/orchestrator/repeats_tests.blood`.
+- **Status:** 6e8556a
 
 ### 9. Repeating `message.edit` edits again
-- **Where:** `message.edit` with a command ID that was used before.
-- **What happens:** `EditMessage` (`internal/daemon/orchestrator/engine.go:2039`) saves the new version before anything looks at the ID. The send inside it then recognises the ID and starts no turn. So a request sent again after a broken connection makes another version, which hides the answer to the first and never gets one itself.
+- **Where:** `EditMessage` at `internal/daemon/orchestrator/engine.go:2039`. The same fault, in the same file: `ForkThread` (`:2095`) and `RollbackThread` (`:2145`) ignore the ID, `StopThread` (`:1465`) commits nothing the second time but still stops the session, `QueueCancel` (`:1978`) and `QueueSendNow` (`:1991`) answer "not found". In `internal/daemon/server/handlers_threads.go`, `thread.create` (`:1447`) and `thread.createSide` (`:1979`) use the ID for the first prompt only, and `captain.create` not at all.
+- **What happens:** `EditMessage` saves the new version before anything looks at the ID. The send inside it then recognises the ID and starts no turn. So a request sent again after a broken connection makes another version, which hides the answer to the first and never gets one itself. Repeating the others forks or creates a second thread (without its prompt), takes back what was written since the first rollback, or ends the turn that runs by now.
+- **Fix:** in each, look for the receipt under the thread's lock before doing anything, and commit one afterwards where nothing else does (an edit of an assistant's message, forking, rolling back, cancelling). `EditMessage` has to hold the lock until its turn is started. For creating a thread, hold a lock on the command ID, commit a receipt with the new thread's ID right after it's stored, and give the first prompt an ID of its own, such as the command's with `:prompt` behind it.
 - **Repeat:** `message.edit` twice with the same `commandId`.
 - **Scenario:** `bugs/09-repeated-edit` in `conformance/`
-- **Status:** open
+- **Test:** "repeats: an edit sent again makes no other version, and a fork no other thread" and "repeats: a stop sent again doesn't end the next turn, and the queue is changed once" in `app/orchestrator/repeats_tests.blood`; "daemon: a thread is created once for a command ID" in `app/server/repeat_tests.blood`.
+- **Status:** 8bf8301. Calls that never looked at the ID and start nothing, such as `tag.create`, are as before
 
 ### 10. Moving a thread with a worktree fails when the branch is new to the other machine
-- **Where:** `thread.moveHost` in worktree mode.
-- **What happens:** it fails when the branch doesn't exist on the target.
+- **Where:** `MoveThreadToHost` at `internal/daemon/hosts/handoff.go:288`, and `:203` for a thread that comes to this machine: `BaseBranch: sourceBranch`.
+- **What happens:** the thread's own branch, which the target can't know, is passed as the base of the new worktree, and git refuses. When the thread comes to this machine, the move goes on in the project's own checkout with a warning, and applies the uncommitted changes there.
+- **Fix:** in worktree mode, ask the target first (`git.branches`; for a commit, `git.diff` with scope `pr_preview` and the commit as both ends fails without it). If it has the branch, use that, with a warning if it lacks the source's last commit. If not, but it has the source's last commit, use the commit: `git worktree add -b NEW -- PATH COMMIT`. If it has neither, refuse with `conflict` before a turn is stopped or a thread created, since the work on the branch would stay behind. A local worktree that can't be made fails the move too. The new thread is still told the branch it came from.
 - **Repeat:** Two paired daemons with clones of one repository. A thread in a worktree on one, then `thread.moveHost` with `"worktreeMode":"worktree"`: `git worktree add -b B -- PATH B` fails with "invalid reference", since the thread's own branch B is passed as the base (`internal/daemon/hosts/handoff.go:275`).
 - **Scenario:** `bugs/10-move-new-branch` in `conformance/`
-- **Status:** open
+- **Test:** "a new worktree starts at the source's commit, or the move is refused before anything is done" in `app/hosts/handoff_tests.blood`.
+- **Status:** 78f603f
 
 ### 11. Moving a thread doesn't stop its turn when asked to
-- **Where:** `thread.moveHost` with `forceStop` on a thread of this machine.
-- **What happens:** the turn goes on running here while the thread moves.
+- **Where:** `MoveThreadToHost` at `internal/daemon/hosts/handoff.go:88`: `srcClient` is nil for a thread of this machine, so nothing is stopped; the caller, `internal/daemon/server/handlers_threads.go:2100`, doesn't either. For a thread of another host the stop isn't waited for.
+- **What happens:** the turn goes on running here while the thread moves, and the copy lacks what the agent says from then on.
+- **Fix:** in `MethodThreadMoveHost`, after checking that the move can be done (see 10), call `StopThread` without `Teardown`, so that the agent still reports what it used, and wait until the run is settled: no active run in the engine, and `ActiveRunID` empty in the store. After 10 s stop it with `Teardown`, which ends the process and may lose its usage, and wait 5 s more. Then fail with `conflict` and nothing moved. For another host, do the same with `thread.stop` and `thread.get`.
 - **Repeat:** Start a turn that takes long, then `thread.moveHost` with `"forceStop":true`: `thread.get` on the source still says `working`. Only a thread of another host is stopped (`internal/daemon/hosts/handoff.go:88`).
 - **Scenario:** `bugs/11-forced-move` in `conformance/`
-- **Status:** fixed from the start in the port; commit to be named
+- **Test:** "daemon: a thread that works is stopped to move it, unless the move is refused" in `app/server/repeat_tests.blood`.
+- **Status:** cb21c7f; the port has stopped the turn since d8e688e, but didn't wait for it
 
 ## Other calls
 
@@ -304,3 +313,23 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Fix:** the user decides, since each needs a new question or something else new on the page. Possible without a question: keep unsaved edits as drafts when a version is restored, give an upload a free name (`notes-2.txt`), keep a dialog's text until it is opened again. A question fits a file that is already there, and an MCP server.
 - **Repeat:** in Drive, change a file without saving, and restore an older version in the history: the change is gone.
 - **Status:** the user decides
+
+### 37. Secrets get out in pieces, in questions and in the journal
+- **Where:** `redactAgentEvent` at `internal/daemon/orchestrator/engine.go:3271`; the journal line at `:3335`; command output at `:3605`; `CreateRuntimeRequest` at `:1537`.
+- **What happens:** credentials the user gave a thread are hidden in each event by itself. (a) Command output comes in pieces, and a secret split over two reaches live events, the journal and `thread.readToolOutput`. (b) Permission requests and questions aren't redacted at all: command, description and choices are in the database, events, `request.list` and `message.list`. (c) A preview or summary that was cut in the middle of a secret keeps its beginning. (d) The journal gets a streamed answer's pieces before they are joined. (e) `InputJSON` is searched as text, so a secret with quotes or line breaks isn't found. (f) `Error.Stderr` isn't redacted.
+- **Fix:** hold back the end of command output per item, as `textRedactHeld` does for text, and journal what was shown. Redact requests and `InputJSON` with `RedactJSON`; the driver keeps its own copy of the request, so what runs stays the same. After a cut (`...`), also hide the beginning of a secret, from 6 bytes on. Redact `Stderr`.
+- **Repeat:** give a thread a credential, then let a Codex agent print it in two pieces, and ask permission for a command that holds it.
+- **Test:** "daemon: a secret reaches the agent it is for and nothing else" in `app/server/secret_tests.blood`, which searches all that the daemon wrote and sent; "own: a secret that comes in pieces, is cut off or asked about stays hidden" in `app/orchestrator/own_tests.blood`.
+- **Status:** 16db14f. Still open in the port too: Codex's previews of file changes in pieces, a stderr whose start was cut off in the middle of a secret, and what an agent encodes or writes somewhere itself
+
+### 38. A reply button's folder isn't checked when it is pressed
+- **Where:** `startReplyAction` at `internal/daemon/server/handlers_reply_actions.go:220`; the check is `validateReplyActionCwd` at `:73`.
+- **What happens:** that an agent's button stays in its thread's workspace is checked when the button is made. When the user presses it, the path is resolved again but only compared with the daemon's own folder. An agent can put a link in the folder's place meanwhile, and the new agent works wherever it leads, with nothing on the button to show it. Found by reading, not tried.
+- **Fix:** keep with the action whether an agent made it, and check the workspace again at the press.
+- **Status:** open, also in the port (`start_action` in `app/server/reply_actions_rpc.blood`)
+
+### 39. A Docker container that can't be started is left behind
+- **Where:** `Create` in `internal/daemon/sandbox/docker.go`, from `:360` on.
+- **What happens:** when the start or the look at the container after it fails, the call returns the error and the container stays, without a sandbox in Nova's list that would delete it. It costs no money, but keeps its disk. Found by reading, not tried.
+- **Fix:** delete the container on those two ways out, with `context.WithoutCancel`.
+- **Status:** open, also in the port (`docker_create` in `app/sandbox/docker.blood`)

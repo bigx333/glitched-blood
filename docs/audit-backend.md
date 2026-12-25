@@ -4,31 +4,24 @@ What of the original's Go code outside its UI has a counterpart here, what is mi
 
 ## Result
 
-222 Go files, 6,536 functions, types and constants. Apart from code for Windows and phones, one file has no counterpart at all: `internal/daemon/server/mdns.go`. No call answers "not implemented" any more. What is missing sits almost only in `app/server`, where the parts are joined:
+222 Go files, 6,536 functions, types and constants. Every file but the code for Windows and phones has a counterpart, and no call answers "not implemented". What this audit found missing or wrong on 25 December has been fixed since, almost all of it in `app/server`: being found by other devices (on in a release build only), lending the account pool to sandboxes, our own Linux `novad` for them, what deleting a Captain or the last thread of a sandbox leaves behind, and seven smaller things.
+
+Found since, by the tests written after it, and open:
 
 | | What | Matters | Whose |
 |---|---|---|---|
-| 1 | Other devices can't find this Mac: the listener on its Tailscale address and the announcement on the local network are missing | high: phones and other machines connect by it | `app/server` |
-| 2 | Our daemon doesn't lend its accounts to its sandboxes | high: agents there have no login through the pool | `app/server`, being written |
-| 3 | A sandbox needs the original's Linux `novad` | high: without one, or Go and the sources, no sandbox can be set up | `app/sandbox`, being written |
-| 4 | Deleting a Captain in a sandbox leaves its crew and the machine, and fails when the machine no longer answers | high: a cloud machine may go on costing money | `app/server` |
-| 5 | A temporary sandbox can be deleted with archived threads still in it, when a thread is deleted from inside | medium: the archived threads are lost | `app/server` |
-| 6 | A Captain can get a second Drive when its first exists as a manifest only | low | `app/server` |
-| 7 | An account pool that can't start ends the daemon instead of being logged | low | `app/server` |
-| 8 | The check for CLI updates in the background leaves out other hosts | low | `app/server` |
-| 9 | One host that hangs delays news of subagents on the others by 15 s, not 5 | low | `app/server` |
-| 10 | "Prompt queued" isn't said when a visual sends a prompt while the agent works | low | `app/ui/visuals` |
-| 11 | What follows `invalid params:` isn't worded as in Go, which agents read | low | `app/rpc` |
+| 1 | An agent can open a thread outside its projects, through a folder whose name ends in a space: `agent_workspace` lacks the original's check for that | high: agents that have to ask get out of their workspace | `app/server` |
+| 2 | The copy of a cloud machine isn't deleted when the call that makes it is given up. Only here: the original goes on with `context.WithoutCancel` | high: it costs money until it stops by itself | `app/server` |
+| 3 | `tear_down`, for a sandbox that nobody needs any more, runs in the call that deletes the last thread, so the same can happen there. Found by reading | high, but rare | `app/server` |
 
-`GAPS.md` has the differences that stay, and those of this list that wait for their owner.
-
-Ported with this audit: what is wrong with a corrupt journal line, and with a widget's JSON, in Go's words.
+1 and 2 are marked with `known_bug` in the tests. `GAPS.md` has the differences that stay, and `docs/original-bugs.md` what is wrong in the original too.
 
 ## How far to trust it
 
 - The comparison of the two daemons (`conformance/`) covers all 285 methods, 19 routes, 41 CLI commands and 85 MCP tools. In the run for this audit 2 of its entries differed, both only in the words of an error: an invalid regular expression without `rg`, and a request to the pool's relay that is no WebSocket. The 12 CLI commands of `nova` itself weren't part of that run, and the event of an available CLI update isn't covered by any.
 - Of the list that `tools/audit` makes, every missing text was looked at. The functions with neither a text nor a namesake, some 1,300, were skimmed, those of `internal/daemon/server` and `cmd/nova` with more care. For most that means finding where a function went, not reading both sides line by line.
-- Read against each other in full: `internal/daemon/orchestrator`, half of `internal/daemon/store`, and in `internal/daemon/server` sandboxes, calls to other hosts, launches, CLI updates and going on after a limit. A fault in the logic of the rest, with every text in place, would only show in the comparison or the tests.
+- Read against each other in full: `internal/daemon/orchestrator`, half of `internal/daemon/store`, `internal/daemon/accountpool`, `internal/daemon/hosts`, in `internal/daemon/server` everything but Captains, projects, pull requests, visuals, settings and automations, in `internal/daemon/sandbox` Boat, Docker and setting up `novad`, and in `internal/daemon/runtime/git` all but `rift_install.go`, `github_repos.go` and `sandbox_creds.go`; of `internal/daemon/provider` the registry, the models and what the drivers share. Still only skimmed: the rest of those, `internal/client`, `internal/daemon/mcp`, `internal/daemon/runtime/workspace`, signing in to Boat, and `cmd/nova`. A fault in the logic of those, with every text in place, would only show in the comparison or the tests.
+- Every use of `context.WithoutCancel` in the original was looked up here, since a cancelled task of ours can't send a request any more, except in a `defer`. That found 2 and 3 above.
 
 ## How to repeat it
 
@@ -308,24 +301,24 @@ Not counted as missing, because nothing in the original uses it either: collecti
 | `boat_lifecycle.go` | app/server/sandboxes | – | – |
 | `handlers.go` | app/server/providers_rpc, app/rpc: envelope, registry | – | – |
 | `handlers_artifacts.go` | app/server/artifacts_rpc | – | – |
-| `handlers_cliupdate.go` | app/server/providers_rpc | **The check in the background looks at this machine only**; the original's asks connected hosts too. A check the user asks for does both | low |
+| `handlers_cliupdate.go` | app/server/providers_rpc | – | – |
 | `handlers_drive_mount.go` | app/server/drive_rpc | – | – |
 | `handlers_features.go` | app/server: issues_rpc, automations_rpc, mcp_rpc, drive_rpc, skills_rpc | – | – |
-| `handlers_multihost.go` | app/server: hosts_rpc, hosts_routing, sandboxes, sandboxes_rpc | **A thread deleted by someone in a sandbox** can take the sandbox with it although archived threads are left there: `others_there` skips those, the original counts them | medium |
+| `handlers_multihost.go` | app/server: hosts_rpc, hosts_routing, sandboxes, sandboxes_rpc | The copy of a machine whose call was given up runs on, see 2 above | high |
 | `handlers_pool.go` | app/server/pool_rpc | – | – |
-| `handlers_pool_relay.go` | app/server: pool_rpc (receiving), pool_lending (being written) | **Our daemon doesn't lend its accounts to its sandboxes** (`servePoolRelay`), so agents there have no login through the pool. The daemon agent is at it | high |
+| `handlers_pool_relay.go` | app/server: pool_rpc (receiving), pool_lending | – | – |
 | `handlers_pr_autopilot.go` | app/server/pulls_rpc | – | – |
 | `handlers_providers.go` | app/server/providers_rpc | – | – |
 | `handlers_ratelimits.go` | app/server/providers_rpc | – | – |
 | `handlers_reply_actions.go` | app/server/reply_actions_rpc | – | – |
 | `handlers_subagent.go` | app/server/subagents_rpc | – | – |
-| `handlers_threads.go` | app/server: threads_rpc, captains_rpc, projects_rpc, folders_rpc, worktrees_rpc, messages_rpc, thread_workspace, project_detect | **Deleting a Captain that lives in a sandbox** only passes the call on. The original deletes its crew too, then the sandbox if nothing else is in it, also one that isn't temporary: here that machine stays, and may cost money. And when a sandbox no longer answers, the original forgets a Captain, or any thread of a temporary sandbox, and deletes the machine; here the call fails and the thread can't be got rid of. **A Captain made from a thread** gets a second Drive when its first exists as a manifest only (`captain_volume` asks the store, not `nova.workspace.list_volumes`) | high, low |
+| `handlers_threads.go` | app/server: threads_rpc, captains_rpc, projects_rpc, folders_rpc, worktrees_rpc, messages_rpc, thread_workspace, project_detect | An agent's path that ends in a space, see 1 above | high |
 | `handlers_visuals.go` | app/server: visuals_rpc, visual_files | – | – |
 | `handlers_workspace.go` | app/server: terminals_rpc, git_rpc, files_rpc, pulls_rpc, events_rpc | – | – |
 | `launches.go` | app/server/launches | – | – |
-| `mdns.go` | none | **Nothing of it is ported.** On its usual port the original also listens on this machine's Tailscale address, looks every 30 s whether that is still right, and tells the local network where it is (`_glitched-nova._tcp`). `NOVA_DISABLE_TAILSCALE_LISTEN` turns it off | high |
-| `server.go` | app/server: run, jobs, access, attachments, facts; app/rpc: server, reactor, worker | **An account pool that can't start** (its tables can't be read) ends our daemon; the original writes a line and goes on. A request to the pool's relay that is no WebSocket is refused in other words | low |
-| `subagent_peers.go` | app/server/subagents_rpc | Asks each host with the general limit of 15 s, the original 5 s, so one that hangs delays the others longer | low |
+| `mdns.go` | app/server/nearby | Only a release build listens on the Tailscale address and announces itself | none |
+| `server.go` | app/server: run, jobs, access, attachments, facts; app/rpc: server, reactor, worker | A request to the pool's relay that is no WebSocket is refused in other words. At most 128 terminals and folders are watched at once (in GAPS) | low |
+| `subagent_peers.go` | app/server/subagents_rpc | – | – |
 
 ### `internal/daemon/skills`
 
@@ -426,21 +419,14 @@ Outside `app/server` each package has tests of the same behaviour, often fewer a
 | `cmd/nova`: `UIGallery`, `FloatingBrowserEndToEnd`, `BrowserGlobeAndPopOutEndToEnd` and the like | Tests of the window, see the audit of the UI |
 | `cmd/nova/app_test.go`, `cmd/novad/main_test.go` | No tests of the port, but covered by `app/nova/headless/drive.py`, which runs the app's state on real daemons, and by the `cli/` scenarios. Neither runs with `blood test` |
 
-`app/server` has 9 tests for what 27 test files do in the original. The rest is left to `conformance/`, which plays a scenario against both daemons. What neither covers:
+`app/server` has 37 tests for what 27 test files do in the original. The rest is left to `conformance/`, which plays a scenario against both daemons. `rig_tests.blood` runs a whole daemon in the test's process, with a fake Claude Code and Codex and a clock the test moves. On it are the tests for going on after a usage limit, for secrets, and for threads in sandboxes, which were missing at first. What neither covers:
 
 | Go test in `internal/daemon/server` | Why not | Matters |
 |---|---|---|
-| `AutoResumeAfterLimitResets`, `AutoResumeCanBeDisabled`, `AutoResumeSkippedAfterUserMessage`, `AutoResumeIgnoresUnrelatedFailure` | It takes a limit that ends, so minutes, or a clock the test sets | high: it sends messages by itself |
-| `Secrets_ZeroExposureEndToEnd`, `Secrets_ProjectScopeSeedsSiblingThreadWithoutSQLite` | Only the parts are tested (`app/secrets`, `app/mcp`), not that a secret shows up nowhere in events, database and journals | high |
-| `EphemeralSandbox_*`, `CaptainSandboxLinkedLifecycle` | The two sandbox scenarios have no thread in the sandbox. Points 4 and 5 above went unnoticed for it | high |
-| `DockerAutoSleep_*` | It takes minutes without use | medium |
-| `SandboxUsesHubAccountPool` | Not ported yet, point 2 | high |
-| `ServeMDNSConnRepliesUnicastOnQU`, `AttachTailscaleCompanionListenerAuthAndShutdown` | Not ported, point 1 | high |
+| `SandboxUsesHubAccountPool` | `app/server/sandbox_compare.py` tries it with real daemons; it isn't part of `blood test` | low |
 | `NewbornCaptainAutoStartFailureAutoCleansUp`, `EstablishedCaptainFailurePreservedWithLastError` | No scenario lets a Captain's first run fail | medium |
 | `ServerShutdownConcurrentWithRequestResolveAndCaptainCreate` | Timing. The orchestrator has a test of its own part under the thread sanitizer | medium |
 | `CLIUpdateBusyRejectionAndWhenIdle`, `CLIUpdatesMultiHostFanoutAndRemoteUpdate`, `BackgroundCLIUpdateCheckerBroadcastsNeverAutoUpdates` | The scenario `providers/updates` has one host and nothing that runs | medium |
 | `LaunchSurvivesHubRestart`, `LaunchDismissStopsSetup` | `launches/lifecycle` covers part of it | low |
 | `KeepAwakeSettingsAndRuntimeWiring` | The orchestrator tests when it stays awake, not that the setting reaches it | low |
 | `ProviderRateLimitsRPCAndDelta` | The numbers are tested in `app/provider`, the event isn't | low |
-
-The first three are worth writing first, in that order. They need a daemon whose clock and sandboxes a test can stand in for.
