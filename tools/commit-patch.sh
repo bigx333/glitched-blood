@@ -26,4 +26,7 @@ while read -r f; do git reset -q -- "$f"; done < "$work/files"
 # What the commit holds: check that nothing is missing. A patch can lose a part without an error, as when two
 # names differ only in capitals, which are one file on a Mac.
 git show --stat --format='%h %s' "$new" | cat
+# A patch made from an old copy of a file takes out what others have added since.
+gone=$(comm -23 <(git show --format= "$new" | sed -n 's/^-test "/test "/p' | sort) <(git show --format= "$new" | sed -n 's/^+test "/test "/p' | sort))
+[ -z "$gone" ] || printf 'CAREFUL, this commit takes out tests. If that is not meant, put them back at once:\n%s\n' "$gone"
 echo "the live files as they were: $work/before"
