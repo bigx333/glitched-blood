@@ -370,3 +370,36 @@ def signed_commits(j):
     j.until("off again", lambda: not j.run.call("settings.get").get("gitSign"))
     commit("plain")
     j.check("commits are as before", "SIGNATURE" not in j.run.git(repo, "cat-file", "commit", "HEAD") and j.run.git(repo, "log", "-n1", "--format=%s") == "plain")
+
+
+@journey("Settings", daemons=("ours",))
+def a_worktree_folder_of_ones_own(j):
+    w = j.ui
+    repo, trees = j.run.seed_repo("alpha"), j.run.dir + "/trees"
+    project = j.run.call("project.create", name="alpha", rootPath=repo)["id"]
+    def thread(title): return j.run.call("thread.create", projectId=project, title=title, worktreeMode="worktree", providerId="claude", modelId="sonnet")
+    saved = lambda: j.run.call("settings.get").get("worktreeFolder", "")
+    old = thread("one")
+    j.check("it began in the usual folder", old["worktreePath"].endswith("/worktrees/alpha/one"), old["worktreePath"])
+    w.press("button:Settings (⌘,)")
+    w.press("button:Machines & sandboxes")
+    w.fill("field:Worktree folder", repo + "/trees")
+    w.press("button:Save folders")
+    j.shows("is in the repository", called="a folder in a repository is refused")
+    j.picture("refused")
+    j.check("nothing is saved or made", saved() == "" and not os.path.exists(repo + "/trees"))
+    w.fill("field:Worktree folder", trees)
+    w.press("button:Save folders")
+    j.until("another is saved", lambda: saved() == trees)
+    new = thread("two")
+    j.check("a new thread works there", os.path.realpath(new["worktreePath"]) == os.path.realpath(trees + "/alpha/two"), new["worktreePath"])
+    for t in (old, new):
+        j.run.call("message.send", threadId=t["id"], text="[tool] Edit it")
+        j.turn(t["id"])
+        j.check("its agent changes its own files", "edited by claude" in open(t["worktreePath"] + "/notes.txt").read(), t["worktreePath"])
+    j.check("and the project's own stay", "edited by claude" not in open(repo + "/notes.txt").read())
+    j.restart()
+    j.check("after a restart too", "/trees/alpha/three" in thread("three")["worktreePath"])
+    row = j.run.sql("SELECT id FROM worktrees WHERE path LIKE '%/trees/alpha/three'")[0]
+    j.run.call("worktree.delete", id=row["id"], force=True)
+    j.check("one that is deleted goes alone", not os.path.exists(trees + "/alpha/three") and os.path.exists(trees + "/alpha/two/notes.txt") and os.path.exists(old["worktreePath"] + "/notes.txt"))
