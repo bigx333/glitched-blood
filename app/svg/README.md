@@ -50,8 +50,24 @@ through `use`, markers and masks (400), CSS work, drawing work and layer memory 
 error is returned, or the rest is left out where MyGo does so. A drawing that reaches a limit has taken a
 few seconds by then.
 
+Shapes in one color are cheap where they are even: each row remembers where edges touched it, and what
+lies between is drawn as one run. What stays expensive is lines with very many dashes: a dash is stroked
+on its own even when it is a hundredth of a pixel, as in MyGo.
+
 ## Comparing with MyGo
 
 `tools/blood build app/svg/parity -o /tmp/svg && /tmp/svg IN OUT 2` draws each `.svg` of `IN` into
 `OUT/<name>@2.rgba` and prints its times. MyGo's `ui.ParseSVG(data).Image(w, h, color)` gives the same
 bytes. Its colons between digits depend on what its font cache held before, so draw such files alone.
+`fit1200` for the scale makes the longer side 1200 pixels.
+
+Nine diagrams with thousands of nested boxes or lanes, over 75,000 units
+wide, at 1200 pixels:
+
+| | here | MyGo |
+|---|---|---|
+| nested boxes (six diagrams) | 0.5 to 7.4 s | 3.0 to 40 s |
+| dashed borders and lanes (three) | refused: too complex | 2.2 to 11 s |
+
+The times are from a busy machine, where a second of work takes two or more. The pixels are the same but
+for one in the largest, whose channels differ by 1.

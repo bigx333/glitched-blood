@@ -20,6 +20,8 @@ priv struct Layer { pix: Vec<u8> = [], dirty: Cells = Cells {} }
 /// a second or two. Large diagrams take a hundredth.
 priv const MAX_PIXEL_WORK: u64 = 1_000_000_000
 priv const WORK_PER_PIXEL: u64 = 100
+/// How many pixels of the same coverage, side by side, cost as much as one other.
+priv const RUN_PIXELS: u64 = 8
 /// Bytes of layers alive at once.
 priv const MAX_LAYER_BYTES: u64 = 1_073_741_824
 
@@ -98,7 +100,7 @@ priv fn draw_content(mut r: Renderer, d: Doc, s: Scene, n: Node, m: Matrix, mut 
         clear_polys(mut r.flat)
         flatten(x.path, m, true, mut r.flat)
         let all = std.mem.replace<Polys>(mut r.flat, Polys {})
-        if cover(mut r, all, x.even_odd)? is .Some(rect) { paint_cover(mut r, s, mut dst, rect, x.fill, alpha * x.fill_opacity, m, n.bbox)? }
+        paint_polys(mut r, s, mut dst, all, x.even_odd, x.fill, alpha * x.fill_opacity, m, n.bbox)?
         r.flat = all
     }
     if !x.stroke_first { draw_stroke(mut r, s, x, m, mut dst, alpha, n.bbox)? }
@@ -119,7 +121,7 @@ priv fn draw_stroke(mut r: Renderer, s: Scene, x: Shape, m: Matrix, mut dst: Lay
     }
     for p in mut r.outline.pts { p = m.apply(p) }
     let all = std.mem.replace<Polys>(mut r.outline, Polys {})
-    if cover(mut r, all, false)? is .Some(rect) { paint_cover(mut r, s, mut dst, rect, x.stroke, alpha * x.stroke_opacity, m, bbox)? }
+    paint_polys(mut r, s, mut dst, all, false, x.stroke, alpha * x.stroke_opacity, m, bbox)?
     r.outline = all
 }
 
@@ -128,6 +130,95 @@ priv const FAR: f64 = 16_777_216.0
 
 /// Rasterizes polygons in pixels into `r.cov`, and gives the part of the canvas they cover.
 priv fn cover(mut r: Renderer, ps: Polys, even_odd: bool) -> Option<Cells> fails { Error } {
+    let .Some(rect) = trace(mut r, ps)? else { return .None }
+    let n = (rect.x1 - rect.x0) * (rect.y1 - rect.y0)
+    work(mut r, n)?
+    make_room(mut r.cov, n)
+    write_mask(r.z, even_odd, mut r.cov)
+    .Some(rect)
+}
+
+/// Fills polygons in pixels. `m` maps the user space of the shape to pixels.
+priv fn paint_polys(mut r: Renderer, s: Scene, mut dst: Layer, ps: Polys, even_odd: bool, p: Paint, alpha: f64, m: Matrix, bbox: Option<Area>) fails { Error } {
+    let color = match p { .Solid(c) => c, .Current => r.current, _ => {
+        if cover(mut r, ps, even_odd)? is .Some(rect) { paint_cover(mut r, s, mut dst, rect, p, alpha, m, bbox)? }
+        return
+    } }
+    let .Some(rect) = trace(mut r, ps)? else { return }
+    let c = premultiplied(color, alpha)
+    if c[3] == 0 { return }
+    let w = rect.x1 - rect.x0
+    let h = rect.y1 - rect.y0
+    // What lies between the edges costs little.
+    work(mut r, h * 4 + touched_cells(r.z) * 2 + w * h / RUN_PIXELS)?
+    make_room(mut r.cov, w)
+    for y in 0..h {
+        let t = r.z.rows[y]
+        if t.lo == NO_CELL { continue }
+        let at_row = ((rect.y0 + y) * r.w + rect.x0) * 4
+        let row = dst.pix.slice_mut(at_row, at_row + w * 4)
+        let sum: f32 = 0.0
+        let cur = write_span(r.z, y * w, t.lo, t.a, even_odd, mut sum, 0, mut r.cov, 0)
+        paint_cells(mut row, r.cov, t.lo, t.a + 1, c)
+        if t.b != NO_CELL {
+            paint_run(mut row, t.a + 1, t.b, cur, c)
+            cur = write_span(r.z, y * w, t.b, t.hi, even_odd, mut sum, cur, mut r.cov, 0)
+            paint_cells(mut row, r.cov, t.b, t.hi + 1, c)
+        }
+        paint_run(mut row, t.hi + 1, w, cur, c)
+    }
+    dst.dirty = joined_cells(dst.dirty, rect)
+}
+
+/// Composites `c` over the pixels `from` up to `to` of a row, by their coverage.
+priv fn paint_cells(mut row: [u8], cov: [u8], from: u64, to: u64, c: [u32; 4]) {
+    for x in from..to {
+        let v = cov[x]
+        if v == 0 { continue }
+        if v == 255 && c[3] == 255 {
+            row[x * 4] = c[0].to_u8()
+            row[x * 4 + 1] = c[1].to_u8()
+            row[x * 4 + 2] = c[2].to_u8()
+            row[x * 4 + 3] = 255
+        } else { over(mut row, x * 4, scaled(c, v.to_u32())) }
+    }
+}
+
+/// Composites `c` over the pixels `from` up to `to` of a row, which share the coverage `v`: the same as
+/// `over` for each, two pixels at a time, and four where nothing below shows through.
+@overflow(wrap)
+priv fn paint_run(mut row: [u8], from: u64, to: u64, v: u8, c: [u32; 4]) {
+    if v == 0 || from >= to { return }
+    let k = scaled(c, v.to_u32())
+    let i = from * 4
+    let end = to * 4
+    if k[3] == 255 {
+        let four: [u8; 16] = [0; 16]
+        for j in 0..16u64 { four[j] = k[j % 4].to_u8() }
+        let pixels = std.simd.u8x16.from_array(four)
+        while i + 16 <= end { std.simd.u8x16.store(pixels, mut row, i); i += 16 }
+    } else {
+        // Every other byte, in lanes of 16 bits.
+        let low: u64 = 0x00ff_00ff_00ff_00ff
+        let half: u64 = 0x0080_0080_0080_0080
+        let ia = (255 - k[3]).to_u64()
+        let one = k[0].to_u64() | (k[1].to_u64() << 8) | (k[2].to_u64() << 16) | (k[3].to_u64() << 24)
+        let two = one | (one << 32)
+        while i + 8 <= end {
+            let d = std.bytes.load_u64_le(row, i)
+            let even = (d & low) * ia + half
+            let odd = ((d >> 8) & low) * ia + half
+            even = ((even + ((even >> 8) & low)) >> 8) & low
+            odd = (odd + ((odd >> 8) & low)) & ~low
+            std.bytes.store_u64_le_slice(mut row, i, two + (even | odd))
+            i += 8
+        }
+    }
+    while i < end { over(mut row, i, k); i += 4 }
+}
+
+/// Adds the edges of polygons in pixels to `r.z`, and gives the part of the canvas they cover.
+priv fn trace(mut r: Renderer, ps: Polys) -> Option<Cells> fails { Error } {
     if ps.starts.is_empty() { return .None }
     let x0 = FAR
     let y0 = FAR
@@ -147,7 +238,7 @@ priv fn cover(mut r: Renderer, ps: Polys, even_odd: bool) -> Option<Cells> fails
     if is_empty_cells(rect) { return .None }
     let w = rect.x1 - rect.x0
     let h = rect.y1 - rect.y0
-    work(mut r, w * h + edge_work(ps, w.to_f64(), h.to_f64()))?
+    work(mut r, h + edge_work(ps, w.to_f64(), h.to_f64()))?
     reset_raster(mut r.z, w, h)
     let ox = rect.x0.to_f64()
     let oy = rect.y0.to_f64()
@@ -155,7 +246,7 @@ priv fn cover(mut r: Renderer, ps: Polys, even_odd: bool) -> Option<Cells> fails
         let end = poly_end(ps, i)
         let p = ps.pts[end - 1]
         let last = at(p.x - ox, p.y - oy)
-                for j in ps.starts[i]..end {
+        for j in ps.starts[i]..end {
             let q = at(ps.pts[j].x - ox, ps.pts[j].y - oy)
             if j > ps.starts[i] { add_edge(mut r.z, last, q) }
             last = q
@@ -163,8 +254,6 @@ priv fn cover(mut r: Renderer, ps: Polys, even_odd: bool) -> Option<Cells> fails
         let f = ps.pts[ps.starts[i]]
         add_edge(mut r.z, last, at(f.x - ox, f.y - oy))
     }
-    make_room(mut r.cov, w * h)
-    write_mask(r.z, even_odd, mut r.cov)
     .Some(rect)
 }
 
@@ -218,16 +307,7 @@ priv fn paint_cover(mut r: Renderer, s: Scene, mut dst: Layer, rect: Cells, p: P
                 let cov: view [u8] = r.cov.view_of()[from..from + w]
                 let at_row = (y * r.w + rect.x0) * 4
                 let row = dst.pix.slice_mut(at_row, at_row + w * 4)
-                for x in 0..w {
-                    let v = cov[x]
-                    if v == 0 { continue }
-                    if v == 255 && c[3] == 255 {
-                        row[x * 4] = c[0].to_u8()
-                        row[x * 4 + 1] = c[1].to_u8()
-                        row[x * 4 + 2] = c[2].to_u8()
-                        row[x * 4 + 3] = 255
-                    } else { over(mut row, x * 4, scaled(c, v.to_u32())) }
-                }
+                paint_cells(mut row, cov, 0, w, c)
             }
         },
         .Gradient(gi) => {
