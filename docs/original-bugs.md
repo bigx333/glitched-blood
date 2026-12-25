@@ -1080,9 +1080,10 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 ### 264. A closed Shell tab goes on running, out of reach
 - **Where:** `closeTerminal` in `internal/ui/panes/shell.go:206`, which only ends the connection. The daemon keeps a shell until it exits.
 - **What happens:** closing the tab, or Restart, leaves what runs in the shell, such as a dev server that holds its port. Nothing in the app lists it or can end it. Each also takes one of the 32 terminals the daemon allows (`MaxTerminals` in `internal/daemon/runtime/pty/manager.go:35`), so after the 32nd closed tab no shell opens any more until the daemon starts again.
-- **Fix:** the user decides: end the shell (`terminal.close`) with its tab, after a question when something runs in it, or list the shells that go on.
+- **Fix:** as the user decided: end the shell (`terminal.close`) with its tab, with Restart and with its thread, after a question that names what runs in it (`foreground` of `terminal.list`, which the original declares and never fills). `terminal.close` has to reach the shell's whole session, not only its own process group as `terminateProcessGroup` does: a server started with `&` survives otherwise. Quitting leaves shells running, so remember them (`nova.terminals.v1` in `preferences.json` here) and go back to them with the thread's next Shell tab. When 32 are kept, forget the one that ended first; when 32 run, say what to do.
 - **Repeat:** run `sleep 1000` in a Shell tab and close the tab.
-- **Status:** open, for the user to decide
+- **Test:** `app/ui/terminal/ending_tests.blood`; "ending a shell ends what runs in it, also in the background, and nothing that left its session" and the tests beside it in `app/ptyhost/ptyhost_tests.blood`; "daemon: a deleted thread's shells end, and no others" in `app/server/shells_gone_tests.blood`
+- **Status:** e985fa5. Closing a tab, its pane, Restart and deleting the thread end the shell. Shells of a Nova that doesn't fill `foreground`, as the original's, are always asked about, since it can't tell whether something runs
 
 ### 265. Files more than four folders deep can't be opened from the tree
 - **Where:** `loadFilesTree` in `internal/ui/panes/files.go:154`, which asks for a depth of 4 once.
@@ -1469,8 +1470,9 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 ### 180. ⌘J opens the shell but doesn't give it the keyboard
 - **Where:** `shell.focus` in `internal/ui/shell/shortcuts.go:156`, which only calls `OpenPaneTab`. A shell takes the keyboard only for a command sent from a chat's code block (`wantFocus` in `internal/ui/panes/shell.go:309`).
 - **What happens:** Settings calls the shortcut "Open / Focus Shell Terminal", but what is typed next still goes where the keyboard was: into the composer, or into a page. Read in the original's code; the port does the same, seen in the VM. `/shell` and the palette's "Open Shell Terminal Pane" open it the same way.
-- **Fix:** give the shell the keyboard once it is there, as for a command from a chat, also when its tab was open already.
-- **Status:** open
+- **Fix:** give the shell the keyboard at once, and keep what is typed until it has opened; go to the thread's shell when it has one, where the original opens another each time. Something that opens after it, such as the palette, keeps the keyboard and gives it back to the shell.
+- **Test:** "⌘J gives the shell the keyboard at once, and what is typed while it opens comes first" and the two after it in `app/ui/terminal/ending_tests.blood`
+- **Status:** 3c2169a
 
 ### 230. Updating a provider's tool, or moving a thread, is broken off after 20 seconds
 - **Where:** `runCLIUpdate` in `internal/ui/shell/cli_update_popup.go:363`, `moveThreadToHost` and `moveThreadToProject` in `internal/ui/shell/sidebar.go:198`, `:66`, all with the 20 seconds of `runShellBackendResult`; for the composer's menu `internal/ui/thread/composer.go:3386`.
@@ -1689,7 +1691,7 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Fix:** leave every address with a scheme but `file` to the system.
 - **Repeat:** `echo ftp://example.com/a.txt` in a shell, and Command+click on it.
 - **Test:** "a link in the output names a file of the thread, or an address" in `app/ui/terminal/terminal_tests.blood`
-- **Status:** 8499bce for the terminal. The desktop still refuses to open `ftp` (`may_open` in `app/nova/desktop/desk.blood`), so nothing happens yet
+- **Status:** 8499bce; 9b41a2e for the desktop, which let only web pages and mail through
 
 ### 302. A link to a file that names its machine, or has a space in it, opens a file that doesn't exist
 - **Where:** `parseFileLineLink` in `internal/ui/panes/shell.go:835`, which only cuts `file://` off.

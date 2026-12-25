@@ -7,6 +7,10 @@ They live at the path upstream uses so their manifests need no edits. Every loca
 
 New files are ours alone; "hook" marks an edit to an upstream file to carry over on a rebase.
 
+### pty: the program in front
+
+- New in `pty/pty.blood` and `pty/pty.c`: `Pty.foreground` and `blood_pty_foreground`, the name of the program that has the terminal, for the question before a shell ends. Tests: `app/ptyhost/ptyhost_tests.blood`.
+
 ### http: taking a WebSocket client apart
 
 - Hook, `http/client/ws_client.blood`: `WsConn.into_parts` and the private `socket_into_duplex`, at the end of the file. `app/rpc` needs the transport, the protocol state and the events already decoded to watch the socket together with a `std.sys.Waker` in one poller.
