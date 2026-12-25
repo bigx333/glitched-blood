@@ -186,6 +186,18 @@ A key has the source, the colors and the local calendar day (`diagram_key`). `Di
 
 In the app both are functions of `nova.ui.backend.Desk`, whose layer in `app/nova/desktop` has the tasks, the fonts, the time and the zone.
 
+## Differs on purpose
+
+The original does otherwise here (270 to 276 in `docs/original-bugs.md`):
+
+- One line pasted within another keeps a `> ` at its start; several lines of a quote are still joined to the line without it.
+- Words copied out of a line of a quote come without the `> `.
+- A selection that goes from code into other text, or the other way, has the code's fences on the clipboard. Lines of one code block, of HTML and cells of a table go out as HTML made of them, not of their Markdown.
+- The button over a code block copies the code without its last newline, which would run a command pasted in a terminal.
+- A link to `#%C3%BCber-uns` finds its heading.
+
+As in the original, a diagram that ran out of time isn't kept: it is made three times at most (`DiagramCache.is_final`).
+
 ## Checking it
 
 `tools/blood test app/richtext`, and the gallery's `rich-*` and `editor-*` scenes. The cases in `testdata/` were recorded from the Go code:
