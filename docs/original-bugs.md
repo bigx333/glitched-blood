@@ -717,22 +717,6 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Test:** "after the paper clip's panel one types on, whether files were chosen or not" in `app/ui/composer/home_tests.blood`
 - **Status:** f91916b. The port also needed ccc68cc: its window didn't have the keyboard after a panel, so letters were lost even with the focus in the composer
 
-### 79. Option+click in a terminal goes too far over letters with marks
-- **Where:** `newPromptRow` and `promptArrows` in MyGo's `plugins/terminal/prompt.go`; `RowText` in its `internal/vt/terminal.go` gives every code point of a cell.
-- **What happens:** it sends an arrow key for each code point, but `/bin/sh` moves over a letter and its marks, or a joiner, in one step. A click left of such a letter lands a place too far left for each mark between. Plain zsh counts code points, unless it has `COMBINING_CHARS` set.
-- **Fix:** don't count code points without a width of their own.
-- **Repeat:** in a shell that marks its prompt (OSC 133), type `echo é x` with a combining accent, and Option+click on the `h`.
-- **Test:** none; `app/ui/terminal/testdata/prompt.jsonl` has what the original sends ("marks", "emoji").
-- **Status:** open, the port does the same
-
-### 80. A link to an FTP address in a terminal opens as a file
-- **Where:** `parseFileLineLink` in `internal/ui/panes/shell.go:825`, which lets only `http`, `https` and `mailto` through to the browser.
-- **What happens:** Command+click on `ftp://host/file` opens a tab for a file of that name, which doesn't exist.
-- **Fix:** leave every address with a scheme but `file` to the browser.
-- **Repeat:** `echo ftp://example.com/a.txt` in a shell, and Command+click on it.
-- **Test:** none
-- **Status:** open, the port does the same
-
 ### 81. A web page without colours of its own can't be read
 - **Where:** `Background` at `internal/browse/sysweb/sysweb.go:22`, which has MyGo switch off WebKit's own ground (`drawsBackground`) for as long as the page lives.
 - **What happens:** black text on `#0c0c0e`, also in the light app, for every page that sets no background, as plain HTML files and old sites do. The dark colour is meant for the time before a page paints.
@@ -981,7 +965,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Fix:** attach to the same session when only the connection ended.
 - **Repeat:** run something long in a shell of a remote hub, cut the network for a moment and press Reconnect.
 - **Test:** "Reconnect after a broken connection goes back to the shell that still runs; Restart starts a new one" in `app/ui/terminal/terminal_tests.blood`
-- **Status:** 54746d6
+- **Status:** 54746d6; 8499bce for Reconnect while the hub is still out of reach, and for a command sent from the chat, which both gave up the shell
 
 ### 259. Comments on a diff stay at line numbers that have moved
 - **Where:** `diffCommentItem` in `internal/ui/panes/diffs.go:21`, whose lines are the viewer's (`:273`).
@@ -1024,7 +1008,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 
 ### 264. A closed Shell tab goes on running, out of reach
 - **Where:** `closeTerminal` in `internal/ui/panes/shell.go:206`, which only ends the connection. The daemon keeps a shell until it exits.
-- **What happens:** closing the tab, or Restart, leaves what runs in the shell, such as a dev server that holds its port. Nothing in the app lists it or can end it.
+- **What happens:** closing the tab, or Restart, leaves what runs in the shell, such as a dev server that holds its port. Nothing in the app lists it or can end it. Each also takes one of the 32 terminals the daemon allows (`MaxTerminals` in `internal/daemon/runtime/pty/manager.go:35`), so after the 32nd closed tab no shell opens any more until the daemon starts again.
 - **Fix:** the user decides: end the shell (`terminal.close`) with its tab, after a question when something runs in it, or list the shells that go on.
 - **Repeat:** run `sleep 1000` in a Shell tab and close the tab.
 - **Status:** open, for the user to decide
@@ -1565,3 +1549,27 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Fix:** decode it first.
 - **Test:** "anchors name headings as GitHub does" in `app/richtext/view/markdown_tests.blood`.
 - **Status:** 1307edd
+
+### 300. Option+click in a terminal goes too far over letters with marks
+- **Where:** `newPromptRow` and `promptArrows` in MyGo's `plugins/terminal/prompt.go`; `RowText` in its `internal/vt/terminal.go` gives every code point of a cell.
+- **What happens:** it sends an arrow key for each code point, but `/bin/sh` moves over a letter and its marks, or a joiner, in one step. A click left of such a letter lands a place too far left for each mark between. Plain zsh counts code points, unless it has `COMBINING_CHARS` set, as macOS's `/etc/zshrc` does.
+- **Fix:** don't count code points without a width of their own.
+- **Repeat:** in a shell that marks its prompt (OSC 133), type `echo é x` with a combining accent, and Option+click on the `h`.
+- **Test:** "Option+click goes over a letter with its marks in one step, as a shell does" in `app/ui/terminal/recorded_tests.blood`; `testdata/prompt.jsonl` beside it has what the original sends ("marks", "emoji").
+- **Status:** 8499bce
+
+### 301. A link to an FTP address in a terminal opens as a file
+- **Where:** `parseFileLineLink` in `internal/ui/panes/shell.go:825`, which lets only `http`, `https` and `mailto` through to the system.
+- **What happens:** Command+click on `ftp://host/file` opens a tab for a file of that name, which doesn't exist.
+- **Fix:** leave every address with a scheme but `file` to the system.
+- **Repeat:** `echo ftp://example.com/a.txt` in a shell, and Command+click on it.
+- **Test:** "a link in the output names a file of the thread, or an address" in `app/ui/terminal/terminal_tests.blood`
+- **Status:** 8499bce for the terminal. The desktop still refuses to open `ftp` (`may_open` in `app/nova/desktop/desk.blood`), so nothing happens yet
+
+### 302. A link to a file that names its machine, or has a space in it, opens a file that doesn't exist
+- **Where:** `parseFileLineLink` in `internal/ui/panes/shell.go:835`, which only cuts `file://` off.
+- **What happens:** `rg` and `ls --hyperlink` print links as `file://mac.local/work/my%20notes.txt`. Command+click on one opens a tab for `mac.local/work/my%20notes.txt` in the thread's folder.
+- **Fix:** drop what comes before the path's first slash, and decode `%20` and the like, as MyGo's own `fileURLPath` does for the shell's folder.
+- **Repeat:** in a shell, `printf '\e]8;;file://%s%s/README.md\e\\link\e]8;;\e\\\n' $(hostname) "$PWD"`, and Command+click on "link".
+- **Test:** "a file's address opens the file, whatever machine it names and however it is written" in `app/ui/terminal/terminal_tests.blood`
+- **Status:** 8499bce
