@@ -50,7 +50,8 @@ pub enum PullsMsg {
     CancelNew,
     Create,
     // What calls returned.
-    Listed { project_id: str, reply: Result<nova.protocol.PRListResult, nova.ui.backend.CallError> },
+    /// `created` is `AppState.pulls_created` when the list was asked for
+    Listed { project_id: str, created: u64, reply: Result<nova.protocol.PRListResult, nova.ui.backend.CallError> },
     Detailed { id: str, found: PullFacts },
     MarkedViewed { params: nova.protocol.PRMarkViewedParams, error: Option<nova.ui.backend.CallError> },
     Diffed { id: str, reply: Result<nova.protocol.PRDiffResult, nova.ui.backend.CallError> },
@@ -72,7 +73,7 @@ pub struct PullFacts {
 
 @derive(Eq)
 pub enum PullsJob {
-    List { project_id: str, repo_path: str },
+    List { project_id: str, created: u64, refresh: bool },
     Detail { id: str, params: nova.protocol.PRGetParams },
     Diff { id: str, params: nova.protocol.PRGetParams },
     Viewed(nova.protocol.PRMarkViewedParams),
@@ -123,6 +124,7 @@ pub struct PullsState {
     diff_rev: u64 = 0
     verdict: u64 = 0
     review: str = ""
+    lists: PullLists = PullLists {}
     new_open: bool = false
     new_title: str = ""
     new_head: str = ""
@@ -132,6 +134,27 @@ pub struct PullsState {
     seen: u64 = 0
     hub_epoch: u64 = 0
 }
+
+/// Asking the hub for each project's pull requests. The original did so only for Refresh, and only for the first
+/// project (docs/original-bugs.md, 43). When one was last listed is in `AppState.project_pulls`, which the
+/// Overview panes share.
+struct PullLists {
+    /// The projects that were asked about without Refresh: once each
+    asked: Set<str> = Set.new()
+    waiting: Vec<str> = []
+    running: Set<str> = Set.new()
+    /// The projects whose list didn't come, and why
+    failed: Vec<(str, str)> = []
+    /// Refresh was pressed, and says so when all are done
+    refresh: bool = false
+    /// A list came since then
+    came: bool = false
+}
+
+/// How many `gh` run at once for the lists.
+priv const LISTS_AT_ONCE: u64 = 3
+
+fn PullLists.busy(l: PullLists) -> bool { !l.waiting.is_empty() || !l.running.is_empty() }
 
 @derive(Eq)
 enum PullsRow { Space, Title { group: PullGroup, count: u64 }, Pull(u64) }
@@ -241,8 +264,48 @@ fn with_known(move new: nova.protocol.PullRequest, old: nova.protocol.PullReques
     x
 }
 
+/// Asks about the projects nobody has listed yet, such as one that was just added.
+priv fn sync_lists(mut app: nova.ui.state.AppState, mut l: PullLists, mut cx: nova.ui.state.Cx<Msg, Job>) {
+    for p in app.projects {
+        let known = app.pulls_sync(p.id)
+        if p.root_path != "" && known.fetched_at is .None && !known.loading && l.asked.insert(p.id.clone()) && !l.waiting.contains(p.id) { l.waiting.push(p.id.clone()) }
+    }
+    while l.running.len() < LISTS_AT_ONCE && !l.waiting.is_empty() {
+        let id = l.waiting.try_remove(0) ?? ""
+        if app.project(id) is .None || !l.running.insert(id.clone()) { continue }
+        app.project_pulls.insert(id.clone(), nova.ui.state.PullsSync { loading: true, ..app.pulls_sync(id) })
+        cx.run(.Pulls(.List { project_id: id, created: app.pulls_created, refresh: l.refresh }))
+    }
+    if l.refresh && !l.busy() {
+        l.refresh = false
+        if l.came { let _ = app.toast(.Success, "Pull requests synced", "Updated from gh CLI") }
+        else { let _ = app.toast(.Info, "Pull requests refreshed", "Showing local cached pull requests") }
+    }
+}
+
+priv fn listed(mut app: nova.ui.state.AppState, mut l: PullLists, project_id: str, created: u64, reply: Result<nova.protocol.PRListResult, nova.ui.backend.CallError>) {
+    let _ = l.running.remove(project_id)
+    l.failed.retain({ f => f.0 != project_id })
+    let now = nova.ui.state.PullsSync { loading: false, ..app.pulls_sync(project_id) }
+    match reply {
+        // A project that isn't on GitHub has no pull requests, which is no failure.
+        .Err(e) => { let why = "$e"; if !why.contains("no GitHub repository") { l.failed.push((project_id.clone(), why)) } },
+        .Ok(r) => {
+            l.came = true
+            now.fetched_at = .Some(app.now)
+            // One that was opened meanwhile may be missing from this list.
+            if created != app.pulls_created { app.merge_pulls(r.pulls.items) }
+            // Only this repository's: the others' stay.
+            else { app.replace_repo_pulls(project_id, r.pulls.items) }
+        },
+    }
+    app.project_pulls.insert(project_id.clone(), now)
+    app.touch(.Data)
+}
+
 fn sync_pulls(mut app: nova.ui.state.AppState, mut s: State, mut cx: nova.ui.state.Cx<Msg, Job>) {
     if s.pulls.hub_epoch != app.hub_epoch { s.pulls = PullsState { hub_epoch: app.hub_epoch } }
+    sync_lists(mut app, mut s.pulls.lists, mut cx)
     let route = app.active_route()
     if route.kind == .PullDetail && route.id != "" {
         if s.pulls.route != route.id && find_pull(app, route.id) is .Some(_) { s.pulls.route = route.id.clone(); open_pull(mut s.pulls, route.id) }
@@ -451,7 +514,7 @@ priv fn created(mut app: nova.ui.state.AppState, mut st: State, title: str, proj
         .Ok(x) => {
             if !list.is_empty() { app.replace_repo_pulls(project_id, list) }
             if x.id != "" {
-                if find_pull(app, x.id) is .None { nova.ui.state.insert_at(mut app.pulls, 0, x.clone()) }
+                app.add_created_pull(x)
                 open_pull(mut st.pulls, x.id)
             }
             app.touch(.Data)
@@ -471,7 +534,11 @@ priv fn on_pull(mut app: nova.ui.state.AppState, mut s: PullsState, move msg: Pu
         .Reveal(i) => { if s.lane.reveal(s.heights, i) is .Some(m) { s.lane.on(m) }; return },
         .Show(view) => s.view = view,
         .Search(text) => s.search = text.clone(),
-        .Refresh => { let repo_path = first_repo(app); cx.run(.Pulls(.List { project_id: project_at(app, repo_path), repo_path })) },
+        .Refresh => {
+            s.lists.refresh = true
+            s.lists.came = false
+            for p in app.projects { if p.root_path != "" && !s.lists.waiting.contains(p.id) && !s.lists.running.contains(p.id) { s.lists.waiting.push(p.id.clone()) } }
+        },
         .Open(x) => open_pull(mut s, x),
         .Back => {
             s.opened = ""
@@ -528,15 +595,7 @@ priv fn on_pull(mut app: nova.ui.state.AppState, mut s: PullsState, move msg: Pu
         .NewBase(x) => s.new_base = x.clone(),
         .NewDraft => s.new_draft = !s.new_draft,
         .CancelNew => s.new_open = false,
-        .Listed { project_id, reply } => match reply {
-            .Err(_) => { let _ = app.toast(.Info, "Pull requests refreshed", "Showing local cached pull requests") },
-            .Ok(r) => {
-                // Only this repository's: Overview panes keep other projects' here.
-                app.replace_repo_pulls(project_id, r.pulls.items)
-                app.touch(.Data)
-                let _ = app.toast(.Success, "Pull requests synced", "Updated from gh CLI")
-            },
-        },
+        .Listed { project_id, created, reply } => listed(mut app, mut s.lists, project_id, created, reply),
         .Detailed { id: of, found } => {
             if find_pull(app, of) is .Some(i) {
                 if found.pull is .Some(x) { app.pulls[i] = with_known(nova.protocol.PullRequest { id: if x.id == "" { of.clone() } else { x.id.clone() }, ..x.clone() }, app.pulls[i]) }
@@ -613,9 +672,9 @@ const VERDICTS: [(str, str); 3] = [("Comment", "COMMENT"), ("Approve", "APPROVE"
 
 fn run_pulls(move job: PullsJob) -> Msg needs { nova.ui.backend.Backend } {
     match move job {
-        .List { project_id, repo_path } => {
-            let reply: Result<nova.protocol.PRListResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_PR_LIST, nova.protocol.PRListParams { repo_path, refresh: true }, PULL_LIMIT)
-            .Pulls(.Listed { project_id, reply })
+        .List { project_id, created, refresh } => {
+            let reply: Result<nova.protocol.PRListResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_PR_LIST, nova.protocol.PRListParams { project_id: project_id.clone(), refresh }, PULL_LIMIT)
+            .Pulls(.Listed { project_id, created, reply })
         },
         .Detail { id, params } => {
             let found = PullFacts {}
