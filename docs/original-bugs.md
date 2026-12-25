@@ -791,3 +791,103 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Repeat:** With a New thread tab open, go to a thread in another tab and press ⌘T.
 - **Test:** "New Tab says that it went to the New thread tab" in `app/ui/state/navigation_tests.blood`
 - **Status:** never in the port's window, which draws the tabs anew after every message; its state says so too since 4f6e6b8
+
+### 120. Merging or closing a pull request can hit another repository's
+- **Where:** `repoPathForPull` at `internal/ui/pages/pulls.go:196`, whose last resort is `defaultRepoPath` (`:246`).
+- **What happens:** a pull request whose project was removed, or has no folder, stays in the list until it is loaded again. Its actions then go to the first project's folder with the same number, and `gh` goes by the folder. Squash & Merge, Close, Comment and Submit Review act on that repository's pull request, and the page says that the other one was merged. The details and the diff are the wrong one's too.
+- **Fix:** no folder means no call: say that the repository isn't here. The first project only stands in for a pull request that names neither a repository nor a project. Compare names in any case, and `repoIdentity` without its `remote:` and host.
+- **Repeat:** with two projects on GitHub that both have a pull request 7: load both, remove the second project, open its number 7 and press Close PR.
+- **Test:** "a pull request whose repository isn't here is left alone, and so is the first project's with its number" in `app/ui/pages/carry_tests.blood`.
+- **Status:** 4fefe12
+
+### 121. What is written about one pull request or issue goes to the next
+- **Where:** `internal/ui/pages/pulls.go:47` and `:59` to `:61` (`ChatPromptDraft`, `CommentDraft`, `ReviewDraft`, `ReviewEvent`), `internal/ui/pages/issues.go:37` (`CommentDraft`): one of each for the whole page.
+- **What happens:** words written about #7 stand in the field of #8 and are sent there. "Approve" stays chosen too, also after it was sent: a remark on the next pull request goes out as an approval. An answer empties the field whatever it holds by then, so words written while it was on its way, or about another one, are lost.
+- **Fix:** keep them by pull request and by issue. Go back to "Comment" once a review is out. Empty the field only if it still holds what was sent.
+- **Repeat:** open a pull request, choose Approve, go back, open another one, write a question and press Submit Review.
+- **Test:** "words and a verdict stay with their pull request" and "a comment stays with its issue, and with what was written since" in `app/ui/pages/carry_tests.blood`.
+- **Status:** 4fefe12 for pull requests, 7d5a0fc for issues
+
+### 122. A comment on a file doesn't say which file
+- **Where:** `Comment` at `internal/daemon/runtime/git/pulls.go:637`, which drops `Path`, `Line` and `Side`.
+- **What happens:** the diff's field says "Leave a review comment on a.go...", and the toast "a.go on #7". GitHub gets a general comment with the words alone. The MCP tool `pr_comment` takes a path, a line and a side, and drops them as well.
+- **Fix:** a real comment on the file through `gh api repos/{owner}/{repo}/pulls/N/comments` (`subject_type=file` without a line), or at least the path in front of the words.
+- **Repeat:** write "Why?" about a file in the Diff tab and look at the pull request on GitHub.
+- **Status:** open, also in the port (`GitHub.comment` in `app/git/pulls.blood`)
+
+### 123. Asking about a pull request takes it from the thread that made it
+- **Where:** `internal/ui/pages/pulls.go:1636`: `LinkedThreadID = created.ID`.
+- **What happens:** "Open in Thread" makes the new thread the pull request's own. Until the list is loaded again, Autopilot, Auto-Review and Recheck on the page mean that thread, which works on another branch, and "Open Linked Thread" no longer leads to the one that made the pull request.
+- **Fix:** link the new thread only to a pull request that has none.
+- **Repeat:** open a pull request that a thread made, press Open in Thread, go back and turn on Autopilot: `pr.autopilot.set` has the new thread's ID.
+- **Test:** "a chat about a pull request leaves it with the thread that made it" in `app/ui/pages/carry_tests.blood`.
+- **Status:** 4fefe12
+
+### 124. Comments, runs and pull requests that come later don't show
+- **Where:** `CommentsFetched` (`internal/ui/pages/issues.go:187`), `DetailFetched` (`pulls.go:282`), `RunsFetched` (`automations.go:156`); `refreshTable` at `cmd/nova/backend.go:1878` and `:1896`, which reads the lists only.
+- **What happens:** the comments of an issue or pull request, its checks, and an automation's runs are loaded once for as long as the app runs. A failed load counts as one too: the page says nothing, and the comments never come. What an agent comments doesn't appear, a run stays "running" until Refresh, and a pull request that an agent opens is missing. The hub does tell of comments on issues, of runs and of new pull requests.
+- **Fix:** load them again when the hub says so, when the event stream starts again, and when an issue, automation or pull request is opened (a pull request, which costs three calls of `gh`, after 30 seconds).
+- **Repeat:** open an issue and have an agent comment on it with `issue_comment`.
+- **Test:** "comments that came since are loaded, and a load that failed is tried again", "a pull request opened again later is asked about again", "a pull request that an agent opens is listed without Refresh" and "the runs of the open automation follow the hub" in `app/ui/pages/carry_tests.blood`.
+- **Status:** 047298c, and 4fefe12 for a pull request opened again
+
+### 125. A new automation can be overwritten with another one
+- **Where:** `internal/ui/pages/automations.go:775`: `EditingID.Set(created.ID)`.
+- **What happens:** the answer to Save Automation makes the editor that of the new automation, whatever it shows by then. If another automation was opened meanwhile, its fields stand there, and the next Save writes them over the new one.
+- **Fix:** only when the editor still shows the one that was sent.
+- **Repeat:** with a slow hub, save a new automation and click another one in the list at once; then press Save Automation.
+- **Test:** "a new automation that is slow to come doesn't take over the editor" in `app/ui/pages/carry_tests.blood`.
+- **Status:** 7eec28a
+
+### 126. Saving an automation undoes Pause, and does nothing for one that is gone
+- **Where:** `toggleAutomation` (`internal/ui/pages/automations.go:816`) and `saveAutomationDraft` (`:782`).
+- **What happens:** Pause in the list leaves the open editor's switch on, so its next Save turns the schedule on again. For an automation that was deleted meanwhile, by an agent or in another window, Save finds nothing, says nothing and keeps nothing.
+- **Fix:** Pause and Enable set the editor's switch too. Say that the automation is gone, and let Save make a new one of what is written.
+- **Repeat:** open an automation that is on, press Pause in its row, change the prompt, save.
+- **Test:** "Pause in the list holds when the open editor is saved, and one deleted elsewhere can be saved anew" in `app/ui/pages/carry_tests.blood`.
+- **Status:** 7eec28a
+
+### 127. A link to an issue or automation doesn't lead there again
+- **Where:** `internal/ui/pages/issues.go:258` (`LastRouteID`), `:739` and `:989` (opening one from the list or board); `Navigate` at `internal/ui/state/routes.go:421`.
+- **What happens:** a link or the palette takes a tab to `NOVA-12`. Another issue opened from the list shows in the panel, but the tab is still `NOVA-12`: the title says so, and a link to `NOVA-12` does nothing.
+- **Fix:** in such a tab, opening an issue goes to that issue's own place, and closing an automation back to the list, as closing an issue does.
+- **Repeat:** jump to an issue with ⌘K, click another one, and jump to the first again.
+- **Test:** "a link leads to its issue again after another was opened, and to its automation after it was closed" in `app/ui/pages/carry_tests.blood`.
+- **Status:** 7d5a0fc for issues, 7eec28a for automations
+
+### 128. Threads disappear with their folder, and filters outlive what they filter by
+- **Where:** `renderThreadsDirByFolder` at `internal/ui/pages/threads.go:695`; the filters at `:91` and `issues.go:287`, of which only the project's and the state's are cleared; `ResetForHubSwitch` at `internal/ui/state/hubs.go:158`, which leaves the pages alone.
+- **What happens:** after a folder is deleted, the hub reports only the folder, and its threads keep the old one until the threads are loaded again. Meanwhile they are missing from Threads by folder, and their rows show the folder's ID. A filter by a folder, tag or label that is gone, or by a provider of the hub one has left, hides everything and shows an ID.
+- **Fix:** such threads are "Unfiled", as those of a removed project are "Scratch". A filter goes with what it filters by, and all of them with the hub.
+- **Repeat:** Threads, Folders; delete a folder with threads in the sidebar.
+- **Test:** "threads of a folder that is gone are unfiled, and a filter goes with its folder or tag" and "another hub has none of the filters, choices and words of the last one" in `app/ui/pages/carry_tests.blood`.
+- **Status:** d4611f7, 047298c
+
+### 129. What was just made can be in the list twice
+- **Where:** `internal/ui/pages/issues.go:1576` and `automations.go:774`, which put the answer in front of the list without looking.
+- **What happens:** the hub also reports the new issue or automation, and the list is read again. If that comes before the answer, it is there twice until the next change.
+- **Fix:** replace one with the same ID.
+- **Test:** "what was just made is in the list once, whoever told of it first" in `app/ui/pages/carry_tests.blood`.
+- **Status:** 7d5a0fc for issues, 7eec28a for automations
+
+### 170. New Issue is always for the first project
+- **Where:** `internal/ui/pages/issues.go:1554`: `st.Projects[0].ID`.
+- **What happens:** the dialog doesn't say or ask which project the issue is for, and an issue can't be moved later. The code (`NOVA-12`) comes from the project. The same as 44 for pull requests.
+- **Fix:** choose the project in the dialog, with the first one chosen until then. That is a new control, so the user decides.
+- **Status:** open, also in the port (`.Create` in `app/ui/pages/issues.blood`)
+
+### 171. Edits of a description or an automation are lost by opening another
+- **Where:** `internal/ui/pages/issues.go:741` and `:991` (`EditingDesc.Set(false)`); `loadAutomationDraft` at `automations.go:709`.
+- **What happens:** a click on another issue drops the description that is being written, and a click on another automation, New Automation or the editor's close button drops what was changed there. Nothing asks.
+- **Fix:** for an issue, keep the text and show the editor again when the issue comes back; Cancel is there to drop it. An automation's editor has no Cancel, so keeping its edits needs a way to drop them, or a question: the user decides.
+- **Repeat:** press Edit in an issue, write, click another issue and come back.
+- **Test:** "a description that is being written waits while another issue is open" in `app/ui/pages/carry_tests.blood`.
+- **Status:** 7d5a0fc for issues; automations: the user decides
+
+### 172. Refresh diff says nothing when it fails
+- **Where:** `internal/ui/pages/pulls.go:371`: `DiffError` shows only where there are no files.
+- **What happens:** the old diff stays, and looks like the newest.
+- **Fix:** say it in a toast.
+- **Repeat:** open a diff, cut the network, press Refresh diff.
+- **Test:** "a diff that can't be refreshed says so, and stays" in `app/ui/pages/carry_tests.blood`.
+- **Status:** 4fefe12
