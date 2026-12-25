@@ -500,3 +500,11 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Repeat:** open a file, press Option+Command+F, type a word, press Tab.
 - **Test:** none of its own; in the port only the text itself hears the editor's keys, and the walk through the gallery's scene 150 goes on to the bar's buttons.
 - **Status:** not in the port
+
+### 56. A picture on the web is cropped in its file tab
+- **Where:** `renderBinaryOrMediaFile` in `internal/ui/panes/files.go:1339`, which asks `netimage.Image` for `Fit: ui.Contain`. It is the only place that uses `netimage`. The cause is in MyGo's `ui/netimage/netimage.go`: `ui.Contain` is 0, and `Image` takes 0 for "not set", which means `Cover`.
+- **What happens:** the picture fills the pane and loses what sticks out: one of 600 by 200 in a pane of 410 by 614 shows the middle fifth of its width. A picture from the disk shows whole in the same pane.
+- **Fix:** in MyGo, tell "not set" from `Contain`. Until then `Fit: ui.ScaleDown`, which shows a large picture whole and doesn't enlarge a small one.
+- **Repeat:** open a file tab on the address of a wide PNG.
+- **Test:** the gallery's scene 154, `pane-file-web`.
+- **Status:** 65ca347
