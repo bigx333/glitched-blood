@@ -196,7 +196,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Status:** f67f974
 
 ### 23. Several calls of the pages say nothing when they fail
-- **Where:** `runRPC(…, nil)` in `internal/ui/pages`: restoring, forgetting and saving memory (`memory.go:326`, `:340`, `:364`), a skill's switch (`explore.go:505`), deleting an MCP server (`explore.go:1288`), saving, pausing and deleting an automation (`automations.go:807`, `:823`, `:604`), marking a pull request's file as viewed (`pulls.go:1335`, `:1397`), moving an issue and changing its priority, labels or description (`issues.go:504`, `:1035`, `:1158`, `:1194`, `:1241`), and on the Threads page marking as read, settling, archiving, tagging, filing and deleting (`threads.go:105`).
+- **Where:** `runRPC(…, nil)` in `internal/ui/pages`: restoring, forgetting and saving memory (`memory.go:326`, `:340`, `:364`), a skill's switch (`explore.go:505`), deleting an MCP server (`explore.go:1288`), saving, pausing and deleting an automation (`automations.go:807`, `:823`, `:604`), marking a pull request's file as viewed (`pulls.go:1335`, `:1397`), moving an issue and changing its priority, labels or description (`issues.go:504`, `:1035`, `:1158`, `:1194`, `:1241`), and on the Threads page marking as read, settling, archiving, tagging, filing and deleting (`threads.go:519` to `:660`).
 - **What happens:** the page shows the change and, for memory and automations, "Memory saved" or "Automation saved" at once. When the hub refuses or is gone, nothing corrects it until the next load.
 - **Fix:** take the change back and show the error in the callback.
 - **Repeat:** Stop the daemon with the Memory page open and press Save: "Memory saved".
