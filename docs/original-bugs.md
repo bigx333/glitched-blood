@@ -492,3 +492,11 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Repeat:** Cmd+K, type "Fix README.md in API", Return.
 - **Test:** "words typed in the palette start a thread as they were typed, without the filters" in `app/ui/shell/shell_tests.blood`.
 - **Status:** 7cabf9b
+
+### 55. Tab in an editor's find bar types into the file
+- **Where:** MyGo's `ui/editor/keymap.go`: the find bar's field lets Tab through, and the editor around it takes it as its own key.
+- **What happens:** with the find bar open in a file tab, Tab stays in the field and puts a tab, or replaces the selection with one, at the caret in the file. The file is modified, out of sight if the caret is. Neither the field for the replacement nor the bar's buttons can be reached with Tab.
+- **Fix:** keep Tab and Shift+Tab in the bar, and go through its fields and buttons.
+- **Repeat:** open a file, press Option+Command+F, type a word, press Tab.
+- **Test:** none of its own; in the port only the text itself hears the editor's keys, and the walk through the gallery's scene 150 goes on to the bar's buttons.
+- **Status:** not in the port
