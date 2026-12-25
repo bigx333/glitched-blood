@@ -7,30 +7,42 @@ for fixing them in the original later. Paths are the original's, unless they sta
 Whoever fixes one here fills in the commit, checks the cause and the suggested fix against what they
 learned, and names the test that shows it. New finds go at the end, with the same details.
 
+**Scenario** names the conformance scenario that shows the bug: its golden in `conformance/golden/` has the
+original's answers, and `conformance/deliberate.json` what the port answers instead.
+
 ## Security
 
 ### 1. An agent can get full access through an automation
 - **Where:** `internal/daemon/server/handlers_features.go:242` (create), `:266` (update), `:343` (trigger); `internal/protocol/methods.go:409` lets agents call all three.
 - **What happens:** nothing compares the automation's permission mode with the caller's. An agent that must ask before it acts can create an automation with `full_access` and trigger it.
 - **Fix:** for a call with an agent's token, refuse a mode above that of the agent's own thread, when creating, changing and triggering. `tools_multihost.go:613` has the order of the modes. The user's own calls stay as they are.
+- **Repeat:** With an agent's token: `automation.create` with `"permissionMode":"full_access"`, then `automation.trigger` with its ID. The run's thread has `full_access`. The MCP tools `automation_create`, `automation_update` and `automation_trigger` do the same from a `supervised` thread.
+- **Scenario:** `bugs/01-automation-mode` in `conformance/`
 - **Status:** open
 
 ### 2. Looking at a repository's status can run a program from it
 - **Where:** `internal/daemon/runtime/git/repo.go:193`, and every other `status` through `runner.go:172` (`worktree.go:313` and `:628`, `snapshot.go:333`, `rift.go:231`, `pr_autopilot.go:849`).
 - **What happens:** git runs the command in `core.fsmonitor` of the repository's own config. A folder from elsewhere (an archive, a shared disk; not a plain clone) runs its program as soon as Nova shows it.
 - **Fix:** pass `-c core.fsmonitor=false` to every git command Nova runs for itself, in `runner.go`. Look at other settings that name programs too (`core.hooksPath`, `diff.external`, `*.textconv`, `filter.*`, `core.sshCommand`, `gpg.program`) and decide for each.
+- **Repeat:** `git config core.fsmonitor /path/to/script` in a repository, then `project.inspectDir` or `git.status` on it: the script runs.
+  Seen to run as well: `filter.*.clean` on status and diff; `filter.*` and the `post-checkout` hook when a thread gets a worktree; the commit hooks on `git.commit`; `core.sshCommand` on `git.push`. Not run by any of these: `diff.external`, `*.textconv`, `gpg.program`.
+- **Scenario:** `bugs/02-repository-programs` in `conformance/`
 - **Status:** open
 
 ### 3. An agent can read files outside its project
-- **Where:** `internal/daemon/server/handlers_workspace.go:600` (`search.content`), `:489` (`fs.read`), `:473` (`fs.list`); `search.files` takes a root in the same way.
-- **What happens:** the root folder comes from the caller. With an agent's token any folder the user can read is searched or read, such as `~/.ssh`, also by an agent that has to ask before it runs commands.
+- **Where:** `internal/daemon/server/handlers_workspace.go:600` (`search.content`); `search.files` takes a root in the same way. `fs.read` (`:489`) and `fs.list` (`:473`) do too, but an agent's token can't call them: they answer `forbidden`.
+- **What happens:** the root folder comes from the caller. With an agent's token any folder the user can read is searched, such as `~/.ssh`, also by an agent that has to ask before it runs commands.
 - **Fix:** for a call with an agent's token, allow only roots inside the thread's workspace, its Drives and its scratch folder, after resolving links.
+- **Repeat:** With an agent's token: `search.content` with `"rootPath"` set to a folder outside every project, or to a link inside the project that leads there. The matching lines come back; `search.files` gives the names.
+- **Scenario:** `bugs/03-agent-reads-outside` in `conformance/`
 - **Status:** open
 
 ### 4. A repository's address can be an option for git
 - **Where:** `internal/daemon/server/handlers_threads.go:322`; `skills/registry.go:391` does it right.
 - **What happens:** `project.clone` puts the address and the branch after `clone` without `--`, so an address such as `--upload-pack=…` is read as an option.
 - **Fix:** `"--"` before the address, and refuse an address or a branch that starts with `-`.
+- **Repeat:** `project.clone` with `"remoteUrl":"--upload-pack=touch x"`. Git takes the target folder for the repository and says that it doesn't exist. A branch that starts with `-` is only looked up as a branch.
+- **Scenario:** `bugs/04-address-as-option` in `conformance/`
 - **Status:** open
 
 ## Command line and daemon
@@ -39,12 +51,16 @@ learned, and names the test that shows it. New finds go at the end, with the sam
 - **Where:** `cmd/nova/cli.go:175`, `cmd/novad/main.go:184`; `ReadRemoteTokenWithEnv` in `internal/daemon/lifecycle/tokens.go:308`.
 - **What happens:** `--remote-token-file` with a wrong path starts the daemon without remote access and says nothing, because "file not found" is treated like "nothing configured".
 - **Fix:** ignore `ErrNotExist` only when no file was named.
+- **Repeat:** `novad daemon --remote-token-file /no/such/file`: it starts and listens. An empty file is refused, and a variable that isn't set is no error, which is right.
+- **Scenario:** `bugs/05-missing-token-file` in `conformance/`
 - **Status:** open
 
 ### 6. Stopping the daemon can kill another program, or cut its shutdown short
 - **Where:** `Stop` at `internal/daemon/lifecycle/manager.go:473`, `resolveTargetPID` at `:750`.
-- **What happens:** (a) when nobody holds the lock, the PID comes from an old `daemon.json`. That number may belong to another program by now, which gets SIGTERM and then SIGKILL. (b) A daemon still shutting down in an orderly way is killed after 5 seconds.
+- **What happens:** (a) when nobody holds the lock, the PID comes from an old `daemon.json`. That number may belong to another program by now, which gets SIGTERM and then SIGKILL. (b) A daemon still shutting down in an orderly way is killed. `stop` first asks for it with `POST /api/shutdown`, whose `OnShutdown` calls `stopSignals()` (`cmd/novad/main.go:262`, `cmd/nova/cli.go:225`). So the SIGTERM that `stop` sends next is no longer caught and ends the daemon at once. A daemon that does catch it gets SIGKILL after 5 seconds, though it allows itself 10.
 - **Fix:** (a) use a PID only while the daemon's lock is held, or after checking that it is a Nova daemon with this data folder. (b) Wait longer while it answers that it is shutting down.
+- **Repeat:** (a) Kill a daemon with SIGKILL, put the PID of a program of your own (`sleep 60`) into its `daemon.json`, then `novad stop`: the program gets SIGTERM. (b) Start an upload to `/api/attachments` that never ends, then `novad stop`: the daemon dies of the signal and leaves `daemon.json` behind.
+- **Scenario:** `bugs/06-stop-a-stranger` and `bugs/06-stop-too-soon` in `conformance/`
 - **Status:** open
 
 ## Threads
@@ -53,26 +69,36 @@ learned, and names the test that shows it. New finds go at the end, with the sam
 - **Where:** `MethodRequestResolve` at `internal/daemon/server/handlers_threads.go:2414`.
 - **What happens:** the answer to a clarify card wakes the thread after `RespondRequest`, also when the request had been answered before. Two answers (a double click, two devices) can send the answer twice.
 - **Fix:** let `RespondRequest` tell whether this call was the one that answered, and wake the thread only then.
+- **Repeat:** `request.create` with kind `clarify`, then `request.resolve` twice with the same answer: the thread gets the answer twice and runs two turns. A third call with another answer changes the stored one and starts a third turn.
+- **Scenario:** `bugs/07-answered-twice` in `conformance/`
 - **Status:** open
 
 ### 8. Repeating `message.send` returns the wrong message
 - **Where:** `message.send` with a command ID that was used before.
 - **What happens:** it returns the assistant's message instead of the user's.
+- **Repeat:** Send the same frame twice: `{"id":1,"method":"message.send","commandId":"c1","params":{…}}`. The second answer holds the thread's last message: the assistant's, after a restart even one of a later turn, and for a queued message the turn that runs instead of the queued entry. Nothing runs twice.
+- **Scenario:** `bugs/08-repeated-send` in `conformance/`
 - **Status:** open
 
 ### 9. Repeating `message.edit` edits again
 - **Where:** `message.edit` with a command ID that was used before.
-- **What happens:** the ID isn't recognised, so a request sent again after a broken connection makes another version and starts another turn.
+- **What happens:** `EditMessage` (`internal/daemon/orchestrator/engine.go:2039`) saves the new version before anything looks at the ID. The send inside it then recognises the ID and starts no turn. So a request sent again after a broken connection makes another version, which hides the answer to the first and never gets one itself.
+- **Repeat:** `message.edit` twice with the same `commandId`.
+- **Scenario:** `bugs/09-repeated-edit` in `conformance/`
 - **Status:** open
 
 ### 10. Moving a thread with a worktree fails when the branch is new to the other machine
 - **Where:** `thread.moveHost` in worktree mode.
 - **What happens:** it fails when the branch doesn't exist on the target.
+- **Repeat:** Two paired daemons with clones of one repository. A thread in a worktree on one, then `thread.moveHost` with `"worktreeMode":"worktree"`: `git worktree add -b B -- PATH B` fails with "invalid reference", since the thread's own branch B is passed as the base (`internal/daemon/hosts/handoff.go:275`).
+- **Scenario:** `bugs/10-move-new-branch` in `conformance/`
 - **Status:** open
 
 ### 11. Moving a thread doesn't stop its turn when asked to
 - **Where:** `thread.moveHost` with `forceStop` on a thread of this machine.
 - **What happens:** the turn goes on running here while the thread moves.
+- **Repeat:** Start a turn that takes long, then `thread.moveHost` with `"forceStop":true`: `thread.get` on the source still says `working`. Only a thread of another host is stopped (`internal/daemon/hosts/handoff.go:88`).
+- **Scenario:** `bugs/11-forced-move` in `conformance/`
 - **Status:** fixed from the start in the port; commit to be named
 
 ## Other calls
@@ -80,16 +106,22 @@ learned, and names the test that shows it. New finds go at the end, with the sam
 ### 12. `git.push` fails on a new branch
 - **Where:** `git.push` with `setUpstream` but no branch.
 - **What happens:** it fails instead of pushing the current branch.
+- **Repeat:** On a new branch: `git.push` with `"setUpstream":true` and no branch. It runs `git push -u -- origin` (`Push` in `internal/daemon/runtime/git/repo.go`), which git refuses without a branch name.
+- **Scenario:** `bugs/12-push-new-branch` in `conformance/`
 - **Status:** open
 
 ### 13. A required credential can be empty
 - **Where:** submitting a credential request.
 - **What happens:** an empty value is accepted for a field that is required.
+- **Repeat:** `request.create` with kind `env_request` and a field with `"required":true`, then `request.resolve` with `"envValues":{}`, with an empty text or with blanks: all three resolve it.
+- **Scenario:** `bugs/13-empty-credential` in `conformance/`
 - **Status:** open
 
 ### 14. A new automation may come back without its next run
 - **Where:** `internal/daemon/server/handlers_features.go:253`, `Reload` and then `GetAutomation`.
 - **What happens:** just after the daemon's start the answer can lack the time of the next run.
+- **Repeat:** Create an automation in the first milliseconds after the start: the server answers before `s.scheduler.Start` (`internal/daemon/server/server.go:815`), and `Reload` does nothing until then. The preferences are read in between, so a very long text in them makes the gap wide enough to hit every time.
+- **Scenario:** `bugs/14-next-run-missing` in `conformance/`
 - **Status:** open
 
 ## App
@@ -104,6 +136,8 @@ learned, and names the test that shows it. New finds go at the end, with the sam
 - **Where:** `LabelIDs` in `IssueUpdateParams`, `internal/protocol/methods.go:1485`; `linkedThreadIds` and `linkedPrUrls` beside it are the same.
 - **What happens:** `omitempty` leaves an empty list out of the request, so the hub keeps the label.
 - **Fix:** a pointer to the list, or a type that tells "not given" from "empty".
+- **Repeat:** The MCP tool `issue_update` with `"labelIds":[]`: the label stays. The same call as plain JSON over RPC removes it, so only Go clients are affected.
+- **Scenario:** `bugs/16-last-label` in `conformance/`
 - **Status:** open
 
 ### 17. A shell that ended always says "Exited (0)"
