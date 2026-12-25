@@ -1296,6 +1296,20 @@ Seen in the port, which had copied 221 and 222, and read in the original's code;
 - **Test:** `app/orchestrator/request_ids_tests.blood`; `bugs/223-same-number-codex`, `-claude` and `-antigravity` in `conformance`.
 - **Status:** fixed in `app/orchestrator`; the drivers still report the agent's own name
 
+### 224. Every thread keeps its agent's process
+- **Where:** a session ends only in `StopThread` with `Teardown`, that is when its thread is archived or deleted, and with the daemon (`internal/daemon/orchestrator/engine.go`).
+- **What happens:** each thread one has written in has a Claude Code, Codex or Antigravity process that waits, for days if the daemon runs that long. In the long day of `tools/control/day.py`, 44 agents were waiting after three rounds, none of which had anything to do. How much memory a real CLI holds wasn't measured; the fakes hold next to none.
+- **Fix:** the user decides: end a session that has rested for some time. The next message resumes it, as after a restart of the daemon, but takes the CLI's start longer.
+- **Repeat:** write in ten threads and look at the processes below the daemon.
+- **Status:** open, for the user to decide; the port does the same
+
+### 225. Home's ribbon moves behind other windows
+- **Where:** `Wave` in `internal/ui/theme/wave.go:135` asks for 30 frames a second whenever it is there. The light around the composer (`workingGlow` in `glitched.go:130`) asks `WindowActive` first.
+- **What happens:** an app left on Home goes on drawing while one works in another. In the port, off the screen, that took about 8 % of a core, and 2 % in a thread at rest. How much of it falls away when the window is covered wasn't measured.
+- **Fix:** let it rest in a window that isn't in front, as the light does.
+- **Repeat:** leave the app on Home, work in another and watch its CPU.
+- **Status:** open; the port does the same
+
 ## Found by reading the composer line by line
 
 Read in the original's code. The tests showed 160 to 166, 168 and 169 in the port, which had copied them; none was tried in the original's running app.
