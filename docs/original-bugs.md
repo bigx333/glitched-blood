@@ -285,3 +285,15 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Fix:** don't write the extra line when the paragraph is empty and the next one is a quote. Reading then gives the same paragraphs back.
 - **Test:** "quotes go after the draft, each on its own" in `app/ui/composer/submit_tests.blood` holds what happens now.
 - **Status:** open
+
+### 36. Drive, memory and MCP Servers lose things without asking
+- **Where:** `internal/ui/pages/drive.go:1296` (restoring a version), `:970` (Delete), `:1189` (New File), `:583` (Upload), `:1166` and `:1208` (the dialogs); `internal/ui/pages/explore.go:1285` (deleting an MCP server).
+- **What happens:** nothing asks before any of these, and the port does the same:
+  - Restoring a version drops the unsaved edits in the files of that volume. They are nowhere else.
+  - Deleting a file drops its unsaved edits. The file itself stays in the volume's history.
+  - New File and Upload write over a file of the same name. The old text stays in the history, but nothing says that there was one. Every upload goes to `uploads/` under its own name, so a second `notes.txt` replaces the first.
+  - Deleting an MCP server is final: its command, address, headers and variables are gone.
+  - Escape, Cancel or a click beside a dialog drops what was typed in it, such as the text of a new file.
+- **Fix:** the user decides, since each needs a new question or something else new on the page. Possible without a question: keep unsaved edits as drafts when a version is restored, give an upload a free name (`notes-2.txt`), keep a dialog's text until it is opened again. A question fits a file that is already there, and an MCP server.
+- **Repeat:** in Drive, change a file without saving, and restore an older version in the history: the change is gone.
+- **Status:** the user decides
