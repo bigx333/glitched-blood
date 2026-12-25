@@ -185,7 +185,7 @@ def the_editor_follows_the_caret(j):
     j.ui.press("~long.txt")
     j.shows("line 0")
     j.ui.settle()
-    try_editor(j, [n for n in j.ui.tree().nodes if n.label == "long.txt" and n.h > 200][-1])
+    try_editor(j, next(n for n in j.ui.tree().find("field:Code editor") if n.h > 200))
 
 
 @journey("Panes")
