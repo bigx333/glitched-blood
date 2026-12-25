@@ -112,3 +112,24 @@ def menus_of_a_chat_by_keyboard(j):
     t = j.thread("One")
     j.turn(t["id"])
     for name in ("Open pane tab", "Model: ", "Context ", "Workspace ", "Branch "): open_and_leave(j, name)
+
+
+@journey("Menu bar and shortcuts", daemons=("ours",))
+def writing_goes_on_after_a_right_click(j):
+    """Only the primary button moves the focus, so the menu at the pointer gives it back to the composer."""
+    w = j.ui
+    text = lambda: next(n.value for n in w.settle().nodes if n.label.startswith("Ask anything"))
+    t = j.thread("Hello")
+    j.turn(t["id"])
+    w.press(j.COMPOSER)
+    w.type("one")
+    message = next(n for n in w.settle().nodes if "Echo: Hello" in n.label)
+    row = next(n for n in w.tree().find("button:~Hello") if n.x < 240 and n.y > 300)
+    for what, x, y, more in (("a message", message.x + 20, message.y + message.h / 2, " two"), ("a thread", *row.middle, " three")):
+        before, had = text(), len(w.tree().nodes)
+        w.click(x, y, button=1)
+        j.until(f"a right click on {what} opens its menu", lambda: len(w.settle().nodes) > had, limit=2.0)
+        w.key("Escape")
+        j.until("Escape closes it", lambda: len(w.settle().nodes) <= had, limit=2.0)
+        w.type(more)
+        j.equal(f"and one writes on after the menu of {what}", text(), before + more)
