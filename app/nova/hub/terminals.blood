@@ -1,0 +1,312 @@
+/// Terminals of the connected hub. Each has two threads: one passes its output to the window, one what is
+/// typed to the hub, so that neither waits for the other.
+namespace nova.hub
+
+/// The most that goes to the window at once.
+priv const OUTPUT_MAX: u64 = 262_144
+/// How long to look for more output that has already arrived.
+priv const GATHER_MS: u64 = 1
+/// The daemon stops at 64 KiB nobody acknowledged. The original acknowledges every fourth chunk, and as a
+/// chunk can have 16 KiB, a flood of output leaves both waiting for each other.
+priv const ACK_BATCH: u64 = 1
+/// The most the daemon takes in one write
+priv const INPUT_MAX: u64 = 65_536
+priv const WRITE_MS: u64 = 10_000
+priv const CREATE_MS: u64 = 30_000
+
+priv struct Term {
+    id: u64,
+    client: nova.rpc.Client,
+    session: str,
+    /// Tells this viewer from others, for the daemon
+    viewer: str,
+    inputs: std.sync.Channel<nova.ui.backend.TerminalInput>,
+    /// Holds one when the window is ready for news
+    takes: std.sync.Channel<u8>,
+    /// The window let go of it.
+    closed: std.sync.Atomic<bool>,
+    /// Set once either thread is done, so that the other ends too
+    over: std.sync.WaitFlag,
+}
+
+/// A terminal to run. Only the thread that reads has the stream.
+priv linear struct Fresh { term: std.sync.Shared<Term>, conn: nova.rpc.TerminalConn }
+
+/// The terminals there are, and those waiting for [[run_terminals]].
+priv struct Terms {
+    last_id: std.sync.Atomic<u64>,
+    all: std.sync.Mutex<Vec<std.sync.Shared<Term>>>,
+    fresh: std.sync.Channel<Fresh>,
+    /// One for each in `fresh`
+    bell: std.sync.Channel<u8>,
+}
+
+priv fn terms_new() -> Terms {
+    Terms { last_id: std.sync.Atomic.new<u64>(0), all: std.sync.Mutex.new<Vec<std.sync.Shared<Term>>>(Vec.new_linear<std.sync.Shared<Term>>()), fresh: std.sync.Channel.unbounded<Fresh>(), bell: std.sync.Channel.unbounded<u8>() }
+}
+
+priv fn terms_release(move t: Terms) {
+    let Terms { last_id: _, all, fresh, bell } = move t
+    std.sync.Channel.release(move bell)
+    for x in move std.sync.Mutex.into_inner(move all) { term_release(move x) }
+    std.sync.Channel.close_drain(move fresh) { move f => fresh_release(move f) }
+}
+
+priv fn fresh_release(move f: Fresh) {
+    let Fresh { term, conn } = move f
+    nova.rpc.TerminalConn.close(move conn)
+    term_release(move term)
+}
+
+priv fn term_release(move t: std.sync.Shared<Term>) {
+    std.sync.Shared.release_with<Term>(move t) { move t =>
+        let Term { id: _, client, session: _, viewer: _, inputs, takes, closed: _, over } = move t
+        client.release()
+        std.sync.Channel.release(move inputs)
+        std.sync.Channel.release(move takes)
+        over.close()
+    }
+}
+
+/// Goes back to the shell `at` names, or starts one there.
+priv fn open_terminal(c: Core, hub: u64, at: nova.ui.backend.TerminalPlace) -> nova.ui.backend.TerminalOpened needs { std.sys.Random } fails { nova.ui.backend.CallError } {
+    let s = session_for(c, hub)?
+    let r = s.with { x => try attach_or_create(c, x, at) }
+    session_release(move s)
+    match r { .Ok(o) => o.clone(), .Err(e) => fail e }
+}
+
+priv fn attach_or_create(c: Core, s: Session, at: nova.ui.backend.TerminalPlace) -> nova.ui.backend.TerminalOpened needs { std.sys.Random } fails { nova.ui.backend.CallError } {
+    let known = trim(at.session)
+    if known != "" && !is_gone(s, known, at.host_id) && (try attach(c, s, known, at)) is .Ok(o) { return o.clone() }
+    let p = nova.protocol.TerminalCreateParams { host_id: at.host_id.clone(), thread_id: at.thread_id.clone(), cwd: at.root.clone(), cols: at.cols, rows: at.rows }
+    let made = nova.client.terminal_create(s.client, p, CREATE_MS) catch { e => fail lost("create terminal session: $e") }
+    attach(c, s, made.id, at)?
+}
+
+/// Whether the shell has ended. Attaching to one succeeds and only ends at once, so ask before.
+priv fn is_gone(s: Session, id: str, host_id: str) -> bool {
+    let p = nova.protocol.TerminalListParams { host_id: host_id.clone() }
+    match try nova.client.terminal_list(s.client, p, WRITE_MS) {
+        .Ok(l) => !l.sessions.items.any({ t => t.id == id && t.running }),
+        .Err(_) => false,
+    }
+}
+
+priv fn attach(c: Core, s: Session, session: str, at: nova.ui.backend.TerminalPlace) -> nova.ui.backend.TerminalOpened needs { std.sys.Random } fails { nova.ui.backend.CallError } {
+    let viewer = std.enc.hex_str(std.sys.Random.bytes(16) ?? [])
+    let conn = nova.rpc.TerminalConn.open(s.client, nova.rpc.TerminalOptions { terminal_id: session.clone(), client_id: viewer.clone(), ack_batch: ACK_BATCH }) catch { e => fail lost("attach terminal $session: $e") }
+    let id = c.terms.last_id.fetch_add(1, .Relaxed) + 1
+    let t = std.sync.Shared.new<Term>(Term {
+        id,
+        client: s.client.share(),
+        session: session.clone(),
+        viewer,
+        inputs: std.sync.Channel.unbounded<nova.ui.backend.TerminalInput>(),
+        takes: std.sync.Channel.new<u8>(1),
+        closed: std.sync.Atomic.new(false),
+        over: std.sync.WaitFlag.new(),
+    })
+    // The size goes separately. Given on attaching, the daemon would count it for a viewer of a name of its
+    // own, and ignore every later size, which comes under ours. The original's shells stay at 120 by 32.
+    t.with { x => { let _ = x.inputs.try_send(.Size { cols: at.cols, rows: at.rows }) } }
+    let mine = t.share()
+    c.terms.all.with { mut all => all.push_linear(move mine) }
+    match move c.terms.fresh.try_send(Fresh { term: move t, conn: move conn }) {
+        .Ok(_) => {
+            let _ = c.terms.bell.try_send(1)
+            nova.ui.backend.TerminalOpened { id, session: session.clone() }
+        },
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            fresh_release(move item)
+            forget(c, id)
+            fail lost("the app is closing")
+        },
+    }
+}
+
+/// The terminal `id`, unless it has ended or never was.
+priv fn find_term(c: Core, id: u64) -> Option<std.sync.Shared<Term>> {
+    c.terms.all.with { mut all =>
+        for t in all { if t.with({ x => x.id }) == id { return .Some(t.share()) } }
+        .None
+    }
+}
+
+priv fn take_term(mut all: Vec<std.sync.Shared<Term>>, id: u64) -> Option<std.sync.Shared<Term>> {
+    for i in 0..all.len() { if all[i].with({ x => x.id }) == id { return all.try_remove(i) } }
+    .None
+}
+
+/// Drops the terminal from the list; its threads keep what they still need.
+priv fn forget(c: Core, id: u64) {
+    let gone = c.terms.all.with { mut all => take_term(mut all, id) }
+    if move gone is .Some(t) { term_release(move t) }
+}
+
+priv fn tell_term(c: Core, id: u64, input: nova.ui.backend.TerminalInput) {
+    if move find_term(c, id) is .Some(t) {
+        t.with { x => { let _ = x.inputs.try_send(input.clone()) } }
+        term_release(move t)
+    }
+}
+
+priv fn took_term(c: Core, id: u64) {
+    if move find_term(c, id) is .Some(t) {
+        t.with { x => { let _ = x.takes.try_send(1) } }
+        term_release(move t)
+    }
+}
+
+priv fn close_term(c: Core, id: u64) {
+    if move find_term(c, id) is .Some(t) {
+        t.with { x =>
+            x.closed.store(true, .Release)
+            // What is in it still goes out.
+            x.inputs.close()
+            x.takes.close()
+        }
+        term_release(move t)
+    }
+    forget(c, id)
+}
+
+/// Lets go of all, as the app quits.
+priv fn close_terms(c: Core) {
+    let ids = c.terms.all.with { mut all => [t.with({ x => x.id }) for t in all] }
+    for id in ids { close_term(c, id) }
+}
+
+/// Runs the terminals until the manager closes.
+priv fn run_terminals(c: Core) needs { Audience, std.tasks.Tasks } {
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while (try c.terms.bell.recv()) is .Ok(_) { running.push_linear(fork { run_next(c) }) }
+        for t in move running { t.join_ok() }
+    }
+}
+
+/// Takes a terminal over from [[attach]]. A fork can't be handed what must be closed, so it fetches it.
+priv fn run_next(c: Core) needs { Audience, std.tasks.Tasks } {
+    if move c.terms.fresh.try_recv() is .Ok(f) { run_terminal(c, move f) }
+}
+
+/// Runs one until it ends or is closed, and tells the window how it ended.
+priv fn run_terminal(c: Core, move f: Fresh) needs { Audience, std.tasks.Tasks } {
+    let Fresh { term, conn } = move f
+    let id = term.with { t => t.id }
+    run_term(term, move conn)
+    term_release(move term)
+    forget(c, id)
+}
+
+/// What the two threads of a terminal tell each other.
+priv struct Ending {
+    problem: std.sync.Mutex<str>,
+    code: std.sync.Atomic<i64>,
+    /// The window waits for news, but the reader has none.
+    owes: std.sync.Atomic<bool>,
+}
+
+priv fn run_term(term: std.sync.Shared<Term>, move conn: nova.rpc.TerminalConn) needs { Audience, std.tasks.Tasks } {
+    let end = Ending { problem: std.sync.Mutex.new<str>(""), code: std.sync.Atomic.new<i64>(0), owes: std.sync.Atomic.new(false) }
+    scope {
+        let all = std.tasks.scope_token()
+        let writer = fork {
+            write_shared(term, end)
+            all.cancel()
+        }
+        read_shared(term, conn, end)
+        all.cancel()
+        writer.join_ok()
+    }
+    nova.rpc.TerminalConn.close(move conn)
+    let Ending { problem, code, owes } = move end
+    let error = std.sync.Mutex.into_inner(move problem)
+    let exit_code = code.load(.Acquire)
+    let is_owed = owes.load(.Acquire)
+    term.with { t => tell_end(t, exit_code, error, is_owed) }
+}
+
+priv fn read_shared(term: std.sync.Shared<Term>, conn: nova.rpc.TerminalConn, end: Ending) needs { Audience } { term.with { t => read_term(t, conn, end) } }
+priv fn write_shared(term: std.sync.Shared<Term>, end: Ending) { term.with { t => write_term(t, end) } }
+
+priv fn tell_end(t: Term, code: i64, error: str, owes: bool) needs { Audience } {
+    if t.closed.load(.Acquire) { return }
+    if !owes && (try t.takes.recv()) is .Err(_) { return }
+    Audience.terminal(.Ended { id: t.id, code, error: error.clone() })
+}
+
+/// Keeps why the connection broke. Once the other thread is done, a failure only says that this one was
+/// told to stop.
+priv fn note_problem(t: Term, end: Ending, e: nova.rpc.ClientError) {
+    if t.over.is_set() { return }
+    end.problem.with { mut p => if p == "" { p = "$e" } }
+}
+
+/// Passes output on, as much as there is each time the window is ready.
+priv fn read_term(t: Term, conn: nova.rpc.TerminalConn, end: Ending) needs { Audience } {
+    while (try t.takes.recv()) is .Ok(_) {
+        end.owes.store(true, .Release)
+        let bytes: Vec<u8> = match try conn.read(0) {
+            .Ok(.Some(first)) => first.clone(),
+            .Ok(.None) => { end.code.store(conn.exit_code() ?? 0, .Release); break },
+            .Err(e) => { note_problem(t, end, e); break },
+        }
+        while bytes.len() < OUTPUT_MAX {
+            match try conn.read(GATHER_MS) {
+                .Ok(.Some(more)) => bytes.push_bytes(more),
+                // No more for now; or the end, which the next read tells again.
+                _ => break,
+            }
+        }
+        end.owes.store(false, .Release)
+        Audience.terminal(.Output { id: t.id, bytes })
+    }
+    t.over.notify_all()
+}
+
+/// Sends what is typed, in order. What piled up meanwhile goes together.
+priv fn write_term(t: Term, end: Ending) {
+    let seq: u64 = 0
+    let next: Option<nova.ui.backend.TerminalInput> = .None
+    loop {
+        let input = match next { .Some(i) => i.clone(), .None => (try t.inputs.recv()).ok() ?? break }
+        next = .None
+        let sent: Result<(), nova.rpc.ClientError> = match input {
+            .Size { cols, rows } => try send_size(t, cols, rows),
+            .Bytes(first) => {
+                let bytes = first.clone()
+                while next is .None && bytes.len() < INPUT_MAX {
+                    match t.inputs.try_recv() {
+                        .Ok(.Bytes(more)) => bytes.push_bytes(more),
+                        .Ok(other) => next = .Some(other.clone()),
+                        .Err(_) => break,
+                    }
+                }
+                try send_bytes(t, bytes, mut seq)
+            },
+        }
+        if sent is .Err(e) { note_problem(t, end, e); break }
+    }
+    t.over.notify_all()
+}
+
+/// Each write has a number, by which the daemon knows one it has already had.
+priv fn send_bytes(t: Term, bytes: Vec<u8>, mut seq: u64) fails { nova.rpc.ClientError } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let to = std.num.min<u64>(at + INPUT_MAX, bytes.len())
+        seq += 1
+        let _ = nova.client.terminal_write(t.client, nova.protocol.TerminalWriteParams {
+            terminal_id: t.session.clone(), data_base64: std.enc.base64_str(bytes[at..to], .Standard), client_id: t.viewer.clone(), input_seq: seq,
+        }, WRITE_MS)?
+        at = to
+    }
+}
+
+/// A pane too small to show anything has no size to tell.
+priv fn send_size(t: Term, cols: i64, rows: i64) fails { nova.rpc.ClientError } {
+    if cols <= 0 || rows <= 0 { return }
+    let _ = nova.client.terminal_resize(t.client, nova.protocol.TerminalResizeParams { terminal_id: t.session.clone(), cols, rows, client_id: t.viewer.clone() }, WRITE_MS)?
+}

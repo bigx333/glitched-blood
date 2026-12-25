@@ -273,6 +273,78 @@ def local():
     check("the local daemon goes on", lambda: healthy(A.data) == second)
 
 
+class Shell:
+    """A terminal as a pane has it: it takes each output before the next one comes."""
+    def __init__(self, w, epoch, thread, session="-", root="-"):
+        self.w, self.text, self.takes, self.biggest = w, "", 0, 0
+        self.r = w.ask(f"shell {epoch} {thread} {session} {root}")
+        self.id, self.session = self.r["host"]["id"], self.r["host"]["title"]
+
+    def tell(self, line): self.w.tell(line.replace("ID", self.id))
+    def take(self, limit=10):
+        self.tell("took ID")
+        a = self.w.answer("output", limit)
+        assert a["host"]["id"] == self.id
+        self.text, self.takes, self.biggest = self.text + a["host"]["title"], self.takes + 1, max(self.biggest, int(a["host"]["status"]))
+
+    def until(self, what, limit=15):
+        end = time.time() + limit
+        while what not in self.text:
+            if time.time() > end: raise TimeoutError(f"no {what!r} in {self.text[-300:]!r}")
+            self.take()
+        return True
+
+
+def shells():
+    """Terminals: typing, order, floods, going back to one, and how they end."""
+    A, first, projects, threads = begin()
+    w = Window(A.data)
+    until("connected", lambda: settled(w), 20)
+    s = Shell(w, 0, threads[0], root=TOP + "/p1")
+    check("a shell opens", lambda: s.r["ok"] and s.session or print(s.r))
+    time.sleep(0.7)
+    check("nothing comes before the window is ready", lambda: not any(l["answer"] == "output" for l in w.lines))
+    s.tell("type ID echo_$((40+2))-$PWD|")
+    check("it runs in the thread's folder", lambda: s.until(f"42-{TOP}/p1"))
+    for c in "echo_abcdefghijklmnopqrstuvwxyz0123456789": s.tell("type ID " + c)
+    s.tell("type ID |")
+    check("keys arrive in order", lambda: s.until("\nabcdefghijklmnopqrstuvwxyz0123456789"))
+    s.tell("size ID 77 21")
+    s.tell("type ID stty_size|")
+    check("a new size arrives, before what is typed after it", lambda: s.until("21 77"))
+    s.tell("type ID seq_1_200000;echo_do''ne|")
+    s.takes, t = 0, time.time()
+    check("a flood comes through whole", lambda: s.until("\ndone", 40) and "\n199999\r\n200000\r\n" in s.text)
+    print(f"     1.5 MB in {time.time() - t:.2f} s, {s.takes} outputs, the biggest {s.biggest} bytes")
+    s.tell("type ID MARK=kept|")
+    s.tell("hangup ID")
+    time.sleep(0.5)
+    check("closing says nothing", lambda: not any(l["answer"] in ("ended", "output") for l in w.lines))
+    s.tell("type ID echo_lost|")
+    s.tell("took ID")
+    s.tell("hangup ID")
+    b = Shell(w, 0, threads[0], s.session)
+    check("the same shell is there again", lambda: b.r["ok"] and b.session == s.session and b.id != s.id)
+    b.tell("type ID echo_$MARK-$MARK|")
+    check("with what was typed before closing", lambda: b.until("kept-kept") and "lost" not in b.text)
+    n = Shell(w, 0, threads[0], "term_gone", TOP + "/p2")
+    check("a shell that is gone gives way to a new one", lambda: n.r["ok"] and n.session not in ("", "term_gone") or print(n.r))
+    n.tell("type ID exit_7|")
+
+    def ended():
+        while True:
+            try: n.take(1)
+            except TimeoutError: break
+        return True
+    check("its end comes with the code", lambda: ended() and w.answer("ended", 5)["host"] == {"id": n.id, "title": "", "status": "7", "host": ""})
+    r = w.ask(f"shell 5 {threads[0]}")
+    check("a shell of another hub isn't opened here", lambda: not r["ok"] and r["error"] == "backend unavailable")
+    b.tell("took ID")
+    stop(first)
+    check("a broken link ends a shell, and says why", lambda: any(w.answer("ended", 15)["error"] for _ in [0]))
+    check("quits at once with a shell open", lambda: w.quit() < 3)
+
+
 def remote():
     """Another hub: adding it, its events, its link breaking, and going back."""
     A, second, projects, _ = begin()
@@ -374,7 +446,7 @@ def starting():
 
 
 def main():
-    PARTS = {"local": local, "remote": remote, "pairing": pairing, "starting": starting}
+    PARTS = {"local": local, "shells": shells, "remote": remote, "pairing": pairing, "starting": starting}
     part = os.environ.get("PART")
     if not part:
         # Each part has daemons and a directory of its own, so they run side by side.
