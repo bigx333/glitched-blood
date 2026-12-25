@@ -143,6 +143,7 @@ func isSrc(t types.Type) bool { return namedPath(t) == module+"internal/diagrams
 
 // nullable lists the types whose pointers may be nil, and so become an Option.
 var nullable = map[string]bool{
+	"internal/jsdate.Date": true, "diagrams/quadrant.quadrantText": true, "diagrams/agentflow.flowText": true,
 	"internal/diagrams/flowchart.FlowText": true, "internal/diagrams/flowchart.FlowVariant": true, "internal/text.MathMarkup": true,
 	"diagrams/sequence.seqText": true, "diagrams/sequence.seqBoxData": true, "diagrams/sequence.seqNumbering": true,
 	"diagrams/wardley.sizeAst": true, "diagrams/wardley.labelAst": true,

@@ -155,7 +155,7 @@ Go, and examples in the corpus.
 **B**: `class` (3006, 38), `state` (2901, 22), `er` (2338, 25), `requirement` (1722, 9), `usecase` (4017, 24), `block`
 (2408, 30). 16,400 lines. All but `block` use the compound layout, as `flowchart` does. `usecase` needs `nova.pele.json.v8_message`.
 
-**C**: `gantt` (3251, 11) with `jsdate` (1024) and `Options.now` and a time zone, `journey` (702, 1), `timeline` (716, 14),
+**C**, done: `gantt` (3251, 11) with `jsdate` (1024) and `Options.now` and a time zone, `journey` (702, 1), `timeline` (716, 14),
 `quadrant` (1192, 3), `xychart` (1554, 8), `sankey` (1272, 8), `c4` (2862, 6), `ishikawa` (654, 1), `agentflow` (4506, 12), which
 is a variant of `flowchart` (see `FlowVariant`). 16,700 lines without `jsdate`.
 
