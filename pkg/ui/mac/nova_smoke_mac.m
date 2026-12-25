@@ -991,6 +991,24 @@ static MTLCommandBufferStatus failed_status(id self, SEL cmd) {
     return ((MTLCommandBufferStatus (*)(id, SEL))g_real_status)(self, cmd);
 }
 
+// What the host says on stderr meanwhile, so that what a check provokes itself isn't taken for a fault.
+static FILE *g_told;
+static int g_stderr = -1;
+static void told_begin(void) {
+    fflush(stderr);
+    g_told = tmpfile();
+    g_stderr = dup(STDERR_FILENO);
+    if (g_told) (void)dup2(fileno(g_told), STDERR_FILENO);
+}
+static void told_end(char *out, size_t cap) {
+    fflush(stderr);
+    (void)dup2(g_stderr, STDERR_FILENO);
+    close(g_stderr);
+    size_t n = 0u;
+    if (g_told) { rewind(g_told); n = fread(out, 1u, cap - 1u, g_told); fclose(g_told); }
+    out[n] = 0;
+}
+
 static bool g_seen = true;
 static NSWindowOcclusionState seen_state(id self, SEL cmd) { (void)self; (void)cmd; return g_seen ? NSWindowOcclusionStateVisible : 0; }
 
@@ -1040,9 +1058,14 @@ static bool check_cover(void) {
     g_real_status = method_getImplementation(status);
     (void)class_replaceMethod(cb, @selector(status), (IMP)failed_status, method_getTypeEncoding(status));
     (void)hear_out(host);
+    char told[600];
+    told_begin();
     atomic_store(&g_failures, 3);
     (void)present_still(host);
     int again = hear_out(host);
+    told_end(told, sizeof(told));
+    static const char fault[] = "ui metal: command buffer failed (status=5): unknown\n";
+    CHECK(strcmp(told, fault) == 0, "a failed frame said \"%s\"", told);
     CHECK(again >= 1 && again < 40 && atomic_load(&g_failures) == 0, "failed by the GPU: %d asks, %d left", again, atomic_load(&g_failures));
     (void)class_replaceMethod(cb, @selector(status), g_real_status, method_getTypeEncoding(status));
 
