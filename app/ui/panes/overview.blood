@@ -51,11 +51,20 @@ priv struct Overview {
     show_closed: bool = false
     adding: bool = false
     todo: str = ""
+    /// Todos go to the hub one list after the other: what it had before, the list on its way, and whether
+    /// they changed since that one was sent
+    had: Vec<nova.protocol.TodoItem> = []
+    sent: Option<Vec<nova.protocol.TodoItem>> = .None
+    changed: bool = false
     /// Whether it was in view, and polled for pull requests, since it last came into view
     shown: bool = false
 }
 
 priv const CALL_LIMIT: std.time.Duration = std.time.Duration { ns: 15_000_000_000 }
+
+/// How long after an error that asking again can't fix an Overview that comes into view asks once more:
+/// `gh` may be there and signed in by then.
+priv const PULLS_STOPPED: i64 = 60_000_000_000
 
 /// How often an Overview in the active window lists its project's pull requests again, so that
 /// merges made elsewhere show up.
@@ -83,12 +92,13 @@ priv fn pulls_due(ps: nova.ui.state.PullsSync, now: nova.protocol.Time, came: bo
     if now.sub(last) >= (if came { PULLS_RESHOWN } else { PULLS_EVERY }) { now } else { last.add_nanos(PULLS_EVERY) }
 }
 
-/// The project whose pull requests the thread's Overview polls, or `""` for none.
-priv fn polled_project(app: nova.ui.state.AppState, thread_id: str) -> str {
+/// The project whose pull requests the thread's Overview polls, or `""` for none. `came` is whether the
+/// pane has just come into view.
+priv fn polled_project(app: nova.ui.state.AppState, thread_id: str, came: bool) -> str {
     let .Some(th) = app.find_thread(thread_id) else { return "" }
     if th.project_id == "" || app.is_remote_host(host_of(app, thread_id)) { return "" }
     let ps = app.pulls_sync(th.project_id)
-    if ps.loading || ps.stopped { return "" }
+    if ps.loading || (ps.stopped && (!came || ps.retry_at is .None || (ps.retry_at is .Some(at) && app.now < at))) { return "" }
     // The first list comes whatever the window's state, since there is nothing to show before it.
     let first = ps.fetched_at is .None && ps.failures == 0
     if first || app.focused { th.project_id.clone() } else { "" }
@@ -104,8 +114,8 @@ priv fn sync_overview(mut app: nova.ui.state.AppState, mut o: Overview, at: At, 
             cx.run(.Children { thread_id: at.thread_id.clone(), seq: app.threads_seq, crew: captain && !app.captain_rosters.has(at.thread_id) })
         }
     }
-    let project_id = polled_project(app, at.thread_id)
-    if project_id != "" {
+    let project_id = polled_project(app, at.thread_id, !o.shown)
+    if project_id == "" { if app.pulls_sync(th.project_id).stopped { o.shown = true } } else {
         let ps = app.pulls_sync(project_id)
         let due = pulls_due(ps, app.now, !o.shown)
         o.shown = true
@@ -122,7 +132,7 @@ priv fn sync_overview(mut app: nova.ui.state.AppState, mut o: Overview, at: At, 
 
 /// When the Overview next polls, on the clock of `now_ns`.
 priv fn overview_due(app: nova.ui.state.AppState, at: At, now_ns: u64) -> Option<u64> {
-    let project_id = polled_project(app, at.thread_id)
+    let project_id = polled_project(app, at.thread_id, false)
     if project_id == "" { return .None }
     let wait = pulls_due(app.pulls_sync(project_id), app.now, false).sub(app.now)
     .Some(now_ns + std.num.max(wait, 0).to_u64())
@@ -164,18 +174,31 @@ priv fn on_overview(mut app: nova.ui.state.AppState, mut o: Overview, at: At, mo
             let title = nova.ui.state.trimmed(o.todo)
             if title == "" { return }
             let item = nova.protocol.TodoItem { id: "todo-${app.now.unix_nanos()}", title, status: "pending" }
-            if change_todos(mut app, at.thread_id, mut cx, { mut list => list.push(item.clone()) }) { o.todo = ""; o.adding = false }
+            if change_todos(mut app, mut o, at.thread_id, mut cx, { mut list => list.push(item.clone()) }) { o.todo = ""; o.adding = false }
         },
         .CheckTodo { id, at: i, on } => {
-            let _ = change_todos(mut app, at.thread_id, mut cx) { mut list => if todo_index(list, id, i) is .Some(k) { list[k].status = if on { "completed" } else { "pending" } } }
+            let _ = change_todos(mut app, mut o, at.thread_id, mut cx) { mut list => if todo_index(list, id, i) is .Some(k) { list[k].status = if on { "completed" } else { "pending" } } }
         },
         .DeleteTodo { id, at: i } => {
-            let _ = change_todos(mut app, at.thread_id, mut cx) { mut list => if todo_index(list, id, i) is .Some(k) { let _ = list.try_remove(k) } }
+            let _ = change_todos(mut app, mut o, at.thread_id, mut cx) { mut list => if todo_index(list, id, i) is .Some(k) { let _ = list.try_remove(k) } }
         },
-        .TodosSaved(reply) => match reply {
-            .Ok(th) => if th.id != "" && th.todos.len() > 0 { let _ = app.update_thread(at.thread_id) { mut x => x.todos = th.todos.clone() } },
-            .Err(.Unavailable) => {},
-            .Err(e) => { let _ = app.toast(.Error, "Failed to save todos", "$e") },
+        .TodosSaved(reply) => {
+            let sent = std.mem.replace(mut o.sent, .None) ?? []
+            if reply is .Ok(_) { o.had = sent.clone() }
+            if std.mem.replace(mut o.changed, false) {
+                // The answer is to an older list. The one there is now has every change.
+                if app.find_thread(at.thread_id) is .Some(now) { save_todos(mut o, at.thread_id, now.todos, mut cx) }
+                return
+            }
+            match reply {
+                .Ok(th) => if th.id != "" && th.todos.len() > 0 { let _ = app.update_thread(at.thread_id) { mut x => x.todos = th.todos.clone() } },
+                .Err(e) => {
+                    // An agent may have written others meanwhile.
+                    let had = o.had.clone()
+                    let _ = app.update_thread(at.thread_id) { mut x => if x.todos == sent { x.todos = had.clone() } }
+                    let _ = app.toast(.Error, "Failed to save todos", "$e")
+                },
+            }
         },
         .ToggleClosed => o.show_closed = !o.show_closed,
         .PullsListed { project_id, created, reply } => pulls_listed(mut app, project_id, created, reply),
@@ -191,20 +214,26 @@ priv fn todo_index(list: [nova.protocol.TodoItem], id: str, at: u64) -> Option<u
 }
 
 /// Changes the thread's todos here at once, and saves them.
-priv fn change_todos(mut app: nova.ui.state.AppState, thread_id: str, mut cx: nova.ui.state.Cx<OverviewMsg, OverviewJob>, change: |mut Vec<nova.protocol.TodoItem>| -> ()) -> bool {
+priv fn change_todos(mut app: nova.ui.state.AppState, mut o: Overview, thread_id: str, mut cx: nova.ui.state.Cx<OverviewMsg, OverviewJob>, change: |mut Vec<nova.protocol.TodoItem>| -> ()) -> bool {
     let todos = match app.find_thread(thread_id) { .Some(th) => th.todos.clone(), .None => return false }
+    if o.sent is .None { o.had = todos.clone() }
     change(mut todos)
     let _ = app.update_thread(thread_id) { mut th => th.todos = todos.clone() }
-    cx.run(.SaveTodos { thread_id: thread_id.clone(), todos: move todos })
+    if o.sent is .Some(_) { o.changed = true } else { save_todos(mut o, thread_id, todos, mut cx) }
     true
+}
+
+priv fn save_todos(mut o: Overview, thread_id: str, todos: [nova.protocol.TodoItem], mut cx: nova.ui.state.Cx<OverviewMsg, OverviewJob>) {
+    o.sent = .Some(todos.to_vec())
+    cx.run(.SaveTodos { thread_id: thread_id.clone(), todos: todos.to_vec() })
 }
 
 priv fn pulls_listed(mut app: nova.ui.state.AppState, project_id: str, created: u64, reply: Result<nova.protocol.PRListResult, nova.ui.backend.CallError>) {
     let ps = nova.ui.state.PullsSync { loading: false, ..app.pulls_sync(project_id) }
     match reply {
         .Err(e) => {
-            // Without `gh`, signed out of it, or without a repository on GitHub, asking again is no use.
-            if e.is_permanent() || (e is .Rpc { code, retryable, .. } && code == "unavailable" && !retryable) { ps.failures = 0; ps.stopped = true }
+            // Without `gh`, signed out of it, or without a repository on GitHub, asking again soon is no use.
+            if e.is_permanent() || (e is .Rpc { code, retryable, .. } && code == "unavailable" && !retryable) { ps.failures = 0; ps.stopped = true; ps.retry_at = .Some(app.now.add_nanos(PULLS_STOPPED)) }
             else { ps.failures += 1; ps.retry_at = .Some(app.now.add_nanos(retry_delay(ps.failures))) }
         },
         .Ok(r) => {
