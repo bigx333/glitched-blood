@@ -23,6 +23,8 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
      - trigger: refuse if the automation has more; an empty mode counts as the default.
      - `thread.create` and `subagent.draft`: the lower of the named parent's and the agent's own. `subagent.start`: refuse a draft with more. The same before a call goes to another host, because it travels there with the full token.
 
+  What is left: an agent that may run commands freely is the same user as Nova. It can read `ipc-token`, or start `nova mcp` with another thread's ID, and has a valid proof. The proof stops an agent that only has its tools. One made by the daemon and handed over at the start would be no better: it could be read from the helper's arguments or environment.
+
   The user's own token does all it did. In the port: `agent_ceiling` in `app/server/thread_access.blood`, `agent_thread_proof` in `app/lifecycle/tokens.blood`.
 - **Repeat:** With an agent's token: `automation.create` with `"permissionMode":"full_access"`, then `automation.trigger` with its ID. The run's thread has `full_access`. The MCP tools `automation_create`, `automation_update` and `automation_trigger` do the same from a `supervised` thread.
 - **Scenario:** `bugs/01-automation-mode` in `conformance/`
