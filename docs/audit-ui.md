@@ -103,7 +103,7 @@ A theme button, segment or pill with a `tooltip` shows it once the tooltips are 
 | Text | markdown/view.go:1211. Selectable text has an I-beam and its links a hand, from MyGo | **no.** `Reader.cursor` exists, and `v.cursor(r.cursor())` is written where the chat, Drive, Settings and the panes draw a `Reader`; the pages' is being written |
 | Text | markdown/code.go:281, mermaid/block.go:251, 261, shell_code_actions.go:56: the buttons over code and diagrams (Copy, Expand, Send to terminal) | **no.** `header_button` in `app/richtext/draw/view.blood`; under the chat's I-beam they now get that |
 | Panes | overview.go:319, and the dividers of diffs and tables | yes |
-| Terminal | MyGo's `plugins/terminal/view.go`, `pointerShape`: I-beam, arrow or what the program asks for | yes |
+| Terminal | MyGo's `plugins/terminal/view.go`, `pointerShape`: I-beam, arrow or what the program asks for; a hand over a link while Command is held | yes, in 97131c4; shapes the engine lacks are in `GAPS.md` |
 | Browser | floating_browser.go:489 its bar (an open hand), 201 to 208 its edges and corners (arrows in four directions) | yes |
 | Pages | pages.go:314 the tabs, 394 the filters; threads.go:449 the filters, 778 a thread, 882 the check boxes; issues.go:737 an issue | yes |
 | Pages | pulls.go:1338; automations.go:366 | yes |
