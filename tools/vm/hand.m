@@ -2,8 +2,9 @@
 // screen's top left corner. It refuses to run on a real Mac.
 //   windows [PID]              the system's windows, front to back, and which app is in front
 //   click X Y [right|double]   down, up; says so if something else covers the app in front there
-//   drag X Y X2 Y2             in 20 steps
+//   drag X Y X2 Y2 [SECONDS]   in 20 steps, or over so long a time, to take pictures of it
 //   scroll X Y DY              positive shows what is further down
+//                              click, drag and scroll hold no keys, or those of a last word such as holding=Cmd+Shift
 //   key CHORD                  Cmd+Shift+P, Escape, Ctrl+Left
 //   type TEXT [fast]           fast: all of it at once, faster than any hand
 //   tree PID                   what VoiceOver finds in the app
@@ -14,8 +15,11 @@
 
 static void nap(double s) { [NSThread sleepForTimeInterval:s]; }
 
+static CGEventFlags g_held; // The keys a click, a drag or the wheel is meant to have.
+
 static void mouse(CGEventType t, CGPoint p, CGMouseButton b, int64_t clicks) {
     CGEventRef e = CGEventCreateMouseEvent(NULL, t, p, b);
+    CGEventSetFlags(e, g_held); // Else it has the modifiers of the last chord, and Ctrl makes it a right click.
     CGEventSetIntegerValueField(e, kCGMouseEventClickState, clicks);
     CGEventPost(kCGHIDEventTap, e);
     CFRelease(e);
@@ -37,17 +41,22 @@ static CGKeyCode code_of(NSString *name, bool *found) {
     return n.unsignedShortValue;
 }
 
+static bool modifiers(NSArray<NSString *> *names, CGEventFlags *flags) {
+    for (NSString *m in names) {
+        NSString *l = m.lowercaseString;
+        if ([l isEqualToString:@"cmd"]) *flags |= kCGEventFlagMaskCommand;
+        else if ([l isEqualToString:@"shift"]) *flags |= kCGEventFlagMaskShift;
+        else if ([l isEqualToString:@"alt"] || [l isEqualToString:@"option"]) *flags |= kCGEventFlagMaskAlternate;
+        else if ([l isEqualToString:@"ctrl"]) *flags |= kCGEventFlagMaskControl;
+        else { fprintf(stderr, "hand: no modifier %s\n", m.UTF8String); return false; }
+    }
+    return true;
+}
+
 static int key(NSString *chord) {
     NSArray<NSString *> *parts = [chord componentsSeparatedByString:@"+"];
     CGEventFlags flags = 0;
-    for (NSString *m in [parts subarrayWithRange:NSMakeRange(0, parts.count - 1)]) {
-        NSString *l = m.lowercaseString;
-        if ([l isEqualToString:@"cmd"]) flags |= kCGEventFlagMaskCommand;
-        else if ([l isEqualToString:@"shift"]) flags |= kCGEventFlagMaskShift;
-        else if ([l isEqualToString:@"alt"] || [l isEqualToString:@"option"]) flags |= kCGEventFlagMaskAlternate;
-        else if ([l isEqualToString:@"ctrl"]) flags |= kCGEventFlagMaskControl;
-        else { fprintf(stderr, "hand: no modifier %s\n", m.UTF8String); return 2; }
-    }
+    if (!modifiers([parts subarrayWithRange:NSMakeRange(0, parts.count - 1)], &flags)) return 2;
     bool found;
     CGKeyCode c = code_of(parts.lastObject, &found);
     if (!found) { fprintf(stderr, "hand: no key %s\n", parts.lastObject.UTF8String); return 2; }
@@ -213,6 +222,11 @@ int main(int argc, char **argv) {
         NSMutableArray<NSString *> *a = [NSMutableArray array];
         for (int i = 2; i < argc; i++) [a addObject:@(argv[i])];
         NSString *cmd = @(argv[1]);
+        // `holding=Cmd+Shift` may come last with click, drag and scroll.
+        if ([a.lastObject hasPrefix:@"holding="] && ([cmd isEqualToString:@"click"] || [cmd isEqualToString:@"drag"] || [cmd isEqualToString:@"scroll"])) {
+            if (!modifiers([[a.lastObject substringFromIndex:8] componentsSeparatedByString:@"+"], &g_held)) return 2;
+            [a removeLastObject];
+        }
         CGPoint p = a.count > 1 ? CGPointMake(a[0].doubleValue, a[1].doubleValue) : CGPointZero;
         if ([cmd isEqualToString:@"windows"]) return windows(a.count ? a[0].intValue : 0);
         if ([cmd isEqualToString:@"tree"] && a.count) return tree(a[0].intValue);
@@ -231,13 +245,15 @@ int main(int argc, char **argv) {
             CGPoint to = CGPointMake(a[2].doubleValue, a[3].doubleValue);
             mouse(kCGEventMouseMoved, p, kCGMouseButtonLeft, 0);
             mouse(kCGEventLeftMouseDown, p, kCGMouseButtonLeft, 1);
-            for (int i = 1; i <= 20; i++) mouse(kCGEventLeftMouseDragged, CGPointMake(p.x + (to.x - p.x) * i / 20, p.y + (to.y - p.y) * i / 20), kCGMouseButtonLeft, 1);
+            int steps = a.count > 4 ? MAX(20, (int)(a[4].doubleValue * 50)) : 20; // One takes 20 ms.
+            for (int i = 1; i <= steps; i++) mouse(kCGEventLeftMouseDragged, CGPointMake(p.x + (to.x - p.x) * i / steps, p.y + (to.y - p.y) * i / steps), kCGMouseButtonLeft, 1);
             mouse(kCGEventLeftMouseUp, to, kCGMouseButtonLeft, 1);
         } else if ([cmd isEqualToString:@"scroll"] && a.count > 2) {
             mouse(kCGEventMouseMoved, p, kCGMouseButtonLeft, 0);
             for (int left = a[2].intValue; left != 0;) {
                 int step = MAX(-40, MIN(40, left));
                 CGEventRef e = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 1, -step);
+                CGEventSetFlags(e, g_held);
                 CGEventPost(kCGHIDEventTap, e);
                 CFRelease(e);
                 nap(0.01);
