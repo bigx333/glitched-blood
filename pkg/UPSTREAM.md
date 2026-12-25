@@ -178,7 +178,7 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 ### ui: the pointer's shape
 
 - New: `ui/cursor.blood` (`View.cursor`, `Scene.cursor`), `ui/cursor_tests.blood`, `ui/mac/cursor_mac.inc`. Upstream leaves the shape to the app.
-- Hook: `Mark.cursor` in `ui/view.blood` and `ui/slab/memo.blood`; `Ephemera.cursor`; `set_cursor` after each turn in `ui/window/run.blood` and `ui/app/runner.blood`. Four shapes more in `PointerCursor` (`ui/host/abi.blood`, `ui/interaction.blood`) and `ns_cursor_for` in `ui/mac/shell_mac.m`; `ui/pointer_cursor_tests.blood` counts them.
+- Hook: `Mark.cursor` in `ui/view.blood` and `ui/slab/memo.blood`; `Ephemera.cursor`; `set_cursor` after each turn in `ui/window/run.blood` and `ui/app/runner.blood`. The rest of the shapes CSS names, with what stands in for one the system lacks, in `ui/mac/cursor_mac.inc`, and all of them in `PointerCursor` (`ui/host/abi.blood`, `ui/interaction.blood`) and `ns_cursor_for` in `ui/mac/shell_mac.m`; `ui/pointer_cursor_tests.blood` counts them.
 
 ### ui: Back and Forward (macOS)
 

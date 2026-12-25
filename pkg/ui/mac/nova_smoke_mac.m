@@ -127,6 +127,37 @@ static bool check_pointer(void) {
     return true;
 }
 
+// Every shape of the pointer has a cursor, those of macOS their own. The window is hidden and only asked for it.
+static NSCursor *g_rect_cursor;
+static void note_cursor_rect(id self, SEL cmd, NSRect r, NSCursor *c) { (void)self; (void)cmd; (void)r; g_rect_cursor = c; }
+
+static bool check_cursors(void) {
+    uint64_t host = open_hidden(200, 200);
+    CHECK(host != 0u, "open");
+    Method add = class_getInstanceMethod(NSView.class, @selector(addCursorRect:cursor:));
+    IMP real = method_setImplementation(add, (IMP)note_cursor_rect);
+    NSCursor *own[27] = { [1] = NSCursor.pointingHandCursor, [9] = NSCursor.crosshairCursor, [10] = NSCursor.contextualMenuCursor,
+                          [15] = NSCursor.IBeamCursorForVerticalLayout, [16] = NSCursor.dragLinkCursor, [17] = NSCursor.dragCopyCursor,
+                          [18] = NSCursor.operationNotAllowedCursor };
+    int arrows = 0;
+    bool ok = true;
+    for (uint32_t k = 1; k < 27u && ok; k++) {
+        g_rect_cursor = nil;
+        ok = blood_ui_set_cursor(host, k) == 1u;
+        [metal_view_of(host) resetCursorRects];
+        ok = ok && g_rect_cursor != nil && (own[k] == nil || g_rect_cursor == own[k]);
+        if (!ok) fprintf(stderr, "shape %u: %s\n", k, g_rect_cursor.description.UTF8String);
+        if (g_rect_cursor == NSCursor.arrowCursor) { arrows++; printf("arrow for %u ", k); }
+    }
+    method_setImplementation(add, real);
+    CHECK(ok && blood_ui_set_cursor(host, 27u) == 0u, "shapes");
+    // Help and the two of zooming may be missing; nothing else falls back to the arrow.
+    CHECK(arrows <= 3, "%d arrows", arrows);
+    blood_ui_close(host);
+    printf("cursors=ok ");
+    return true;
+}
+
 static float measure(uint64_t host, const char *text, float size, uint32_t key) {
     return blood_ui_measure_text(host, (const uint8_t *)text, strlen(text), size, key, NULL, 0);
 }
@@ -1190,7 +1221,7 @@ static bool watch(int secs) {
                 if (evs[i].kind == 1u) { ticks++; draw = true; }
                 if (evs[i].kind == 2u) { sizes++; draw = true; w16 = evs[i].a; }
                 if (evs[i].kind == 7u) { printf("key %x mods %x\n", (unsigned)evs[i].a, evs[i].mods); }
-                if (evs[i].kind == 4u) { shape = (shape + 1u) % 10u; (void)blood_ui_set_cursor(host, shape); printf("shape %u\n", shape); }
+                if (evs[i].kind == 4u) { shape = (shape + 1u) % 27u; (void)blood_ui_set_cursor(host, shape); printf("shape %u\n", shape); }
             }
             if (!draw) continue;
             worst = fmax(worst, present_red(host));
@@ -1386,6 +1417,7 @@ int main(int argc, char **argv) {
         if (argc == 2 && strcmp(argv[1], "--secure-real") == 0) return secure_real();
         bool ok = check_pointer();
         ok = check_text_style() && ok;
+        ok = check_cursors() && ok;
         ok = check_app(argv[0]) && ok;
         ok = check_secure() && ok;
         ok = check_own_text() && ok;
