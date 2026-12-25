@@ -1416,6 +1416,47 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Fix:** say that the file has changed, and let the user choose. That is a new control, so the user decides.
 - **Status:** open, the port does the same
 
+### 290. Saving a file turns its "\r\n" line ends into "\n"
+- **Where:** `saveFileContent` in `internal/ui/panes/files.go:992`, which saves `Buffer.String()`. That text has "\n" for every break; MyGo's `Buffer.WriteTo` would write each line with its own.
+- **What happens:** one letter typed in a file from Windows changes every line of it, and git shows the whole file as changed.
+- **Fix:** save what `WriteTo` writes. The port never had this for files with one kind of line end; it now also keeps files that mix them, and the old Mac's "\r".
+- **Test:** "each line keeps the end it had, in a file that mixes them" and the three after it in `app/ui/code/keep_tests.blood`; the journey `a_file_keeps_its_line_ends_and_what_was_typed`
+- **Status:** the port was right for one kind of line end; mixed ones since b1cadfd
+
+### 291. What is typed while a file is being saved counts as saved
+- **Where:** `saveFileContent` in `internal/ui/panes/files.go:1043`, which calls `MarkSaved` once the answer is here. MyGo has `MarkSavedAt` for the text that was sent.
+- **What happens:** the tab loses "Modified" though the last letters aren't on the disk, and closing it loses them.
+- **Fix:** mark the text that was sent. The port had that, but took a text for saved that was undone during the save, while the disk had the other.
+- **Test:** "a text undone while it is saved is not taken for saved" in `app/ui/panes/file_tests.blood`
+- **Status:** be3c1ce
+
+### 292. Reading a file again loses what was typed
+- **Where:** `applyLoadedText` in `internal/ui/panes/files.go:682`, which puts a new buffer in the old one's place, whatever that has.
+- **What happens:** letters typed between "Reload file" and the answer are gone. So is everything unsaved when "Reload file" is pressed, without a question and with no way back; after a failed save, because the file changed on the disk, it is the only button there is.
+- **Fix:** an answer that comes after more was typed is left out, and saving then says that the file is another. Otherwise the text is changed as an edit is: ⌘Z brings back what was there, and the caret, the folds and the view stay with the lines that are the same.
+- **Test:** "what is typed while a file is read again stays, and what reading it again replaced comes back by undoing" in `app/ui/panes/file_tests.blood`
+- **Status:** be3c1ce
+
+### 293. Without the daemon, a file that isn't UTF-8 opens as text, and saving spoils it
+- **Where:** `fileContentFromBytes` in `internal/ui/panes/attachment.go:104`, for the fallback at `files.go:943`. The daemon calls such a file binary (`isTextContent`). The fallback has no digest either.
+- **What happens:** once the daemon is back, saving writes a replacement character for each byte that isn't UTF-8, and without a digest nothing notices that the file changed meanwhile.
+- **Fix:** what isn't UTF-8 is no text, and a file read from the disk has its digest.
+- **Test:** "a file read without the daemon has its digest, and one that isn't UTF-8 is no text to save" in `app/ui/panes/file_tests.blood`
+- **Status:** be3c1ce
+
+### 294. "Revert" on a change in the Diffs pane doesn't change the file
+- **Where:** `newPatchDiffState` and `newFileDiffState` in `internal/ui/panes/diffs.go:285`, which show MyGo's Revert and Keep (`HunkActions`) and never hear what they do.
+- **What happens:** the change is gone from the picture and the file stays as it was. The next refresh brings the change back.
+- **Fix:** open. Either write the file, with a question and its digest, or leave the two buttons out.
+- **Status:** the same in the port
+
+### 295. ⌃K with something selected deletes it without copying it
+- **Where:** `CutToLineEnd` in MyGo's `ui/editor/commands.go:244`, which copies from the caret to the line's end, and then deletes the selection instead.
+- **What happens:** the clipboard has a text that is still there, and not the one that went.
+- **Fix:** copy what is selected.
+- **Test:** "cutting to the end of the line with a selection copies what it takes" in `app/ui/code/keep_tests.blood`
+- **Status:** b1cadfd
+
 ### 270. A `>` pasted within a line is lost
 - **Where:** `Paste` in `internal/ui/blockedit/doc.go:556`, which reads the text as a draft of its own. A line that starts with `> ` is a quote there, and joined to the line before the caret it loses its mark.
 - **What happens:** "echo hi " with `> out.txt` pasted behind it becomes "echo hi out.txt". The command that is sent is another one.
