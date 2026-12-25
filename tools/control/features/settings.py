@@ -296,3 +296,45 @@ def quitting_with_agents_at_work(j):
     w.event(10)
     j.until("quitting asks again", lambda: len(alerts()) == n + 1)
     j.check("and Cancel stays", not j.run.has_quit())
+
+
+@journey("Settings", daemons=("ours",))
+def a_prefix_and_an_author_of_ones_own(j):
+    w = j.ui
+    repo = j.run.seed_repo("alpha")
+    j.run.git(repo, "branch", "ada")
+    config = j.run.home + "/.gitconfig"
+    text = open(config).read()
+    with open(config, "w") as f: f.write(text.replace("\tname = Nova Tester\n\temail = tester@example.com\n", ""))
+    project = j.run.call("project.create", name="alpha", rootPath=repo)["id"]
+    def prefix(text):
+        w.press("button:Settings (⌘,)") if w.has("button:Settings (⌘,)") else None
+        w.press("button:Git & pull requests")
+        w.fill("field:Branch prefix", text)
+        w.press("button:Save Git Settings")
+    def branch(title): return j.run.call("thread.create", projectId=project, title=title, worktreeMode="worktree")["branch"]
+    j.equal("as it was", branch("one"), "glitched-nova/one")
+    prefix("my feat/")
+    j.shows("A branch name can't have spaces.", called="an impossible prefix is refused in the field")
+    j.picture("an impossible prefix")
+    j.equal("and nothing is saved", j.run.call("settings.get").get("branchPrefix", ""), "")
+    prefix("feat/")
+    j.until("one that can be is saved", lambda: j.run.call("settings.get").get("branchPrefix") == "feat/")
+    j.equal("new branches begin with it", branch("two"), "feat/two")
+    prefix("ada/")
+    j.until("another is saved", lambda: j.run.call("settings.get").get("branchPrefix") == "ada/")
+    j.equal("one that clashes with a branch falls back", branch("three"), "glitched-nova/three")
+
+    w.press("button:Profile")
+    w.fill("field:Display / Git Name", "Ada Lovelace")
+    w.fill("field:Git Email", "ada@example.com")
+    w.press("button:Save")
+    j.until("name and address are saved", lambda: j.run.call("settings.get").get("userEmail") == "ada@example.com")
+    def author(name):
+        at = j.run.sql("SELECT path FROM worktrees WHERE path LIKE ?", "%/" + name)[0]["path"]
+        with open(at + "/new.txt", "a") as f: f.write("x\n")
+        j.run.call("git.commit", worktreePath=at, message="Mine")
+        return j.run.git(at, "log", "-n1", "--format=%an <%ae>").strip()
+    j.equal("a commit is theirs where git knows nobody", author("one"), "Ada Lovelace <ada@example.com>")
+    with open(config, "w") as f: f.write(text)
+    j.equal("and git's own where it does", author("two"), "Nova Tester <tester@example.com>")
