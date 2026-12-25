@@ -28,3 +28,6 @@ void nova_desk_hear_quits(void) {}
 uint32_t nova_desk_session_ends(void) { return 0; }
 void nova_desk_show(void) {}
 uint32_t nova_desk_macos_version(void) { return 0; }
+#ifdef _WIN32
+uint32_t nova_desk_private_dir(const uint8_t *p, uint64_t n) { (void)p; (void)n; return 0; }
+#endif
