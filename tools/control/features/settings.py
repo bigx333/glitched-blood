@@ -263,3 +263,36 @@ def typed_text_is_asked_about(j):
     j.restart()
     j.page("Issues")
     j.shows("Half an issue", called="it is there the next time")
+
+
+@journey("Settings", daemons=("ours",))
+def quitting_with_agents_at_work(j):
+    alerts = lambda: [a for a in j.run.asked("alert") if "still in progress" in a["title"]]
+    j.thread("[hang] Wait")
+    j.shows("Working")
+    j.ui.reply(16 + 1)  # the second button, with the box checked
+    j.ui.event(10)
+    j.until("the app quits", lambda: j.run.has_quit())
+    j.check("the question says where to change it", alerts() and "Settings > General" in alerts()[-1]["detail"], alerts())
+    j.restart()
+    w = j.ui
+    switch = "switch:Toggle Keep running in background"
+    w.press("button:Settings (⌘,)")
+    w.press("button:General")
+    j.check("the switch shows it", "checked" in w.one(switch).flags, w.one(switch).line())
+    j.picture("keep running")
+    n = len(alerts())
+    w.event(10)
+    j.until("now it quits without asking", lambda: j.run.has_quit())
+    j.equal("nothing was asked", len(alerts()), n)
+    j.equal("the agent goes on", j.run.sql("SELECT status FROM runs ORDER BY rowid")[-1]["status"], "running")
+    j.restart()
+    w = j.ui
+    w.press("button:Settings (⌘,)")
+    w.press("button:General")
+    w.press(switch)
+    j.check("it is off", "checked" not in w.one(switch).flags, w.one(switch).line())
+    w.reply(2)
+    w.event(10)
+    j.until("quitting asks again", lambda: len(alerts()) == n + 1)
+    j.check("and Cancel stays", not j.run.has_quit())
