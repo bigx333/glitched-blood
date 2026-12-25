@@ -334,3 +334,11 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** when the start or the look at the container after it fails, the call returns the error and the container stays, without a sandbox in Nova's list that would delete it. It costs no money, but keeps its disk. Found by reading, not tried.
 - **Fix:** delete the container on those two ways out, with `context.WithoutCancel`.
 - **Status:** open, also in the port (`docker_create` in `app/sandbox/docker.blood`)
+
+### 40. Drive's history has the oldest version first
+- **Where:** `DriveStore.Versions` in `internal/daemon/runtime/workspace/drive.go:425` counts up from 1; the page shows the list as it comes (`internal/ui/pages/drive.go:157`).
+- **What happens:** the current version is at the bottom of the history, and out of view once there are more than about six. What to restore after a mistake is down there too. The gallery's data and the page's tests have the newest first, so nothing shows it but a real daemon.
+- **Fix:** sort by version in the page when the list arrives, the newest first. The port does that and leaves the daemon's answer as it is, since agents get the same one.
+- **Repeat:** in Drive, save a file twice and look at Volume History.
+- **Test:** "the history has the newest version first, in whatever order the hub sends them" in `app/ui/drive/files_tests.blood`.
+- **Status:** ecf67cf
