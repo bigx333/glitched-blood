@@ -140,6 +140,7 @@ pub fn go_field(editor: ui.Id) -> ui.Id { editor.child("go-bars").child("go").ch
 /// `now_ns` is the steady clock, for the caret.
 pub fn Editor.on(mut e: Editor, m: EditorMsg, now_ns: u64) -> EditorEvent {
     e.stale = true
+    e.now_ns = now_ns
     let (was, n, version) = (e.head(), e.carets.len(), e.text.version)
     let out = e.handle(m)
     let went = e.head() != was || e.carets.len() != n || e.text.version != version
@@ -162,15 +163,24 @@ fn Editor.handle(mut e: Editor, m: EditorMsg) -> EditorEvent {
     match m {
         .Sized(s) => e.size = s,
         .Focus { x, y } => { e.focused = true; e.origin_x = x; e.origin_y = y },
-        .Blur => { e.focused = false; e.composing = "" },
+        .Blur => {
+            // What was being composed stays, as the input method lets go of it.
+            let left = std.mem.replace(mut e.composing, "")
+            if left != "" && !e.read_only { e.type_text(left) }
+            e.focused = false
+            e.chord = false
+            e.drag = .None
+        },
         .Run(c) => return e.run(c),
         .Type(s) => {
             e.composing = ""
-            if std.mem.replace(mut e.swallow, false) { return .None }
+            // The second key of a chord, which without Command comes as its text alone.
+            if std.mem.replace(mut e.chord, false) { return if s == "z" { e.run(.ToggleWrap) } else { .None } }
             if !e.read_only { e.type_text(s) }
         },
         .Compose { text, caret } => if !e.read_only { e.composing = text.clone(); e.compose_caret = caret },
         .Press { at, clicks, extend } => {
+            e.pulled = e.middle()
             let at = e.inside(at)
             if extend && clicks <= 1 {
                 let c = e.main()
@@ -181,6 +191,7 @@ fn Editor.handle(mut e: Editor, m: EditorMsg) -> EditorEvent {
             e.press(at, clicks, [])
         },
         .PressMore { at, clicks } => {
+            e.pulled = e.middle()
             let at = e.inside(at)
             // On a caret, it goes.
             if clicks <= 1 && e.carets.len() > 1 && e.carets.find_index({ c => c.is_empty() && c.head == at }) is .Some(i) {
@@ -192,17 +203,19 @@ fn Editor.handle(mut e: Editor, m: EditorMsg) -> EditorEvent {
             e.press(at, clicks, e.carets.clone())
         },
         .PressColumns { x, y } => {
+            e.pulled = [x, y]
             e.press_columns(x - e.gutter() - TEXT_PAD + e.x, e.y + y.to_f64())
         },
         .PressHeader(slot) => e.go_to_header(slot),
         .PressLine { line, extend } => {
+            e.pulled = e.middle()
             let c = e.main()
             let (a, b) = e.line_range(e.inside(Pos { line }).line)
             let held = if extend { Caret { anchor: c.anchor, head: c.anchor, id: c.id } } else { e.new_caret(a, b) }
             e.begin_drag(.Lines, held, [])
             e.extend_to(a)
         },
-        .Drag { x, y } => e.drag_to(x, y),
+        .Drag { x, y } => { e.pulled = [x, y]; if e.drag != .None { e.pull() } },
         .Release => e.drag = .None,
         .Context { at, x, y, left, top } => {
             e.origin_x = left
@@ -212,7 +225,7 @@ fn Editor.handle(mut e: Editor, m: EditorMsg) -> EditorEvent {
             if e.carets.find_index({ c => p >= c.start() && p <= c.end() }) is .None { e.select(p, p); e.last = .None }
             return .Menu { x: left + x, y: top + y }
         },
-        .Wheel { dx, dy } => { e.y += dy.to_f64(); e.x += dx },
+        .Wheel { dx, dy } => { e.y += dy.to_f64(); e.x += dx; if e.drag != .None { e.keep_in_bounds(); e.pull() } },
         .Over(on) => { e.pointer_in = on; if !on { e.gutter_line = .None } },
         .Gutter(line) => { e.gutter_line = line; e.pointer_in = true },
         .ToggleFold(line) => e.toggle_fold(line),
@@ -245,8 +258,9 @@ priv fn line_asked(e: Editor, s: str) -> Option<Pos> {
     let parts = rest.split(":")
     let n = (try std.num.parse_u64(parts[0].trim())).ok()?
     let line = match sign { '+' => e.head().line + n, '-' => if n > e.head().line { 0 } else { e.head().line - n }, _ => if n > 0 { n - 1 } else { 0 } }
-    let at: u64 = if parts.len() > 1 { match (try std.num.parse_u64(parts[1].trim())).ok() { .Some(c) => if c > 0 { c - 1 } else { 0 }, .None => 0 } } else { 0 }
-    .Some(e.inside(Pos { line, at }))
+    let across: u64 = if parts.len() == 2 { match (try std.num.parse_u64(parts[1].trim())).ok() { .Some(c) => if c > 0 { c - 1 } else { 0 }, .None => 0 } } else { 0 }
+    let line = std.num.min(line, e.text.lines.len() - 1)
+    .Some(Pos { line, at: byte_of_char(e.text.lines[line], across) })
 }
 
 /// A line, with the break at its end.
@@ -282,16 +296,38 @@ priv fn Editor.extend_to(mut e: Editor, p: Pos) {
     e.place_carets(all)
 }
 
-priv fn Editor.drag_to(mut e: Editor, x: f32, y: f32) {
-    if e.drag == .None { return }
-    // Past an edge, the view follows.
-    if y < 0.0 { e.y += y.to_f64() } else if y > e.size.h { e.y += (y - e.size.h).to_f64() }
-    let left = e.gutter()
-    if !e.wrap { if x < left { e.x += x - left } else if x > e.size.w - TRACK { e.x += x - e.size.w + TRACK } }
-    e.keep_in_bounds()
-    let y = std.f32.clamp(y, 0.0, e.size.h)
-    e.pull_to(e.place_at(x, y), x - left - TEXT_PAD + e.x, e.y + y.to_f64())
+/// Extends what is being selected to where the pointer is.
+priv fn Editor.pull(mut e: Editor) {
+    let (x, y) = (e.pulled[0], std.f32.clamp(e.pulled[1], 0.0, e.size.h))
+    e.pull_to(e.place_at(x, y), x - e.gutter() - TEXT_PAD + e.x, e.y + y.to_f64())
 }
+
+/// A place past no edge, until the pointer says where it is.
+priv fn Editor.middle(e: Editor) -> [f32; 2] { [(e.gutter() + e.size.w) / 2.0, e.size.h / 2.0] }
+
+/// While what is held is past an edge, each frame goes on that way.
+priv fn Editor.pull_on(mut e: Editor) {
+    let was = e.pulls
+    e.pulls = false
+    if e.drag == .None { return }
+    let frames = frames_since(if was { e.pulled_ns } else { e.now_ns }, e.now_ns)
+    e.pulled_ns = e.now_ns
+    let (old_y, old_x) = (e.y, e.x)
+    e.y += (edge_speed(past(e.pulled[1], 0.0, e.size.h)) * frames).to_f64()
+    if !e.wrap { e.x += edge_speed(past(e.pulled[0], e.gutter(), e.size.w - TRACK)) * frames }
+    e.keep_in_bounds()
+    if e.y == old_y && e.x == old_x { return }
+    e.pulls = true
+    e.fresh = true
+    e.pull()
+}
+
+/// How far `v` is below `from`, as less than 0, or above `to`.
+fn past(v: f32, from: f32, to: f32) -> f32 { if v < from { v - from } else if v > to { v - to } else { 0.0 } }
+/// How far the view goes in a sixtieth of a second for a pointer so far past its edge.
+fn edge_speed(d: f32) -> f32 { std.f32.clamp(d, -300.0, 300.0) / 4.0 }
+/// The sixtieths of a second since a time, and one for no time at all.
+fn frames_since(since: u64, now: u64) -> f32 { if now <= since { 1.0 } else { std.f32.min((now - since).to_f32() * 60.0 / 1_000_000_000.0, 60.0) } }
 
 /// Extends what is being selected to a place, which is `x` and `y` from the text's corner.
 fn Editor.pull_to(mut e: Editor, p: Pos, x: f32, y: f64) { if e.drag == .Columns { e.select_columns(x, y) } else { e.extend_to(p) } }
@@ -332,7 +368,7 @@ fn Editor.run(mut e: Editor, c: EditorCommand) -> EditorEvent {
             else { e.leads(p, to) }
         },
         .CutToLineEnd => {
-            let pieces = [if c.head.at == e.text.lines[c.head.line].len() { "\n" } else { e.text.lines[c.head.line][c.head.at..].clone() } for c in e.carets]
+            let pieces = [if !c.is_empty() { e.slice(c.start(), c.end()) } else if c.head.at == e.text.lines[c.head.line].len() { "\n" } else { e.text.lines[c.head.line][c.head.at..].clone() } for c in e.carets]
             let _ = e.run(.DeleteTo(.LineEnd))
             return .Copy(std.text.join(pieces, "\n"))
         },
@@ -384,7 +420,7 @@ fn Editor.run(mut e: Editor, c: EditorCommand) -> EditorEvent {
         .ScrollPage { down } => { let by = std.f32.max(e.size.h - 40.0, e.size.h / 2.0).to_f64(); e.y += if down { by } else { 0.0 - by } },
         .ToggleWrap => e.wrap = !e.wrap,
         .ToggleNumbers => e.no_numbers = !e.no_numbers,
-        .Chord(first) => e.swallow = !first,
+        .Chord(_) => {},
         .Fold => { let _ = e.fold_at(e.head().line) },
         .Unfold => { let _ = e.unfold_at(e.head().line, false) },
         .ToggleFold => { let line = e.head().line; if !e.unfold_at(line, false) { let _ = e.fold_at(line) } },
@@ -562,15 +598,18 @@ fn Editor.x_in_row(e: Editor, p: Pos) -> f32 {
 }
 
 /// Whether it has to be laid out and drawn again.
-pub fn Editor.wants_frame(e: Editor) -> bool { e.stale || e.fresh }
+pub fn Editor.wants_frame(e: Editor) -> bool { e.stale || e.fresh || e.pulls }
 
-/// How long the caret shows, and how long it doesn't.
-const BLINK_NS: u64 = 530_000_000
+/// How long the caret shows, and how long it doesn't; and for how long it blinks before it stays.
+const BLINK_NS: u64 = 500_000_000
+const BLINKS_NS: u64 = 30_000_000_000
+
+/// When a caret that moved last at `since` next shows or hides.
+fn blink_after(since: u64, now_ns: u64) -> Option<u64> { if now_ns < since || now_ns - since >= BLINKS_NS { .None } else { .Some(since + ((now_ns - since) / BLINK_NS + 1) * BLINK_NS) } }
 
 /// When the caret next shows or hides, on the steady clock.
 pub fn Editor.next_blink(e: Editor, now_ns: u64) -> Option<u64> {
-    if !e.focused || now_ns < e.caret_ns { return .None }
-    .Some(e.caret_ns + ((now_ns - e.caret_ns) / BLINK_NS + 1) * BLINK_NS)
+    if e.focused { blink_after(e.caret_ns, now_ns) } else { .None }
 }
 
 /// Lays out what the next frame shows. `size` is the code font's.
@@ -605,6 +644,7 @@ pub fn Editor.lay_out(mut e: Editor, mut h: nova.richtext.Highlighter, size: f32
             if e.pinned.len() > 0 && top < e.y + e.band().to_f64() { e.y = std.f64.max(top - e.band().to_f64() - e.metrics.line.to_f64(), 0.0) }
         }
         e.keep_in_bounds()
+        e.pull_on()
     }
     e.stale = !e.text.highlight_lines(mut h, e.shown())
     let arrows: Vec<u64> = if e.gutter_line is .Some(_) { [i for i in e.shown() if !e.is_folded(i) && e.can_fold(i)] } else { [] }
