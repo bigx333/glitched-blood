@@ -1093,7 +1093,14 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 ### 150. Seven settings do nothing
 - **Where:** `internal/protocol/models.go:1372` to `:1440`. Nothing in `internal/daemon` or `cmd` reads `userEmail`, `gitSign`, `branchPrefix`, `titlePrompt`, `worktreeFolder` or `compactAtOverrides["archive_idle_days"]`; `userName` is only the author of comments (`pages/issues.go`, `pages/pulls.go`).
 - **What happens:** Settings takes and saves them, says "Saved", and nothing changes: commits aren't signed with "Sign commits" and have git's own name and address, new branches keep their prefix, titles ignore the instructions, worktrees stay in the usual folder, and idle threads are never archived.
-- **Fix:** the user decides, since each is something new the daemon would do: pass `-S` and `user.name`/`user.email` to `git.commit`; use the prefix and the folder for new worktrees; give the instructions to whatever writes titles, which today is a rule without a model (`GenerateLocalTitle`); archive settled threads once a day. Or take the settings away.
+- **Fix:** the user decides, setting by setting. What each would take in the daemon, and what could go wrong:
+  - **Sign commits:** `-S` on `git.commit`, which only the Diffs pane calls; agents commit by themselves and wouldn't be signed. git obeys `commit.gpgsign` of the user already, so the switch matters only without it. Without a key every commit fails. A passphrase can't be asked for: the daemon has no terminal, so it needs a pinentry with a window, or `ssh-agent`, whose address a daemon started by launchd may not have. The error has to be shown as it is.
+  - **Git email and name:** `-c user.name=… -c user.email=…` on the same call. It would win over what a repository sets for itself, so a work address could end up in a private project or the other way round. Better only where git knows none. Agents would need `GIT_AUTHOR_*` in their environment, with the same doubt.
+  - **Branch prefix:** in the place of `glitched-nova/` in `internal/daemon/runtime/git/worktree.go:164`. Subagents have `nova/` of their own (`subagent_git.go:86`). The text has to be a valid start of a branch name, and a prefix `x/` fails in a repository that has a branch `x`. Branches there are keep their names.
+  - **Worktree folder:** in the place of `{data}/worktrees`; the variable `NOVA_WORKTREES_DIR` does that already at the start. Existing worktrees must stay where they are: git and the database have their full paths, and agents work in them. Three checks take `worktrees/` in the data folder for the only one (`workspace/fs.go:185`, `handlers_threads.go:3219`, `skills/overlay.go:85`): without a change there an agent couldn't read its own files. Rift needs the folder on the volume of the repository. The path is the hub's, not this Mac's.
+  - **Title instructions:** titles come from a rule that shortens the first message, without a model, so there is nothing to instruct. It would take a call to a model for each new thread: it costs, takes seconds, and sends the message to that provider once more. The rule would stay for when it fails.
+  - **Archive idle threads:** once a day, `thread.archive` for what was settled longer ago. Left out must be: a thread that runs, waits for an answer, has messages queued or an open question, is pinned or a Captain or in one's crew, or has uncommitted changes in its worktree, since archived threads are out of sight. The page shows 30 also when nothing was ever saved, so only a saved number may count; and who saved one long ago would see a hundred threads go on the first day, so it should say what it did, with a way back.
+  Or take away those that aren't worth it.
 - **Repeat:** turn on "Sign commits (GPG / SSH)" and commit from Nova: `git log --show-signature` shows none.
 - **Status:** the user decides
 
@@ -1166,7 +1173,8 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** one click on Delete ends a sandbox with everything in it. Remove forgets a machine with its token, and pairing it again takes a code from that machine. Deleting a worktree, removing a project or an account does ask.
 - **Fix:** ask, as for a worktree.
 - **Repeat:** press Delete beside a sandbox.
-- **Status:** the user decides: each needs a new question, as in 36
+- **Test:** "159: a sandbox goes only after a yes, which says what goes with it" and "159: a paired machine is removed only after a yes; one without a token at once" in `app/ui/settings/faults_tests.blood`
+- **Status:** 3ba46e8
 
 ### 190. A port that is no number is taken for the usual one
 - **Where:** `addSSHMachine` in `internal/ui/pages/settings_machines_card.go:732`: `sshPort, _ := strconv.Atoi(…)`.
