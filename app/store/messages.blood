@@ -87,6 +87,17 @@ pub fn update_message(msg: nova.protocol.Message) -> nova.protocol.Message needs
     get_message(msg.id)?
 }
 
+/// Stores for each active message which one it follows, where that isn't known yet. Nobody else
+/// writes it down, and without it a version doesn't know what followed from it.
+priv fn link_active_messages(w: Writer, thread_id: str) needs { Db } fails { Error } {
+    let last: str = ""
+    for r in w.read(sql"SELECT id, parent_id FROM messages WHERE thread_id = $thread_id AND is_active = 1 ORDER BY created_at ASC, rowid ASC")? {
+        let id = text_at(r, 0)
+        if !last.is_empty() && text_at(r, 1).is_empty() { let _ = w.write(sql"UPDATE messages SET parent_id = $last WHERE id = $id")? }
+        last = id
+    }
+}
+
 /// The messages of a version group and everything that follows from them.
 priv fn message_group_and_descendants(w: Writer, thread_id: str, group: str) -> Vec<str> needs { Db } fails { Error } {
     let children: Map<str, Vec<str>> = Map.new()
@@ -117,7 +128,7 @@ priv struct MessageNode {
 priv fn message_latest_chain(w: Writer, thread_id: str, root: str) -> Vec<str> needs { Db } fails { Error } {
     let children: Map<str, Vec<MessageNode>> = Map.new()
     for r in w.read(sql"SELECT id, parent_id, version_group_id, version_index, created_at
-		FROM messages WHERE thread_id = $thread_id ORDER BY created_at ASC")? {
+		FROM messages WHERE thread_id = $thread_id ORDER BY created_at ASC, rowid ASC")? {
         let id = text_at(r, 0)
         let parent = text_at(r, 1)
         let group = or_text(text_at(r, 2), id)
@@ -142,25 +153,32 @@ priv fn message_latest_chain(w: Writer, thread_id: str, root: str) -> Vec<str> n
     out
 }
 
+/// Fails for a message that belongs to a version nobody sees, which a change to it would mix in.
+priv fn check_shown(w: Writer, thread_id: str, group: str) needs { Db } fails { Error } {
+    if w.read_int(sql"SELECT COUNT(*) FROM messages WHERE thread_id = $thread_id AND version_group_id = $group AND is_active = 1")? == 0 { fail .Conflict("the message belongs to another version of the conversation") }
+}
+
 /// Adds an edited version of a message and makes it the active one, without what followed from the
-/// other versions.
+/// other versions. It keeps the files that were sent with the message.
 pub fn edit_message_version(p: nova.protocol.MessageEditParams) -> nova.protocol.Message needs { Db } fails { Error } {
     if p.thread_id.is_empty() || p.message_id.is_empty() { fail .InvalidInput("threadId and messageId are required") }
     let at = now_ns()
     let id = new_id("msg_")?
     let branch = new_id("br_")?
     with_write(|w: Writer| -> () {
-        let row = w.read_first(sql"SELECT id, role, parent_id, version_group_id, model_id
+        link_active_messages(w, p.thread_id)?
+        let row = w.read_first(sql"SELECT id, role, parent_id, version_group_id, model_id, attachments_json
 			FROM messages WHERE id = ${p.message_id} AND thread_id = ${p.thread_id}")?
         let .Some(r) = row else { fail Error.NotFound("") }
         let group = or_text(text_at(r, 3), p.message_id)
+        check_shown(w, p.thread_id, group)?
         let version = w.read_int(sql"SELECT COALESCE(MAX(version_index), 0) + 1 FROM messages WHERE thread_id = ${p.thread_id} AND version_group_id = $group")?
         for old in message_group_and_descendants(w, p.thread_id, group)? { let _ = w.write(sql"UPDATE messages SET is_active = 0 WHERE id = $old")? }
         let _ = w.write(sql"INSERT INTO messages (
 					id, thread_id, run_id, role, status, text, reasoning, parts_json, attachments_json,
 					parent_id, edit_of_message_id, version_group_id, version_index, is_active, branch_id,
 					model_id, usage_json, created_at, updated_at
-				) VALUES ($id, ${p.thread_id}, '', ${text_at(r, 1)}, 'complete', ${p.text}, '', NULL, NULL, ${text_at(r, 2)}, $group, $group, $version, 1, $branch, ${text_at(r, 4)}, NULL, $at, $at)")?
+				) VALUES ($id, ${p.thread_id}, '', ${text_at(r, 1)}, 'complete', ${p.text}, '', NULL, ${r.vals[5]}, ${text_at(r, 2)}, $group, $group, $version, 1, $branch, ${text_at(r, 4)}, NULL, $at, $at)")?
         let _ = w.write(sql"UPDATE threads SET last_message_at = $at, updated_at = $at WHERE id = ${p.thread_id}")?
     })?
     get_message(id)?
@@ -185,7 +203,17 @@ pub fn message_sent_since(r: CommandReceipt, text: str) -> Option<nova.protocol.
     if row is .Some(found) { .Some(get_message(text_at(found, 0))?) } else { .None }
 }
 
+/// The user's prompt that `m`, a message of `m.thread_id`, answers: the last one before it.
+pub fn prompt_before(m: nova.protocol.Message) -> Option<nova.protocol.Message> needs { Db } fails { Error } {
+    let row = read_first(sql"SELECT p.id FROM messages p, messages m
+			WHERE m.id = ${m.id} AND p.thread_id = m.thread_id AND p.role = 'user' AND p.is_active = 1
+			AND (p.created_at < m.created_at OR (p.created_at = m.created_at AND p.rowid < m.rowid))
+			ORDER BY p.created_at DESC, p.rowid DESC LIMIT 1")?
+    if row is .Some(found) { .Some(get_message(text_at(found, 0))?) } else { .None }
+}
+
 /// Makes version `p.version` (from 1) of a message active, with the conversation that followed it.
+/// Fails with `Conflict` while a turn runs, whose reply would end up in the other version.
 pub fn switch_message_version(p: nova.protocol.MessageSwitchVersionParams) -> nova.protocol.Message needs { Db } fails { Error } {
     if p.thread_id.is_empty() || p.message_id.is_empty() || p.version <= 0 { fail .InvalidInput("threadId, messageId, and positive version are required") }
     let target = with_write(|w: Writer| -> str {
@@ -193,6 +221,9 @@ pub fn switch_message_version(p: nova.protocol.MessageSwitchVersionParams) -> no
         let group = or_text(text_at(r, 0), p.message_id)
         let .Some(v) = w.read_first(sql"SELECT id FROM messages WHERE thread_id = ${p.thread_id} AND version_group_id = $group AND version_index = ${p.version}")? else { fail Error.NotFound("") }
         let chosen = text_at(v, 0)
+        if w.read_int(sql"SELECT active_run_id <> '' FROM threads WHERE id = ${p.thread_id}")? != 0 { fail Error.Conflict("the version can be changed when the turn is over") }
+        check_shown(w, p.thread_id, group)?
+        link_active_messages(w, p.thread_id)?
         let on = message_latest_chain(w, p.thread_id, chosen)?
         for id in message_group_and_descendants(w, p.thread_id, group)? { let _ = w.write(sql"UPDATE messages SET is_active = 0 WHERE id = $id")? }
         for id in on { let _ = w.write(sql"UPDATE messages SET is_active = 1 WHERE id = $id")? }
@@ -206,30 +237,30 @@ pub fn switch_message_version(p: nova.protocol.MessageSwitchVersionParams) -> no
 pub fn list_messages(p: nova.protocol.MessageListParams) -> nova.protocol.MessageListResult needs { Db } fails { Error } {
     if p.thread_id.is_empty() { fail .InvalidInput("threadId is required") }
     let limit: i64 = if p.limit <= 0 { 200 } else { p.limit }
-    let before: Option<i64> = .None
+    let before: Option<(i64, i64)> = .None
     if !p.before_id.is_empty() {
-        let row = read_first(sql"SELECT created_at FROM messages WHERE id = ${p.before_id} AND thread_id = ${p.thread_id}")?
-        if row is .Some(r) { before = .Some(int_at(r, 0)) }
+        let row = read_first(sql"SELECT created_at, rowid FROM messages WHERE id = ${p.before_id} AND thread_id = ${p.thread_id}")?
+        if row is .Some(r) { before = .Some((int_at(r, 0), int_at(r, 1))) }
     }
-    let rows = if before is .Some(at) {
+    let rows = if before is .Some((at, rowid)) {
         read(sql"SELECT id, thread_id, run_id, role, status, text, reasoning, parts_json, attachments_json,
 				parent_id, edit_of_message_id, version_group_id, version_index, is_active, branch_id, model_id, usage_json, created_at, updated_at
 				FROM messages
-				WHERE thread_id = ${p.thread_id} AND is_active = 1 AND created_at < $at
-				ORDER BY created_at DESC LIMIT ${limit + 1}")?
+				WHERE thread_id = ${p.thread_id} AND is_active = 1 AND (created_at < $at OR (created_at = $at AND rowid < $rowid))
+				ORDER BY created_at DESC, rowid DESC LIMIT ${limit + 1}")?
     } else {
         read(sql"SELECT id, thread_id, run_id, role, status, text, reasoning, parts_json, attachments_json,
 				parent_id, edit_of_message_id, version_group_id, version_index, is_active, branch_id, model_id, usage_json, created_at, updated_at
 				FROM messages
 				WHERE thread_id = ${p.thread_id} AND is_active = 1
-				ORDER BY created_at DESC LIMIT ${limit + 1}")?
+				ORDER BY created_at DESC, rowid DESC LIMIT ${limit + 1}")?
     }
     let has_more = rows.len().to_i64() > limit
     if has_more { rows.truncate(limit.to_u64()) }
     rows.reverse()
     let messages: Vec<nova.protocol.Message> = []
     for r in rows { messages.push(message_hydrated(r)?) }
-    let turn_items = list_turn_items(p.thread_id, "")?
+    let turn_items = list_shown_turn_items(p.thread_id)?
     let requests = list_runtime_requests(nova.protocol.RequestListParams { thread_id: p.thread_id.clone() })?
     let queue = list_queued_messages(p.thread_id)?
     let reply_actions = list_active_reply_actions(p.thread_id)?

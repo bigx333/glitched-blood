@@ -118,14 +118,18 @@ priv fn folder_item_insert(folder_id: str, thread_id: str, position: i64) -> sql
     sql"INSERT OR IGNORE INTO folder_items (folder_id, thread_id, position) VALUES ($folder_id, $thread_id, $position)"
 }
 
-/// The next `CODE-n` in a project, "" when the project is missing or has no code.
+/// The next `CODE-n` in a project, "" when the project is missing or has no code. Counting the
+/// threads isn't enough: once one is deleted or moved, the count is a number that another one has.
 priv fn thread_next_code(w: Writer, project_id: str) -> str needs { Db } fails { Error } {
     if project_id.is_empty() { return "" }
     let .Some(r) = w.read_first(sql"SELECT code FROM projects WHERE id = $project_id")? else { return "" }
     let prefix = thread_trim(text_at(r, 0))
     if prefix.is_empty() { return "" }
-    let n = w.read_int(sql"SELECT COUNT(*) + 1 FROM threads WHERE project_id = $project_id")?
-    "${std.text.upper(prefix)}-$n"
+    let start = "${std.text.upper(prefix)}-"
+    let n = w.read_int(sql"SELECT MAX(
+			(SELECT COUNT(*) FROM threads WHERE project_id = $project_id),
+			(SELECT COALESCE(MAX(CAST(substr(code, length($start) + 1) AS INTEGER)), 0) FROM threads WHERE substr(code, 1, length($start)) = $start)) + 1")?
+    "$start$n"
 }
 
 /// [[create_thread]], with the lifecycle row of a subagent draft in the same transaction.
@@ -379,7 +383,18 @@ priv fn thread_archive_update(id: str, archived: bool, at: i64) -> sql.Query {
     sql"UPDATE threads SET archived=$archived,archived_at=$archived_at,updated_at=$at WHERE $which"
 }
 
-priv fn thread_delete(id: str) -> sql.Query { sql"DELETE FROM threads WHERE id IN (${thread_family(id)})" }
+/// Deletes a thread and its subagents: the last of the writes, whose rows are the threads. Before it
+/// go what no foreign key takes along: its events, finished side effects and variables. The newest
+/// event stays, since clients count on its number never going back.
+priv fn thread_delete(id: str) -> Vec<sql.Query> needs { std.sys.Clock } {
+    [
+        sql"DELETE FROM events WHERE thread_id IN (${thread_family(id)}) AND seq < (SELECT MAX(seq) FROM events)",
+        sql"DELETE FROM effect_outbox WHERE thread_id IN (${thread_family(id)}) AND status NOT IN ('pending', 'claimed')",
+        sql"DELETE FROM env_vars WHERE scope = 'thread' AND scope_id IN (${thread_family(id)})",
+        crew_release(sql"captain_id IN (${thread_family(id)})"),
+        sql"DELETE FROM threads WHERE id IN (${thread_family(id)})",
+    ]
+}
 
 priv fn thread_unread_update(id: str, unread: bool, at: i64) -> sql.Query {
     let count: i64 = if unread { 1 } else { 0 }
@@ -415,7 +430,9 @@ pub fn mark_thread_read(id: str, unread: bool) -> nova.protocol.Thread needs { D
 }
 
 /// Deletes a thread, its subagents, and everything that belongs to them.
-pub fn delete_thread(id: str) needs { Db } fails { Error } { thread_found(write(thread_delete(id))?)? }
+pub fn delete_thread(id: str) needs { Db } fails { Error } {
+    if bulk_delete_threads([id.clone()])? == 0 { fail .NotFound("") }
+}
 
 /// Returns how many threads changed, subagents included.
 pub fn bulk_archive_threads(ids: Vec<str>, archived: bool) -> i64 needs { Db } fails { Error } {
@@ -424,7 +441,17 @@ pub fn bulk_archive_threads(ids: Vec<str>, archived: bool) -> i64 needs { Db } f
 }
 
 /// Returns how many threads were deleted, subagents included.
-pub fn bulk_delete_threads(ids: Vec<str>) -> i64 needs { Db } fails { Error } { thread_write_total([thread_delete(id) for id in ids])? }
+pub fn bulk_delete_threads(ids: Vec<str>) -> i64 needs { Db } fails { Error } {
+    let total: i64 = 0
+    with_write(|w: Writer| -> () {
+        for id in ids {
+            let rows: i64 = 0
+            for q in thread_delete(id) { rows = w.write(q)?.rows }
+            total += rows
+        }
+    })?
+    total
+}
 
 pub fn bulk_mark_threads_read(ids: Vec<str>, unread: bool) -> i64 needs { Db } fails { Error } {
     let at = now_ns()
@@ -442,7 +469,7 @@ pub fn fork_thread(p: nova.protocol.ThreadForkParams) -> nova.protocol.Thread ne
         let given = thread_trim(p.title)
         let title = if given.is_empty() { "${orig.title} (Fork)" } else { given }
         let rows = w.read(sql"SELECT id, run_id, role, status, text, reasoning, parts_json, attachments_json, model_id, usage_json, created_at
-			FROM messages WHERE thread_id = ${p.thread_id} AND is_active = 1 ORDER BY created_at ASC")?
+			FROM messages WHERE thread_id = ${p.thread_id} AND is_active = 1 ORDER BY created_at ASC, rowid ASC")?
         let last_message_at: Option<i64> = if rows.is_empty() { .None } else { .Some(at) }
         let _ = w.write(sql"INSERT INTO threads (
 					id, code, kind, project_id, parent_thread_id, captain_id, automation_id,
@@ -462,13 +489,18 @@ pub fn fork_thread(p: nova.protocol.ThreadForkParams) -> nova.protocol.Thread ne
         let parent: str = ""
         let ts = at
         for r in rows {
+            let last = !p.from_message_id.is_empty() && text_at(r, 0) == p.from_message_id
+            // Nothing is going to finish the copy of a reply that is still being written.
+            let writing = text_at(r, 3) == "streaming"
+            if writing && thread_trim(text_at(r, 4)).is_empty() { if last { break } else { continue } }
+            let status = if writing { "aborted" } else { text_at(r, 3) }
             let copy = new_id("msg_")?
             let _ = w.write(sql"INSERT INTO messages (
 					id, thread_id, run_id, role, status, text, reasoning, parts_json, attachments_json,
 					parent_id, edit_of_message_id, version_group_id, version_index, is_active, branch_id,
 					model_id, usage_json, created_at, updated_at
-				) VALUES ($copy, $id, '', ${text_at(r, 2)}, ${text_at(r, 3)}, ${text_at(r, 4)}, ${text_at(r, 5)}, ${r.vals[6]}, ${r.vals[7]}, $parent, '', $copy, 1, 1, 'main', ${text_at(r, 8)}, ${r.vals[9]}, $ts, $ts)")?
-            if !p.from_message_id.is_empty() && text_at(r, 0) == p.from_message_id { break }
+				) VALUES ($copy, $id, '', ${text_at(r, 2)}, $status, ${text_at(r, 4)}, ${text_at(r, 5)}, ${r.vals[6]}, ${r.vals[7]}, $parent, '', $copy, 1, 1, 'main', ${text_at(r, 8)}, ${r.vals[9]}, $ts, $ts)")?
+            if last { break }
             parent = copy
             ts += 1
         }

@@ -149,3 +149,59 @@ test "threads: a fork copies the active messages up to one" {
         assert (try fork_thread(nova.protocol.ThreadForkParams { thread_id: "gone" })).err() == .Some(.NotFound(""))
     }
 }
+
+test "threads: a code is given once" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let project_id = test_app_project()?
+        let made = [create_thread(nova.protocol.ThreadCreateParams { project_id: project_id.clone(), title: "$i" })? for i in 1..4]
+        assert [t.code.clone() for t in made] == ["APP-1", "APP-2", "APP-3"]
+        delete_thread(made[0].id)?
+        assert create_thread(nova.protocol.ThreadCreateParams { project_id: project_id.clone() })?.code == "APP-4"
+        // Another project may have the same code.
+        let _ = write(sql"INSERT INTO projects(id, name, code, root_path, created_at, updated_at) VALUES('prj_2', 'App 2', 'APP', '/tmp/app2', 1, 1)")?
+        assert create_thread(nova.protocol.ThreadCreateParams { project_id: "prj_2" })?.code == "APP-5"
+    }
+}
+
+test "threads: a fork takes along what was said of a reply that is still being written" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let t = test_thread("t")?.id
+        for (id, text, status) in [("m1", "Hi", "complete"), ("m2", "Half an ans", "streaming"), ("m3", " ", "streaming")] {
+            let _ = create_message(nova.protocol.Message { id: id.clone(), thread_id: t.clone(), run_id: "r", role: if id == "m1" { .User } else { .Assistant }, text: text.clone(), status: status.clone() })?
+        }
+        for from in ["", "m3"] {
+            let copy = fork_thread(nova.protocol.ThreadForkParams { thread_id: t.clone(), from_message_id: from.clone() })?
+            let said = list_messages(nova.protocol.MessageListParams { thread_id: copy.id.clone() })?.messages.items
+            assert [(m.text.clone(), m.status.clone()) for m in said] == [("Hi", "complete"), ("Half an ans", "aborted")]
+        }
+    }
+}
+
+test "threads: a deleted one leaves nothing of it in the database, and another's stays" {
+    provide { nova.store.sqlite.LibSqlite, std.sys.Host, nova.store.sqlite.Open(":memory:", .{}), Store.Live("") } {
+        let gone = test_thread("gone")?.id
+        let kept = test_thread("kept")?.id
+        for t in [gone.clone(), kept.clone()] {
+            let _ = commit_events(CommitRequest { thread_id: t.clone(), events: [EventInput { event_type: "delta", payload: "{\"text\":\"said\"}" }], effects: [EffectInput { kind: "turn.start", payload: "{\"text\":\"asked\"}" }] })?
+            for ef in claim_outbox_effects(t, 0, now())? { complete_outbox_effect(ef.id)? }
+            let _ = set_env_var(nova.protocol.ProjectEnvSetParams { scope: .Thread, scope_id: t.clone(), key: "TOKEN", value: "secret", secret: true })?
+        }
+        // One of its effects still runs when it goes.
+        let _ = commit_events(CommitRequest { thread_id: gone.clone(), effects: [EffectInput { kind: "turn.stop" }] })?
+        let last = claim_outbox_effects(gone, 0, now())?
+        let seq = high_water_seq()?
+        delete_thread(gone)?
+        assert read_int(sql"SELECT COUNT(*) FROM effect_outbox WHERE thread_id = $gone")? == 1
+        complete_outbox_effect(last[0].id)?
+        for t in [gone.clone(), kept.clone(), ""] { drop_orphan_effects(t)? }
+        for id in [gone.clone(), kept.clone()] {
+            let left: i64 = if id == gone { 0 } else { 1 }
+            assert read_int(sql"SELECT COUNT(*) FROM events WHERE thread_id = $id")? == left
+            assert read_int(sql"SELECT COUNT(*) FROM effect_outbox WHERE thread_id = $id")? == left
+            assert read_int(sql"SELECT COUNT(*) FROM env_vars WHERE scope_id = $id")? == left
+        }
+        // The newest event stays, as clients go by its number.
+        delete_thread(kept)?
+        assert high_water_seq()? == seq && read_int(sql"SELECT COUNT(*) FROM events")? == 1
+    }
+}
