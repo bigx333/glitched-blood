@@ -28,21 +28,28 @@ pub enum ThreadMsg {
     AskRemoveProject(str),
 
     /// The hub's answer to a snooze, settling or reopening
-    Placed { id: str, what: str, reply: Result<nova.protocol.Thread, nova.ui.backend.CallError> },
+    Placed { id: str, what: Change, reply: Result<nova.protocol.Thread, nova.ui.backend.CallError> },
     MovedToProject { id: str, project_id: str, mode: str, reply: Result<(nova.protocol.Thread, Option<Vec<nova.protocol.Worktree>>), nova.ui.backend.CallError> },
     MovedToHost { id: str, host_id: str, reply: Result<nova.protocol.ThreadMoveHostResult, nova.ui.backend.CallError> },
     CaptainRetried { id: str, error: Option<nova.ui.backend.CallError> },
-    CaptainDeleted(Option<nova.ui.backend.CallError>),
+    /// The answer to any other change of a thread
+    Changed { id: str, what: Change, error: Option<nova.ui.backend.CallError> },
+    CaptainDeleted { id: str, error: Option<nova.ui.backend.CallError> },
     ProjectRemoved { id: str, project: Option<nova.protocol.Project>, at: u64, error: Option<nova.ui.backend.CallError> },
     ProjectRestored { id: str, project: Option<nova.protocol.Project>, at: u64, reply: Result<nova.protocol.Project, nova.ui.backend.CallError> },
     Nothing,
 }
 
+/// What the window changes in a thread before the hub has answered. Snoozing, settling and reopening change
+/// the same: where Activity lists it.
+@derive(Copy, Eq, Show)
+pub enum Change { Snooze, Settle, Reopen, Pin, Unpin, Archive, Folder, Demote }
+
 @derive(Eq)
 pub enum ThreadJob {
-    Update { what: str, params: nova.protocol.ThreadUpdateParams },
-    /// A call whose answer changes nothing here
-    Tell { method: str, params: nova.protocol.RawJson },
+    Update { what: Change, params: nova.protocol.ThreadUpdateParams },
+    /// A call whose answer changes nothing here, unless it refuses `what`
+    Tell { id: str, what: Change, method: str, params: nova.protocol.RawJson },
     ToProject(nova.protocol.ThreadUpdateParams),
     ToHost(nova.protocol.ThreadMoveHostParams),
     Retry { id: str, message_id: str, send: nova.protocol.MessageSendParams, limit_ms: i64 },
@@ -58,36 +65,44 @@ fn State.on_thread(mut s: State, mut app: nova.ui.state.AppState, move msg: Thre
         .Pin(id) => {
             let .Some(t) = app.find_thread(id) else { return }
             let on = !t.pinned
+            let what: Change = if on { .Pin } else { .Unpin }
+            s.keep(app, id, what)
             let _ = app.update_listed(id) { mut x => x.pinned = on }
-            cx.run(.Tell { method: nova.protocol.METHOD_THREAD_PIN, params: nova.protocol.RawJson.of(nova.protocol.ThreadToggleParams { id: id.clone(), value: on }) })
+            cx.run(.Tell { id: id.clone(), what, method: nova.protocol.METHOD_THREAD_PIN, params: nova.protocol.RawJson.of(nova.protocol.ThreadToggleParams { id: id.clone(), value: on }) })
         },
         .Archive(id) => {
-            if !app.update_listed(id, { mut x => x.archived = true }) { return }
-            cx.run(.Tell { method: nova.protocol.METHOD_THREAD_ARCHIVE, params: nova.protocol.RawJson.of(nova.protocol.ThreadToggleParams { id: id.clone(), value: true }) })
+            if !app.has_thread(id) { return }
+            s.keep(app, id, .Archive)
+            let _ = app.update_listed(id) { mut x => x.archived = true }
+            cx.run(.Tell { id: id.clone(), what: .Archive, method: nova.protocol.METHOD_THREAD_ARCHIVE, params: nova.protocol.RawJson.of(nova.protocol.ThreadToggleParams { id: id.clone(), value: true }) })
         },
         .Snooze { id, until } => {
             let at = nova.protocol.Time.from_unix_nanos(until)
+            s.keep(app, id, .Snooze)
             s.place(mut app, id, .Snooze) { mut x => x.disposition = .Snoozed; x.snoozed_until = .Some(at); x.settled = false }
             let _ = app.toast(.Info, "Snoozed until ${wake_text(app.zone, until, ", ")}", title_of(app, id))
-            cx.run(.Update { what: "snooze", params: nova.protocol.ThreadUpdateParams { id: id.clone(), disposition: .Some(.Snoozed), snoozed_until: .Some(at) } })
+            cx.run(.Update { what: .Snooze, params: nova.protocol.ThreadUpdateParams { id: id.clone(), disposition: .Some(.Snoozed), snoozed_until: .Some(at) } })
         },
         .Settle(id) => {
+            s.keep(app, id, .Settle)
             s.place(mut app, id, .Settle) { mut x => x.disposition = .Settled; x.snoozed_until = .None; x.settled = true }
             let _ = app.toast(.Success, "Settled. Provisionally.", title_of(app, id))
-            cx.run(.Update { what: "settle", params: nova.protocol.ThreadUpdateParams { id: id.clone(), disposition: .Some(.Settled), clear_snooze: true } })
+            cx.run(.Update { what: .Settle, params: nova.protocol.ThreadUpdateParams { id: id.clone(), disposition: .Some(.Settled), clear_snooze: true } })
         },
         .Reopen(id) => {
+            s.keep(app, id, .Reopen)
             s.place(mut app, id, .Undo) { mut x => x.disposition = .Open; x.snoozed_until = .None; x.settled = false }
-            cx.run(.Update { what: "reopen", params: nova.protocol.ThreadUpdateParams { id: id.clone(), disposition: .Some(.Open), clear_snooze: true } })
+            cx.run(.Update { what: .Reopen, params: nova.protocol.ThreadUpdateParams { id: id.clone(), disposition: .Some(.Open), clear_snooze: true } })
         },
         .Placed { id, what, reply } => match reply {
-            .Err(e) => if e != .Unavailable { let _ = app.toast(.Error, "Failed to $what thread", "$e") },
+            .Err(e) => s.refused(mut app, id, what, e),
             .Ok(t) => {
+                let _ = s.undo.take(what.key(id), false)
                 let got = filled(app, id, t)
-                if got.disposition == .Unknown("") { got.disposition = match what { "snooze" => .Snoozed, "settle" => .Settled, _ => .Open } }
+                if got.disposition == .Unknown("") { got.disposition = match what { .Snooze => .Snoozed, .Settle => .Settled, _ => .Open } }
                 match what {
-                    "snooze" => if got.snoozed_until is .None { if app.find_thread(id) is .Some(x) { got.snoozed_until = x.snoozed_until } },
-                    "settle" => { got.settled = true; got.snoozed_until = .None },
+                    .Snooze => if got.snoozed_until is .None { if app.find_thread(id) is .Some(x) { got.snoozed_until = x.snoozed_until } },
+                    .Settle => { got.settled = true; got.snoozed_until = .None },
                     _ => { got.settled = false; got.snoozed_until = .None },
                 }
                 if t.id != "" { app.upsert_thread(got) }
@@ -126,7 +141,8 @@ fn State.on_thread(mut s: State, mut app: nova.ui.state.AppState, move msg: Thre
                 let _ = app.toast(.Success, "Thread moved", body)
             },
         },
-        .ToFolder { id, folder_id } => file_thread(mut app, id, folder_id, mut cx),
+        .ToFolder { id, folder_id } => s.file_thread(mut app, id, folder_id, mut cx),
+        .Changed { id, what, error } => match error { .Some(e) => s.refused(mut app, id, what, e), .None => { let _ = s.undo.take(what.key(id), false) } },
         .RetryLaunch(id) => { app.retry_launch(id); app.open_thread(id) },
         .DismissLaunch(id) => app.dismiss_launch(id),
 
@@ -137,14 +153,21 @@ fn State.on_thread(mut s: State, mut app: nova.ui.state.AppState, move msg: Thre
             let _ = app.toast(.Error, "Retry failed", "$e")
         },
         .Demote(id) => {
+            s.keep(app, id, .Demote)
             app.captains.retain({ c => c.id != id })
             let _ = app.update_listed(id) { mut x => x.kind = .Thread; x.captain_meta = .None }
             app.touch(.Threads)
-            cx.run(.Tell { method: nova.protocol.METHOD_CAPTAIN_DEMOTE, params: nova.protocol.RawJson.of(nova.protocol.IDParams { id: id.clone() }) })
+            cx.run(.Tell { id: id.clone(), what: .Demote, method: nova.protocol.METHOD_CAPTAIN_DEMOTE, params: nova.protocol.RawJson.of(nova.protocol.IDParams { id: id.clone() }) })
             let _ = app.toast(.Info, "Captain demoted", "Converted back to a standard thread")
         },
-        .DeleteCaptain(id) => delete_captain(mut app, id, mut cx),
-        .CaptainDeleted(error) => if error is .Some(e) && e != .Unavailable { let _ = app.toast(.Error, "Failed to delete Captain", "$e") },
+        .DeleteCaptain(id) => s.delete_captain(mut app, id, mut cx),
+        .CaptainDeleted { id, error } => {
+            let i = s.deleted.find_index({ x => x.id == id }) ?? return
+            let Option.Some(was) = s.deleted.try_remove(i) else { return }
+            let .Some(e) = error else { return }
+            was.bring_back(mut app)
+            let _ = app.toast(.Error, "Failed to delete Captain", "$e")
+        },
 
         .ProjectSettings(id) => {
             app.sidebar.settings_project_id = id.clone()
@@ -217,14 +240,44 @@ priv fn State.place(mut s: State, mut app: nova.ui.state.AppState, id: str, kind
     if !app.reduce_motion { s.gags.play(id, kind, from, app.motion_ns) }
 }
 
+/// A thread's changes of one kind, in `State.undo`.
+priv fn Change.key(c: Change, id: str) -> str {
+    let kind: str = match c { .Snooze | .Settle | .Reopen => "place", .Pin | .Unpin => "pin", .Archive => "archive", .Folder => "folder", .Demote => "demote" }
+    "$kind:$id"
+}
+
+priv fn State.keep(mut s: State, app: nova.ui.state.AppState, id: str, what: Change) { if app.find_thread(id) is .Some(t) { s.undo.keep(what.key(id), t) } }
+
+/// Takes back what the hub refused, and nothing else that has changed since, and says why.
+priv fn State.refused(mut s: State, mut app: nova.ui.state.AppState, id: str, what: Change, e: nova.ui.backend.CallError) {
+    if s.undo.take(what.key(id), true) is .Some(old) {
+        if what == .Demote { app.upsert_thread(old) }
+        let _ = app.update_listed(id) { mut x =>
+            match what {
+                .Snooze | .Settle | .Reopen => { x.disposition = old.disposition.clone(); x.snoozed_until = old.snoozed_until; x.settled = old.settled },
+                .Pin | .Unpin => x.pinned = old.pinned,
+                .Archive => x.archived = old.archived,
+                .Folder => x.folder_id = old.folder_id.clone(),
+                .Demote => {},
+            }
+        }
+    }
+    let title: str = match what {
+        .Snooze => "Failed to snooze thread", .Settle => "Failed to settle thread", .Reopen => "Failed to reopen thread", .Pin => "Failed to pin thread", .Unpin => "Failed to unpin thread"
+        .Archive => "Failed to archive thread", .Folder => "Failed to move thread", .Demote => "Failed to demote Captain"
+    }
+    let _ = app.toast(.Error, title, "$e")
+}
+
 /// Files a thread in a folder, or in none.
-fn file_thread(mut app: nova.ui.state.AppState, id: str, folder_id: str, mut cx: nova.ui.state.Cx<ThreadMsg, ThreadJob>) {
+fn State.file_thread(mut s: State, mut app: nova.ui.state.AppState, id: str, folder_id: str, mut cx: nova.ui.state.Cx<ThreadMsg, ThreadJob>) {
     let .Some(t) = app.find_thread(id) else { return }
     let was = t.folder_id.clone()
     if was == folder_id { return }
+    s.keep(app, id, .Folder)
     let _ = app.update_listed(id) { mut x => x.folder_id = folder_id.clone() }
     let (method, folder) = if folder_id != "" { (nova.protocol.METHOD_FOLDER_ASSIGN, folder_id.clone()) } else { (nova.protocol.METHOD_FOLDER_UNASSIGN, was) }
-    cx.run(.Tell { method: method.clone(), params: nova.protocol.RawJson.of(nova.protocol.FolderThreadParams { folder_id: folder, thread_id: id.clone() }) })
+    cx.run(.Tell { id: id.clone(), what: .Folder, method: method.clone(), params: nova.protocol.RawJson.of(nova.protocol.FolderThreadParams { folder_id: folder, thread_id: id.clone() }) })
 }
 
 priv const RETRY_LIMIT_S: i64 = 15
@@ -244,19 +297,35 @@ priv fn retry_captain(mut app: nova.ui.state.AppState, id: str, mut cx: nova.ui.
     app.open_thread(id)
 }
 
+/// What went with a Captain, until the hub has deleted it.
+struct Deleted { id: str, threads: Vec<nova.protocol.Thread> = [], sandboxes: Vec<nova.protocol.SandboxInstance> = [], host: Option<nova.protocol.Host> = .None }
+
+/// Lists it all again. Its tabs stay closed.
+priv fn Deleted.bring_back(d: Deleted, mut app: nova.ui.state.AppState) {
+    if d.host is .Some(h) { app.upsert_host(h) }
+    for b in d.sandboxes { app.upsert_sandbox(b) }
+    for t in d.threads { if !app.has_thread(t.id) { app.upsert_thread(t) } }
+}
+
 /// Deletes a Captain, with its crew on a sandbox of its own and the sandbox itself once nobody is left.
-priv fn delete_captain(mut app: nova.ui.state.AppState, id: str, mut cx: nova.ui.state.Cx<ThreadMsg, ThreadJob>) {
+priv fn State.delete_captain(mut s: State, mut app: nova.ui.state.AppState, id: str, mut cx: nova.ui.state.Cx<ThreadMsg, ThreadJob>) {
     if nova.ui.state.is_pending_id(id) { app.dismiss_launch(id); return }
     let (title, host) = match app.find_thread(id) { .Some(c) => (if c.title == "" { "Untitled captain" } else { c.title.clone() }, nova.ui.state.trimmed(c.host_id)), .None => ("Untitled captain", "") }
     let boxed = host != "" && app.is_sandbox_host(host)
-    if boxed { for m in [t.id.clone() for t in app.threads if t.id != "" && t.id != id && t.host_id == host && (t.captain_id == id || t.parent_thread_id == id)] { app.remove_thread(m) } }
+    let gone = Deleted { id: id.clone() }
+    if boxed { for t in app.threads { if t.id != "" && t.id != id && t.host_id == host && (t.captain_id == id || t.parent_thread_id == id) { gone.threads.push(t.clone()) } } }
+    for t in gone.threads { app.remove_thread(t.id) }
+    if app.find_thread(id) is .Some(c) { gone.threads.push(c.to_owned()) }
     app.remove_thread(id)
     let empty = boxed && !app.threads.any({ t => !t.archived && t.host_id == host }) && !app.captains.any({ t => !t.archived && t.host_id == host })
     if empty {
-        for b in [x.id.clone() for x in app.sandboxes if x.host_id == host] { app.remove_sandbox(b) }
+        gone.sandboxes = [x.clone() for x in app.sandboxes if x.host_id == host]
+        for b in gone.sandboxes { app.remove_sandbox(b.id) }
+        if app.host(host) is .Some(h) { gone.host = .Some(h.to_owned()) }
         app.remove_host(host)
     }
     let _ = app.toast(.Info, if empty { "Captain and linked sandbox deleted" } else { "Captain deleted" }, title)
+    s.deleted.push(move gone)
     cx.run(.DeleteCaptain(id.clone()))
 }
 
@@ -294,9 +363,9 @@ fn ThreadJob.run(move job: ThreadJob) -> ThreadMsg needs { nova.ui.backend.Backe
     let limit = nova.ui.backend.default_limit()
     match move job {
         .Update { what, params } => .Placed { id: params.id.clone(), what, reply: try nova.ui.backend.call(nova.protocol.METHOD_THREAD_UPDATE, params, limit) },
-        .Tell { method, params } => { let _ = try nova.ui.backend.Backend.call(method, params, limit); .Nothing },
+        .Tell { id, what, method, params } => .Changed { id, what, error: (try nova.ui.backend.Backend.call(method, params, limit)).err() },
         .ToProject(params) => .MovedToProject { id: params.id.clone(), project_id: params.project_id.clone() ?? "", mode: params.worktree_mode.clone() ?? "", reply: try move_to_project(params) },
-        .ToHost(params) => .MovedToHost { id: params.thread_id.clone(), host_id: params.target_host_id.clone(), reply: try nova.ui.backend.call(nova.protocol.METHOD_THREAD_MOVE_HOST, params, limit) },
+        .ToHost(params) => .MovedToHost { id: params.thread_id.clone(), host_id: params.target_host_id.clone(), reply: try nova.ui.backend.call(nova.protocol.METHOD_THREAD_MOVE_HOST, params, nova.ui.backend.long_limit()) },
         .Retry { id, message_id, send, limit_ms } => {
             let wait = std.time.millis(limit_ms)
             let r: Result<(), nova.ui.backend.CallError> = if message_id != "" { try nova.ui.backend.run(nova.protocol.METHOD_MESSAGE_RETRY, nova.protocol.MessageRetryParams { thread_id: id.clone(), message_id: message_id.clone() }, wait) }
@@ -304,8 +373,8 @@ fn ThreadJob.run(move job: ThreadJob) -> ThreadMsg needs { nova.ui.backend.Backe
             .CaptainRetried { id, error: r.err() }
         },
         .DeleteCaptain(id) => {
-            let r: Result<(), nova.ui.backend.CallError> = try nova.ui.backend.run(nova.protocol.METHOD_THREAD_DELETE, nova.protocol.IDParams { id }, limit)
-            .CaptainDeleted(r.err())
+            let r: Result<(), nova.ui.backend.CallError> = try nova.ui.backend.run(nova.protocol.METHOD_THREAD_DELETE, nova.protocol.IDParams { id: id.clone() }, limit)
+            .CaptainDeleted { id, error: r.err() }
         },
         .RemoveProject { id, project, at } => {
             let r: Result<(), nova.ui.backend.CallError> = try nova.ui.backend.run(nova.protocol.METHOD_PROJECT_DELETE, nova.protocol.IDParams { id: id.clone() }, limit)
@@ -317,7 +386,7 @@ fn ThreadJob.run(move job: ThreadJob) -> ThreadMsg needs { nova.ui.backend.Backe
 
 /// Moves a thread, and reads the worktrees again, as the move may have made one.
 priv fn move_to_project(params: nova.protocol.ThreadUpdateParams) -> (nova.protocol.Thread, Option<Vec<nova.protocol.Worktree>>) needs { nova.ui.backend.Backend } fails { nova.ui.backend.CallError } {
-    let t: nova.protocol.Thread = nova.ui.backend.call(nova.protocol.METHOD_THREAD_UPDATE, params, nova.ui.backend.default_limit())?
+    let t: nova.protocol.Thread = nova.ui.backend.call(nova.protocol.METHOD_THREAD_UPDATE, params, nova.ui.backend.long_limit())?
     let trees: Result<nova.protocol.WorktreeListResult, nova.ui.backend.CallError> = try nova.ui.backend.call(nova.protocol.METHOD_WORKTREE_LIST, nova.protocol.WorktreeListParams {}, nova.ui.backend.default_limit())
     (t, match trees { .Ok(r) => .Some([w.clone() for w in r.worktrees.items]), .Err(_) => .None })
 }

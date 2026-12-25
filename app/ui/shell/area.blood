@@ -116,8 +116,8 @@ pub enum Job {
 
 /// What only this area shows and nobody else reads.
 pub struct State {
-    /// The toast expiry already waited for, so one timer runs at a time
-    priv pruning: bool = false
+    /// When the timer for the toasts comes, in nanoseconds since 1970; 0 for none
+    priv prune_at: i64 = 0
     search: Search = Search {}
     menu: nova.ui.menu.Menu = nova.ui.menu.Menu.new()
     pop: nova.ui.menu.Popover = nova.ui.menu.Popover.new()
@@ -128,6 +128,9 @@ pub struct State {
     /// When what the usage rings show changes by itself, in nanoseconds since 1970; 0 for never
     usage_due: i64 = 0
     gags: Gags = Gags {}
+    /// The threads before the changes that are on their way to the hub
+    undo: nova.ui.state.Undo<nova.protocol.Thread> = nova.ui.state.Undo {}
+    deleted: Vec<Deleted> = []
     drag: Option<SideDrag> = .None
     /// The New Captain dialog's form, while it is open
     captain: Vec<NewCaptainForm> = []
@@ -311,7 +314,7 @@ pub fn on(mut app: nova.ui.state.AppState, mut s: State, move msg: Msg, mut cx: 
         },
         .PressToast(id) => app.press_toast(id),
         .DismissToast(id) => app.dismiss_toast(id),
-        .PruneToasts => { s.pruning = false; app.prune_toasts() },
+        .PruneToasts => { s.prune_at = 0; app.prune_toasts() },
         .DismissBanner => { app.banner = ""; app.touch(.Connection) },
     }
 }
@@ -327,12 +330,38 @@ priv fn set_query(mut app: nova.ui.state.AppState, mut s: State, q: str) {
     let _ = s.search.pulse.edit(app.motion_ns)
 }
 
-/// Forgets what was open in a sidebar that is gone, or beside an account that is, so that it doesn't come back
-/// with them.
+/// Forgets what was open in a sidebar that is gone, or beside an account, a row or a tab that is, so that it
+/// doesn't come back with them.
 priv fn State.close_unseen(mut s: State, app: nova.ui.state.AppState) {
     let gone = !app.sidebar.open || app.active_route().kind == .Settings
     if s.pop.open != "" && (gone || (s.pop.open.starts_with("usage-") && !nova.ui.usage.reporting(app).any({ a => usage_key(a) == s.pop.open }))) { s.pop = nova.ui.menu.Popover.new() }
     if gone && s.menu.open != "" && s.menu.open != "needs-you" && !s.menu.open.starts_with("window-tab-") { s.menu = nova.ui.menu.Menu.new() }
+    if s.menu.open != "" && !s.has_owner(app, s.menu.open) { s.menu = nova.ui.menu.Menu.new() }
+    if s.pop.open.starts_with("nap-") && !s.has_owner(app, s.pop.open) { s.pop = nova.ui.menu.Popover.new() }
+}
+
+/// Whether what a menu or a snooze's popover was opened on is still there. A row that moves to another group
+/// is another row.
+priv fn State.has_owner(s: State, app: nova.ui.state.AppState, key: str) -> bool {
+    if key == "needs-you" { return !app.attention_threads().is_empty() }
+    if key.starts_with("window-tab-") { return app.tab_index(key[11..]) is .Some(_) }
+    if key == "options" || key == "pages" { return true }
+    for l in [s.list.rows.clone(), s.settled.rows.clone()] {
+        for r in l {
+            let hit = match r {
+                .Captain(k) => key == "cap-${s.captains[k].id}",
+                .Head(g) => key == "group-${s.groups[g].key}",
+                .Thread { group, at } => { let row = "${s.groups[group].key}-${s.groups[group].threads[at].id}"; key == "row-$row" || key == "more-$row" },
+                .Active { group, at } => {
+                    let (g, id) = (s.groups[group].key.clone(), s.groups[group].threads[at].id.clone())
+                    key == "act-$g-$id" || (key == "nap-$id" && !(kind_of(g) is .Snoozed | .Settled))
+                },
+                _ => false,
+            }
+            if hit { return true }
+        }
+    }
+    false
 }
 
 /// A press this soon after a rename field closed is the one that closed it.
@@ -409,7 +438,11 @@ pub fn sync(mut app: nova.ui.state.AppState, mut s: State, mut cx: nova.ui.state
         s.armed = s.wake
         cx.cmds.after(std.time.Duration { ns: s.wake - now }, .Nothing)
     }
-    if s.drag is .Some(_) { s.follow_drag(app) }
+    if s.drag is .Some(d) {
+        // Its row went, and the pointer's hold on it with it.
+        if s.place_of(d.row) is .None { s.cancel_drag(mut app); s.drag = .None } else { s.follow_drag(app) }
+    }
+    if s.strip.dragged != "" && app.tab_index(s.strip.dragged) is .None { let _ = s.strip.let_go() }
     s.strip.follow(history_width(app), app.motion_ns)
     // The field is there from the next frame, and takes the focus then.
     let renaming = if app.rename.surface == .Sidebar { app.rename.thread_id.clone() } else { "" }
@@ -446,7 +479,6 @@ pub fn sync(mut app: nova.ui.state.AppState, mut s: State, mut cx: nova.ui.state
     } else if s.project.opened != 0 { s.project = ProjectForm {} }
     if app.modal is .Some(_) && !s.asked { cx.cmds.focus(dialog_place("confirm").child("box").child("answers").child("no")) }
     s.asked = app.modal is .Some(_)
-    if s.pruning { return }
     let wait: Option<i64> = .None
     for t in app.toasts {
         if t.expires_at is .Some(at) {
@@ -456,8 +488,11 @@ pub fn sync(mut app: nova.ui.state.AppState, mut s: State, mut cx: nova.ui.state
     }
     // A little late, so that the toast is over by then.
     if wait is .Some(ns) {
-        s.pruning = true
-        cx.cmds.after(std.time.Duration { ns: ns + 10_000_000 }, .PruneToasts)
+        let at = now + ns + 10_000_000
+        if s.prune_at == 0 || at < s.prune_at {
+            s.prune_at = at
+            cx.cmds.after(std.time.Duration { ns: at - now }, .PruneToasts)
+        }
     }
 }
 
