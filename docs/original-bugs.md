@@ -1822,3 +1822,13 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Scenario:** `bugs/320-running-cost`: seven turns of $0.0125 are $0.1875 in the original and $0.0875 in the port. The fake CLI counts as recordings of the real one do (0.168 after one turn, 0.197 after the next, with 2.1.285). That ACP agents do rests on the specification alone.
 - **Test:** `app/provider/spending_tests.blood`
 - **Status:** 3e8a5b1
+
+## Found by closing the gaps of the texts and editors
+
+### 321. Left can go to the end of a selection, and Right to its start
+- **Where:** `collapseVisual` in MyGo's `ui/textedit_visual.go:107`, used by every plain text area and field. It compares how far right the two ends are, but not which lines they are on.
+- **What happens:** select from the end of one wrapped line to the start of the next, in the same paragraph, and press Left: the caret goes to the end of the selection. Right goes to its start. Every other Mac app does it the other way round.
+- **Fix:** compare the lines first, and the places on a line only when both are on it.
+- **Repeat:** in Settings, Prompts, write a paragraph that wraps, select a few words across the wrap, and press Left.
+- **Test:** "Left and Right leave a selection at its start and its end, also across a wrap" in `app/richtext/draw/draw_tests.blood`.
+- **Status:** the port never did it

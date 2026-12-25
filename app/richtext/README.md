@@ -195,6 +195,7 @@ The original does otherwise here (270 to 276 in `docs/original-bugs.md`):
 - A selection that goes from code into other text, or the other way, has the code's fences on the clipboard. Lines of one code block, of HTML and cells of a table go out as HTML made of them, not of their Markdown.
 - The button over a code block copies the code without its last newline, which would run a command pasted in a terminal.
 - A link to `#%C3%BCber-uns` finds its heading.
+- Left and Right leave a selection at its start and its end, also when it goes over the end of a line that wraps (321).
 
 As in the original, a diagram that ran out of time isn't kept: it is made three times at most (`DiagramCache.is_final`).
 
