@@ -13,6 +13,7 @@ one() { # The compiler only warns when it takes another folder's code.
 }
 one nova-driven nova.driven.main; one nova nova.nova.main
 (cd conformance && GOMAXPROCS=4 go build -mod=mod -o "$O/bin/fakes" .) || exit 1
+clang -fobjc-arc -framework AppKit tools/control/windows.m -o "$O/bin/windows" || exit 1
 tools/build-macos.sh --out "$O" 2>&1 | tail -1; [ -d "$O/Glitched Nova Blood.app" ] || exit 1; echo "bundle $(date +%T)"
 nice python3 tools/control/journeys.py --jobs "${JOBS:-3}" > "$O/journeys.txt" 2>&1; code=$?
 grep -vE '^  pass|^$|^[A-Z][a-zA-Z ,]*$' "$O/journeys.txt" | cut -c1-300 | tail -60; date +%T; exit $code
