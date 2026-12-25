@@ -16,6 +16,9 @@ my $srv = IO::Socket::INET->new(Listen => 16, LocalAddr => '127.0.0.1', LocalPor
 my $port = $srv->sockport; my $build = $ENV{NOVA_FAKE_BUILD} // 'fake'; my $runs = $ENV{NOVA_FAKE_RUNS} // 0;
 $SIG{TERM} = sub { unlink "$dir/daemon.json"; exit 0; };
 $SIG{TERM} = 'IGNORE' if $ENV{NOVA_FAKE} eq 'stubborn';
+# Takes its time to shut down, and leaves a note when it got to the end.
+sub wind_down { close $srv; if ($_[0]) { sleep 60; } select(undef, undef, undef, 2.5); put('finished', 'yes'); unlink "$dir/daemon.json"; exit 0; }
+$SIG{TERM} = sub { wind_down(0); } if $ENV{NOVA_FAKE} eq 'slow-signal';
 $SIG{ALRM} = sub { unlink "$dir/daemon.json"; exit 3; }; alarm 60;
 put('daemon.json', qq({"version":"0.1.0-fake","buildId":"$build","protocolVersion":1,"pid":$$,"dataDir":"$dir","httpUrl":"http://127.0.0.1:$port","wsUrl":"ws://127.0.0.1:$port/ws","startedAt":"2026-01-02T03:04:05Z","port":$port}));
 print STDERR "listening\n";
@@ -26,7 +29,11 @@ while (1) {
   my ($code, $body) = (404, 'no');
   if ($line =~ m{^GET /healthz }) { ($code, $body) = (200, qq({"ready":true,"version":"0.1.0-fake","buildId":"$build","protocolVersion":1,"pid":$$,"uptimeSeconds":1,"activeRuns":$runs,"activeTerminals":0,"checkedAt":"2026-01-02T03:04:05Z"})); }
   elsif ($line =~ m{^POST /api/ws-ticket }) { ($code, $body) = $auth eq 'Bearer secret-token' ? (200, qq({"ticket":"ticket-$$"})) : (401, 'unauthorized'); }
+  my $end = $line =~ m{^POST /api/shutdown } && $auth eq 'Bearer secret-token' && $ENV{NOVA_FAKE} =~ /^(slow|endless)$/;
+  # The original stops catching SIGTERM once it has agreed.
+  if ($end) { ($code, $body) = (200, '{"ok":true}'); $SIG{TERM} = 'DEFAULT'; }
   print $c "HTTP/1.1 $code X\r\nContent-Length: " . length($body) . "\r\nConnection: close\r\n\r\n$body"; close $c;
+  wind_down($ENV{NOVA_FAKE} eq 'endless') if $end;
 }
 "##
 
@@ -92,6 +99,106 @@ test "a daemon that ignores SIGTERM is killed" {
         let _ = m.ensure_running()?
         m.stop()?
         assert !lock_state(dir)?.held
+    }
+}
+
+/// SIGSTOP freezes a process: it neither answers nor ends.
+priv fn freeze(pid: i64) needs { std.sys.Process } fails { std.os.Errno } {
+    let stop: i32 = if std.os.target() is .Linux { 19 } else { 17 }
+    std.sys.Process.kill(pid.to_u64(), stop)?
+}
+
+priv fn runs(pid: i64) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid.to_u64(), 0)) is .Ok(_) }
+
+test "a daemon that shuts down slowly gets to its end, asked or signalled" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(MANAGER_HTTP) } {
+        for mode in ["slow", "slow-signal"] {
+            let t = std.r#test.TempDir.with_prefix("nova-slow")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let options = fake_options(t.path(), mode, "b1", "0")?
+            options.stop_grace_ms = 200
+            let dir = options.paths.data_dir.clone()
+            let m = DaemonManager.new(options)
+            defer finish(move m)
+            let pid = m.ensure_running()?.pid
+            // The first wait is over before the daemon is; the second one sees it end.
+            m.options.ending_limit_ms = 300
+            assert (try m.stop()) is .Err(e) && e.kind == ErrorKind.StillEnding { pid } && e.message.contains("kill -9 $pid")
+            assert runs(pid) && lock_state(dir)?.held
+            m.options.ending_limit_ms = 20_000
+            m.stop()?
+            assert std.sys.Fs.read_text("$dir/finished")? == "yes" && !lock_state(dir)?.held
+        }
+    }
+}
+
+test "a daemon that hangs is killed, but not one that agreed to shut down" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(MANAGER_HTTP) } {
+        for mode in ["serve", "endless"] {
+            let t = std.r#test.TempDir.with_prefix("nova-hangs")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let options = fake_options(t.path(), mode, "b1", "0")?
+            options.http_timeout_ms = 300
+            options.stop_grace_ms = 300
+            options.ending_limit_ms = 1_500
+            let dir = options.paths.data_dir.clone()
+            let m = DaemonManager.new(options)
+            defer finish(move m)
+            m.options.http_timeout_ms = 2_000
+            let pid = m.ensure_running()?.pid
+            m.options.http_timeout_ms = 300
+            if mode == "serve" {
+                freeze(pid)?
+                m.stop()?
+                assert !lock_state(dir)?.held
+            } else {
+                assert (try m.stop()) is .Err(e) && e.kind == ErrorKind.StillEnding { pid }
+                assert runs(pid)
+                std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)?
+            }
+        }
+    }
+}
+
+test "another program that has the daemon's old number is left alone" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(MANAGER_HTTP) } {
+        let t = std.r#test.TempDir.with_prefix("nova-reused")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let options = fake_options(t.path(), "serve", "b", "0")?
+        options.stop_grace_ms = 200
+        let dir = options.paths.data_dir.clone()
+        ensure_data_dir(options.paths)?
+        let bystander = std.sys.spawn_io(std.sys.command("/bin/cat"), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false })?
+        defer std.sys.IoChild.abort(move bystander)
+        let pid = bystander.pid().to_i64()
+
+        // What a crash leaves behind: both files name a process, and nobody has the lock.
+        write_daemon_info(dir, DaemonInfo { daemon: nova.protocol.DaemonInfo { pid }, port: 9 })?
+        std.sys.write_text("$dir/daemon.lock", "$pid\n")?
+        let m = DaemonManager.new(options)
+        defer DaemonManager.close(move m)
+        m.stop()?
+        assert runs(pid)
+
+        // Someone has the lock, but not the process it names.
+        let lock = acquire_lock(dir)?
+        defer InstanceLock.release(move lock)?
+        // In place: a replaced file would leave the lock with the old one.
+        write_lock_pid(lock.fd, pid)?
+        assert (try m.stop()) is .Err(e) && e.kind == ErrorKind.LockHeld { pid: 0 } && e.message.contains("(pid $pid)")
+        assert runs(pid) && bystander.try_wait()? == .None
+    }
+}
+
+test "open files are found through Linux's links" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("nova-links")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.create_dir(t.join("fd")?)?
+        std.sys.Fs.symlink("/dev/null", t.join("fd/0")?)?
+        std.sys.Fs.symlink("/data/daemon.lock", t.join("fd/7")?)?
+        assert has_link_to(t.join("fd")?, "/data/daemon.lock") && !has_link_to(t.join("fd")?, "/other/daemon.lock")
+        assert !has_link_to(t.join("gone")?, "/data/daemon.lock")
     }
 }
 

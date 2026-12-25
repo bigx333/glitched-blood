@@ -9,6 +9,8 @@ pub const MANAGER_HTTP: http.ClientFetchConfig = http.ClientFetchConfig { allow_
 priv const NS_PER_MS: u64 = 1_000_000
 priv const SIGTERM: i32 = 15
 priv const LOCK_POLL_MS: u64 = 25
+/// How long a process may take to exit after its last step.
+priv const EXIT_MS: u64 = 2_000
 /// The stderr file is emptied past this size.
 priv const STDERR_FILE_MAX: u64 = 1_048_576
 
@@ -30,8 +32,10 @@ pub struct ManagerOptions {
     pub max_spawn_attempts: u64 = 3
     pub initial_retry_backoff_ms: u64 = 500
     pub max_retry_backoff_ms: u64 = 10_000
-    /// How long `SIGTERM` gets before `SIGKILL`.
+    /// How long a daemon that doesn't start to shut down has before `SIGKILL`.
     pub stop_grace_ms: u64 = 5_000
+    /// How long to wait for one that is shutting down. It is never killed.
+    pub ending_limit_ms: u64 = 60_000
     /// Also trade the token for a one-time WebSocket ticket in [[DaemonManager.bootstrap]].
     pub use_ws_ticket: bool = false
     /// When set, an idle daemon of another build is restarted.
@@ -228,8 +232,10 @@ pub fn DaemonManager.mint_ws_ticket(m: DaemonManager) -> str
     request_ws_ticket(m.options, info.daemon.http_url, token)?
 }
 
-/// Stops the daemon: `POST /api/shutdown`, then `SIGTERM`, then `SIGKILL` after the grace period.
-/// No daemon is a success.
+/// Stops this data directory's daemon and no other process. It is asked with `POST /api/shutdown`, or
+/// with `SIGTERM` if it doesn't agree, and killed if it goes on as before or hangs for the grace period.
+/// One that is shutting down is waited for: past `ending_limit_ms` this fails `StillEnding` and leaves it
+/// to finish. No daemon is a success.
 pub fn DaemonManager.stop(mut m: DaemonManager)
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
     stop_until(mut m, std.u64.MAX)?
@@ -442,35 +448,154 @@ priv fn startup_error(mut m: DaemonManager, e: Error) -> Error needs { std.sys.F
 
 // Stopping
 
+/// A process that is ours to signal.
+@derive(Copy)
+priv enum Target {
+    /// It holds this directory's lock.
+    Daemon(i64)
+    /// This manager started it, and it has no lock yet. As its parent hasn't reaped it, nothing else can
+    /// have its number.
+    Child(i64)
+}
+
+priv fn Target.pid(t: Target) -> i64 { match t { .Daemon(pid) | .Child(pid) => pid } }
+
+/// How a daemon's door looks from outside.
+@derive(Copy, Eq)
+priv enum Door {
+    /// It answers, and says it's ready.
+    Open
+    /// It answers that it isn't ready, or has stopped listening: it is shutting down.
+    Closing
+    /// It doesn't answer, or can't be asked.
+    Silent
+}
+
 priv fn stop_until(mut m: DaemonManager, deadline: u64)
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
-    let pid = target_pid(m)
-    request_shutdown(m)
-    if pid <= 1 || pid == std.sys.Process.pid().to_i64() { return }
+    let .Some(t) = find_target(mut m, deadline)? else { return }
+    let pid = t.pid()
+    // What it says of itself, if that is from this very process rather than an earlier one.
+    let info: Option<DaemonInfo> = match try read_daemon_info(m.options.paths.data_dir) {
+        .Ok(found) => if found.daemon.pid == pid && !found.daemon.http_url.trim().is_empty() { .Some(found.clone()) } else { .None },
+        .Err(_) => .None,
+    }
 
-    if !signal(pid, SIGTERM, "SIGTERM")? { return }
-    if wait_for_exit(mut m, pid, m.options.stop_grace_ms, deadline) { return }
-    if !signal(pid, std.sys.SIGKILL, "SIGKILL")? { return }
-    if wait_for_exit(mut m, pid, 2_000, deadline) { return }
-    check_time(deadline)?
-    fail err(.TimedOut, "daemon pid $pid did not exit after SIGKILL")
+    // A daemon that has agreed to shut down gets no signal: the original no longer catches SIGTERM then,
+    // and would die in the middle of it.
+    let agreed = info is .Some(i) && (request_shutdown(m, i) || door(m, i) == .Closing)
+    if !agreed && !signal_target(mut m, t, SIGTERM, "SIGTERM")? { return }
+
+    let start = std.sys.Clock.now()
+    let next_look = start + m.options.stop_grace_ms * NS_PER_MS
+    let give_up = start + std.num.max<u64>(m.options.ending_limit_ms, m.options.stop_grace_ms) * NS_PER_MS
+    while is_alive(mut m, pid) {
+        check_time(deadline)?
+        if t is .Daemon(_) && !holds_lock(m.options.paths.data_dir, pid) {
+            // It's done and about to exit.
+            let _ = wait_for_exit(mut m, pid, EXIT_MS, deadline)
+            return
+        }
+        let now = std.sys.Clock.now()
+        if now >= next_look {
+            let seen: Door = if info is .Some(i) { door(m, i) } else { .Silent }
+            if seen == .Open || (seen == .Silent && !agreed) {
+                if !signal_target(mut m, t, std.sys.SIGKILL, "SIGKILL")? { return }
+                if wait_for_exit(mut m, pid, EXIT_MS, deadline) { return }
+                check_time(deadline)?
+                fail err(.TimedOut, "daemon pid $pid did not exit after SIGKILL")
+            }
+            if now >= give_up { fail err(.StillEnding { pid }, "daemon pid $pid is still shutting down; if it never ends, stop it with: kill -9 $pid") }
+            next_look = now + 1_000 * NS_PER_MS
+        }
+        pause(LOCK_POLL_MS)?
+    }
 }
 
-/// The daemon's process: the lock's holder, else the one in `daemon.json`, else the last started.
-priv fn target_pid(m: DaemonManager) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+/// The daemon of this data directory, if one runs. A number in a file isn't enough: the process may be
+/// long gone and the number another program's. Only the holder of the lock is the daemon.
+priv fn find_target(mut m: DaemonManager, deadline: u64) -> Option<Target>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
     let dir = m.options.paths.data_dir.clone()
-    if (try lock_state(dir)) is .Ok(state) && state.held && state.pid > 1 { return state.pid }
-    if (try read_daemon_info(dir)) is .Ok(info) && info.daemon.pid > 1 { return info.daemon.pid }
-    m.last_pid
+    // A daemon that just took the lock hasn't written its number yet.
+    let until = std.sys.Clock.now() + EXIT_MS * NS_PER_MS
+    loop {
+        let state = lock_state(dir)?
+        if !state.held { return if m.child is .Some(_) && exit_of(mut m) is .None { .Some(.Child(m.last_pid)) } else { .None } }
+        if state.pid == std.sys.Process.pid().to_i64() { return .None }
+        if state.pid > 1 && has_lock_open(dir, state.pid)? { return .Some(.Daemon(state.pid)) }
+        if std.sys.Clock.now() >= until {
+            fail err(.LockHeld { pid: 0 }, "a process holds the lock in $dir, but not the one it names (pid ${state.pid}), so none was stopped")
+        }
+        check_time(deadline)?
+        pause(LOCK_POLL_MS)?
+    }
 }
 
-/// Asks the daemon to shut down. Whatever it answers, a signal follows.
-priv fn request_shutdown(m: DaemonManager) needs { http.Client, std.sys.Fs, std.sys.Clock } {
-    let info = read_daemon_info(m.options.paths.data_dir) ?? return
-    let token = read_token(m.options.paths.token_file) ?? return
-    let url = "${base_url(info.daemon.http_url)}/api/shutdown"
-    let req = http.ClientRequest.post(url).with_bearer(token) ?? return
-    let _ = try send(req, std.num.min<u64>(500, m.options.http_timeout_ms))
+priv fn holds_lock(dir: str, pid: i64) -> bool needs { std.sys.Fs } {
+    match try lock_state(dir) {
+        .Ok(state) => state.held && state.pid == pid,
+        // It can't be told: go on as if nothing had changed.
+        .Err(_) => true,
+    }
+}
+
+/// Whether process `pid` has the lock file of `dir` open.
+priv fn has_lock_open(dir: str, pid: i64) -> bool needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let path = join(dir, LOCK_FILE_NAME)
+    path = std.sys.Fs.resolve(path) ?? path
+    if std.os.target() is .Linux { return has_link_to("/proc/$pid/fd", path) }
+    let cmd = std.sys.command("/usr/sbin/lsof")
+    cmd.args = ["-nP", "-w", "-a", "-p", "$pid", "-Fp", "--", path.clone()]
+    cmd.timeout_ns = 10_000 * NS_PER_MS
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail wrap("look at the files of pid $pid", io_error("run", "/usr/sbin/lsof", e.kind)),
+    }
+    out.stdout.lines().contains("p$pid")
+}
+
+/// Whether a link in `dir`, a process's open files on Linux, leads to `path`. Another user's process
+/// can't be read, and isn't ours.
+priv fn has_link_to(dir: str, path: str) -> bool needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if (try std.sys.Fs.read_link("$dir/${e.name}")) is .Ok(to) && to == path { return true }
+    }
+    false
+}
+
+/// Asks the daemon to shut down; whether it agreed.
+priv fn request_shutdown(m: DaemonManager, info: DaemonInfo) -> bool needs { http.Client, std.sys.Fs } {
+    let token = read_token(m.options.paths.token_file) ?? return false
+    let req = http.ClientRequest.post("${base_url(info.daemon.http_url)}/api/shutdown").with_bearer(token) ?? return false
+    match try send(req, std.num.min<u64>(2_000, m.options.http_timeout_ms)) { .Ok(resp) => resp.status == 200, .Err(_) => false }
+}
+
+priv fn door(m: DaemonManager, info: DaemonInfo) -> Door needs { http.Client } {
+    let ms = std.num.min<u64>(1_000, m.options.http_timeout_ms)
+    let req = http.ClientRequest.get("${base_url(info.daemon.http_url)}/healthz").with_max_response_bytes(65_536).with_timeout(timeout_of(ms))
+    match try http.Client.execute(req) {
+        .Ok(resp) => {
+            let status = nova.protocol.decode<nova.protocol.HealthStatus>(std.text.from_utf8_lossy(resp.bytes())) ?? return .Silent
+            // Its port may belong to someone else by now.
+            if status.pid != 0 && status.pid != info.daemon.pid { return .Closing }
+            if resp.status == 200 && status.ready { .Open } else { .Closing }
+        },
+        .Err(e) => match e {
+            .Request { kind: .Connect { .. }, .. } | .Request { kind: .Transport { .. }, .. } => .Closing,
+            _ => .Silent,
+        },
+    }
+}
+
+/// Sends a signal to the daemon, after making sure once more that it is the daemon; `false` when it's
+/// gone.
+priv fn signal_target(mut m: DaemonManager, t: Target, sig: i32, name: str) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let ours = match t {
+        .Daemon(pid) => lock_state(m.options.paths.data_dir)? == LockState { held: true, pid } && has_lock_open(m.options.paths.data_dir, pid)?,
+        .Child(_) => exit_of(mut m) is .None,
+    }
+    ours && signal(t.pid(), sig, name)?
 }
 
 /// Sends a signal; `false` when the process is already gone.
@@ -516,14 +641,10 @@ priv fn body_start(resp: http.ClientResponse) -> str {
     std.text.from_utf8_lossy(body[0..std.num.min<u64>(body.len(), 512)]).trim()
 }
 
+priv fn timeout_of(ms: u64) -> http.ClientTimeout { http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms } }
+
 priv fn send(move req: http.ClientRequest, timeout_ms: u64) -> http.ClientResponse needs { http.Client } fails { Error } {
-    let timed = req.with_timeout(http.ClientTimeout {
-        connect_ms: timeout_ms,
-        headers_ms: timeout_ms,
-        total_ms: timeout_ms,
-        idle_ms: timeout_ms,
-    })
-    try { http.Client.execute(timed)? } catch { e => fail err(.Unreachable, e.describe()) }
+    try { http.Client.execute(req.with_timeout(timeout_of(timeout_ms)))? } catch { e => fail err(.Unreachable, e.describe()) }
 }
 
 priv fn request_ws_ticket(options: ManagerOptions, http_url: str, token: str) -> str needs { http.Client } fails { Error } {
