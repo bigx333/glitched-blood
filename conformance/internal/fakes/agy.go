@@ -73,7 +73,7 @@ func (c *agyCLI) handle(m obj) {
 		reply(obj{"sessionId": c.session, "configOptions": c.options(), "availableCommands": list{obj{"name": "compact", "description": "Compact the session"}}})
 	case "session/load":
 		if _, err := os.Stat(root() + "/agy-forgets"); err == nil {
-			write(obj{"jsonrpc": "2.0", "id": id, "error": obj{"code": -32000, "message": "no such conversation"}})
+			write(obj{"jsonrpc": "2.0", "id": id, "error": obj{"code": -32000, "message": "Failed to load session " + str(dig(m, "params", "sessionId")) + ": conversation not found"}})
 			return
 		}
 		c.session = str(dig(m, "params", "sessionId"))

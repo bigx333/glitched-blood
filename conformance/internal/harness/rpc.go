@@ -750,14 +750,26 @@ func (m *MCP) ToolAs(label, name string, args any) *Res {
 		st.blocked = b
 		return &Res{w: m.w, step: st}
 	}
+	return m.StartTool(label, name, args)()
+}
+
+// StartTool calls a tool and returns a function that waits for and records the
+// answer, for a tool that waits for something the scenario does meanwhile. No
+// other call may be made in this session before that.
+func (m *MCP) StartTool(label, name string, args any) (finish func() *Res) {
 	m.next++
 	raw, _ := json.Marshal(M{"jsonrpc": "2.0", "id": m.next, "method": "tools/call", "params": M{"name": name, "arguments": args}})
-	v := m.send(string(raw))
+	answer := make(chan any, 1)
+	go func() { answer <- m.send(string(raw)) }()
+	return func() *Res { return m.toolAnswer(label, name, args, <-answer) }
+}
+
+func (m *MCP) toolAnswer(label, name string, args, v any) *Res {
 	if o, ok := v.(map[string]any); ok {
 		delete(o, "id")
 		delete(o, "jsonrpc")
 	}
-	st := m.w.add(id, label, roundTrip(args), v)
+	st := m.w.add(m.kind+":"+name, label, roundTrip(args), v)
 	res := &Res{w: m.w, step: st}
 	if text, ok := dig(v, "result", "content", "0", "text").(string); ok {
 		res.val = parseJSONText(text)
