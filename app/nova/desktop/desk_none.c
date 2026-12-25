@@ -21,6 +21,9 @@ uint32_t nova_desk_notify(const uint8_t *t, uint64_t tn, const uint8_t *s, uint6
     (void)t; (void)tn; (void)s; (void)sn; (void)b; (void)bn; (void)g; (void)gn;
     return 0;
 }
+uint32_t nova_desk_notify_unless_seen(const uint8_t *t, uint64_t tn, const uint8_t *s, uint64_t sn, const uint8_t *b, uint64_t bn, const uint8_t *g, uint64_t gn) {
+    return nova_desk_notify(t, tn, s, sn, b, bn, g, gn);
+}
 uint64_t nova_desk_pasted(uint32_t kind, uint8_t *out, uint64_t cap) { (void)kind; (void)out; (void)cap; return 0; }
 uint32_t nova_desk_permission(uint32_t which) { (void)which; return 0; }
 void nova_desk_open_permission(uint32_t which) { (void)which; }

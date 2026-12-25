@@ -365,8 +365,20 @@ void nova_desk_show(void) {
 
 static NovaDeskNotifications *notifications;
 
-// Shows a notification. 0 when the program isn't in an app's bundle, where the system has none.
-uint32_t nova_desk_notify(const uint8_t *title_p, uint64_t title_n, const uint8_t *sub_p, uint64_t sub_n, const uint8_t *body_p, uint64_t body_n, const uint8_t *group_p, uint64_t group_n) {
+// Whether the user can see the main window now: the app is in front, and the window is neither minimised nor
+// covered as a whole, on another Space or by the lock screen. Main thread only. A program that runs without any
+// window, as the tests do, says yes: what it has is all there is to see.
+uint32_t nova_desk_is_seen(void) {
+    bool any = false;
+    for (NSWindow *w in NSApp.windows) {
+        if (!(w.styleMask & NSWindowStyleMaskTitled) || w.sheetParent != nil) continue;
+        any = true;
+        if (NSApp.active && w.visible && !w.miniaturized && w.onActiveSpace && (w.occlusionState & NSWindowOcclusionStateVisible)) return 1;
+    }
+    return any ? 0 : 1;
+}
+
+static uint32_t notify(const uint8_t *title_p, uint64_t title_n, const uint8_t *sub_p, uint64_t sub_n, const uint8_t *body_p, uint64_t body_n, const uint8_t *group_p, uint64_t group_n, bool unless_seen) {
     @autoreleasepool {
         if (NSBundle.mainBundle.bundleIdentifier == nil || ![NSBundle.mainBundle.bundlePath hasSuffix:@".app"]) return 0;
         UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
@@ -377,6 +389,7 @@ uint32_t nova_desk_notify(const uint8_t *title_p, uint64_t title_n, const uint8_
         content.sound = UNNotificationSound.defaultSound;
         UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:NSUUID.UUID.UUIDString content:content trigger:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (unless_seen && nova_desk_is_seen()) return;
             UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
             if (notifications == nil) {
                 notifications = [[NovaDeskNotifications alloc] init];
@@ -392,3 +405,9 @@ uint32_t nova_desk_notify(const uint8_t *title_p, uint64_t title_n, const uint8_
         return 1;
     }
 }
+
+// Shows a notification. 0 when the program isn't in an app's bundle, where the system has none.
+uint32_t nova_desk_notify(const uint8_t *title_p, uint64_t title_n, const uint8_t *sub_p, uint64_t sub_n, const uint8_t *body_p, uint64_t body_n, const uint8_t *group_p, uint64_t group_n) { return notify(title_p, title_n, sub_p, sub_n, body_p, body_n, group_p, group_n, false); }
+
+// The same, but none for what the user sees already.
+uint32_t nova_desk_notify_unless_seen(const uint8_t *title_p, uint64_t title_n, const uint8_t *sub_p, uint64_t sub_n, const uint8_t *body_p, uint64_t body_n, const uint8_t *group_p, uint64_t group_n) { return notify(title_p, title_n, sub_p, sub_n, body_p, body_n, group_p, group_n, true); }
