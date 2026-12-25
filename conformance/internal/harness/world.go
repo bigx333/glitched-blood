@@ -102,6 +102,9 @@ func NewWorld(cfg Config, name string) (*World, error) {
 	}
 	if dir, err := os.Getwd(); err == nil {
 		w.norm.hide(dir, "HARNESS")
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			w.norm.hide(real, "HARNESS")
+		}
 	}
 	for _, d := range []string{"home", "bin", "tmp", "fakelog", "work"} {
 		if err := os.Mkdir(filepath.Join(root, d), 0o755); err != nil {

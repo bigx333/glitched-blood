@@ -298,7 +298,7 @@ func (w *World) listFiles(d *Daemon, t *Transcript, checkpoints bool) {
 			return filepath.SkipDir // left by a capture that found no thread
 		}
 		// Written when the provider probes finish, which may be after the scenario.
-		if base == "provider-rate-limits.json" || base == "provider-models-cache.json" || base == "cli-updates.json" {
+		if base == "provider-rate-limits.json" || base == "provider-models-cache.json" || base == "cli-updates.json" || strings.HasPrefix(base, ".provider-") {
 			return nil
 		}
 		info, err := e.Info()

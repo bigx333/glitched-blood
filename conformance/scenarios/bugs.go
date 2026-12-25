@@ -206,7 +206,8 @@ func init() {
 		sleep(300)
 		w.Record("daemon exit", "stop", exitAndText(w, "stop", "--data-dir", d.DataDir))
 		d.WaitExit(15 * time.Second)
-		w.Record("daemon exit", "how it ended", M{"state": d.Ending(), "files": d.Files("daemon.json")})
+		// SIGTERM ends it, or SIGKILL five seconds later: that is a race.
+		w.Record("daemon exit", "how it ended", M{"byItself": d.Ending() == "exit 0", "files": d.Files("daemon.json")})
 	})
 
 	add("bugs/07-answered-twice", func(w *World) {
