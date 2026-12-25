@@ -476,6 +476,8 @@ def pairing():
     r = w.ask(f"remove {hub_b}")
     check("a removed hub gives way to the local one", lambda: r["ok"] and w.state()["hub"] == "local" and len(w.state()["hubs"]) == 1, 20)
     compare(w, A, "after removing")
+    cache = os.path.join(A.data, "client-models-cache.json")
+    check("and nothing is remembered of its agents' accounts", lambda: not os.path.exists(cache) or hub_b not in open(cache).read())
     w.quit()
 
 
