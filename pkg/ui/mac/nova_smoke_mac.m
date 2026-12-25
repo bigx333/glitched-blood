@@ -13,6 +13,7 @@
 #include <objc/runtime.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include "ui_abi.h"
 #include "../ui_clips.h"
@@ -583,8 +584,8 @@ static bool resize_real(int ms) {
         [win setFrame:f display:YES];
         for (int i = 0; i < 6; i++) (void)resize_turn(host);
         NSPoint at = NSMakePoint(f.origin.x + drags[d].grab.x, f.origin.y + drags[d].grab.y);
+        // On macOS 14 AppKit waits for the first drag before it lets go of the press, so that one is posted along.
         post_screen(win, NSEventTypeLeftMouseDown, at, drags[d].flags);
-        for (int i = 0; i < 4; i++) (void)resize_turn(host);
         // Each step of the drag is a turn of its own, that hears the size and draws it.
         int heard = 0;
         for (int step = 1; step <= 5; step++) {
@@ -609,6 +610,43 @@ static bool resize_real(int ms) {
     }
     blood_ui_close(host);
     printf("resize=ok\n");
+    return true;
+}
+
+// Drags a window's corner and takes it into full screen and back: `nova_smoke --fullscreen`, only in a
+// virtual machine, as it takes the whole screen. AppKit puts a window back where it thinks it was left.
+static bool fullscreen_real(void) {
+    int vm = 0;
+    size_t size = sizeof vm;
+    CHECK(sysctlbyname("kern.hv_vmm_present", &vm, &size, NULL, 0) == 0 && vm == 1, "only in a virtual machine");
+    uint64_t host = open_hidden(400, 300);
+    CHECK(host != 0u, "open");
+    NSWindow *win = window_of(host);
+    NSRect vis = NSScreen.mainScreen.visibleFrame, f = NSMakeRect(NSMinX(vis) + 200, NSMinY(vis) + 200, 400, 300);
+    [win setFrame:f display:YES];
+    [NSApp activateIgnoringOtherApps:YES];
+    [win makeKeyAndOrderFront:nil];
+    for (int i = 0; i < 60; i++) (void)resize_turn(host);
+    NSPoint at = NSMakePoint(NSMaxX(f) - 1, NSMinY(f) + 1);
+    // On macOS 14 AppKit waits for the first drag before it lets go of the press, so that one is posted along.
+    post_screen(win, NSEventTypeLeftMouseDown, at, 0);
+    for (int step = 1; step <= 5; step++) {
+        post_screen(win, NSEventTypeLeftMouseDragged, NSMakePoint(at.x + 20 * step, at.y - 10 * step), 0);
+        for (int i = 0; i < 4; i++) (void)resize_turn(host);
+    }
+    post_screen(win, NSEventTypeLeftMouseUp, NSMakePoint(at.x + 100, at.y - 50), 0);
+    for (int i = 0; i < 20; i++) (void)resize_turn(host);
+    NSRect want = NSMakeRect(f.origin.x, f.origin.y - 50, 500, 350);
+    CHECK(NSEqualRects(win.frame, want), "dragged to %s, not %s", NSStringFromRect(win.frame).UTF8String, NSStringFromRect(want).UTF8String);
+    for (int to = 1; to >= 0; to--) {
+        [win toggleFullScreen:nil];
+        // AppKit moves the window once more a while after it says that it is back.
+        for (double end = CACurrentMediaTime() + 3.0; CACurrentMediaTime() < end;) (void)resize_turn(host);
+        CHECK(((win.styleMask & NSWindowStyleMaskFullScreen) != 0) == (to == 1), "full screen %s", to ? "on" : "off");
+    }
+    CHECK(NSEqualRects(win.frame, want), "back from full screen at %s, not %s", NSStringFromRect(win.frame).UTF8String, NSStringFromRect(want).UTF8String);
+    blood_ui_close(host);
+    printf("fullscreen=ok\n");
     return true;
 }
 
@@ -1205,6 +1243,7 @@ int main(int argc, char **argv) {
         if (argc == 2 && strcmp(argv[1], "--secure-exit") == 0) return secure_exit();
         if (argc == 2 && strcmp(argv[1], "--roles") == 0) return check_own_text() ? 0 : 1;
         if (argc == 2 && strcmp(argv[1], "--typed") == 0) return check_typed() && check_page_keys() ? 0 : 1;
+        if (argc >= 2 && strcmp(argv[1], "--fullscreen") == 0) return fullscreen_real() ? 0 : 1;
         if (argc >= 2 && strcmp(argv[1], "--resize") == 0) return resize_real(argc > 2 ? atoi(argv[2]) : 0) ? 0 : 1;
 #ifdef UI_NOVA_PAGES
         if (argc >= 2 && strcmp(argv[1], "--pages") == 0) return pages(argc > 2 ? atoi(argv[2]) : 40) ? 0 : 1;

@@ -96,6 +96,17 @@ static NSRect resize_frame(NSWindow *win) {
     return [win backingAlignedRect:f options:NSAlignAllEdgesNearest];
 }
 
+// Moves the window to `f` as a drag of AppKit's own does. AppKit keeps the frame someone left a window at
+// for each screen, and puts it back there after full screen or a change of the displays. It takes frames
+// set by the program for its own doing and forgets them, unless it was told that a resize begins.
+static void resize_keep(NSWindow *win, NSRect f) {
+    SEL begins = NSSelectorFromString(@"_windowLayoutWillResize"), keep = NSSelectorFromString(@"_saveWindowLayoutForScreenLayout");
+    bool known = [win respondsToSelector:begins] && [win respondsToSelector:keep];
+    if (known) ((void (*)(id, SEL))[win methodForSelector:begins])(win, begins);
+    if (!NSEqualRects(f, win.frame)) [win setFrame:f display:NO];
+    if (known) ((void (*)(id, SEL))[win methodForSelector:keep])(win, keep);
+}
+
 static void resize_end(NSWindow *win) {
     g_resize.handle = 0uLL;
     g_resize_cursor = nil;
@@ -131,6 +142,7 @@ static void resize_apply(void) {
     [g_resize_cursor set];
     bool last = (g_resize.edges & (1u << 31)) != 0u;
     NSRect f = resize_frame(win);
-    if (!NSEqualRects(f, win.frame)) [win setFrame:f display:NO];
+    if (last) resize_keep(win, f);
+    else if (!NSEqualRects(f, win.frame)) [win setFrame:f display:NO];
     if (last) resize_end(win);
 }
