@@ -116,6 +116,7 @@ func init() {
 
 	add("mcptools/threads", func(w *World) {
 		d := w.Daemon("data")
+		scheduling(w, d)
 		_, p := repoProject(w, d, "alpha")
 		t := providerThread(d, "claude", "sonnet", "Self", M{"projectId": p.Str("id"), "worktreeMode": "checkout"})
 		id := t.Str("id")

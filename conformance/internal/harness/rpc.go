@@ -285,7 +285,16 @@ func (c *Conn) Call(method string, params any) *Res { return c.CallAs("", method
 
 // CallAs is Call with a label that says what the step is about.
 func (c *Conn) CallAs(label, method string, params any) *Res {
+	return c.Command(label, "", method, params)
+}
+
+// Command is CallAs with a command ID, which lets a client repeat a request
+// without it running twice.
+func (c *Conn) Command(label, id, method string, params any) *Res {
 	req := M{"method": method}
+	if id != "" {
+		req["commandId"] = id
+	}
 	if params != nil {
 		req["params"] = params
 	}

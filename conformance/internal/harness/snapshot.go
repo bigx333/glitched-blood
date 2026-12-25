@@ -419,3 +419,26 @@ func (w *World) WaitFake(name, text string) bool {
 	w.Notes = append(w.Notes, name+" never got "+text)
 	return false
 }
+
+// Statement is one SQL statement with its arguments.
+type Statement struct {
+	SQL  string
+	Args []any
+}
+
+// Execute runs statements on a database file, which it creates if needed. It
+// prepares files for a daemon that isn't running yet.
+func Execute(path string, list []Statement) error {
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for _, s := range list {
+		if _, err := db.Exec(s.SQL, s.Args...); err != nil {
+			return fmt.Errorf("%.80s: %w", s.SQL, err)
+		}
+	}
+	return nil
+}

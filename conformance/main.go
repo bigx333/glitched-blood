@@ -62,7 +62,7 @@ const usage = `Usage: go run . <command> [flags]
   check -bin PATH [-novad PATH] [-group G] [-method M] [-scenario S] [-v] [-all] [-json FILE] [-retry=false]
   record [-bin PATH] [-novad PATH] [-runs N] [-group G] [-method M] [-scenario S]
   inventory -src DIR [-commit SHA]
-  list [-uncovered]
+  list [-uncovered] [-shallow]
 
 Shared flags: -j N (parallel scenarios), -shard 1/2, -golden DIR, -keep, -no-sandbox
 -method takes any inventory ID or a part of one: thread.create, mcp:memory_save, "GET /healthz".
@@ -427,11 +427,15 @@ func list(args []string) error {
 	var o options
 	fs := flag.NewFlagSet("list", flag.ExitOnError)
 	uncovered := fs.Bool("uncovered", false, "only list inventory entries without a golden step")
+	shallow := fs.Bool("shallow", false, "only list what no golden shows with real data")
 	o.flags(fs)
 	_ = fs.Parse(args)
 	inv, err := inventory.Load()
 	if err != nil {
 		return err
+	}
+	if *shallow {
+		return listShallow(inv, o.golden)
 	}
 	covered := map[string]int{}
 	for _, s := range scenarios.All() {

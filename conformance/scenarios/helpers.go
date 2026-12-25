@@ -74,6 +74,19 @@ func reportCount(r *harness.Res) int {
 	return n
 }
 
+// scheduling waits until the daemon plans automations: the original answers
+// requests a moment before it does, and then leaves out the next run.
+func scheduling(w *World, d *harness.Daemon) {
+	r := d.Peek("automation.create", M{"name": "probe", "prompt": "x", "cronExpr": "0 0 1 1 *", "timezone": "UTC", "enabled": true})
+	id := M{"id": r.Str("id")}
+	w.Hide(r.Str("id"), "PROBE")
+	if r.Unknown() || r.Err() != "" {
+		return
+	}
+	d.Poll(5*second, func() bool { return d.Peek("automation.get", id).Get("nextRunAt") != nil })
+	d.Peek("automation.delete", id)
+}
+
 // openGate lets a turn with the prompt tag [gate:name] finish.
 func openGate(w *World, name string) { w.MustWrite("gates/"+name, "") }
 

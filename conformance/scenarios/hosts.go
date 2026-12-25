@@ -462,3 +462,65 @@ func newBoat() *fakeAPI {
 	}
 	return f
 }
+
+// poolUpstream plays Anthropic's and ChatGPT's APIs behind the account pool.
+type poolUpstream struct {
+	mu      sync.Mutex
+	limited map[string]bool
+	calls   []any
+}
+
+func newPoolUpstream() *poolUpstream { return &poolUpstream{limited: map[string]bool{}} }
+
+// limit lets an access token run into its rate limit from now on.
+func (p *poolUpstream) limit(token string) { p.mu.Lock(); p.limited[token] = true; p.mu.Unlock() }
+
+func (p *poolUpstream) log() any {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]any(nil), p.calls...)
+}
+
+func (p *poolUpstream) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	h := M{}
+	for _, k := range []string{"Authorization", "X-Api-Key", "Anthropic-Beta", "Anthropic-Version", "Chatgpt-Account-Id", "Cookie", "X-Nova-Token"} {
+		if v := r.Header.Get(k); v != "" {
+			h[k] = v
+		}
+	}
+	p.calls = append(p.calls, M{"method": r.Method, "path": r.URL.String(), "headers": h, "body": string(body)})
+	out := rw.Header()
+	out.Set("Content-Type", "application/json")
+	out.Set("Request-Id", "req_up")
+	if strings.HasPrefix(r.URL.Path, "/codex") {
+		out.Set("X-Codex-Primary-Used-Percent", "25")
+		out.Set("X-Codex-Primary-Window-Minutes", "300")
+		out.Set("X-Codex-Primary-Reset-At", "4070908800")
+		out.Set("X-Codex-Secondary-Used-Percent", "60")
+		out.Set("X-Codex-Secondary-Window-Minutes", "10080")
+		out.Set("X-Codex-Secondary-Reset-At", "4071340800")
+		_, _ = io.WriteString(rw, `{"ok":"codex"}`)
+		return
+	}
+	limited := p.limited[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
+	for k, v := range map[string]string{"5h-Utilization": "0.25", "5h-Reset": "4070908800", "5h-Status": "allowed", "7d-Utilization": "0.5", "7d-Reset": "4071340800", "7d-Status": "allowed", "Status": "allowed", "Representative-Claim": "five_hour"} {
+		if limited {
+			v = map[string]string{"5h-Utilization": "1", "5h-Status": "rejected", "Status": "rejected"}[k]
+			if v == "" {
+				continue
+			}
+		}
+		out.Set("Anthropic-Ratelimit-Unified-"+k, v)
+	}
+	if limited {
+		out.Set("Anthropic-Ratelimit-Unified-5h-Reset", "4070908800")
+		out.Set("Retry-After", "3600")
+		rw.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(rw, `{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`)
+		return
+	}
+	_, _ = io.WriteString(rw, `{"ok":"claude"}`)
+}

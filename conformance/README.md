@@ -6,12 +6,13 @@ It is a separate Go module that shares no code with the original.
 ```sh
 cd conformance
 export GOFLAGS=-mod=mod
-go run . check -bin ../build/novad              # everything: about 20 s
+go run . check -bin ../build/novad              # everything: under a minute
 go run . check -bin ../build/nova -novad ../build/novad
 go run . check -bin PATH -group pool            # one group (see `go run . list`)
 go run . check -bin PATH -method thread.create -v   # one method, every difference
 go run . check -bin PATH -method "mcp:memory_save"
 go run . list -uncovered
+go run . list -shallow                          # what only errors, empty answers or empty columns show
 ```
 
 `-bin` takes `nova` or `novad`; `version` tells which it is. Scenarios for the other binary's own commands are skipped.
@@ -71,6 +72,13 @@ The Go binary needs MyGo's SQLite library, which it would otherwise download. Th
 `cli/novad-*` is recorded from `../reference/novad-go`.
 
 The harness starts no daemon that listens on an open address with a token: it would announce itself on the user's network. It sets `NOVA_DISABLE_TAILSCALE_LISTEN=1` for every process, and the sandbox allows no listening beyond loopback and no windows.
+
+## What it can't reach
+
+These need a real service behind a fixed `https` address, so only their failure is recorded: `pool.login.claudeComplete`, `pool.login.codexStart` and what follows it, `skill.search`, `worktree.installRift`, and the `cli.updates` event. Pool accounts that signed in earlier are covered: `pool/signed-in` puts them in the database.
+Setting `novad` up in a sandbox needs a Linux build, and `sandbox.fork` needs that set-up. The forwarding of federation calls is covered by `hosts/calls`, one call per method.
+
+`upgrade/*` start the daemon on databases of the original's first and fourteenth schema. `scenarios/old/migrations.json` holds the original's migrations up to 14 for that.
 
 The inventory (`internal/inventory/inventory.json`) lists every method, route, event, command and tool with its scope:
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -158,6 +159,7 @@ func gh() {
 		switch {
 		case has(args, "graphql"):
 			if v, ok := state["graphql"]; ok {
+				followHead(v, state)
 				print(v)
 				return
 			}
@@ -177,6 +179,24 @@ func gh() {
 		default:
 			fail("gh: Not Found (HTTP 404)")
 		}
+	}
+}
+
+// followHead fills in the pushed commit where the state says "$pushed". The
+// checks in "failing" belong to the commit "failingHead" only.
+func followHead(v any, state obj) {
+	pr, _ := dig(v, "data", "repository", "pullRequest").(obj)
+	if pr["headRefOid"] != "$pushed" {
+		return
+	}
+	out, err := exec.Command(filepath.Join(root(), "bin/git"), "--git-dir", filepath.Join(root(), "remotes", str(state["repo"])+".git"), "rev-parse", str(pr["headRefName"])).Output()
+	if err != nil {
+		return
+	}
+	head := strings.TrimSpace(string(out))
+	pr["headRefOid"] = head
+	if head == state["failingHead"] {
+		pr["commits"] = obj{"nodes": list{obj{"commit": obj{"statusCheckRollup": obj{"contexts": obj{"pageInfo": obj{"hasNextPage": false}, "nodes": state["failing"]}}}}}}
 	}
 }
 

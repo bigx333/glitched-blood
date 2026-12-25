@@ -25,7 +25,8 @@ var (
 	suffixRE = regexp.MustCompile(`[a-z0-9][-_]([0-9a-f]{16}|[0-9a-f]{8})\b`)
 	runRE    = regexp.MustCompile(`\((Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{1,2} \d\d:\d\d\)`) // automation run titles
 	pidRE    = regexp.MustCompile(`\bpid([= ])\d+`)
-	tempRE   = regexp.MustCompile(`([a-z]-)\d{6,10}\b`) // os.MkdirTemp
+	tempRE   = regexp.MustCompile(`([a-z]-)\d{6,10}\b`)                                           // os.MkdirTemp
+	fixRE    = regexp.MustCompile(`(\bnova-pr-(?:fix|review-sandbox|review)-)[0-9a-zA-Z-]{6,}\b`) // whose end each program makes up its own way
 	hexRE    = regexp.MustCompile(`\b[0-9a-f]{7,16}\b`)
 )
 
@@ -136,6 +137,7 @@ func (n *normalizer) learn(v any, where string) {
 			n.learn(j, where)
 			return
 		}
+		t = fixRE.ReplaceAllString(t, "${1}<random>")
 		for _, m := range hash32RE.FindAllStringSubmatch(t, -1) {
 			if n.names[m[1]] == "" {
 				n.names[m[1]] = "<" + where + ">"
@@ -187,6 +189,7 @@ func (n *normalizer) text(s string) string {
 		return s
 	}
 	s = decodeErrors.ReplaceAllString(s, "${1}<decoder message>")
+	s = fixRE.ReplaceAllString(s, "${1}<random>")
 	for _, k := range n.sorted() {
 		if strings.Contains(s, k) {
 			s = replaceToken(s, k, n.replace[k])

@@ -68,6 +68,7 @@ func init() {
 
 	add("automations/crud", func(w *World) {
 		d := w.Daemon("data")
+		scheduling(w, d)
 		c := d.Full()
 		ev := c.Stream("automations", "subscribe.events", nil)
 		a := d.Call("automation.create", M{"name": "Nightly", "description": "Runs", "prompt": "Do the rounds", "cronExpr": "0 3 * * *", "timezone": "UTC", "enabled": true, "providerId": "claude", "modelId": "sonnet", "effort": "low", "permissionMode": "plan"})
@@ -122,6 +123,7 @@ func init() {
 	// The normalised answers only say "ahead"; here the next run is computed.
 	add("automations/schedules", func(w *World) {
 		d := w.Daemon("data")
+		scheduling(w, d)
 		c := d.Full()
 		create := func(label, cron, zone string, want func(now time.Time) map[string]time.Time) *harness.Res {
 			before := w.Now()

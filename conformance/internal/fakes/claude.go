@@ -206,6 +206,14 @@ func (c *claudeCLI) oneTurn(m obj) {
 		c.result("success", false, text)
 	}
 	switch {
+	case strings.Contains(prompt, "read-only PR review"):
+		// The first review finds what <root>/review.json says, later ones nothing.
+		report, err := os.ReadFile(root() + "/review.json")
+		if err != nil {
+			report = []byte(`{"verdict":"clean","summary":"Nothing left.","findings":[]}`)
+		}
+		_ = os.Remove(root() + "/review.json")
+		c.text(1, strings.TrimSpace(string(report)))
 	case strings.Contains(prompt, "[tool]"):
 		c.text(1, "Running a command. ")
 		c.tool(fmt.Sprintf("toolu_cmd_%d", c.turn), "Bash", obj{"command": "echo hello", "description": "Say hello"}, "hello\n", false)
@@ -279,4 +287,7 @@ func (c *claudeCLI) oneTurn(m obj) {
 	default:
 	}
 	end("")
+	if strings.Contains(prompt, "[suggest]") {
+		write(obj{"type": "prompt_suggestion", "session_id": c.session, "suggestion": "Now run the tests"})
+	}
 }
