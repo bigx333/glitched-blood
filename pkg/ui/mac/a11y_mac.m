@@ -76,6 +76,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @property (nonatomic, assign) float        relH;
 @property (nonatomic, assign) uint32_t     posInSet;
 @property (nonatomic, assign) uint32_t     setSize;
+@property (nonatomic, assign) uint32_t     textBits, selFrom, selTo; // a11y_text_mac.inc
 @property (nonatomic, copy)   NSString    *labelText;
 @property (nonatomic, copy)   NSString    *valueText;
 @property (nonatomic, assign) NSUInteger   orderIndex;
@@ -121,7 +122,10 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     return YES;
 }
 
+#include "a11y_text_mac.inc"
+
 - (NSAccessibilityRole)accessibilityRole {
+    if (self.roleRaw == UI_A11Y_ROLE_TEXT_FIELD && (self.textBits & UI_A11Y_MULTILINE) != 0u) return NSAccessibilityTextAreaRole;
     return ns_role_for(self.roleRaw);
 }
 
@@ -214,6 +218,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 - (NSRange)accessibilitySelectedTextRange {
+    if (self.roleRaw == UI_A11Y_ROLE_TEXT_FIELD && (self.textBits & UI_A11Y_OWN_TEXT) != 0u) return [self ownSelection];
     NSView *view = self.store.hostView;
     if (self.roleRaw != UI_A11Y_ROLE_TEXT_FIELD || !self.isAccessibilityFocused ||
         ![view conformsToProtocol:@protocol(NSTextInputClient)]) return NSMakeRange(NSNotFound, 0);
@@ -595,6 +600,7 @@ bool ui_mac_a11y_update(
         NSView *view = st.hostView;
         NSMutableArray<UiA11yElement *> *title_changed_els = nil;
         NSMutableArray<UiA11yElement *> *value_changed_els = nil;
+        NSMutableArray<UiA11yElement *> *moved_els = nil; // Whose selection moved.
         uint64_t seq = next_update_seq(st);
         NSUInteger distinct_count = 0;
         bool has_new = false;
@@ -679,8 +685,18 @@ bool ui_mac_a11y_update(
             el.relY = n->y;
             el.relW = n->w;
             el.relH = n->h;
-            el.posInSet = n->pos_in_set;
-            el.setSize = n->set_size;
+            const uint32_t text_bits = n->role == UI_A11Y_ROLE_TEXT_FIELD ? n->reserved : 0u;
+            if (text_bits & UI_A11Y_OWN_TEXT) {
+                if (!is_new && view && (el.selFrom != n->pos_in_set || el.selTo != n->set_size)) {
+                    if (!moved_els) moved_els = [NSMutableArray array];
+                    [moved_els addObject:el];
+                }
+                el.selFrom = n->pos_in_set;
+                el.selTo = n->set_size;
+            }
+            el.textBits = text_bits;
+            el.posInSet = text_bits ? 0u : n->pos_in_set;
+            el.setSize = text_bits ? 0u : n->set_size;
             el.labelText = next_label;
             el.valueText = next_value;
         }
@@ -785,6 +801,9 @@ bool ui_mac_a11y_update(
             }
             for (UiA11yElement *vel in value_changed_els) {
                 NSAccessibilityPostNotification(vel, NSAccessibilityValueChangedNotification);
+            }
+            for (UiA11yElement *mel in moved_els) {
+                NSAccessibilityPostNotification(mel, NSAccessibilitySelectedTextChangedNotification);
             }
             if (did_focus_change) {
                 id target = next_focus_el ? (id)next_focus_el : (id)view;

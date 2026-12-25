@@ -1135,8 +1135,10 @@ static CTFontDescriptorRef family_desc(CFStringRef name, uint8_t w) {
     return found;
 }
 
-// The first face in the font file at `path` (.ttf, .otf, .ttc), or NULL when it is not one.
-static CTFontDescriptorRef file_desc(const uint8_t *path, uint64_t len) {
+#include "font_weight_mac.inc"
+
+// The face at weight `w` in the font file at `path` (.ttf, .otf, .ttc), or NULL when it is not one.
+static CTFontDescriptorRef file_desc(const uint8_t *path, uint64_t len, uint8_t w) {
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, path, (CFIndex)len, false);
     if (!url) return NULL;
     CFArrayRef all = CTFontManagerCreateFontDescriptorsFromURL(url);
@@ -1144,7 +1146,7 @@ static CTFontDescriptorRef file_desc(const uint8_t *path, uint64_t len) {
     if (!all) return NULL;
     CTFontDescriptorRef first = NULL;
     if (CFArrayGetCount(all) > 0) {
-        first = (CTFontDescriptorRef)CFArrayGetValueAtIndex(all, 0);
+        first = nearest_face(all, w);
         if (first) CFRetain(first);
     }
     CFRelease(all);
@@ -1158,7 +1160,7 @@ bool ui_metal_register_face(UiMetal *m, uint32_t face, const uint8_t *spec, uint
     bool is_path = memchr(spec, '/', (size_t)spec_len) != NULL;
     CTFontDescriptorRef desc = NULL;
     if (is_path) {
-        desc = file_desc(spec, spec_len);
+        desc = file_desc(spec, spec_len, (uint8_t)(weight > 3u ? 3u : weight));
     } else {
         CFStringRef name = CFStringCreateWithBytes(NULL, spec, (CFIndex)spec_len, kCFStringEncodingUTF8, false);
         if (name) {
@@ -1782,7 +1784,7 @@ float ui_metal_measure_text(
         if (pt < 6.0) pt = 6.0;
         CTFontDescriptorRef desc = NULL;
         if (memchr(family, '/', (size_t)family_len) != NULL) {
-            desc = file_desc(family, family_len);
+            desc = file_desc(family, family_len, (uint8_t)(weight > 3u ? 3u : weight));
         } else {
             CFStringRef fname = CFStringCreateWithBytes(NULL, family, (CFIndex)family_len, kCFStringEncodingUTF8, false);
             if (fname) {
@@ -1793,9 +1795,6 @@ float ui_metal_measure_text(
         if (desc) {
             font = CTFontCreateWithFontDescriptor(desc, pt, NULL);
             CFRelease(desc);
-            if (font && memchr(family, '/', (size_t)family_len) != NULL && weight > 0u) {
-                font = with_weight(font, pt, (uint8_t)(weight > 3u ? 3u : weight));
-            }
         }
         if (!font) font = copy_font(m, size_milli, (uint8_t)(weight <= FACE_MONO ? weight : 0u));
     } else {

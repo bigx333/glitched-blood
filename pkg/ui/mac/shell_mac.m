@@ -1136,12 +1136,18 @@ static NSString *plain_string_from_ime(id string) {
     return @"";
 }
 
+#include "cursor_mac.inc"
+
 static NSCursor *ns_cursor_for(uint32_t kind) {
     switch (kind) {
         case UI_CURSOR_POINTER:   return [NSCursor pointingHandCursor];
         case UI_CURSOR_TEXT:      return [NSCursor IBeamCursor];
         case UI_CURSOR_RESIZE_EW: return [NSCursor resizeLeftRightCursor];
         case UI_CURSOR_RESIZE_NS: return [NSCursor resizeUpDownCursor];
+        case UI_CURSOR_RESIZE_NWSE: return diagonal_cursor(true);
+        case UI_CURSOR_RESIZE_NESW: return diagonal_cursor(false);
+        case UI_CURSOR_GRAB:      return [NSCursor openHandCursor];
+        case UI_CURSOR_GRABBING:  return [NSCursor closedHandCursor];
         default:                  return [NSCursor arrowCursor];
     }
 }
@@ -1901,6 +1907,10 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
     // NSTerminateCancel returns immediately so Blood receives EV_QUIT(UI_QUIT_APP).
     uint32_t live = fan_out_quit_app();
     return live > 0u ? NSTerminateCancel : NSTerminateNow;
+}
+- (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)app {
+    (void)app;
+    return YES;
 }
 - (void)cmdQuit:(id)sender {
     (void)sender;
@@ -2903,6 +2913,7 @@ static NSView *shell_hit_view(const MacShell *s, NSPoint win_pt) {
 }
 
 #include "pointer_mac.inc"
+#include "back_mac.inc"
 
 static uint64_t blood_ui_poll_impl(
     uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap,
@@ -2965,6 +2976,8 @@ static uint64_t blood_ui_poll_impl(
                     bool overlay_active = dst->overlay_metal_view && !dst->overlay_metal_view.isHidden;
                     if (resize_event(dst_handle, e)) {
                         // Applied once the loop below has seen every event.
+                    } else if ((!has_sibling || !hosted_sibling_root(dst, shell_hit_view(dst, e.locationInWindow))) && back_event(dst, e, ts)) {
+                        // Sent on as a key.
                     } else if (shell_alt_button(dst, e) != 0u && shell_route_alt_button(dst, e, has_sibling, overlay_active)) {
                         if (t == NSEventTypeRightMouseDown || t == NSEventTypeOtherMouseDown || t == NSEventTypeLeftMouseDown) {
                             NSWindow *win = dst->window;
@@ -3128,7 +3141,7 @@ static uint64_t blood_ui_poll_impl(
                             double unit = precise ? 16.0 : 640.0;
                             inbox_push(dst, (HostEvent){
                                 .kind = 6u,
-                                .mods = pack_wheel_mods(e.modifierFlags, e.phase, e.momentumPhase, precise),
+                                .mods = pack_wheel_mods(e.modifierFlags, e.phase, e.momentumPhase, precise) | back_wheel_bit(e),
                                 .a = (int32_t)lround(e.scrollingDeltaX * unit),
                                 .b = (int32_t)lround(e.scrollingDeltaY * unit),
                                 .t_ns = ts,
@@ -4037,7 +4050,7 @@ static void apply_cursor_invalidation(uint64_t host) {
 }
 
 uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
-    if (kind > UI_CURSOR_RESIZE_NS) return 0u;
+    if (kind > UI_CURSOR_GRABBING) return 0u;
     bool has_win = false;
     {
         BORROW_SHELL(s, host);
