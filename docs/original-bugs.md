@@ -108,7 +108,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 ### 12. `git.push` fails on a new branch
 - **Where:** `Push` at `internal/daemon/runtime/git/repo.go:389`: `-u` at `:399`, the branch at `:402`.
 - **What happens:** with `setUpstream` and no branch it runs `git push -u -- origin`. A new branch has no upstream yet, so git refuses instead of pushing the current branch.
-- **Fix:** with `setUpstream` and a blank branch, take the name from `git symbolic-ref --short HEAD` and push that. Without a branch checked out, say so. Without `setUpstream` nothing changes: git's configuration decides.
+- **Fix:** with `setUpstream` and a blank branch, take the name from `git symbolic-ref --short HEAD` and push that. Without a branch checked out, leave it to git, which says what to do. Without `setUpstream` nothing changes: git's configuration decides.
 - **Repeat:** On a new branch: `git.push` with `"setUpstream":true` and no branch. It runs `git push -u -- origin` (`Push` in `internal/daemon/runtime/git/repo.go`), which git refuses without a branch name.
 - **Scenario:** `bugs/12-push-new-branch` in `conformance/`
 - **Test:** "push, upstream and ahead/behind against a local bare remote" in `app/git/repo_tests.blood`
