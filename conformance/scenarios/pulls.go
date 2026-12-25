@@ -96,7 +96,8 @@ func init() {
 			c.CallAs(title, "pr.autopilot.set", M{"threadId": id, "repoFullName": "octo/alpha", "prNumber": 7, "enabled": true}).Loose("ok.updatedAt")
 			d.Poll(8*second, func() bool {
 				r := d.Peek("pr.autopilot.get", M{"threadId": id})
-				return r.Str("headSha") != "" && (r.Get("needsUser") == true || r.Get("pendingWake") != true)
+				head, _ := r.Get("headSha").(string)
+				return head != "" && (r.Get("needsUser") == true || r.Get("pendingWake") != true)
 			})
 			r := c.CallAs(title, "pr.autopilot.get", M{"threadId": id})
 			if title == "unknown commit" {

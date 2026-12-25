@@ -418,6 +418,59 @@ func init() {
 		// Over plain JSON, which no Go client writes, the list arrives.
 		c.CallAs("no labels, plain JSON", "issue.update", M{"id": id, "labelIds": L{}})
 	})
+
+	add("bugs/34-skill-on-disk", func(w *World) {
+		d := w.Daemon("data")
+		c := d.Full()
+		_, p := repoProject(w, d, "alpha")
+		pid := p.Str("id")
+		skill := func(dir, name, text string) {
+			w.MustWrite(dir+"/"+name+"/SKILL.md", "---\nname: "+name+"\ndescription: "+text+"\n---\n"+text+".\n")
+		}
+		skill("home/.agents/skills", "tidy", "Global tidy")
+		skill("home/.agents/skills", "lint", "Stays on")
+		// Another one of the same name, which must stay on too.
+		skill("work/alpha/.claude/skills", "tidy", "Project tidy")
+		l := c.CallAs("all on", "skill.list", M{"scope": "global"})
+		id := ""
+		for i := range l.Len("skills") {
+			if at := fmt.Sprintf("skills.%d.", i); l.Str(at+"name") == "tidy" {
+				id = l.Str(at + "id")
+			}
+		}
+		turns := func(label string) {
+			for _, q := range providers[:2] {
+				t := providerThread(d, q.id, q.model, q.id+", "+label, M{"projectId": pid, "worktreeMode": "checkout"})
+				c.CallAs(q.id+", "+label, "thread.contextPreview", M{"id": t.Str("id")})
+				say(d, t.Str("id"), "Work, "+label)
+			}
+		}
+		c.CallAs("off", "skill.toggle", M{"id": id, "enabled": false})
+		c.CallAs("nobody has this one", "skill.toggle", M{"id": "skill_missing", "enabled": false})
+		c.CallAs("off, global", "skill.list", M{"scope": "global"})
+		c.CallAs("off, everything", "skill.list", M{})
+		c.CallAs("off, of the project", "skill.list", M{"projectId": pid})
+		c.CallAs("off", "skill.get", M{"id": id})
+		c.CallAs("off", "skill.delete", M{"id": id})
+		w.Record("files", "the skill's file", exists(w.Path("home/.agents/skills/tidy/SKILL.md")))
+		turns("while it is off")
+		d.Restart()
+		c = d.Full()
+		c.CallAs("after restart", "skill.list", M{"scope": "global"})
+		c.CallAs("on again", "skill.toggle", M{"id": id, "enabled": true})
+		c.CallAs("on again", "skill.list", M{"scope": "global"})
+		turns("on again")
+		// One that is in the database and on disk under the same name.
+		both := c.CallAs("same name as on disk", "skill.save", M{"name": "lint", "description": "From the database", "scope": "global", "content": "Lint."})
+		c.CallAs("in both places", "skill.toggle", M{"id": both.Str("id"), "enabled": false})
+		c.CallAs("in both places", "skill.list", M{"scope": "global"})
+		t := providerThread(d, "claude", "sonnet", "Both places", M{"projectId": pid, "worktreeMode": "checkout"})
+		c.CallAs("in both places", "thread.contextPreview", M{"id": t.Str("id")})
+		c.CallAs("off for good", "skill.toggle", M{"id": id, "enabled": false}) // to see it in the database
+		d.Stop()
+		w.Record("driver", "claude protocol", w.FakeSessions("claude"))
+		w.Record("driver", "codex protocol", w.FakeSessions("codex"))
+	})
 }
 
 // exitAndText runs the program under test and returns its exit code and output.

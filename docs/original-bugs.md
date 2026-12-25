@@ -292,6 +292,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
   - `SkillList` and the context preview (`engine.go:5745`) show it as off, and `stageSkills` (`engine.go:3146`) leaves out that file. By name alone, as it does for skills of the database, a project's skill would go with a global one of the same name.
   - Skills in `.claude/skills` and `.agents/skills` aren't staged; the CLIs find them. Claude Code takes `"skillOverrides":{"<folder>":"off"}` in `--settings`, by the name of the folder and not the one in `SKILL.md`, and with it goes any skill in a folder of that name. Codex takes `-c skills.config=[{path="…/SKILL.md",enabled=false}]`. Both leave what the user turned off in their own settings as it is. Tried with Claude Code 2.1.358 and Codex 0.180.0.
 - **Repeat:** Put a skill into `~/.agents/skills` and turn it off in Drive: after the next load it is on again.
+- **Scenario:** `bugs/34-skill-on-disk` in `conformance/`
 - **Test:** "daemon: a skill found on disk can be turned off, and Claude Code is told" in `app/server/skill_tests.blood`; "skills: one found on disk that is turned off stays out of the next turn, also where the CLI finds it" in `app/orchestrator/skills_tests.blood`.
 - **Status:** add24b5
 
