@@ -991,6 +991,13 @@ static uint32_t first_scalar(NSString *str);
 static void on_a11y_action(void *ctx, uint32_t action, uint64_t node_id) {
     MacShell *s = (MacShell *)ctx;
     if (!s || node_id == 0uLL) return;
+    if (action >= 0xF700u && action <= 0xF703u) {
+        // An arrow key for the node that was given the focus just before (a11y_role_mac.inc).
+        inbox_push(s, (HostEvent){ .kind = 7u, .a = (int32_t)action, .t_ns = shell_now_ns(s) });
+        inbox_push(s, (HostEvent){ .kind = UI_EV_KEY_UP, .a = (int32_t)action, .t_ns = shell_now_ns(s) });
+        if (!s->headless) post_wakeup_event();
+        return;
+    }
     HostEvent ev = {
         .kind = UI_EV_A11Y_ACTION,
         .mods = action,

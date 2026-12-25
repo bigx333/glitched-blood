@@ -670,6 +670,27 @@ static bool check_own_text(void) {
         if ([[c accessibilitySubrole] isEqualToString:NSAccessibilityTabButtonSubrole]) right += [[c accessibilityValue] isEqual:@1] && [[c accessibilityTitle] isEqualToString:@"Message"];
     }
     CHECK(right == 2, "roles: %d", right);
+    // A splitter in a column: it lies flat, and VoiceOver's increment is the focus and Down.
+    UiA11yNode grip = { .id = 10, .w = 100, .h = 4, .label_len = 7, .role = UI_A11Y_ROLE_GROUP, .reserved = (1u << 8) | (2u << 13) };
+    CHECK(blood_ui_a11y_update(host, &grip, 1, NULL, 0, (const uint8_t *)text, sizeof(text) - 1, 0, 0) == 1u, "update");
+    for (id c in metal_view_of(host).accessibilityChildren) {
+        bool is = [[c accessibilityRole] isEqualToString:NSAccessibilitySplitterRole];
+        CHECK([c isAccessibilitySelectorAllowed:@selector(accessibilityPerformIncrement)] == is, "who steps");
+        if (!is) continue;
+        CHECK([c accessibilityOrientation] == NSAccessibilityOrientationHorizontal, "orientation");
+        drain(host);
+        CHECK([c accessibilityPerformIncrement], "increment");
+        HostEvent evs[8];
+        uint64_t n = blood_ui_poll(host, 20, evs, 8);
+        int step = 0;
+        for (uint64_t i = 0; i < n; i++) {
+            if (step == 0 && evs[i].kind == UI_EV_A11Y_ACTION && evs[i].mods == UI_A11Y_ACT_FOCUS && evs[i].a == 10) step = 1;
+            else if (step == 1 && evs[i].kind == 7u && evs[i].a == 0xF701) step = 2;
+        }
+        CHECK(step == 2, "steps: %d", step);
+        right++;
+    }
+    CHECK(right == 3, "no splitter");
     // Empty, it's still found, with the caret at its start.
     n.value_len = n.pos_in_set = n.set_size = 0;
     n.reserved = 1;

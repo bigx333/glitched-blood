@@ -214,12 +214,12 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 ### ui: how a surface leaves
 
 - New: `ui/slab/exit.blood` (`Style.exit`: scale, offset and a curve of its own for a node with `fade_exit` and all that's in it), `ui/exit_tests.blood`. Upstream only fades what leaves, in the entrance's time.
-- Hook: `Style.exit`, `exit_root`, `exit_up` and `Shown.leaving` in `ui/slab/slab.blood`; `exit_place` and `scale_style` where `ui/routing/projection.blood` works out a row's style; `leave_with`, `keep_leaving`, `move_leaving` in `keep_ghosts` of `ui/slab/motion.blood`; `View.style` in `ui/view.blood`. `size_of<Style>` is 656 now.
+- Hook: `Style.exit`, `exit_root`, `exit_up` and `Shown.leaving` in `ui/slab/slab.blood`; `exit_place` and `scale_style` where `ui/routing/projection.blood` works out a row's style; `leave_with`, `keep_leaving`, `move_leaving` in `keep_ghosts` of `ui/slab/motion.blood`; `View.style` in `ui/view.blood`. `size_of<Style>` is 664 now.
 
 ### ui: what a node is to a screen reader
 
-- New: `ui/access_role.blood` (`View.role`), `ui/mac/a11y_role_mac.inc`, `ui/access_role_tests.blood`. The role travels in `A11yNode.reserved`; Linux keeps the role of what the node is made of.
-- Hook: `Mark.reads` in `ui/view.blood` and `ui/slab/memo.blood`; `build` and `speak` in `ui/a11y.blood`; `asBits` in `ui/mac/a11y_mac.m`.
+- New: `ui/access_role.blood` (`View.role`, `View.splitter`), `ui/mac/a11y_role_mac.inc`, `ui/access_role_tests.blood`. The role travels in `A11yNode.reserved`; Linux keeps the role of what the node is made of.
+- Hook: `Mark.reads` in `ui/view.blood` and `ui/slab/memo.blood`; `build` and `speak` in `ui/a11y.blood`; `asBits` in `ui/mac/a11y_mac.m`. VoiceOver's increment and decrement of a splitter or slider come as arrow keys, by `on_a11y_action` in `ui/mac/shell_mac.m`.
 
 ### ui: smaller additions
 

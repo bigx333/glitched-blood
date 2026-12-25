@@ -280,6 +280,24 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     return st ? [st screenFrameForElement:self] : NSZeroRect;
 }
 
+- (NSAccessibilityOrientation)accessibilityOrientation { return as_orientation(self.asBits); }
+
+- (BOOL)step:(bool)up {
+    UiA11yStore *st = self.store;
+    if (!st || !as_steps(self.asBits) || (self.flagsRaw & UI_A11Y_FLAG_DISABLED) != 0u) return NO;
+    [st emitAction:UI_A11Y_ACT_FOCUS nodeId:self.nodeId];
+    [st emitAction:as_step_action(self.asBits, up) nodeId:self.nodeId];
+    return YES;
+}
+- (BOOL)accessibilityPerformIncrement { return [self step:true]; }
+- (BOOL)accessibilityPerformDecrement { return [self step:false]; }
+
+// Only what can be stepped says so.
+- (BOOL)isAccessibilitySelectorAllowed:(SEL)selector {
+    if (selector == @selector(accessibilityPerformIncrement) || selector == @selector(accessibilityPerformDecrement)) return as_steps(self.asBits);
+    return [super isAccessibilitySelectorAllowed:selector];
+}
+
 - (BOOL)accessibilityPerformPress {
     if ((self.flagsRaw & UI_A11Y_FLAG_DISABLED) != 0u) return NO;
     UiA11yStore *st = self.store;

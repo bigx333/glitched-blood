@@ -48,3 +48,18 @@ static BOOL as_value(uint32_t bits, uint32_t flags, id *value) {
     default: return NO;
     }
 }
+
+// Which way a splitter lies: a line between panes side by side stands upright.
+static NSAccessibilityOrientation as_orientation(uint32_t bits) {
+    uint32_t as = UI_A11Y_AS(bits), along = UI_A11Y_AS_LEVEL(bits);
+    if (as == AS_SPLITTER && along == 1u) return NSAccessibilityOrientationVertical;
+    if ((as == AS_SPLITTER && along == 2u) || as == AS_SLIDER || as == AS_SEPARATOR) return NSAccessibilityOrientationHorizontal;
+    return NSAccessibilityOrientationUnknown;
+}
+
+// VoiceOver's increment and decrement: the arrow key that does the same.
+static bool as_steps(uint32_t bits) { return UI_A11Y_AS(bits) == AS_SPLITTER || UI_A11Y_AS(bits) == AS_SLIDER; }
+static uint32_t as_step_action(uint32_t bits, bool up) {
+    bool column = UI_A11Y_AS(bits) == AS_SPLITTER && UI_A11Y_AS_LEVEL(bits) == 2u;
+    return column ? (up ? 0xF701u : 0xF700u) : (up ? 0xF703u : 0xF702u);
+}
