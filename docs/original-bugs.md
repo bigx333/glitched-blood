@@ -714,7 +714,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Fix:** focus the composer when the panel has closed, in both cases.
 - **Repeat:** type in the composer on Home, click the paper clip, cancel the panel with Escape, type on.
 - **Test:** "after the paper clip's panel one types on, whether files were chosen or not" in `app/ui/composer/home_tests.blood`
-- **Status:** f91916b
+- **Status:** f91916b. The port also needed ccc68cc: its window didn't have the keyboard after a panel, so letters were lost even with the focus in the composer
 
 ### 100. Ending a shell with PID 1 would signal every process of the user
 - **Where:** `terminateProcessGroup` in `internal/daemon/runtime/pty/manager.go:1373`, used by every stop and reap path of the terminal manager.
