@@ -179,11 +179,11 @@ It gives up after 2 s ("timed out"), and stops when its scope is cancelled. It n
 1. While `code.open`, a block shows its source. Half a diagram never shows an error.
 2. `media.put_diagram(key, d)` keeps the render; the block shows its source until then. An error stands above the source, as one short line.
 3. `media.place(mut sh)` uploads what was drawn and frees what is gone. Call it from the window's loop before each frame, for each `Media`.
-4. In a lightbox, `media.draw_diagram(mut v, key, w, h, large: true)`. For its size in device pixels `media.want_large(key, w, h)` gives the SVG to draw again, once a size: do it in a job with `render.draw_svg(svg, colors, w, h)`, and give the result to `media.put_large(key, picture)`. Until it comes the last drawing shows stretched.
+4. In a lightbox, `media.draw_diagram(mut v, key, w, h, true)`. For its size in device pixels `media.want_large(key, w, h)` gives the SVG to draw again, once a size: do it in a job with `render.draw_svg(svg, colors, w, h)`, and give the result to `media.put_large(key, picture)`. Until it comes the last drawing shows stretched.
 
 A key has the source, the colors and the local calendar day (`diagram_key`). `DiagramColors` must be opaque: `diagram_colors` draws the theme's over the code block's background. `caption` and `title` name a diagram.
 
-`render_diagram` of `nova.richtext` itself is the first version, flowcharts by `pkg/mermaid`, until every caller has moved.
+In the app both are functions of `nova.ui.backend.Desk`, whose layer in `app/nova/desktop` has the tasks, the fonts, the time and the zone.
 
 ## Checking it
 

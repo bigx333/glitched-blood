@@ -88,8 +88,6 @@ Nothing stands in the way of these. The row goes with the fix.
 
 | Area | Gap | Why | Original file |
 |---|---|---|---|
-| `app/richtext` | Only Mermaid flowcharts render. The other 32 types (sequence, state, class, ER, gantt, pie, mindmap, git and so on) show an error that names them, above their source | `pkg/mermaid` has flowcharts alone; the original uses the Go library `pele-go` | `internal/ui/mermaid/render.go` |
-| `app/richtext` | A flowchart is laid out differently, and one that is too large is refused by size instead of after 2 s | `pkg/mermaid` has its own layout and limits (400 nodes, 1,500 edges) | `internal/ui/mermaid/render.go` |
 | `app/pele` | In a diagram, the private-use characters U+10F800 to U+10FFFF are drawn as U+FFFD | They stand for lone surrogates, which a Blood `str` can't hold | `pele-go` (`internal/jsstr`) |
 | `app/richtext` | While a single paragraph of 200 KB without a line break streams in, each update takes about 1 ms and grows with it | The open paragraph's text is parsed again on every update, as the original does; ordinary messages take microseconds | `internal/ui/markdown/view.go` |
 | `app/richtext` | Links in a text can't be reached with Tab, and a screen reader hears them as part of their paragraph | A node per link would take the pointer from selecting text; `pkg/ui` has no control that only the keyboard reaches | `internal/ui/markdown/view.go` |
