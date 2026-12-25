@@ -360,15 +360,19 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 
 ### 38. A reply button's folder isn't checked when it is pressed
 - **Where:** `startReplyAction` at `internal/daemon/server/handlers_reply_actions.go:220`; the check is `validateReplyActionCwd` at `:73`.
-- **What happens:** that an agent's button stays in its thread's workspace is checked when the button is made. When the user presses it, the path is resolved again but only compared with the daemon's own folder. An agent can put a link in the folder's place meanwhile, and the new agent works wherever it leads, with nothing on the button to show it. Found by reading, not tried.
-- **Fix:** keep with the action whether an agent made it, and check the workspace again at the press.
-- **Status:** open, also in the port (`start_action` in `app/server/reply_actions_rpc.blood`)
+- **What happens:** that an agent's button stays in its thread's workspace is checked when the button is made. When the user presses it, the path is resolved again but only compared with the daemon's own folder. An agent can put a link in the folder's place meanwhile, and the new agent works wherever it leads, with nothing on the button to show it. The port worked there before the fix.
+- **Fix:** the path that is kept was resolved when it was checked, so at the press it must still resolve to itself; else refuse, and say that the folder is no longer the one the button was made for. That needs nothing new in the database. The port also refuses a folder whose name ends in a space, which is trimmed on the way and then names another one.
+- **Repeat:** as an agent, make a button with `reply_action.create` for a folder of the project, put a link to a folder outside in its place, and press the button.
+- **Test:** "daemon: a reply's button only leads to the folder it was made for" in `app/server/agent_path_tests.blood`.
+- **Status:** da5bf3a
 
 ### 39. A Docker container that can't be started is left behind
 - **Where:** `Create` in `internal/daemon/sandbox/docker.go`, from `:360` on.
-- **What happens:** when the start or the look at the container after it fails, the call returns the error and the container stays, without a sandbox in Nova's list that would delete it. It costs no money, but keeps its disk. Found by reading, not tried.
-- **Fix:** delete the container on those two ways out, with `context.WithoutCancel`.
-- **Status:** open, also in the port (`docker_create` in `app/sandbox/docker.blood`)
+- **What happens:** when the start or the look at the container after it fails, the call returns the error and the container stays, without a sandbox in Nova's list that would delete it. It costs no money, but keeps its disk.
+- **Fix:** delete the container on those two ways out, with `context.WithoutCancel`. Creating it should go on without the caller too, or a container that Docker makes while the caller leaves is never known.
+- **Repeat:** publish a port that is taken, or let a stand-in Docker answer `POST /containers/{id}/start` with 500.
+- **Test:** "Docker: a container that doesn't come up is deleted" in `app/sandbox/docker_tests.blood`.
+- **Status:** d87c5f8
 
 ### 40. Drive's history has the oldest version first
 - **Where:** `DriveStore.Versions` in `internal/daemon/runtime/workspace/drive.go:425` counts up from 1; the page shows the list as it comes (`internal/ui/pages/drive.go:157`).
@@ -408,3 +412,27 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **What happens:** the dialog doesn't say or ask which project it is for. With several, the pull request is opened in the first one that has a folder.
 - **Fix:** choose the project in the dialog, with the first one chosen until then. That is a new control, so the user decides.
 - **Status:** open, also in the port (`create` in `app/ui/pages/pulls.blood`)
+
+### 45. An MCP server that has ended is never started again
+- **Where:** `ensureConnected` in `internal/daemon/runtime/workspace/mcp.go`, which gives the kept connection without a look at it; `httpMCPConn.call` for a server over HTTP.
+- **What happens:** once a server's program has crashed or was killed, each call of its tools fails with "mcp stdio exited", until somebody probes it on the MCP page, changes its settings or restarts Nova. The same with a server over HTTP that was restarted: it answers 404 for the session it doesn't know, for ever, where MCP asks for a new session.
+- **Fix:** connect anew when the kept connection has ended. On a 404 with a session, start a new one and send the request again, once: the server has done nothing with it.
+- **Repeat:** add a server that is a program, use one of its tools, `kill` it, and use the tool again.
+- **Test:** "stdio servers: calls overlap, and nothing is left running" and "HTTP servers: JSON or events, with a session" in `app/workspace/mcp_tests.blood`.
+- **Status:** fba0292
+
+### 46. Deleting or renaming a link does it to what the link leads to
+- **Where:** `DeleteFile` and `Rename` in `internal/daemon/runtime/workspace/fs.go`: `ResolvePath` follows the link at the end of the path, and the result is deleted or moved.
+- **What happens:** deleting a link to a folder deletes the folder with all that is in it, and leaves the link, which now leads nowhere. Renaming a link moves the file it leads to. Only links within the workspace are affected; others are refused.
+- **Fix:** check the resolved path as now, but delete or move the entry itself: the resolved folder with the last name of the path.
+- **Repeat:** `ln -s src link` in a workspace, then `fs.delete` with `"path":"link"`: `src` is gone.
+- **Test:** "deleting or moving a link leaves alone what it leads to" in `app/workspace/files_tests.blood`.
+- **Status:** 2b73280
+
+### 47. A worktree or clone that is given up stays half made, and is used the next time
+- **Where:** `Ensure` in `internal/daemon/runtime/git/worktree.go:210` and `:214`; `project.clone` in `internal/daemon/server/handlers_threads.go`. Both run git with `exec.CommandContext`, which kills it when the caller cancels: a client whose time is up, or a launch that is dismissed.
+- **What happens:** `git worktree add` leaves the folder with the files it got to. The next thread of the same title finds a valid worktree there and works in it, with the missing files shown as deleted. `git clone` leaves its folder too, and the next attempt says that the destination already exists.
+- **Fix:** what a client asked for goes on when the client leaves. Where it is stopped all the same, remove the folder, the entry and the new branch with `context.WithoutCancel`.
+- **Repeat:** dismiss the launch of a thread in a new worktree of a large repository while it says "Creating git worktree", then launch one with the same title.
+- **Test:** "a worktree whose making was cancelled leaves nothing, and can be made again" in `app/git/worktree_tests.blood`; "daemon: a thread nobody waits for any more is made to the end" and "daemon: a clone nobody waits for any more becomes a project" in `app/server/given_up_tests.blood`.
+- **Status:** 4a8cc08

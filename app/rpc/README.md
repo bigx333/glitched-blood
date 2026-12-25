@@ -43,9 +43,9 @@ pub layer GitRpc: nova.rpc.Methods needs { nova.rpc.Methods, nova.rpc.Server, Gi
 
 `closed` runs exactly once for each stream that returned `.Live`, whoever ended it. Return `.Done` instead if everything was sent already.
 
-`Method` also has `lane` (calls of one connection with the same value of that param run in order, as `terminal.write` needs), `detached` (finishes even if the client leaves), `slow` (may block for long, as anything that runs a program does, so it can't take the last workers), `window` (credits, for `terminal.attach`) and `barrier` (`subscribe.events`: later frames wait until the stream is open).
+`Method` also has `lane` (calls of one connection with the same value of that param run in order, as `terminal.write` needs), `detached` (once started, finishes even if the client leaves or cancels), `slow` (may block for long, as anything that runs a program does, so it can't take the last workers), `window` (credits, for `terminal.attach`) and `barrier` (`subscribe.events`: later frames wait until the stream is open).
 
-When a client cancels or leaves, the handler's task scope is cancelled: sleeps, channel waits and polls end at once. A route's handler hears of it just when Go's `net/http` would tell it: also when the client only closes its sending side, and then the answer is still written, but not once another request has arrived behind this one. `Route.detached` keeps a handler going.
+When a client cancels or leaves, the task scope of a handler that isn't `detached` is cancelled: sleeps, channel waits and polls end at once. A route's handler hears of it just when Go's `net/http` would tell it: also when the client only closes its sending side, and then the answer is still written, but not once another request has arrived behind this one. `Route.detached` keeps a handler going.
 
 ## Running a server
 

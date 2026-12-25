@@ -44,7 +44,7 @@ With `replaces_original: true` it also listens on this machine's Tailscale addre
 - **`Ctx.local(method)` has full rights.** Only code that names the method itself may use it, never with a name from a client, an agent or another daemon.
 - **What an agent may do** depends on its own thread, `ctx.agent_thread`, which `nova mcp` proves. It is "" when that isn't known. A thread id in the parameters is only a claim. `agent_ceiling(ctx)` is the most it may allow, `agent_path(ctx, path)` checks a folder it names, and `hold_agent` does the same for calls to other hosts.
 - **Locks have an order:** the host's (`nova.hosts`) before the sandbox's. `HostHooks.wake_sandbox` runs under the first, so it must not connect.
-- **A cancelled task can't write to the store.** What has to be recorded or cleaned up after a cancel is done outside the cancelled scope or by a job.
+- **A cancelled task can't write to the store.** What has to be recorded or undone after one runs in `nova.lifecycle.undisturbed`, where the task isn't cancelled: above all a machine that costs money. Register calls that change something as `writes`; then only a shutdown or a dismissed launch cancels them once they have started.
 
 ## The orchestrator
 

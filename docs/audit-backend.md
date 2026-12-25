@@ -6,22 +6,16 @@ What of the original's Go code outside its UI has a counterpart here, what is mi
 
 222 Go files, 6,536 functions, types and constants. Every file but the code for Windows and phones has a counterpart, and no call answers "not implemented". What this audit found missing or wrong on 25 December has been fixed since, almost all of it in `app/server`: being found by other devices (on in a release build only), lending the account pool to sandboxes, our own Linux `novad` for them, what deleting a Captain or the last thread of a sandbox leaves behind, and seven smaller things.
 
-Found since, by the tests written after it, and open:
+Found since, by the tests written after it and by going on reading, and fixed: an agent could open a thread outside its projects through a folder whose name ends in a space; a cloud machine, a worktree or a clone could be left behind when the call that made it was given up; a sandbox could outlive its last thread the same way. What a client asked for now goes on when the client leaves (`Method.detached` in `app/rpc`), and what is stopped all the same is undone in `nova.lifecycle.undisturbed`.
 
-| | What | Matters | Whose |
-|---|---|---|---|
-| 1 | An agent can open a thread outside its projects, through a folder whose name ends in a space: `agent_workspace` lacks the original's check for that | high: agents that have to ask get out of their workspace | `app/server` |
-| 2 | The copy of a cloud machine isn't deleted when the call that makes it is given up. Only here: the original goes on with `context.WithoutCancel` | high: it costs money until it stops by itself | `app/server` |
-| 3 | `tear_down`, for a sandbox that nobody needs any more, runs in the call that deletes the last thread, so the same can happen there. Found by reading | high, but rare | `app/server` |
-
-1 and 2 are marked with `known_bug` in the tests. `GAPS.md` has the differences that stay, and `docs/original-bugs.md` what is wrong in the original too.
+`GAPS.md` has the differences that stay, and `docs/original-bugs.md` what is wrong in the original too.
 
 ## How far to trust it
 
 - The comparison of the two daemons (`conformance/`) covers all 285 methods, 19 routes, 41 CLI commands and 85 MCP tools. In the run for this audit 2 of its entries differed, both only in the words of an error: an invalid regular expression without `rg`, and a request to the pool's relay that is no WebSocket. The 12 CLI commands of `nova` itself weren't part of that run, and the event of an available CLI update isn't covered by any.
 - Of the list that `tools/audit` makes, every missing text was looked at. The functions with neither a text nor a namesake, some 1,300, were skimmed, those of `internal/daemon/server` and `cmd/nova` with more care. For most that means finding where a function went, not reading both sides line by line.
-- Read against each other in full: `internal/daemon/orchestrator`, half of `internal/daemon/store`, `internal/daemon/accountpool`, `internal/daemon/hosts`, in `internal/daemon/server` everything but Captains, projects, pull requests, visuals, settings and automations, in `internal/daemon/sandbox` Boat, Docker and setting up `novad`, and in `internal/daemon/runtime/git` all but `rift_install.go`, `github_repos.go` and `sandbox_creds.go`; of `internal/daemon/provider` the registry, the models and what the drivers share. Still only skimmed: the rest of those, `internal/client`, `internal/daemon/mcp`, `internal/daemon/runtime/workspace`, signing in to Boat, and `cmd/nova`. A fault in the logic of those, with every text in place, would only show in the comparison or the tests.
-- Every use of `context.WithoutCancel` in the original was looked up here, since a cancelled task of ours can't send a request any more, except in a `defer`. That found 2 and 3 above.
+- Read against each other in full: `internal/daemon/orchestrator`, half of `internal/daemon/store`, `internal/daemon/accountpool`, `internal/daemon/hosts`, `internal/daemon/server`, in `internal/daemon/sandbox` Boat, Docker and setting up `novad`, and in `internal/daemon/runtime/git` all but `rift_install.go`, `github_repos.go` and `sandbox_creds.go`; of `internal/daemon/provider` the registry, the models and what the drivers share; `internal/daemon/runtime/workspace`; of `internal/daemon/mcp` the server, finding tools, and the tools for memory, issues, Drive, threads, crews and questions. Still only skimmed: the rest of those, `internal/client`, signing in to Boat, and `cmd/nova`. A fault in the logic of those, with every text in place, would only show in the comparison or the tests.
+- Every use of `context.WithoutCancel` in the original was looked up here, since a cancelled task of ours can't send a request any more, except in a `defer`. That found two of the faults above.
 
 ## How to repeat it
 
