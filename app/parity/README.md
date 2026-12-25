@@ -21,7 +21,7 @@ OURS is the gallery's output directory. OUT gets, per scene, one picture with th
 
 ## Scenes `reference/desktop` lacks
 
-`original/rest.sh OUTDIR` draws the original's version of the gallery's own scenes in about three minutes: the shell, menus, tips, the editor, rich text, the browser, and Drive with too much in it. Home and New Tab come with their shaders. Compare with `nova.parity --ref OUTDIR OURS OUT`. The scenes are in `original/rest/`; to add one, give it the name it has in `app/gallery`.
+`original/rest.sh OUTDIR` draws the original's version of the gallery's own scenes in about two minutes: the shell, menus, tips, the editor, rich text, the browser, pages, Drive, side panes, Settings and visuals. Home and New Tab come with their shaders. Put `reference/desktop` and OUTDIR into one folder, OUTDIR's last, and compare with `nova.parity --ref THAT OURS OUT`: that is every scene with a counterpart. The scenes are in `original/rest/`; to add one, give it the name it has in `app/gallery`.
 
 The ribbon's clock counts painted frames, so the scenes that show it set the phase the original's picture has (`ribbon_at` in `app/gallery/app_scenes.blood`).
 
