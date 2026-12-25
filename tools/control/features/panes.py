@@ -31,6 +31,33 @@ def diffs_of_a_project(j):
 
 
 @journey("Panes")
+def the_diff_viewer(j):
+    """A long change, shown every way there is. Each must be drawn at once, without a redraw."""
+    repo, t = in_project(j, "Hello", {"long.txt": LINES[:20000]})
+    w = j.ui
+    path = folder(t, j) + "/long.txt"
+    old = open(path).read().split("\n")
+    with open(path, "w") as f: f.write("\n".join(l + " changed, and long enough to need a second line in half a pane" if i % 7 == 0 else l for i, l in enumerate(old)))
+    pane(j, "Diffs")
+    if w.has("button:Refresh diffs"): w.press("button:Refresh diffs")
+    j.shows("long.txt", limit=12)
+    j.shows("changed, and long enough", called="the change shows")
+    def drawn(what):
+        time.sleep(0.3)
+        left = w.undrawn()
+        j.check(f"{what} is drawn at once", not left, f"a redraw changes {left}")
+    w.undrawn()
+    for name in ("Unified", "Split", "Wrap", "Wrap", "Collapse", "Collapse", "Toggle file list", "Toggle file list"):
+        if not j.check(f"there is a button {name}", w.has("button:" + name)): continue
+        w.press("button:" + name)
+        drawn(name)
+    w.move(1150, 600)
+    w.event(6, 0, 0, round(-600 * 16))
+    drawn("the wheel")
+    j.picture("diff")
+
+
+@journey("Panes")
 def files_of_a_project(j):
     _, t = in_project(j, "Hello")
     pane(j, "Files")

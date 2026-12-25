@@ -1,4 +1,5 @@
 """Issues, pull requests and automations."""
+import os
 from journeys_runner import journey
 
 
@@ -124,9 +125,13 @@ def with_pulls(j):
     j.ui.press("button:Add a project")
     j.add_project(repo)
     page(j, "Pull requests")
-    j.ui.press("button:Refresh")  # the list isn't fetched before, as in the original
-    j.shows("Add new line", limit=12, called="the pull request is listed")
+    j.shows("Add new line", limit=12, called="the pull request is listed without asking for it")
     return repo
+
+
+def lists(j):
+    """The folders in which `gh` was asked for the list, in order."""
+    return [x["start"]["cwd"] for x in j.run.heard("gh") if "start" in x and x["start"]["argv"][:2] == ["pr", "list"]]
 
 
 @journey("Pull requests")
@@ -152,6 +157,81 @@ def read_and_comment_a_pull_request(j):
     j.until("the approval reaches gh", lambda: j.run.pulls()[7]["reviewDecision"] == "APPROVED")
     w.press("button:Back to Pull requests")
     j.check("and one gets back", w.has("button:New PR"))
+
+
+@journey("Pull requests")
+def lists_load_by_themselves(j):
+    """The original shows nothing until Refresh, and then the first project only."""
+    w = j.ui
+    first = with_pulls(j)
+    j.equal("gh is asked once", lists(j), [first])
+    page(j, "Issues")
+    page(j, "Pull requests")
+    w.settle()
+    j.equal("and not again on coming back", lists(j), [first])
+    second = j.run.seed_repo("beta")
+    j.run.git(second, "remote", "add", "origin", "https://github.com/octo/alpha.git")
+    page(j, "New thread")
+    w.press("~Add a project") if w.has("~Add a project") else None
+    if not w.has("button:Choose Folder…"):
+        w.key("Cmd+K")
+        w.type(">Add Project")
+        w.settle()
+        w.press("button:Add Project")
+    j.add_project(second)
+    page(j, "Pull requests")
+    j.until("a new project's list comes by itself", lambda: lists(j) == [first, second])
+    w.press("button:Refresh")
+    j.until("Refresh asks for every project", lambda: sorted(lists(j)[2:]) == sorted([first, second]))
+
+
+@journey("Pull requests")
+def a_list_that_fails_says_why(j):
+    repo = j.run.seed_repo("alpha")
+    j.run.publish(repo)
+    os.rename(j.run.dir + "/gh.json", j.run.dir + "/gh.away")  # the fake is signed out without it
+    j.ui.press("button:Add a project")
+    j.add_project(repo)
+    page(j, "Pull requests")
+    j.shows("Couldn't load pull requests", limit=12)
+    j.shows("gh auth login", called="with what gh said")
+    os.rename(j.run.dir + "/gh.away", j.run.dir + "/gh.json")
+    j.ui.press("button:Refresh")
+    j.shows("Add new line", limit=12, called="Refresh gets it once gh works")
+
+
+@journey("Pull requests")
+def guide_chat_and_reviews(j):
+    w = j.ui
+    with_pulls(j)
+    w.press("button:Add new line")
+    w.press("button:Guide")
+    j.shows("Structured PR Walkthrough")
+    j.shows("Walkthrough Guide for #7")
+    w.press("button:Diff (1)")
+    j.shows("from the feature branch")
+    w.press("button:Request Changes")
+    w.fill("field:Leave a review comment on notes.txt...", "Please say why")
+    w.press("button:Submit Review")
+    j.until("the request for changes reaches gh", lambda: j.run.pulls()[7]["reviewDecision"] == "CHANGES_REQUESTED")
+    j.shows("Review submitted")
+    w.press("button:Comment")
+    field = "field:Leave a review comment on notes.txt..."
+    j.equal("the field is empty again", w.one(field).value, "")
+    n = len(j.run.pulls()[7]["comments"])
+    w.fill(field, "About this line")
+    w.press("button:Submit Review")
+    j.until("a comment on the file reaches gh", lambda: any("About this line" in c["body"] for c in j.run.pulls()[7]["comments"][n:]))
+    w.press("button:Toggle selection")
+    j.check("a file can be marked as viewed", "checked" in w.one("button:Toggle selection").flags, w.one("button:Toggle selection").line())
+    w.press("button:Chat with Nova")
+    j.check("the chat opens", w.has("button:Open in Thread"))
+    w.press("button:Close panel")
+    j.check("and closes", not w.has("button:Open in Thread"))
+    w.press("button:Chat with Nova")
+    w.press("button:Open in Thread")
+    j.until("Open in Thread starts one about the pull request", lambda: j.run.sql("SELECT * FROM threads WHERE title LIKE '%#7%' OR title LIKE '%Add new line%'"))
+    j.check("and shows it", w.has("button:Chat"))
 
 
 @journey("Pull requests")
@@ -214,3 +294,36 @@ def automations(j):
     j.ui.press("button:Delete")
     if j.ui.has("dialog:"): j.ui.press([n for n in j.ui.tree().find("button:~Delete")][-1])
     j.until("Delete takes it away", lambda: not row())
+
+
+@journey("Automations")
+def templates_pause_and_cancel(j):
+    w = j.ui
+    page(j, "Automations")
+    uses = w.settle().find("button:Use")
+    if not j.equal("there are three templates", len(uses), 3): return
+    w.press(uses[1])
+    name = next(n for n in w.settle().nodes if n.role == "field" and n.value == "Test Failure Triage")
+    j.check("a template fills the editor", name)
+    j.equal("and makes nothing yet", j.run.sql("SELECT * FROM automations"), [])
+    w.fill(name, "Wait for me")
+    text = max((n for n in w.settle().nodes if n.role in ("field", "group") and "Instructions" in n.label), key=lambda n: n.h)
+    w.fill(text, "[hang] Wait")
+    w.press("button:Save Automation")
+    row = lambda: j.run.sql("SELECT * FROM automations WHERE name = 'Wait for me'")
+    if not j.until("Save Automation makes it", row): return
+    w.press("button:Close editor") if w.has("button:Close editor") else None
+    on = row()[0]["enabled"]
+    w.press("button:Pause" if on else "button:Enable")
+    j.until("Pause and Enable turn it", lambda: row()[0]["enabled"] != on)
+    w.press("button:Enable" if on else "button:Pause")
+    j.until("and back", lambda: row()[0]["enabled"] == on)
+    w.press(next(n for n in w.settle().find("button:Wait for me") if n.x > 240))
+    w.press("button:Run Now")
+    run = lambda: j.run.sql("SELECT * FROM automation_runs")
+    j.until("a run waits", lambda: run() and run()[0]["status"] in ("pending", "running"))
+    w.press("button:Cancel Run", limit=10)
+    j.shows("Automation run canceled")
+    j.until("Cancel Run ends it", lambda: run()[0]["status"] not in ("pending", "running"))
+    w.press("button:Open Thread")
+    j.check("Open Thread shows what it did", w.has("button:Chat"))
