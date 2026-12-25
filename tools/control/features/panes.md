@@ -5,7 +5,7 @@ Beside a chat the user sees an overview, the changes, the files, a terminal and 
 ## Sub-features
 
 - `pane-diffs` shows what changed in the workspace.
-- `pane-files` lists the workspace and opens a file.
+- `pane-files` lists the workspace, opens a file, and edits and saves it.
 - `pane-terminal` runs a shell in the workspace.
 - `pane-overview` shows todos, subagents, pull requests and artifacts.
 
@@ -20,10 +20,10 @@ Beside a chat the user sees an overview, the changes, the files, a terminal and 
 Preconditions: a project from `seed-repo`, and a thread in it that sent `[tool] Edit`.
 
 - **Diffs.** Press `button:Diffs` in the pane's bar. `notes.txt` is listed with `edited by claude`.
-- **Files.** Press `button:Files`, then `~README.md`.
+- **Files.** Press `button:Files`, then `~README.md`. Click in the text, type, `ui key Cmd+S`: the file in the thread's worktree has it, the project's own copy doesn't.
 - **Terminal.** Press the shell's icon, `ui type "echo $((40+2))-shell"`, `ui key Enter`, `ui wait --text 42-shell`.
 - **Todos.** `control-nova mcp todos_set '{"todos": […]}'` shows them without a reload.
-- **Proof.** `journeys.py diffs_of_a_project files_of_a_project terminal overview_todos`
+- **Proof.** `journeys.py diffs_of_a_project files_of_a_project edit_a_file terminal overview_todos`
 
 ## Gotchas
 

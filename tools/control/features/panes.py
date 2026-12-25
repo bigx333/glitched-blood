@@ -24,13 +24,43 @@ def diffs_of_a_project(j):
     j.shows("edited by claude", called="and the new line shown")
 
 
-@journey("Panes", needs="the file viewer")
+@journey("Panes")
 def files_of_a_project(j):
     _, t = in_project(j, "Hello")
     pane(j, "Files")
     j.shows("README.md", called="the tree lists the files")
     j.ui.press("~README.md")
     j.shows("A repository to test with.", called="a file opens")
+
+
+def on_disk(t, j, name):
+    """The thread's own copy of a file: in its worktree, or in the project."""
+    w = j.run.sql("SELECT path FROM worktrees WHERE thread_id = ?", t["id"])
+    return open(f"{w[0]['path']}/{name}").read()
+
+
+@journey("Panes")
+def edit_a_file(j):
+    repo, t = in_project(j, "Hello")
+    w = j.ui
+    pane(j, "Files")
+    w.press("~README.md")
+    j.shows("A repository to test with.")
+    text = next(n for n in w.settle().nodes if "A repository to test with." in n.label + n.value)
+    w.click(text.x + min(text.w, 200) / 2, text.y + min(text.h, 70) - 4)
+    w.key("Cmd+Down")
+    w.type("Edited by hand")
+    w.settle()
+    j.shows("Edited by hand", called="what is typed shows")
+    j.check("nothing is written yet", "Edited by hand" not in on_disk(t, j, "README.md"))
+    w.key("Cmd+S")
+    j.until("⌘S writes the file", lambda: "Edited by hand" in on_disk(t, j, "README.md"))
+    j.check("the project's own copy stays as it was", "Edited by hand" not in open(repo + "/README.md").read())
+    w.press("button:Preview")
+    j.shows("Edited by hand", called="the preview has it")
+    j.drawn("button:Save", "button:Preview")
+    pane(j, "Diffs")
+    j.shows("README.md", called="the diffs list the file")
 
 
 @journey("Panes", needs="terminal pane")
