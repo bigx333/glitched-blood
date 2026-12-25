@@ -14,15 +14,12 @@ Found since, by the tests written after it and by going on reading, and fixed: a
 
 - The comparison of the two daemons (`conformance/`) covers all 285 methods, 19 routes, 41 CLI commands and 85 MCP tools. In the run for this audit 2 of its entries differed, both only in the words of an error: an invalid regular expression without `rg`, and a request to the pool's relay that is no WebSocket. The 12 CLI commands of `nova` itself weren't part of that run, and the event of an available CLI update isn't covered by any.
 - Of the list that `tools/audit` makes, every missing text was looked at. The functions with neither a text nor a namesake, some 1,300, were skimmed, those of `internal/daemon/server` and `cmd/nova` with more care. For most that means finding where a function went, not reading both sides line by line.
-- Read against each other in full: `internal/daemon/orchestrator`, `store`, `provider`, `runtime/git`, `runtime/workspace`, `accountpool`, `hosts`, `server` and `mcp`; in `internal/daemon/sandbox` Boat with its sign-in, Docker and setting up `novad`; `internal/client`; `cmd/nova` without the phone app. What that found is in `docs/original-bugs.md`. The rest is only skimmed, and a fault in its logic, with every text in place, would only show in the comparison or the tests. The first five can do the most harm:
+- Read against each other in full: `internal/daemon/orchestrator`, `store`, `provider`, `runtime/git`, `runtime/workspace`, `accountpool`, `hosts`, `server` and `mcp`; in `internal/daemon/sandbox` Boat with its sign-in, Docker and setting up `novad`; `internal/client`; `cmd/nova` without the phone app; and, added by the backend audit, `internal/daemon/secrets`, `internal/daemon/runtime/pty`, and the rest of `internal/daemon/sandbox` (`adapter.go`, `registry.go`, `secrets.go`, `progress.go`). What that found is in `docs/original-bugs.md` (bug 100). The rest is only skimmed, and a fault in its logic, with every text in place, would only show in the comparison or the tests. The ones left that can do the most harm:
 
   | Package | Lines | What it does |
   |---|---|---|
   | `internal/daemon/lifecycle` | 1,770 | The daemon's lock, its start and stop, tokens and the token proofs, paths, the host's ID. Bugs 5 and 6 are from here |
-  | `internal/daemon/secrets` | 964 | The folder of credentials for each thread, `.env` files, and hiding secrets in texts. Bug 37 was found from the engine's side |
   | `internal/daemon/skills` | 1,592 | Finds skills, installs and updates them from repositories, and lays them out for a run. It deletes folders and follows links |
-  | `internal/daemon/runtime/pty` | 1,534 | The shells of the terminal pane: starting, output kept for later, size, end |
-  | `internal/daemon/sandbox`, the rest | 1,598 | `adapter.go`, `registry.go`, `secrets.go`, `progress.go`: which providers there are and their stored sign-ins |
   | `internal/daemon/cliupdate` | 904 | Whether Claude Code, Codex or Antigravity has a newer version, how it was installed, and running its updater |
   | `internal/browsermcp` | 864 | The browser's tools for agents: the socket between app and helper, and who may use it |
   | `internal/visual` | 3,230 | Checks what an agent wants to show: pictures, HTML and widgets |
@@ -35,6 +32,7 @@ Found since, by the tests written after it and by going on reading, and fixed: a
   | `internal/browse/conformance` | 1,319 | Tests for such an engine |
   | `cmd/novad` | 609 | The command line of `novad`; shares most of it with `cmd/nova` |
 - Every use of `context.WithoutCancel` in the original was looked up here, since a cancelled task of ours can't send a request any more, except in a `defer`. That found two of the faults above.
+- The backend audit then read `secrets`, `runtime/pty` and the rest of `sandbox` line by line. The ports are faithful, security included: credential files stay `0600` with an atomic replace, the vault's name and thread-id checks and its redaction (text, stream and JSON) match, the terminal caps, the replay ring, the smallest-viewer size and the per-client input de-duplication match, and Boat keeps no static key and wipes the same ten token keys when its origin changes. The one original defect found is bug 100 (`kill(-1)`), which the port never had. Two differences that stay are a non-UTF-8 secret file refused instead of read (GAPS), with the side effect that such a thread's other secrets aren't redacted after a restart, and a shell's working directory falling back to `/` rather than the daemon's when `HOME` is unset. The sandbox HTTP helpers (16 MiB body cap, status→error mapping, URL redaction) live in the port's web and boat layer, out of this audit's scope.
 
 ## How to repeat it
 
@@ -263,8 +261,8 @@ Not counted as missing, because nothing in the original uses it either: collecti
 
 | Go file | Here | Missing or different | Matters |
 |---|---|---|---|
-| `manager.go` | app/ptyhost: terminals, serve, shell, error | – | – |
-| `ring.go` | app/ptyhost/ring | – | – |
+| `manager.go` | app/ptyhost: terminals, serve, shell, error | Read in full; the port guards `kill(-1)` (bug 100). Shell cwd falls back to `/` when `HOME` is unset, not the daemon's | low |
+| `ring.go` | app/ptyhost/ring | Read in full; faithful | – |
 
 ### `internal/daemon/runtime/workspace`
 
@@ -290,14 +288,14 @@ Not counted as missing, because nothing in the original uses it either: collecti
 
 | Go file | Here | Missing or different | Matters |
 |---|---|---|---|
-| `adapter.go` | app/sandbox: provider, secrets, error | – | – |
+| `adapter.go` | app/sandbox: provider, secrets, error | Read in full; faithful. HTTP body cap, status→error mapping and URL redaction live in the port's web/boat layer | – |
 | `boat.go` | app/sandbox: boat, boat_fork, boat_snapshots | – | – |
 | `boat_oauth.go` | app/sandbox: oauth, oauth_tokens, oauth_state | – | – |
 | `bootstrap.go` | app/sandbox: bootstrap, bundle, scripts | A sandbox runs the original's `novad` (in GAPS). The original's app brings a Linux build of it along; ours does only when `tools/build-macos.sh` is given one, and otherwise needs `go` and the Go sources. The sandbox agent works on a Linux build of ours | high |
 | `docker.go` | app/sandbox: docker, docker_image, scripts | – | – |
-| `progress.go` | app/sandbox/progress | – | – |
-| `registry.go` | app/sandbox/sandboxes | – | – |
-| `secrets.go` | app/sandbox/secrets | – | – |
+| `progress.go` | app/sandbox/progress | Read in full; the port adds a `[REDACTED]` scrub the original lacks | – |
+| `registry.go` | app/sandbox/sandboxes | Read in full; faithful for the built-in providers | – |
+| `secrets.go` | app/sandbox/secrets | Read in full; faithful (`0600` atomic write, same token-key wipe, same mask policy) | – |
 
 ### `internal/daemon/secrets`
 
@@ -305,7 +303,7 @@ Not counted as missing, because nothing in the original uses it either: collecti
 |---|---|---|---|
 | `dotenv.go` | app/secrets/dotenv | – | – |
 | `redact.go` | app/secrets/redact | – | – |
-| `secrets.go` | app/secrets: vault, names, files | A secret file that isn't UTF-8 (in GAPS) | none |
+| `secrets.go` | app/secrets: vault, names, files | A secret file that isn't UTF-8 (in GAPS); as a side effect such a thread's other secrets stop being redacted after a restart | low |
 
 ### `internal/daemon/server`
 

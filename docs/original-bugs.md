@@ -634,3 +634,11 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Repeat:** as in the test, by moving the daemon's clock past the reset as soon as the turn has failed.
 - **Test:** "daemon: a thread goes on though the machine slept when its limit was reached" in `app/server/limit_tests.blood`.
 - **Status:** 9de5747
+
+## Found by the backend audit (secrets, pty, sandbox)
+
+### 100. Ending a shell with PID 1 would signal every process of the user
+- **Where:** `terminateProcessGroup` in `internal/daemon/runtime/pty/manager.go:1373`, used by every stop and reap path of the terminal manager.
+- **What happens:** it returns early only for `pid <= 0`, so `pid == 1` reaches `syscall.Kill(-pid, …)` with `-pid == -1`. `kill(-1, sig)` signals every process the user may signal, not one process group. A PTY child is never PID 1 on a normal host, so it is a latent footgun rather than a reachable bug, but the guard is off by one.
+- **Fix:** return early for `pid <= 1`, as the port does. `kill(0, …)` (whole group of the caller) and `kill(-1, …)` are both too broad for a single session.
+- **Status:** never in the port, which refuses `pid <= 1` in `signal_group` (`app/ptyhost/serve.blood:161`); `pkg/pty` also signals only verified members of the child's own session (`Pty.kill_and_close`).
