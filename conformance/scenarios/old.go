@@ -126,7 +126,8 @@ func init() {
 			{"request.list", M{"threadId": "t5"}}, {"folder.list", nil}, {"tag.list", nil}, {"issue.list", M{}}, {"issue.stateList", nil}, {"automation.list", M{}}, {"memory.list", M{}}, {"mcp.list", M{}},
 			{"usage.thread", M{"id": "t1"}}, {"settings.notificationList", M{}}, {"drive.tree", M{"volumeId": "v1"}}, {"drive.read", M{"volumeId": "v1", "path": "a.md"}}, {"project.envList", M{"scope": "global"}},
 		} {
-			d.Call(r.method, r.params)
+			// The first events after the start may or may not have been written.
+			d.Call(r.method, r.params).Loose("ok.highSeq")
 		}
 		say(d, "t1", "New question")
 		messages(d, "t1", "continued")

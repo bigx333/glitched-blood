@@ -7,6 +7,7 @@
 package main
 
 import (
+	"debug/buildinfo"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -64,6 +65,9 @@ const usage = `Usage: go run . <command> [flags]
   inventory -src DIR [-commit SHA]
   list [-uncovered] [-shallow]
 
+check compares the original with the goldens, and any other program with the goldens and deliberate.json.
+check -suggest FILE writes what still differs as entries for deliberate.json, to be read and corrected.
+
 Shared flags: -j N (parallel scenarios), -shard 1/2, -golden DIR, -keep, -no-sandbox
 -method takes any inventory ID or a part of one: thread.create, mcp:memory_save, "GET /healthz".
 `
@@ -72,6 +76,7 @@ type options struct {
 	bin, novad, golden, group, method, scenario, natives string
 	shard                                                string
 	zone, clock, clockLib                                string
+	deliberate, bugs                                     string
 	start                                                time.Time
 	jobs                                                 int
 	keep, noSandbox                                      bool
@@ -194,6 +199,26 @@ func (o *options) binaries() (binaries, error) {
 		}
 	}
 	return b, nil
+}
+
+// original reports whether the programs are the Go original: a Go binary, or
+// the script that guards one in reference/. Both must be, or neither.
+func (b binaries) original() (bool, error) {
+	seen := map[bool]bool{}
+	for _, p := range []string{b.nova, b.novad} {
+		if p == "" {
+			continue
+		}
+		if filepath.Base(filepath.Dir(p)) == "reference" {
+			p = filepath.Join(filepath.Dir(p), "bin", filepath.Base(p))
+		}
+		_, err := buildinfo.ReadFile(p)
+		seen[err == nil] = true
+	}
+	if len(seen) > 1 {
+		return false, errors.New("-bin and -novad are one original and one port: check them one after the other")
+	}
+	return seen[true], nil
 }
 
 func (b binaries) forScenario(s scenarios.Scenario) string {
@@ -330,6 +355,9 @@ func record(args []string) error {
 	b, err := o.binaries()
 	if err != nil {
 		return err
+	}
+	if ok, err := b.original(); err != nil || !ok {
+		return errors.New("goldens are recorded from the original only")
 	}
 	if o.clock != "" || o.zone != "" {
 		return errors.New("record with the real clock and the default zone: it is the one that tells UTC from local days")
@@ -477,6 +505,9 @@ func check(args []string) error {
 	verbose := fs.Bool("v", false, "print every difference")
 	jsonOut := fs.String("json", "", "also write the results as JSON")
 	all := fs.Bool("all", false, "print passed entries too")
+	fs.StringVar(&o.deliberate, "deliberate", "deliberate.json", "what the port answers otherwise on purpose")
+	fs.StringVar(&o.bugs, "bugs", "../docs/original-bugs.md", "the numbered bugs of the original")
+	suggest := fs.String("suggest", "", "write the remaining differences to this file, as entries for -deliberate")
 	retry := fs.Bool("retry", true, "run a few failed scenarios again and report the better run")
 	o.flags(fs)
 	_ = fs.Parse(args)
@@ -487,6 +518,21 @@ func check(args []string) error {
 	b, err := o.binaries()
 	if err != nil {
 		return err
+	}
+	// The list is checked against the goldens even when the original runs.
+	differences, err := harness.LoadDifferences(o.deliberate, o.bugs, o.golden)
+	if err != nil {
+		return err
+	}
+	original, err := b.original()
+	if err != nil {
+		return err
+	}
+	if original {
+		differences = nil
+		fmt.Println("this is the original: compared with the goldens alone")
+	} else {
+		fmt.Printf("compared with the goldens and %d deliberate differences\n", len(differences))
 	}
 	clean, err := o.setClock()
 	if err != nil {
@@ -509,6 +555,7 @@ func check(args []string) error {
 	type judged struct {
 		outcome
 		results []harness.StepResult
+		golden  *harness.Transcript
 		bad     int
 	}
 	judge := func(list []scenarios.Scenario) (map[string]judged, error) {
@@ -521,7 +568,16 @@ func check(args []string) error {
 			if r.got == nil {
 				r.got = &harness.Transcript{}
 			}
+			unchanged, err := harness.LoadGolden(o.golden, r.name)
+			if err != nil {
+				return nil, err
+			}
+			if err := differences.Apply(g); err != nil {
+				return nil, err
+			}
 			j := judged{outcome: r, results: harness.Compare(g, r.got)}
+			differences.Explain(j.results, unchanged, r.got)
+			j.golden = g
 			for _, s := range j.results {
 				if s.Status > harness.Passed {
 					j.bad++
@@ -557,8 +613,12 @@ func check(args []string) error {
 		}
 	}
 	var results []harness.StepResult
+	var suggested harness.Differences
 	for _, s := range runnable {
 		r := first[s.Name]
+		if *suggest != "" {
+			suggested = append(suggested, harness.Suggest(r.golden, r.got)...)
+		}
 		if r.failed != "" {
 			notes = append(notes, r.name+": "+r.failed)
 		}
@@ -579,8 +639,14 @@ func check(args []string) error {
 			return err
 		}
 	}
+	if *suggest != "" {
+		if err := suggested.Write(*suggest); err != nil {
+			return err
+		}
+		fmt.Printf("%d entries written to %s: they say what this program did, not what is right\n", len(suggested), *suggest)
+	}
 	if rep.Bad > 0 {
-		return fmt.Errorf("%d entries differ from the original", rep.Bad)
+		return fmt.Errorf("%d entries differ from what is expected", rep.Bad)
 	}
 	return nil
 }

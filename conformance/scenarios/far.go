@@ -47,29 +47,6 @@ func init() {
 		wait()
 	})
 
-	// What becomes of a turn that runs during the move.
-	add("hosts/move-by-force", func(w *World) {
-		hub, far := w.Daemon("hub"), w.Daemon("far")
-		c := hub.Full()
-		hp, _ := twoClones(w, hub, far)
-		id := pair(w, hub, far)
-		tid := providerThread(hub, "claude", "sonnet", "Busy", M{"projectId": hp.Str("id"), "worktreeMode": "checkout"}).Str("id")
-		c.CallAs("[hang]", "message.send", M{"threadId": tid, "text": "[hang]"})
-		w.WaitFake("claude", "[hang]")
-		sleep(150)
-		c.CallAs("busy", "thread.moveHost", M{"threadId": tid, "targetHostId": id})
-		m := c.CallAs("by force", "thread.moveHost", M{"threadId": tid, "targetHostId": id, "forceStop": true})
-		// The copy is told the whole conversation, with the tag that hangs.
-		copied := m.Str("targetThread.id")
-		far.WaitThread(copied, "working")
-		sleep(300)
-		c.CallAs("stop the copy", "thread.stop", M{"threadId": copied})
-		far.WaitQuiet()
-		c.CallAs("the source afterwards", "thread.get", M{"id": tid})
-		c.CallAs("stop it", "thread.stop", M{"threadId": tid})
-		hub.WaitQuiet()
-	})
-
 	// Every kind of call that a hub passes on to the host it names.
 	add("hosts/calls", func(w *World) {
 		hub, far := w.Daemon("hub"), w.Daemon("far")

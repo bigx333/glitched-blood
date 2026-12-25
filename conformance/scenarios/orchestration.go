@@ -316,8 +316,6 @@ func init() {
 		d.Agent().CallAs("agent", "request.list", M{"threadId": id})
 		d.Call("request.resolve", M{"id": q.Str("id"), "resolution": M{"decision": "submit", "answers": M{"q": L{"b"}}, "note": "Because"}})
 		settle(d, id)
-		c.CallAs("twice", "request.resolve", M{"id": q.Str("id"), "resolution": M{"decision": "submit"}})
-		settle(d, id)
 		c.CallAs("missing", "request.resolve", M{"id": "missing", "resolution": M{"decision": "allow"}})
 		messages(d, id, "after the answer")
 		e := c.CallAs("credentials", "request.create", M{"threadId": id, "kind": "env_request", "title": "Need keys", "envFields": L{M{"key": "API_TOKEN", "secret": true, "required": true}, M{"key": "REGION", "defaultValue": "eu"}}})

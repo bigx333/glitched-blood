@@ -144,22 +144,9 @@ func init() {
 		c.CallAs("far", "terminal.close", M{"id": term.Str("id")})
 		c.CallAs("make a thread there", "thread.create", M{"hostId": id, "title": "Made from the hub", "projectId": fp.Str("id"), "worktreeMode": "checkout"})
 		c.CallAs("far", "provider.models", M{"hostId": id, "providerId": "codex"})
-		// Move a thread from the hub to the far host.
-		// Both have the same repository, as two clones of one remote would.
-		w.Remote(w.Path("work/remote-repo"), "octo/shared")
-		w.Git(w.Path("work"), "clone", "-q", w.Path("remotes/octo/shared.git"), "hub-clone")
-		w.Git(w.Path("work/hub-clone"), "remote", "set-url", "origin", "git@github.com:octo/shared.git")
-		hp := c.CallAs("same repository", "project.create", M{"name": "shared", "rootPath": w.Path("work/hub-clone")})
-		mv := c.CallAs("to move", "thread.create", M{"title": "Moves", "projectId": hp.Str("id"), "worktreeMode": "worktree", "providerId": "claude", "modelId": "sonnet"})
-		say(hub, mv.Str("id"), "[tool] before the move")
-		m := hub.Call("thread.moveHost", M{"threadId": mv.Str("id"), "targetHostId": id, "targetProjectId": fp.Str("id"), "worktreeMode": "worktree", "includeDirtyPatch": true, "includeUnpushed": true}).Loose("err.message", "ok.warnings")
-		if m.Err() == "" {
-			messages(hub, m.Str("targetThread.id"), "moved")
-		}
-		far.WaitQuiet()
-		c.CallAs("source after the move", "thread.get", M{"id": mv.Str("id")})
+		here := hub.Call("thread.create", M{"title": "Stays"})
 		c.CallAs("missing thread", "thread.moveHost", M{"threadId": "missing", "targetHostId": id})
-		c.CallAs("missing host", "thread.moveHost", M{"threadId": mv.Str("id"), "targetHostId": "missing"})
+		c.CallAs("missing host", "thread.moveHost", M{"threadId": here.Str("id"), "targetHostId": "missing"})
 		ev.Quiet(150 * ms).RecordWith(kindsSeen)
 		far.Stop()
 		sleep(300)

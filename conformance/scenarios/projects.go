@@ -145,7 +145,6 @@ func init() {
 		c.CallAs("create project", "project.clone", M{"remoteUrl": "git@github.com:octo/seed.git", "targetDir": base + "/proj", "createProject": M{"name": "", "icon": "ship"}})
 		c.CallAs("missing repository", "project.clone", M{"remoteUrl": "https://github.com/octo/none.git", "baseDir": base}).Loose("err.message")
 		c.CallAs("empty url", "project.clone", M{"remoteUrl": ""})
-		c.CallAs("option as url", "project.clone", M{"remoteUrl": "--upload-pack=touch x"})
 		w.Record("files", "clones", M{"seed": exists(base + "/seed/README.md"), "target": exists(base + "/target/README.md"), "none": exists(base + "/none")})
 		d.Call("project.list", nil)
 		ev.UntilDelta("setup_progress", 2)

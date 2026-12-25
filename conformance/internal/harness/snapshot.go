@@ -238,6 +238,8 @@ func (w *World) orderRows(daemon string, tables map[string][]map[string]any, t *
 					continue // retried for a while after its thread is gone
 				}
 				r["id"] = "<n>" // effects of different threads interleave
+			case "command_receipts":
+				r["result_seq"] = "<seq>" // counts background events too
 			case "settings":
 				if l, ok := parseJSONText(fmt.Sprint(r["value_json"])).([]any); ok && r["key"] == "imported_sessions" {
 					r["value_json"] = Set(l) // written from a Go map

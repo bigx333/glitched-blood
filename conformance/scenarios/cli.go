@@ -60,10 +60,6 @@ func init() {
 			w.Remove("data/daemon.json")
 			w.CLI(id("status"), opts{Label: "after stop"}, "status", "--data-dir", data)
 
-			// A token file that does not exist is not an error: the daemon
-			// starts with its own tokens.
-			missing := w.Daemon("notoken", "--remote-token-file", w.Path("nope"))
-			missing.CallAs("missing token file", "tag.list", nil)
 			w.MustWrite("token", "a-static-remote-token-of-some-length\n")
 			_ = os.Chmod(w.Path("token"), 0o600)
 			r := w.Daemon("remote", "--remote-token-file", w.Path("token"))

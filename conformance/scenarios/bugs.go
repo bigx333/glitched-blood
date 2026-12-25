@@ -1,0 +1,393 @@
+package scenarios
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"nova-conformance/internal/harness"
+)
+
+// One scenario for each bug of the original that shows in a daemon, numbered
+// as in docs/original-bugs.md. The goldens hold what the original does; what
+// the port does instead is in deliberate.json.
+func init() {
+	add("bugs/01-automation-mode", func(w *World) {
+		d := w.Daemon("data")
+		scheduling(w, d)
+		c, agent := d.Full(), d.Agent()
+		_, p := repoProject(w, d, "alpha")
+		t := providerThread(d, "claude", "sonnet", "Must ask first", M{"projectId": p.Str("id"), "worktreeMode": "checkout", "permissionMode": "supervised"})
+		job := func(name string, more M) M {
+			m := M{"name": name, "prompt": "Do it", "enabled": false, "providerId": "claude", "modelId": "sonnet"}
+			for k, v := range more {
+				m[k] = v
+			}
+			return m
+		}
+		ran := func(label string, run *harness.Res) {
+			if run.Err() == "" {
+				d.WaitQuiet()
+				c.CallAs(label, "thread.get", M{"id": run.Str("threadId")})
+			}
+		}
+		full := M{"permissionMode": "full_access"}
+		own := c.CallAs("by the user", "automation.create", job("The user's", full))
+		mild := c.CallAs("by the user, supervised", "automation.create", job("Supervised", M{"permissionMode": "supervised"}))
+		a := agent.CallAs("by an agent", "automation.create", job("An agent's", full))
+		agent.CallAs("by an agent, no mode", "automation.create", job("No mode", nil))
+		agent.CallAs("raised by an agent", "automation.update", M{"id": mild.Str("id"), "permissionMode": "full_access"})
+		if a.Err() == "" {
+			ran("the agent's own run", agent.CallAs("its own", "automation.trigger", M{"id": a.Str("id")}))
+		}
+		ran("the run of the user's", agent.CallAs("the user's, by an agent", "automation.trigger", M{"id": own.Str("id")}))
+		m := d.MCP(t.Str("id"), p.Str("id"), map[string]string{"NOVA_MCP_EXPOSE_ALL": "1"})
+		m.ToolAs("from the supervised thread", "automation_create", M{"name": "Tool", "prompt": "x", "permission_mode": "full_access", "provider_id": "claude", "model_id": "sonnet"})
+		m.ToolAs("from the supervised thread, its own mode", "automation_create", M{"name": "Tool 2", "prompt": "x", "permission_mode": "supervised", "provider_id": "claude", "model_id": "sonnet"})
+		m.ToolAs("from the supervised thread", "automation_update", M{"id": mild.Str("id"), "permission_mode": "full_access"})
+		m.ToolAs("from the supervised thread", "automation_trigger", M{"id": own.Str("id")})
+		_ = m.Close()
+		d.WaitQuiet()
+		c.CallAs("at the end", "automation.list", M{})
+	})
+
+	// A repository whose own configuration names programs.
+	add("bugs/02-repository-programs", func(w *World) {
+		dir := w.Repo("trap")
+		w.Remote(dir, "octo/trap")
+		w.MustWrite("work/trap/.gitattributes", "*.conv diff=trap\n*.flt filter=trap\n")
+		w.MustWrite("work/trap/a.conv", "a\n")
+		w.MustWrite("work/trap/b.flt", "b\n")
+		w.Git(dir, "add", "-A")
+		w.Git(dir, "commit", "-q", "-m", "Files")
+		_ = os.MkdirAll(w.Path("ran"), 0o755)
+		program := func(rel, name, then string) string {
+			p := w.MustWrite(rel, "#!/bin/sh\n: > '"+w.Path("ran/"+name)+"'\n"+then+"\n")
+			_ = os.Chmod(p, 0o755)
+			return p
+		}
+		for _, h := range []string{"pre-commit", "post-commit", "post-checkout", "pre-push"} {
+			program("trap-hooks/"+h, "hook "+h, "exit 0")
+		}
+		for _, kv := range [][2]string{
+			{"core.fsmonitor", program("trap/fsmonitor", "core.fsmonitor", "exit 1")},
+			{"diff.external", program("trap/external", "diff.external", "exit 0")},
+			{"diff.trap.textconv", program("trap/textconv", "diff.textconv", "cat \"$1\"")},
+			{"filter.trap.clean", program("trap/clean", "filter.clean", "cat")},
+			{"filter.trap.smudge", program("trap/smudge", "filter.smudge", "cat")},
+			{"core.sshCommand", program("trap/ssh", "core.sshCommand", "exit 1")},
+			{"gpg.program", program("trap/gpg", "gpg.program", "exit 1")},
+			{"core.hooksPath", w.Path("trap-hooks")},
+		} {
+			w.Git(dir, "config", kv[0], kv[1])
+		}
+		w.MustWrite("work/trap/a.conv", "changed\n")
+		w.MustWrite("work/trap/b.flt", "changed\n")
+		clear := func() { _ = os.RemoveAll(w.Path("ran")); _ = os.MkdirAll(w.Path("ran"), 0o755) }
+		clear()
+		d := w.Daemon("data")
+		c := d.Full()
+		during := func(label string) {
+			sleep(200)
+			names := L{}
+			files, _ := filepath.Glob(w.Path("ran/*"))
+			sort.Strings(files)
+			for _, f := range files {
+				names = append(names, filepath.Base(f))
+			}
+			w.Record("git", "programs of the repository that ran: "+label, names)
+			clear()
+		}
+		at := func(m M) M { m["worktreePath"] = dir; return m }
+		d.Call("project.inspectDir", M{"path": dir})
+		during("looking at the folder")
+		d.Call("git.status", at(M{}))
+		during("status")
+		d.Call("git.diff", at(M{}))
+		during("diff")
+		d.Call("git.log", at(M{}))
+		d.Call("git.branches", at(M{}))
+		during("log and branches")
+		p := d.Call("project.create", M{"name": "trap", "rootPath": dir})
+		during("adding the project")
+		c.CallAs("new worktree", "thread.create", M{"title": "Side", "projectId": p.Str("id"), "worktreeMode": "worktree"})
+		during("a thread with a worktree")
+		c.CallAs("asked for by the user", "git.commit", at(M{"message": "Change"}))
+		during("commit")
+		c.CallAs("asked for by the user", "git.push", at(M{})).Loose("err.message")
+		during("push")
+	})
+
+	add("bugs/03-agent-reads-outside", func(w *World) {
+		d := w.Daemon("data")
+		dir, p := repoProject(w, d, "alpha")
+		w.MustWrite("private/keys/id_test", "needle: a made-up secret\n")
+		_ = os.Symlink(w.Path("private"), dir+"/way-out")
+		providerThread(d, "claude", "sonnet", "Must ask first", M{"projectId": p.Str("id"), "worktreeMode": "checkout", "permissionMode": "supervised"})
+		for _, who := range []struct {
+			name string
+			c    *harness.Conn
+		}{{"the user", d.Full()}, {"an agent", d.Agent()}} {
+			for _, root := range []struct{ name, path string }{{"its project", dir}, {"elsewhere", w.Path("private")}, {"through a link", dir + "/way-out"}, {"the daemon's folder", d.DataDir}} {
+				label := who.name + ", " + root.name
+				if root.name != "the daemon's folder" { // its files vary
+					who.c.CallAs(label, "fs.list", M{"rootPath": root.path})
+					who.c.CallAs(label, "search.files", M{"rootPath": root.path, "query": "id_test"})
+					who.c.CallAs(label, "search.content", M{"rootPath": root.path, "query": "needle"})
+				}
+				file := map[string]string{"its project": "README.md", "the daemon's folder": "host-id"}[root.name]
+				if file == "" {
+					file = "keys/id_test"
+				}
+				who.c.CallAs(label, "fs.read", M{"rootPath": root.path, "relPath": file}).Loose("ok.sha256")
+			}
+		}
+	})
+
+	add("bugs/04-address-as-option", func(w *World) {
+		d := w.Daemon("data")
+		c := d.Full()
+		w.Remote(w.Repo("seed"), "octo/seed")
+		base := w.Path("work/clones")
+		c.CallAs("option as address", "project.clone", M{"remoteUrl": "--upload-pack=touch x"})
+		c.CallAs("option as address, with a target", "project.clone", M{"remoteUrl": "--template=" + w.Path("work"), "targetDir": base + "/a"})
+		c.CallAs("short option", "project.clone", M{"remoteUrl": "-v", "targetDir": base + "/b"})
+		c.CallAs("option as branch", "project.clone", M{"remoteUrl": "git@github.com:octo/seed.git", "branch": "--upload-pack=x", "targetDir": base + "/c"})
+		c.CallAs("a real one", "project.clone", M{"remoteUrl": "git@github.com:octo/seed.git", "branch": "main", "targetDir": base + "/d"})
+	})
+
+	add("bugs/05-missing-token-file", func(w *World) {
+		start := func(label, name string, env map[string]string, args ...string) {
+			d := w.DaemonEnv(name, env, args...)
+			d.Poll(3*second, func() bool { return strings.Contains(d.Output(), "\n") })
+			// nova and novad put their own name first.
+			says := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(d.Output()), "nova: "), "novad: ")
+			w.Record("daemon start", label, M{"state": d.Ending(), "says": says})
+		}
+		start("a file that isn't there", "missing", nil, "--remote-token-file", w.Path("nope"))
+		start("a variable that isn't set", "unset", nil, "--remote-token-env", "NOT_SET")
+		w.MustWrite("empty", "\n")
+		_ = os.Chmod(w.Path("empty"), 0o600)
+		start("an empty file", "empty-file", nil, "--remote-token-file", w.Path("empty"))
+	})
+
+	add("bugs/06-stop-a-stranger", func(w *World) {
+		// A crash leaves daemon.json behind, and its process number is given
+		// to another program: here one that this scenario started itself.
+		d := w.Daemon("data")
+		info, _ := parseJSON(readFile(d.DataDir + "/daemon.json")).(M)
+		d.Kill()
+		pid, ending := w.Bystander()
+		info["pid"] = pid
+		raw, _ := json.Marshal(info)
+		w.MustWrite("data/daemon.json", string(raw))
+		w.Hide(fmt.Sprint(pid), "STRANGER")
+		w.Record("daemon exit", "the stranger before", ending())
+		w.Record("daemon exit", "stop", exitAndText(w, "stop", "--data-dir", d.DataDir))
+		w.Record("daemon exit", "the stranger afterwards", ending())
+	})
+
+	addSlow("bugs/06-stop-too-soon", func(w *World) {
+		// An upload that never ends keeps the daemon from finishing before its
+		// own limit of ten seconds.
+		d := w.Daemon("data")
+		d.Call("tag.create", M{"name": "kept"})
+		conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", d.Port))
+		if err != nil {
+			panic(err)
+		}
+		defer conn.Close()
+		fmt.Fprintf(conn, "POST /api/attachments HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: 100000\r\n\r\n--x\r\n", d.Token(false))
+		sleep(300)
+		w.Record("daemon exit", "stop", exitAndText(w, "stop", "--data-dir", d.DataDir))
+		d.WaitExit(15 * time.Second)
+		w.Record("daemon exit", "how it ended", M{"state": d.Ending(), "files": d.Files("daemon.json")})
+	})
+
+	add("bugs/07-answered-twice", func(w *World) {
+		d := w.Daemon("data")
+		c := d.Full()
+		id := providerThread(d, "claude", "sonnet", "Asked", nil).Str("id")
+		q := d.Agent().CallAs("agent", "request.create", M{"threadId": id, "kind": "clarify", "title": "Pick", "questions": L{M{"id": "q", "prompt": "Which?", "options": L{M{"id": "a", "label": "A"}, M{"id": "b", "label": "B"}}}}})
+		answer := M{"id": q.Str("id"), "resolution": M{"decision": "submit", "answers": M{"q": L{"b"}}}}
+		c.CallAs("first", "request.resolve", answer)
+		settle(d, id)
+		messages(d, id, "answered once")
+		c.CallAs("the same again", "request.resolve", answer)
+		settle(d, id)
+		messages(d, id, "after the second answer")
+		c.CallAs("another answer", "request.resolve", M{"id": q.Str("id"), "resolution": M{"decision": "submit", "answers": M{"q": L{"a"}}}})
+		settle(d, id)
+		c.CallAs("at the end", "request.get", M{"id": q.Str("id")})
+		messages(d, id, "after the third answer")
+	})
+
+	// A client that lost its connection sends a command again under the same
+	// ID, also to a new daemon.
+	add("bugs/08-repeated-send", func(w *World) {
+		d := w.Daemon("data")
+		c := d.Full()
+		id := providerThread(d, "claude", "sonnet", "Once only", nil).Str("id")
+		c.Command("first", "cmd-1", "message.send", M{"threadId": id, "text": "Only once"})
+		settle(d, id)
+		messages(d, id, "one question")
+		c.Command("again", "cmd-1", "message.send", M{"threadId": id, "text": "Only once"})
+		c.Command("same ID, other text", "cmd-1", "message.send", M{"threadId": id, "text": "Something else"})
+		settle(d, id)
+		c.Command("[gate:one]", "cmd-2", "message.send", M{"threadId": id, "text": "[gate:one] hold"})
+		w.WaitFake("claude", "[gate:one]")
+		sleep(150)
+		messages(d, id, "while it runs")
+		c.Command("again while it runs", "cmd-2", "message.send", M{"threadId": id, "text": "[gate:one] hold"})
+		c.Command("queue", "cmd-3", "message.send", M{"threadId": id, "text": "Queued", "delivery": "queue"})
+		c.Command("queue again", "cmd-3", "message.send", M{"threadId": id, "text": "Queued", "delivery": "queue"})
+		c.CallAs("one entry", "message.queueList", M{"id": id})
+		openGate(w, "one")
+		settle(d, id)
+		messages(d, id, "after the queue")
+		c.Command("another method", "cmd-1", "tag.create", M{"name": "free"})
+		c.Command("another method again", "cmd-1", "tag.create", M{"name": "free too"})
+		d.Restart()
+		d.Full().Command("after restart", "cmd-1", "message.send", M{"threadId": id, "text": "Only once"})
+		settle(d, id)
+		messages(d, id, "at the end")
+		d.Stop()
+		w.Record("driver", "claude protocol", w.FakeSessions("claude"))
+	})
+
+	add("bugs/09-repeated-edit", func(w *World) {
+		d := w.Daemon("data")
+		c := d.Full()
+		id := providerThread(d, "claude", "sonnet", "Edited", nil).Str("id")
+		first := say(d, id, "Question")
+		edit := M{"threadId": id, "messageId": first.Str("message.id"), "text": "Better question"}
+		c.Command("first", "cmd-1", "message.edit", edit)
+		settle(d, id)
+		messages(d, id, "edited")
+		c.Command("again", "cmd-1", "message.edit", edit)
+		settle(d, id)
+		messages(d, id, "after the repeat")
+	})
+
+	add("bugs/10-move-new-branch", func(w *World) {
+		hub, far := w.Daemon("hub"), w.Daemon("far")
+		c := hub.Full()
+		hp, fp := twoClones(w, hub, far)
+		id := pair(w, hub, far)
+		tid := providerThread(hub, "claude", "sonnet", "Moves", M{"projectId": hp.Str("id"), "worktreeMode": "worktree"}).Str("id")
+		say(hub, tid, "[tool] before the move")
+		c.CallAs("its branch is only here", "thread.moveHost", M{"threadId": tid, "targetHostId": id, "targetProjectId": fp.Str("id"), "worktreeMode": "worktree", "includeDirtyPatch": true, "includeUnpushed": true})
+		far.WaitQuiet()
+		far.Full().CallAs("on the far host", "thread.list", M{})
+		far.Full().CallAs("on the far host", "worktree.list", nil)
+		c.CallAs("the source", "thread.get", M{"id": tid})
+	})
+
+	// What becomes of a turn that runs during the move.
+	add("bugs/11-forced-move", func(w *World) {
+		hub, far := w.Daemon("hub"), w.Daemon("far")
+		c := hub.Full()
+		hp, _ := twoClones(w, hub, far)
+		id := pair(w, hub, far)
+		tid := providerThread(hub, "claude", "sonnet", "Busy", M{"projectId": hp.Str("id"), "worktreeMode": "checkout"}).Str("id")
+		c.CallAs("[hang]", "message.send", M{"threadId": tid, "text": "[hang]"})
+		w.WaitFake("claude", "[hang]")
+		sleep(150)
+		c.CallAs("busy", "thread.moveHost", M{"threadId": tid, "targetHostId": id})
+		m := c.CallAs("by force", "thread.moveHost", M{"threadId": tid, "targetHostId": id, "forceStop": true})
+		// The copy is told the whole conversation, with the tag that hangs.
+		copied := m.Str("targetThread.id")
+		far.WaitThread(copied, "working")
+		sleep(300)
+		c.CallAs("stop the copy", "thread.stop", M{"threadId": copied})
+		far.WaitQuiet()
+		c.CallAs("the source afterwards", "thread.get", M{"id": tid})
+		c.CallAs("stop it", "thread.stop", M{"threadId": tid})
+		hub.WaitQuiet()
+	})
+
+	add("bugs/12-push-new-branch", func(w *World) {
+		d := w.Daemon("data")
+		c := d.Full()
+		dir := w.Repo("alpha")
+		w.Remote(dir, "octo/alpha")
+		w.Git(dir, "checkout", "-q", "-b", "topic")
+		pushed := func(label string) {
+			w.Record("git", label, strings.Split(w.Git(w.Path("remotes/octo/alpha.git"), "branch", "--format=%(refname:short) %(objectname)"), "\n"))
+		}
+		c.CallAs("no branch named", "git.push", M{"worktreePath": dir, "setUpstream": true})
+		pushed("branches on the remote")
+		c.CallAs("afterwards", "git.status", M{"worktreePath": dir})
+		c.CallAs("remote named", "git.push", M{"worktreePath": dir, "remote": "origin", "setUpstream": true})
+		w.Git(dir, "checkout", "-q", "--detach")
+		c.CallAs("on no branch", "git.push", M{"worktreePath": dir, "setUpstream": true})
+	})
+
+	add("bugs/13-empty-credential", func(w *World) {
+		d := w.Daemon("data")
+		c := d.Full()
+		id := providerThread(d, "claude", "sonnet", "Needs keys", nil).Str("id")
+		for _, v := range []struct {
+			label  string
+			values M
+		}{{"no value", M{}}, {"empty value", M{"API_TOKEN": ""}}, {"blank value", M{"API_TOKEN": "  "}}, {"optional left out", M{"API_TOKEN": "tok"}}} {
+			r := c.CallAs(v.label, "request.create", M{"threadId": id, "kind": "env_request", "title": v.label, "envFields": L{M{"key": "API_TOKEN", "secret": true, "required": true}, M{"key": "REGION"}}})
+			c.CallAs(v.label, "request.resolve", M{"id": r.Str("id"), "resolution": M{"decision": "submit", "envValues": v.values, "envScope": "thread"}})
+			c.CallAs(v.label, "request.get", M{"id": r.Str("id")})
+			c.CallAs(v.label, "request.dismiss", M{"id": r.Str("id")})
+			settle(d, id)
+			c.CallAs(v.label, "project.envList", M{"scope": "thread", "scopeId": id})
+		}
+	})
+
+	add("bugs/14-next-run-missing", func(w *World) {
+		// The daemon answers before it plans automations. That gap lasts as
+		// long as it takes to read the preferences, so a long text in them
+		// makes it wide enough to hit every time.
+		d := w.Daemon("data")
+		d.Call("settings.update", M{"patch": M{"globalInstructions": "x"}})
+		d.Stop()
+		if err := harness.Execute(d.DataDir+"/nova.sqlite", []harness.Statement{{SQL: `UPDATE settings SET value_json = json_set(value_json, '$.globalInstructions', hex(zeroblob(20000000))) WHERE json_extract(value_json, '$.globalInstructions') = 'x'`}}); err != nil {
+			panic(err)
+		}
+		d.Eager = true
+		_ = os.Remove(d.DataDir + "/daemon.json")
+		d.Launch()
+		d.Call("automation.create", M{"name": "Nightly", "prompt": "x", "cronExpr": "0 3 * * *", "timezone": "UTC", "enabled": true})
+		sleep(1500)
+		d.Call("automation.list", M{})
+		d.Stop()
+		if err := harness.Execute(d.DataDir+"/nova.sqlite", []harness.Statement{{SQL: `UPDATE settings SET value_json = json_set(value_json, '$.globalInstructions', 'x') WHERE length(value_json) > 1000000`}}); err != nil {
+			panic(err)
+		}
+	})
+
+	add("bugs/16-last-label", func(w *World) {
+		d := w.Daemon("data")
+		c := d.Full()
+		t := d.Call("thread.create", M{"title": "Linked"})
+		lb := d.Call("issue.labelUpsert", M{"name": "bug", "color": "#ff0000"})
+		i := d.Call("issue.create", M{"title": "Labelled", "labelIds": L{lb.Str("id")}})
+		id := i.Str("id")
+		c.CallAs("links", "issue.update", M{"id": id, "linkedThreadIds": L{t.Str("id")}, "linkedPrUrls": L{"https://github.com/octo/alpha/pull/7"}})
+		m := d.MCP(t.Str("id"), "", map[string]string{"NOVA_MCP_EXPOSE_ALL": "1"})
+		m.ToolAs("no lists", "issue_update", M{"id": id, "title": "Renamed"})
+		m.ToolAs("no labels", "issue_update", M{"id": id, "labelIds": L{}})
+		m.ToolAs("no links", "issue_update", M{"id": id, "linkedThreadIds": L{}, "linkedPrUrls": L{}})
+		_ = m.Close()
+		c.CallAs("afterwards", "issue.get", M{"id": id})
+		// Over plain JSON, which no Go client writes, the list arrives.
+		c.CallAs("no labels, plain JSON", "issue.update", M{"id": id, "labelIds": L{}})
+	})
+}
+
+// exitAndText runs the program under test and returns its exit code and output.
+func exitAndText(w *World, args ...string) M {
+	code, out, errText := w.Run(args...)
+	return M{"exit": code, "stdout": out, "stderr": errText}
+}

@@ -458,6 +458,11 @@ func (w *World) CLI(id string, o CLIOpts, args ...string) *Res {
 	return &Res{w: w, step: st, val: res}
 }
 
+// Run runs the binary under test without recording it as a command's answer.
+func (w *World) Run(args ...string) (code int, stdout, stderr string) {
+	return w.run(CLIOpts{}, args...)
+}
+
 func (w *World) run(o CLIOpts, args ...string) (int, string, string) {
 	cmd := w.command(o.Env, w.cfg.Bin, args...)
 	cmd.Stdin = strings.NewReader(o.Stdin)
@@ -515,6 +520,9 @@ type Daemon struct {
 	agent string
 	conns map[string]*Conn
 	err   error
+	// Eager makes Launch return as soon as the daemon has named its port,
+	// before it says that it is ready.
+	Eager bool
 }
 
 type syncBuffer struct {
@@ -561,13 +569,17 @@ func (d *Daemon) Launch() {
 		return
 	}
 	go func(cmd *exec.Cmd, exit chan struct{}) { _ = cmd.Wait(); close(exit) }(d.cmd, d.exit)
+	pause := 10 * time.Millisecond
+	if d.Eager {
+		pause = 200 * time.Microsecond
+	}
 	limit := time.Now().Add(d.w.remaining(15 * time.Second))
 	for time.Now().Before(limit) {
 		select {
 		case <-d.exit:
 			d.err = fmt.Errorf("daemon exited during startup: %s", strings.TrimSpace(d.out.String()))
 			return
-		case <-time.After(10 * time.Millisecond):
+		case <-time.After(pause):
 		}
 		raw, err := os.ReadFile(filepath.Join(d.DataDir, "daemon.json"))
 		if err != nil {
@@ -586,14 +598,16 @@ func (d *Daemon) Launch() {
 		if json.Unmarshal(raw, &info) != nil || info.Port == 0 || !processAlive(info.PID) {
 			continue
 		}
-		resp, err := http.Get(info.HTTPURL + "/healthz")
-		if err != nil {
-			continue
-		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			continue
+		if !d.Eager {
+			resp, err := http.Get(info.HTTPURL + "/healthz")
+			if err != nil {
+				continue
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				continue
+			}
 		}
 		if off := info.StartedAt.Sub(d.w.Now()); d.w.clock.shift != 0 && (off > time.Minute || off < -time.Minute) {
 			// Scripts in front of the binary lose the library, for example.
@@ -601,7 +615,9 @@ func (d *Daemon) Launch() {
 			return
 		}
 		// The program given may be a script in front of the one that runs.
-		if out, err := exec.Command("/bin/ps", "-o", "comm=", "-p", fmt.Sprint(info.PID)).Output(); err == nil {
+		if d.Eager {
+			// It was looked up at the first start.
+		} else if out, err := exec.Command("/bin/ps", "-o", "comm=", "-p", fmt.Sprint(info.PID)).Output(); err == nil {
 			d.w.Hide(strings.TrimSpace(string(out)), "BIN")
 		}
 		d.URL, d.Port = info.HTTPURL, info.Port
@@ -656,6 +672,36 @@ func (d *Daemon) WaitExit(max time.Duration) bool {
 		return true
 	case <-time.After(d.w.remaining(max)):
 		return false
+	}
+}
+
+// Ending says how the process ended: "exit 0", "signal: killed", or "running".
+func (d *Daemon) Ending() string {
+	select {
+	case <-d.exit:
+		return strings.Replace(d.cmd.ProcessState.String(), "exit status", "exit", 1)
+	default:
+		return "running"
+	}
+}
+
+// Bystander starts a program that has nothing to do with Nova, below this
+// world's root. Its ending tells whether somebody stopped it.
+func (w *World) Bystander() (pid int, ending func() string) {
+	cmd := w.command(nil, "/bin/sleep", "60")
+	if err := cmd.Start(); err != nil {
+		panic(err)
+	}
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	w.cleanups = append(w.cleanups, func() { _ = cmd.Process.Kill(); <-done })
+	return cmd.Process.Pid, func() string {
+		select {
+		case <-done:
+			return cmd.ProcessState.String()
+		case <-time.After(300 * time.Millisecond):
+			return "running"
+		}
 	}
 }
 
