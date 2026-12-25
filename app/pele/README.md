@@ -120,6 +120,9 @@ functions, and the variables that several of them change to a state struct.
 - **Recursion.** Go's stack grows and ours doesn't: 50,000 characters are room for 24,000 nested brackets. Keep the nesting on
   a list, as `parse_nested` in `usecase/json.blood` does, and move values instead of cloning them at each level.
 - **Long loops.** Keep the `check_canceled()?` calls, and add one to any loop that a source can make long.
+- **Recursion.** Nothing may call itself for each level of a source: 50,000 characters hold 24,000 levels, a worker has
+  8 MiB of stack, and running out ends the app. Keep a stack of your own. YAML values, and JSON ones, are at most 64
+  levels deep. `port/deep.py` writes sources that nest as deep as fits, and `parity deep` renders and draws them on a worker.
 - **Lone surrogates** are kept as U+10F800 to U+10FFFF inside the package and written as U+FFFD.
 
 ### Shared helpers
