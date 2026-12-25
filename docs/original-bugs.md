@@ -823,7 +823,7 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Repeat:** write "Why?" about a file in the Diff tab and look at the pull request on GitHub.
 - **Scenario:** `bugs/122-comment-on-a-file` in `conformance/`
 - **Test:** "a comment on a file or a line becomes one on GitHub too, or none" and "pull request operations through a fake gh" in `app/git/github_tests.blood`.
-- **Status:** 6f74fab
+- **Status:** 6f74fab; the Overview names the file and the line since 1307edd
 
 ### 123. Asking about a pull request takes it from the thread that made it
 - **Where:** `internal/ui/pages/pulls.go:1636`: `LinkedThreadID = created.ID`.
@@ -1127,3 +1127,55 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **What happens:** Save Version puts the user's text over the agent's. The volume's history still has both; a topic has no history.
 - **Fix:** say that the file has changed, and let the user choose. That is a new control, so the user decides.
 - **Status:** open, the port does the same
+
+### 270. A `>` pasted within a line is lost
+- **Where:** `Paste` in `internal/ui/blockedit/doc.go:556`, which reads the text as a draft of its own. A line that starts with `> ` is a quote there, and joined to the line before the caret it loses its mark.
+- **What happens:** "echo hi " with `> out.txt` pasted behind it becomes "echo hi out.txt". The command that is sent is another one.
+- **Fix:** a single line pasted within another keeps its `> `. Several lines of a quote are still joined without the first mark, as a test of the original wants it.
+- **Repeat:** as above.
+- **Test:** "a > pasted within a line stays, and one at its start makes a quote" in `app/richtext/draft/draft_tests.blood`.
+- **Status:** 1307edd
+
+### 271. A word copied out of a quote brings a `> ` along
+- **Where:** `Fragment` in `internal/ui/blockedit/doc.go:497`, which writes every paragraph as Markdown, also when only a part of it is selected.
+- **What happens:** in the composer, select one word of a quoted line, copy it and paste it elsewhere: "> word".
+- **Fix:** a part of one line of a quote is copied as it is. Whole lines, and more than one, stay a quote.
+- **Test:** "words copied out of a quote are only the words" in `app/richtext/draft/draft_tests.blood`.
+- **Status:** 1307edd
+
+### 272. Copying a reply that starts or ends with code mixes up code and text
+- **Where:** `ownMarkdown` in `internal/ui/markdown/copy.go:362`. It takes a code block's fences along only when that block alone is selected.
+- **What happens:** Select All in a reply that starts with a code block copies the code without its opening fence but with the closing one. Pasted into the composer, a document or a mail, the code is text and all that follows it is code. The same when the selection starts or ends within a code block.
+- **Fix:** code that goes on into other blocks, or comes after them, always has both fences.
+- **Repeat:** Select All and Copy on such a reply, then paste it into the composer.
+- **Test:** "code copied with what is around it stays code" in `app/richtext/view/markdown_tests.blood`.
+- **Status:** 1307edd
+
+### 273. Lines of code and cells of a table arrive in other apps as something else
+- **Where:** `copyData` in `internal/ui/markdown/copy.go:132`. It makes the HTML by reading the selected source as Markdown, which lines of code are not, and rows without their header neither. For front matter the code says so itself.
+- **What happens:** some lines of a script pasted into Notes, a mail or a document: `# setup` is a heading, `- x` a list, and `*` is gone. Rows of a table pasted into a spreadsheet are one column of text with `|` in it. A selected part of an HTML block, which Nova shows as text, is pasted as real HTML.
+- **Fix:** the HTML of a selection within one code or HTML block is that text as code, and that of cells of one table a table.
+- **Test:** "code and cells go to other apps as what they are" in `app/richtext/view/markdown_tests.blood`.
+- **Status:** 1307edd
+
+### 274. A link to a file in a message does nothing
+- **Where:** `OnLink` in `internal/ui/thread/timeline.go:962`. It knows `file:` links only, but agents write `[app.go](src/app.go)`, `[app.go:12](src/app.go#L12)` or a path from `/`.
+- **What happens:** the link looks like one, and a click on it does nothing. A code span with a line, `src/app.go:12`, does open the file, but at its start. A web address with its `HTTPS://` in capitals does nothing either.
+- **Fix:** an address without a scheme that reads as a path opens the file, and any link to a file opens it at the line it names. What may be a site without its `https://`, such as `example.com/docs`, still does nothing.
+- **Repeat:** ask an agent for a link to a file of the project, and click it.
+- **Test:** "a link to a path opens the file, at its line" in `app/ui/state/text_tests.blood`; "a link to a path in a message opens the file at its line" in `app/ui/thread/timeline_tests.blood`; "a link in a text opens the file it names at its line, and no other address" in `app/ui/panes/overview_tests.blood`.
+- **Status:** 1307edd
+
+### 275. Copying a command and pasting it in a terminal runs it at once
+- **Where:** `CopyButton` in `internal/ui/markdown/code.go:293`, which copies the code with its last newline.
+- **What happens:** the Copy button over a code block of one line gives the command and Enter. A shell that doesn't hold pasted text back, such as macOS's own bash, runs it as it is pasted.
+- **Fix:** copy the code without its last newline.
+- **Test:** "a code block is copied and run by its buttons, which say so for a while" in `app/richtext/draw/draw_tests.blood`.
+- **Status:** 1307edd
+
+### 276. A link to a heading with letters beyond ASCII goes nowhere
+- **Where:** `headingNamed` in `internal/ui/markdown/view.go:1525`, which compares the link as it is written.
+- **What happens:** GitHub and most editors write the links of a table of contents encoded: `#%C3%BCber-uns` for "Über uns". A click on one does nothing.
+- **Fix:** decode it first.
+- **Test:** "anchors name headings as GitHub does" in `app/richtext/view/markdown_tests.blood`.
+- **Status:** 1307edd
