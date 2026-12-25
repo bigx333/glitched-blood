@@ -677,6 +677,14 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Test:** "a word that is no flag is refused, not passed over with all that follows it" in `app/novad/cli/commands_tests.blood`.
 - **Status:** 35bdd27
 
+### 78. After the paper clip's panel the composer doesn't have the keyboard
+- **Where:** the button's `OnClick` in `internal/ui/thread/composer.go:1791`, and `pickComposerAttachments` in `internal/ui/thread/composer_images.go:153`.
+- **What happens:** the click on the paper clip moves the focus from the composer to the button, and nothing gives it back when the file panel closes. What is typed next is lost, whether files were chosen or the panel was cancelled. Seen in the VM after cancelling: the button had the focus.
+- **Fix:** focus the composer when the panel has closed, in both cases.
+- **Repeat:** type in the composer on Home, click the paper clip, cancel the panel with Escape, type on.
+- **Test:** "after the paper clip's panel one types on, whether files were chosen or not" in `app/ui/composer/home_tests.blood`
+- **Status:** f91916b
+
 ### 100. Ending a shell with PID 1 would signal every process of the user
 - **Where:** `terminateProcessGroup` in `internal/daemon/runtime/pty/manager.go:1373`, used by every stop and reap path of the terminal manager.
 - **What happens:** it returns early only for `pid <= 0`, so `pid == 1` reaches `syscall.Kill(-pid, …)` with `-pid == -1`. `kill(-1, sig)` signals every process the user may signal, not one process group. A PTY child is never PID 1 on a normal host, so it is a latent footgun rather than a reachable bug, but the guard is off by one.
