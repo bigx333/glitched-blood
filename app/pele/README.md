@@ -117,6 +117,8 @@ functions, and the variables that several of them change to a state struct.
 - **`nil` against empty.** Pointers to text, numbers and booleans are `Option`. The tool's list of struct types that
   need it is `nullable` in `port/draft/names.go`; add yours in your copy.
 - **Visibility.** Methods of a `priv` struct can't be called from another file. Make the struct `pub`.
+- **Recursion.** Go's stack grows and ours doesn't: 50,000 characters are room for 24,000 nested brackets. Keep the nesting on
+  a list, as `parse_nested` in `usecase/json.blood` does, and move values instead of cloning them at each level.
 - **Long loops.** Keep the `check_canceled()?` calls, and add one to any loop that a source can make long.
 - **Lone surrogates** are kept as U+10F800 to U+10FFFF inside the package and written as U+FFFD.
 
@@ -153,7 +155,7 @@ Go, and examples in the corpus.
 `eventmodeling` (1237, 12), `railroad` (1824, 14), `wardley` (1711, 19), `venn` (1493, 8). 15,500 lines.
 
 **B**: `class` (3006, 38), `state` (2901, 22), `er` (2338, 25), `requirement` (1722, 9), `usecase` (4017, 24), `block`
-(2408, 30). 16,400 lines. All but `block` use the compound layout, as `flowchart` does. `usecase` needs `nova.pele.json.v8_message`.
+(2408, 30). 16,400 lines. All but `block` use the compound layout, as `flowchart` does. Done.
 
 **C**, done: `gantt` (3251, 11) with `jsdate` (1024) and `Options.now` and a time zone, `journey` (702, 1), `timeline` (716, 14),
 `quadrant` (1192, 3), `xychart` (1554, 8), `sankey` (1272, 8), `c4` (2862, 6), `ishikawa` (654, 1), `agentflow` (4506, 12), which
