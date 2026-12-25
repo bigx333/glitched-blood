@@ -162,6 +162,25 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - Hook, `ui/step.blood`: `bar_input` first in `begin_input_with_meta`, `tell_scrolled`, and the deadlines in `moving`, `wants_frame` and `next_deadline_ns`.
 - `ui.always_show_bars` in `ui/app_host.blood` and `ui/mac/app_mac.inc`.
 
+### ui: the pointer's shape
+
+- New: `ui/cursor.blood` (`View.cursor`, `Scene.cursor`), `ui/cursor_tests.blood`, `ui/mac/cursor_mac.inc`. Upstream leaves the shape to the app.
+- Hook: `Mark.cursor` in `ui/view.blood` and `ui/slab/memo.blood`; `Ephemera.cursor`; `set_cursor` after each turn in `ui/window/run.blood` and `ui/app/runner.blood`. Four shapes more in `PointerCursor` (`ui/host/abi.blood`, `ui/interaction.blood`) and `ns_cursor_for` in `ui/mac/shell_mac.m`; `ui/pointer_cursor_tests.blood` counts them.
+
+### ui: Back and Forward (macOS)
+
+- New: `ui/back.blood`, `ui/back_tests.blood`, `ui/mac/back_mac.inc`, after MyGo's `internal/darwin/surface.go` and `swipe.go`. A mouse's side buttons and `swipeWithEvent:` arrive as keys; two-finger swipes are followed in the engine, which knows what scrolled sideways.
+- Hook: `KeyIn.Back` and `Forward`, `Input.Wheel.swipe`, `PageSwipe.follow` first in `begin_input_with_meta` and `note_wheel_taken` where a handler took a wheel event, all in `ui/step.blood`; the codes in `ui/window/core.blood` and `ui/interaction.blood`; the poll loop of `ui/mac/shell_mac.m`.
+
+### ui: text the app edits itself, for screen readers
+
+- New: `ui/text_input.blood` (`View.text_input`), `ui/text_input_tests.blood`, `ui/mac/a11y_text_mac.inc`.
+- Hook: `Mark.input` in `ui/view.blood` and `ui/slab/memo.blood`; `Sem.text` and the role in `ui/a11y.blood`, which travels in `A11yNode.reserved` with the selection in `pos_in_set` and `set_size`; the element's role, selection and notification in `ui/mac/a11y_mac.m`.
+
+### ui: the weight of a font file (macOS)
+
+- New: `ui/mac/font_weight_mac.inc`, `ui/font_weight_tests.blood`. `file_desc` in `ui/mac/metal_mac.m` takes the weight and picks the nearest face in the file, for drawing and measuring. Upstream takes the first face, whatever its weight.
+
 ### ui.app: other packages may depend on it
 
 - Hook: `ffi: Ffi {}` in `ui/app/package.blood`, without which its tests are refused as soon as a package depends on it (a dependent then needs `allow_ffi: true`), and `main` in `ui/app/guide_tests.blood` needs `ui.WindowHost` instead of providing it.
@@ -174,8 +193,10 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 
 `PaneState.like_ghostty` makes a pane behave and look as MyGo's terminal, which is Ghostty's emulator. Without it nothing changes.
 
-- New: `ui/terminal/ghostty.blood` (key encoding, scrolling by points, clearing, searching, pasting at once, quoted paths, the scroll bar), `ui/terminal/ghostty_tests.blood`. A host draws the find bar and the menu itself.
+- New: `ui/terminal/ghostty.blood` (key encoding, scrolling by points, clearing, searching, pasting at once, quoted paths, line drawing, where the history is for `View.scrolled`), `ui/terminal/ghostty_tests.blood`. A host draws the find bar and the menu itself.
+- Left out: `ui/terminal/transport.blood` and its tests, upstream's PTY and WebSocket connections. Nova has its own, and with them every window would have to be granted the network and processes. `ui/terminal/package.blood` needs only `.Fs` now, and neither `http` nor `pty`.
 - Hook, `vt/snapshot.blood`: `build_snapshot_above_into`, which `build_snapshot_into` calls with 0; `vt/terminal.blood`: `Terminal.snapshot_above_into`.
-- Hook, `ui/terminal/session.blood`: `PaneState.ghostty`, `pull`, `link_key`, `show_bar`, `bar_hot`, `bar_held`; branches on `ghostty` in `handle_input` (find, paste, keys, text, links), `tick` and `next_tick_deadline_ns` (blink, edge scrolling), `se_handle_resize`, `se_ensure_abs_row_visible`; the snapshot and its comparison count `above_rows`.
-- Hook, `ui/terminal/render.blood`: branches on `ghostty` for dim text, matches and their text (`found`), the cursor's size, underline, strikethrough and link color, and the scroll bar; no find pill; the grid's top padding moves by `pull`.
+- New in `vt`: OSC 52, in `op_dispatch_osc52` of `vt/ops.blood`: a write comes out as iTerm2's `Copy`, a read is answered empty. `MAX_OSC_BYTES` is 1 MiB instead of 16 KiB, as a copy is one such sequence. Tests: `vt/clipboard_tests.blood`.
+- Hook, `ui/terminal/session.blood`: `PaneState.ghostty`, `pull`, `link_key`; branches on `ghostty` in `handle_input` (find, paste, keys, text, links), `tick` and `next_tick_deadline_ns` (blink, edge scrolling), `se_handle_resize`, `se_ensure_abs_row_visible`; the snapshot and its comparison count `above_rows`.
+- Hook, `ui/terminal/render.blood`: branches on `ghostty` for dim text, matches and their text (`found`), the cursor's size, underline, strikethrough and link color, line drawing, letter spacing and composing text; no scroll bar and no find pill; the grid's top padding moves by `pull`.
 - `vt`'s tests have three failures that upstream's own code has too with this toolchain: "Idle constructors … allocate zero heap bytes", "Kitty pre-exec eviction prune …", "round 5 regression: height-only resize …".

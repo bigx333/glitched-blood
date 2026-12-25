@@ -111,6 +111,8 @@ func TestTerminalPictures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Git may have changed its line breaks.
+	sample = []byte(strings.ReplaceAll(strings.ReplaceAll(string(sample), "\r\n", "\n"), "\n", "\r\n"))
 	prompt := "$ ls\r\nREADME.md  src  \x1b[34mdocs\x1b[0m\r\n$ "
 	var many strings.Builder
 	for i := 1; i <= 200; i++ {
