@@ -793,6 +793,14 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Test:** "New Tab says that it went to the New thread tab" in `app/ui/state/navigation_tests.blood`
 - **Status:** never in the port's window, which draws the tabs anew after every message; its state says so too since 4f6e6b8
 
+### 137. The user's first message gives a Captain full access
+- **Where:** `sendThreadMessage` in `internal/ui/thread/timeline.go:3609`; Retry in the sidebar, `internal/ui/shell/sidebar.go:1190`. The composer of a Captain doesn't show its access.
+- **What happens:** every message to a Captain is sent with full access, and the hub stores that as the Captain's own. A Captain that an agent made is held to asking for approval (`captain.create` in the daemon). As soon as the user writes to it, it may do everything without a question, and nothing says so. The same goes for a thread that asked for approval and was made a Captain.
+- **Fix:** send no access; the hub goes by what it has stored. A Captain made by the user has full access from the start and keeps it.
+- **Repeat:** let an agent call `captain_create`, write a message to the new Captain, and look at `permission_mode` in the table `threads`.
+- **Test:** "a message to a Captain asks for no rights, so the hub goes by those the Captain has (137)" and "/plan says what a Captain may do, and only ends a plan mode it came with (165)" in `app/ui/composer/faults_tests.blood`; for the sidebar "a failed Captain tries its last message again, and fails again if that does" in `app/ui/shell/side_tests.blood`
+- **Status:** f807b71. One that had got full access this way before keeps it
+
 ### 138. After a crash of the local daemon the app never starts another one
 - **Where:** `DaemonManager.Bootstrap`, `internal/daemon/lifecycle/manager.go:421`; `HubManager` uses it for every new connection (`cmd/nova/hub_manager.go`).
 - **What happens:** it starts a daemon only when `daemon.json` is missing. One that ends in order removes the file, one that was killed or crashed leaves it. So the app dials the dead address again and again, says "Reconnecting to local Nova daemon...", and nothing can be sent until it is started again. Found in the port; the original has the same condition, but wasn't run for it.
@@ -1251,10 +1259,10 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 ### 160. A message the hub doesn't take is gone
 - **Where:** `sendThreadMessage` in `internal/ui/thread/timeline.go:3540`: only `if boat { st.SaveUnsentMessage(…) }` keeps the text.
 - **What happens:** the draft is emptied as the message is sent. If the call fails, for an error of the hub, a dropped connection or after 20 seconds, the message is taken out of the chat and a toast says "Failed to send message". Unless the thread's machine is a boat.dev one, its text, files and linked threads are lost.
-- **Fix:** save it for every thread, as for boat.dev machines; the composer brings it back once it is empty. After a timeout the hub may have the message all the same, so look before sending it again.
+- **Fix:** save it for every thread, as for boat.dev machines; the composer brings it back once it is empty. After a timeout or a lost connection the hub may have the message all the same: look for it there first, in the thread and its queue, and give it back only if it isn't. The port looks four times in 33 seconds, never sends by itself, and goes by the words, the files, the messages known before and the hub's clock, since a message doesn't carry an ID of the client's.
 - **Repeat:** stop the daemon with `kill -STOP`, send a long message, wait 20 seconds.
-- **Test:** "a message the hub doesn't take comes back into the draft (160)" in `app/ui/composer/faults_tests.blood`
-- **Status:** efef983
+- **Test:** "a message the hub doesn't take comes back into the draft (160)" in `app/ui/composer/faults_tests.blood`; those of `app/ui/composer/doubts_tests.blood` for an answer that is lost
+- **Status:** efef983; looking for it since 83f1ed8
 
 ### 161. A question's card turns into another one while it is read
 - **Where:** `activeTakeover` in `internal/ui/thread/takeovers.go:42` and `ActiveIndex`: the card that shows is kept as its place in the list.
@@ -1291,7 +1299,7 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **What happens:** "Plan mode enabled. Agent will operate read-only until switched back." The Captain's next message goes out with full access as always.
 - **Fix:** don't offer it there, and say why when it is typed.
 - **Test:** "a Captain has no plan mode to promise (165)" in `app/ui/composer/faults_tests.blood`
-- **Status:** efef983
+- **Status:** efef983; since f807b71, with 137, it says what that Captain may do
 
 ### 166. A skill without a text is named twice
 - **Where:** `availableSlashCommands` in `internal/ui/thread/composer.go:2820` fills an empty description with "Apply skill X", which `formatSkillPrompt` (`:2862`) puts after "Apply skill X: ".
@@ -1371,8 +1379,8 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Elsewhere:** the same holds for every call that clones, checks out or makes a work tree, asks GitHub's tool, starts or connects a machine, signs in, or installs skills and MCP servers; most of them have 15 or 20 seconds, some even though the hub allows itself more (30 for a sign-in to an account, 25 for looking at a provider). `tools/call-limits.py` lists them.
 - **Fix:** give these calls the minutes the hub allows them (10 for an update), and one that waits for a turn as long as that takes.
 - **Repeat:** start a turn that lasts a minute, press Update for its provider, then "Update when idle".
-- **Test:** "an update, and moving a thread, may take minutes, and one that waits for a turn hours" in `app/ui/shell/side_tests.blood`; `tools/call-limits.py` for all calls.
-- **Status:** 78af72c for the sidebar and the updates, 34caf4c for the other areas; the composer's menu is open
+- **Test:** "an update, and moving a thread, may take minutes, and one that waits for a turn hours" in `app/ui/shell/side_tests.blood`; "work on files may take minutes: giving up would break it off halfway (230)" in `app/ui/composer/faults_tests.blood`; `tools/call-limits.py` for all calls.
+- **Status:** 78af72c for the sidebar and the updates, 34caf4c for the other areas, 83f1ed8 for the composer: moving, forking, rolling back, checking out a branch, looking at providers
 
 ### 231. An answer about one folder is taken for the next
 - **Where:** `scheduleFolderInspect` and `inspectFolderForModal` in `internal/ui/shell/add_project_modal.go:1521`, `:1561`.
