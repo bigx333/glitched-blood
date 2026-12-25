@@ -1280,8 +1280,8 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **What happens:** the daemon doesn't replay streamed text. What it wrote while the link was down is missing in the text here, and what comes after is added to it: "one three four". A list that has the missing part is passed over when the text with the hole is longer. It stays so until the reply is complete, or a later list is longer. What is written between the list and the first new event is in neither.
 - **Fix:** remember what came since the stream began again, and join the list's text and that where they overlap. Read an open chat's messages when the event stream has started (`EventStreamSeq`, which only the mobile app uses), not when the connection is back.
 - **Repeat:** Have an agent on a remote hub write a long reply, and cut the network for some seconds.
-- **Test:** "words that were written while the link was down come with the next list" in `app/ui/state/live_tests.blood`
-- **Status:** b15daaa for the joining; the chat's reading is still open
+- **Test:** "words that were written while the link was down come with the next list" in `app/ui/state/live_tests.blood`, and "a chat is read again when the events flow again, also when it was being read as they began" in `app/ui/thread/timeline_tests.blood`
+- **Status:** b15daaa for the joining, 1260f70 for the chat's reading
 
 ### 201. A second question disappears for a moment
 - **Where:** `refreshTable` for runtime requests in `cmd/nova/backend.go:1812`, which has the list replace what is there (`ReconcileRuntimeRequests` with `false`).
