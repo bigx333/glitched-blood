@@ -1052,6 +1052,77 @@ static bool ends(int n) {
     return wrong == 0;
 }
 
+#ifdef UI_NOVA_PAGES
+#include "../webview/webview_abi.h"
+
+// nova_smoke --pages N, built with ui/webview/mac/webview_mac.m: a real page over a part of the window, moved,
+// hidden and shown again, while the rest changes its colour N times. Each change must show. It doesn't take the
+// keyboard.
+static bool pages(int n) {
+    uint64_t host = open_hidden(480, 320);
+    CHECK(host != 0u, "open");
+    NSWindow *win = window_of(host);
+    NSMutableData *o = [NSMutableData data];
+    const float ink[4] = { 0 };
+    const double zoom = 1.0;
+    put_u32(o, WV_STORE_PRIVATE);
+    [o appendBytes:ink length:sizeof(ink)];
+    [o appendBytes:&zoom length:sizeof(zoom)];
+    put_text(o, "");
+    put_text(o, "<body style='background:#b45309'><script>let i=0;setInterval(()=>{document.body.textContent=i++},50)</script>");
+    for (int i = 0; i < 4; i++) put_text(o, "");
+    put_u32(o, 0);
+    uint64_t page = blood_ui_webview_open(o.bytes, o.length);
+    CHECK(page != 0u, "page");
+    win.level = NSFloatingWindowLevel;
+    [win orderFrontRegardless];
+    int wrong = 0, frames = 0;
+    float now = 0.0f;
+    for (int k = 0; k < n; k++) {
+        const float goal = k % 2 ? 0.05f : 0.6f, from = now;
+        const double t0 = now_s();
+        bool first = true, moving = true;
+        for (double end = t0 + 0.4; now_s() < end;) {
+            HostEvent evs[32];
+            const uint64_t got = blood_ui_poll(host, 4, evs, 32);
+            bool draw = first;
+            first = false;
+            for (uint64_t i = 0; i < got; i++) draw = draw || evs[i].kind == 1u || evs[i].kind == 2u;
+            if (!draw) continue;
+            const double p = fmin((now_s() - t0) / 0.2, 1.0);
+            now = from + (goal - from) * (float)p;
+            moving = p < 1.0;
+            QuadInst q;
+            memset(&q, 0, sizeof(q));
+            q.rect = (blood_f32x4){ 0.0f, 0.0f, 480.0f, 320.0f };
+            q.fill = (blood_f16x4){ (_Float16)0.0f, (_Float16)now, (_Float16)0.0f, (_Float16)1.0f };
+            // Hidden in every fourth run, and somewhere else in each of the others.
+            const float x = 200.0f + 10.0f * (float)(k % 4) + 20.0f * (float)p;
+            ImageInst at;
+            memset(&at, 0, sizeof(at));
+            at.image = 0x20000000u | (uint32_t)page;
+            at.rect = at.clip = (blood_f32x4){ x, 60.0f, 200.0f, 200.0f };
+            at.tint = (blood_f16x4){ (_Float16)1.0f, (_Float16)1.0f, (_Float16)0.0f, (_Float16)0.0f };
+            (void)blood_ui_present_frame(host, &q, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &at, k % 4 == 3 ? 0u : 1u, NULL, 0, (moving ? 1uLL : 0uLL) | 6uLL, 0);
+            frames++;
+        }
+        const int want = (int)lround((1.055 * pow(goal, 1.0 / 2.4) - 0.055) * 255.0);
+        char cmd[200], path[] = "/tmp/nova-pages.png";
+        NSRect f = win.frame;
+        snprintf(cmd, sizeof(cmd), "/usr/sbin/screencapture -x -R%d,%d,20,20 %s", (int)(NSMinX(f) + 60), (int)(NSScreen.screens[0].frame.size.height - NSMaxY(f) + 160), path);
+        if (system(cmd) != 0) return false;
+        NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:[NSData dataWithContentsOfFile:@(path)]];
+        const int got = (int)lround([[rep colorAtX:rep.pixelsWide / 2 y:rep.pixelsHigh / 2] colorUsingColorSpace:NSColorSpace.sRGBColorSpace].greenComponent * 255.0);
+        if (abs(got - want) > 40) { wrong++; printf("%d: %d, not %d\n", k, got, want); fflush(stdout); }
+    }
+    const bool shown = (blood_ui_webview_state(page) & WV_IS_OPEN) != 0u;
+    printf("pages: %d of %d wrong, %d frames, page open %d\n", wrong, n, frames, shown);
+    (void)blood_ui_webview_op(page, WV_OP_CLOSE, 0.0, NULL, 0);
+    blood_ui_close(host);
+    return wrong == 0;
+}
+#endif
+
 static int second_instance(const char *name) {
     NSMutableData *args = [NSMutableData data];
     put_u32(args, 2);
@@ -1078,6 +1149,9 @@ int main(int argc, char **argv) {
         if (argc == 2 && strcmp(argv[1], "--secure-exit") == 0) return secure_exit();
         if (argc == 2 && strcmp(argv[1], "--typed") == 0) return check_typed() && check_page_keys() ? 0 : 1;
         if (argc >= 2 && strcmp(argv[1], "--resize") == 0) return resize_real(argc > 2 ? atoi(argv[2]) : 0) ? 0 : 1;
+#ifdef UI_NOVA_PAGES
+        if (argc >= 2 && strcmp(argv[1], "--pages") == 0) return pages(argc > 2 ? atoi(argv[2]) : 40) ? 0 : 1;
+#endif
         if (argc >= 2 && strcmp(argv[1], "--watch") == 0) {
             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
             return watch(argc > 2 ? atoi(argv[2]) : 20) ? 0 : 1;
