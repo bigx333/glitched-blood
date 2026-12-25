@@ -193,3 +193,31 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Fix:** put the old branch back and show git's message.
 - **Repeat:** Change a file that differs between two branches, then pick the other branch in the menu.
 - **Status:** open
+
+### 25. A web page can open the Mac's files in the browser, and an agent can read them there
+- **Where:** `Opened` in `internal/ui/panes/preview.go:508`; `normalizeBrowserURL` at `:1137` lets `file://` and `about:` through.
+- **What happens:** `window.open("file:///…")` in any page opens a tab that shows the file. WebKit stops links to files, but asks the app about `window.open`, also without a click. The tab belongs to the page's thread, so its agent can read the text with `browser_snapshot`, though its own tools open only http and https. A page can so hand an agent a file the agent may not read itself.
+- **Fix:** take only http and https (and `about:blank`) in `Opened`. The address field, which the user fills in, can go on taking files. Better still, have the agents' tools refuse a tab that isn't at http or https.
+- **Repeat:** Serve a page with `<script>window.open("file:///etc/hosts")</script>` on 127.0.0.1 and open it in a Browser pane: a second tab shows the file.
+- **Status:** open
+
+### 26. A click tells an agent the addresses of other threads' tabs
+- **Where:** `internal/ui/panes/agent_browser.go:920`: `before` and `after` hold the tabs of all threads.
+- **What happens:** "The page opened tab N at …" also names tabs that the user or another agent opened while the click ran. Everywhere else a thread sees only its own. An address can hold a secret.
+- **Fix:** keep to the tabs of the caller's thread.
+- **Repeat:** With agents of two threads: one clicks a link whose page loads slowly, the other opens a tab meanwhile. The first is told of it.
+- **Status:** open
+
+### 27. Closing the window while agents run ends the app before it asks
+- **Where:** `cmd/nova/gui.go:867` (`OnClosed` cleans up) and `:548` (`OnBeforeQuit` asks), which MyGo calls in that order when the last window closes.
+- **What happens:** the question comes when the window is gone and the connection closed. "Cancel" leaves an app without a window that can't get one back. "Quit & Stop" stops nothing, as `StopThread` has no client any more, and says nothing.
+- **Fix:** ask in the window's `OnClose` and prevent it, and clean up in `OnQuit` only.
+- **Repeat:** Close the window with its red button while an agent runs, and choose "Quit & Stop": the run goes on.
+- **Status:** never in the port, which asks before the window closes (`may_close` in `app/nova/desktop/around.blood`)
+
+### 28. "Always keep running in background" can't be taken back
+- **Where:** `internal/ui/shell/desktop.go:729`; nothing else sets it.
+- **What happens:** the box in the question before quitting is saved, and no setting shows or clears it. From then on the app quits without asking, with agents running.
+- **Fix:** a switch in Settings > General.
+- **Repeat:** Quit while an agent runs, check the box, choose "Keep Running in Background". Start again and look for a way to be asked again.
+- **Status:** open
