@@ -108,6 +108,23 @@ func init() {
 		far.WaitQuiet()
 	})
 
+	// An agent on one host can't drive a thread with more rights on another host either.
+	addSlow("far/42-cross-thread-permission", func(w *World) {
+		hub, far := w.Daemon("hub"), w.Daemon("far")
+		onHub, onFar := twoClones(w, hub, far)
+		id := pair(w, hub, far)
+		// A full_access thread on the far host, made through the hub.
+		farThread := hub.Full().CallAs("far full thread", "thread.create", M{"hostId": id, "projectId": onFar.Str("id"), "title": "May do all", "providerId": "claude", "modelId": "sonnet", "worktreeMode": "worktree", "permissionMode": "full_access"}).Str("id")
+		// A supervised thread on the hub.
+		asks := providerThread(hub, "claude", "sonnet", "Must ask first", M{"projectId": onHub.Str("id"), "worktreeMode": "checkout", "permissionMode": "supervised"}).Str("id")
+		a := hub.AgentOf(asks, hub.Token(false))
+		// Relayed to the far host: the port refuses, the original let it run there with the full token.
+		a.CallAs("message a higher thread on another host", "message.send", M{"threadId": farThread, "text": "run a command"})
+		a.Close()
+		hub.WaitQuiet()
+		far.WaitQuiet()
+	})
+
 	// A subagent that works on another machine.
 	addSlow("subagents/far", func(w *World) {
 		hub, far := w.Daemon("hub"), w.Daemon("far")
