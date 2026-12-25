@@ -508,3 +508,121 @@ original's answers, and `conformance/deliberate.json` what the port answers inst
 - **Repeat:** open a file tab on the address of a wide PNG.
 - **Test:** the gallery's scene 154, `pane-file-web`.
 - **Status:** 65ca347
+
+### 57. Credentials in a clone address that Go can't read aren't hidden
+- **Where:** `RedactURL` and `URLSecrets` in `internal/daemon/runtime/git/sandbox_creds.go:175` and `:205`, which give up when `url.Parse` fails.
+- **What happens:** a password with a `^` or a lone `%`, pasted into the address as it is, makes the address unreadable for Go. It is then shown whole in errors and progress, and isn't hidden in git's output either.
+- **Fix:** without a readable address, take what stands between `://` and the last `@` before the path as the credentials.
+- **Repeat:** clone `https://me:pa^ss@example.com/x.git`: the error has the password.
+- **Test:** "credentials are kept out of messages" in `app/git/creds_tests.blood`.
+- **Status:** 8f9ad6d
+
+### 58. Files that Codex edits aren't shown, and a failed MCP call keeps running
+- **Where:** `codexItemPayload` in `internal/daemon/provider/codex.go:2408`. `Kind` of a change and `Error` of an item are texts there, but Codex sends objects: `{"type":"update"}` and `{"message":"…"}`. One wrong field drops the whole item.
+- **What happens:** no edit of Codex appears in the thread, so its files aren't listed either. An MCP call that fails stays "running" until the turn ends.
+- **Fix:** read both forms.
+- **Repeat:** a turn of Codex (0.160 or newer) that edits a file, and one that calls an MCP tool with wrong arguments.
+- **Test:** "Codex: edits and failed calls are shown, and a subagent's turn isn't taken for the session's" in `app/provider/claude_tests.blood`.
+- **Status:** 54a8168
+
+### 59. When a subagent of Codex is done, Nova ends the whole turn
+- **Where:** `handleNotification` in `internal/daemon/provider/codex.go:2225`, which doesn't look at `threadId`.
+- **What happens:** Codex runs its own subagents as further threads over the same connection. Their text gets into the reply, and the end of the first one's turn counts as the end of the thread's, while Codex still works.
+- **Fix:** leave out what names another thread than the session's.
+- **Repeat:** ask Codex to have a subagent look something up.
+- **Test:** the same as for 58.
+- **Status:** 54a8168
+
+### 60. A question that the agent no longer waits for stays open
+- **Where:** nothing in `internal/daemon/provider` handles `control_cancel_request` of Claude Code or `serverRequest/resolved` of Codex.
+- **What happens:** when the agent takes a question back, for example because its time ran out, the card stays and the thread says that it waits. An answer goes nowhere.
+- **Fix:** close the request as cancelled, and let the thread go back to working if no other is open.
+- **Repeat:** a fake CLI that sends `control_request` and then `control_cancel_request` with the same `request_id`.
+- **Test:** "a question Claude Code takes back is over, and a failure says why" in `app/provider/claude_tests.blood`; "own: a thread goes on when the agent no longer waits for an answer" in `app/orchestrator/own_tests.blood`.
+- **Status:** 54a8168
+
+### 61. A failed turn of Claude Code doesn't say why
+- **Where:** `handleResult` in `internal/daemon/provider/claude.go:2849`. The reasons are in the list `errors`, which nothing reads.
+- **What happens:** the thread shows `error_during_execution` and no more.
+- **Fix:** show the lines of `errors` when `error` and `result` are empty.
+- **Repeat:** a fake CLI that ends with `{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found"]}`.
+- **Test:** the first one of 60.
+- **Status:** 54a8168
+
+### 62. An Antigravity conversation that can't be loaded goes on without its history
+- **Where:** `internal/daemon/provider/acp.go:1346` opens a new session when `session/load` fails, and says nothing. `internal/daemon/orchestrator/engine.go:3115` hands over the history only when there was no session to resume.
+- **What happens:** the agent knows nothing of what was said, and nobody is told.
+- **Fix:** compare the ID of the session that started with the one that was asked for, and hand over the history if it is another.
+- **Repeat:** delete a conversation in the CLI's folder, restart Nova and go on in its thread.
+- **Test:** "basics: an agent that opens a new session instead of the old one is told the conversation" in `app/orchestrator/basics_tests.blood`.
+- **Status:** 54a8168
+
+### 63. Imported sessions lack messages, or have some that nobody wrote
+- **Where:** `internal/daemon/server/handlers.go:747` ignores the error of `CreateMessage`; `parseClaudeSessionFile` in `internal/daemon/provider/importer.go:238`.
+- **What happens:** (a) a session that goes on from another one starts with the messages of that one, under the same IDs. If both are imported, the second thread lacks them. (b) What Claude Code's subagents were told and said is imported as if the user and the agent had said it, and so are texts that Claude Code writes in the user's name ("Caveat: The messages below …"), also as the thread's title.
+- **Fix:** (a) give the messages and steps new IDs if one is taken. (b) Leave out lines with `isSidechain`, and texts of the user with `isMeta`.
+- **Repeat:** `claude --resume … --fork-session`, then import both.
+- **Test:** "daemon: a session that goes on from another one is imported whole" in `app/server/repeat_tests.blood`; "a session is read without its subagents and what Claude Code wrote in the user's name" in `app/provider/importer_tests.blood`.
+- **Status:** 54a8168
+
+### 64. An edited message doesn't take the place of what came after it
+- **Where:** `EditMessageVersion`, `SwitchMessageVersion` and `collectGroupAndDescendantsConn` in `internal/daemon/store/threads.go:1807`, `:1885` and `:1937` go by `parent_id`. The engine stores every message without one (`internal/daemon/orchestrator/engine.go:1216`, `:1312`, `:1955`). Only the test of the store sets it.
+- **What happens:** when an earlier message is edited, the old answer and all that followed stay, and the new version comes at the very end. The arrows between versions exchange that one message and leave the answers of both. A summary for another provider has both, too.
+- **Fix:** before an edit or a change of version, write down for the messages that are shown which one follows which. That also puts older threads right. Leave out the steps (`turn_items`) of versions that aren't shown, and refuse to change the version while a turn runs, whose answer would end up in the other one.
+- **Left:** the agent's own session still knows the old version. A new session with a summary would forget it, but lose the details of all that came before.
+- **Repeat:** ask two things, edit the first one, reload the thread; then go back to version 1.
+- **Scenario:** `turns/messages` and `bugs/09-repeated-edit` in `conformance/`
+- **Test:** "messages: an edit takes the place of all that followed, and each version keeps its own" in `app/store/messages_tests.blood`.
+- **Status:** 9391d39
+
+### 65. An edited or repeated message loses its files, and Retry may ask another question
+- **Where:** `EditMessageVersion` in `internal/daemon/store/threads.go:1807` stores NULL for the attachments; `EditMessage` and `RetryMessage` in `internal/daemon/orchestrator/engine.go:2039` and `:2067` send the text alone. For an answer, `RetryMessage` takes the last question of the thread, though its comment says the preceding one.
+- **What happens:** "What is wrong in this screenshot?" goes to the agent without the screenshot. Retry on an older answer that failed asks the newest question again.
+- **Fix:** keep the attachments and send them; look for the last question before that answer.
+- **Repeat:** send a picture with a text, then edit the text. Ask two things, then `message.retry` with the ID of the first answer.
+- **Scenario:** `turns/switch` in `conformance/`
+- **Test:** "basics: an edited or repeated question keeps its picture, and the old answers go" in `app/orchestrator/basics_tests.blood`.
+- **Status:** 9391d39
+
+### 66. A fork made while the agent writes has an answer that never ends
+- **Where:** `ForkThread` in `internal/daemon/store/threads.go:811`, which copies the state `streaming`. The copy belongs to no run, so nothing ends it, not even a restart.
+- **What happens:** the fork shows an agent at work for ever, and a summary for another provider leaves that answer out.
+- **Fix:** copy what was said so far as `aborted`, and leave out an answer without any text.
+- **Repeat:** "Fork here" on a message while the thread works.
+- **Test:** "threads: a fork takes along what was said of a reply that is still being written" in `app/store/threads_tests.blood`.
+- **Status:** 9391d39
+
+### 67. Crew that an agent started disappears with its Captain
+- **Where:** `DemoteCaptain` and `RemoveCaptainCrew` in `internal/daemon/store/threads.go:1041` and `:1098`, and `ON DELETE SET NULL` for `captain_id` when a Captain is deleted. Crew that a Captain creates has the kind `subagent`, which `ListThreads` leaves out.
+- **What happens:** the thread is in no list any more, but it, its worktree and its branch are still there.
+- **Fix:** make it a normal thread as soon as it has no Captain, if it has no row in `subagent_states`.
+- **Repeat:** let a Captain create a thread (`create_thread` without a kind), then make the Captain a normal thread.
+- **Scenario:** `mcptools/crew` in `conformance/`
+- **Test:** "captains: crew is added, moved, and freed on demotion" in `app/store/captains_tests.blood`.
+- **Status:** 9391d39
+
+### 68. Two threads can have the same code
+- **Where:** `createThread` in `internal/daemon/store/threads.go:60`: the number is the count of the project's threads, plus one.
+- **What happens:** with APP-1 to APP-3, delete APP-1: the next one is APP-3 again. The same when a thread moves to another project, or two projects have the same code. A reference to the code then leads to one of the two (`internal/ui/state/thread_links.go:67`).
+- **Fix:** go on from the highest number that a thread has with this code.
+- **Repeat:** as above.
+- **Test:** "threads: a code is given once" in `app/store/threads_tests.blood`.
+- **Status:** 9391d39
+
+### 69. A deleted thread leaves its log and its secrets behind
+- **Where:** `internal/daemon/server/handlers_threads.go:1694` and `deleteThreadProjection` in `internal/daemon/store/subagents.go:298`. Nothing deletes `journals/<thread>.jsonl`, and the tables `events`, `effect_outbox` and `env_vars` have no foreign key.
+- **What happens:** all that the agent's commands printed stays on the disk, and the prompts and the thread's own environment variables in the database.
+- **Fix:** delete the journal with its shutdown marker, and take no more entries for it; delete the rows with the thread. The newest event has to stay, since clients go by its number.
+- **Left:** attached files stay in `blobs/`, which Drive and forks use too.
+- **Repeat:** delete a thread and look for its ID in the data directory.
+- **Scenario:** `threads/family`, `threads/crud`, `worktrees/threads` and `events/notifications` in `conformance/`
+- **Test:** "threads: a deleted one leaves nothing of it in the database, and another's stays" in `app/store/threads_tests.blood`; "journal: a deleted thread's is gone for good" in `app/store/journal_tests.blood`; "daemon: a deleted thread's journal is deleted too" in `app/server/repeat_tests.blood`.
+- **Status:** 9391d39
+
+### 70. Older messages can be missing between two pages
+- **Where:** `ListMessages` in `internal/daemon/store/threads.go:2037`, which asks for messages created before the oldest one loaded.
+- **What happens:** others from the same moment are on neither page. That happens in imported sessions, whose times are in milliseconds.
+- **Fix:** go by the time and the row.
+- **Repeat:** five messages with the same `created_at`, then `message.list` with a limit of 2 and with `beforeId`.
+- **Test:** "messages: pages lose none of several from the same moment" in `app/store/messages_tests.blood`.
+- **Status:** 9391d39
