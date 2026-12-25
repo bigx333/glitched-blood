@@ -175,6 +175,11 @@ Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `a
 - New: `ui/cover.blood` (`View.covers`; `feeling`, which bars, tips and shapes ask; `around`: what floats unclipped is not in the list it was opened in), tested in `ui/bars_tests.blood`. Upstream has only `Style.blocks_input`, which keeps presses back too.
 - Hook: `Mark.covers` in `ui/view.blood` and `ui/slab/memo.blood`.
 
+### ui: what opens lies over what is drawn later
+
+- New: `ui/lift.blood` (`View.lift_floats`, `View.lift`, `View.place_lifted`), `ui/lift_tests.blood`. A lifted subtree moves in the declaration itself, at the end of `draw`, so layout, paint, routes and screen readers need no order of their own.
+- Hook: `Mark.lifts` in `ui/view.blood` and `ui/slab/memo.blood`; `Decl.lifting` and `lifted` in `ui/slab/slab.blood`; `Decl.declared_in` in `fill_ancestor_trail` (`ui/view.blood`) and `Decl.is_in` in `ui/focus_within.blood`, for which it stays in the box it was declared in.
+
 ### ui: scroll bars
 
 - New: `ui/bars.blood` (`View.bar_style`, `View.bars`, `View.scrolled`), `ui/bars_tests.blood`. Nothing changes for a window whose `draw` never calls `View.bar_style`.
