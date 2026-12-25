@@ -908,6 +908,35 @@ int32_t blood_pty_foreground(int32_t fd, int32_t leader_in, uint8_t *out, uint64
     return (int32_t)n + 1;
 }
 
+/* The process group in front of the terminal, or 0 while it is the shell's own or can't be told. */
+int32_t blood_pty_front_group(int32_t fd, int32_t leader_in) {
+    if (fd < 0 || leader_in <= 1) return 0;
+    pid_t pg = tcgetpgrp((int)fd);
+    return (pg <= 1 || pg == (pid_t)leader_in) ? 0 : (int32_t)pg;
+}
+
+/* Sends `sig` to the group `pg_in`, or with 0 only looks for it, if a process of it still is in the session of
+ * `leader_in`. Returns 1 if so. The leader must not have been reaped, so that its number names no other session. */
+int32_t blood_pty_signal_group(int32_t leader_in, int32_t pg_in, int32_t sig) {
+    pid_t sid = (pid_t)leader_in, pg = (pid_t)pg_in;
+    if (sid <= 1 || pg <= 1 || pg == sid || pg == getpgrp()) return 0;
+    int found = 0;
+#ifdef __APPLE__
+    pid_t pids[64];
+    int got = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pg, pids, (int)sizeof(pids));
+    size_t count = got > 0 ? (size_t)got / sizeof(pid_t) : 0u;
+    for (size_t i = 0u; i < count && !found; ++i) {
+        pid_t own = 0;
+        if (pids[i] > 1 && darwin_session_member_pgrp(sid, pids[i], &own) && own == pg) found = 1;
+    }
+#else
+    /* A group whose first process has ended isn't found here; the hangup was its last signal. */
+    found = getsid(pg) == sid && getpgid(pg) == pg;
+#endif
+    if (found && sig != 0) (void)kill(-pg, sig);
+    return found ? 1 : 0;
+}
+
 int32_t blood_pty_signal(
     int32_t pid_in, int32_t sig_tag,
     int32_t *out_exited, int32_t *out_kind, uint32_t *out_val

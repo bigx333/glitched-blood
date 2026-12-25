@@ -9,7 +9,7 @@ New files are ours alone; "hook" marks an edit to an upstream file to carry over
 
 ### pty: the program in front
 
-- New in `pty/pty.blood` and `pty/pty.c`: `Pty.foreground` and `blood_pty_foreground`, the name of the program that has the terminal, for the question before a shell ends. Tests: `app/ptyhost/ptyhost_tests.blood`.
+- New in `pty/pty.blood` and `pty/pty.c`: `Pty.foreground` and `blood_pty_foreground`, the name of the program that has the terminal, for the question before a shell ends. `Pty.front_group` and `Pty.group_lives` end that program with the shell, also when it ignores the hangup, and only while it is in the shell's session. Tests: `app/ptyhost/ptyhost_tests.blood`.
 
 ### http: taking a WebSocket client apart
 
