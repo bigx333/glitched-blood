@@ -98,6 +98,48 @@ priv struct GhComment {
 @nova.protocol.Wire(go: "struct { Comments []struct { ID string \"json:\\\"id\\\"\"; Author git.ghAuthor \"json:\\\"author\\\"\"; Body string \"json:\\\"body\\\"\"; CreatedAt time.Time \"json:\\\"createdAt\\\"\"; UpdatedAt time.Time \"json:\\\"updatedAt\\\"\" } \"json:\\\"comments\\\"\" }")
 priv struct GhComments { comments: Vec<GhComment> = [] }
 
+/// Where a pull request is, and its newest commit.
+@derive(nova.protocol.Wire)
+priv struct GhPullPlace {
+    url: str = "",
+    head_ref_oid: str = "",
+}
+
+@derive(nova.protocol.Wire)
+priv struct ApiUser {
+    login: str = "",
+    @nova.protocol.Wire(name: "avatar_url") avatar_url: str = "",
+}
+
+/// A comment on a file or a line, as GitHub's REST API has it.
+@derive(nova.protocol.Wire)
+priv struct ApiFileComment {
+    id: i64 = 0,
+    user: ApiUser = ApiUser {},
+    body: str = "",
+    path: str = "",
+    /// None on a whole file, or when the line isn't in the diff any more.
+    line: i64 = 0,
+    side: str = "",
+    @nova.protocol.Wire(name: "in_reply_to_id") in_reply_to: i64 = 0,
+    @nova.protocol.Wire(name: "created_at") created_at: nova.protocol.Time = nova.protocol.Time {},
+    @nova.protocol.Wire(name: "updated_at") updated_at: nova.protocol.Time = nova.protocol.Time {},
+}
+
+@derive(nova.protocol.Wire)
+priv struct NewFileComment {
+    body: str = "",
+    @nova.protocol.Wire(name: "commit_id") commit_id: str = "",
+    path: str = "",
+    @nova.protocol.Wire(omitempty: true) line: i64 = 0,
+    @nova.protocol.Wire(omitempty: true) side: str = "",
+    @nova.protocol.Wire(name: "subject_type") subject_type: str = "line",
+}
+
+/// GitHub gives this many comments at once, and at most so many pages are read.
+priv const COMMENTS_PER_PAGE: u64 = 100
+priv const MAX_COMMENT_PAGES: u64 = 20
+
 /// Enough for every open pull request plus recent history; `gh` stops at 30 by itself.
 priv const PULL_LIMIT: str = "200"
 priv const PULL_FIELDS: str = "number,title,body,state,isDraft,url,author,headRefName,baseRefName,headRefOid,mergeable,reviewDecision,labels,reviewRequests,additions,deletions,changedFiles,statusCheckRollup,reviews,createdAt,updatedAt"
@@ -306,9 +348,50 @@ priv fn checks_from_rollup(repo_path: str, number: i64, first: Error) -> Vec<nov
     rollup.status_check_rollup.map { c => convert_check(c) }
 }
 
+/// The start of `gh api`'s arguments for the pull request at `url`, up to the endpoint of its comments on
+/// files. The pull request says itself where it is: `gh api` alone would take a fork's own repository.
+priv fn file_comments_api(url: str, number: i64) -> (Vec<str>, str) fails { Error } {
+    let parts = (std.text.strip_prefix(url.trim(), "https://") ?? "").split("/")
+    let repo = if parts.len() >= 5 && parts[3] == "pull" { "${parts[1]}/${parts[2]}" } else { "" }
+    if !is_valid_pr_repo(repo) { fail .Other { message: "gh: pull request #$number has an unknown address ${nova.protocol.go_quoted(url)}" } }
+    let args: Vec<str> = ["api"]
+    if parts[0] != "github.com" { args.push("--hostname"); args.push(parts[0].clone()) }
+    (args, "repos/$repo/pulls/$number/comments")
+}
+
+priv fn file_comment(c: ApiFileComment) -> nova.protocol.PullComment {
+    nova.protocol.PullComment {
+        id: "${c.id}",
+        author: c.user.login.clone(),
+        avatar_url: c.user.avatar_url.clone(),
+        body: c.body.clone(),
+        path: c.path.clone(),
+        line: c.line,
+        side: if c.line > 0 { c.side.clone() } else { "" },
+        in_reply_to: if c.in_reply_to > 0 { "${c.in_reply_to}" } else { "" },
+        created_at: c.created_at,
+        updated_at: if c.updated_at.is_zero() { c.created_at } else { c.updated_at },
+    }
+}
+
+/// What was said about a pull request and about its files, oldest first.
 pub fn GitHub.pull_comments(repo_path: str, number: i64) -> Vec<nova.protocol.PullComment> needs { GitHub } fails { Error } {
     check_number(number)?
-    let raw = gh_json<GhComments>("gh pr comments", gh(repo_path, ["pr", "view", "$number", "--json", "comments"])?)?
+    let raw = gh(repo_path, ["pr", "view", "$number", "--json", "comments,url"])?
+    let out = general_comments(gh_json<GhComments>("gh pr comments", raw)?)
+    let (start, endpoint) = file_comments_api(gh_json<GhPullPlace>("gh pr comments", raw)?.url, number)?
+    for page in 1..=MAX_COMMENT_PAGES {
+        let args = start.clone()
+        args.push("$endpoint?per_page=$COMMENTS_PER_PAGE&page=$page")
+        let list = gh_json<Vec<ApiFileComment>>("gh api comments", gh(repo_path, args)?)?
+        for c in list { out.push(file_comment(c)) }
+        if list.len() < COMMENTS_PER_PAGE { break }
+    }
+    out.sort_by { a, b => a.created_at.cmp(b.created_at) }
+    out
+}
+
+priv fn general_comments(raw: GhComments) -> Vec<nova.protocol.PullComment> {
     raw.comments.map { c => nova.protocol.PullComment {
         id: c.id.clone(),
         author: c.author.login.clone(),
@@ -362,10 +445,38 @@ pub fn GitHub.create_pull(params: nova.protocol.PRCreateParams) -> nova.protocol
     }
 }
 
-pub fn GitHub.comment(params: nova.protocol.PRCommentParams) needs { GitHub } fails { Error } {
+/// Says something about a pull request, or about a file of it when `params` has a path, and there about a line
+/// when it has one. A comment on a file is given back as GitHub has it. One that GitHub doesn't take, since its
+/// line isn't in the diff, fails and isn't posted anywhere else.
+pub fn GitHub.comment(params: nova.protocol.PRCommentParams) -> Option<nova.protocol.PullComment> needs { GitHub } fails { Error } {
     check_number(params.number)?
     if is_blank(params.body) { fail .Other { message: "gh: comment body is required" } }
-    let _ = gh(params.repo_path, ["pr", "comment", "${params.number}", "--body", params.body.clone()])?
+    let side = std.text.ascii_upper_str(params.side.trim())
+    if params.line < 0 || !(side is "" | "LEFT" | "RIGHT") { fail .Other { message: "gh: a comment is on a line from 1 on, and on the side LEFT or RIGHT" } }
+    if is_blank(params.path) {
+        if params.line > 0 { fail .Other { message: "gh: a comment on a line needs the path of its file" } }
+        let _ = gh(params.repo_path, ["pr", "comment", "${params.number}", "--body", params.body.clone()])?
+        return .None
+    }
+    let place = gh_json<GhPullPlace>("gh pr view", gh(params.repo_path, ["pr", "view", "${params.number}", "--json", "headRefOid,url"])?)?
+    let (args, endpoint) = file_comments_api(place.url, params.number)?
+    for a in ["--method", "POST", endpoint, "--input", "-"] { args.push(a.clone()) }
+    let on_line = params.line > 0
+    let comment = NewFileComment {
+        body: params.body.clone(), commit_id: place.head_ref_oid, path: params.path.clone(), line: params.line,
+        side: if !on_line { "" } else if side.is_empty() { "RIGHT" } else { side },
+        subject_type: if on_line { "line" } else { "file" },
+    }
+    let raw = try { GitHub.exec(GhCommand { args, dir: params.repo_path.clone(), stdin: .Some(std.bytes.of_str(nova.protocol.encode(comment))) })? } catch {
+        Error.Gh(f) if f.stderr.contains("422") => {
+            let what = if on_line { "line ${params.line} of ${params.path}" } else { params.path.clone() }
+            let why = if on_line { "The line has to be in the pull request's diff as it is now." } else { "The file has to be one that the pull request changes." }
+            fail Error.Other { message: "GitHub didn't take a comment on $what, so nothing was posted. $why (${f.stderr.trim()})" }
+        },
+        e => fail e,
+    }
+    // It is posted by now, so an answer that can't be read is no failure.
+    match (try gh_json<ApiFileComment>("gh api comments", raw)) { .Ok(c) if c.id > 0 => .Some(file_comment(c)), _ => .None }
 }
 
 /// Submits a review: `APPROVE`, `REQUEST_CHANGES` or `COMMENT` (also when blank).
