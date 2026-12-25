@@ -1,17 +1,17 @@
 /// What an ACP agent says.
 namespace nova.provider
 
-priv fn acp_line(mut m: AcpState, mut l: Link, line: str) needs { std.os.Libc, std.sys.Clock, std.sys.Random } {
+priv fn acp_line(c: Core, mut m: AcpState, mut l: Link, line: str) needs { std.os.Libc, std.sys.Clock, std.sys.Random } {
     let x = nova.protocol.decode<RpcLine>(line) ?? return
     if x.method.is_empty() {
         if !rpc_has_id(x) { return }
         let id = rpc_number(x) ?? return
         if id == m.loading { m.loading = "" }
-        if settle(mut l, id, rpc_reply(x, "acp")) is .Driver(_) && id == m.prompt { acp_prompt_over(mut m, mut l, x, line) }
+        if settle(mut l, id, rpc_reply(x, "acp")) is .Driver(_) && id == m.prompt { acp_prompt_over(c, mut m, mut l, x, line) }
     } else if rpc_has_id(x) {
         acp_asks(mut m, mut l, x, line)
     } else if x.method == "session/update" {
-        acp_update(mut m, mut l, x.params.text(), line)
+        acp_update(c, mut m, mut l, x.params.text(), line)
     }
 }
 
@@ -54,7 +54,6 @@ priv fn acp_usage(p: AcpUsage) -> Option<UsageUpdate> {
         input_tokens: p.input_tokens, output_tokens: p.output_tokens, cache_read_tokens: p.cached_read_tokens, cache_write_tokens: p.cached_write_tokens,
         reasoning_tokens: reasoning, total_tokens: total,
     }
-    if p.cost is .Some(x) && (x.currency.is_empty() || same_fold(x.currency, "USD")) { u.estimated_cost_usd = x.amount }
     let out = UsageUpdate { usage: u }
     if p.size > 0 {
         let used = if p.used == 0 { total } else { p.used }
@@ -65,7 +64,19 @@ priv fn acp_usage(p: AcpUsage) -> Option<UsageUpdate> {
     if is_blank { .None } else { .Some(out) }
 }
 
-priv fn acp_prompt_over(mut m: AcpState, mut l: Link, x: RpcLine, line: str) needs { std.sys.Clock } {
+/// Takes in what the session has cost so far, which is what ACP's `cost` means.
+priv fn acp_cost(c: Core, mut m: AcpState, l: Link, p: AcpUsage) {
+    let x = p.cost ?? return
+    if x.amount <= 0.0 || !(x.currency.is_empty() || same_fold(x.currency, "USD")) { return }
+    let now = SessionTotal { cost: x.amount }
+    let before = m.total
+    if before is .None && known_total(c, l.adapter, m.provider_session_id) is .Some(k) && has_restarted(now, k) { before = .Some(SessionTotal {}) }
+    m.total = .Some(now)
+    keep_total(c, l.adapter, m.provider_session_id, now)
+    m.turn_cost = match before { .Some(b) => match m.turn_cost { .Some(t) => .Some(t + (spent_since(now, b).cost ?? 0.0)), .None => .None }, .None => .None }
+}
+
+priv fn acp_prompt_over(c: Core, mut m: AcpState, mut l: Link, x: RpcLine, line: str) needs { std.sys.Clock } {
     let done = TurnCompleted { turn_id: m.turn_id.clone(), message_id: m.message_id.clone(), outcome: "settled" }
     m.turn_id = ""
     m.message_id = ""
@@ -82,7 +93,10 @@ priv fn acp_prompt_over(mut m: AcpState, mut l: Link, x: RpcLine, line: str) nee
         let p = read_prompt_result(x.result.text())
         let meta = p.meta ?? AcpPromptMeta {}
         let told = if p.usage is .Some(_) { p.usage.clone() } else { meta.usage.clone() }
-        if told is .Some(u) && acp_usage(u) is .Some(update) {
+        if told is .Some(p) && acp_usage(p) is .Some(seen) {
+            let update = seen
+            acp_cost(c, mut m, l, p)
+            update.usage.estimated_cost_usd = m.turn_cost ?? 0.0
             done.usage = .Some(update.usage)
             emit_raw(mut l, line, .UsageUpdate(update.clone()))
         }
@@ -207,7 +221,7 @@ priv struct AcpUpdateHead { session_update: str = "" }
 @derive(nova.protocol.Wire)
 priv struct AcpModeUpdate { current_mode_id: str = "" }
 
-priv fn acp_update(mut m: AcpState, mut l: Link, params: str, line: str) needs { std.sys.Clock } {
+priv fn acp_update(c: Core, mut m: AcpState, mut l: Link, params: str, line: str) needs { std.sys.Clock } {
     let raw = (nova.protocol.decode<AcpUpdateFrame>(params) ?? return).update.text()
     if raw.is_empty() { return }
     let kind = (nova.protocol.decode<AcpUpdateHead>(raw) ?? return).session_update
@@ -217,7 +231,11 @@ priv fn acp_update(mut m: AcpState, mut l: Link, params: str, line: str) needs {
         acp_commands(mut m, [x.name.clone() for x in all.available_commands])
         return
     }
-    if !m.loading.is_empty() { return }
+    if !m.loading.is_empty() {
+        // What the session had cost before.
+        if kind == "usage_update" { acp_cost(c, mut m, l, nova.protocol.decode<AcpUsage>(raw) ?? return) }
+        return
+    }
     match kind {
         "agent_message_chunk" => {
             let said = acp_chunk(raw)
@@ -232,7 +250,13 @@ priv fn acp_update(mut m: AcpState, mut l: Link, params: str, line: str) needs {
             let plan = acp_plan(raw)
             if !plan.is_empty() { emit_raw(mut l, line, .ReasoningDelta(TextDelta { message_id: m.message_id.clone(), delta: plan })) }
         },
-        "usage_update" => if acp_usage(nova.protocol.decode<AcpUsage>(raw) ?? return) is .Some(u) { emit_raw(mut l, line, .UsageUpdate(u.clone())) },
+        "usage_update" => {
+            let p = nova.protocol.decode<AcpUsage>(raw) ?? return
+            let u = acp_usage(p) ?? return
+            acp_cost(c, mut m, l, p)
+            u.usage.estimated_cost_usd = m.turn_cost ?? 0.0
+            emit_raw(mut l, line, .UsageUpdate(u))
+        },
         "config_option_update" => acp_new_options(mut m, (nova.protocol.decode<AcpOptions>(raw) ?? return).config_options),
         "current_mode_update" => m.mode = first_non_empty([(nova.protocol.decode<AcpModeUpdate>(raw) ?? return).current_mode_id, m.mode.clone()]),
         _ => (),

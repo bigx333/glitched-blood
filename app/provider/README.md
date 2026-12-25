@@ -60,6 +60,10 @@ They go to the sink given to `start_session`, one channel per session or one for
 | `aborted` | the session was cancelled |
 | `error` | the CLI reported a failure, or its process ended badly; the latter comes with an `Error` event `process_exited` that has the end of stderr |
 
+### Usage
+
+`TokenUsage` is one turn's. Claude Code and ACP agents tell the cost as the session's total, and `spending.blood` makes the turn's part of it. After a resume that can be impossible to tell; the cost is then 0 beside tokens, which means unknown everywhere.
+
 ### Compacting
 
 `TurnInput.compact` has the CLI compact its conversation instead of answering. `Compacted` comes when the CLI says it has done so, and only for such a turn. One that ends without it has the outcome `error`, also when the CLI calls it a success. Ask `compacting` first: Claude Code takes instructions for it, Codex doesn't, and ACP agents can't confirm a compaction, so they refuse.

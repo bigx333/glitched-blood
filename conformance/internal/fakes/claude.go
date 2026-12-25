@@ -47,6 +47,7 @@ type claudeCLI struct {
 	session, model string
 	started        bool
 	compacted      bool
+	results        int // so far, for the totals
 	turn           int
 
 	mu      sync.Mutex
@@ -176,9 +177,37 @@ func (c *claudeCLI) ask(tool string, input obj) obj {
 	}
 }
 
+// totals are the cost and the list by model of a result. With
+// <root>/claude-counts they run on since the process began, as with the real
+// one; else each turn is counted anew.
+func (c *claudeCLI) totals() (float64, obj) {
+	n := 1
+	if c.counts() {
+		n = c.results
+	}
+	return 0.0125 * float64(n), obj{c.model: obj{"inputTokens": 1200 * n, "outputTokens": 80 * n, "cacheReadInputTokens": 200 * n, "cacheCreationInputTokens": 100 * n}}
+}
+
+func (c *claudeCLI) counts() bool {
+	_, err := os.Stat(root() + "/claude-counts")
+	return err == nil
+}
+
 func (c *claudeCLI) result(subtype string, isErr bool, text string) {
-	write(obj{"type": "result", "subtype": subtype, "is_error": isErr, "session_id": c.session, "result": text, "total_cost_usd": 0.0125,
+	c.results++
+	cost, models := c.totals()
+	write(obj{"type": "result", "subtype": subtype, "is_error": isErr, "session_id": c.session, "result": text, "total_cost_usd": cost, "modelUsage": models,
 		"usage": obj{"input_tokens": 1200, "output_tokens": 80, "cache_read_input_tokens": 200, "cache_creation_input_tokens": 100}})
+}
+
+// unused ends a turn that used nothing itself: a command of the CLI's own.
+func (c *claudeCLI) unused() {
+	m := obj{"type": "result", "subtype": "success", "is_error": false, "num_turns": 0, "session_id": c.session, "result": "", "total_cost_usd": 0.0125,
+		"usage": obj{"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}
+	if c.counts() {
+		m["total_cost_usd"], m["modelUsage"] = c.totals()
+	}
+	write(m)
 }
 
 // compact does what Claude Code 2.1.285 was seen to do with /compact in a
@@ -187,10 +216,6 @@ func (c *claudeCLI) compact(prompt string) {
 	status := func(more obj) {
 		more["type"], more["subtype"], more["session_id"] = "system", "status", c.session
 		write(more)
-	}
-	over := func() {
-		write(obj{"type": "result", "subtype": "success", "is_error": false, "num_turns": 0, "session_id": c.session, "result": "", "total_cost_usd": 0.0125,
-			"usage": obj{"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}})
 	}
 	status(obj{"status": "compacting"})
 	if strings.Contains(prompt, "[hang]") {
@@ -201,7 +226,7 @@ func (c *claudeCLI) compact(prompt string) {
 	}
 	if strings.Contains(prompt, "[error]") {
 		status(obj{"status": nil, "compact_result": "failed", "compact_error": "Not enough messages to compact."})
-		over()
+		c.unused()
 		return
 	}
 	status(obj{"status": nil, "compact_result": "success"})
@@ -209,7 +234,9 @@ func (c *claudeCLI) compact(prompt string) {
 	write(obj{"type": "user", "session_id": c.session, "isSynthetic": true, "message": obj{"role": "user", "content": "This session is being continued from a previous conversation."}})
 	write(obj{"type": "user", "session_id": c.session, "isReplay": true, "message": obj{"role": "user", "content": "<local-command-stdout>Compacted </local-command-stdout>"}})
 	c.compacted = true
-	over()
+	// Summing up costs what a turn does, but isn't in the result's own usage.
+	c.results++
+	c.unused()
 }
 
 func (c *claudeCLI) oneTurn(m obj) {
@@ -231,6 +258,11 @@ func (c *claudeCLI) oneTurn(m obj) {
 		return
 	}
 	c.compacted = false
+	if strings.Contains(prompt, "[free]") {
+		c.text(1, "That was free.")
+		c.unused()
+		return
+	}
 	c.emit(obj{"type": "message_start", "message": obj{"id": fmt.Sprintf("msg_claude_%d", c.turn), "usage": obj{"input_tokens": 1200, "output_tokens": 1}}})
 	if strings.Contains(prompt, "[usage]") {
 		write(obj{"type": "rate_limit_event", "session_id": c.session, "rate_limit_info": obj{"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.5, "resetsAt": 4070926800}})

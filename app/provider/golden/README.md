@@ -8,4 +8,4 @@
 - `record.sh COPY` records them with the Go package in `COPY`, a scratch copy of the original's `go.mod`, `go.sum` and `internal/`. Never point it at the original. No real CLI can be started: the fakes are named by their full path, and `PATH` holds system tools only.
 - `record_test.go.txt` is what it adds to the copy.
 
-The port does some things differently on purpose (`docs/original-bugs.md`). The inputs leave those out, and tests of their own cover them: a subagent's lines in a Claude Code session, and an MCP call of Codex whose error is an object.
+The port does some things differently on purpose (`docs/original-bugs.md`). The inputs leave those out, and tests of their own cover them: a subagent's lines in a Claude Code session, and an MCP call of Codex whose error is an object. What a turn used is compared less strictly: any cost will do, and a figure may be zero where the original kept the turn before's (bug 320).

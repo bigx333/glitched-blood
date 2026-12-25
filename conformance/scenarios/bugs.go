@@ -618,6 +618,31 @@ func init() {
 		c.CallAs("stopped", "thread.get", M{"id": id})
 	})
 
+	add("bugs/320-running-cost", func(w *World) {
+		w.MustWrite("claude-counts", "")
+		d := w.Daemon("data")
+		c := d.Full()
+		id := providerThread(d, "claude", "sonnet", "Costs", nil).Str("id")
+		used := func(label string) {
+			c.CallAs(label, "usage.thread", M{"id": id})
+			messages(d, id, label)
+		}
+		say(d, id, "First")
+		say(d, id, "Second")
+		say(d, id, "[free] of the CLI's own")
+		say(d, id, "Third")
+		used("one process")
+		c.CallAs("compact", "thread.compact", M{"threadId": id})
+		settle(d, id)
+		say(d, id, "After compacting")
+		used("compacted")
+		d.Restart()
+		say(d, id, "Resumed")
+		say(d, id, "And again")
+		used("another process")
+		d.Full().CallAs("all", "usage.summary", M{})
+	})
+
 	add("bugs/34-skill-on-disk", func(w *World) {
 		d := w.Daemon("data")
 		c := d.Full()
