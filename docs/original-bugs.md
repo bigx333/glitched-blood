@@ -1457,6 +1457,12 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Test:** "runs that ended while the link was down ring once" in `app/ui/state/live_tests.blood`
 - **Status:** b15daaa
 
+### 180. ⌘J opens the shell but doesn't give it the keyboard
+- **Where:** `shell.focus` in `internal/ui/shell/shortcuts.go:156`, which only calls `OpenPaneTab`. A shell takes the keyboard only for a command sent from a chat's code block (`wantFocus` in `internal/ui/panes/shell.go:309`).
+- **What happens:** Settings calls the shortcut "Open / Focus Shell Terminal", but what is typed next still goes where the keyboard was: into the composer, or into a page. Read in the original's code; the port does the same, seen in the VM. `/shell` and the palette's "Open Shell Terminal Pane" open it the same way.
+- **Fix:** give the shell the keyboard once it is there, as for a command from a chat, also when its tab was open already.
+- **Status:** open
+
 ### 230. Updating a provider's tool, or moving a thread, is broken off after 20 seconds
 - **Where:** `runCLIUpdate` in `internal/ui/shell/cli_update_popup.go:363`, `moveThreadToHost` and `moveThreadToProject` in `internal/ui/shell/sidebar.go:198`, `:66`, all with the 20 seconds of `runShellBackendResult`; for the composer's menu `internal/ui/thread/composer.go:3386`.
 - **What happens:** `npm install -g`, a clone on the other machine or a new worktree often take longer. The window then gives up, and `client.Call` sends a cancel, which stops the work on the hub also for the calls that outlive a connection (`outlivesConnection` in `internal/daemon/server/launches.go:476`): the installer is killed where it is, and the row says "context deadline exceeded". Tried with both daemons and a stand-in `npm` that takes 8 seconds, cancelled after 2: the original's ends it after the first second, the port's lets it finish, so there the window called something failed that then went through. "Update when idle" waits for the turn to end inside the same call, so it works only for a turn that ends within 20 seconds.
