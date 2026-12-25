@@ -40,6 +40,21 @@ priv fn relay(host_id: str, method: str, params: str) -> str needs { nova.hosts.
     nova.hosts.Hosts.relay(host_id, method, params) catch { e => fail e.to_rpc() }
 }
 
+/// [[relay]], given up after `ms`.
+priv fn relay_within(host_id: str, method: str, params: str, ms: u64) -> str needs { nova.hosts.Hosts, std.tasks.Tasks } fails { nova.rpc.Error } {
+    let done = std.sync.WaitFlag.new()
+    let r: Result<str, nova.rpc.Error> = scope {
+        let me = std.tasks.scope_token()
+        let watch = fork { if !done.wait_timeout(ms * 1_000_000) { me.cancel() } }
+        let got = try relay(host_id, method, params)
+        done.notify_all()
+        watch.join_ok()
+        got
+    }
+    std.sync.WaitFlag.close(move done)
+    match r { .Ok(json) => json.clone(), .Err(e) => fail e.clone() }
+}
+
 /// A relayed call's answer as a `T`.
 priv fn relay_as<T: nova.protocol.Wire>(host_id: str, method: str, params: str) -> T needs { nova.hosts.Hosts } fails { nova.rpc.Error } {
     let raw = relay(host_id, method, params)?
@@ -440,6 +455,65 @@ priv fn far_threads(given: Vec<nova.protocol.Thread>, host_id: str) -> Vec<nova.
     out
 }
 
+/// Every thread that belongs to `id`, however far below.
+priv fn threads_below(all_: Vec<nova.protocol.Thread>, id: str) -> Vec<str> {
+    let above: Vec<str> = [id.clone()]
+    let at: u64 = 0
+    while at < above.len() {
+        let up = above[at].clone()
+        for t in all_ { if !t.id.is_empty() && !above.contains(t.id) && (t.captain_id == up || t.parent_thread_id == up) { above.push(t.id.clone()) } }
+        at += 1
+    }
+    [x.clone() for x in above if x != id]
+}
+
+/// Deletes a thread on another host. A sandbox that only had this thread goes too, and with a captain
+/// its crew; also when it doesn't answer any more, so that nobody pays for a machine without a use.
+priv fn delete_far_thread(host_id: str, id: str) -> str needs { Routing } fails { nova.rpc.Error } {
+    let h = nova.hosts.Hosts.get(.{ id: host_id.clone() }) ?? .{}
+    let in_sandbox = h.kind is .Sandbox
+    let is_captain = if FarIndex.thread(id) is .Some(t) { t.kind is .Captain } else { false }
+    if in_sandbox {
+        let raw = relay_within(host_id, "thread.list", "{\"hostId\":\"local\",\"includeArchived\":true}", 5_000) ?? "{}"
+        let all_ = (nova.protocol.decode<nova.protocol.ThreadListResult>(raw) ?? .{}).threads.items
+        is_captain = is_captain || all_.any({ t => (t.id == id && t.kind is .Captain) || t.captain_id == id })
+        if is_captain {
+            for child in threads_below(all_, id) {
+                let _ = (try relay(host_id, "thread.delete", nova.protocol.encode(nova.protocol.IDParams { id: child.clone() }))).ok()
+                far_thread_gone(host_id, child)
+            }
+        }
+    }
+    let outlives = !is_ephemeral(h) && !(in_sandbox && is_captain)
+    match try relay(host_id, "thread.delete", nova.protocol.encode(nova.protocol.IDParams { id: id.clone() })) {
+        .Err(e) => {
+            if outlives { fail e.clone() }
+            if is_captain { for child in FarIndex.forget_crew(host_id, id) { thread_gone_hint(host_id, child) } }
+            FarIndex.forget(.Thread, id)
+            if known_others(host_id, id) == 0 { tear_down(h) }
+            thread_gone_hint(host_id, id)
+            ok_result()
+        },
+        .Ok(raw) => {
+            if is_captain { let _ = FarIndex.forget_crew(host_id, id) }
+            FarIndex.forget(.Thread, id)
+            settle_shadow(id, host_id, true, true) catch { e => fail store_error(e) }
+            if !outlives && others_there(host_id, id) == 0 {
+                tear_down(h)
+                thread_gone_hint(host_id, id)
+            }
+            raw.clone()
+        },
+    }
+}
+
+priv fn far_thread_gone(host_id: str, id: str) needs { FarIndex, nova.server.engine.Realtime, nova.store.Db } {
+    FarIndex.forget(.Thread, id)
+    thread_gone_hint(host_id, id)
+}
+
+priv fn thread_gone_hint(host_id: str, id: str) needs { nova.server.engine.Realtime, nova.store.Db } { hint(nova.protocol.TABLE_THREADS, .Delete, id, .{ host_id: host_id.clone(), thread_id: id.clone() }) }
+
 /// Relays a call and says in the answer which host things are on.
 priv fn relay_call(host_id: str, method: str, given: str) -> str needs { Routing } fails { nova.rpc.Error } {
     let params = with_host(given, if asks_for_list(method) { "local" } else { "" })
@@ -480,10 +554,7 @@ priv fn relay_call(host_id: str, method: str, given: str) -> str needs { Routing
             nova.protocol.encode(t)
         },
         "thread.delete" => {
-            let raw = relay(host_id, method, params)?
-            FarIndex.forget(.Thread, field(params, "id"))
-            settle_shadow(field(params, "id"), host_id, true, true) catch { e => fail store_error(e) }
-            raw
+            delete_far_thread(host_id, field(params, "id"))?
         },
         "thread.list" | "captain.crewList" => {
             if method == "thread.list" {

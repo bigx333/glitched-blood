@@ -1,0 +1,172 @@
+/// Being found by the user's other devices: a listener on this machine's Tailscale address, and
+/// answers to those who ask the local network for a daemon. Ports `mdns.go`.
+///
+/// Only a build that takes the original's place does any of it ([[DaemonConfig.announces]]). Any other
+/// listens where it was told to and says nothing.
+namespace nova.server
+
+priv const DISABLE_TAILSCALE_ENV: str = "NOVA_DISABLE_TAILSCALE_LISTEN"
+priv const LOOK_AGAIN_NS: u64 = 30_000_000_000
+/// How long an answer may use what is known of the network.
+priv const KNOWN_FOR_NS: u64 = 10_000_000_000
+priv const TAILSCALE_WAIT_MS: u64 = 2_000
+priv const MDNS_TTL_S: u32 = 120
+priv const ALL_SERVICES: str = "_services._dns-sd._udp.local."
+priv const MDNS_SOCKET: std.sys.Token = std.sys.Token { raw: 1 }
+
+pub bundle Nearby = {
+    Facts, http.Client, nova.rpc.Server, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
+}
+
+/// Where other devices reach this machine.
+priv struct Whereabouts { tailscale_dns: str = "", tailscale_ip: str = "", lan_ip: str = "" }
+
+/// Makes the daemon that listens on `addr` known, until the task is cancelled.
+pub fn be_found(c: DaemonConfig, addr: str) needs { Nearby } {
+    let port = port_of(addr)
+    if !c.announces || port == 0 { return }
+    if !nova.lifecycle.is_loopback_listen_addr(c.listen) { advertise(c, port, .None) } else if may_use_tailscale(c, port) { listen_on_tailscale(c, port) }
+}
+
+priv fn port_of(addr: str) -> u64 { std.num.parse_u64(addr[(addr.rfind(":") ?? return 0) + 1..]) ?? 0 }
+
+/// Only for the usual ports, and never when the user said where to listen.
+priv fn may_use_tailscale(c: DaemonConfig, port: u64) -> bool {
+    if !c.announces || !c.fall_back { return false }
+    match std.text.lower(trimmed(env_of(c.env, DISABLE_TAILSCALE_ENV))) { "1" | "true" | "yes" | "on" => return false, _ => () }
+    port.to_i64() == nova.lifecycle.DEFAULT_PROD_PORT || port.to_i64() == nova.lifecycle.DEFAULT_DEV_PORT
+}
+
+/// Whether an address is one Tailscale gives out: in 100.64.0.0/10.
+priv fn is_tailscale_ip(text: str) -> bool {
+    let ip = std.sys.Ipv4Addr.parse(text) ?? return false
+    let b = ip.octets()
+    b[0] == 100 && b[1] >= 64 && b[1] <= 127
+}
+
+/// This machine in its Tailscale network. Nothing while that is off, signed out or can't be asked.
+priv fn own_tailscale(c: DaemonConfig) -> Whereabouts needs { Nearby } {
+    let r = nova.hosts.discover_tailscale(.{ env: nova.git.HostEnv { vars: c.env.clone() }, timeout_ms: TAILSCALE_WAIT_MS }) ?? return .{}
+    whereabouts_of(r)
+}
+
+priv fn whereabouts_of(r: nova.protocol.HostDiscoverTailscaleResult) -> Whereabouts {
+    if !trimmed(r.warning).is_empty() { return .{} }
+    let out = Whereabouts {}
+    for ip in r.self_ips { if is_tailscale_ip(trimmed(ip)) { out.tailscale_ip = trimmed(ip); break } }
+    if out.tailscale_ip.is_empty() { return out }
+    let dns = trimmed(r.self_dns_name)
+    if dns.ends_with(".") { dns = dns[..dns.len() - 1].clone() }
+    if std.text.lower(dns).ends_with(".ts.net") { out.tailscale_dns = dns }
+    out
+}
+
+/// This machine's address on the local network.
+priv fn own_lan_ip() -> str needs { std.sys.Net } {
+    for ip in std.sys.Net.local_addrs() ?? [] {
+        let b = ip.octets()
+        let text = ip.text()
+        // Neither the loopback nor an address the machine gave itself.
+        if b[0] != 127 && !(b[0] == 169 && b[1] == 254) && !is_tailscale_ip(text) { return text }
+    }
+    ""
+}
+
+/// Listens on the Tailscale address for as long as there is one, and nowhere else. Its clients need a
+/// token like any other.
+priv fn listen_on_tailscale(c: DaemonConfig, port: u64) needs { Nearby } {
+    // Nobody rings it: unlike a sleep, waiting for it ends when the task is cancelled.
+    let bell: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1)
+    let here = own_tailscale(c)
+    while !std.tasks.scope_cancelled() {
+        let ip = here.tailscale_ip.clone()
+        let bound: Option<nova.rpc.Listener> = if is_tailscale_ip(ip) { (try nova.rpc.Server.bind("$ip:$port")).ok() } else { .None }
+        let .Some(l) = bound else {
+            let _ = bell.recv_timeout(LOOK_AGAIN_NS)
+            if !std.tasks.scope_cancelled() { here = own_tailscale(c) }
+            continue
+        }
+        std.sys.Stdio.eprintln("novad: tailscale listener ready on http://$ip:$port${if here.tailscale_dns.is_empty() { "" } else { " (${here.tailscale_dns})" }}")
+        let next = here.clone()
+        scope {
+            let answers = fork { advertise(c, port, .Some(here.clone())) }
+            loop {
+                let _ = bell.recv_timeout(LOOK_AGAIN_NS)
+                if std.tasks.scope_cancelled() { break }
+                let now = own_tailscale(c)
+                if now.tailscale_ip != ip { next = now; break }
+            }
+            answers.cancel()
+        }
+        here = next
+        nova.rpc.Server.unlisten(l.id)
+        if here.tailscale_ip.is_empty() { std.sys.Stdio.eprintln("novad: tailscale disconnected; closed companion listener") }
+    }
+    std.sync.Channel.release(move bell)
+}
+
+// --- Answers on the local network ---
+
+/// Answers the network's questions for a daemon with where this one is. `at` is that when it's known;
+/// else it is looked up, with the address on the local network.
+priv fn advertise(c: DaemonConfig, port: u64, at: Option<Whereabouts>) needs { Nearby } {
+    let group = nova.client.mdns_group()
+    // A network that doesn't allow it isn't worth a message: other ways to connect are left.
+    let fd = open_mdns(group) ?? return
+    answer_questions(fd, group) { => announcement(c, port, at ?? .{ lan_ip: own_lan_ip(), ..own_tailscale(c) }) }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn open_mdns(group: std.sys.SocketAddr) -> std.os.Fd needs { std.os.Libc, std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    // The system itself listens there too.
+    for name in [std.os.SO_REUSEADDR, std.os.SO_REUSEPORT] { let _ = try std.os.Libc.setsockopt(fd.borrow().raw_fd(), std.os.SOL_SOCKET, name, std.os.SockOpt { value: 1 }, 4) }
+    std.sys.Net.bind(fd, group)?
+    if group is .V4 { ip, .. } { std.sys.Net.join_multicast_v4(fd, ip, std.sys.Ipv4Addr.UNSPECIFIED)? }
+    fd
+}
+
+priv fn announcement(c: DaemonConfig, port: u64, at: Whereabouts) -> nova.client.MDNSAnnouncement needs { Facts } {
+    let name = first_text([trimmed(c.hostname), Facts.host_id()])
+    let host = first_text([at.tailscale_dns.clone(), at.tailscale_ip.clone()])
+    nova.client.MDNSAnnouncement {
+        instance: name.clone(), name, host_id: Facts.host_id(), port: port.to_i64(), tailscale_dns: at.tailscale_dns.clone(), tailscale_ip: at.tailscale_ip.clone(),
+        tailscale_url: if host.is_empty() { "" } else { "http://$host:$port" }, lan_ip: at.lan_ip.clone(), version: c.version.clone(), pairing_mode: Facts.pairing_until() is .Some(_),
+    }
+}
+
+/// What a packet asks for, if that is a daemon.
+priv struct Asked { alone: bool }
+
+priv fn asks_for_daemon(packet: [u8]) -> Option<Asked> {
+    let questions = nova.client.parse_mdns_query(packet) ?? return .None
+    let ours = [q.clone() for q in questions if q.name == nova.client.NOVA_MDNS_SERVICE || q.name == ALL_SERVICES]
+    if ours.is_empty() { .None } else { .Some(Asked { alone: ours.any({ q => q.unicast_reply }) }) }
+}
+
+/// Answers what arrives at `fd`, to whoever asked or to everyone at `group`, until the task is cancelled.
+priv fn answer_questions(fd: std.os.Fd, group: std.sys.SocketAddr, look: () -> nova.client.MDNSAnnouncement from { look }) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) { return }
+    let poller = std.sys.Poll.open() ?? return
+    let known = look()
+    let looked_at = std.sys.Clock.now()
+    let events: Vec<std.sys.PollEvent> = []
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), MDNS_SOCKET, std.sys.Interest.of(.Readable))) is .Ok(_) {
+        // Short waits: a poll doesn't end when the task is cancelled.
+        while !std.tasks.scope_cancelled() {
+            if (try std.sys.Poll.wait(mut poller, mut events, .Some(250_000_000))) is .Err(_) { break }
+            if events.is_empty() { continue }
+            loop {
+                let packet = std.bytes.Bytes.new()
+                let info = match try std.sys.Net.recv_from(fd, mut packet, 4_096) { .Ok(i) => i, .Err(_) => break }
+                let asked = asks_for_daemon(packet) ?? continue
+                if std.sys.Clock.now() - looked_at >= KNOWN_FOR_NS { known = look(); looked_at = std.sys.Clock.now() }
+                if known.tailscale_ip.is_empty() && known.lan_ip.is_empty() { continue }
+                let answer = nova.client.encode_mdns_response(known, MDNS_TTL_S) ?? continue
+                let _ = try std.sys.Net.send_to(fd, if asked.alone { info.addr } else { group }, answer)
+            }
+        }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+}

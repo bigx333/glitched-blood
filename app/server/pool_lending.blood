@@ -1,0 +1,235 @@
+/// Lending this daemon's account pool to its sandboxes. They have no sign-ins of their own and can't
+/// reach this machine, so it opens a second WebSocket to them and answers the requests that come back.
+namespace nova.server
+
+priv const LEND_WAIT_NS: u64 = 1_000_000_000
+/// Shorter than a request over the relay waits for a new connection.
+priv const LEND_MAX_WAIT_NS: u64 = 15_000_000_000
+/// A connection that lasted this long wasn't a failure.
+priv const LEND_STABLE_NS: u64 = 60_000_000_000
+/// Messages that may wait in either direction, and bytes for the socket.
+priv const LEND_QUEUE: u64 = 64
+priv const LEND_AHEAD: u64 = 1_048_576
+priv const LEND_SOCKET: std.sys.Token = std.sys.Token { raw: 1 }
+
+pub bundle Lending = {
+    nova.accountpool.Pool, nova.accountpool.Deps, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks,
+}
+
+/// Lends the pool to a sandbox until the task is cancelled, connecting again when that breaks.
+priv fn lend_pool(h: nova.protocol.Host, peer: nova.rpc.Client, ready: std.sync.WaitFlag) needs { Lending } {
+    if !(h.kind is .Sandbox) { return }
+    let wait = LEND_WAIT_NS
+    let told = false
+    // Nobody rings it: unlike a sleep, waiting for it ends when the task is cancelled.
+    let bell: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1)
+    while !std.tasks.scope_cancelled() {
+        let began = std.sys.Clock.now()
+        let r = try lend_once(h.id, peer, ready)
+        if std.tasks.scope_cancelled() { break }
+        if std.sys.Clock.now() - began >= LEND_STABLE_NS { wait = LEND_WAIT_NS; told = false }
+        if r is .Err(e) { if !told { told = true; std.sys.Stdio.eprintln("novad: account pool relay to ${h.id} failed: $e") } }
+        let _ = bell.recv_timeout(wait)
+        wait = std.num.min<u64>(wait * 2, LEND_MAX_WAIT_NS)
+    }
+    std.sync.Channel.release(move bell)
+}
+
+priv fn lend_once(host_id: str, peer: nova.rpc.Client, ready: std.sync.WaitFlag) needs { Lending } fails { nova.rpc.ClientError } {
+    let .Some(e) = peer.endpoint() else { fail .NotConnected }
+    let conn = nova.rpc.dial_path(e, nova.accountpool.RELAY_PATH, .{})?
+    let s = std.sync.Shared.new<LendSocket>(LendSocket {
+        inbox: std.sync.Channel.new<Vec<u8>>(LEND_QUEUE), out: std.sync.Channel.new<Vec<u8>>(LEND_QUEUE), waker: std.sync.Mutex.new<Option<std.sys.Waker>>(.None),
+        crowded: std.sync.Atomic.new<bool>(false), over: std.sync.Atomic.new<bool>(false), used: std.sync.Atomic.new<bool>(false),
+    })
+    lend_over(s, move conn, host_id, ready)
+    drop_socket(move s)
+}
+
+priv fn drop_socket(move s: std.sync.Shared<LendSocket>) { std.sync.Shared.release_with<LendSocket>(move s) { move x => end_socket(move x) } }
+
+priv fn lend_over(s: std.sync.Shared<LendSocket>, move conn: http.WsConn, host_id: str, ready: std.sync.WaitFlag) needs { Lending } {
+    scope {
+        let pool = fork {
+            provide { LendPipe(s) } { nova.accountpool.Pool.serve_relay(host_id) }
+            s.with { x => hang_up(x) }
+        }
+        carry(s, move conn, ready)
+        pool.join_ok()
+    }
+}
+
+/// What the pool's side and the socket's side of a relay share.
+priv struct LendSocket {
+    /// From the sandbox, and to it. Closed once the connection is over.
+    inbox: std.sync.Channel<Vec<u8>>,
+    out: std.sync.Channel<Vec<u8>>,
+    waker: std.sync.Mutex<Option<std.sys.Waker>>,
+    /// `inbox` is full, so nothing more is read until something is taken out.
+    crowded: std.sync.Atomic<bool>,
+    over: std.sync.Atomic<bool>,
+    /// The sandbox has started to use the pool.
+    used: std.sync.Atomic<bool>,
+}
+
+priv fn end_socket(move s: LendSocket) {
+    let LendSocket { inbox, out, waker, crowded: _, over: _, used: _ } = move s
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move out)
+    if move std.sync.Mutex.into_inner(move waker) is .Some(w) { w.release() }
+}
+
+priv fn ring_socket(s: LendSocket) { s.waker.with { mut w => if w is .Some(x) { x.wake() } } }
+
+priv fn hang_up(s: LendSocket) {
+    s.over.store(true, .Release)
+    ring_socket(s)
+}
+
+priv layer LendPipe(given: std.sync.Shared<LendSocket>): nova.accountpool.RelayPipe {
+    let s: std.sync.Shared<LendSocket> = std.sync.Shared.share(given)
+    defer drop_socket(move s)
+
+    fn receive() -> Option<Vec<u8>> { s.with { x => take_message(x) } }
+    fn send(bytes: [u8]) -> bool { s.with { x => put_message(x, bytes) } }
+    fn close() { s.with { x => hang_up(x) } }
+    fn attached() { s.with { x => note_used(x) } }
+}
+
+priv fn note_used(s: LendSocket) {
+    s.used.store(true, .Release)
+    ring_socket(s)
+}
+
+/// `ring_socket` ends the wait of this waker's poller.
+priv fn set_waker(s: LendSocket, w: std.sys.Waker) {
+    let old = s.waker.with { mut slot => std.mem.replace<Option<std.sys.Waker>>(mut slot, .Some(w.share())) }
+    if move old is .Some(x) { x.release() }
+}
+
+priv fn take_message(s: LendSocket) -> Option<Vec<u8>> {
+    let got = (try s.inbox.recv()).ok()
+    if s.crowded.swap(false, .AcqRel) { ring_socket(s) }
+    got
+}
+
+priv fn put_message(s: LendSocket, bytes: [u8]) -> bool {
+    let sent = s.out.send(bytes.to_vec()) is .Ok(_)
+    ring_socket(s)
+    sent
+}
+
+/// Moves messages between the socket and the pool until either ends.
+priv fn carry(s: std.sync.Shared<LendSocket>, move conn: http.WsConn, ready: std.sync.WaitFlag) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match try std.sys.Poll.open() {
+        .Err(_) => conn.abort(),
+        .Ok(p) => {
+            let poller = p
+            match try poller.waker(std.sys.WAKE_TOKEN) {
+                .Err(_) => conn.abort(),
+                .Ok(w) => {
+                    s.with { x => set_waker(x, w) }
+                    w.release()
+                    carry_on(s, mut poller, move conn, ready)
+                },
+            }
+            let _ = try std.sys.Poll.close(mut poller)
+        },
+    }
+    s.with { x => { x.inbox.close(); x.out.close() } }
+}
+
+priv fn lend_mask() -> [u8; 4] needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(4) ?? [0, 0, 0, 0]
+    [raw[0], raw[1], raw[2], raw[3]]
+}
+
+priv fn carry_on(s: std.sync.Shared<LendSocket>, mut poller: std.sys.Poller, move conn: http.WsConn, ready: std.sync.WaitFlag) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let (duplex, ws, news) = http.WsConn.into_parts(move conn)
+    let line = duplex
+    let fd = line.fd()
+    if (try std.sys.Poll.register(mut poller, fd, LEND_SOCKET, std.sys.Interest.of(.Readable))) is .Err(_) { line.close(); return }
+    let watching: u8 = 1
+    let blocked = false
+    let ended = false
+    let buf = std.bytes.Bytes.new()
+    let waiting: Vec<Vec<u8>> = []
+    let events: Vec<std.sys.PollEvent> = []
+    while !ended && !s.with({ x => x.over.load(.Acquire) }) && !std.tasks.scope_cancelled() {
+        for e in news {
+            match e {
+                .Message(.Binary(data)) => waiting.push(data.clone()),
+                .Closed(_) => ended = true,
+                _ => (),
+            }
+        }
+        news.clear()
+        if s.with({ x => x.used.swap(false, .AcqRel) }) { ready.notify_all() }
+        s.with { x => hand_over(x, mut waiting) }
+
+        while ws.tx_view().len() < LEND_AHEAD {
+            let .Some(m) = s.with({ x => x.out.try_recv().ok() }) else { break }
+            let _ = try ws.send_binary(m, lend_mask())
+        }
+        while ws.has_pending_reply() { let _ = ws.encode_next_reply(lend_mask()) }
+        while !ended && !blocked && ws.has_tx() {
+            let (next, flow) = line.write(ws.tx_view())
+            line = next
+            match flow { .Moved(n) => ws.consume_tx(n), .Blocked => blocked = true, _ => ended = true }
+        }
+        if line.wants_write() {
+            let (next, flushed) = line.flush()
+            line = next
+            if flushed is .Failed(_) { ended = true }
+        }
+        if ended { break }
+
+        let reads = waiting.is_empty()
+        let want: u8 = (if reads { 1u8 } else { 0u8 }) | (if ws.has_tx() || line.wants_write() { 2u8 } else { 0u8 })
+        if want != watching {
+            let interest = std.sys.Interest.empty()
+            if (want & 1) != 0 { interest = interest.with(.Readable) }
+            if (want & 2) != 0 { interest = interest.with(.Writable) }
+            let changed = if want == 0 { try std.sys.Poll.deregister(mut poller, fd) }
+                else if watching == 0 { try std.sys.Poll.register(mut poller, fd, LEND_SOCKET, interest) }
+                else { try std.sys.Poll.modify(mut poller, fd, LEND_SOCKET, interest) }
+            if changed is .Err(_) { break }
+            watching = want
+        }
+        // A ring may come before the waker is looked at, so this never waits for good.
+        if (try std.sys.Poll.wait(mut poller, mut events, .Some(if reads && !line.needs_recv() { 0 } else { 1_000_000_000 }))) is .Err(_) { break }
+        for e in events { if e.token == LEND_SOCKET && e.writable { blocked = false } }
+        if !reads { continue }
+
+        let budget: u64 = LEND_AHEAD
+        while budget > 0 {
+            buf.clear()
+            let (next, flow) = line.read(mut buf, 262_144)
+            line = next
+            match flow {
+                .Moved(n) => {
+                    budget = std.u64.saturating_sub(budget, std.num.max<u64>(n, 1))
+                    if (try ws.receive(buf, mut news)) is .Err(_) { ended = true; break }
+                },
+                .Blocked => break,
+                _ => { ended = true; break },
+            }
+        }
+    }
+    if watching != 0 { let _ = try std.sys.Poll.deregister(mut poller, fd) }
+    line.close()
+}
+
+/// Gives the pool what it has room for. The rest stays in `waiting`.
+priv fn hand_over(s: LendSocket, mut waiting: Vec<Vec<u8>>) {
+    let n: u64 = 0
+    while n < waiting.len() {
+        if s.inbox.try_send(waiting[n].clone()) is .Err(_) {
+            // Someone may have made room just before this was set.
+            if s.crowded.swap(true, .AcqRel) { break }
+            continue
+        }
+        n += 1
+    }
+    if n == waiting.len() { waiting.clear() } else { waiting = [waiting[i].clone() for i in n..waiting.len()] }
+}
