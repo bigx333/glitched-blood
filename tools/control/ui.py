@@ -366,7 +366,7 @@ class Window:
                     if next in left: left.remove(next); todo.append(next); part.append(next)
             x, y = min(p[0] for p in part), min(p[1] for p in part)
             boxes.append((x, y, max(p[0] for p in part) + side - x, max(p[1] for p in part) + side - y))
-        return sorted(b for b in boxes if b[2] > side or b[3] > 2 * side)  # smaller is a caret that blinks
+        return sorted(b for b in boxes if b[2] > side or b[3] > 3 * side)  # smaller is a caret that blinks, whose line can touch three tiles
 
     def done(self, step):
         """The end of a step: waits, and compares if asked to."""

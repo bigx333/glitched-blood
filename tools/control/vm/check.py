@@ -372,37 +372,43 @@ def codex(a):
         a.shot(f"edge{d}")
 
 
-def spent(a):
-    """The seconds of CPU the app has used."""
-    m, s = run(f"ps -o time= -p {a.pid}").strip().rsplit(":", 1)
-    return int(m.split(":")[-1]) * 60 + float(s)
+def each_second(a, n):
+    """The CPU the app takes in each of the next N seconds, asked for by one command."""
+    t = []
+    for l in run(f"for i in $(seq {n + 1}); do ps -o time= -p {a.pid}; sleep 1; done").split():
+        m, s = l.rsplit(":", 1)
+        t.append(int(m.split(":")[-1]) * 60 + float(s))
+    return [round(q - p, 2) for p, q in zip(t, t[1:])]
 
 
 @part
 def at_rest(a):
-    """What the app computes when nothing happens."""
+    """What the app computes when nothing happens. A scroll bar that was due to fade once kept it at 100 % for 16 s, from
+    two seconds after the click that opened the first chat."""
     a.project()
-    a.send("Lines: " + "a long line of words that wraps " * 60)
-    a.one("Echo: Lines", role="", limit=10)
-    a.send("More: " + "a long line of words that wraps " * 60)
-    a.one("Echo: More", role="", limit=10)
-    time.sleep(6)  # A notification, and what is still on its way
+    for t in ("Lines", "More", "Last"):
+        a.send(t + ": " + "a long line of words that wraps " * 60)
+        a.one("Echo: " + t, role="", limit=10)
 
-    def used(what, most, wait=3):
-        time.sleep(wait)
-        before = spent(a)
-        time.sleep(10)
-        n = spent(a) - before
-        a.check(f"{what} the app takes less than {most:g} s of CPU in 10 s ({n:.1f})", n < most)
+    def rests(what, most, n=12):
+        time.sleep(2)
+        took = each_second(a, n)
+        a.check(f"{what}, the app rests ({sum(took):.1f} s of CPU in {n} s, at most {max(took):.1f} in one)", sum(took) < most * n and max(took) < 0.5, took)
 
-    a.key("Cmd+N")
-    a.one("What should we build?", role="")
+    was = a.pid
+    a.key("Cmd+Q")
+    a.until("the app quits", lambda: not a.alive(was))
+    a.start()
+    time.sleep(3)
     a.click("Hello project", where=lambda n: n.x < 220)
-    used("after a long chat has opened", 2)
+    rests("after the first chat was opened", 0.1, 20)
+    hand("scroll", 500, 400, -300)
+    rests("after a chat was scrolled", 0.1)
     a.key("Cmd+N")
     a.one("What should we build?", role="")
+    a.say(f"on Home, which moves: {sum(each_second(a, 8)) / 8:.0%} of a core")
     run("open -a TextEdit")
-    used("behind another app, on Home,", 1.5)
+    rests("on Home behind another app", 0.1)
     run("osascript -e 'quit app \"TextEdit\"' >/dev/null 2>&1 || true")
 
 

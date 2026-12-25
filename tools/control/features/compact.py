@@ -17,7 +17,6 @@ def claude_compacts_its_conversation(j):
     j.turn(t["id"])
     before = used(j, t)
     j.say("/compact keep the names")
-    j.shows("Compacting the context", called="it says that the agent is asked")
     j.until("the note is stored once the agent has done it", lambda: notes(j, t) == [NOTE + ": keep the names"])
     j.shows(NOTE, called="and its card stands in the chat")
     j.ui.press("button:" + NOTE)

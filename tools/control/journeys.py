@@ -7,7 +7,7 @@ A journey is a function with @journey. `j.check(what, ok, seen)` records a check
 the journey. A failed one leaves a picture, the tree and the logs in its evidence folder. Exit code 1 when
 anything failed.
 """
-import argparse, concurrent.futures, importlib, json, os, sys, time, traceback
+import argparse, concurrent.futures, hashlib, importlib, json, os, sys, time, traceback
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import run as runs
@@ -139,7 +139,7 @@ class Journey:
 
 def play(name, daemon, keep, stamp, compare):
     f, area, _, gui, needs = ALL[name]
-    r = runs.Run(f"nj-{stamp}-{name[:14]}-{daemon[0]}")
+    r = runs.Run(f"nj-{stamp}-{name[:10]}{hashlib.md5(name.encode()).hexdigest()[:4]}-{daemon[0]}")
     j, error, began = Journey(r), "", time.time()
     try:
         r.create(f"/tmp/nova-evidence/{stamp}/{name}-{daemon}", daemon)
