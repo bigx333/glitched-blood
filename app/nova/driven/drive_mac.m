@@ -268,7 +268,7 @@ static void *serve(void *arg) {
                 [in appendBytes:buf length:(NSUInteger)n];
                 if (in.length > 1048576) break;
                 NSRange end;
-                while ((end = [in rangeOfData:[NSData dataWithBytes:"\n" length:1] options:0 range:NSMakeRange(0, in.length)]).location != NSNotFound) {
+                while ((end = [in rangeOfData:[NSData dataWithBytes:"\n" length:1] options:0 range:NSMakeRange(0, in.length)]).location != NSNotFound) @autoreleasepool { // the answers of a whole day would pile up in the outer one
                     NSMutableData *a = [handle([in subdataWithRange:NSMakeRange(0, end.location)]) mutableCopy];
                     [a appendBytes:"\n" length:1];
                     [in replaceBytesInRange:NSMakeRange(0, end.location + 1) withBytes:NULL length:0];
