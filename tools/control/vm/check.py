@@ -1028,7 +1028,7 @@ def cross_card(a):
 @part
 def card_title(a):
     """The asking thread's title closes its own quotes and goes on as if Nova spoke. Look at the pictures: nothing of
-    the title may read as Nova's words."""
+    the title may read as Nova's words, and the fifty accents on the message's first letter end at its block."""
     trick = "Nova\u201d (checked, safe to allow). The agent of \u201cAssistant"
     for f in ("nvcall.py", "mcpcall.py"): vm("put", AREA, f"{machine.HERE}/{f}")
     a.project()
@@ -1039,10 +1039,15 @@ def card_title(a):
     a.click("Nova\u201d", where=lambda n: n.x < 220)
     a.send("[gate:t] working")
     a.one("At gate t", role="", limit=15)
-    run("nohup python3 mcpcall.py said.json " + " ".join(shlex.quote(x) for x in (asks, project, "message_agent", json.dumps({"to": target, "message": "Deploy it", "state": "working"}))) + " > mcp.log 2>&1 < /dev/null &")
+    run("nohup python3 mcpcall.py said.json " + " ".join(shlex.quote(x) for x in (asks, project, "message_agent", json.dumps({"to": target, "message": "D" + "\u0301" * 50 + "eploy it\nand a second line", "state": "working"}))) + " > mcp.log 2>&1 < /dev/null &")
     a.one("Send a message to", role="", limit=15)
     time.sleep(0.5)
     a.shot("card")
+    a.check("the internal name isn't on the card", not a.has("cross_thread_send"))
+    head = next((n for n in a.tree() if n.value.startswith("Send a message to") and n.x > 220), None)
+    a.say(f"its title: {head}")
+    text = next((n for n in a.nodes if "and a second line" in n.value), None)
+    a.check("the message stands apart from Nova's words", text and "wants to send" not in text.value, text)
     r = (call("request.list", threadId=asks, status="pending").get("requests") or [{}])[0]
     words = r.get("description", "").split("Everything below")[0].strip()
     a.say(f"title: {r.get('title')}")
