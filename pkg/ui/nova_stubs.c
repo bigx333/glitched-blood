@@ -1,5 +1,6 @@
 // Hosts without the macOS additions in pkg/UPSTREAM.md answer these calls with "unsupported".
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 uint64_t blood_ui_shader_set(uint64_t slot, const uint8_t *msl, uint64_t len, uint8_t *err, uint64_t cap) {
@@ -26,6 +27,24 @@ uint64_t blood_ui_first_instance(const uint8_t *name, uint64_t name_len, const u
     return 1;
 }
 uint64_t blood_ui_activate_app(void) { return 0; }
+// There is no Dock, but tests ask what was set.
+static uint8_t *dock_png;
+static uint64_t dock_len;
+uint64_t blood_ui_set_dock_icon(const uint8_t *png, uint64_t len) {
+    uint8_t *own = NULL;
+    if (len > 0u) {
+        if (!png || !(own = malloc((size_t)len))) return 0;
+        memcpy(own, png, (size_t)len);
+    }
+    free(dock_png);
+    dock_png = own;
+    dock_len = len;
+    return 1;
+}
+uint64_t blood_ui_dock_icon(uint8_t *out, uint64_t cap) {
+    if (dock_len > 0u && dock_len <= cap && out) memcpy(out, dock_png, (size_t)dock_len);
+    return dock_len;
+}
 uint64_t blood_ui_always_show_bars(void) { return 0; }
 int32_t blood_ui_app_event_fd(void) { return -1; }
 uint64_t blood_ui_app_event_next(uint8_t *out, uint64_t cap) { (void)out; (void)cap; return 0; }

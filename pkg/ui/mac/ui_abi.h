@@ -59,6 +59,8 @@ uint64_t blood_ui_set_app_menu(const uint8_t *packet, uint64_t len);
 uint64_t blood_ui_set_tray(const uint8_t *packet, uint64_t len);
 uint64_t blood_ui_first_instance(const uint8_t *name, uint64_t name_len, const uint8_t *args, uint64_t args_len);
 uint64_t blood_ui_activate_app(void);
+uint64_t blood_ui_set_dock_icon(const uint8_t *png, uint64_t len); // mac/dock_mac.inc
+uint64_t blood_ui_dock_icon(uint8_t *out, uint64_t cap);
 uint64_t blood_ui_always_show_bars(void);
 int32_t  blood_ui_app_event_fd(void);
 uint64_t blood_ui_app_event_next(uint8_t *out, uint64_t cap);

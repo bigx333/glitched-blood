@@ -1659,6 +1659,95 @@ static bool pages(int n) {
 }
 #endif
 
+// ---- The icon in the Dock ----
+
+static NSImage *g_given; // What AppKit was given last,
+static int g_gives;      // and how often.
+
+static NSData *dock_png(int w, int h, bool jpeg) {
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:w pixelsHigh:h bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+        uint8_t *p = rep.bitmapData + (size_t)y * (size_t)rep.bytesPerRow + (size_t)x * 4u;
+        // A margin of a tenth, as an app's icon has.
+        bool in = x >= w / 10 && x < w - w / 10 && y >= h / 10 && y < h - h / 10;
+        p[0] = in ? 200 : 0; p[1] = 0; p[2] = 0; p[3] = in ? 255 : 0;
+    }
+    return [rep representationUsingType:jpeg ? NSBitmapImageFileTypeJPEG : NSBitmapImageFileTypePNG properties:@{}];
+}
+
+static uint64_t give_dock(NSData *d) { return blood_ui_set_dock_icon(d.bytes, d.length); }
+
+// Nothing reaches the Dock of whoever runs this: the setter is stood in for, as is whether the process has a place there.
+static bool check_dock(void) {
+    Method set = class_getInstanceMethod(NSApplication.class, @selector(setApplicationIconImage:));
+    Method policy = class_getInstanceMethod(NSApplication.class, @selector(activationPolicy));
+    Method front = class_getInstanceMethod(NSApplication.class, @selector(activateIgnoringOtherApps:));
+    static int fronts;
+    NSData *good = dock_png(1024, 1024, false);
+    IMP was_front = method_setImplementation(front, imp_implementationWithBlock(^(id me, BOOL y) { (void)me; (void)y; fronts++; }));
+    IMP was_set = method_setImplementation(set, imp_implementationWithBlock(^(id me, NSImage *i) { (void)me; g_given = i; g_gives++; }));
+    static NSInteger place;
+    place = NSApplicationActivationPolicyAccessory;
+    IMP was_policy = method_setImplementation(policy, imp_implementationWithBlock(^NSInteger(id me) { (void)me; return place; }));
+    // Without a place in the Dock it is only remembered.
+    CHECK(give_dock(good) == 1u && g_gives == 0 && blood_ui_dock_icon(NULL, 0) == good.length, "kept: %d", g_gives);
+    place = NSApplicationActivationPolicyRegular;
+    // The next window brings it.
+    uint64_t host = open_hidden(300, 200);
+    CHECK(host != 0u && g_gives == 1 && g_given != nil, "with the window: %d", g_gives);
+    CHECK(g_given.representations.count == 6u, "%lu sizes", (unsigned long)g_given.representations.count);
+    for (NSBitmapImageRep *rep in g_given.representations) {
+        NSInteger n = rep.pixelsWide;
+        CHECK(rep.pixelsHigh == n, "square");
+        CHECK([rep colorAtX:n / 40 y:n / 2].alphaComponent < 0.05 && [rep colorAtX:n / 2 y:n / 2].alphaComponent > 0.95, "margins at %ld", (long)n);
+    }
+    NSImage *shown = g_given;
+    NSMutableData *cut = [good mutableCopy];
+    cut.length = good.length / 2;
+    for (NSData *bad in @[dock_png(64, 32, false), dock_png(64, 64, true), cut, [@"no picture" dataUsingEncoding:NSUTF8StringEncoding]]) {
+        CHECK(give_dock(bad) == 0u && g_gives == 1 && blood_ui_dock_icon(NULL, 0) == good.length, "a bad picture of %lu bytes", (unsigned long)bad.length);
+    }
+    // Another window changes nothing about it.
+    uint64_t second = open_hidden(300, 200);
+    CHECK(g_given == shown, "a second window");
+    CHECK(give_dock([NSData data]) == 1u && g_given == nil && blood_ui_dock_icon(NULL, 0) == 0u, "back");
+    int gives = g_gives;
+    CHECK(give_dock([NSData data]) == 1u && g_gives == gives, "back once more");
+    CHECK(fronts == 0, "it came to the front");
+    double began = now_s();
+    CHECK(give_dock(good) == 1u, "again");
+    double took = now_s() - began;
+    (void)give_dock([NSData data]);
+    blood_ui_close(second);
+    blood_ui_close(host);
+    method_setImplementation(set, was_set);
+    method_setImplementation(policy, was_policy);
+    method_setImplementation(front, was_front);
+    printf("dock=ok took %.0f ms\n", took * 1000.0);
+    return true;
+}
+
+// `--dock SECONDS PNG...`, by hand and only in a virtual machine: a window whose icon in the Dock, with a badge, is each of
+// the pictures for so long; - is the bundle's own.
+static bool dock_real(double secs, char **pngs, int n) {
+    uint64_t host = blood_ui_open(300, 200, (const uint8_t *)"dock", 4, UI_WINDOW_STANDARD);
+    CHECK(host != 0u, "open");
+    (void)present_red(host);
+    // The Dock takes a badge only from an app it has seen start.
+    for (double end = now_s() + 2.0; now_s() < end;) { HostEvent evs[32]; (void)blood_ui_poll(host, 20, evs, 32); }
+    NSApp.dockTile.badgeLabel = @"3";
+    for (int i = 0; i < n; i++) {
+        NSData *d = strcmp(pngs[i], "-") == 0 ? [NSData data] : [NSData dataWithContentsOfFile:@(pngs[i])];
+        bool active = NSApp.isActive;
+        uint64_t took = give_dock(d);
+        printf("%s: %llu, badge %s, active %d %d\n", pngs[i], took, NSApp.dockTile.badgeLabel.UTF8String, active, NSApp.isActive);
+        fflush(stdout);
+        for (double end = now_s() + secs; now_s() < end;) { HostEvent evs[32]; (void)blood_ui_poll(host, 20, evs, 32); }
+    }
+    blood_ui_close(host);
+    return true;
+}
+
 static int second_instance(const char *name) {
     NSMutableData *args = [NSMutableData data];
     put_u32(args, 2);
@@ -1703,12 +1792,17 @@ int main(int argc, char **argv) {
             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
             return ends(argc > 2 ? atoi(argv[2]) : 60) ? 0 : 1;
         }
+        if (argc >= 4 && strcmp(argv[1], "--dock") == 0) {
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+            return dock_real(atof(argv[2]), argv + 3, argc - 3) ? 0 : 1;
+        }
         if (argc >= 2 && strcmp(argv[1], "--cover") == 0) return cover_real(argc > 2 ? atof(argv[2]) : 2.0) ? 0 : 1;
         if (argc == 2 && strcmp(argv[1], "--secure-real") == 0) return secure_real();
         bool ok = check_pointer();
         ok = check_text_style() && ok;
         ok = check_cursors() && ok;
         ok = check_app(argv[0]) && ok;
+        ok = check_dock() && ok;
         ok = check_secure() && ok;
         ok = check_own_text() && ok;
         ok = check_tree() && ok;

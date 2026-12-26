@@ -268,6 +268,7 @@ static void app_apply_chrome(MacShell *s, const AppChrome *c) {
 static void app_window_shown(MacShell *s) { [s->app shown]; }
 
 static void app_window_opened(MacShell *s) {
+    if (!s->headless) dock_show();
     if (s->headless || s->is_panel || !g_app_chrome_set) return;
     app_apply_chrome(s, &g_app_chrome);
     g_app_chrome.framed = false; // It was the first window's.

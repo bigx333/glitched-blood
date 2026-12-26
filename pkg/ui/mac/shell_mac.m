@@ -2344,6 +2344,7 @@ static void ensure_app_initialized(NSString *title) {
     g_app_inited = true;
 }
 
+#include "dock_mac.inc"
 #include "app_mac.inc"
 
 static NSWindowLevel ns_window_level(uint64_t level) {
@@ -3886,6 +3887,7 @@ uint64_t blood_ui_set_dock_icon_visible(uint64_t host, uint64_t visible) {
         s->changing_policy = true;
         ok = [NSApp setActivationPolicy:policy];
         s->changing_policy = false;
+        if (ok) dock_show();
     }
     return ok ? 1u : 0u;
 }
