@@ -52,6 +52,11 @@
 #define UI_PRESENT_OFFSCREEN      0x8u
 #endif
 
+// 60 ticks a second are enough until the next frame says otherwise (Glitched Nova addition, macOS only).
+#ifndef UI_PRESENT_STEADY
+#define UI_PRESENT_STEADY         0x20u
+#endif
+
 // The upper half of blood_ui_present_frame's flags: a number that changes with what has the focus, 0 for nothing
 // (Glitched Nova addition, see pkg/UPSTREAM.md).
 #define UI_PRESENT_FOCUS_SHIFT 32u

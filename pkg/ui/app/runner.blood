@@ -35,6 +35,7 @@ pub struct WindowSlot<WinId, Msg> {
     priv applied_origin: Option<ui.app.Point> = .None
     /// The size of the last layout.
     priv laid: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    priv pace: Pace = Pace {}
 }
 
 priv struct LiveFd {
@@ -72,6 +73,7 @@ priv struct LiveAt {
     name: Vec<u8> = []
     deadline_ns: u64 = 0u64
     fired: bool = false
+    is_frame: bool = false
 }
 
 @derive(Copy, Eq)
@@ -176,7 +178,7 @@ priv fn slot_needs_disarm<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>) -> bool
     lw.sh.needs_active_disarm(slot_wants_display_link(lw.session))
 }
 
-priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, kind: ui.engine.FrameKind) needs { ui.WindowHost } {
+priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, kind: ui.engine.FrameKind, fast: bool, now_ns: u64) needs { ui.WindowHost } {
     lw.laid = lw.session.scene.vp()
     let active = slot_wants_display_link(lw.session)
     if !(kind is ui.engine.FrameKind.Idle) || lw.sh.has_pending_submit() || lw.sh.needs_active_disarm(active) {
@@ -184,6 +186,8 @@ priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, kind: ui
         let sync = (!(kind is ui.engine.FrameKind.Idle) && lw.session.scene.surfaces_changed())
             || (lw.sh.core.pending_onscreen.pending && lw.sh.core.pending_onscreen.sync_surfaces)
         let flags = if sync { ui.PRESENT_SYNC_TX } else { 0u64 }
+        // The other hosts don't know the flag.
+        if lw.pace.settle(active && lw.session.scene.only_drifts(), fast, now_ns) && std.os.target_os() == OS_MACOS { flags |= ui.PRESENT_STEADY }
         // `Cmds.after` timers wake via poll timeout + synthetic `EV_TICK`, not the display link.
         let _ = lw.sh.flush_with_anim(bytes, kind, active, active, flags)
     }
@@ -974,7 +978,8 @@ priv fn advance_step<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.Tur
         let ix = r.cur_slot
         if !r.live[ix].session.has_work() && !r.live[ix].opened_this_turn && !r.live[ix].sh.has_pending_submit() {
             if slot_needs_disarm(r.live[ix]) {
-                present_slot(mut r.live[ix], ui.engine.FrameKind.Idle)
+                let (fast, now_ns) = (asks_fast(r.sh), r.now_ns())
+                present_slot(mut r.live[ix], ui.engine.FrameKind.Idle, fast, now_ns)
             }
             r.cur_slot += 1u64
             continue
@@ -1000,7 +1005,8 @@ priv fn advance_step<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.Tur
             return pump_to_turn(ix, move sizes)
         }
         r.live[ix].opened_this_turn = false
-        present_slot(mut r.live[ix], r.size.finish())
+        let (fast, now_ns) = (asks_fast(r.sh), r.now_ns())
+        present_slot(mut r.live[ix], r.size.finish(), fast, now_ns)
         if r.live[ix].session.quit() { r.quit_flag = true }
         r.cur_slot += 1u64
     }
@@ -1039,7 +1045,8 @@ pub fn Runner.after_step_draw<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> u
         return pump_to_turn(ix, move sizes)
     }
     r.live[ix].opened_this_turn = false
-    present_slot(mut r.live[ix], r.size.finish())
+    let (fast, now_ns) = (asks_fast(r.sh), r.now_ns())
+    present_slot(mut r.live[ix], r.size.finish(), fast, now_ns)
     if r.live[ix].session.quit() { r.quit_flag = true }
     r.cur_slot += 1u64
     r.phase = .Stepping
@@ -1149,11 +1156,12 @@ fn reconcile_shell_timers<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
                     r.ats[ix].deadline_ns = d.deadline_ns
                     r.ats[ix].fired = false
                 }
+                r.ats[ix].is_frame = d.is_frame
             }
             .None => {
                 let name: Vec<u8> = []
                 copy_bytes(shell_name_slice(r.sh, d.name_off, d.name_len), mut name)
-                r.ats.push(LiveAt { name, deadline_ns: d.deadline_ns, fired: false })
+                r.ats.push(LiveAt { name, deadline_ns: d.deadline_ns, fired: false, is_frame: d.is_frame })
             }
         }
         di += 1u64
@@ -1258,6 +1266,29 @@ pub fn Runner.reconcile_wakes<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) need
     r.degraded_fd = degraded
 }
 
+/// The host's clock, or the events' where it has none. `Runner.now_ns` is ahead of it, as a tick says when its frame
+/// shows, and stands still until it is past that. A frame timed by it came too soon, and the loop woke each millisecond.
+@budget(max_heap_allocs: 0)
+priv fn pace_clock<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 { if r.host_clock_ns > 0 { r.host_clock_ns } else { r.now_ns() } }
+
+/// The pace of the window whose ticks lead the app's own frames, if one does (`pace.blood`).
+@budget(max_heap_allocs: 0)
+priv fn leading_pace<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, now_ns: u64) -> Pace {
+    for w in r.live { if w.pace.leads(now_ns) { return w.pace } }
+    Pace {}
+}
+
+/// Follows the events just polled.
+@budget(max_heap_allocs: 0)
+priv fn hear_events<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, polled_n: u64) {
+    let now = pace_clock(r)
+    for k in 0..polled_n {
+        let .Some(ix) = find_live_seq(r, r.ev_win[k]) else { continue }
+        let kind = r.ev_buf.get(k).kind
+        if kind == ui.engine.EV_TICK { r.live[ix].pace.tick_ns = now; r.live[ix].pace.ticked = true } else { r.live[ix].pace.hear(kind, now) }
+    }
+}
+
 priv fn compute_wait_ms<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 {
     if r.wake_now_flag || (r.sh.wakeup() is .Now) { return 0u64 }
     let cap = if r.degraded_fd && ui.app.DEGRADED_FD_WAIT_MS < r.idle_wait_ms {
@@ -1277,8 +1308,9 @@ priv fn compute_wait_ms<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 {
         }
         // Active animations/scrolls/drift wait for the next host display-link EV_TICK; do not
         // busy-spin with wait_ms = 0 when the session itself has no pending work.
-        if (r.live[i].session.scene.wants_frame_now() || slot_needs_disarm(r.live[i])) && ui.app.ACTIVE_WAIT_MS < best {
-            best = ui.app.ACTIVE_WAIT_MS
+        let active_ms = if r.live[i].pace.leads(pace_clock(r)) { STEADY_WAIT_MS } else { ui.app.ACTIVE_WAIT_MS }
+        if (r.live[i].session.scene.wants_frame_now() || slot_needs_disarm(r.live[i])) && active_ms < best {
+            best = active_ms
         }
         if r.live[i].session.scene.next_deadline_ns() is .Some(deadline_ns) {
             let win_now = r.live[i].session.now_ns()
@@ -1297,9 +1329,12 @@ priv fn compute_wait_ms<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 {
     let ai: u64 = 0u64
     while ai < r.ats.len() {
         if !r.ats[ai].fired {
-            let deadline_ns = r.ats[ai].deadline_ns
-            if deadline_ns <= r.now_ns() { return 0u64 }
-            let dw = ui.Wakeup.wait_ms(.At { deadline_ns }, r.now_ns(), best)
+            let clock = pace_clock(r)
+            let pace = if r.ats[ai].is_frame { leading_pace(r, clock) } else { Pace {} }
+            let now = if r.ats[ai].is_frame { clock } else { r.now_ns() }
+            let deadline_ns = pace.wake_for(r.ats[ai].deadline_ns, now)
+            if deadline_ns <= now { return 0u64 }
+            let dw = ui.Wakeup.wait_ms(.At { deadline_ns }, now, best)
             if dw < best { best = dw }
         }
         ai += 1u64
@@ -1611,7 +1646,9 @@ priv fn fire_due_shell_timers<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId,
         }
         match found {
             .Some(t) => {
-                if !r.ats[t].fired && now >= r.ats[t].deadline_ns {
+                let clock = pace_clock(r)
+                let pace = if d.is_frame { leading_pace(r, clock) } else { Pace {} }
+                if !r.ats[t].fired && pace.is_due(r.ats[t].deadline_ns, if d.is_frame { clock } else { now }) {
                     if !at_queued_or_inflight(r, t) {
                         let msg = r.sh.msgs[d.msg_idx].clone()
                         r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .At { idx: t, deadline_ns: d.deadline_ns }, msg: move msg })
@@ -2224,6 +2261,7 @@ priv fn queue_due_timer_ticks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, host
 pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
     r.fired_fds.clear()
     r.quit_req = false
+    for w in mut r.live { w.pace.ticked = false }
     let use_host_clock = has_open_host(r) || r.live.len() == 0u64
     if !(r.carried_quit_seq != 0u64 && r.live.len() == 1u64 && r.live[0u64].seq == r.carried_quit_seq && (r.quit_policy is .Ask) && (kind_close_policy(r.live[0u64].spec.kind) is .Ask) && (live_close_msg_idx(r, 0u64) is .None) && !(r.sh.quit_msg is .None)) {
         r.carried_quit_seq = 0u64
@@ -2324,6 +2362,7 @@ pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut
         let polled_n = r.ev_n
         let post_now = sample_host_clock(mut r)
         note_rest(mut r, own_wait_ms, polled_n, post_now)
+        hear_events(mut r, polled_n)
         queue_due_timer_ticks(mut r, post_now, polled_n, false)
     }
     r.phase = .Routing

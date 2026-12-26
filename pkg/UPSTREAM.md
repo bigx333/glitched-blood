@@ -301,6 +301,13 @@ An overlay takes the focus with `cmds.focus`, and the caret with it: a `View.fie
 - `menu_perform_key` in `ui/mac/edit_mac.inc`: a chord is offered to the menu bar without its Services, since another program's service took the app's shortcut otherwise (the first press of Shift Command Y).
 - `resize_begin` in `ui/mac/resize_mac.inc` also takes over a resize that AppKit starts with the first drag, as macOS 14 does.
 
+### ui: 60 pictures a second for what only spins
+
+- New: `ui/app/pace.blood`, `ui/app/pace_tests.blood`. While nothing moves but strokes with a `Drift` and shaders on the window's clock (`Scene.only_drifts` in `ui/step.blood`), a frame carries `PRESENT_STEADY`. It doesn't for 0.2 s after a wheel, a key, a press or a drag, nor while anything springs, scrolls or fades: then the display's own rate stays.
+- New: `ui/mac/pace_mac.inc`, `ui/mac_pace_tests.blood`. The display link is asked for 60 ticks a second then, by `preferredFrameRateRange`, or on a display that isn't a multiple of 60 for the next lower whole number of refreshes. A display of 60 keeps its rate. Upstream asks for 80 to 120 always.
+- `Shell.frame_at` in `ui/app/sinks.blood`: a timer for a frame the app draws itself. Where the link is asked for 60, it comes with the tick nearest to its time, so that it adds no frame between two ticks; without ticks for 50 ms it comes by itself. It is timed by the host's clock: `Runner.now_ns` runs ahead to when a tick's frame will show, and the loop then woke each millisecond until the next tick.
+- Hook: `present_slot`, `compute_wait_ms`, `fire_due_shell_timers` and `poll_and_begin_route` in `ui/app/runner.blood`; `set_display_link_active` and `blood_ui_present_frame` in `ui/mac/shell_mac.m`. Only macOS gets the flag, as the phones' hosts refuse one they don't know.
+
 ### ui.app: other packages may depend on it
 
 - Hook: `ffi: Ffi {}` in `ui/app/package.blood`, without which its tests are refused as soon as a package depends on it (a dependent then needs `allow_ffi: true`), and `main` in `ui/app/guide_tests.blood` needs `ui.WindowHost` instead of providing it.

@@ -153,6 +153,8 @@ typedef struct MacShell {
     id                 display_link;
     bool               link_running;
     bool               wants_ticks; // As the last frame asked.
+    bool               steady;      // Whether 60 a second are enough for it (pace_mac.inc).
+    float              link_rate;   // As the link was asked last, 0 for the display's own.
     bool               covered;     // Nobody sees the window (cover_mac.inc).
     NSTimer           *cover_timer;
     bool               in_live_resize;
@@ -937,6 +939,7 @@ static void on_shader_ready(void *ctx) {
 }
 
 #include "cover_mac.inc"
+#include "pace_mac.inc"
 
 static void set_display_link_active(MacShell *s, bool active) {
     if (!s || s->headless || !s->display_link) return;
@@ -944,6 +947,7 @@ static void set_display_link_active(MacShell *s, bool active) {
     if (cover_ticks(s, active)) active = false;
     if (@available(macOS 14.0, *)) {
         CADisplayLink *dl = (CADisplayLink *)s->display_link;
+        if (active) pace_link(s);
         if (active && !s->link_running) {
             s->link_running = true;
             dl.paused = NO;
@@ -2604,13 +2608,9 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
                 CADisplayLink *dl = [win displayLinkWithTarget:del selector:@selector(onDisplayLink:)];
                 if (dl) {
                     dl.paused = YES;
-                    // 120 Hz on a ProMotion display: 80 as the floor keeps a slow frame from settling the
-                    // whole window into 60, and 120 as the ceiling and the preferred rate.
-                    if ([dl respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
-                        dl.preferredFrameRateRange = CAFrameRateRangeMake(80.0f, 120.0f, 120.0f);
-                    }
-                    [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
                     s->display_link = dl;
+                    set_link_rate(s, 0.0f);
+                    [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
                 }
             }
         }
@@ -3543,7 +3543,10 @@ uint64_t blood_ui_present_frame(
     bool on_main = [NSThread isMainThread];
     bool caller_sync_tx = ((flags & UI_PRESENT_SYNC_TX) != 0) && on_main;
 
-    if (!offscreen_only) set_display_link_active(s, any_active);
+    if (!offscreen_only) {
+        s->steady = (flags & UI_PRESENT_STEADY) != 0;
+        set_display_link_active(s, any_active);
+    }
 
     uint32_t qn = (uint32_t)(quad_count < UINT32_MAX ? quad_count : UINT32_MAX);
     uint32_t tn = (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX);
