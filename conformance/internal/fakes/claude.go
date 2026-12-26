@@ -40,6 +40,8 @@ func claude() {
 		c.fresh = true
 	} else if said("claude-forgets") != "" {
 		c.forgot = true
+	} else {
+		c.resumes = true
 	}
 	if c.model == "" || c.model == "default" || c.model == "sonnet" {
 		c.model = claudeModel
@@ -52,6 +54,7 @@ type claudeCLI struct {
 	started        bool
 	compacted      bool
 	fresh          bool // begins a conversation, which the first message names
+	resumes        bool // hasn't had a message since it was to resume
 	forgot         bool // has no conversation of the name it was to resume
 	results        int  // so far, for the totals
 	turn           int
@@ -256,6 +259,16 @@ func (c *claudeCLI) oneTurn(m obj) {
 			"usage": obj{"input_tokens": 0, "output_tokens": 0}, "errors": list{"No conversation found with session ID: " + c.session}})
 		os.Exit(1)
 	}
+	if c.resumes && failsResume("claude") {
+		if why := said("claude-dies"); why != "" {
+			fmt.Fprintln(os.Stderr, why)
+			os.Exit(1)
+		}
+		write(obj{"type": "result", "subtype": "error_during_execution", "is_error": true, "num_turns": 0, "session_id": c.session, "total_cost_usd": 0,
+			"usage": obj{"input_tokens": 0, "output_tokens": 0}, "errors": list{"Failed to resume session"}})
+		os.Exit(1)
+	}
+	c.resumes = false
 	if !c.started {
 		c.started = true
 		if c.fresh {

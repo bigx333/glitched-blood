@@ -93,6 +93,17 @@ func said(name string) string {
 	return strings.TrimSpace(string(raw))
 }
 
+// failsResume says whether this attempt to go on with a conversation fails. A
+// scenario makes <root>/<tool>-fails-resume-1 and so on, one for each failure.
+func failsResume(tool string) bool {
+	for n := 1; n < 10; n++ {
+		if os.Remove(filepath.Join(root(), fmt.Sprintf("%s-fails-resume-%d", tool, n))) == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // newID names a new conversation. They are all called alike, unless the
 // scenario has made <root>/new-ids: then each has the next number.
 func newID(prefix string) string {

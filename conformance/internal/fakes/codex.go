@@ -51,7 +51,15 @@ func codexUsage(used float64) obj {
 
 func (c *codexCLI) handle(m obj) {
 	method := str(m["method"])
-	logLine("codex", obj{"in": m, "prompt": method == "turn/start" || method == "thread/compact/start"})
+	why := ""
+	if method == "thread/resume" {
+		why = said("codex-cannot-resume")
+		if failsResume("codex") {
+			why = "failed to load thread history for thread "
+		}
+	}
+	// A process that can't resume gets no message, and is of interest too.
+	logLine("codex", obj{"in": m, "prompt": method == "turn/start" || method == "thread/compact/start" || why != ""})
 	id := m["id"]
 	reply := func(v any) { write(obj{"jsonrpc": "2.0", "id": id, "result": v}) }
 	switch method {
@@ -81,7 +89,7 @@ func (c *codexCLI) handle(m obj) {
 		reply(obj{"rateLimits": codexUsage(20)})
 	case "thread/start", "thread/resume":
 		if t := str(dig(m, "params", "threadId")); t != "" {
-			if why := said("codex-cannot-resume"); why != "" {
+			if why != "" {
 				write(obj{"jsonrpc": "2.0", "id": id, "error": obj{"code": -32600, "message": why + t}})
 				return
 			}

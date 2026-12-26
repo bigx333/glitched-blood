@@ -51,7 +51,8 @@ func (c *agyCLI) update(u obj) {
 
 func (c *agyCLI) handle(m obj) {
 	method := str(m["method"])
-	logLine("agy", obj{"in": m, "prompt": method == "session/prompt"})
+	fails := method == "session/load" && failsResume("agy")
+	logLine("agy", obj{"in": m, "prompt": method == "session/prompt" || fails})
 	id := m["id"]
 	reply := func(v any) { write(obj{"jsonrpc": "2.0", "id": id, "result": v}) }
 	switch method {
@@ -69,9 +70,22 @@ func (c *agyCLI) handle(m obj) {
 		c.session = "agy-session-1"
 		if _, err := os.Stat(root() + "/agy-forgets"); err == nil {
 			c.session = "agy-session-2"
+		} else if _, err := os.Stat(root() + "/new-ids"); err == nil {
+			// The next number, which counts only once it has a user's message:
+			// some sessions are opened to see what there is, or to predict.
+			for n := 1; ; n++ {
+				c.session = fmt.Sprintf("agy-session-%d", n)
+				if _, err := os.Stat(root() + "/fakelog/" + c.session + ".id"); err != nil {
+					break
+				}
+			}
 		}
 		reply(obj{"sessionId": c.session, "configOptions": c.options(), "availableCommands": list{obj{"name": "compact", "description": "Compact the session"}}})
 	case "session/load":
+		if fails {
+			write(obj{"jsonrpc": "2.0", "id": id, "error": obj{"code": -32000, "message": "Failed to load session " + str(dig(m, "params", "sessionId")) + ": language server did not start"}})
+			return
+		}
 		if _, err := os.Stat(root() + "/agy-forgets"); err == nil {
 			write(obj{"jsonrpc": "2.0", "id": id, "error": obj{"code": -32000, "message": "Failed to load session " + str(dig(m, "params", "sessionId")) + ": conversation not found"}})
 			return
@@ -103,6 +117,10 @@ func (c *agyCLI) handle(m obj) {
 		c.busy = true
 		n := c.turn
 		c.mu.Unlock()
+		side := strings.HasPrefix(promptText(dig(m, "params", "prompt")), "Predict the next message")
+		if _, err := os.Stat(root() + "/new-ids"); err == nil && !side {
+			_ = os.WriteFile(root()+"/fakelog/"+c.session+".id", nil, 0o644)
+		}
 		go func() {
 			reason, rpcErr := c.run(n, promptText(dig(m, "params", "prompt")))
 			c.mu.Lock()

@@ -753,20 +753,28 @@ func init() {
 	// After a restart an agent goes on with its old conversation. If its first
 	// turn then fails, that may have nothing to do with the conversation.
 	for _, p := range providers {
-		if p.id == "antigravity" {
-			continue // it says itself whether it could load the conversation
-		}
-		again := func(w *World, file, why string) {
+		// files go wrong with the first message after the restart alone.
+		again := func(w *World, files map[string]string) {
 			w.MustWrite("new-ids", "")
 			d := w.Daemon("data")
 			id := providerThread(d, p.id, p.model, "Goes on", nil).Str("id")
-			say(d, id, "Before")
+			talk := func(text string) {
+				say(d, id, text)
+				if d.Peek("thread.get", M{"id": id}).Get("status") == "idle" {
+					predicted(d, p.id, id) // not after a turn that failed
+				}
+			}
+			talk("Before")
 			d.Restart()
-			w.MustWrite(file, why)
-			say(d, id, "First after the restart")
+			for file, why := range files {
+				w.MustWrite(file, why)
+			}
+			talk("First after the restart")
 			d.Full().CallAs("first after the restart", "thread.get", M{"id": id})
-			w.Remove(file)
-			say(d, id, "Second after the restart")
+			for file := range files {
+				w.Remove(file)
+			}
+			talk("Second after the restart")
 			messages(d, id, "in the end")
 			d.Stop()
 			w.Record("driver", p.id+" protocol", w.FakeSessions(fakeOf[p.id]))
@@ -776,8 +784,21 @@ func init() {
 		if p.id == "codex" {
 			limit, unknown, cannot = "You've hit your usage limit.", "no rollout found for thread id ", "codex-cannot-resume"
 		}
-		add("bugs/334-resume-then-limit-"+p.id, func(w *World) { again(w, fakeOf[p.id]+"-limit", limit) })
-		add("bugs/334-unknown-conversation-"+p.id, func(w *World) { again(w, cannot, unknown) })
+		once := fakeOf[p.id] + "-fails-resume-1"
+		twice := fakeOf[p.id] + "-fails-resume-2"
+		add("bugs/334-cannot-resume-once-"+p.id, func(w *World) { again(w, map[string]string{once: ""}) })
+		add("bugs/334-cannot-resume-twice-"+p.id, func(w *World) { again(w, map[string]string{once: "", twice: ""}) })
+		if p.id == "antigravity" {
+			continue // bugs/62 has the conversation it doesn't know
+		}
+		add("bugs/334-resume-then-limit-"+p.id, func(w *World) { again(w, map[string]string{fakeOf[p.id] + "-limit": limit}) })
+		add("bugs/334-unknown-conversation-"+p.id, func(w *World) { again(w, map[string]string{cannot: unknown}) })
+		if p.id == "claude" {
+			dies := map[string]string{once: "", "claude-dies": "claude: fake crash"}
+			add("bugs/334-dies-once-claude", func(w *World) { again(w, dies) })
+			// The new conversation ends without a word, so the old one isn't given up.
+			add("bugs/334-new-one-is-silent-claude", func(w *World) { again(w, map[string]string{once: "", twice: "", "claude-limit": limit}) })
+		}
 	}
 
 	add("bugs/320-running-cost", func(w *World) {
