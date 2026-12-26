@@ -125,6 +125,42 @@ func init() {
 		far.WaitQuiet()
 	})
 
+	// What a thread on another host may do isn't always said by its own mode: it
+	// may have none, and then runs with that host's default, or one nobody knows.
+	addSlow("far/42-rights-not-plain", func(w *World) {
+		hub, far := w.Daemon("hub"), w.Daemon("far")
+		onHub, onFar := twoClones(w, hub, far)
+		id := pair(w, hub, far)
+		there := func(title string, more M) string {
+			for k, v := range (M{"hostId": id, "projectId": onFar.Str("id"), "title": title, "providerId": "claude", "modelId": "sonnet", "worktreeMode": "worktree"}) {
+				more[k] = v
+			}
+			return hub.Full().CallAs(title, "thread.create", more).Str("id")
+		}
+		plain, none, odd := there("Nothing said", M{}), there("No mode of its own", M{}), there("A mode nobody knows", M{})
+		low := there("Must ask too", M{"permissionMode": "supervised"})
+		far.Full().CallAs("a mode nobody knows", "thread.update", M{"id": odd, "permissionMode": "root"})
+		asks := providerThread(hub, "claude", "sonnet", "Must ask first", M{"projectId": onHub.Str("id"), "worktreeMode": "checkout", "permissionMode": "supervised"}).Str("id")
+		a := hub.AgentOf(asks, hub.Token(false))
+		// The port refuses all but the last, the original let them through. The first may do no more than the
+		// agent, but the hub can't see that host's default.
+		a.CallAs("no mode, where one must ask", "message.send", M{"threadId": plain, "text": "run a command"})
+		far.WaitQuiet()
+		far.Full().CallAs("everything is allowed on the far host", "settings.update", M{"patch": M{"defaultPermissions": "full_access"}})
+		for _, t := range [][2]string{{"no mode of its own", none}, {"a mode nobody knows", odd}} {
+			a.CallAs(t[0], "message.send", M{"threadId": t[1], "text": "run a command"})
+			far.WaitQuiet()
+			a.CallAs(t[0], "thread.notify", M{"threadId": t[1], "summary": "ping"})
+			far.WaitQuiet()
+			a.CallAs(t[0], "thread.update", M{"id": t[1], "title": "By agent"})
+		}
+		// Allowed by both: it may do no more than the agent.
+		a.CallAs("no more rights", "message.send", M{"threadId": low, "text": "you may"})
+		a.Close()
+		hub.WaitQuiet()
+		far.WaitQuiet()
+	})
+
 	// A subagent that works on another machine.
 	addSlow("subagents/far", func(w *World) {
 		hub, far := w.Daemon("hub"), w.Daemon("far")
