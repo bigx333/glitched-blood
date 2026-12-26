@@ -210,6 +210,19 @@ class App:
     def new_text(self): return self.one("New text", role="")
 
 
+# The fake Claude. While there is a file `busy`, a turn that hangs runs a command and a subagent that don't end, in place
+# of saying something.
+BUSY = """#!/bin/sh
+R=$(cd "$(dirname "$0")/.." && pwd -P)
+"$R/kept/claude" "$@" | awk -v f="$R/busy" '
+function tool(id, name, input) { printf "{\\"type\\":\\"assistant\\",%s,\\"message\\":{\\"id\\":\\"msg_busy\\",\\"role\\":\\"assistant\\",\\"content\\":[{\\"type\\":\\"tool_use\\",\\"id\\":\\"%s\\",\\"name\\":\\"%s\\",\\"input\\":{%s}}]}}\\n", s, id, name, input }
+/Working on it/ { if ((getline x < f) >= 0) { close(f); match($0, /"session_id":"[^"]*"/); s = substr($0, RSTART, RLENGTH)
+  tool("toolu_busy_1", "Bash", "\\"command\\":\\"npm test\\",\\"description\\":\\"Run the tests\\"")
+  tool("toolu_busy_2", "Task", "\\"description\\":\\"Look around\\",\\"prompt\\":\\"Look\\",\\"subagent_type\\":\\"general-purpose\\""); fflush(); next } }
+{ print; fflush() }'
+"""
+
+
 def ready(bundle):
     """Puts the bundle into the VM, unless it is there already."""
     me = subprocess.run(["/usr/bin/shasum", bundle + "/Contents/MacOS/nova"], capture_output=True, text=True, check=True).stdout[:40]

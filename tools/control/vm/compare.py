@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compares what two bundles cost in the VM: the CPU of the app, the daemon and the window server, and how evenly the
-display's picture changes, for a thread at rest, a thread whose agent works, scrolling in that, and Home in front.
+display's picture changes, for a thread at rest, one whose agent runs a command (spinners), one whose agent has begun to
+answer, scrolling in that, and Home in front.
 
     tools/control/vm/alone.sh tools/control/vm/compare.py OLD.app NEW.app --fakes FILE [--runs 4] [--seconds 15]
 
@@ -9,7 +10,7 @@ meets both. Run it with alone.sh: a build beside it would be measured too."""
 import json, os, statistics, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import vm as machine
-from vm import AREA, App, Missing, hand, ready, run, vm
+from vm import AREA, BUSY, App, Missing, hand, ready, run, vm
 from start import tool
 
 MEASURE = """import json, subprocess, sys, time
@@ -50,14 +51,23 @@ def one(a, seconds):
         if moves:
             for k, v in pace(6).items(): got[name, k] = v
 
+    run("mkdir -p kept; ln -sf $PWD/fakes kept/claude; rm bin/claude; cat > bin/claude; chmod +x bin/claude", stdin=BUSY)
     a.project()
     a.send("Lines: " + "a long line of words that wraps " * 60)
     a.one("Echo: Lines", role="", limit=15)
     time.sleep(6)  # The notification
     state("a thread at rest", moves=False)
+    run("touch busy")
+    a.send("[hang] Test it")
+    time.sleep(3)
+    state("an agent that runs a tool")
+    a.shot("runs")
+    a.click("Stop", exact=True)
+    time.sleep(2)
+    run("rm busy")
     a.send("[hang] Work on")
     a.one("Working on it", role="", limit=15)
-    state("a working agent")
+    state("an agent that has begun")
     wheel = "for i in 1 2 3 4 5; do ~/hand scroll 500 400 -400; ~/hand scroll 500 400 400; done"
     for k, v in pace(3, wheel).items(): got["scrolling beside it", k] = v
     a.shot("working")
@@ -105,6 +115,7 @@ def main():
     finally: subprocess.run([machine.ROOT + "/tools/vm.sh", "free", AREA])
     with open(pictures + "/numbers.json", "w") as f: json.dump({k: [{" | ".join(x): v for x, v in r.items()} for r in rs] for k, rs in seen.items()}, f, indent=1)
     print(f"\n{'':31}{'':29}{'old: median (each)':38}new: median (each)")
+    if not (seen["old"] or seen["new"]): print("no run went through"); return 1
     for key in (seen["old"] or seen["new"])[0]:
         cells = []
         for which in ("old", "new"):
