@@ -1176,6 +1176,43 @@ for i in range(int(sys.argv[2])): subprocess.run(["python3", "nvcall.py", sys.ar
 
 
 @part
+def quick_tabs(a):
+    """Tab, pressed quickly while the hub reports something, comes to the same control as pressed slowly, and that is in
+    view, also when it had been scrolled out of it."""
+    vm("put", AREA, machine.HERE + "/nvcall.py")
+    a.project()
+    run("cat > many.py", stdin="""import json, subprocess, sys
+for i in range(int(sys.argv[2])): subprocess.run(["python3", "nvcall.py", sys.argv[1], json.dumps({"title": f"{sys.argv[3]} {i:02}", **({"providerId": "claude", "modelId": "sonnet"} if sys.argv[1] == "thread.create" else {})})], stdout=subprocess.DEVNULL)
+""")
+    run("python3 many.py thread.create 40 Row")
+    a.click("Threads", exact=True, where=lambda n: n.x < 220)
+    a.shows("41 threads", limit=15)
+    first = a.one("Row 39", "Button", where=lambda n: n.x > 220)
+    x, y, w, h = a.box()
+
+    def tabs(n, quickly, busy=False):
+        """From the search field, with the list at its start."""
+        hand("scroll", 800, 500, -6000)
+        a.click(a.one("Search threads by title", role=""))
+        time.sleep(0.4)
+        if busy: run("nohup python3 many.py issue.create 12 Beside > /dev/null 2>&1 < /dev/null &"); time.sleep(0.3)
+        # Three within a frame are as many as a held key brings when a frame is late. A long list knows only the rows it
+        # draws, so dozens within one frame would run out of it.
+        run(f"for i in $(seq {n // 3}); do ~/hand key Tab & ~/hand key Tab & ~/hand key Tab & wait; done" if quickly else f"for i in $(seq {n}); do ~/hand key Tab; done")
+        time.sleep(0.8)
+        return a.focused()
+
+    for n in (45, 69):
+        want = tabs(n, False)
+        a.say(f"{n} Tabs, slowly, come to {want}")
+        if not a.check(f"{n} Tabs, slowly: what has the focus was out of view and is in it now", want and first.y < want.y + want.h <= y + h and want.name != first.name, want): continue
+        for turn in range(5):
+            got = tabs(n, True, busy=True)
+            a.check(f"{n} Tabs, quickly ({turn + 1}): the same control, in view", got and (got.role, got.name) == (want.role, want.name) and first.y - 45 < got.y and got.y + got.h <= y + h, f"{got} instead of {want}")
+            a.check(f"{n} Tabs, quickly ({turn + 1}): the list stands as after slow ones", got and abs(got.y - want.y) <= 1, f"{got} instead of {want}")
+
+
+@part
 def every_day(a):
     """A permission, an edit, files, a pull request, Settings and quitting."""
     a.project()
