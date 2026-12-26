@@ -112,6 +112,7 @@ bool ui_metal_set_options(UiMetal *m, uint32_t bits) {
         if (!encoded && !open_ui_pipelines(m, diag, sizeof(diag))) return false;
         m->encoded = encoded;
         // Frames in flight keep the textures they use.
+        m->held = nil;
         m->offscreen_tex = nil;
         m->blur_tex_a = nil;
         m->blur_tex_b = nil;

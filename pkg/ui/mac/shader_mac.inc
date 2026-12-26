@@ -496,6 +496,11 @@ static void shader_draw(UiMetal *m, id<MTLRenderCommandEncoder> enc, const Image
     const UiShaderPass *ps = &lane->passes[ri][rec->first + rec->passes - 1u];
     id<MTLRenderPipelineState> pso = shader_program(m, ps->program, false);
     if (!pso) return;
+    // A held picture that is gone takes with it what was made of it (held_mac.inc).
+    if (!m->held) {
+        for (uint32_t i = 0; i < rec->passes; i++)
+            for (uint32_t k = 0; k < 4u; k++) if (lane->passes[ri][rec->first + i].image[k] == (0x20000000u | (UI_MAX_EXTERNAL + 1u))) return;
+    }
     UiShaderUniforms d = {
         .rect = in->rect, .clip = in->clip, .viewport = u->viewport_pt,
         .scale = u->scale, .time = rec->time, .alpha = (float)in->tint[3],

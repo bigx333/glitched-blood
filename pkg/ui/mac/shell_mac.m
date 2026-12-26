@@ -3902,6 +3902,36 @@ uint64_t blood_ui_evict_icon(uint64_t host, const uint8_t *key, uint64_t key_len
     return n;
 }
 
+// The picture held for app shaders (held_mac.inc). Hosted pages lie between the window's two layers.
+uint64_t blood_ui_hold_picture(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->metal) return 0;
+    float pages[8][4];
+    uint32_t n = 0;
+    if (!s->headless) {
+        if (![NSThread isMainThread] || !s->window.isVisible || s->window.isMiniaturized) return 0;
+        for (NSView *v in s->metal_view.superview.subviews) {
+            if (n == 8u || v.isHidden || ![v respondsToSelector:@selector(uiSurfaceOverlay)]) continue;
+            NSRect r = [v convertRect:v.bounds toView:s->metal_view];
+            if (!s->metal_view.isFlipped) r.origin.y = s->metal_view.bounds.size.height - NSMaxY(r);
+            if (NSIsEmptyRect(r)) continue;
+            memcpy(pages[n++], (float[4]){ (float)r.origin.x, (float)r.origin.y, (float)r.size.width, (float)r.size.height }, sizeof(pages[0]));
+        }
+    }
+    return ui_metal_hold(s->metal, pages[0], n) ? 1u : 0u;
+}
+
+uint64_t blood_ui_drop_held(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (s) ui_metal_drop_held(s->metal);
+    return s ? 1u : 0u;
+}
+
+uint64_t blood_ui_has_held(uint64_t host) {
+    BORROW_SHELL(s, host);
+    return s && ui_metal_has_held(s->metal) ? 1u : 0u;
+}
+
 uint64_t blood_ui_screenshot(uint64_t host, const uint8_t *path, uint64_t path_len) {
     BORROW_SHELL(s, host);
     if (!s || !s->metal || !path || path_len == 0 || path_len >= 4096u) return 0;

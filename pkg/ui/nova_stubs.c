@@ -12,6 +12,10 @@ uint64_t blood_ui_shader_set(uint64_t slot, const uint8_t *msl, uint64_t len, ui
     return 1u + n;
 }
 
+uint64_t blood_ui_hold_picture(uint64_t host) { (void)host; return 0; }
+uint64_t blood_ui_drop_held(uint64_t host) { (void)host; return 0; }
+uint64_t blood_ui_has_held(uint64_t host) { (void)host; return 0; }
+
 uint64_t blood_ui_set_face_smoothing(uint64_t face, uint64_t on) { (void)face; (void)on; return 0; }
 uint64_t blood_ui_set_render_options(uint64_t host, uint64_t bits) {
     (void)host; (void)bits;

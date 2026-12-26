@@ -474,6 +474,11 @@ struct UiMetal {
     // externals[slot - 1], retained the same way; ext_premul says its texels are premultiplied.
     id<MTLTexture>             externals[UI_MAX_EXTERNAL];
     bool                       ext_premul[UI_MAX_EXTERNAL];
+    // What the window showed at frame held_frame, if an app holds it (held_mac.inc).
+    id<MTLTexture>             held;
+    uint32_t                   held_frame;
+    uint32_t                   held_page_n; // Set while that picture is drawn.
+    float                      held_pages[8][4];
     uint32_t                   ring_ix;
     uint32_t                   encode_ri;
     bool                       encode_pending;
@@ -5465,6 +5470,7 @@ void ui_metal_resize(UiMetal *m, uint32_t width_pt, uint32_t height_pt, float sc
     m->height_pt = height_pt;
     atomic_store(&m->offscreen_fresh, false);
     m->last_frame.valid = false;
+    m->held = nil;
     m->offscreen_tex = nil;
     m->blur_tex_a = nil;
     m->blur_tex_b = nil;
@@ -5488,6 +5494,7 @@ static id<MTLTexture> image_texture(UiMetal *m, uint32_t img, uint32_t *premul) 
     *premul = 0u;
     if ((img & UI_IMAGE_EXTERNAL) != 0u) {
         uint32_t slot = img & ~UI_IMAGE_EXTERNAL;
+        if (slot == UI_MAX_EXTERNAL + 1u) { *premul = 1u; return m->held; }
         if (slot < 1 || slot > UI_MAX_EXTERNAL) return nil;
         *premul = m->ext_premul[slot - 1] ? 1u : 0u;
         return m->externals[slot - 1];
@@ -5705,6 +5712,9 @@ static inline void bind_target_px(id<MTLRenderCommandEncoder> enc, id<MTLTexture
     turn_bind(enc, NULL);
 }
 
+static inline uint64_t metal_frame_wait_ns(const UiMetal *m);
+#include "held_mac.inc"
+
 static bool encode_frame_passes(
     UiMetal *m,
     id<MTLCommandBuffer> cb,
@@ -5790,6 +5800,7 @@ static bool encode_frame_passes(
             }
         }
     }
+    held_open_pages(m, enc, psos.state[PIPE_QUAD], m->slots[ri].clips.buffer, &u);
     if (split_overlay) {
         [enc endEncoding];
         enc = nil;
@@ -7175,6 +7186,7 @@ void ui_metal_destroy(UiMetal *m) {
     m->blur_tex_a = nil;
     m->blur_tex_b = nil;
     for (uint32_t i = 0; i < UI_MAX_EXTERNAL; i++) m->externals[i] = nil;
+    m->held = nil;
     m->overlay_layer = nil;
     m->overlay_dirty = false;
     m->overlay_allocated = false;

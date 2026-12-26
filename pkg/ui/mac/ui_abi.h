@@ -65,6 +65,9 @@ uint64_t blood_ui_always_show_bars(void);
 int32_t  blood_ui_app_event_fd(void);
 uint64_t blood_ui_app_event_next(uint8_t *out, uint64_t cap);
 // App shaders (mac/shader_mac.inc): 0, or 1 plus the length of the message in `err`.
+uint64_t blood_ui_hold_picture(uint64_t host);
+uint64_t blood_ui_drop_held(uint64_t host);
+uint64_t blood_ui_has_held(uint64_t host);
 uint64_t blood_ui_shader_set(uint64_t slot, const uint8_t *msl, uint64_t len, uint8_t *err, uint64_t cap);
 
 // Native macOS accessibility adapter internal C interface (a11y_mac.m -> shell_mac.m).
@@ -151,6 +154,9 @@ uint64_t ui_metal_dropped_quads(UiMetal *m);
 bool     ui_metal_trace_enabled(const UiMetal *m);
 void     ui_metal_trace_sync_tx(UiMetal *m, uint32_t reason_mask, bool flushed, uint64_t flush_ns);
 bool     ui_metal_save_png(UiMetal *m, const char *path);
+bool     ui_metal_hold(UiMetal *m, const float *pages, uint32_t n); // held_mac.inc
+void     ui_metal_drop_held(UiMetal *m);
+bool     ui_metal_has_held(const UiMetal *m);
 bool     ui_metal_screenshot(UiMetal *m, const char *path);
 uint64_t ui_metal_read_pixels(UiMetal *m, uint8_t *dst, uint64_t dst_cap);
 void     ui_metal_destroy(UiMetal *m);

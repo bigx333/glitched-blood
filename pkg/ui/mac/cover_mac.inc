@@ -39,6 +39,7 @@ static void cover_changed(MacShell *s, bool covered) {
     if (s->headless || covered == s->covered) return;
     s->covered = covered;
     ui_metal_set_covered(s->metal, covered);
+    if (covered) ui_metal_drop_held(s->metal); // Nobody sees the transition it's for.
     set_display_link_active(s, s->wants_ticks);
     if (!covered) on_icon_ready(s); // Repaints, whatever became of the last frames.
 }

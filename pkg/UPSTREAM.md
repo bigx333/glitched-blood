@@ -302,6 +302,14 @@ An overlay takes the focus with `cmds.focus`, and the caret with it: a `View.fie
 - `menu_perform_key` in `ui/mac/edit_mac.inc`: a chord is offered to the menu bar without its Services, since another program's service took the app's shortcut otherwise (the first press of Shift Command Y).
 - `resize_begin` in `ui/mac/resize_mac.inc` also takes over a resize that AppKit starts with the first drag, as macOS 14 does.
 
+### ui: a transition of the whole window
+
+- New: `ui/held.blood`, `ui/held_tests.blood`, `ui/mac/held_mac.inc`, `ui/mac_held_tests.blood`. `Window.hold_picture` draws the last frame once more (`UiLastFrame`, as a screenshot does) into a texture that stays on the GPU, and gives it to shaders as an image, whose ID is external slot 65, one past an app's own. It goes to the queue before the next frame, so nothing waits. A drawable needn't be read, and the layers stay `framebufferOnly`.
+- It goes by itself when the window changes its size or scale, or nobody sees it (`ui_metal_resize`, `ui_metal_set_options`, `cover_changed`). A shader that reads it then draws nothing (`shader_draw` in `ui/mac/shader_mac.inc`).
+- Hosted pages are views between the window's two layers and not in the picture: `held_open_pages` clears it where they lie, before the overlays are drawn, so that a page shows through as it is. It changes its look when it is told to, not with the transition.
+- `View.curtain`: a shader over the whole window, drawn after everything else (`emit_curtain`). It is no node but a field of `Decl`, so the pointer, the focus and screen readers don't notice it. It counts as drifting, but not for `Scene.only_drifts`: it has the display's own rate.
+- Hook: `encode_frame_passes`, `image_texture`, `ui_metal_resize`, `ui_metal_destroy` and three fields in `ui/mac/metal_mac.m`; `Decl.curtain` and `Decl.drifting` in `ui/slab/slab.blood`; `encode_gpu` and its room for images in `ui/gpu/encode.blood`; three counters in `ShellCore`; the calls in `ui/shader.blood`, `ui/mac/shell_mac.m` and `ui/nova_stubs.c`, where other hosts say there is none.
+
 ### ui: 60 pictures a second for what only spins
 
 - New: `ui/app/pace.blood`, `ui/app/pace_tests.blood`. While nothing moves but strokes with a `Drift` and shaders on the window's clock (`Scene.only_drifts` in `ui/step.blood`), a frame carries `PRESENT_STEADY`. It doesn't for 0.2 s after a wheel, a key, a press or a drag, nor while anything springs, scrolls or fades: then the display's own rate stays.
