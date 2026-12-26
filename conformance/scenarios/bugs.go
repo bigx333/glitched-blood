@@ -620,7 +620,7 @@ func init() {
 			answer(w, d, asks, card)
 			finish().Loose("message")
 			// What reached the higher thread: once after an allow, nothing after a deny or a stop.
-			settle(d, higher)
+			d.WaitQuiet(asks) // which is held at the gate
 			messages(d, higher, "the higher thread in the end")
 			openGate(w, "ask")
 			settle(d, asks)
@@ -669,7 +669,7 @@ func init() {
 		a.CallAs("the agent sends it itself now", "message.send", M{"threadId": higher, "text": "Please deploy the build", "mayAskUser": true})
 		finish().Loose("message")
 		d.Full().CallAs("the card is gone", "request.resolve", M{"id": card, "resolution": M{"decision": "allow"}})
-		settle(d, higher)
+		d.WaitQuiet(asks) // which is held at the gate
 		messages(d, higher, "the higher thread, once only")
 		openGate(w, "ask")
 		settle(d, asks)
