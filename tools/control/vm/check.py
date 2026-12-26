@@ -9,7 +9,7 @@ anew with an empty home. A `WRONG` has a picture; look at it before you believe 
 import json, os, re, shlex, subprocess, sys, time, traceback
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from vm import AREA, DIR, App, Missing, hand, ready, run, vm
-import start
+import start, themes
 import vm as machine
 
 PARTS = {}
@@ -1418,7 +1418,7 @@ def alerts(a):
     a.click("Stop", exact=True)
 
 
-for f in start.PARTS: part(f)
+for f in start.PARTS + themes.PARTS: part(f)
 
 
 def enough_memory():
@@ -1457,7 +1457,7 @@ def main():
                 a.start()
                 PARTS[name](a)
             except Missing as e:
-                where = [f for f in traceback.extract_tb(e.__traceback__) if f.filename.endswith("check.py")][-1]
+                where = [f for f in traceback.extract_tb(e.__traceback__) if f.filename.startswith(machine.HERE)][-1]
                 if not a.alive(): a.say("THE APP HAS ENDED: " + (run("grep -A12 -m1 'trap\\|panic' app.log") or run("tail -5 app.log")).strip()[:1500])
                 a.check(f"line {where.lineno}, {where.line}", False, e)
             restless = a.restless()

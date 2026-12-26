@@ -187,6 +187,18 @@ class App:
         self.send(text)
         if answer: return self.shows("Echo: " + text, limit=10)
 
+    def theme(self, name):
+        """Chooses a theme in Settings > Appearance."""
+        self.themes()
+        n = self.one(name, "Button", exact=True)
+        self.click((n.x + 30, n.y + 60))
+
+    def themes(self):
+        if any(n.name == "Glitched Dark" and n.role == "AXButton" for n in self.tree()): return
+        if not self.find("Back to Workspace"): self.click("Settings (")
+        self.click("Appearance", exact=True)
+        time.sleep(0.8)
+
     def project(self):
         """The sample project, and a thread in it."""
         self.click("Add a project")
