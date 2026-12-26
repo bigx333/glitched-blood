@@ -1059,6 +1059,8 @@ def card_title(a):
     a.shot("card-small")
     a.click("Deny", exact=True)
     a.until("Deny takes it away", lambda: not call("request.list", threadId=asks, status="pending").get("requests"))
+    said = run("python3 nvcall.py request.create " + shlex.quote(json.dumps({"threadId": asks, "kind": "permission", "title": "demo", "toolName": "cross_thread_send"})))
+    a.check("nobody else gets a card under the internal name", "is a reserved request name" in said and not call("request.list", threadId=asks, status="pending").get("requests"), said[:200])
     run("touch gates/t")
 
 
