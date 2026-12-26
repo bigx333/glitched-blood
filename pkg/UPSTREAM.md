@@ -253,7 +253,7 @@ An overlay takes the focus with `cmds.focus`, and the caret with it: a `View.fie
 
 ### ui: Tab goes to what is scrolled out of view
 
-- New: `ui/tab_reveal.blood`, `ui/tab_reveal_tests.blood`. Tab stops at every declared control that a `View.scroll`, a list or a box with `View.scrolled` clips, and those bring it into view. Upstream stops only at what shows, and scrolls nothing. A focus that shows no more goes on from its place, where upstream starts over.
+- New: `ui/tab_reveal.blood`, `ui/tab_reveal_tests.blood`. Tab stops at every declared control that a `View.scroll`, a list or a box with `View.scrolled` clips, and those bring it into view. Upstream stops only at what shows, and scrolls nothing. A focus that shows no more goes on from its place, where upstream starts over. That holds before the frame of a message or of the last key, too: `moved_since` says how far what scrolls has moved since the frame that shows.
 - Hook: `own_key` and `next_reveal` in `ui/step.blood`, `Ephemera.reveals` in `ui/routing/ephemera.blood`; `scrolled_of`, `is_disabled_node` and `laid_scroll_range` are no longer private.
 
 ### ui: radio groups
