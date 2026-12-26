@@ -66,9 +66,12 @@ def change(a, name, how, longest):
     a.themes()
     card = a.one("Vampire", "Button", exact=True)
     mark = (card.x + card.w - 70, card.y + card.h - 24, 60, 14)  # "Active", while it is
-    got = watch(a, how.replace(" ", "-"), lambda: a.theme(name), a.at + [mark])
+    pine = a.one("Forest Pine", "Button", exact=True)
+    reset = (pine.x + pine.w - 115, pine.y - 56, 95, 14)  # "Reset to default", which every theme has but the default ones
+    got = watch(a, how.replace(" ", "-"), lambda: a.theme(name), a.at + [mark, reset])
     a.check(f"{how}: the Dock's icon changes once", not back(got, 0), f"back to the old one {back(got, 0)} ms after it began to change")
     if name != "Vampire": a.check(f"{how}: the old look doesn't come back once it's gone", not back(got, 4), f"back {back(got, 4)} ms after it was gone")
+    a.check(f"{how}: the new state doesn't show before the front", not back(got, 5), f"it did, and the old one was back {back(got, 5)} ms later")
     t = {p: turned(got, i) for i, p in enumerate(PLACES)}
     if not a.check(f"{how}: Dock, sidebar and corner change", all(t.values()), t): return got[-1][1], t
     window = [t[p] for p in ("sidebar", "corner")]
@@ -145,8 +148,9 @@ def vampire(a):
     seen = logo(a)
     a.check("Glitched Dark: the logo is as before", near(seen, dark, 3), f"{seen} instead of {dark}")
     a.shot("dark-again")
-    a.theme("Vampire")
-    time.sleep(2)
+    now, _ = change(a, "Vampire", "from Glitched Dark into Vampire", 1400)
+    a.check("from Glitched Dark into Vampire: the Dock's icon is red", red(now[0]), now)
+    time.sleep(1)
     now, _ = change(a, "Glitched Light", "out to Glitched Light", 1000)
     a.check("Glitched Light: the window and the Dock's icon are as before", all(near(p, q, 3) for p, q in zip(now[:3], light)), f"{now} instead of {light}")
     seen = logo(a)
