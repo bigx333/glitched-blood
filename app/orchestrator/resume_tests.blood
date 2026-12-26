@@ -1,0 +1,417 @@
+/// What happens when a thread's conversation can't be resumed (bug 334 of the original; the rule is at [[Attempt]]),
+/// against the mock provider, whose turns wait for the case.
+namespace nova.orchestrator
+
+priv const KILLED: str = "signal: killed"
+priv const DAMAGED: str = "failed to load thread history for thread 5f"
+priv const UNKNOWN: str = "no rollout found for thread id 5f"
+
+priv fn resume_case(c: Core, name: str) -> bool needs { Deps, Stage } fails { nova.store.Error } {
+    match name {
+        "resume: dies once" => case_dies_once(c)?,
+        "resume: dies twice" => case_dies_twice(c)?,
+        "resume: the new one is silent" => case_new_is_silent(c)?,
+        "resume: the start is refused" => case_refused(c, "start")?,
+        "resume: the turn is refused" => case_refused(c, "turn")?,
+        "resume: the CLI can't read it" => case_unreadable(c)?,
+        "resume: a stop meanwhile" => case_stop_meanwhile(c)?,
+        "resume: an older conversation" => case_older(c)?,
+        "resume: gone before the turn" => case_gone_first(c)?,
+        "resume: interrupted meanwhile" => case_other_meanwhile(c, false)?,
+        "resume: edited meanwhile" => case_other_meanwhile(c, true)?,
+        "resume: a late name" => case_late_name(c)?,
+        "resume: a late stop" => case_late_stop(c)?,
+        "resume: stopped and refused" => case_stop_refused(c)?,
+        "resume: stopped before the new one" => case_stop_before_new(c)?,
+        "resume: no start after a stop" => case_no_start_after(c, false)?,
+        "resume: no start at the end" => case_no_start_after(c, true)?,
+        _ => return false,
+    }
+    true
+}
+
+/// A thread with a conversation called `first`, whose process is gone.
+priv struct Old { id: str, first: str }
+
+priv fn old_thread(c: Core) -> Old needs { Deps } fails { nova.store.Error } {
+    let t = mock_thread("Resumes")?
+    let sent = send_message(c, "", say(t.id, "Start", ""))?
+    let .Some(run) = sent.run else { fail other("no run") }
+    until("the first turn runs", { => at_work(c, run.id).is_some() })?
+    let .Some(s) = at_work(c, run.id) else { fail other("no session") }
+    feed(c, s, text("m", "Said before"))
+    feed(c, s, turn_end())
+    until("the first turn is over", { => is_over(c, run) })?
+    let first = nova.store.get_run(s.run_id)?.provider_session_id
+    stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: s.id.clone(), teardown: true })?
+    until("the session is gone", { => session_now(c, s.sid) is .None })?
+    Old { id: s.id.clone(), first }
+}
+
+priv fn send_on(c: Core, o: Old, words: str) -> str needs { Deps } fails { nova.store.Error } {
+    let sent = send_message(c, "", say(o.id, words, ""))?
+    let .Some(run) = sent.run else { fail other("no run") }
+    run.id
+}
+
+/// The conversations that the thread's sessions were to resume, after its first session.
+priv fn asked_for(o: Old) -> Vec<str> needs { Stage } {
+    let out: Vec<str> = [if r.provider_session_id == o.first { "old" } else if r.provider_session_id.is_empty() { "new" } else { "another" } for r in Stage.requests() if r.thread_id == o.id]
+    let _ = try out.remove(0)
+    out
+}
+
+/// The session that has the run's turn.
+priv fn at_work(c: Core, run: str) -> Option<Scene> needs { nova.provider.Providers } {
+    let all = c.state.with { mut st => [Scene { id: s.thread_id.clone(), run_id: run.clone(), sid: s.id, session: s.session } for s in st.sessions if s.run_id == run && !s.detached] }
+    for s in all { if has_turn(s.session) { return .Some(s.clone()) } }
+    .None
+}
+
+/// Waits until the turn runs on the session after so many starts.
+priv fn on_session(c: Core, o: Old, run: str, starts: u64) -> Scene needs { Deps, Stage } fails { nova.store.Error } {
+    until("start $starts has the turn", { => asked_for(o).len() == starts && at_work(c, run).is_some() })?
+    let .Some(s) = at_work(c, run) else { fail other("no session") }
+    s
+}
+
+priv fn has_turn(s: nova.provider.Session) -> bool needs { nova.provider.Providers } { nova.provider.Providers.mock_sessions().any({ l => l.session == s && l.turns.len() == 1 }) }
+
+/// The process ends before its first output.
+priv fn die(c: Core, s: Scene, why: str) needs { Deps } {
+    feed(c, s, .Error(nova.provider.ErrorEvent { code: "process_exited", message: why.clone(), fatal: true }))
+    nova.provider.Providers.close(s.session)
+}
+
+priv fn name_in(run: str) -> str needs { Deps } { match (try nova.store.get_run(run)) { .Ok(r) => r.provider_session_id.clone(), .Err(_) => "gone" } }
+
+/// The run goes on, with its one message.
+priv fn finish(c: Core, s: Scene, words: str) needs { Deps } fails { nova.store.Error } {
+    feed(c, s, text("m", "Here"))
+    feed(c, s, turn_end())
+    until("the run is over", { => run_status(s.run_id) == .Completed })?
+    assert count_user_messages(s.id, words) == 1
+}
+
+priv fn case_dies_once(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let o = old_thread(c)?
+    let run = send_on(c, o, "Go on")?
+    die(c, on_session(c, o, run, 1)?, KILLED)
+    let again = on_session(c, o, run, 2)?
+    assert asked_for(o) == ["old", "old"]
+    finish(c, again, "Go on")?
+    assert name_in(run) == o.first && !is_stale(c, o.id, "mock", o.first)
+}
+
+/// Kills the old conversation's process twice, and gives the new one's.
+priv fn replaced(c: Core, o: Old, run: str) -> Scene needs { Deps, Stage } fails { nova.store.Error } {
+    die(c, on_session(c, o, run, 1)?, KILLED)
+    die(c, on_session(c, o, run, 2)?, KILLED)
+    let new = on_session(c, o, run, 3)?
+    assert asked_for(o) == ["old", "old", "new"]
+    new
+}
+
+priv fn case_dies_twice(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let o = old_thread(c)?
+    let run = send_on(c, o, "Go on")?
+    let new = replaced(c, o, run)?
+    // It's told what was said, and the old one isn't given up before it has answered.
+    assert turns_sent().any({ t => t.contains("Said before") && t.ends_with("Go on") })
+    assert name_in(run) == o.first && !is_stale(c, o.id, "mock", o.first) && resumable_session(c, o.id, "mock") == o.first
+    feed(c, new, text("m", "Here"))
+    let .Some(s) = session_now(c, new.sid) else { fail other("no session") }
+    assert is_stale(c, o.id, "mock", o.first) && name_in(run) == s.provider_session_id && resumable_session(c, o.id, "mock") == s.provider_session_id
+    finish(c, new, "Go on")?
+    // The next turn goes on with it.
+    stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: o.id.clone(), teardown: true })?
+    until("the session is gone", { => session_now(c, new.sid) is .None })?
+    let next = send_on(c, o, "And then?")?
+    until("the next turn runs", { => at_work(c, next).is_some() })?
+    let asked = Stage.requests()
+    assert asked.len() == 5 && asked[4].provider_session_id == s.provider_session_id
+}
+
+/// The new conversation fails as well, before it has said anything: the next message tries the old one first.
+priv fn case_new_is_silent(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let o = old_thread(c)?
+    let run = send_on(c, o, "Go on")?
+    let new = replaced(c, o, run)?
+    feed(c, new, .TurnCompleted(nova.provider.TurnCompleted { outcome: "error", error: "Not logged in" }))
+    until("the run has failed", { => run_status(run) == .Failed })?
+    assert !is_stale(c, o.id, "mock", o.first) && resumable_session(c, o.id, "mock") == o.first
+    let next = send_on(c, o, "Once more")?
+    let back = on_session(c, o, next, 4)?
+    assert asked_for(o) == ["old", "old", "new", "old"]
+    finish(c, back, "Once more")?
+    // Its process ends without a word.
+    stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: o.id.clone(), teardown: true })?
+    until("the session is gone", { => session_now(c, back.sid) is .None })?
+    let third = send_on(c, o, "Third")?
+    die(c, on_session(c, o, third, 5)?, KILLED)
+    die(c, on_session(c, o, third, 6)?, KILLED)
+    let silent = on_session(c, o, third, 7)?
+    die(c, silent, KILLED)
+    until("the run has ended", { => run_status(third) != .Running })?
+    assert Stage.requests().len() == 8 && resumable_session(c, o.id, "mock") == o.first
+    // Nothing stored leads to a silent one, so it's the same after a restart.
+    assert runs(o.id).all({ r => r.provider_session_id == o.first })
+}
+
+/// The agent refuses to resume the conversation, or its first turn.
+priv fn case_refused(c: Core, seam: str) needs { Deps, Stage } fails { nova.store.Error } {
+    let plans: Vec<(Vec<str>, Vec<str>)> = [([DAMAGED], ["old", "old"]), ([DAMAGED, DAMAGED], ["old", "old", "new"]), ([UNKNOWN], ["old", "new"]), ([DAMAGED, UNKNOWN], ["old", "old", "new"])]
+    for (words, want) in plans {
+        let o = old_thread(c)?
+        for w in words { Stage.refuse(seam, w) }
+        let run = send_on(c, o, "Go on")?
+        until("the turn runs", { => at_work(c, run).is_some() })?
+        let got = asked_for(o)
+        if got != want { fail other("$seam, ${std.text.join(words, " + ")}: ${std.text.join(got, ", ")}") }
+        let .Some(s) = at_work(c, run) else { fail other("no session") }
+        assert is_stale(c, o.id, "mock", o.first) == words.contains(UNKNOWN)
+        finish(c, s, "Go on")?
+        assert is_stale(c, o.id, "mock", o.first) == want.contains("new")
+    }
+}
+
+/// Claude Code says it in the turn's result, and stays.
+priv fn case_unreadable(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let o = old_thread(c)?
+    let run = send_on(c, o, "Go on")?
+    let s = on_session(c, o, run, 1)?
+    feed(c, s, .TurnCompleted(nova.provider.TurnCompleted { outcome: "error", error: "Failed to resume session: Unexpected end of JSON input" }))
+    let again = on_session(c, o, run, 2)?
+    assert asked_for(o) == ["old", "old"]
+    finish(c, again, "Go on")?
+}
+
+/// The user stops the thread while its turn has no session.
+priv fn case_stop_meanwhile(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let o = old_thread(c)?
+    let run = send_on(c, o, "Go on")?
+    let s = on_session(c, o, run, 1)?
+    Stage.shut("start")
+    die(c, s, KILLED)
+    until("the second start waits", { => Stage.is_reached("start") })?
+    stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: o.id.clone() })?
+    Stage.open("start")
+    until("the run is over", { => run_status(run) == .Interrupted })?
+    pause(50)
+    let t = nova.store.get_thread(o.id)?
+    assert t.status == .Idle && t.active_run_id.is_empty() && !has_active_run(c, o.id) && turns_sent().is_empty() && Stage.requests().len() == 3
+    assert !is_stale(c, o.id, "mock", o.first)
+    until("its end is announced", { => Stage.ends(run).len() == 1 })?
+}
+
+/// The user stops the thread, or the daemon ends, while the agent refuses the conversation: it isn't asked again.
+priv fn case_no_start_after(c: Core, closes: bool) needs { Deps, Stage } fails { nova.store.Error } {
+    let o = old_thread(c)?
+    for _ in 0..3 { Stage.refuse("start", DAMAGED) }
+    Stage.shut("start")
+    let _ = send_on(c, o, "Go on")?
+    until("the start waits", { => Stage.is_reached("start") })?
+    if closes { c.state.with { mut st => st.closed = true } } else { stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: o.id.clone() })? }
+    Stage.open("start")
+    pause(200)
+    assert asked_for(o) == ["old"] && !is_stale(c, o.id, "mock", o.first)
+}
+
+/// The thread has had two conversations, and the agent doesn't know the later one: the earlier one knows nothing of
+/// what was said since.
+priv fn case_older(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let o = old_thread(c)?
+    let run = send_on(c, o, "Go on")?
+    let new = replaced(c, o, run)?
+    finish(c, new, "Go on")?
+    end_process(c, o, new.sid)?
+    // As after a restart of the daemon.
+    c.state.with { mut st => st.stale = Set.new() }
+    Stage.refuse("start", UNKNOWN)
+    Stage.make_fail("start", 0, 1)
+    let next = send_on(c, o, "And then?")?
+    until("the run has failed", { => run_status(next) == .Failed })?
+    // Nor does the next message go to the earlier one.
+    let last = send_on(c, o, "Hello?")?
+    finish(c, on_session(c, o, last, 6)?, "Hello?")?
+    assert asked_for(o) == ["old", "old", "new", "another", "new", "new"]
+}
+
+priv fn end_process(c: Core, o: Old, sid: u64) needs { Deps } fails { nova.store.Error } {
+    stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: o.id.clone(), teardown: true })?
+    until("the session is gone", { => session_now(c, sid) is .None })?
+}
+
+/// The process ends after it has started, and before it's given the turn.
+priv fn case_gone_first(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let o = old_thread(c)?
+    Stage.shut("start")
+    let run = send_on(c, o, "Go on")?
+    until("the start waits", { => Stage.is_reached("start") })?
+    // The turn can't be given while the thread's lock is held.
+    let slot = hold(c, o.id)
+    let ended = c.threads[slot].with { mut _held =>
+        Stage.open("start")
+        let begun = try until("the session is there", { => lists(c, o.id) })
+        for l in nova.provider.Providers.mock_sessions() { nova.provider.Providers.close(l.session) }
+        let gone = try until("the session is gone", { => !lists(c, o.id) })
+        begun is .Ok(_) && gone is .Ok(_)
+    }
+    unhold(c, slot)
+    assert ended
+    let again = on_session(c, o, run, 2)?
+    assert asked_for(o) == ["old", "old"]
+    finish(c, again, "Go on")?
+}
+
+priv fn lists(c: Core, id: str) -> bool { c.state.with { mut st => st.sessions.any({ x => x.thread_id == id }) } }
+
+/// While the turn has no session, the user sends another message that interrupts it, or changes the one that they
+/// have sent. Only the new one goes out.
+priv fn case_other_meanwhile(c: Core, edits: bool) needs { Deps, Stage } fails { nova.store.Error } {
+    let o = old_thread(c)?
+    let run = send_on(c, o, "Go on")?
+    let s = on_session(c, o, run, 1)?
+    Stage.shut("start")
+    die(c, s, KILLED)
+    until("the second start waits", { => Stage.is_reached("start") })?
+    let words = "Something else"
+    let sent = if edits {
+        let mine = [m.clone() for m in messages(o.id) if m.role == .User]
+        edit_message(c, "", nova.protocol.MessageEditParams { thread_id: o.id.clone(), message_id: mine[mine.len() - 1].id.clone(), text: words.clone() })?.run
+    } else { send_message(c, "", say(o.id, words, "interrupt"))?.run }
+    let .Some(next) = sent else { fail other("no run") }
+    Stage.open("start")
+    until("the new turn runs", { => at_work(c, next.id).is_some() })?
+    until("the old run is over", { => run_status(run) == .Interrupted })?
+    until("one process is left", { => c.state.with({ mut st => st.sessions.len() }) == 1 })?
+    let t = nova.store.get_thread(o.id)?
+    assert t.active_run_id == next.id && t.status == .Working && turns_sent() == [words.clone()]
+    let .Some(now) = at_work(c, next.id) else { fail other("no session") }
+    finish(c, now, words)?
+    assert name_in(next.id) == o.first
+}
+
+/// The agent's word that the session has started is worked on while the turn ends.
+priv fn case_late_name(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let o = old_thread(c)?
+    let run = send_on(c, o, "Go on")?
+    let s = on_session(c, o, run, 1)?
+    let .Some(place) = place_of(c, s.sid) else { fail other("no session") }
+    finish(c, s, "Go on")?
+    session_started(c, s.sid, place, o.first, nova.store.now())
+    let t = nova.store.get_thread(o.id)?
+    assert run_status(run) == .Completed && name_in(run) == o.first && t.status == .Idle
+}
+
+/// The user stops the thread and sends a message at once: what is left of the stop comes when the new turn has no
+/// session yet.
+priv fn case_late_stop(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let o = old_thread(c)?
+    Stage.shut("start")
+    let run = send_on(c, o, "Go on")?
+    until("the start waits", { => Stage.is_reached("start") })?
+    stop_late(c, o.id, true)
+    let t = nova.store.get_thread(o.id)?
+    assert t.active_run_id == run && t.status == .Working
+    Stage.open("start")
+    finish(c, on_session(c, o, run, 1)?, "Go on")?
+}
+
+/// The agent refuses the conversation again after the user has stopped the thread.
+priv fn case_stop_refused(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let o = old_thread(c)?
+    let run = send_on(c, o, "Go on")?
+    let s = on_session(c, o, run, 1)?
+    Stage.refuse("start", DAMAGED)
+    Stage.shut("start")
+    die(c, s, KILLED)
+    until("the second start waits", { => Stage.is_reached("start") })?
+    stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: o.id.clone() })?
+    Stage.open("start")
+    until("the run is over", { => run_status(run) != .Running })?
+    let t = nova.store.get_thread(o.id)?
+    assert run_status(run) == .Interrupted && t.status == .Idle && asked_for(o) == ["old", "old"]
+}
+
+/// A stop while the new conversation begins: it never gets the turn, and the next one goes to the old one.
+priv fn case_stop_before_new(c: Core) needs { Deps, Stage } fails { nova.store.Error } {
+    let o = old_thread(c)?
+    let run = send_on(c, o, "Go on")?
+    die(c, on_session(c, o, run, 1)?, KILLED)
+    let s = on_session(c, o, run, 2)?
+    Stage.shut("start")
+    die(c, s, KILLED)
+    until("the new one's start waits", { => Stage.is_reached("start") })?
+    stop_thread(c, "", nova.protocol.ThreadStopParams { thread_id: o.id.clone() })?
+    Stage.open("start")
+    until("the run is over", { => run_status(run) == .Interrupted })?
+    let next = send_on(c, o, "Once more")?
+    finish(c, on_session(c, o, next, 4)?, "Once more")?
+    assert asked_for(o) == ["old", "old", "new", "old"]
+}
+
+test "resume: an agent that doesn't know the last conversation begins a new one, not an earlier one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("resume: an older conversation")? }
+}
+
+test "resume: a process that ends before it's given the turn is tried once more" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("resume: gone before the turn")? }
+}
+
+test "resume: another message or a changed one while the turn has no session goes out alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } {
+        run_case("resume: interrupted meanwhile")?
+        run_case("resume: edited meanwhile")?
+    }
+}
+
+test "resume: a run that is over stays so when its session's name comes late" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("resume: a late name")? }
+}
+
+test "resume: a stop that is carried out late doesn't take the next turn from the thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("resume: a late stop")? }
+}
+
+test "resume: a stopped turn ends as interrupted, and what was begun for it isn't used" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } {
+        run_case("resume: stopped and refused")?
+        run_case("resume: stopped before the new one")?
+    }
+}
+
+test "resume: a process that dies before its first output is tried once more with the same conversation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("resume: dies once")? }
+}
+
+test "resume: after a second failure a new conversation begins, and the old one is given up once it answers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("resume: dies twice")? }
+}
+
+test "resume: while the new conversation has said nothing, the old one is tried first" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("resume: the new one is silent")? }
+}
+
+test "resume: an agent that refuses the conversation is asked once more, unless it doesn't know it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("resume: the start is refused")? }
+}
+
+test "resume: an agent that refuses the first turn is asked once more, unless it doesn't know the conversation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("resume: the turn is refused")? }
+}
+
+test "resume: a conversation that Claude Code can't read is tried once more" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("resume: the CLI can't read it")? }
+}
+
+test "resume: a stop while the turn has no session ends it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } { run_case("resume: a stop meanwhile")? }
+}
+
+test "resume: after a stop, or when the daemon ends, no other session is started" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nova.provider.System, nova.store.sqlite.LibSqlite } {
+        run_case("resume: no start after a stop")?
+        run_case("resume: no start at the end")?
+    }
+}

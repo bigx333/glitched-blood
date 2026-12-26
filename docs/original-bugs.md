@@ -1894,14 +1894,14 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Test:** "333: what a sandbox's daemon makes has the usual rights, and only its secrets are for the owner alone" in `app/sandbox/bootstrap_tests.blood`; tried with the real engine
 - **Status:** 927b4e8
 
-### 334. A limit or a lost connection in the first turn after a restart costs the conversation
-- **Where:** `EventTurnCompleted` in `internal/daemon/orchestrator/engine.go:3826`: any turn that ends with an error before its first output goes to `tryResumeFallback` if its session was resumed, whatever the error says.
+### 334. A limit, a lost connection or a crash in the first turn after a restart costs the conversation
+- **Where:** `EventTurnCompleted` in `internal/daemon/orchestrator/engine.go:3826`: any turn that ends with an error before its first output goes to `tryResumeFallback` if its session was resumed, whatever the error says. The same for a fatal error and a process that ends, for a session that can't be resumed (`ensureSession`), for a first turn that the agent refuses, and in `internal/daemon/provider` for an ACP agent's `session/load`.
 - **What happens:** Nova takes a used-up plan, an overloaded API or a missing connection for a conversation that the agent no longer knows. It marks the conversation as gone, starts a new one with an excerpt of the old, and sends the message a second time. The agent goes on from the excerpt, and the real conversation is never used again.
 - **When:** the first message after a start of the daemon. In the port also the first one after an hour without work, as the agent's process is ended then (bug 224), which made it likely after a limit.
-- **Fix:** start anew only if the error says that the conversation is unknown. A process that ends without a word before its first output still gets a new one.
+- **Fix:** one rule for all of them (`Attempt` in `app/orchestrator/session.blood`). An agent that says it doesn't know the conversation gets a new one at once. What the agent says counts, not the words that Nova or the CLI's other output put around it, and not a folder or a model that isn't found; an earlier conversation of the thread isn't taken in its place, as it wouldn't know what was said since. After any other failure to resume, or an end before the first output or before the turn was sent, the same conversation is resumed once more; if that fails too, a new one begins. The old one is given up only when the new one has had output: until then the next message tries the old one first, also after a restart. A turn that ends properly with an error, such as a limit, stays failed, except for Claude Code's "Failed to resume session". After a stop, or when the daemon ends, nothing is started again.
 - **Repeat:** let Claude's plan run out, start the daemon again and send a message: `claude` is started twice, the second time without `--resume`.
-- **Test:** "basics: a limit in the first turn after a resume doesn't cost the conversation" in `app/orchestrator/basics_tests.blood`, and "daemon: a thread that meets the next limit waits again" in `app/server/limit_tests.blood`, which found it
-- **Status:** fixed in the commit that adds this entry
+- **Test:** "basics: a limit in the first turn after a resume doesn't cost the conversation" in `app/orchestrator/basics_tests.blood`, and "daemon: a thread that meets the next limit waits again" in `app/server/limit_tests.blood`, which found it; "resume: …" in `app/orchestrator/resume_tests.blood`, "daemon: after a restart the old conversation is tried first, if the new one has said nothing" in `app/server/resume_tests.blood`, and "an ACP agent gets a new session only if it doesn't know the old one" in `app/provider/session_tests.blood`
+- **Status:** de0779a for limits and other errors of a turn; the rest in the commit that says so here
 
 ### 335. A long card pushes its own buttons out of the window
 - **Where:** `renderPermissionTakeover`, `renderClarifyTakeover` and `renderEnvRequestTakeover` in `internal/ui/thread/takeovers.go:789`, `:378` and `:898`: none has a highest height or scrolls.
@@ -1910,6 +1910,31 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Repeat:** in a window of 900 x 600, let an agent ask to run a command of 4,000 characters.
 - **Test:** "a long card scrolls, and its title and buttons stay in view whatever stands under it" and the four after it in `app/ui/window/window_tests.blood`
 - **Status:** 7545949
+
+### 336. A stop is lost while a turn moves to another session
+- **Where:** `retryTurnWithFreshSession` and `dispatchTurnToSession` in `internal/daemon/orchestrator/engine.go:2688` on; `StopThread` at `:1465`.
+- **What happens:** when a resumed session fails before its first output, Nova starts another one and sends the message again (see 334). Until that one has started, which takes seconds, the thread has no session. A stop finds nothing to stop, and only raises the thread's stop count, at which the retry doesn't look. The agent then works on the message that the user has stopped. A subagent is spared, as its run is ended by the stop itself.
+  The same with a message that interrupts, or a changed one, while the turn has no session: the old one runs as well.
+- **Fix:** the retry remembers the count from when its turn was first sent, and looks whether the thread's run is still its own. If not, no session is started, or the one that just started doesn't get the turn, and the run ends as interrupted.
+- **Repeat:** found by reading the original's code. In the port: "resume: a stop meanwhile" without the comparison in `claim_turn`.
+- **Test:** "resume: a stop while the turn has no session ends it", "resume: another message or a changed one while the turn has no session goes out alone", "resume: a stopped turn ends as interrupted, and what was begun for it isn't used" and "resume: after a stop, or when the daemon ends, no other session is started" in `app/orchestrator/resume_tests.blood`
+- **Status:** fixed in the commit that adds this entry
+
+### 337. A thread that is stopped and gets a message at once looks idle while it works
+- **Where:** `EffectProviderTurnInterrupt` in `internal/daemon/orchestrator/engine.go:2427` and `stopActiveSessionLocked` at `:4698`.
+- **What happens:** a stop ends the session at once, and once more a moment later from the queue of the thread's effects. If there's no session, both set the thread idle and take its run away, whatever run that is. A message sent in between has made a new one: the thread then shows as idle until the turn ends, and what is sent meanwhile isn't taken for a steer.
+- **Fix:** the second one only stops a session that has started since (`stop_late` in `app/orchestrator/turns.blood`).
+- **Repeat:** stop a thread and end its process, as archiving does, and send a message at once. In the port the cases for 334 failed by it on a busy machine.
+- **Test:** "resume: a stop that is carried out late doesn't take the next turn from the thread" in `app/orchestrator/resume_tests.blood`
+- **Status:** fixed in the commit that adds this entry
+
+### 338. A run that is over can be shown as running for good
+- **Where:** `EventSessionStarted` in `internal/daemon/orchestrator/engine.go:3365`.
+- **What happens:** when the agent says that its session has started, Nova stores the session's name with the run and sets the run to "running" as well. If the turn ends at that moment, on another thread of the daemon, the end is overwritten: the run stays "running" until the next start of the daemon, which then takes it for one that was cut off.
+- **Fix:** only the name is stored; the sending of the turn has set the run going.
+- **Repeat:** found by reading, after a test failed now and then on a busy machine. Forced in the test.
+- **Test:** "resume: a run that is over stays so when its session's name comes late" in `app/orchestrator/resume_tests.blood`
+- **Status:** fixed in the commit that adds this entry
 
 ## Found by the user
 

@@ -197,7 +197,10 @@ priv fn handle_report(c: Core, sid: u64, given: nova.provider.AgentEvent) needs 
         .SteerDropped(x) => steer_dropped(c, sid, place, x.steer),
         .UsageUpdate(u) => update_usage(c, sid, place, u),
         .Compacted => conversation_compacted(c, sid, place, at),
-        .Error(e) => if e.fatal && !try_resume_fallback(c, sid) { settle_turn(c, sid, TurnEnd { outcome: "error", error: e.message.clone() }, true) },
+        .Error(e) => if e.fatal && !try_resume_fallback(c, sid, if e.stderr.is_empty() { e.message.clone() } else { nova.provider.last_line(e.stderr) }) {
+            // It may have died before a stop reached it.
+            settle_turn(c, sid, failed_end(is_stopped_since(c, sid), e.message), true)
+        },
         .TurnCompleted(t) => turn_completed(c, sid, t),
         .PromptSuggestion(p) => take_suggestion(c, place.thread_id, first_of([p.run_id.clone(), given.run_id.clone()]), p.text),
         // A sign of life. A silent provider is never taken for a stuck one.
@@ -207,18 +210,19 @@ priv fn handle_report(c: Core, sid: u64, given: nova.provider.AgentEvent) needs 
 
 priv fn session_started(c: Core, sid: u64, place: Place, name: str, at: nova.protocol.Time) needs { Deps } {
     let clock = std.sys.Clock.now()
-    let isolated = c.state.with { mut st =>
-        let .Some(i) = session_index(st, sid) else { return true }
+    let is_stored = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return false }
         st.sessions[i].provider_session_id = name.clone()
         // Before a session has ended a turn this is its handshake, or the turn about to be sent.
         if st.sessions[i].run_id.is_empty() && st.sessions[i].follow_up == 0 && st.sessions[i].turn_ended && !st.sessions[i].closed {
             arm_provider_turn(c, mut st, i, at, clock)
         }
-        st.sessions[i].isolated
+        !stored_name(st.sessions[i]).is_empty()
     }
     ring(c)
-    if !place.run_id.is_empty() && !isolated {
-        let _ = try nova.store.update_run_status(place.run_id, .Running, nova.store.RunUpdate { provider_session_id: name.clone() })
+    if !place.run_id.is_empty() && is_stored {
+        // Only the name: the turn has set the run going, and it may be over by now.
+        let _ = try nova.store.name_run_session(place.run_id, name)
     }
 }
 
@@ -233,6 +237,37 @@ priv fn turn_started(c: Core, sid: u64, place: Place, given: str, at: nova.proto
         kind: .TurnStart, thread_id: place.thread_id.clone(), run_id: place.run_id.clone(), timestamp: at,
         turn_start: .Some(nova.protocol.TurnStartDelta { turn_id, message_id: place.message_id.clone() }),
     })
+}
+
+/// The end of a turn that failed for `why`, which nobody needs to hear who has stopped it.
+priv fn failed_end(was_stopped: bool, why: str) -> TurnEnd { if was_stopped { TurnEnd { outcome: "interrupted" } } else { TurnEnd { outcome: "error", error: why.clone() } } }
+
+/// Whether the thread was stopped after the session's turn began.
+priv fn is_stopped_since(c: Core, sid: u64) -> bool {
+    c.state.with { mut st => match session_index(st, sid) { .Some(i) => !st.sessions[i].run_id.is_empty() && (st.stop_epochs.lookup(st.sessions[i].thread_id) ?? 0) != st.sessions[i].run_stop_epoch, .None => false } }
+}
+
+/// What a run is said to have for its conversation, by which a later turn finds it.
+priv fn stored_name(s: ActiveSession) -> str { if s.isolated || !s.replaces.is_empty() { "" } else { s.provider_session_id.clone() } }
+
+/// A new conversation has had output: the one it takes the place of is given up, and it gets the run.
+priv fn keep_replacement(c: Core, sid: u64) needs { Deps } {
+    let proven = c.state.with { mut st =>
+        let .Some(i) = session_index(st, sid) else { return Option<(str, str)>.None }
+        if st.sessions[i].replaces.is_empty() || !st.sessions[i].resume_confirmed { return .None }
+        give_up_replaced(mut st, i)
+        .Some((st.sessions[i].run_id.clone(), stored_name(st.sessions[i])))
+    }
+    if proven is .Some((run_id, name)) && !run_id.is_empty() {
+        if (try nova.store.name_run_session(run_id, name)) is .Err(e) { log("keep the conversation of run $run_id: ${e.text()}") }
+    }
+}
+
+priv fn give_up_replaced(mut st: State, i: u64) {
+    let s = st.sessions[i].clone()
+    if s.replaces.is_empty() { return }
+    let _ = st.stale.insert(stale_key(s.thread_id, s.provider_id, s.replaces))
+    st.sessions[i].replaces = ""
 }
 
 /// Output shows that a resumed session is really there.
@@ -288,6 +323,7 @@ priv fn add_text(c: Core, sid: u64, d: nova.provider.TextDelta, reasoning: bool,
     }
     if armed { ring(c) }
     let .Some((s, flush)) = now else { return shown }
+    if !s.replaces.is_empty() { keep_replacement(c, sid) }
     if flush && !s.message_id.is_empty() {
         save_output(s, s.message_id, "streaming", nova.secrets.redact(s.text, secrets), nova.secrets.redact(s.reasoning, secrets), .None)
     }
@@ -308,6 +344,7 @@ priv fn without_text(s: ActiveSession) -> ActiveSession {
     ActiveSession {
         id: s.id, thread_id: s.thread_id.clone(), provider_id: s.provider_id.clone(), model_id: s.model_id.clone(), effort: s.effort.clone(), speed: s.speed.clone(),
         permission_mode: s.permission_mode.clone(), cwd: "", provider_session_id: "", session: s.session, run_id: s.run_id.clone(), message_id: s.message_id.clone(),
+        replaces: s.replaces.clone(),
     }
 }
 
@@ -329,6 +366,7 @@ priv fn update_item(c: Core, sid: u64, given: nova.provider.ToolCallUpdate, secr
         confirm_resume(mut st.sessions[i])
         .Some(apply_update(mut st.sessions[i], t, at))
     }
+    keep_replacement(c, sid)
     let .Some(item) = changed else { return file_shown }
     keep_item(item)
     if item.phase is .Done | .Failed { end_command(item) }
@@ -643,7 +681,7 @@ priv fn note_usage(mut s: ActiveSession, u: nova.provider.UsageUpdate) -> bool {
 priv fn turn_completed(c: Core, sid: u64, t: nova.provider.TurnCompleted) needs { Deps } {
     let failed = t.outcome == "error"
     // Whatever else failed, such as a usage limit or the network, the conversation is there (original bug 334).
-    if failed && says_session_gone(t.error) && try_resume_fallback(c, sid) { return }
+    if failed && (nova.provider.says_session_gone(t.error) || nova.provider.says_resume_failed(t.error)) && try_resume_fallback(c, sid, t.error) { return }
     if !t.queued_steer_ids.is_empty() && !failed {
         c.state.with { mut st =>
             let .Some(i) = session_index(st, sid) else { return }
@@ -673,7 +711,7 @@ priv fn session_ended(c: Core, sid: u64) needs { Deps } {
         .Some((st.sessions[i].thread_id.clone(), st.sessions[i].session, !st.sessions[i].run_id.is_empty()))
     }
     let .Some((thread_id, session, active)) = known else { return }
-    if !(active && try_resume_fallback(c, sid)) {
+    if !(active && try_resume_fallback(c, sid, "")) {
         c.state.with { mut st => if session_index(st, sid) is .Some(i) { st.sessions[i].detached = true } }
         if active { settle_turn(c, sid, TurnEnd { outcome: "aborted", error: "provider session exited unexpectedly" }, true) } else { sync_keep_awake(c) }
         // One that ends between turns reports no turn's end, so a run it held ends here.
