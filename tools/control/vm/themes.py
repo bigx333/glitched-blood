@@ -171,4 +171,48 @@ def vampire(a):
     a.check("the bundle's signature still holds", out == "0", out)
 
 
-PARTS = (vampire,)
+PREFS = """import glob, json, sys
+for p in glob.glob('home/Library/Application Support/*/preferences.json'):
+    v = json.load(open(p))
+    for x in v.values():
+        if not isinstance(x, dict) or 'themeMode' not in x: continue
+        if len(sys.argv) > 1: x.update(json.loads(sys.argv[1]))
+        print(json.dumps({k: y for k, y in x.items() if 'accent' in k or 'theme' in k.lower()}))
+    if len(sys.argv) > 1: json.dump(v, open(p, 'w'))
+"""
+
+
+def vampire_looks(a):
+    """One of the app's own dialogs under Vampire, and that an accent in the saved look gives way to the theme's own, as with
+    each built-in theme: no control sets one over them."""
+    a.project()
+    a.theme("Vampire")
+    time.sleep(2)
+    a.key("Cmd+N")
+    a.one("What should we build?", role="")
+    a.key("Cmd+K")
+    a.one("Search threads, issues", role="")  # The palette's field; the sidebar has a button "Search ..."
+    a.type("Add Project")
+    time.sleep(0.6)
+    a.click("Add Project", role="")  # Not Return: the first row can be "New thread: Add Project".
+    a.one("Folder path", role="")
+    time.sleep(0.8)
+    a.shot("dialog")
+    a.key("Escape")
+    time.sleep(0.6)
+    a.check("the dialog closes", not a.has("Folder path"))
+
+    quit_app(a)
+    run("cat > prefs.py", stdin=PREFS)
+    put = run("""python3 prefs.py '{"accent": "Teal", "accentHex": "#14b8a6"}'""").strip()
+    if "Teal" not in put: raise Missing("the saved look, to put an accent into")
+    a.start()
+    a.one("What should we build?", role="")
+    time.sleep(1.5)
+    a.shot("saved-accent")
+    quit_app(a)
+    saved = run("python3 prefs.py").strip()
+    a.check("an accent in the saved look gives way to Vampire's own", '"vampire"' in saved and "ccent" not in saved, saved)
+
+
+PARTS = (vampire, vampire_looks)
