@@ -1142,6 +1142,40 @@ def from_finder(a):
 
 
 @part
+def quick_arrows(a):
+    """No arrow key is lost that scrolls, however fast they come and whatever the hub says meanwhile."""
+    vm("put", AREA, machine.HERE + "/nvcall.py")
+    a.project()
+    run("cat > many.py", stdin="""import json, subprocess, sys
+for i in range(int(sys.argv[2])): subprocess.run(["python3", "nvcall.py", sys.argv[1], json.dumps({"title": f"{sys.argv[3]} {i:02}", **({"providerId": "claude", "modelId": "sonnet"} if sys.argv[1] == "thread.create" else {})})], stdout=subprocess.DEVNULL)
+""")
+    run("python3 many.py thread.create 40 Row")
+    a.click("Threads", exact=True, where=lambda n: n.x < 220)
+    a.shows("41 threads", limit=15)
+
+    def top():
+        """How far the list is scrolled, by where one of its rows is."""
+        rows = {n.name: n.y for n in a.tree() if n.role == "AXButton" and n.x > 220 and re.fullmatch(r"Row \d\d", n.name)}
+        name = min(rows, key=rows.get)
+        return (39 - int(name[4:])) * 40 - rows[name]
+
+    a.hover(800, 500)
+    a.key("Home")
+    time.sleep(0.5)
+    start = top()
+    for how, keys, busy in (("one after the other", "for i in 1 2 3 4 5 6; do ~/hand key Down; done", False),
+                            ("six at once", "for i in 1 2 3 4 5 6; do ~/hand key Down & done; wait", False),
+                            ("six at once, while the hub reports new issues", "for i in 1 2 3 4 5 6; do ~/hand key Down & done; wait", True)):
+        for turn in range(12 if busy else 3):
+            a.key("Home")
+            time.sleep(0.4)
+            if busy: run("nohup python3 many.py issue.create 12 Beside > /dev/null 2>&1 < /dev/null &"); time.sleep(0.3)
+            run(keys)
+            time.sleep(0.8)
+            a.equal(f"{how} ({turn + 1}): six lines", round((top() - start) / 40, 1), 6.0)
+
+
+@part
 def every_day(a):
     """A permission, an edit, files, a pull request, Settings and quitting."""
     a.project()
