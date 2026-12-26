@@ -1105,6 +1105,43 @@ def long_card(a):
 
 
 @part
+def from_finder(a):
+    """Opened by the system, as with a double click: it has no environment of a shell, and has to find the agents' CLIs
+    by what the user's login shell says. The home is still ours, and the Keychain left alone."""
+    a.stop()
+    run("rm -rf home2 && mkdir home2 && cp home/.gitconfig home2/ && echo 'export PATH=\"" + DIR + "/bin:$PATH\"' > home2/.zprofile")
+    run('env -i HOME=/Users/admin /usr/bin/open -n "./Glitched Nova Blood.app" --env HOME=$PWD/home2 --env NOVA_DISABLE_KEYCHAIN=1 --env NOVA_DISABLE_TAILSCALE_LISTEN=1 --env GIT_CONFIG_NOSYSTEM=1')
+    p = ""
+    for _ in range(40):
+        p = run("ps -axo pid=,command= | awk '/t\\/control\\/.*MacOS\\/nova$/ { print $1; exit }'").strip()
+        if p and '"title":"Glitched' in hand("windows", p): break
+        time.sleep(0.4)
+    else: raise Missing("the window didn't come")
+    a.pid = p
+    a.shows("What should we build?", limit=15)
+    env = run(f"ps -Eww -o command= -p {p}")
+    a.check("it was started by the system, not from a shell", "SSH_CONNECTION" not in env and "OLDPWD" not in env, env[-300:])
+    a.say("its PATH at the start: " + (re.findall(r" PATH=(\S+)", env) or ["none"])[0])
+    a.check("its data is in the folder of its own", run("ls home2/.nova-blood/nova.sqlite").strip() != "")
+    a.click("Model: ")
+    a.click("Anthropic")
+    a.shows("Sonnet 5.6", called="it has found Claude's CLI")
+    a.shot("models")
+    a.key("Escape")
+    a.click("Add a project")
+    a.click("Folder path", role="")
+    a.type(DIR + "/work/alpha")
+    a.one("Git repository", role="", limit=15)
+    time.sleep(0.3)
+    a.click("Add Project", last=True, exact=True)
+    a.shows("Runs in alpha")
+    a.thread("From the Finder")
+    a.key("Cmd+Q")
+    a.until("the app quits", lambda: not a.alive())
+    run("ps -axo pid=,command= | awk '/home2\\/.nova-blood/ { print $1 }' | xargs kill 2>/dev/null; true")
+
+
+@part
 def every_day(a):
     """A permission, an edit, files, a pull request, Settings and quitting."""
     a.project()
