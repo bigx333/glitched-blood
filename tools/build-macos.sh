@@ -126,7 +126,7 @@ if [ $release = 0 ]; then
 fi
 
 # The app looks for these under the paths they have in the repository.
-for f in app/theme/fonts/SpaceGrotesk-Medium.ttf app/theme/fonts/NovaIcons.ttf app/richtext/draw/fonts/RichIcons.ttf app/theme/icons/app-icon.png; do
+for f in app/theme/fonts/SpaceGrotesk-Medium.ttf app/theme/fonts/NovaIcons.ttf app/theme/fonts/BodoniModa-Regular.ttf app/richtext/draw/fonts/RichIcons.ttf app/theme/icons/app-icon.png app/theme/icons/app-icon-vampire.png app/theme/icons/app-icon-vampire-120.png; do
   mkdir -p "$res/$(dirname "$f")"
   install -m 644 "$source/$f" "$res/$f"
 done
