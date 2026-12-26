@@ -1,16 +1,16 @@
-# Glitched Nova (Blood)
+# Glitched Blood
 
 A port of [Glitched Nova](https://github.com/bigx333/glitched-nova), a Mac app and daemon for running coding agents side by side, from Go and MyGo to [Blood](https://github.com/anomalyco/blood). It keeps the original's protocol, database, command line and MCP tools, so either one's app works with the other's daemon.
 
-**In progress.** Use the original for your work.
+**New, and not yet used with real accounts for long.** Use the original for your work.
 
 | Part | State |
 |---|---|
 | Daemon (`novad`, `nova daemon`), command line, MCP servers | Works. `conformance/` compares it with the original call by call |
-| Mac app | Opens, starts its daemon and connects. Its screens are still being joined and finished |
+| Mac app | Works, with all of the original's screens. Compared with the original picture by picture |
 | Phones | Not ported |
 
-What differs from the original for good or for now is in [GAPS.md](GAPS.md).
+What differs from the original for good or for now is in [GAPS.md](GAPS.md). Bugs of the original that turned up on the way are in [docs/original-bugs.md](docs/original-bugs.md).
 
 ## Build and start
 
