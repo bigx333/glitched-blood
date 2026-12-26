@@ -1929,11 +1929,19 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Status:** fixed in the commit that adds this entry
 
 ### 338. A run that is over can be shown as running for good
-- **Where:** `EventSessionStarted` in `internal/daemon/orchestrator/engine.go:3365`.
-- **What happens:** when the agent says that its session has started, Nova stores the session's name with the run and sets the run to "running" as well. If the turn ends at that moment, on another thread of the daemon, the end is overwritten: the run stays "running" until the next start of the daemon, which then takes it for one that was cut off.
-- **Fix:** only the name is stored; the sending of the turn has set the run going.
-- **Repeat:** found by reading, after a test failed now and then on a busy machine. Forced in the test.
-- **Test:** "resume: a run that is over stays so when its session's name comes late" in `app/orchestrator/resume_tests.blood`
+- **Where:** `EventSessionStarted` in `internal/daemon/orchestrator/engine.go:3365`, and `dispatchTurnToSession` at `:2628`.
+- **What happens:** when the agent says that its session has started, Nova stores the session's name with the run and sets the run to "running" as well. It does the same just after a session has taken a turn. If the turn ends at that moment, on another thread of the daemon, the end is overwritten: the run stays "running" until the next start of the daemon, which then takes it for one that was cut off.
+- **Fix:** the session's start only stores the name. The sending of a turn sets a run going only if it isn't over, and else sends nothing (`begin_run` in `app/store/runs.blood`).
+- **Repeat:** found by reading, after a test failed now and then on a busy machine. Forced in the tests.
+- **Test:** "resume: a run that is over stays so when its session's name comes late" and "resume: a run that is over before it was shown as running stays so" in `app/orchestrator/resume_tests.blood`
+- **Status:** bd14a71 for the session's start; the sending of a turn in the commit that says so here
+
+### 339. A conversation can be compacted right after a turn, for the cache of the turn before
+- **Where:** `settleTurn` in `internal/daemon/orchestrator/engine.go:4150`.
+- **What happens:** at a turn's end Nova makes the thread idle first, and then writes when the agent's cache expires. In between, an idle thread has the time from the turn before. If that is near or past, and the plan for silent compactions is made at that moment, the conversation is compacted at once: it costs a call, and the agent goes on from a summary.
+- **Fix:** the expiry and the turn's end are written before the thread is made idle.
+- **Repeat:** found by reading. Forced in the test.
+- **Test:** "upkeep: an idle thread never has the cache's expiry of the turn before" in `app/orchestrator/upkeep_tests.blood`
 - **Status:** fixed in the commit that adds this entry
 
 ## Found by the user
