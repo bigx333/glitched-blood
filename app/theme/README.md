@@ -55,7 +55,7 @@ A new SF Symbol needs a line in `tools/symbols.txt` and a run of `tools/symbols.
 
 ## Traps
 
-- `draw` runs when something changes, not every frame. Anything drawn at `now_ns` (orbit, activity, strike) moves only while the app asks for redraws. The constants say for how long: `ORBIT_NS`, `STRIKE_NS`, `ZAP_NS`.
+- `draw` runs when something changes, not every frame. Anything drawn at `now_ns` (orbit, strike) moves only while the app asks for redraws. What shows for as long as something works (`activity`, `spinner`, `breathing_dot`, `shimmer`) is a shader on the window's clock and needs none: keep it so, as a single stroke with a `Drift` makes the app draw the whole window for each picture. The constants say for how long: `ORBIT_NS`, `STRIKE_NS`, `ZAP_NS`.
 - Text cut with an ellipsis needs a bounded parent: `w: .Fill`, or `.Hug` in a row that is too narrow. `pkg/ui` lets text run over by up to 1 pt before it cuts.
 - `v.on_click` goes first inside a container, or right after it closes. After a child, it attaches to that child.
 - An icon-only control needs a `tooltip`: that is its accessible name. A container can't be given a name in `pkg/ui`, so group labels ("View", "Grouping") are missing.
