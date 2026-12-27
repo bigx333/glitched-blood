@@ -5,8 +5,12 @@
 # stay there, in ~/t/native. The VM has to run: tools/control/vm/alone.sh tools/control/vm/native.sh
 #
 # Three of mac_smoke_tests can't pass there: the VM has no iOS SDK and no Metal compiler, and it doesn't load the
-# library of shaders that was compiled before (metallib_reload). Once in 13 runs one of webview_tests crashed in Apple's
-# MetalPerformanceShaders, which our code doesn't use: macOS 14 drew the icon of a sharing service then, on a thread of its own.
+# library of shaders that was compiled before (metallib_reload).
+#
+# Now and then one of webview_tests crashes: "MPSKernel MTLComputePipelineStateCache unable to load function F11H" (or
+# F11V). That is macOS 14's own: with a web page it draws the icons of its sharing services, on threads of its own, with
+# shaders from a cache that programs without a bundle share. While that is empty and other programs that fill it end, it
+# aborts. A program with nothing but a WKWebView does so too: 3 times in 66 rounds, and our tests 4 times in 69.
 set -euo pipefail; root=$(cd "$(dirname "$0")/../../.." && pwd -P); vm=$root/tools/vm.sh
 pack=$(mktemp -d /tmp/nova-port/native.XXXXXX)
 trap '"$vm" free native; rm -f "$pack"/*.tgz; rmdir "$pack"' EXIT
