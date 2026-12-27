@@ -1,6 +1,6 @@
 # Vendored Blood packages
 
-Copied unchanged from https://github.com/anomalyco/blood at `v0.0.22` (`0d07ddcf89721ce27cff19f8a346029fc0f28937`), MIT (see `LICENSE`).
+Copied unchanged from https://github.com/anomalyco/blood at `v0.0.25` (`427981f4d5a53da52eaa1f70b75170bd23c2de46`), MIT (see `LICENSE`).
 They live at the path upstream uses so their manifests need no edits. Every local change must be listed here.
 
 ## Local changes
@@ -17,7 +17,7 @@ New files are ours alone; "hook" marks an edit to an upstream file to carry over
 
 ### http: IPv6 for the clients that block
 
-They refused IPv6 addresses; the reactor already dialed them, after the IPv4 ones. Now they race the two families as Go does (RFC 6555).
+Upstream tries the addresses one after another, so a route that leads nowhere costs the whole timeout of its address. Here the two families race as in Go (RFC 6555).
 
 - New: `http/h1/dial_race.blood` (`fetch_families`, `fetch_dial_both`), `http/ipv6_tests.blood`.
 - Hooks: `http/h1/fetch.blood` (`fetch_ip_addr`, `fetch_dial_one`, `fetch_remaining_dialable`, the start of `fetch_dial`, which now needs `std.sys.Poll`) and `http/h1/stream_client.blood` (`stream_dial_addrs`). `FetchError.UnsupportedAddress` stays, unused. Tests: `http/fetch_tests.blood`. Docs: `http/README.md`.
@@ -28,23 +28,24 @@ Without them, servers behind a company's proxy can't be reached. The rules are t
 
 - New: `http/h1/proxy.blood` (`Proxy`, `ProxyRules`, the layer `ProxiedBy`, the `CONNECT` exchange, `fetch_proxy`, `fetch_route`, `proxy_head`), `http/proxy_tests.blood`, whose tables are the answers of Go's `httpproxy`.
 - Hook, `http/h1/fetch.blood`: the operation `HostLookup.proxy` (its default answers none) and `FetchError.Proxy`, which `http/client/live.blood` and `http/app/testkit.blood` match. Layers that wrap a lookup forward it with `..`: `http/host_lookup_cached.blood`, `PreResolvedLookup` in `http/h1/egress_reactor.blood`.
-- Hook, the clients: each asks `fetch_proxy`, passes the answer to what writes the request and dials, and takes addresses from `fetch_route` instead of `fetch_addresses`. `http/h1/fetch.blood` (`socket_dial` opens the tunnel), `http/h1/pool.blood`, `http/h1/stream_client.blood` (`stream_open_tunnel`), `http/h2/socket.blood`, `http/client/ws_client.blood`.
+- Hook, the clients: each asks `fetch_proxy`, passes the answer to what writes the request and dials, and takes addresses from `fetch_route` instead of `fetch_addresses`. `http/h1/fetch.blood` (`socket_dial` opens the tunnel), `http/h1/stream_client.blood` (`stream_open_tunnel`), `http/h2/socket.blood`, `http/client/ws_client.blood`.
 - Hook, the reactor: `PreparedOpen.proxy`, `ClientSlot.proxy` and the phase `Tunneling` between `Connecting` and `TlsHandshake` (`step_tunnel`; `begin_tls` is the second half of `begin_connected`) in `http/h1/outbound_reactor.blood`; `reactor_prepare_attempt` and `batch_dns_host` in `http/h1/egress_reactor.blood`.
 - Missing: proxies reached over TLS or SOCKS5, which Go can use.
 
 ### ui: right and middle mouse buttons (macOS)
 
 - New: `ui/context.blood` (`View.on_context`, `View.on_middle_click`), `ui/context_tests.blood`, `ui/mac/pointer_mac.inc`, `ui/mac/nova_smoke_mac.m`, `ui/nova_mac_tests.blood`.
+- Upstream delivers these buttons too since 0.0.23, but not Control and a click as a right click.
 - Hook, `ui/mac/shell_mac.m`: `MacShell.alt_owner` and `ctrl_click`; `#include "pointer_mac.inc"` before `blood_ui_poll_impl`; the first branch of its mouse dispatch calls `shell_route_alt_button`; a left `EV_UP` carries modifiers.
 - Docs: the button notes in `ui/README.md` and `ui/AGENTS.md`.
 
 ### ui: letter spacing, line height and tabular digits on `ui.Font`
 
-Backported from upstream `origin/dev` (`7d6d509`), same fields, defaults and wire bits, without dev's presentation scale, soft breaks and right-to-left changes. On a rebase to a release that has them, drop every hook here except the macOS drawing, which upstream lacks.
+Upstream has the fields since 0.0.24, but on macOS it draws every run without them. Ours is that drawing.
 
 - New: `ui/mac/text_style_mac.inc`, `ui/font_style_tests.blood`.
-- Hooks from upstream: `ui/slab/slab.blood` (`Font`), `ui/slab/{field,rev}.blood`, `ui/gpu/{encode,paint_text,abi}.blood` (`run_style` in clip lane 1), `ui/host/text.blood`, `ui/text/measure_cache.blood`, `ui/inspect/tape.blood`, `ui/field/layout.blood`, `ui/view.blood` (`measure_bytes`), and their tests. `size_of<ui.Style>()` grows by 8.
 - Hook, ours, `ui/mac/metal_mac.m`: the font, width, label and frame caches key on slot plus feature bits; text attributes come from `copy_text_attrs`; `shape_runs_to_glyphs` places lines at the run's pitch.
+- Out: `measure_key_face` in `ui/mac/metal_mac.m` and its check in `ui/mac/smoke_mac.m`, by which upstream measures as if there were no spacing or tabular digits.
 
 ### ui: app-supplied fragment shaders (macOS)
 
@@ -83,11 +84,9 @@ Backported from upstream `origin/dev` (`7d6d509`), same fields, defaults and wir
 
 ### ui: scale of a box and its children
 
-Backported from upstream `origin/dev` (`7d6d509`): `Style.scale`, `anchor_x`, `anchor_y` and `Prop.Scale`, without dev's rotation, overscroll and separate `scales_y`. On a rebase to a release that has them, drop every hook here except the two properties of ours.
+Upstream has `Style.scale`, its anchors and `Prop.Scale` since 0.0.24, and a vertical scale of its own beside it (`Shown.scales_y`), which our `scale_style` and `Style.dy` follow. Ours is what follows.
 
-- Hooks from upstream: `Rect.scaled_xy`; `Shown.scales`; the transform in `ui/routing/projection.blood`; `scaled` and `tri_scaled` in `ui/canvas.blood`; `ui/window/{surface,reserve}.blood`; `ui/slab/motion.blood` and `ui/motion/style.blood`; the scale in clip lane 2 of a text run (`ui/gpu/{encode,paint_text,paint_rect}.blood`, `ui/ui_clips.h`), which `ui/mac/metal_mac.m` applies to glyphs shaped at their natural size.
 - New, ours: `ui/motion/press.blood` (`Style.press_scale`, over `Tracks.pressed`), `ui/scale_tests.blood`. Hooks: `Tracks.press_to` before `commit` in `ui/step.blood`; `Tracks.held_scale` in `commit` and `style_change`; `Style.enter_scale` beside `enter_dy` in `ui/slab/motion.blood`. `Shadows.scaled` in `ui/gpu/shadow.blood`.
-- `size_of<ui.Style>()` grows by 24.
 
 ### ui: web pages in a window (macOS)
 
@@ -244,7 +243,7 @@ An overlay takes the focus with `cmds.focus`, and the caret with it: a `View.fie
 
 ### ui: the Edit menu (macOS)
 
-- New: `ui/mac/edit_mac.inc`. A click on an item of the Edit menu reaches fields the engine draws as the item's keys, and ⌥⇧⌘V pastes in them. Upstream's menu does nothing there. `app_role_item` in `ui/mac/app_mac.inc` has MyGo's items.
+- New: `ui/mac/edit_mac.inc`. Upstream's Edit menu now reaches fields the engine draws. Ours adds Paste and Match Style, with its keys ⌥⇧⌘V, and Delete. `app_role_item` in `ui/mac/app_mac.inc` has MyGo's items.
 - Hook: `edit_mods` where the poll loop in `ui/mac/shell_mac.m` reads a key's modifiers.
 
 ### ui: keys that nobody takes scroll
@@ -289,12 +288,10 @@ An overlay takes the focus with `cmds.focus`, and the caret with it: a `View.fie
 - Only the left button moves the focus: `accept_input_down` in `ui/step.blood`. Tests: `ui/right_focus_tests.blood`.
 - `View.skip_tab`: Tab passes a node that still takes the pointer, `cmds.focus` and its keys, for a list that is one Tab stop. `Mark.skip_tab` in `ui/view.blood` and `ui/slab/memo.blood`, `is_passed_by_tab` in `ui/routing/projection.blood`, used in `ui/routing/routes.blood`. Tests: `ui/skip_tab_tests.blood`.
 - `Style.whole_pixels`: a node and what's in it shown from a whole pixel on, in `ui/routing/projection.blood`. Tests in `ui/scale_tests.blood`.
-- `cmds.focus` for a box with `on_click` also waits for an overlay to go, as for a button: `takes_focus` and `focus_shows` in `ui/routing/projection.blood`, used in `ui/step.blood`. Tests: `ui/waiting_focus_tests.blood`.
 
 ### ui: no typed letter is lost (macOS)
 
 - New: `ui/mac/room_mac.inc`. The poll loop in `ui/mac/shell_mac.m` leaves events with AppKit while the window's inbox (255) or its committed texts (16) are nearly full. Upstream drops letters then: each key's release pushes one out of a full inbox. Keys that name no window go to the key window. `check_typed` in `ui/mac/nova_smoke_mac.m`.
-- Pointer moves carry the keys held (`mods` of `EV_MOVE`), as presses do.
 - Letters keep their order with the menu's shortcuts: `app_pick_waits` and `app_pick_turn` in `ui/mac/app_mac.inc`, used in `ui/mac/room_mac.inc` and `blood_ui_poll_impl`. After a pick the loop leaves later events with AppKit until the app has read it and shown what it does.
 - New: `ui/app/type_ahead.blood`, `ui/app/type_ahead_tests.blood`. Keys typed while a field that has just opened fades in wait for it to have the focus. Hook: `advance_route` in `ui/app/runner.blood`.
 - New: `ui/app/restless.blood`. `Runner.take_restless` says why the loop turned a thousand times in a row, for a quarter of a second or more, without a pause, an event or a frame. That is always a fault, and costs a whole core (as b36169c mended one). Tested in `ui/app/runner_internal_tests.blood`.
@@ -336,7 +333,7 @@ Where nothing moves but shaders on the window's clock, the next picture is the l
 
 ### Files kept for upstream's tests
 
-- `tools/ui-preview/build.sh`, unchanged from `v0.0.22`: `ui/rounded_clip_tests.blood` reads it. The preview itself isn't vendored.
+- `tools/ui-preview/build.sh`, unchanged from `v0.0.25`: `ui/rounded_clip_tests.blood` reads it. The preview itself isn't vendored.
 
 ### ui.terminal and vt: Ghostty's ways
 
@@ -345,13 +342,11 @@ Where nothing moves but shaders on the window's clock, the next picture is the l
 - New: `ui/terminal/ghostty.blood` (key encoding, scrolling by points, clearing, searching, pasting at once, quoted paths, line drawing, where the history is for `View.scrolled`), `ui/terminal/ghostty_tests.blood`. A host draws the find bar and the menu itself.
 - Left out: `ui/terminal/transport.blood` and its tests, upstream's PTY and WebSocket connections. Nova has its own, and with them every window would have to be granted the network and processes. `ui/terminal/package.blood` needs only `.Fs` now, and neither `http` nor `pty`.
 - Hook, `vt/snapshot.blood`: `build_snapshot_above_into`, which `build_snapshot_into` calls with 0; `vt/terminal.blood`: `Terminal.snapshot_above_into`.
-- New in `vt`: OSC 52, in `op_dispatch_osc52` of `vt/ops.blood`: a write comes out as iTerm2's `Copy`, a read is answered empty. `osc_limit` (`vt/parser.blood`, used there and in `vt/feed.blood`) lets this one sequence have 8 MiB; the others keep 16 KiB. Tests: `vt/clipboard_tests.blood`.
-- New in `vt`: OSC 22, the pointer's shape: `vt/pointer.blood` with its tests, `TermSink.pointer` in `vt/terminal.blood`, and in `vt/ops.blood` the sequence, the mouse modes and the reset. `vt/protocol_wiring_tests.blood` no longer expects 22 and 52 to do nothing.
+- OSC 52: upstream reads it since 0.0.24 (`OscExtEvent.Clipboard`). A pane with `ghostty` takes it by Ghostty's rules (`ghostty_osc52` in `ui/terminal/ghostty_clipboard.blood`): X11's selections and several targets are left alone, and a read is answered empty. `osc_limit` (`vt/parser.blood`, used there and in `vt/feed.blood`; `osc_ext_parse` and `parse_osc52` in `vt/protocol/osc_ext.blood` have the same limit) lets this one sequence have 8 MiB; the others keep 16 KiB. Tests: `vt/clipboard_tests.blood`.
+- OSC 22, the pointer's shape: upstream passes the name on (`OscExtEvent.PointerShape`). New: `vt/pointer.blood` with its tests, which knows the shapes; `TermSink.pointer` in `vt/terminal.blood`, set where `vt/ops.blood` passes the event on, and taken back by the mouse modes and the reset.
 - Hook, `ui/terminal/session.blood`: `PaneState.ghostty`, `pull`, `link_key`; branches on `ghostty` in `handle_input` (find, paste, keys, text, links), `tick` and `next_tick_deadline_ns` (blink, edge scrolling), `se_handle_resize`, `se_ensure_abs_row_visible`; the snapshot and its comparison count `above_rows`.
 - New: `ui/terminal/ghostty_links.blood`, MyGo's rules for links in text, with what the original finds in `ui/terminal/testdata/ghostty_links.jsonl`. `se_detect_link_at_cell` (`ui/terminal/session.blood`) uses it for a pane with `ghostty`, and `HoverLink.others` has the rest of a link that wraps.
 - New: `ui/terminal/ghostty_clipboard.blood`, Kitty's clipboard protocol (OSC 5522): copies, and `EPERM` for a read. Hook in `se_handle_osc_ext`; `PaneState.kitty_copy`. `osc_limit` lets this sequence have 8 MiB too.
 - New in `vt`: `Terminal.prompt_rows` and `PromptMarks.area`, the rows of the shell's prompt, for `PaneState.click_to_move`; `op_dispatch_osc133` knows the marks P, N and I, and further prompts (`k=`). Tests: `vt/prompt_tests.blood`.
 - New in `vt`: `vt/prompt.blood`, `Terminal.clear_prompt`, which `se_apply_resize` calls for a pane with `ghostty`: a shell draws its prompt again at a new size. `Screen.prompt_redraw` keeps what the prompt's mark says of that. `PaneState.wear` changes the theme and tells programs that asked (mode 2031) at once.
 - Hook, `ui/terminal/render.blood`: branches on `ghostty` for dim text, matches and their text (`found`), the cursor's size, underline, strikethrough and link color, line drawing, letter spacing and composing text; no scroll bar and no find pill; the grid's top padding moves by `pull`. `rn_emit_letters` draws a long run in pieces, as letter spacing is kept in hundredths of a point; `ghostty_text_h` puts the baseline on its pixel; `Style.whole_pixels` starts the grid on one.
-- `vt`'s tests have three failures that upstream's own code has too with this toolchain: "Idle constructors … allocate zero heap bytes", "Kitty pre-exec eviction prune …", "round 5 regression: height-only resize …".
-- `KeyIn.Insert`, from the hosts as `UI_KEY_INSERT` (0xF727): `step.blood`, `interaction.blood`, `window/core.blood`, `ui_host_abi.h` and the three shells; on a Mac it is Help. Test in `mac_shell_tests.blood`.

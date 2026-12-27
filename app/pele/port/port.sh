@@ -15,7 +15,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd -P)
 root=$(cd "$here/../../.." && pwd -P)
 scratch=/tmp/nova-port/$PELE_AREA
-export PATH="$HOME/.blood/toolchains/v0.0.22:$PATH" BLOOD_DB="$scratch/store"
+export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH" BLOOD_DB="$scratch/store"
 mkdir -p "$scratch/cases"
 cmd=$1; shift
 

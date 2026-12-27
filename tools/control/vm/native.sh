@@ -25,13 +25,13 @@ if [ "$("$vm" run native 'cat have 2>/dev/null || true')" != "$blood" ]; then
   tar -C "$sdk" --exclude 'usr/share' --exclude '*.swiftmodule' --exclude '*.swiftinterface' -czf "$pack/sdk.tgz" .
   tar -C "$HOME/.blood/toolchains" -czf "$pack/blood.tgz" "$blood"
   "$vm" put native "$pack/chain.tgz" "$pack/sdk.tgz" "$pack/blood.tgz"
-  "$vm" run native "rm -rf chain sdk blood; mkdir chain sdk blood; for f in chain sdk blood; do tar xzf \$f.tgz -C \$f && rm \$f.tgz; done; echo $blood > have"
+  "$vm" run native "rm -rf chain sdk blood home/store; mkdir chain sdk blood; for f in chain sdk blood; do tar xzf \$f.tgz -C \$f && rm \$f.tgz; done; echo $blood > have"
 fi
 git -C "$root" archive --format=tar HEAD | gzip -1 > "$pack/src.tgz"
 "$vm" put native "$pack/src.tgz"
 "$vm" run native 'cat > go.sh' <<'GO'
 R=$PWD; rm -rf src shim; mkdir -p src shim home; tar xzf src.tgz -C src
-export SDKROOT=$R/sdk MACOSX_DEPLOYMENT_TARGET=14.0 HOME=$R/home NOVA_DISABLE_KEYCHAIN=1
+export SDKROOT=$R/sdk MACOSX_DEPLOYMENT_TARGET=14.4 HOME=$R/home NOVA_DISABLE_KEYCHAIN=1
 cat > shim/xcrun <<X
 #!/bin/sh
 [ "\$1" != --sdk ] || shift 2

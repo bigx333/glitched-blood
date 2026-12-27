@@ -4,7 +4,7 @@ What Glitched Nova (Blood) contains or was ported from. The full license texts a
 
 | Work | Where | License | Copyright |
 |---|---|---|---|
-| [Blood](https://github.com/anomalyco/blood) 0.0.22 | `pkg/`, changed as `pkg/UPSTREAM.md` lists, and its standard library in every program | MIT: [Blood.txt](licenses/Blood.txt) | 2026 Anomaly |
+| [Blood](https://github.com/anomalyco/blood) 0.0.25 | `pkg/`, changed as `pkg/UPSTREAM.md` lists, and its standard library in every program | MIT: [Blood.txt](licenses/Blood.txt) | 2026 Anomaly |
 | Works in Blood: Unicode data, zstd, libdeflate, Ghostty, musl and others | `pkg/`, standard library | Each its own: [pkg/THIRD-PARTY-NOTICES.md](pkg/THIRD-PARTY-NOTICES.md) (`Blood-third-party.md` in a bundle), [Unicode.txt](licenses/Unicode.txt) | See there |
 | [MyGo](https://github.com/egoist/mygo) 1.0.0-beta.15 | Ported: the Markdown parser and view and the highlighter in `app/richtext`, effects in `app/theme`, the background in `app/ui/wind` | MIT: [MyGo.txt](licenses/MyGo.txt) | 2026 MyGo contributors |
 | [pele-go](https://github.com/Broderick-Westrope/pele-go) 0.2.0, a port of [Pele](https://github.com/obsidianmd/pele) | Ported: `app/pele` | MIT: [Pele.txt](licenses/Pele.txt) | 2026 Brodie Westrope; 2026 kepano |

@@ -14,7 +14,7 @@ What differs from the original for good or for now is in [GAPS.md](GAPS.md). Bug
 
 ## Build and start
 
-You need a Mac with Apple silicon, macOS 15 or later (to build; the app is built for macOS 13 or later, and was tried on 14 and 27), Xcode's command line tools, and [Blood](https://github.com/anomalyco/blood#get-started) 0.0.22: after its installer, run `blood toolchain install 0.0.22`.
+You need a Mac with Apple silicon, macOS 15 or later (to build; the app is built for macOS 14.4 or later, and was tried on 14 and 27), Xcode's command line tools, and [Blood](https://github.com/anomalyco/blood#get-started) 0.0.25: after its installer, run `blood toolchain install 0.0.25`.
 
 ```sh
 tools/start.sh                          # build if needed, and try the app on temporary data
