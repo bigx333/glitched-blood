@@ -155,6 +155,9 @@ typedef struct MacShell {
     bool               wants_ticks; // As the last frame asked.
     bool               steady;      // Whether 60 a second are enough for it (pace_mac.inc).
     uint64_t           again_ns;    // When its last frame was last shown again.
+    bool               alone;       // Whether its ticks need no more than that (again_tick).
+    bool               again_later; // Whether a tick waits for something to draw into.
+    bool               placed;      // Whether its last frame had pages (surface_mac.inc).
     float              link_rate;   // As the link was asked last, 0 for the display's own.
     bool               covered;     // Nobody sees the window (cover_mac.inc).
     NSTimer           *cover_timer;
@@ -957,6 +960,42 @@ static void set_display_link_active(MacShell *s, bool active) {
             dl.paused = YES;
         }
     }
+}
+
+// The last frame once more with its shaders at `time`, on the main thread. 0 when a whole frame has to come.
+static uint64_t shell_again(MacShell *s, float time, bool at_hand) {
+    // While AppKit moves the window's parts, they and the picture have to come together.
+    if (!s->metal || s->sync_next_present || s->in_live_resize || s->in_set_frame_size
+        || (!s->headless && !ui_shell_core_is_visible(&s->core))) return 0;
+    const uint64_t now = shell_now_ns(s);
+    // Covered, it's shown as seldom as it ticks then (cover_mac.inc).
+    if (s->covered && now - s->again_ns < (uint64_t)(COVERED_TICK_S * 1e9)) return 1;
+    s->again_ns = now;
+    return ui_metal_again(s->metal, time, at_hand);
+}
+
+// `ui.shader_clock`
+static float again_time(uint64_t ts) { return (float)((double)(ts % 4096000000000uLL) / 1.0e9); }
+
+// Something to draw into has come for the tick of `ts`, whose picture is a little late.
+static void again_late(uint64_t host, uint64_t ts) {
+    BORROW_SHELL(s, host);
+    if (!s) return;
+    s->again_later = false;
+    // Not if another tick has come meanwhile, which looks for itself.
+    if (s->alone && s->last_tick_ns == ts) (void)shell_again(s, again_time(ts), true);
+}
+
+// A tick of a window in which only shaders move (UI_PRESENT_ALONE), without waking the app: AppKit asks the system who is
+// in front for each event it hands over, and the app's own turn costs more than this picture. It must not wait: until it
+// returns AppKit hands over neither keys nor messages.
+static bool again_tick(MacShell *s, uint64_t ts) {
+    const uint64_t took = shell_again(s, again_time(ts), true);
+    if (took == UI_AGAIN_LATER && !s->again_later) {
+        s->again_later = true;
+        ui_metal_when_at_hand(s->metal, again_late, s->handle, ts);
+    }
+    return took != 0;
 }
 
 // A borderless panel takes key when allowsKey is YES (default), or stays non-key when NO
@@ -2148,6 +2187,16 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
     pthread_mutex_lock(&s->mu);
     uint64_t ts = shell_display_link_ns(target_s, now_ns, s->last_tick_ns);
     HostEvent ev = { .kind = 1u, .mods = 0, .a = 0, .b = 0, .t_ns = ts };
+    // What waits for the loop goes first: a picture can wait for its drawable for most of a tick.
+    const bool waits = s->inbox_head != s->inbox_tail || s->wake_pending || s->fd_overflow || s->quit_pending || ui_shell_wake_is_pending(&g_wake_pending);
+    if (s->alone && !live_modal && !waits) {
+        s->last_tick_ns = ts;
+        pthread_mutex_unlock(&s->mu);
+        if (again_tick(s, ts)) return;
+        // A whole frame has to come.
+        s->alone = false;
+        pthread_mutex_lock(&s->mu);
+    }
     if (live_modal) {
         s->last_tick_ns = ts;
     } else {
@@ -3547,19 +3596,14 @@ uint64_t blood_ui_present_frame(
 
     if (!offscreen_only) {
         s->steady = (flags & UI_PRESENT_STEADY) != 0;
+        s->alone = (flags & UI_PRESENT_ALONE) != 0;
         set_display_link_active(s, any_active);
     }
     if ((flags & UI_PRESENT_AGAIN) != 0) {
-        // While AppKit moves the window's parts, they and the picture have to come together.
-        if (offscreen_only || !on_main || text_len != sizeof(float) || s->sync_next_present || s->in_live_resize || s->in_set_frame_size
-            || (!s->headless && !ui_shell_core_is_visible(&s->core))) return 0;
-        const uint64_t now = shell_now_ns(s);
-        // Covered, it's shown as seldom as it ticks then (cover_mac.inc).
-        if (s->covered && now - s->again_ns < (uint64_t)(COVERED_TICK_S * 1e9)) return 1;
-        s->again_ns = now;
+        if (offscreen_only || !on_main || text_len != sizeof(float)) return 0;
         float time;
         memcpy(&time, text_bytes, sizeof(time));
-        return ui_metal_again(s->metal, time);
+        return shell_again(s, time, false);
     }
 
     uint32_t qn = (uint32_t)(quad_count < UINT32_MAX ? quad_count : UINT32_MAX);

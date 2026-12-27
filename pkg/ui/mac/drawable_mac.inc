@@ -27,6 +27,7 @@
     atomic_uint misses; // How many frames in a row weren't shown.
     atomic_ullong last; // The latest frame handed over.
     bool asked;
+    bool ahead; // Asked for before it was needed: nobody has waited for it yet.
 }
 @end
 
@@ -106,24 +107,42 @@ static void layer_transaction(CAMetalLayer *layer, bool with) {
     if (layer.presentsWithTransaction != (BOOL)with) layer.presentsWithTransaction = with;
 }
 
+static void drawable_ask(UiDrawableGate *g) {
+    if (g->asked) return;
+    g->asked = true;
+    dispatch_async(g->queue, ^{
+        @autoreleasepool {
+            id<CAMetalDrawable> d = [g->layer nextDrawable];
+            bool any = d != nil;
+            g->got = d;
+            dispatch_semaphore_signal(g->done);
+            if (!atomic_exchange(&g->late, false)) return;
+            if (any) drawable_wake(g); else frame_owed(g);
+        }
+    });
+}
+
+// The one asked for, if it is there, and else none, without waiting. Who draws with it asks for the next one right after,
+// so that it's there in time.
+static id<CAMetalDrawable> drawable_at_hand(UiDrawableGate *g) {
+    if (!g) return nil;
+    if (!g->asked) g->ahead = true;
+    drawable_ask(g);
+    if (dispatch_semaphore_wait(g->done, DISPATCH_TIME_NOW) != 0) return nil;
+    id<CAMetalDrawable> d = g->got;
+    g->got = nil;
+    g->asked = g->ahead = false;
+    CGSize size = g->layer.drawableSize;
+    return d && fabs((double)d.texture.width - size.width) < 1.0 && fabs((double)d.texture.height - size.height) < 1.0 ? d : nil;
+}
+
 static id<CAMetalDrawable> take_drawable(UiMetal *m, UiDrawableGate *g) {
     if (!g) return nil;
-    const int64_t wait = (atomic_load(&m->covered) || g->asked ? DRAWABLE_WAIT_PENDING_MS : DRAWABLE_WAIT_MS) * (int64_t)NSEC_PER_MSEC;
+    const int64_t wait = (atomic_load(&m->covered) || (g->asked && !g->ahead) ? DRAWABLE_WAIT_PENDING_MS : DRAWABLE_WAIT_MS) * (int64_t)NSEC_PER_MSEC;
     const dispatch_time_t until = dispatch_time(DISPATCH_TIME_NOW, wait);
+    g->ahead = false;
     for (int tries = 0; tries < 2; tries++) {
-        if (!g->asked) {
-            g->asked = true;
-            dispatch_async(g->queue, ^{
-                @autoreleasepool {
-                    id<CAMetalDrawable> d = [g->layer nextDrawable];
-                    bool any = d != nil;
-                    g->got = d;
-                    dispatch_semaphore_signal(g->done);
-                    if (!atomic_exchange(&g->late, false)) return;
-                    if (any) drawable_wake(g); else frame_owed(g);
-                }
-            });
-        }
+        drawable_ask(g);
         if (dispatch_semaphore_wait(g->done, until) != 0) {
             atomic_store(&g->late, true);
             if (dispatch_semaphore_wait(g->done, DISPATCH_TIME_NOW) != 0) return nil;

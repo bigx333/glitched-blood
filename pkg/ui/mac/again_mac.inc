@@ -14,20 +14,23 @@ static bool again_owes(UiMetal *m) {
 }
 
 // Draws the last frame with its live shaders at `time`, in seconds. Returns 0 when it can't and a whole frame has to
-// come, else the microseconds it took, at least 1.
-uint64_t ui_metal_again(UiMetal *m, float time) {
+// come, else the microseconds it took, at least 1. With `at_hand` it waits for nothing, and says UI_AGAIN_LATER when no
+// drawable is there. What waits here keeps keys and messages waiting.
+uint64_t ui_metal_again(UiMetal *m, float time, bool at_hand) {
     if (!m || !m->last_frame.valid || !m->queue || !m->inflight || !m->shaders || again_owes(m)) return 0;
     const uint64_t t0 = now_ns(m);
     UiShaderLane *lane = m->shaders;
     UiLastFrame *f = &m->last_frame;
     const uint32_t ri = f->ri;
     @autoreleasepool {
-        if (dispatch_semaphore_wait(m->inflight, dispatch_time(DISPATCH_TIME_NOW, (int64_t)metal_frame_wait_ns(m))) != 0) return 0;
+        // The layer above hosted pages keeps its picture unless a shader may be in it.
+        const bool pages = m->overlay_layer && !m->headless, both = pages && f->ov_i_count > 0u;
+        // Two drawables at once are for a caller that waits.
+        if (at_hand && (both || m->headless)) return 0;
+        if (dispatch_semaphore_wait(m->inflight, at_hand ? DISPATCH_TIME_NOW : dispatch_time(DISPATCH_TIME_NOW, (int64_t)metal_frame_wait_ns(m))) != 0) return at_hand ? UI_AGAIN_LATER : 0;
         dispatch_semaphore_t permit = m->inflight;
         id<CAMetalDrawable> drawable = nil, over = nil;
         id<MTLTexture> target = nil;
-        // The layer above hosted pages keeps its picture unless a shader may be in it.
-        const bool pages = m->overlay_layer && !m->headless, both = pages && f->ov_i_count > 0u;
         if (m->headless) {
             if (ensure_offscreen_texture(m)) target = m->offscreen_tex;
         } else {
@@ -38,7 +41,13 @@ uint64_t ui_metal_again(UiMetal *m, float time) {
                 layer_transaction(m->overlay_layer, false);
                 over = take_drawable(m, m->overlay_gate);
             }
-            if (!both || over) drawable = take_drawable(m, m->gate);
+            if (at_hand) {
+                drawable = drawable_at_hand(m->gate);
+                if (!drawable) {
+                    dispatch_semaphore_signal(permit);
+                    return UI_AGAIN_LATER;
+                }
+            } else if (!both || over) drawable = take_drawable(m, m->gate);
             target = drawable.texture;
         }
         pthread_mutex_lock(&m->post_pass_mu);
@@ -76,11 +85,20 @@ uint64_t ui_metal_again(UiMetal *m, float time) {
             [cb presentDrawable:drawable];
             if (over) [cb presentDrawable:over];
             [cb commit];
+            if (at_hand) {
+                m->gate->ahead = true;
+                drawable_ask(m->gate);
+            }
         }
         m->again_n++;
     }
     const uint64_t us = (now_ns(m) - t0) / 1000uLL;
     return us > 0uLL ? us : 1uLL;
+}
+
+void ui_metal_when_at_hand(UiMetal *m, void (*then)(uint64_t host, uint64_t ts), uint64_t host, uint64_t ts) {
+    // The queue asks for one drawable after the other, so this comes after the one that is on its way.
+    if (m && m->gate) dispatch_async(m->gate->queue, ^{ dispatch_async(dispatch_get_main_queue(), ^{ then(host, ts); }); });
 }
 
 // How often it did. For tests.

@@ -155,7 +155,9 @@ bool     ui_metal_trace_enabled(const UiMetal *m);
 void     ui_metal_trace_sync_tx(UiMetal *m, uint32_t reason_mask, bool flushed, uint64_t flush_ns);
 bool     ui_metal_save_png(UiMetal *m, const char *path);
 bool     ui_metal_hold(UiMetal *m, const float *pages, uint32_t n); // held_mac.inc
-uint64_t ui_metal_again(UiMetal *m, float time); // again_mac.inc
+uint64_t ui_metal_again(UiMetal *m, float time, bool at_hand); // again_mac.inc
+#define UI_AGAIN_LATER UINT64_MAX // From ui_metal_again: nothing was at hand to draw into.
+void ui_metal_when_at_hand(UiMetal *m, void (*then)(uint64_t host, uint64_t ts), uint64_t host, uint64_t ts); // On the main thread, once that has come.
 uint64_t ui_metal_again_count(const UiMetal *m);
 void     ui_metal_drop_held(UiMetal *m);
 bool     ui_metal_has_held(const UiMetal *m);

@@ -63,6 +63,12 @@
 #define UI_PRESENT_AGAIN          0x40u
 #endif
 
+// Until the next frame the host may do that by itself at each tick, and need not tell of the ticks (Glitched Nova addition,
+// macOS only).
+#ifndef UI_PRESENT_ALONE
+#define UI_PRESENT_ALONE          0x80u
+#endif
+
 // The upper half of blood_ui_present_frame's flags: a number that changes with what has the focus, 0 for nothing
 // (Glitched Nova addition, see pkg/UPSTREAM.md).
 #define UI_PRESENT_FOCUS_SHIFT 32u

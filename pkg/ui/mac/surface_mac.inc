@@ -79,10 +79,14 @@ static void shell_place_views(MacShell *s, const ImageInst *at, uint32_t n) {
         out[m++] = p;
     }
     NSView *ov = s->overlay_metal_view;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    place(root, s->metal_view, ov.superview == root ? ov : nil, out, m);
-    [CATransaction commit];
+    // Without pages, now as in the last frame, nothing is to be placed, and each transaction goes to the window server.
+    if (m > 0u || s->placed) {
+        s->placed = m > 0u;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        place(root, s->metal_view, ov.superview == root ? ov : nil, out, m);
+        [CATransaction commit];
+    }
     free(out);
     free(over);
 }
