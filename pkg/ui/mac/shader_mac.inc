@@ -6,7 +6,7 @@
 // frame's text bytes, and its time; ui.engine.shader_payload writes the payload:
 //
 //   8 words: magic, pass count, text offset, text length, text size (1/16 pt), text key, align, 0
-//   12 words a pass: program, w, h, uniform bytes, instances, stride, 4 images, 0, 0
+//   12 words a pass: program, w, h, uniform bytes, instances, stride, 4 images, whether the shader makes them, 0
 //   each pass's uniforms, then its instances (x, y, w, h and `stride` floats each); then the text
 //
 // The last pass draws in the window, the others into textures of w by h pixels that later passes
@@ -41,6 +41,7 @@ _Static_assert(sizeof(UiShaderUniforms) == 112, "matches BloodShaderDraw");
 typedef struct {
     uint32_t program, w, h, uniform_off, data_off, instances, stride;
     uint32_t image[4];
+    bool made; // The vertex stage places the instances; they have no data.
 } UiShaderPass;
 
 typedef struct {
@@ -310,10 +311,10 @@ static bool shader_capture_one(UiMetal *m, UiShaderLane *lane, uint32_t ri, cons
     for (uint32_t i = 0; i < n; i++) {
         const uint8_t *h = p + UI_SHADER_HEAD + (size_t)i * UI_SHADER_PASS_HEAD;
         UiShaderPass ps = { .program = shader_word(h, 0), .w = shader_word(h, 1), .h = shader_word(h, 2),
-                            .instances = shader_word(h, 4), .stride = shader_word(h, 5) };
+                            .instances = shader_word(h, 4), .stride = shader_word(h, 5), .made = shader_word(h, 10) == 1u };
         uint64_t ulen = shader_word(h, 3);
         if (ps.stride > 64u || ps.instances > 65536u) return false;
-        uint64_t dlen = (uint64_t)ps.instances * (4u + ps.stride) * 4u;
+        uint64_t dlen = ps.made ? 0u : (uint64_t)ps.instances * (4u + ps.stride) * 4u;
         if (ulen > len - off || dlen > len - off - ulen) return false;
         if (i + 1u < n && (ps.w == 0u || ps.h == 0u || ps.w > 8192u || ps.h > 8192u)) return false;
         for (uint32_t k = 0; k < 4u; k++) {
@@ -438,6 +439,7 @@ static void shader_encode(UiMetal *m, id<MTLRenderCommandEncoder> enc, id<MTLRen
     [enc setRenderPipelineState:pso];
     [enc setVertexBytes:d length:sizeof(*d) atIndex:6];
     [enc setVertexBuffer:lane->buf[ri] offset:ps->data_off atIndex:7];
+    if (ps->made) [enc setVertexBuffer:lane->buf[ri] offset:ps->uniform_off atIndex:5];
     [enc setFragmentBuffer:lane->buf[ri] offset:ps->uniform_off atIndex:5];
     [enc setFragmentBytes:d length:sizeof(*d) atIndex:6];
     [enc setFragmentBuffer:lane->buf[ri] offset:ps->data_off atIndex:7];

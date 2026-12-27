@@ -31,10 +31,14 @@ struct ShaderIn {
     float time;     // Seconds.
     uint instance;  // Which of ShaderDraw.instances, else 0.
     uint count;
+    float4 a, b;    // What `make` gave the quad.
     device const float *data;
     // Float `i` of the instance's own, 0 past its last.
     float at(uint i) const { return i < count ? data[i] : 0.0f; }
 };
+
+// A quad that the shader's own `make` places: its rect in the node's points, and numbers for `shade`.
+struct ShaderMade { float4 rect; float4 a; float4 b; };
 
 struct ShaderImages {
     array<texture2d<float>, 4> tex;

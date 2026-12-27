@@ -28,6 +28,8 @@ A theme can bring more than colors (`vampire.blood`, `Palette.flair`): inks for 
 
 Effects: `shimmer`, `wave`, `contour` (the composer's notched, lit surface), `effort_glow`, `electric_border` and `background`. The references were drawn without a GPU, so `frozen: true` draws the flat fallbacks they show. `app/gallery/effects.blood` has the live ones.
 
+The ribbon is up to 27,000 small squares. The GPU places and colors them itself (`SHEET` in `shaders.blood`) from the numbers of `Look.sheet`; `Sheet.sample` says the same in Blood, for the light around the ribbon and for the test that compares the two. A change to one belongs in both.
+
 ## From MyGo to `ui.Box`
 
 | MyGo | Here |

@@ -4,17 +4,31 @@ struct BloodShaderV {
     float4 pos [[position]];
     float4 rect [[flat]];
     uint iid [[flat]];
+#ifdef SHADER_MAKES
+    float4 a [[flat]];
+    float4 b [[flat]];
+#endif
 };
 
 vertex BloodShaderV blood_shader_vs(uint vid [[vertex_id]], uint iid [[instance_id]],
+#ifdef SHADER_MAKES
+    constant Uniforms &u [[buffer(5)]],
+#endif
     constant BloodShaderDraw &d [[buffer(6)]], device const float *data [[buffer(7)]]) {
     const float2 corners[6] = { float2(0, 0), float2(1, 0), float2(0, 1), float2(1, 0), float2(1, 1), float2(0, 1) };
     BloodShaderV out;
     out.rect = d.rect;
+#ifdef SHADER_MAKES
+    ShaderMade made = make(iid, u);
+    out.rect = float4(d.rect.xy + made.rect.xy, made.rect.zw);
+    out.a = made.a;
+    out.b = made.b;
+#else
     if (d.instances > 0u) {
         device const float *r = data + iid * (4u + d.stride);
         out.rect = float4(d.rect.xy + float2(r[0], r[1]), r[2], r[3]);
     }
+#endif
     float2 pt = out.rect.xy + corners[vid] * out.rect.zw;
     // A text mask may reach past the text's box, so the box itself does not bound the ink.
     if (d.flags & 2u) pt = (d.mask.xy + corners[vid] * d.mask.zw) / d.scale;
@@ -55,7 +69,14 @@ static inline ShaderIn blood_shader_in(BloodShaderV v, constant BloodShaderDraw 
     in.scale = d.scale;
     in.time = d.time;
     in.instance = v.iid;
+#ifdef SHADER_MAKES
+    in.count = 0u;
+    in.a = v.a;
+    in.b = v.b;
+#else
     in.count = d.instances > 0u ? d.stride : 0u;
+    in.a = in.b = float4(0.0f);
+#endif
     in.data = data + v.iid * (4u + d.stride) + 4u;
     return in;
 }

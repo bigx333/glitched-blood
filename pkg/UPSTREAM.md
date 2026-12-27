@@ -52,6 +52,7 @@ Backported from upstream `origin/dev` (`7d6d509`), same fields, defaults and wir
 - A shader draw is an `ImageInst` whose `image` has bit 30 set; its payload rides in the frame's text bytes and `uv` says where. No host ABI struct or `WindowHost` call changed.
 - Hook, `ui/mac/metal_mac.m`: `UiMetal.shaders`; the include before `draw_images` and a branch in its loop; `shader_encode_passes` in `encode_frame_passes`; `shader_capture` after the images are partitioned; the reset in `ui_metal_destroy`.
 - Hook, Blood: `ImageAt` gains `data_at`, `data_len` and `time`; `Decl.drifting` counts live shaders; `Shown.paint_ns` is set by `paint_live`; `emit_images_before` calls `shader_inst`; `append_extras` shifts `data_at`; the idle check in `step.blood` asks `drifting()` even without canvases; `package.blood` lists `nova_stubs.c`.
+- `ShaderDraw.made`: that many quads which the shader places itself, for many small ones that follow from a few numbers. A shader with `#define SHADER_MAKES` has `ShaderMade make(uint i, constant Uniforms &u)`, which the vertex stage calls for each quad: its rectangle, and `a` and `b` for the fragments (`ShaderIn.a`, `.b`). Nothing but the uniforms goes through the frame then. Without the define the source is as before.
 
 ### ui: CSS shadows, sRGB blending and font smoothing (macOS)
 
