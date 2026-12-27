@@ -234,6 +234,38 @@ function tool(id, name, input) { printf "{\\"type\\":\\"assistant\\",%s,\\"messa
 { print; fflush() }'
 """
 
+# The fake Claude, whose turns that hang do what the file `talk` says when they begin: "nothing" and they say nothing, as
+# one that thinks; "text" and they answer without end, 20 pieces of text a second, 400 characters.
+TALK = r"""#!/usr/bin/python3 -I
+import json, os, queue, subprocess, sys, threading
+R = os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0])))
+PART = ("The parser reads **one line at a time** and keeps what it knows of the block it is in, so that `next_line` never has to look back further than the start of a paragraph.\n\n"
+        "- It takes the *first* mark that fits, as the others can't begin inside it\n- A `list` ends with the first line that isn't indented\n- Blank lines count for the item before\n\n"
+        "```go\nfunc next(line string) (Block, bool) {\n\tif strings.TrimSpace(line) == \"\" {\n\t\treturn Block{}, false\n\t}\n\treturn read(line), true\n}\n```\n\n"
+        "What is left over goes to the paragraph that is open, and is measured once it is complete; see [the notes](https://example.com/notes) for why.\n\n")
+child = subprocess.Popen([R + "/kept/claude", *sys.argv[1:]], stdout=subprocess.PIPE)
+lines = queue.Queue()
+def read():
+    for l in child.stdout: lines.put(l)
+    lines.put(None)
+threading.Thread(target=read, daemon=True).start()
+def out(l): sys.stdout.buffer.write(l); sys.stdout.buffer.flush()
+while (l := lines.get()) is not None:
+    try: talk = open(R + "/talk").read().strip() if b"Working on it" in l else ""
+    except OSError: talk = ""
+    if not talk: out(l); continue
+    if talk == "nothing": continue
+    e, at = json.loads(l), 0
+    while True:
+        e["event"]["delta"]["text"] = "".join(PART[(at + i) % len(PART)] for i in range(20)); at += 20
+        out(json.dumps(e).encode() + b"\n")
+        try: l = lines.get(timeout=0.05); break
+        except queue.Empty: pass
+    if l is None: break
+    out(l)
+sys.exit(child.wait())
+"""
+
 
 def ready(bundle):
     """Puts the bundle into the VM, unless it is there already."""

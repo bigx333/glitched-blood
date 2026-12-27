@@ -1,7 +1,8 @@
-"""Parts of check.py: Home moves by itself, as the renderer shows the last frame again (pkg/ui/mac/again_mac.inc). So what
-changes has to be in the picture at once, nothing old may stay, and the ribbon has to go on."""
+"""Parts of check.py: Home, and a chat whose agent works, move by themselves, as the renderer shows the last frame again
+(pkg/ui/mac/again_mac.inc). So what changes has to be in the picture at once, nothing old may stay, and what moves has to go
+on."""
 import json, os, shlex, subprocess, time
-from vm import AREA, HERE, Missing, hand, run, vm
+from vm import AREA, BUSY, HERE, TALK, Missing, hand, run, vm
 from start import tool
 
 # In points of the screen, with the window as it opens: 1440 x 797 at (0, 25)
@@ -58,7 +59,9 @@ def home(a):
 
 
 def rate(a, name, least, most):
-    out = json.loads(run("./pace 3"))
+    for _ in range(3):  # Now and then the VM's stream gives nothing at all.
+        out = json.loads(run("./pace 3"))
+        if out["pictures"]: break
     n = out["pictures"] / out["seconds"]
     a.check(f"{name}: {least} to {most} pictures a second", least <= n <= most, f"{n:.1f}")
     a.say(f"{name}: {n:.1f} pictures a second")
@@ -271,4 +274,215 @@ int main(int c, char **v) { @autoreleasepool {
     [NSApp run]; } }
 """
 
-PARTS = (home_alone, home_window)
+# In a chat: its header without the dots, the sidebar without them, the pane on the right
+HEAD, SIDE, PANE = (285, 122, 330, 24), (34, 60, 196, 700), (900, 118, 520, 500)
+DOTS = (255, 122, 24, 24)
+CORNER = (1200, 700)  # A place in the pane on the right where nothing is
+
+
+def chat_alone(a):
+    """A chat while its agent works: silent, with a tool, answering; typing, hovering, menus, scrolling, another theme."""
+    a.check("less motion is off in the VM", not less_motion(a))
+    tool("pace", "IOSurface")
+    vm("put", AREA, HERE + "/nvcall.py")
+    call = lambda method, **params: json.loads(run(f"python3 nvcall.py {method} " + shlex.quote(json.dumps(params))) or "null")
+    run("mkdir -p kept; ln -sf $PWD/fakes kept/claude; rm bin/claude; cat > bin/claude; chmod +x bin/claude", stdin=TALK)
+    a.project()
+    time.sleep(6)  # The notification
+    e = Eyes(a)
+
+    def composer():
+        """The lowest one: a long answer is a text area too."""
+        return max((n for n in a.tree() if n.role == "AXTextArea" and n.w > 150 and 220 < n.x < 800), key=lambda n: n.y)
+
+    def last():
+        """The row under the last reply, which says who gave it."""
+        end, under = time.time() + 6, composer().y
+        while time.time() < end:
+            found = [n for n in a.tree() if "Sonnet 5.6" in n.name + n.value and 240 < n.x < 400 and n.w < 200 and n.y < under]
+            if found: return max(found, key=lambda n: n.y)
+            time.sleep(0.3)
+        raise Missing("no reply in view")
+
+    def chat(until):
+        """The messages above a height, without the ages beside them."""
+        return (262, 158, 330, max(until - 162, 20))
+
+    def drawn():
+        for dx in (0, 6, 0): hand("scroll", CORNER[0] + dx, CORNER[1], 0)  # The pointer moves, and the app draws
+        time.sleep(0.3)
+
+    def kept(name, *places, wait=1.2):
+        time.sleep(wait)
+        p = e.see(name)
+        drawn()
+        q = e.see(name + "-drawn")
+        d = e.other(p, q, *places, (0, 0, 1, 1))[:-1]
+        a.check(f"{name}: nothing old is left in the picture", max(d) < 0.4, f"{d} % differ from a new drawing")
+        return p
+
+    def moves(name, place):
+        # The dots repeat every 1.6 s, so two pictures can be alike.
+        p, seen = e.see(name + "-one"), []
+        for wait in (0.3, 0.8):
+            time.sleep(wait)
+            seen.append(e.other(p, e.see(name + "-later"), place))
+        a.check(f"{name}: what works moves", max(seen) > 1, seen)
+
+    # Silent
+    run("echo nothing > talk")
+    a.send("[hang] Say nothing")
+    a.one("Stop", exact=True, limit=15)
+    hand("scroll", *CORNER, 0)
+    time.sleep(2)
+    rate(a, "an agent that says nothing", 24, 62)
+    moves("silent", DOTS)
+    c, end = composer(), last().y
+    words = (c.x, c.y, 300, 24)
+    was = kept("silent", HEAD, SIDE, PANE, chat(end), words)
+    call("thread.create", title="Came by itself", providerId="claude", modelId="sonnet")
+    p = kept("thread-came", HEAD, SIDE, PANE, chat(end))
+    a.check("a thread that comes by itself shows in the sidebar", e.other(was, p, SIDE) > 0.3, e.other(was, p, SIDE))
+    a.click(c)
+    a.type("Words that have to show")
+    hand("scroll", *CORNER, 0)
+    q = kept("typed", HEAD, SIDE, chat(end))
+    a.check("typed: the words show", e.other(p, q, words) > 2, e.other(p, q, words))
+    a.key("Cmd+A", "Backspace")
+    fork = a.one("Fork", "Button")
+    at = (fork.x, fork.y, fork.w, fork.h)
+    before = e.see("before-hover")
+    hand("scroll", *fork.mid, 0)
+    time.sleep(0.8)
+    p = e.see("hover")
+    hand("scroll", *CORNER, 0)
+    time.sleep(1.2)
+    q = e.see("hover-gone")
+    a.check("a button under the pointer is lit, and not after", e.other(before, p, at, by=0) > 20 and e.other(before, q, at, by=0) < 0.4, (e.other(before, p, at, by=0), e.other(before, q, at, by=0)))
+    a.click("Model: ")
+    time.sleep(0.8)
+    p = e.see("menu")
+    a.key("Escape")
+    hand("scroll", *CORNER, 0)
+    menu = (270, c.y - 240, 300, 200)
+    q = kept("menu-closed", HEAD, SIDE, PANE)
+    a.check("a menu shows, and nothing of it is left", e.other(before, p, menu) > 5 and e.other(before, q, menu) < 1, (e.other(before, p, menu), e.other(before, q, menu)))
+    for name in ("dark", "light"):
+        was = e.see("before-" + name)
+        a.key("Cmd+K")
+        a.one("Search threads, issues", role="")
+        a.type("> toggle light")
+        time.sleep(0.5)
+        a.click("Toggle Light / Dark Mode", role="")
+        hand("scroll", *CORNER, 0)
+        p = kept("theme-" + name, HEAD, SIDE, PANE, chat(end))
+        a.check(f"to {name}: all of the window changes", min(e.other(was, p, SIDE, PANE)) > 80, e.other(was, p, SIDE, PANE))
+    a.click("Stop", exact=True)
+    a.shows("Stopped")
+    hand("scroll", *CORNER, 0)
+    time.sleep(7)  # The notification, and the bars
+    p, q = e.see("stopped"), None
+    time.sleep(1)
+    q = e.see("stopped-later")
+    a.check("stopped: the dots are gone and nothing moves", e.other(p, q, HEAD, DOTS, SIDE, PANE) == [0, 0, 0, 0], e.other(p, q, HEAD, DOTS, SIDE, PANE))
+
+    # An answer without end: the view follows it.
+    run("echo text > talk")
+    a.click(composer())
+    a.type("[hang] Say much")
+    a.key("Return")
+    a.one("The parser reads", role="", limit=15)
+    hand("scroll", *CORNER, 0)
+    time.sleep(6)
+    top = composer().y
+    seen = []
+    for _ in range(5):
+        n = last()
+        seen.append(round(n.y))
+        time.sleep(0.6)
+    a.check("the end of an answer that comes in stays in view", all(top - 160 < y < top for y in seen), (seen, top))
+    rate(a, "an answer that comes in", 24, 62)
+    hand("scroll", 560, 400, -500)
+    time.sleep(1.5)
+    a.shows("Scroll to latest", called="scrolled up, there's a way back to the end")
+    p = e.see("scrolled-up")
+    time.sleep(1.5)
+    q = e.see("scrolled-up-later")
+    a.check("scrolled up, the text stays where it is while more comes", e.other(p, q, (262, 170, 560, 330)) < 0.2, e.other(p, q, (262, 170, 560, 330)))
+    hand("scroll", 560, 400, 200000)
+    time.sleep(2)
+    n = last()
+    a.check("at the end again it follows", top - 160 < n.y < top, (n, top))
+    a.click("Stop", exact=True)
+    hand("scroll", *CORNER, 0)
+    time.sleep(7)
+    end = last().y
+    p = kept("answered", HEAD, SIDE, PANE, chat(end))
+    said = a.sql("SELECT text FROM messages WHERE role = 'assistant' ORDER BY created_at DESC LIMIT 1").strip().split("\n")[-1].strip("`*- ")
+    a.check("the last words of the answer are there", len(said) < 3 or a.has(said.split("](")[0].split("`")[-1][-12:]), said[-60:])
+
+    # Spinners and moving light
+    run("rm -f talk bin/claude; cat > bin/claude; chmod +x bin/claude; touch busy", stdin=BUSY)
+    a.thread("Another talk")
+    a.send("[hang] Test it")
+    a.one("Cancel active run", limit=15)
+    hand("scroll", *CORNER, 0)
+    time.sleep(2)
+    rate(a, "spinners and moving light", 24, 62)
+    n = a.one("Cancel active run")
+    moves("a tool", (264, n.y - 2, 110, 28))
+    kept("a tool", HEAD, SIDE, PANE)
+    a.click("Stop", exact=True)
+    run("rm -f busy")
+
+
+# In the VM: waits.py "X Y W H" TIMES COMMAND...: how long after each command, in ms, that part of the display looks different.
+WAITS = r"""import json, subprocess, sys, time
+place, times, command = sys.argv[1].split(), int(sys.argv[2]), sys.argv[3]
+out = []
+for i in range(times):
+    w = subprocess.Popen(["./shows", *place, "4"], stdout=subprocess.PIPE, text=True)
+    w.stdout.readline()
+    t = time.time()
+    subprocess.run(command.replace("NUMBER", str(i)), shell=True, stdout=subprocess.DEVNULL)
+    at = w.stdout.read().strip()
+    out.append(4000 if at == "never" else round((float(at) - t) * 1000))
+    w.wait()
+    time.sleep(0.4)
+print(json.dumps(out))
+"""
+
+
+def waits(a, place, times, command):
+    return json.loads(run(f"python3 waits.py '{' '.join(map(str, place))}' {times} " + shlex.quote(command)) or "[]")
+
+
+def prompt(a, most=350):
+    """What comes to a chat whose agent works shows at once, though the renderer draws the last frame again and again:
+    a thread from the daemon, and a letter that is typed. On 27 December 2026 both took some 200 ms, of which the daemon's
+    call and the tool that types take the most."""
+    tool("shows", "IOSurface")
+    tool("pace", "IOSurface")
+    vm("put", AREA, HERE + "/nvcall.py")
+    run("cat > waits.py", stdin=WAITS)
+    run("mkdir -p kept; ln -sf $PWD/fakes kept/claude; rm bin/claude; cat > bin/claude; chmod +x bin/claude; echo nothing > talk", stdin=TALK)
+    a.project()
+    time.sleep(6)  # The notification
+    a.send("[hang] Say nothing")
+    a.one("Stop", exact=True, limit=15)
+    c = a.composer()
+    hand("scroll", *CORNER, 0)
+    time.sleep(2)
+    rate(a, "an agent that says nothing", 24, 62)
+    for what, place, command in (("a thread that comes", (30, 430, 200, 330), """python3 nvcall.py thread.create '{"title": "Came NUMBER", "providerId": "claude", "modelId": "sonnet"}'"""),
+                                 ("a letter", (round(c.x), round(c.y), 300, 24), "~/hand type W")):
+        if what == "a letter":
+            a.click(c)
+            hand("scroll", *CORNER, 0)
+            time.sleep(0.5)
+        ms = waits(a, place, 12, command)
+        a.check(f"{what} shows within {most} ms", ms and max(ms) <= most, ms)
+        a.say(f"{what}: {sorted(ms)} ms")
+
+
+PARTS = (home_alone, home_window, chat_alone, prompt)
