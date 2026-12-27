@@ -3,6 +3,8 @@
 Copied unchanged from https://github.com/anomalyco/blood at `v0.0.25` (`427981f4d5a53da52eaa1f70b75170bd23c2de46`), MIT (see `LICENSE`).
 They live at the path upstream uses so their manifests need no edits. Every local change must be listed here.
 
+Only packages that `app/` needs are here, with what they and their tests depend on. An update must leave out the rest again: the audio, SQL, Markdown, Mermaid, SVG, syntax, Git, file watching and Android ones among them. `ui/android_vk_tests.blood` went with `ui/android`. `ui/examples` stays, as tests of `ui` read it, and `http/tls`, as those of the proxies use it.
+
 ## Local changes
 
 New files are ours alone; "hook" marks an edit to an upstream file to carry over on a rebase.
