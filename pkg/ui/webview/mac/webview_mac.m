@@ -110,6 +110,9 @@ static void push_event(uint32_t kind, uint64_t page, uint64_t request, int64_t c
 }
 @end
 
+// WebKitErrorCannotUseRestrictedPort
+#define WV_PORT_REFUSED 103
+
 // _WKRenderingProgressEventFirstVisuallyNonEmptyLayout
 #define WV_FIRST_LAYOUT_WITH_CONTENT (1u << 1)
 
@@ -135,6 +138,7 @@ static void push_event(uint32_t kind, uint64_t page, uint64_t request, int64_t c
 @property(nonatomic) NSMapTable<WKDownload *, NSString *> *saving;
 @property(nonatomic) BOOL asked, observing, clipsToVisible, closed;
 @property(nonatomic) NSString *lastURL;
+@property(nonatomic) NSString *heading; // Where the load under way goes, until its document comes.
 @end
 
 static NSString *page_url(NovaPage *p) { return p.web.URL.absoluteString ?: @""; }
@@ -275,8 +279,15 @@ static NSData *png_of(CGImageRef img, CGColorRef under, bool *clear) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), now);
 }
 
+- (void)webView:(WKWebView *)w didStartProvisionalNavigation:(WKNavigation *)n {
+    (void)w; (void)n;
+    self.heading = page_url(self);
+}
+
 - (void)webView:(WKWebView *)w didCommitNavigation:(WKNavigation *)n {
     (void)w; (void)n;
+    NSString *to = self.heading;
+    self.heading = nil;
     // A page on WebKit's own ground: WebKit knows which that is.
     if (self.settled && !self.between) self.between = self.web.underPageBackgroundColor;
     if (!self.hasGround) self.between = nil;
@@ -285,6 +296,10 @@ static NSData *png_of(CGImageRef img, CGColorRef under, bool *clear) {
     [self ground:self.between ?: self.fill];
     self.lastURL = page_url(self);
     [self push:WV_EV_NAVIGATED request:0 code:0 strings:@[self.lastURL]];
+    // WebKit opens no address with a port it keeps for another service, as 6000. On macOS 14 it shows an empty page
+    // instead, without an error; later ones report a failure.
+    if (to.length && ![to isEqualToString:@"about:blank"] && [self.lastURL isEqualToString:@"about:blank"])
+        [self push:WV_EV_FAILED request:0 code:WV_PORT_REFUSED strings:@[to, @"WebKit does not open this address. Its port may be one kept for another service."]];
 }
 
 - (void)webView:(WKWebView *)w didFinishNavigation:(WKNavigation *)n {
