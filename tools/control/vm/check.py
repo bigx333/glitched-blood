@@ -9,7 +9,7 @@ anew with an empty home. A `WRONG` has a picture; look at it before you believe 
 import json, os, re, shlex, subprocess, sys, time, traceback
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from vm import AREA, DIR, App, Missing, hand, ready, run, vm
-import start, still, themes
+import start, still, themes, working
 import vm as machine
 
 PARTS = {}
@@ -1418,7 +1418,7 @@ def alerts(a):
     a.click("Stop", exact=True)
 
 
-for f in still.PARTS + start.PARTS + themes.PARTS: part(f)
+for f in still.PARTS + working.PARTS + start.PARTS + themes.PARTS: part(f)
 
 
 def enough_memory():
