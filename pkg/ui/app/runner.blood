@@ -178,7 +178,34 @@ priv fn slot_needs_disarm<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>) -> bool
     lw.sh.needs_active_disarm(slot_wants_display_link(lw.session))
 }
 
-priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, kind: ui.engine.FrameKind, fast: bool, now_ns: u64) needs { ui.WindowHost } {
+/// What the app draws by itself: whether as fast as the display can, and when next.
+@derive(Copy)
+priv struct OwnFrames { fast: bool, next_ns: Option<u64>, now_ns: u64, clock_ns: u64 }
+
+@budget(max_heap_allocs: 0)
+priv fn own_frames<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> OwnFrames { OwnFrames { fast: asks_fast(r.sh), next_ns: next_frame_at(r.sh), now_ns: r.now_ns(), clock_ns: pace_clock(r) } }
+
+/// Whether the window's display has to tick from now on, and how often, as flags of a frame (`pace.blood`).
+priv fn pace_flags<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, active: bool, own: OwnFrames) -> (bool, u64) {
+    let steady = lw.pace.settle(active && lw.session.scene.only_drifts(), own.fast, own.now_ns)
+    let slow = lw.pace.settle_slow(lw.session.scene.shows_again && lw.session.scene.slab.v.decl.only_shaders_drift() == (true, true), own.next_ns, own.clock_ns)
+    // The other hosts don't know the flag.
+    (active && !slow, if steady && std.os.target_os() == OS_MACOS { ui.PRESENT_STEADY } else { 0 })
+}
+
+/// Shows the window's last frame again at the time that is now, if the tick just heard asks for no more.
+priv fn show_again<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, own: OwnFrames) -> bool needs { ui.WindowHost } {
+    if !std.mem.replace(mut lw.session.scene.again_due, false) || lw.session.has_work() || lw.opened_this_turn || lw.sh.has_pending_submit() { return false }
+    let (ticks, flags) = pace_flags(mut lw, true, own)
+    if lw.sh.show_again(ui.shader_clock(lw.session.scene.now_ns), ticks, flags) {
+        lw.session.scene.shown_again()
+        return true
+    }
+    lw.session.scene.pending = lw.session.scene.pending.join(.Paint)
+    false
+}
+
+priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, kind: ui.engine.FrameKind, own: OwnFrames) needs { ui.WindowHost } {
     lw.laid = lw.session.scene.vp()
     let active = slot_wants_display_link(lw.session)
     if !(kind is ui.engine.FrameKind.Idle) || lw.sh.has_pending_submit() || lw.sh.needs_active_disarm(active) {
@@ -186,10 +213,9 @@ priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, kind: ui
         let sync = (!(kind is ui.engine.FrameKind.Idle) && lw.session.scene.surfaces_changed())
             || (lw.sh.core.pending_onscreen.pending && lw.sh.core.pending_onscreen.sync_surfaces)
         let flags = if sync { ui.PRESENT_SYNC_TX } else { 0u64 }
-        // The other hosts don't know the flag.
-        if lw.pace.settle(active && lw.session.scene.only_drifts(), fast, now_ns) && std.os.target_os() == OS_MACOS { flags |= ui.PRESENT_STEADY }
+        let (ticks, pace) = pace_flags(mut lw, active, own)
         // `Cmds.after` timers wake via poll timeout + synthetic `EV_TICK`, not the display link.
-        let _ = lw.sh.flush_with_anim(bytes, kind, active, active, flags)
+        let _ = lw.sh.flush_with_anim(bytes, kind, ticks, active, flags | pace)
     }
     let _ = lw.sh.set_cursor(lw.session.scene.cursor())
     if lw.pending_reveal && kind_visible(lw.spec.kind) && !lw.sh.has_pending_submit() {
@@ -976,10 +1002,18 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
 priv fn advance_step<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
     while r.cur_slot < r.live.len() {
         let ix = r.cur_slot
+        r.live[ix].session.scene.shows_again = std.os.target_os() == OS_MACOS && r.live[ix].sh.is_open()
+        if r.live[ix].session.scene.again_due {
+            let own = own_frames(r)
+            if show_again(mut r.live[ix], own) {
+                r.cur_slot += 1u64
+                continue
+            }
+        }
         if !r.live[ix].session.has_work() && !r.live[ix].opened_this_turn && !r.live[ix].sh.has_pending_submit() {
             if slot_needs_disarm(r.live[ix]) {
-                let (fast, now_ns) = (asks_fast(r.sh), r.now_ns())
-                present_slot(mut r.live[ix], ui.engine.FrameKind.Idle, fast, now_ns)
+                let own = own_frames(r)
+                present_slot(mut r.live[ix], ui.engine.FrameKind.Idle, own)
             }
             r.cur_slot += 1u64
             continue
@@ -1005,8 +1039,8 @@ priv fn advance_step<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.Tur
             return pump_to_turn(ix, move sizes)
         }
         r.live[ix].opened_this_turn = false
-        let (fast, now_ns) = (asks_fast(r.sh), r.now_ns())
-        present_slot(mut r.live[ix], r.size.finish(), fast, now_ns)
+        let own = own_frames(r)
+        present_slot(mut r.live[ix], r.size.finish(), own)
         if r.live[ix].session.quit() { r.quit_flag = true }
         r.cur_slot += 1u64
     }
@@ -1045,8 +1079,8 @@ pub fn Runner.after_step_draw<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> u
         return pump_to_turn(ix, move sizes)
     }
     r.live[ix].opened_this_turn = false
-    let (fast, now_ns) = (asks_fast(r.sh), r.now_ns())
-    present_slot(mut r.live[ix], r.size.finish(), fast, now_ns)
+    let own = own_frames(r)
+    present_slot(mut r.live[ix], r.size.finish(), own)
     if r.live[ix].session.quit() { r.quit_flag = true }
     r.cur_slot += 1u64
     r.phase = .Stepping
@@ -1308,7 +1342,7 @@ priv fn compute_wait_ms<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 {
         }
         // Active animations/scrolls/drift wait for the next host display-link EV_TICK; do not
         // busy-spin with wait_ms = 0 when the session itself has no pending work.
-        let active_ms = if r.live[i].pace.leads(pace_clock(r)) { STEADY_WAIT_MS } else { ui.app.ACTIVE_WAIT_MS }
+        let active_ms = if r.live[i].pace.slow { ui.Wakeup.wait_ms(.At { deadline_ns: r.live[i].pace.slow_ns }, pace_clock(r), STEADY_WAIT_MS) } else if r.live[i].pace.leads(pace_clock(r)) { STEADY_WAIT_MS } else { ui.app.ACTIVE_WAIT_MS }
         if (r.live[i].session.scene.wants_frame_now() || slot_needs_disarm(r.live[i])) && active_ms < best {
             best = active_ms
         }
@@ -2232,6 +2266,7 @@ priv fn queue_due_timer_ticks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, host
         // A scroll bar that is to fade needs one too. Without it the scene doesn't learn that it's time, and the loop
         // runs without a pause until something else is drawn.
         if ui.engine.bars_deadline(r.live[wi].session.scene.slab.shown) is .Some(at) && at <= eff_now && at > s_now && (due is .None || (due is .Some(d) && at > d)) { due = .Some(at) }
+        if r.live[wi].pace.beat(pace_clock(r)) { due = .Some(eff_now) }
         if due is .Some(max_due) {
             let seq = r.live[wi].seq
             let cover_ns = if s_now > max_due { s_now } else { max_due }

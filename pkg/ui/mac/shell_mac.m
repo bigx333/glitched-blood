@@ -154,6 +154,7 @@ typedef struct MacShell {
     bool               link_running;
     bool               wants_ticks; // As the last frame asked.
     bool               steady;      // Whether 60 a second are enough for it (pace_mac.inc).
+    uint64_t           again_ns;    // When its last frame was last shown again.
     float              link_rate;   // As the link was asked last, 0 for the display's own.
     bool               covered;     // Nobody sees the window (cover_mac.inc).
     NSTimer           *cover_timer;
@@ -3547,6 +3548,18 @@ uint64_t blood_ui_present_frame(
     if (!offscreen_only) {
         s->steady = (flags & UI_PRESENT_STEADY) != 0;
         set_display_link_active(s, any_active);
+    }
+    if ((flags & UI_PRESENT_AGAIN) != 0) {
+        // While AppKit moves the window's parts, they and the picture have to come together.
+        if (offscreen_only || !on_main || text_len != sizeof(float) || s->sync_next_present || s->in_live_resize || s->in_set_frame_size
+            || (!s->headless && !ui_shell_core_is_visible(&s->core))) return 0;
+        const uint64_t now = shell_now_ns(s);
+        // Covered, it's shown as seldom as it ticks then (cover_mac.inc).
+        if (s->covered && now - s->again_ns < (uint64_t)(COVERED_TICK_S * 1e9)) return 1;
+        s->again_ns = now;
+        float time;
+        memcpy(&time, text_bytes, sizeof(time));
+        return ui_metal_again(s->metal, time);
     }
 
     uint32_t qn = (uint32_t)(quad_count < UINT32_MAX ? quad_count : UINT32_MAX);

@@ -5,7 +5,7 @@
 // fades and draw order are an image's. uv holds the byte offset and length of its payload in the
 // frame's text bytes, and its time; ui.engine.shader_payload writes the payload:
 //
-//   8 words: magic, pass count, text offset, text length, text size (1/16 pt), text key, align, 0
+//   8 words: magic, pass count, text offset, text length, text size (1/16 pt), text key, align, whether it follows the clock
 //   12 words a pass: program, w, h, uniform bytes, instances, stride, 4 images, whether the shader makes them, 0
 //   each pass's uniforms, then its instances (x, y, w, h and `stride` floats each); then the text
 //
@@ -50,6 +50,7 @@ typedef struct {
     float text_box[4];  // Points in the window.
     float mask[4];      // Pixels in the target.
     float time;
+    bool live; // `time` is the window's clock (again_mac.inc).
 } UiShaderRec;
 
 @interface UiShaderText : NSObject {
@@ -305,7 +306,7 @@ static bool shader_capture_one(UiMetal *m, UiShaderLane *lane, uint32_t ri, cons
     if (n == 0u || n > 8u || lane->pass_n[ri] + n > UI_MAX_SHADER_PASSES) return false;
     uint64_t off = UI_SHADER_HEAD + (uint64_t)n * UI_SHADER_PASS_HEAD;
     if (off > len) return false;
-    UiShaderRec rec = { .first = lane->pass_n[ri], .passes = n, .text = -1, .time = in->uv[2] };
+    UiShaderRec rec = { .first = lane->pass_n[ri], .passes = n, .text = -1, .time = in->uv[2], .live = shader_word(p, 7) == 1u };
     uint8_t *dst = lane->buf[ri].contents;
     size_t cap = lane->buf[ri].length;
     for (uint32_t i = 0; i < n; i++) {

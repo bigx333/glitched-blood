@@ -57,6 +57,12 @@
 #define UI_PRESENT_STEADY         0x20u
 #endif
 
+// The last frame once more, with the shaders on the window's clock at the time that the text bytes hold, a float; the
+// other instances aren't read. It returns 0 when a whole frame has to come.
+#ifndef UI_PRESENT_AGAIN
+#define UI_PRESENT_AGAIN          0x40u
+#endif
+
 // The upper half of blood_ui_present_frame's flags: a number that changes with what has the focus, 0 for nothing
 // (Glitched Nova addition, see pkg/UPSTREAM.md).
 #define UI_PRESENT_FOCUS_SHIFT 32u

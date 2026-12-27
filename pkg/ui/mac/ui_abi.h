@@ -155,6 +155,8 @@ bool     ui_metal_trace_enabled(const UiMetal *m);
 void     ui_metal_trace_sync_tx(UiMetal *m, uint32_t reason_mask, bool flushed, uint64_t flush_ns);
 bool     ui_metal_save_png(UiMetal *m, const char *path);
 bool     ui_metal_hold(UiMetal *m, const float *pages, uint32_t n); // held_mac.inc
+uint64_t ui_metal_again(UiMetal *m, float time); // again_mac.inc
+uint64_t ui_metal_again_count(const UiMetal *m);
 void     ui_metal_drop_held(UiMetal *m);
 bool     ui_metal_has_held(const UiMetal *m);
 bool     ui_metal_screenshot(UiMetal *m, const char *path);

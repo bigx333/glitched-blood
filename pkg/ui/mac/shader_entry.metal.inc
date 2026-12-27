@@ -19,7 +19,7 @@ vertex BloodShaderV blood_shader_vs(uint vid [[vertex_id]], uint iid [[instance_
     BloodShaderV out;
     out.rect = d.rect;
 #ifdef SHADER_MAKES
-    ShaderMade made = make(iid, u);
+    ShaderMade made = make(iid, d.time, u);
     out.rect = float4(d.rect.xy + made.rect.xy, made.rect.zw);
     out.a = made.a;
     out.b = made.b;

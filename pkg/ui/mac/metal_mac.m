@@ -491,6 +491,7 @@ struct UiMetal {
     atomic_bool                offscreen_fresh;
     bool                       capturing_offscreen;
     UiLastFrame                last_frame;
+    uint64_t                   again_n; // How often it was drawn again (again_mac.inc).
 
     // One permit per frame in flight: a ring slot's CPU writes wait until the command buffer
     // that last read that slot has completed, so an upload never lands under a running GPU pass.
@@ -6208,6 +6209,11 @@ uint64_t ui_metal_render_frame(
         // out below hands its permit back, so its slot is free again, while advancing here wrapped a
         // fourth frame onto a slot the GPU was still reading.
         uint32_t ri = m->ring_ix;
+        // A frame drawn again (again_mac.inc) reads its slot longer than its permit says.
+        if (dispatch_group_wait(m->slot_done[ri], dispatch_time(DISPATCH_TIME_NOW, (int64_t)FRAME_WAIT_NS)) != 0) {
+            if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr0, 0uLL, TRACE_PH_PERMIT, 0u, &tf);
+            return drop_frame(m);
+        }
         InstanceSlot *slot = &m->slots[ri];
         bool sidebar = use_offscreen && isfinite(sidebar_w_pt) && sidebar_w_pt > 0.0f;
         uint32_t sn = strokes ? stroke_count : 0u;
@@ -6878,6 +6884,8 @@ uint64_t ui_metal_render_frame(
         return (t_sub1 - t_sub0) / 1000uLL;
     }
 }
+
+#include "again_mac.inc"
 
 uint64_t ui_metal_dropped_frames(UiMetal *m) { return m ? m->dropped_frames : 0; }
 uint64_t ui_metal_dropped_quads(UiMetal *m) { return m ? m->dropped_quads : 0; }

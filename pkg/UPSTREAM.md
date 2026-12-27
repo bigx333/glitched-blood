@@ -52,7 +52,7 @@ Backported from upstream `origin/dev` (`7d6d509`), same fields, defaults and wir
 - A shader draw is an `ImageInst` whose `image` has bit 30 set; its payload rides in the frame's text bytes and `uv` says where. No host ABI struct or `WindowHost` call changed.
 - Hook, `ui/mac/metal_mac.m`: `UiMetal.shaders`; the include before `draw_images` and a branch in its loop; `shader_encode_passes` in `encode_frame_passes`; `shader_capture` after the images are partitioned; the reset in `ui_metal_destroy`.
 - Hook, Blood: `ImageAt` gains `data_at`, `data_len` and `time`; `Decl.drifting` counts live shaders; `Shown.paint_ns` is set by `paint_live`; `emit_images_before` calls `shader_inst`; `append_extras` shifts `data_at`; the idle check in `step.blood` asks `drifting()` even without canvases; `package.blood` lists `nova_stubs.c`.
-- `ShaderDraw.made`: that many quads which the shader places itself, for many small ones that follow from a few numbers. A shader with `#define SHADER_MAKES` has `ShaderMade make(uint i, constant Uniforms &u)`, which the vertex stage calls for each quad: its rectangle, and `a` and `b` for the fragments (`ShaderIn.a`, `.b`). Nothing but the uniforms goes through the frame then. Without the define the source is as before.
+- `ShaderDraw.made`: that many quads which the shader places itself, for many small ones that follow from a few numbers. A shader with `#define SHADER_MAKES` has `ShaderMade make(uint i, float time, constant Uniforms &u)`, which the vertex stage calls for each quad: its rectangle, and `a` and `b` for the fragments (`ShaderIn.a`, `.b`). Nothing but the uniforms goes through the frame then. Without the define the source is as before.
 
 ### ui: CSS shadows, sRGB blending and font smoothing (macOS)
 
@@ -317,6 +317,16 @@ An overlay takes the focus with `cmds.focus`, and the caret with it: a `View.fie
 - New: `ui/mac/pace_mac.inc`, `ui/mac_pace_tests.blood`. The display link is asked for 60 ticks a second then, by `preferredFrameRateRange`, or on a display that isn't a multiple of 60 for the next lower whole number of refreshes. A display of 60 keeps its rate. Upstream asks for 80 to 120 always.
 - `Shell.frame_at` in `ui/app/sinks.blood`: a timer for a frame the app draws itself. Where the link is asked for 60, it comes with the tick nearest to its time, so that it adds no frame between two ticks; without ticks for 50 ms it comes by itself. It is timed by the host's clock: `Runner.now_ns` runs ahead to when a tick's frame will show, and the loop then woke each millisecond until the next tick.
 - Hook: `present_slot`, `compute_wait_ms`, `fire_due_shell_timers` and `poll_and_begin_route` in `ui/app/runner.blood`; `set_display_link_active` and `blood_ui_present_frame` in `ui/mac/shell_mac.m`. Only macOS gets the flag, as the phones' hosts refuse one they don't know.
+
+### ui: the last frame again, for what only a shader moves (macOS)
+
+Where nothing moves but shaders on the window's clock, the next picture is the last frame with another time. So a tick then draws nothing in the app and lays out, commits and encodes nothing: the renderer has the GPU draw the last frame's buffers once more.
+
+- New: `ui/mac/again_mac.inc` (`ui_metal_again`), which `blood_ui_present_frame` calls for `PRESENT_AGAIN`; the time comes as the text bytes. It returns 0 where a whole frame has to come: before the first one, after a resize or a change to an image it shows, with glyphs, icons or an atlas still owed. The engine then paints one.
+- `tick_need` in `ui/step.blood` decides (`Scene.shows_again`, `again_due`), `show_again` in `ui/app/runner.blood` and `Window.show_again` in `ui/window/shell.blood` do it. Strokes with a `Drift` and the curtain need whole frames, as they are computed on the CPU, and so does text that was moving in the last frame.
+- `ShaderDraw.slow`, `Decl.only_shaders_drift` and `Pace.beat`: 30 pictures a second where all that moves says it's enough, unless the app's own next frame is due within 50 ms. The loop times them itself (`compute_wait_ms`, `queue_due_timer_ticks`) and the display link rests, as each of its ticks costs several times as much. `ui.shader_clock` is the clock for uniforms.
+- Hook, `ui/mac/metal_mac.m`: the include after `ui_metal_render_frame`, and before a frame writes to its ring slot a wait until the GPU is done with it, as one shown again reads its slot longer. `UiShaderRec.live` in `ui/mac/shader_mac.inc`.
+- Tests: `ui/shader_tests.blood` (the pixels), `ui/app/pace_tests.blood` (how often, and when not).
 
 ### ui.app: other packages may depend on it
 
