@@ -12,7 +12,7 @@
 #   tools/vm.sh get AREA NAME OUT  copy a file back
 #   tools/vm.sh quit AREA          stop what runs from ~/t/AREA
 # 4 cores, 8 GB, 1440x900 at 2x, no internet, no sound, no shared clipboard. The user is `admin`, with sudo.
-# A program must be built for macOS 14 or older: MACOSX_DEPLOYMENT_TARGET=13.0, which tools/build-macos.sh sets. Open a
+# A program must be built for macOS 14 or older: MACOSX_DEPLOYMENT_TARGET=14.4, which tools/build-macos.sh sets. Open a
 # bundle with: run AREA "open './Glitched Nova Blood.app'"
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd -P) vm=nova-ui-test v=/tmp/nova-port/vm
@@ -92,7 +92,7 @@ case "$cmd" in
   app)
     holds "$area"; p=$1; shift
     needs=$(in_vm "cd ~/t/$area && otool -l ./$(printf %q "$p") 2>/dev/null | awk '\$1 == \"minos\" { print int(\$2); exit }'")
-    [ "${needs:-0}" -lt 15 ] || die "$p is built for macOS $needs; build it with MACOSX_DEPLOYMENT_TARGET=13.0"
+    [ "${needs:-0}" -lt 15 ] || die "$p is built for macOS $needs; build it with MACOSX_DEPLOYMENT_TARGET=14.4"
     args=; for a in "$@"; do args+=" $(printf %q "$a")"; done
     in_vm "cd ~/t/$area && mkdir -p home && trap '' HUP && export HOME=\$PWD/home NOVA_DISABLE_KEYCHAIN=1 && { ./$(printf %q "$p")$args > $(printf %q "$(basename "$p")").log 2>&1 < /dev/null & echo \$!; }" ;;
   shot) holds "$area"; in_vm "/usr/sbin/screencapture -x /tmp/shot.png && cat /tmp/shot.png" > "$1"; echo "$1" ;;

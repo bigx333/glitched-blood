@@ -1,5 +1,5 @@
-// The Edit menu for fields the engine draws (Glitched Nova addition, see pkg/UPSTREAM.md). Their keys never
-// go through the menu (menu_bar_perform_key), so a click on its items comes back as the keys they stand for.
+// The items of the Edit menu that upstream leaves out, for fields the engine draws (Glitched Nova addition, see
+// pkg/UPSTREAM.md): a click on one comes back as the keys it stands for, as shell_mac.m does for the others.
 // Included by shell_mac.m before the poll loop.
 
 static void edit_push(uint64_t handle, int32_t key, uint32_t mods) {
@@ -15,14 +15,8 @@ static void edit_push(uint64_t handle, int32_t key, uint32_t mods) {
 @end
 
 @implementation UiMetalView (Edit)
-- (void)undo:(id)sender { (void)sender; edit_push(self.shellHandle, 'z', 1u); }
-- (void)redo:(id)sender { (void)sender; edit_push(self.shellHandle, 'z', 1u | 2u); }
-- (void)cut:(id)sender { (void)sender; edit_push(self.shellHandle, 'x', 1u); }
-- (void)copy:(id)sender { (void)sender; edit_push(self.shellHandle, 'c', 1u); }
-- (void)paste:(id)sender { (void)sender; edit_push(self.shellHandle, 'v', 1u); }
 - (void)pasteAsPlainText:(id)sender { [self paste:sender]; } // They take only plain text.
 - (void)delete:(id)sender { (void)sender; edit_push(self.shellHandle, 127, 0u); }
-- (void)selectAll:(id)sender { (void)sender; edit_push(self.shellHandle, 'a', 1u); }
 @end
 
 // Runs the item of `menu` with these keys, but none of Services: AppKit offers a key to the view before the menu

@@ -1,6 +1,6 @@
 # `blood build` refuses a function with two `fork` sites that `blood check` accepts
 
-- **Compiler:** Blood 0.0.22, macOS on Apple silicon, seen on 25 December 2026.
+- **Compiler:** Blood 0.0.22, macOS on Apple silicon, seen on 25 December 2026. Still there in 0.0.25, tried on 27 December.
 - **Affects:** `nova.rpc.run_server` in `app/rpc/reactor.blood`.
 - **Worked around in:** 396313c.
 

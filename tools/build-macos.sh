@@ -25,7 +25,7 @@ an installed Nova.
   -h, --help
 
 NOVA_CODESIGN_IDENTITY signs with a certificate; without it the signature is ad hoc.
-MACOSX_DEPLOYMENT_TARGET is the oldest macOS the app starts on: 13.0, as for the original.
+MACOSX_DEPLOYMENT_TARGET is the oldest macOS the app starts on: 14.4, the oldest Blood 0.0.25 can build for (the original: 13.0).
 BLOOD_DB is the compiler's store, as always.
 HELP
 }
@@ -70,14 +70,12 @@ if [ $committed = 1 ]; then
   rm -rf "$stage/head"
 fi
 
-# Drops the symbols only a debugger reads, and the compiler's signature, which that breaks.
-slim() {
-  /usr/bin/codesign --remove-signature "$1"
-  /usr/bin/strip -S -x "$1"
-}
+# Drops the symbols only a debugger reads. That breaks the compiler's signature, and `sign` replaces it. Taking it
+# off first can leave a few bytes at the end of the file, which the `strip` of Xcode 16 refuses.
+slim() { /usr/bin/strip -S -x "$1"; }
 # Blood builds for macOS 15 unless told otherwise. Calls to newer systems are behind @available, which only
 # looks at the system when the build is for an older one.
-export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0}
+export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-14.4}
 # build ENTRY FILE: an optimised build, with its symbols.
 build() {
   say "building $1"

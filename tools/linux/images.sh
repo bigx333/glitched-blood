@@ -4,11 +4,11 @@
 #   nova-port-linux:mac    the same, with /tmp a link to /private/tmp and rg out of the way in /opt/rg, as on
 #                          the Mac where the conformance suite's answers were recorded
 #   nova-port-linux:blood  base with clang and Blood's own Linux release, to run package tests; needs the archive
-#                          blood-0.0.22-linux-arm64.tar.gz of github.com/anomalyco/blood, whose sha256 is below
+#                          blood-0.0.25-linux-arm64.tar.gz of github.com/anomalyco/blood, whose sha256 is below
 # Made with run and commit, not with build, which would leave a cache in the user's engine. Remove them with
 # docker rmi nova-port-linux:base nova-port-linux:mac nova-port-linux:blood
 set -euo pipefail
-sum=2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
+sum=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
 make() { # FROM TAG docker options... -- script
   local from=$1 tag=$2 opts=(); shift 2
   while [ "$1" != -- ]; do opts+=("$1"); shift; done

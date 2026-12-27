@@ -102,7 +102,7 @@
 
 // Wire key codes carried in HostEvent.a (matching pkg/ui/shell_core.blood's HOST_KEY_*).
 // Arrow, function (F1..F12), and navigation/editing keys use AppKit function-key scalars
-// 0xF700..0xF703, 0xF704..0xF70F, and 0xF728..0xF72D across macOS, Linux, and Windows
+// 0xF700..0xF703, 0xF704..0xF70F, and 0xF727..0xF72D across macOS, Linux, and Windows
 // without changing HostEvent layout.
 #define UI_KEY_TAB        9
 #define UI_KEY_ENTER      13
@@ -149,7 +149,9 @@
 #define UI_A11Y_ROLE_TEXT_FIELD  8u
 #define UI_A11Y_ROLE_SWITCH      9u
 #define UI_A11Y_ROLE_DIALOG      10u
-#define UI_A11Y_ROLE_EMBED       11u
+#define UI_A11Y_ROLE_EMBED        11u
+#define UI_A11Y_ROLE_RADIO_BUTTON 12u
+#define UI_A11Y_ROLE_IMAGE        13u
 // UiA11yNode.pad is how deep an item of a tree is, from 1, and 0 for all else (Glitched Nova addition, see
 // pkg/UPSTREAM.md).
 // UiA11yNode.flags bits matching pkg/ui/a11y.blood's CHECKED/EXPANDED/SELECTED/DISABLED/SELECTABLE/READ_ONLY.
@@ -167,6 +169,8 @@
 #endif
 
 // Modifier bits blood_ui_register_hotkey and HostEvent.mods share (bits 0..3).
+// EV_RESIZE (kind == 2) carries logical client width/height in 1/16 pt in a/b (width = a / 16.0,
+// height = b / 16.0).
 // EV_SCROLL (kind == 6) carries 1/16 pt content-motion deltas in a/b (+a content right / viewport
 // left, +b content down / viewport up, matching AppKit scrollingDelta{X,Y}) and also packs
 // UI_WHEEL_* in bits 16..22; bits 0..3 stay unchanged.
@@ -181,6 +185,16 @@
 // On a key that a hosted page left: only for a shortcut. On a press that a hosted page got: only for what lets the
 // pointer by, a rect of blood_ui_set_overlay_hits with radii[0] > 0 (Glitched Nova addition, see pkg/UPSTREAM.md).
 #define UI_MOD_LEFT 32u
+// EV_DOWN / EV_UP pointer button encoding in HostEvent.mods (bits 16..17; matches
+// ui.engine.BUTTON_SHIFT / BUTTON_MASK in pkg/ui/window/core.blood). Bits 16..17 are disjoint
+// from UI_MOD_* bits 0..4; the host distinguishes them by HostEvent.kind from EV_SCROLL
+// (whose UI_WHEEL_PHASE_MASK reuses bits 16..18), EV_QUIT, EV_PREEDIT, EV_COMMIT, and
+// EV_A11Y_ACTION.
+#define UI_BUTTON_LEFT    0u
+#define UI_BUTTON_RIGHT   1u
+#define UI_BUTTON_MIDDLE  2u
+#define UI_BUTTON_SHIFT   16u
+#define UI_BUTTON_MASK    0x00030000u
 // Non-zero return code from `blood_ui_close` (`0` = closed, deferred, or already closed/unknown).
 // Enforced by macOS (windowed surfaces closed off the main thread) and Windows (windowed surfaces
 // closed off their owning UI thread; Windows also sets ERROR_ACCESS_DENIED): both return
