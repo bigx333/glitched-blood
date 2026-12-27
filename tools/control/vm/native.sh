@@ -1,6 +1,6 @@
 #!/bin/bash
 # tools/control/vm/native.sh [TEST.blood ...]: the native tests of pkg/ui in the VM, where their windows disturb nobody.
-# Takes the last commit. Without names it runs all that tools/blood leaves out on this Mac, but for the credentials' and
+# Takes the last commit. Without names it runs all that tools/blood leaves out on this Mac, but for pkg/ui/desktop and
 # those of other systems. The VM's own compiler is too old for C23, so it gets this Mac's from Xcode, with its SDK; both
 # stay there, in ~/t/native. The VM has to run: tools/control/vm/alone.sh tools/control/vm/native.sh
 #
