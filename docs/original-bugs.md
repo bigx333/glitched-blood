@@ -1944,6 +1944,14 @@ Read in the original's code. The tests showed 160 to 166, 168 and 169 in the por
 - **Test:** "upkeep: an idle thread never has the cache's expiry of the turn before" in `app/orchestrator/upkeep_tests.blood`
 - **Status:** fixed in the commit that adds this entry
 
+### 340. On macOS 14 a browser tab stays empty, without a reason, at a port WebKit refuses
+- **Where:** `open` in `internal/browse/sysweb/sysweb.go`, which hears of failures only through `OnDidFailLoad`; MyGo sends that from `didFailProvisionalNavigation` and `didFailNavigation` (`internal/darwin/window.go:3443`).
+- **What happens:** WebKit opens no address with a port it keeps for another service, such as 6000 or 6667. On macOS 14 it reports no failure then but shows `about:blank`, which `OnDidNavigate` leaves out. So the tab is empty under the address typed and says nothing, and an agent's `browser_navigate` hears that the page loaded.
+- **Fix:** a load that set out for another address and arrives at `about:blank` is a failed one. A link or script that leads to such a port does nothing at all on macOS 14, as in the port: WebKit tells nobody.
+- **Repeat:** on macOS 14, open `http://localhost:6000` in a Browser pane. What WebKit tells was seen on 14.8.7; what the original makes of it was read, not tried.
+- **Test:** "an address with a port the engine refuses fails, and an empty page that was asked for doesn't" in `pkg/ui/webview/webview_tests.blood`
+- **Status:** 504f303
+
 ## Found by the user
 
 ### 322. Home always scrolls a little, and has a scroll bar
